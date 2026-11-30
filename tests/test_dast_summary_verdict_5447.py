@@ -1,19 +1,23 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""BACKLOG #5447 added closing step 2: a DAST step summary never says PASS on a run that exits 2.
+"""BACKLOG #5447 added closing step 2: the DAST receipt is written before the step summary.
 
 Both sweeps appended the step summary with the verdict before writing the receipt, and a receipt
 that could not be written then turned the exit code into 2. The job page read PASS for a run that
-had refused to report a result. The receipt is now written first, and a failure there is the
-verdict the summary shows.
+had refused to report a result. The receipt is now written first, as could-not-measure, and a
+failure there is the verdict the summary shows. The judged verdict replaces it only as the last act
+before returning, so this run's PASS or FINDINGS is never in the receipt of a run that exits 2. The
+log and the summary can still show PASS for such a run: reporting can raise after the verdict
+prints, and the last write can fail after the summary is written.
 
-No live sweep runs here: ``_run`` is stubbed to hand back a receipt, and the receipt path is a
-directory, so writing it fails the way a full or read-only disk would.
+No live sweep runs here: ``_run`` is stubbed to hand back a receipt. A receipt path that is a
+directory fails the write the way a full or read-only disk would; the other faults are patched in.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
@@ -96,7 +100,7 @@ def _boom(**_: object) -> str:
     raise RuntimeError("synthetic reporting crash")
 
 
-def test_auth_sweep_reporting_crash_after_the_receipt_rewrites_its_verdict(
+def test_auth_sweep_reporting_crash_after_the_receipt_leaves_it_could_not_measure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The receipt is written before reporting, so a crash while reporting leaves it marked could
@@ -111,7 +115,7 @@ def test_auth_sweep_reporting_crash_after_the_receipt_rewrites_its_verdict(
     assert not summary.exists() or "\n- PASS\n" not in summary.read_text(encoding="utf-8")
 
 
-def test_ingress_sweep_reporting_crash_after_the_receipt_rewrites_its_verdict(
+def test_ingress_sweep_reporting_crash_after_the_receipt_leaves_it_could_not_measure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The same for the ingress sweep, where the crash was a traceback to exit 1, the FINDINGS
@@ -213,3 +217,156 @@ def test_an_ingress_could_not_measure_with_an_unwritten_receipt_names_no_judgmen
 )
 def test_only_a_pass_or_findings_judgment_is_named(verdict: str, expected: str) -> None:
     assert auth_sweep._unwritten_receipt_verdict(verdict) == expected
+
+
+# Every failure point after judging, driven for both sweeps. Each run is judged PASS, so the
+# invariant is that a run exiting 2 leaves no receipt file carrying "PASS".
+
+_REAL_WRITE_TEXT = Path.write_text
+_REAL_OPEN = Path.open
+_REAL_REPLACE = os.replace
+
+
+def _encode_error() -> UnicodeEncodeError:
+    return UnicodeEncodeError("utf-8", "\udcfe", 0, 1, "synthetic: surrogates not allowed")
+
+
+def _run_sweep(sweep: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *extra: str) -> int:
+    if sweep == "auth":
+        policy = _auth_policy()
+        _stub_auth_sweep(monkeypatch, _auth_receipt(policy))
+        return _auth_main(tmp_path, policy, *extra)
+    _stub_ingress(monkeypatch)
+    return ingress_sweep.main(list(extra))
+
+
+def _fail_receipt_writes(
+    monkeypatch: pytest.MonkeyPatch, receipt: Path, faults: dict[int, BaseException | str]
+) -> None:
+    """Make the n-th (from 1) write of ``receipt``, or of a file named after it, raise
+    ``faults[n]``; the string ``"cut"`` writes all but the last two characters, then raises."""
+    calls = 0
+
+    def write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        if not self.name.startswith(receipt.name):
+            return _REAL_WRITE_TEXT(self, data, *args, **kwargs)
+        calls += 1
+        fault = faults.get(calls)
+        if fault == "cut":
+            _REAL_WRITE_TEXT(self, data[:-2], *args, **kwargs)
+            raise _encode_error()
+        if isinstance(fault, BaseException):
+            raise fault
+        return _REAL_WRITE_TEXT(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+
+
+def _receipt_files_with_pass(tmp_path: Path, receipt: Path) -> list[str]:
+    return [
+        path.name
+        for path in tmp_path.iterdir()
+        if path.name.startswith(receipt.name) and '"PASS"' in path.read_text(encoding="utf-8")
+    ]
+
+
+@pytest.mark.parametrize("sweep", ["auth", "ingress"])
+def test_a_summary_crash_with_every_later_write_failing_leaves_no_pass_receipt(
+    sweep: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's state: the log prints PASS, the summary write raises a non-OSError, and every
+    later receipt write and removal fails. The receipt was written as could-not-measure, so nothing
+    has to be rewritten or removed."""
+    summary = tmp_path / "summary.md"
+    receipt = tmp_path / "receipt.json"
+
+    def open_(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == summary:
+            raise _encode_error()
+        return _REAL_OPEN(self, *args, **kwargs)
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(f"synthetic: cannot remove {self}")
+
+    monkeypatch.setattr(Path, "open", open_)
+    _fail_receipt_writes(monkeypatch, receipt, {n: OSError("synthetic") for n in range(2, 9)})
+    monkeypatch.setattr(Path, "unlink", unlink)
+    args = ("--summary", str(summary), "--receipt", str(receipt))
+    assert _run_sweep(sweep, tmp_path, monkeypatch, *args) == 2
+    assert json.loads(receipt.read_text(encoding="utf-8"))["verdict"] == _CNM
+    assert _receipt_files_with_pass(tmp_path, receipt) == []
+
+
+@pytest.mark.parametrize("sweep", ["auth", "ingress"])
+def test_a_cut_off_first_write_leaves_no_pass_receipt(
+    sweep: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    summary = tmp_path / "summary.md"
+    receipt = tmp_path / "receipt.json"
+    _fail_receipt_writes(monkeypatch, receipt, {1: "cut"})
+    args = ("--summary", str(summary), "--receipt", str(receipt))
+    assert _run_sweep(sweep, tmp_path, monkeypatch, *args) == 2
+    assert not receipt.exists()
+    assert _receipt_files_with_pass(tmp_path, receipt) == []
+    assert _UNWRITTEN in summary.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("sweep", ["auth", "ingress"])
+def test_a_failed_first_write_removes_an_earlier_runs_pass_receipt(
+    sweep: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text('{"verdict": "PASS", "run": "an earlier one"}\n', encoding="utf-8")
+    _fail_receipt_writes(monkeypatch, receipt, {1: OSError("synthetic: disk full")})
+    assert _run_sweep(sweep, tmp_path, monkeypatch, "--receipt", str(receipt)) == 2
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize("sweep", ["auth", "ingress"])
+def test_a_non_oserror_on_the_first_write_exits_2(
+    sweep: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exit 1 is the FINDINGS code the canary loop reads as a detection, so a write that raises
+    anything must exit 2."""
+    summary = tmp_path / "summary.md"
+    receipt = tmp_path / "receipt.json"
+    _fail_receipt_writes(monkeypatch, receipt, {1: RuntimeError("synthetic")})
+    args = ("--summary", str(summary), "--receipt", str(receipt))
+    assert _run_sweep(sweep, tmp_path, monkeypatch, *args) == 2
+    assert not receipt.exists()
+    assert _UNWRITTEN in summary.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("sweep", ["auth", "ingress"])
+@pytest.mark.parametrize("fault", ["write", "replace", "replace-and-unlink"])
+def test_a_failed_last_write_exits_2_and_the_receipt_reads_could_not_measure(
+    sweep: str, fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The judged verdict is the last write. When it fails, after the summary already showed PASS,
+    the run exits 2 and the receipt keeps could-not-measure. A ``.partial`` file left behind by a
+    failed removal matches none of the names dast.yml uploads."""
+    receipt = tmp_path / "receipt.json"
+    if fault == "write":
+        _fail_receipt_writes(monkeypatch, receipt, {2: _encode_error()})
+    else:
+        replaces = 0
+
+        def replace(src: Any, dst: Any) -> None:
+            nonlocal replaces
+            replaces += 1
+            if replaces == 2:
+                raise PermissionError("synthetic: cannot replace")
+            _REAL_REPLACE(src, dst)
+
+        monkeypatch.setattr(os, "replace", replace)
+    if fault == "replace-and-unlink":
+
+        def unlink(self: Path, missing_ok: bool = False) -> None:
+            raise _encode_error()
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+    assert _run_sweep(sweep, tmp_path, monkeypatch, "--receipt", str(receipt)) == 2
+    assert json.loads(receipt.read_text(encoding="utf-8"))["verdict"] == _CNM
+    partial = tmp_path / f"{receipt.name}.partial"
+    assert partial.exists() == (fault == "replace-and-unlink")

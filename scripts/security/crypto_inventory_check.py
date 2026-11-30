@@ -3009,8 +3009,8 @@ NON_PYTHON_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # carry it. The DHE group floor is a literal, so `minDHSize[2048]` does. At least a changed
     # literal, an expression in its place, or a dropped key reds the gate (BACKLOG #300).
     # `ciphers` is the BACKLOG #300 suite pin; `TLS_12_SUITES` in that file says which suites and what holds them.
-    # The `ciphers` token names the constant the pin uses, `TLS_CIPHERS`. The seven `suite`
-    # tokens are the literals of `TLS_12_SUITES` and `TLS_13_SUITES`, so this row pins WHICH suites the file
+    # The `ciphers` token names the constant the pin uses, `TLS_CIPHERS`. The seven `suite` tokens
+    # are the literals of `TLS_12_SUITES` and `TLS_13_SUITES`, so this row pins WHICH suites the file
     # names (BACKLOG #2020): drop one, add a full suite name such as a CBC one, or add an expanding
     # cipher-string element such as `DEFAULT`, and the gate reds. What it still cannot see: ORDER
     # (tests/test_tls_default_suites.py pins it against the engine tuples); how `TLS_CIPHERS`
@@ -3100,6 +3100,12 @@ def _pattern_tokens(
             if lexed is not None:
                 if literal and line[match.start() - 1 : match.start()] not in _LITERAL_LEADS:
                     continue
+                # Only at the SAME column, on purpose: a bare match at another column is kept even
+                # when the lexer confirms a valued token of the same name elsewhere on the line, so
+                # ``/* createHmac() is keyed */ createHmac('sha512', key)`` still adds a marked
+                # bare ``mac:createHmac``. Leaving out every bare match on such a line would also
+                # drop a second, real call the lexer blanked by a misread, which only this scan
+                # finds (the hold's wider wording; BACKLOG #5578).
                 if not (alg or ref) and _confirmed_with_value(pattern, match.start(), lexed):
                     continue
             if ref:
@@ -3147,8 +3153,10 @@ def non_python_operation_token_views(text: str) -> tuple[set[str], set[str]]:
     """``(found, verified)`` operation tokens for :func:`judge_tokens`. The cipher-string rule is
     applied to each reading on its own, so an unconfirmed suite cannot admit a confirmed word, and
     a suite or ``ciphers`` token only the every-line scan finds, such as one a comment names in
-    backticks, admits only the words that scan alone finds: a ``"MEDIUM"`` string in code stays
-    out unless the views also find a suite or ``ciphers`` token (BACKLOG #5578)."""
+    backticks, admits only the words that scan alone finds, never a word the views also find: a
+    ``"MEDIUM"`` string in code stays out unless the views also find a suite or ``ciphers`` token
+    (BACKLOG #5578). THE RESIDUAL in crypto_operations.py says how that makes a marked word
+    depend on unrelated code."""
     view_found, line_found, verified = _js_token_reads(text, _operation_line_tokens)
     found = _without_stray_cipher_strings(view_found)
     found |= _without_stray_cipher_strings(view_found | line_found) - view_found
@@ -3269,7 +3277,7 @@ def lexer_verdict_self_test(arm: str) -> list[str]:
 def check_non_python_operations(repo: Path) -> tuple[list[str], int, dict[str, frozenset[str]]]:
     """Run the TypeScript/JavaScript operation arm. Returns ``(violations, scanned, judged)``: the
     tokens found, each marked as :func:`judge_tokens` marks it."""
-    violations, scanned, found = _run_pattern_arm(
+    violations, scanned, judged = _run_pattern_arm(
         repo,
         NON_PYTHON_WALK_ROOTS,
         non_python_sources,
@@ -3277,7 +3285,7 @@ def check_non_python_operations(repo: Path) -> tuple[list[str], int, dict[str, f
         NON_PYTHON_OPERATION_INVENTORY,
         "TypeScript/JavaScript",
     )
-    return lexer_verdict_self_test("operations") + violations, scanned, found
+    return lexer_verdict_self_test("operations") + violations, scanned, judged
 
 
 # --------------------------------------------------------------------------------------------
@@ -3534,8 +3542,8 @@ def powershell_sources(root: Path) -> list[Path]:
 
 
 def check_powershell_operations(repo: Path) -> tuple[list[str], int, dict[str, frozenset[str]]]:
-    """Run the PowerShell operation arm. Returns ``(violations, files scanned, operations found)``;
-    this arm has one view, so nothing in the map is marked."""
+    """Run the PowerShell operation arm. Returns ``(violations, files scanned, judged)``; this arm
+    has one view, so nothing in the judged map is marked."""
     return _run_pattern_arm(
         repo,
         POWERSHELL_WALK_ROOTS,
@@ -3546,14 +3554,14 @@ def check_powershell_operations(repo: Path) -> tuple[list[str], int, dict[str, f
     )
 
 
-def _arm_line(label: str, scanned: int, what: str, actual: dict[str, frozenset[str]]) -> str:
+def _arm_line(label: str, scanned: int, what: str, judged: dict[str, frozenset[str]]) -> str:
     # A token marked (not code) is counted apart, per class (BACKLOG #5578). Most are comment prose
     # the every-line scan finds, which must not raise the operation counts; a real call can be
     # marked too, so the marked count keeps its class rather than vanishing.
     counts = dict.fromkeys(crypto_operations.OPERATION_CLASSES, 0)
     marked = dict.fromkeys(crypto_operations.OPERATION_CLASSES, 0)
     files = 0
-    for tokens in actual.values():
+    for tokens in judged.values():
         files += any(not token.endswith(NOT_CODE) for token in tokens)
         for token in tokens:
             (marked if token.endswith(NOT_CODE) else counts)[token.split(":", 1)[0]] += 1
@@ -3571,15 +3579,15 @@ def _arm_line(label: str, scanned: int, what: str, actual: dict[str, frozenset[s
 def _main_non_python_operations() -> int:
     """``--non-python-operations``: the TypeScript/JavaScript and PowerShell operation arms."""
     repo = Path(__file__).resolve().parents[2]
-    js_violations, js_scanned, js_actual = check_non_python_operations(repo)
-    ps_violations, ps_scanned, ps_actual = check_powershell_operations(repo)
+    js_violations, js_scanned, js_judged = check_non_python_operations(repo)
+    ps_violations, ps_scanned, ps_judged = check_powershell_operations(repo)
     # The corpus first, then the verdict.
     print(
         _arm_line(
             f"TypeScript/JavaScript, {'+'.join(NON_PYTHON_WALK_ROOTS)}",
             js_scanned,
             "/".join(NON_PYTHON_SUFFIXES),
-            js_actual,
+            js_judged,
         )
     )
     print(
@@ -3587,7 +3595,7 @@ def _main_non_python_operations() -> int:
             f"PowerShell, {'+'.join(POWERSHELL_WALK_ROOTS)}",
             ps_scanned,
             "/".join(POWERSHELL_SUFFIXES),
-            ps_actual,
+            ps_judged,
         )
     )
     violations = js_violations + ps_violations

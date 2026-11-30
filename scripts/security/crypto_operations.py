@@ -69,13 +69,15 @@ seen:
   and on a line only that every-line scan reads, a suite or cipher-string word not right after a
   quote, backtick, ``:`` or ``,``, which is how the bare words of comment prose are kept out.
   Also lost, as before the every-line scan: a cipher-string word the per-line or lexer view finds,
-  in a file whose only suite or ``ciphers`` token is one only the every-line scan finds, since
-  such a token admits only the words that scan finds (so a suite named in a comment cannot admit
-  an unrelated ``"MEDIUM"`` string). A
-  marked row listed for prose also hides a real call that gives the same token, as any row hides
-  a second call. At least these misread a literal: regex-versus-division decided
-  from the previous token only (a TypeScript ``x! / y``, a ``)`` before a regex), a quoted string
-  ended at a newline, and a U+2028 or U+2029 inside a string, which is folded to a newline;
+  in a file whose only suite or ``ciphers`` token is one only the every-line scan finds. Such a
+  token admits only the words that scan alone finds, never a word the views also find (so a suite
+  named in a comment cannot admit an unrelated ``"MEDIUM"`` string). That makes a marked word
+  depend on unrelated code: add ``const sev = 'MEDIUM';`` anywhere in a file whose comment gives
+  ``cipher_string[MEDIUM] (not code)``, and the views now find ``MEDIUM`` too, so that marked
+  token drops out. A marked row listed for prose also hides a real call that gives the same
+  token, as any row hides a second call. At least these misread a literal: regex-versus-division
+  decided from the previous token only (a TypeScript ``x! / y``, a ``)`` before a regex), a quoted
+  string ended at a newline, and a U+2028 or U+2029 inside a string, which is folded to a newline;
 * for the TypeScript/JavaScript arms' per-token verdict (BACKLOG #5578): a lexer match is
   confirmed only where both scans behind ``js_lexer.strict_verdicts`` give it a verdict that
   confirms it, so a misread only one scan makes cannot confirm a mention. A misread both make, such as a quoted string

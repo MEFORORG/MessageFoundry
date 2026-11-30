@@ -78,6 +78,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 from collections.abc import Coroutine, Mapping, Sequence
@@ -1181,10 +1182,12 @@ def main(argv: list[str] | None = None) -> int:
         code = 2
         judged = False
     judged_code = code
+    verdict = receipt["verdict"]
 
-    # The receipt is written before anything is reported, so a receipt that cannot be written is the
-    # verdict the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
-    receipt_written = args.receipt is None or _write_receipt(args.receipt, receipt)
+    # The two-step receipt write; the comment above _write_unmeasured_receipt says why.
+    receipt_written = args.receipt is None or _write_unmeasured_receipt(
+        args.receipt, receipt, _PREFIX, ensure_ascii=False
+    )
     if not receipt_written:
         code = 2
 
@@ -1195,15 +1198,16 @@ def main(argv: list[str] | None = None) -> int:
         level = annotation_level(canary=args.canary, code=judged_code)
         for error in errors:
             print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
-        verdict = receipt["verdict"]
-        if not receipt_written:
-            verdict = _unwritten_receipt_verdict(verdict)
-        # Last, so nothing that can still raise follows a summary carrying the verdict.
-        _emit(receipt_lines(receipt, policy, verdict) if judged else [verdict], args.summary)
+        shown = verdict if receipt_written else _unwritten_receipt_verdict(verdict)
+        _emit(receipt_lines(receipt, policy, shown) if judged else [shown], args.summary)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see above
         _refuse(_PREFIX, "reporting the sweep failed", exc)
-        if args.receipt is not None and receipt_written:
-            _mark_receipt_unmeasured(args.receipt, receipt, _PREFIX, ensure_ascii=False)
+        return 2
+    if (
+        args.receipt is not None
+        and receipt_written
+        and not _write_judged_receipt(args.receipt, receipt, _PREFIX, ensure_ascii=False)
+    ):
         return 2
     return code
 
@@ -1232,36 +1236,60 @@ def _refuse(prefix: str, what: str, exc: Exception) -> None:
 def _write_receipt(
     path: Path, receipt: dict[str, Any], prefix: str = _PREFIX, *, ensure_ascii: bool = False
 ) -> bool:
-    """Write ``receipt`` to ``path``; ``False``, with an error printed, when it could not be."""
+    """Write ``receipt`` to ``path``; ``False``, with an error printed, when it could not be.
+
+    The text goes to a sibling ``.partial`` file first and then replaces ``path`` in one step, so
+    ``path`` holds either what it held before or the whole new receipt, never a cut-off one. The
+    ``.partial`` name matches none of the receipt names ``dast.yml`` uploads."""
+    staged = path.with_name(f"{path.name}.partial")
     try:
         text = json.dumps(receipt, indent=2, ensure_ascii=ensure_ascii) + "\n"
-        path.write_text(text, encoding="utf-8")
-    # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
-    except (OSError, ValueError, TypeError) as exc:
+        staged.write_text(text, encoding="utf-8")
+        os.replace(staged, path)
+    # Any failure, not only OSError: a value json cannot encode, or anything else, must exit 2, not 1.
+    except Exception as exc:  # noqa: BLE001
         print(f"::error::{prefix}: could not write {path}: {exc}", file=sys.stderr)
+        _remove(staged, prefix)
         return False
     return True
 
 
-def _mark_receipt_unmeasured(
-    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
-) -> None:
-    """Rewrite a receipt already written with its judged verdict as could-not-measure, for a run
-    that then failed while reporting and exits 2. If it cannot be rewritten it is removed; removal
-    can fail, and this doesn't cover a failed first write (BACKLOG #5447)."""
-    if receipt.get("verdict") == _COULD_NOT_MEASURE:
-        return
-    receipt["verdict"] = _COULD_NOT_MEASURE
-    if _write_receipt(path, receipt, prefix, ensure_ascii=ensure_ascii):
-        return
+def _remove(path: Path, prefix: str) -> None:
     try:
         path.unlink(missing_ok=True)
-    except OSError as exc:
-        print(
-            f"::error::{prefix}: {path} still carries the judged verdict and could not be "
-            f"removed: {exc}; discard it, this run could not measure",
-            file=sys.stderr,
-        )
+    except Exception as exc:  # noqa: BLE001 - a write already failed; say so and go on
+        print(f"::error::{prefix}: could not remove {path}: {exc}", file=sys.stderr)
+
+
+# The receipt is written in two steps around reporting (BACKLOG #5447). It is written as
+# could-not-measure before anything is reported, so a receipt that cannot be written is the
+# verdict the summary shows, and the judged verdict replaces that only as the last act before
+# the sweep returns, so this run's PASS or FINDINGS is never in the receipt of a run that exits
+# 2. The log and the summary can still show PASS for a run that exits 2: reporting can raise
+# after the verdict prints, and the last write can fail after the summary is written. The
+# receipt then reads could-not-measure.
+
+
+def _write_unmeasured_receipt(
+    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
+) -> bool:
+    """The first step: ``receipt`` written as could-not-measure. On failure, whatever ``path``
+    held before is not this run's, so it is removed too."""
+    unmeasured = {**receipt, "verdict": _COULD_NOT_MEASURE}
+    if _write_receipt(path, unmeasured, prefix, ensure_ascii=ensure_ascii):
+        return True
+    _remove(path, prefix)
+    return False
+
+
+def _write_judged_receipt(
+    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
+) -> bool:
+    """The last step: ``receipt`` with its judged verdict; a could-not-measure one is already on
+    disk. ``False`` when it could not be written, and ``path`` then reads could-not-measure."""
+    if receipt["verdict"] == _COULD_NOT_MEASURE:
+        return True
+    return _write_receipt(path, receipt, prefix, ensure_ascii=ensure_ascii)
 
 
 def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:

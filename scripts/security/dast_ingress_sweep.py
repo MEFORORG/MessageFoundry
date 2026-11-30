@@ -83,11 +83,11 @@ from messagefoundry.transports.framing import STX_ETX_CODEC, FrameDecoder, Frame
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT  # noqa: E402
 from scripts.security.dast_auth_sweep import (  # noqa: E402
     _COULD_NOT_MEASURE,
-    _mark_receipt_unmeasured,
     _refuse,
     _run,
     _unwritten_receipt_verdict,
-    _write_receipt,
+    _write_judged_receipt,
+    _write_unmeasured_receipt,
     annotation_level,
 )
 from scripts.security.dast_ingress_target import (  # noqa: E402
@@ -1316,9 +1316,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     judged = code
-    # The receipt is written before anything is reported, so a receipt that cannot be written is the
-    # verdict the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
-    receipt_written = args.receipt is None or _write_receipt(
+    # The two-step receipt write; the comment above _write_unmeasured_receipt in dast_auth_sweep.py
+    # says why.
+    receipt_written = args.receipt is None or _write_unmeasured_receipt(
         args.receipt, receipt, _PREFIX, ensure_ascii=True
     )
     if not receipt_written:
@@ -1332,7 +1332,7 @@ def main(argv: list[str] | None = None) -> int:
         level = annotation_level(canary=args.canary, code=judged)
         for message in messages:
             print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
-        # Last. The summary write can still raise after the log prints the verdict.
+        # The summary write can still raise after the log prints the verdict.
         print("\n".join(lines))
         if args.summary is not None:
             try:
@@ -1345,8 +1345,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
     except Exception as exc:  # noqa: BLE001 - every could-not-measure path must be 2, never 1
         _refuse(_PREFIX, "reporting the run failed", exc)
-        if args.receipt is not None and receipt_written:
-            _mark_receipt_unmeasured(args.receipt, receipt, _PREFIX, ensure_ascii=True)
+        return 2
+    if (
+        args.receipt is not None
+        and receipt_written
+        and not _write_judged_receipt(args.receipt, receipt, _PREFIX, ensure_ascii=True)
+    ):
         return 2
     return code
 

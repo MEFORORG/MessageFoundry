@@ -119,8 +119,9 @@ def _parse_dt(value: str | None) -> datetime | None:
 def dependabot_prs(
     repo: str, limit: int, why: list[str] | None = None
 ) -> list[dict[str, Any]] | None:
-    """The window's Dependabot PRs, or ``None`` when ``gh`` could not list them. A list unread
-    because a PR has no ``createdAt`` appends to ``why`` which PR, and what to do."""
+    """The window's Dependabot PRs, or ``None`` when ``gh`` could not list them. A list gh gave
+    but with a PR the metrics cannot read appends to ``why`` the reason
+    :func:`_unshaped_prs_reason` gives."""
     data = _gh(
         [
             "pr",
@@ -139,15 +140,35 @@ def dependabot_prs(
     )
     if not isinstance(data, list) or not all(_pr_shaped(p) for p in data):
         if why is not None and isinstance(data, list):
-            # Only an int number is printed: the text lands in a workflow command, so a string
-            # from gh could carry a newline into a second one.
-            why.extend(
-                f"{_pr_label(p.get('number'))} has no createdAt; re-run once gh reports it"
-                for p in data
-                if isinstance(p, dict) and p.get("createdAt") is None
-            )
+            why.extend(_unshaped_prs_reason(data))
         return None
     return data
+
+
+#: Any valid open date, to test whether a PR would be read if gh had reported its own.
+_ANY_CREATED_AT = "2000-01-01T00:00:00Z"
+
+
+def _unshaped_prs_reason(prs: list[object]) -> list[str]:
+    """Why a PR list with an unreadable PR was not read. A missing or null ``createdAt`` is named
+    as the cause, with the advice to re-run, only when it is the sole shape failure of every such
+    PR; otherwise the count is all that is said, so the advice is never given for a list that a
+    re-run alone would not fix."""
+    bad = [p for p in prs if not _pr_shaped(p)]
+    undated = [
+        p
+        for p in bad
+        if isinstance(p, dict)
+        and p.get("createdAt") is None
+        and _pr_shaped({**p, "createdAt": _ANY_CREATED_AT})
+    ]
+    if len(undated) < len(bad):
+        return [f"{len(bad)} PR(s) have a field the metrics cannot read"]
+    # Only an int number is printed: the text lands in a workflow command, so a string from gh
+    # could carry a newline into a second one.
+    return [
+        f"{_pr_label(p.get('number'))} has no createdAt; re-run once gh reports it" for p in undated
+    ]
 
 
 def _pr_label(number: object) -> str:
