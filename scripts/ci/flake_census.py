@@ -9,25 +9,30 @@ REPORTS: it never edits ``tests/timing_quarantine.txt``, a label, or anything re
 
 WHAT IT READS. The ``CI`` workflow (``ci.yml``) runs created in the window (default 7 days,
 ``--since``) on three events: ``push`` to ``main``, ``schedule`` and ``merge_group``. Each event is
-queried separately, because the runs API caps a ``created`` query at 1000 results and the merge
-queue alone can come near that in a week; a query that reports more than it returned is printed as
-TRUNCATED rather than read as complete.
+queried separately, because the runs API caps a ``created`` query at 1000 results; a query that
+reports more than it returned is printed as TRUNCATED rather than read as complete. A run seen on
+two pages, because the list moved while it was paged, is counted once.
 
 FOR EACH FAILED RUN, each failed job that is not a roll-up (``report_ci_red._ROLLUP_JOBS``; ``CI
-gate`` fails in every red run and names no test) has its log read for pytest's ``FAILED <node id>``
-and ``ERROR <node id>`` summary lines, and for xdist's ``crashed while running '<node id>'``. The log
-is the job's own record, so a failure is tied to the job that ran it. ``ci.yml`` also uploads junit
+gate`` fails in every red run and names no test) and not advisory (:data:`_ADVISORY_JOBS`, which
+cannot fail a run) has its log read for the ``FAILED <node id>`` and ``ERROR <node id>`` lines of
+pytest's short test summary, and for xdist's ``crashed while running '<node id>'``. Only the summary
+block is read, so captured output that merely quotes such a line is not a failure. The log is the
+job's own record, so a failure is tied to the job that ran it. ``ci.yml`` also uploads junit
 artifacts, but their names carry the shard and runner, not the job name, so tying one to a job would
 take a name heuristic; and a step killed by its timeout writes no junit at all.
 
-A FAILED JOB WITH NO TEST ID IS REPORTED, NOT DROPPED. It is keyed by its first failing step, for
-example a step-margin watchdog (``report_ci_red._TIMING_STEP_PREFIXES``) or an IDE build, so a red
-that no test explains still counts toward the rate. A job whose log could not be read is keyed the
-same way and says so.
+A FAILED RUN ALWAYS LEAVES A ROW. A failed job with no test id is keyed by its first failing step,
+for example a step-margin watchdog or an IDE build, and a job whose log could not be read says so. A
+red run with no failed leg at all, the shape a job-level timeout leaves (the leg concludes
+``cancelled`` and the roll-up fails on it), is keyed by its cancelled legs, or failing that by the
+roll-up, the fallback ``report_ci_red.blame_job`` also takes.
 
 THE ATTRIBUTION RULE, printed with every report. A failure is TOUCHED when the failing test's own
 file is among the files the run's change touched, and UNTOUCHED otherwise. Code the test covers is
-not considered. The run's change is:
+not considered. A node id's file matches a changed path that equals it or ends in ``/<file>``,
+because the web console suite runs with its own rootdir and reports ``tests/...`` ids for files under
+``packaging/messagefoundry-webconsole/``. The run's change is:
 
   * ``push`` and ``schedule``: the files of the run's head commit (for a push to ``main``, the merged
     squash commit). A ``schedule`` run changes nothing, so it reads untouched unless its head commit
@@ -37,13 +42,25 @@ not considered. The run's change is:
     request and any queued ahead of it that have not landed. It is read at query time against the
     base's CURRENT tip, so a pull request queued ahead that has since landed is not counted.
 
-  Where the change's file list could not be read, the failure is counted as touched, so a failed
-  lookup can never make a test look like a flake.
+  Where the change's file list could not be read, or came back at the API's 300-file page limit, the
+  failure is counted as touched, so a failed or partial lookup never makes a test look like a flake.
+  The header prints how many runs that happened to.
 
-A CANDIDATE is a test that failed UNTOUCHED on at least two distinct changes in the window: two pull
-requests for ``merge_group``, two head commits otherwise. That is the selection rule
-``tests/timing_quarantine.txt`` states. Being a candidate is a fact to read, not an action: entering
-the quarantine takes an owner ruling, which this script cannot give.
+A CANDIDATE is a test that failed UNTOUCHED on at least two distinct changes in the window. A change
+is a pull request where one can be read (the queue ref, or the ``(#<n>)`` squash suffix of a
+``push`` or ``schedule`` run's head commit), else the head commit. This is MODELLED ON the selection
+rule ``tests/timing_quarantine.txt`` states, two unrelated pull requests in the merge queue, and is
+wider than it: it also counts runs on ``main``. Being a candidate is a fact to read, not an action:
+entering the quarantine takes an owner ruling, which this script cannot give.
+
+KNOWN LIMITS. At least these can still misread:
+
+  * The queue builds groups speculatively, so a pull request that breaks a test without touching its
+    file also fails the groups queued behind it; those count as distinct untouched changes and can
+    make a deterministic regression read as a candidate. Read a candidate's ``changes`` and
+    ``first_seen`` before trusting it.
+  * A run that failed and was re-run to green reads as succeeded: the runs API reports only the
+    latest attempt, and earlier attempts are not read.
 
 THE RATE. ``failed / (succeeded + failed)``, over the window's completed runs. A cancelled run is
 counted and printed but not in the denominator: a merge-queue ejection cancels its siblings, so a
@@ -56,7 +73,7 @@ USAGE
 
 EXIT
     0  the report was produced, whatever it found
-    2  a query failed; nothing is printed as though it were the whole window
+    2  a query for runs or jobs failed; nothing is printed as though it were the whole window
 """
 
 from __future__ import annotations
@@ -74,7 +91,7 @@ from pathlib import Path
 from typing import Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from report_ci_red import _RED, _fetch_jobs, _is_rollup  # noqa: E402
+from report_ci_red import _RED, _is_rollup  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _QUARANTINE_READER = _REPO_ROOT / "tests" / "_timing_quarantine.py"
@@ -88,21 +105,31 @@ PUSH_BRANCH = "main"
 #: The runs API returns at most this many results for one ``created`` query.
 API_RESULT_CAP = 1000
 PAGE = 100
+#: The commits and compare APIs list at most this many files on their first page. A list this long
+#: may be cut off, so it is not trusted to say a file was NOT touched.
+FILES_PAGE_CAP = 300
+
+#: Jobs that cannot fail a run: ci.yml's ``timing-quarantine`` job is ``continue-on-error``, so its
+#: failure says nothing about why the run went red. Matched on the name up to its matrix suffix.
+_ADVISORY_JOBS: frozenset[str] = frozenset({"timing quarantine"})
+_CANCELLED = "cancelled"
 
 ATTRIBUTION_RULE = (
     "touched = the failing test's own file is in the run's change (push/schedule: the head "
     "commit's files; merge_group: <base>...<head>, read now); covered code is not considered; "
-    "an unreadable change counts as touched"
+    "an unreadable or possibly cut-off change counts as touched"
 )
 CANDIDATE_RULE = (
-    "candidate = failed untouched on >= 2 distinct changes in the window (a PR's queue run and "
-    "its merged commit's run are one change)"
+    "candidate = failed untouched on >= 2 distinct changes in the window (a change is a PR where "
+    "one can be read, else a head commit)"
 )
 
 #: pytest's short summary lines, and xdist's line for a worker that died mid-test. Each log line is
 #: prefixed with a timestamp by Actions, and may carry ANSI colour codes.
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_SUMMARY = re.compile(r"(?:^|\s)(?:FAILED|ERROR) (?P<node>\S+\.py::.+?)(?: - .*)?$")
+_TIMESTAMP = re.compile(r"\A\d{4}-\d\d-\d\dT[0-9:.]+Z ")
+_SUMMARY_START = "short test summary info"
+_SUMMARY_LINE = re.compile(r"\A(?:FAILED|ERROR) (?P<node>\S+\.py::.+?)(?: - .*)?\Z")
 _CRASHED = re.compile(r"crashed while running '(?P<node>\S+\.py::[^']+)'")
 _SQUASH_SUBJECT = re.compile(r"\(#(?P<pr>\d+)\)\s*\Z")
 _MERGE_QUEUE_BASE = re.compile(r"\Agh-readonly-queue/(?P<base>.+)/pr-(?P<pr>\d+)-[0-9a-f]+\Z")
@@ -111,13 +138,21 @@ _MERGE_QUEUE_BASE = re.compile(r"\Agh-readonly-queue/(?P<base>.+)/pr-(?P<pr>\d+)
 def parse_failed_ids(log: str) -> list[str]:
     """The failing node ids in a job log, in first-seen order, each once.
 
-    Once per job, because ``scripts/ci/retry-native-crash.sh`` can run the suite twice in one step
-    and a test that failed in both passes is still one failure of that job.
+    ``FAILED``/``ERROR`` lines count only inside pytest's short test summary block, which runs from
+    its ``short test summary info`` banner to the next ``=`` rule. Once per job, because
+    ``scripts/ci/retry-native-crash.sh`` can run the suite twice in one step and a test that failed
+    in both passes is still one failure of that job.
     """
     seen: dict[str, None] = {}
+    in_summary = False
     for raw in log.splitlines():
-        line = _ANSI.sub("", raw).rstrip()
-        found = _SUMMARY.search(line) or _CRASHED.search(line)
+        line = _TIMESTAMP.sub("", _ANSI.sub("", raw)).strip()
+        if _SUMMARY_START in line:
+            in_summary = True
+            continue
+        if in_summary and line.startswith("="):
+            in_summary = False
+        found = (_SUMMARY_LINE.match(line) if in_summary else None) or _CRASHED.search(line)
         if found:
             seen.setdefault(found.group("node").strip(), None)
     return list(seen)
@@ -131,6 +166,12 @@ def group_key(node_id: str) -> tuple[str, str]:
 
 def file_of(node_id: str) -> str:
     return node_id.split("::", 1)[0]
+
+
+def touches(changed: frozenset[str], node_id: str) -> bool:
+    """True when a changed path is the node's file, or ends in ``/<file>`` (see the docstring)."""
+    name = file_of(node_id)
+    return name in changed or any(path.endswith("/" + name) for path in changed)
 
 
 @dataclass(frozen=True)
@@ -154,86 +195,100 @@ def _queue_ref(run: Mapping[str, object]) -> re.Match[str] | None:
     return _MERGE_QUEUE_BASE.match(str(run.get("head_branch") or ""))
 
 
-def failed_legs(jobs: Iterable[Mapping[str, object]]) -> list[Mapping[str, object]]:
-    """The failed jobs that are not a roll-up: the only jobs this census reads or reports."""
-    return [
-        job
-        for job in jobs
-        if str(job.get("conclusion") or "").lower() == _RED
-        and not _is_rollup(str(job.get("name") or ""))
+def _bare(job: Mapping[str, object]) -> str:
+    return str(job.get("name") or "").split(" (", 1)[0].strip().lower()
+
+
+def blamed_jobs(jobs: Iterable[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    """The jobs a red run's failures are read from.
+
+    The failed legs that are neither a roll-up nor advisory. Where there are none, the cancelled
+    legs (a job-level timeout concludes ``cancelled``), and where there are none of those either,
+    the failed roll-up, so a red run is never left with no row.
+    """
+    jobs = list(jobs)
+
+    def conclusion(job: Mapping[str, object]) -> str:
+        return str(job.get("conclusion") or "").lower()
+
+    legs = [
+        j
+        for j in jobs
+        if not _is_rollup(str(j.get("name") or "")) and _bare(j) not in _ADVISORY_JOBS
     ]
+    for wanted in (_RED, _CANCELLED):
+        chosen = [j for j in legs if conclusion(j) == wanted]
+        if chosen:
+            return chosen
+    return [j for j in jobs if conclusion(j) == _RED and _is_rollup(str(j.get("name") or ""))]
 
 
 def change_of(run: Mapping[str, object]) -> str:
     """The distinct-change unit a run counts under.
 
-    ``PR <n>`` for a ``merge_group`` run (from its queue ref) and for a ``push`` run whose head
-    commit's subject ends in GitHub's squash suffix ``(#<n>)``, so a pull request's queue run and
-    its merged commit's run on ``main`` count as ONE change, not two. Otherwise a short head SHA.
+    ``PR <n>`` for a ``merge_group`` run (from its queue ref) and for a ``push`` or ``schedule`` run
+    whose head commit's subject ends in GitHub's squash suffix ``(#<n>)``, so a pull request's queue
+    run, its merged commit's run and a nightly at that commit count as ONE change. Otherwise a short
+    head SHA.
     """
     queued = _queue_ref(run)
     if queued:
         return f"PR {queued.group('pr')}"
-    if str(run.get("event") or "") == "push":
-        head = run.get("head_commit")
-        message = str(head.get("message") or "") if isinstance(head, dict) else ""
-        squash = _SQUASH_SUBJECT.search(message.partition("\n")[0])
-        if squash:
-            return f"PR {squash.group('pr')}"
+    head = run.get("head_commit")
+    message = str(head.get("message") or "") if isinstance(head, dict) else ""
+    squash = _SQUASH_SUBJECT.search(message.partition("\n")[0])
+    if squash:
+        return f"PR {squash.group('pr')}"
     return str(run.get("head_sha") or "")[:10] or f"run {run.get('id')}"
 
 
 def first_failed_step(job: Mapping[str, object]) -> str:
     steps = job.get("steps")
     for step in steps if isinstance(steps, list) else []:
-        if isinstance(step, dict) and str(step.get("conclusion") or "").lower() == _RED:
+        if isinstance(step, dict) and str(step.get("conclusion") or "").lower() in (
+            _RED,
+            _CANCELLED,
+        ):
             return str(step.get("name") or "") or "(unnamed step)"
     return "(no failed step recorded)"
-
-
-def _failure(
-    run: Mapping[str, object], job: str, key: str, param: str, touched: bool, has_test_id: bool
-) -> Failure:
-    return Failure(
-        key=key,
-        param=param,
-        event=str(run.get("event") or ""),
-        change=change_of(run),
-        job=job,
-        created_at=str(run.get("created_at") or ""),
-        touched=touched,
-        has_test_id=has_test_id,
-    )
 
 
 def failures_for_run(
     run: Mapping[str, object],
     jobs: Iterable[Mapping[str, object]],
-    logs: Mapping[int, str | None],
+    ids_by_job: Mapping[int, list[str] | None],
     changed: frozenset[str] | None,
 ) -> list[Failure]:
     """Every failure one run holds: one per (job, test), or one per job with no test id.
 
-    ``logs`` maps a job id to its text, or to ``None`` when the log could not be read. ``changed``
-    is the run's change as a file set, or ``None`` when it could not be read; then every failure
-    counts as touched (see the module docstring).
+    ``ids_by_job`` maps a job id to the node ids its log named, or to ``None`` when the log could
+    not be read. ``changed`` is the run's change as a file set, or ``None`` when it could not be
+    read; then every failure counts as touched (see the module docstring).
     """
+    change = change_of(run)
+    event = str(run.get("event") or "")
+    created = str(run.get("created_at") or "")
+
+    def failure(job: str, key: str, param: str, touched: bool, has_id: bool) -> Failure:
+        return Failure(key, param, event, change, job, created, touched, has_id)
+
     found: list[Failure] = []
-    for job in failed_legs(jobs):
+    for job in blamed_jobs(jobs):
         name = str(job.get("name") or "")
         raw_id = job.get("id")
-        log = logs.get(raw_id) if isinstance(raw_id, int) else None
-        ids = parse_failed_ids(log) if log else []
+        ids = ids_by_job.get(raw_id) if isinstance(raw_id, int) else None
         if not ids:
             step = first_failed_step(job)
-            if log is None:
+            if str(job.get("conclusion") or "").lower() == _CANCELLED:
+                step += " (job cancelled)"
+            elif ids is None:
                 step += " (log unreadable)"
-            found.append(_failure(run, name, f"[no test id] {step}", "", False, False))
+            found.append(failure(name, f"[no test id] {step}", "", False, False))
             continue
         for node in ids:
             key, param = group_key(node)
-            touched = changed is None or file_of(node) in changed
-            found.append(_failure(run, name, key, param, touched, True))
+            touched = changed is None or touches(changed, node)
+            found.append(failure(name, key, param, touched, True))
     return found
 
 
@@ -291,10 +346,9 @@ def aggregate(failures: Iterable[Failure], quarantined: frozenset[str]) -> list[
         row.events.add(f.event)
         if f.param:
             row.params.add(f.param)
-        if f.created_at and (not row.first_seen or f.created_at < row.first_seen):
-            row.first_seen = f.created_at
-        if f.created_at > row.last_seen:
-            row.last_seen = f.created_at
+        if f.created_at:
+            row.first_seen = min(row.first_seen or f.created_at, f.created_at)
+            row.last_seen = max(row.last_seen, f.created_at)
     for row in rows.values():
         row.quarantined = row.key in quarantined
     return sorted(rows.values(), key=lambda r: (-r.untouched, -r.failures, r.key))
@@ -308,12 +362,14 @@ class Counts:
     failed: dict[str, int] = field(default_factory=dict)
     succeeded: dict[str, int] = field(default_factory=dict)
     cancelled: dict[str, int] = field(default_factory=dict)
+    #: Red runs that named a test but whose change could not be read, so all read touched.
+    change_unread: int = 0
 
     def add(self, run: Mapping[str, object]) -> None:
         event = str(run.get("event") or "")
         conclusion = str(run.get("conclusion") or "").lower()
         self.total[event] = self.total.get(event, 0) + 1
-        bucket = {_RED: self.failed, "success": self.succeeded, "cancelled": self.cancelled}
+        bucket = {_RED: self.failed, "success": self.succeeded, _CANCELLED: self.cancelled}
         if conclusion in bucket:
             target = bucket[conclusion]
             target[event] = target.get(event, 0) + 1
@@ -374,7 +430,6 @@ class Gh:
     """The live source, through the ``gh`` CLI and its auth."""
 
     def __init__(self, repo: str | None) -> None:
-        self.repo = repo
         self.slug = repo or ":owner/:repo"
         # Runs share head commits (a schedule run and the push before it, a re-run), so one
         # commit or compare payload is fetched once per census.
@@ -385,7 +440,9 @@ class Gh:
         if raw:
             # A job log carries ANSI colour codes, which gh refuses to print without this flag.
             cmd.insert(2, "--allow-escape-sequences")
-        # Fixed argv, no shell; the only variable part is the operator-supplied --repo.
+        # Fixed argv, no shell; the only variable part is the operator-supplied --repo. UTF-8 is
+        # explicit because the locale codec on Windows is cp1252, which garbles step names that
+        # carry an em dash and raises on some bytes.
         out = subprocess.run(  # noqa: S603  # nosec B603
             cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180
         )
@@ -396,7 +453,7 @@ class Gh:
         return out.stdout if raw else json.loads(out.stdout)
 
     def runs(self, event: str, since: str) -> tuple[list[dict[str, object]], int]:
-        found: list[dict[str, object]] = []
+        found: dict[object, dict[str, object]] = {}
         total = 0
         branch = f"&branch={PUSH_BRANCH}" if event == "push" else ""
         for page in range(1, API_RESULT_CAP // PAGE + 1):
@@ -409,19 +466,25 @@ class Gh:
             total = int(payload.get("total_count") or 0)
             batch = payload.get("workflow_runs")
             runs = [r for r in batch if isinstance(r, dict)] if isinstance(batch, list) else []
-            found += runs
+            # Keyed by id: the list is newest-first and keeps growing while it is paged, so a run
+            # can come back on two pages.
+            for run in runs:
+                found.setdefault(run.get("id"), run)
             if len(runs) < PAGE or len(found) >= total:
                 break
-        return found, total
+        return list(found.values()), total
 
     def jobs(self, run_id: int) -> list[dict[str, object]]:
-        return _fetch_jobs(self.repo, run_id)
+        payload = self._call(f"repos/{self.slug}/actions/runs/{run_id}/jobs?per_page=100")
+        jobs = payload.get("jobs") if isinstance(payload, dict) else None
+        return [j for j in jobs if isinstance(j, dict)] if isinstance(jobs, list) else []
 
     def log(self, job_id: int) -> str | None:
         try:
             text = self._call(f"repos/{self.slug}/actions/jobs/{job_id}/logs", raw=True)
-        except RuntimeError:
-            # An expired or deleted log. The job is still reported, keyed by its step.
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            # An expired, deleted or oversized log. The job is still reported, keyed by its step.
+            print(f"flake census: job {job_id} log unreadable ({exc})", file=sys.stderr)
             return None
         return text if isinstance(text, str) else None
 
@@ -441,10 +504,11 @@ class Gh:
     def _read_files(self, path: str) -> frozenset[str] | None:
         try:
             payload = self._call(path)
-        except RuntimeError:
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"flake census: change unreadable at {path} ({exc})", file=sys.stderr)
             return None
         files = payload.get("files") if isinstance(payload, dict) else None
-        if not isinstance(files, list):
+        if not isinstance(files, list) or len(files) >= FILES_PAGE_CAP:
             return None
         return frozenset(str(f.get("filename")) for f in files if isinstance(f, dict))
 
@@ -468,6 +532,7 @@ class Census:
                 "succeeded": self.counts.succeeded,
                 "cancelled": self.counts.cancelled,
                 "failure_rate": self.counts.rate,
+                "change_unread": self.counts.change_unread,
             },
             "truncated": {k: {"returned": a, "total": b} for k, (a, b) in self.truncated.items()},
             "rows": [r.as_json() for r in self.rows],
@@ -486,21 +551,23 @@ def run_census(source: Source, since: str, quarantined: frozenset[str]) -> Censu
             if not counted(run):
                 continue
             counts.add(run)
-            if str(run.get("conclusion") or "").lower() != _RED:
-                continue
             raw_id = run.get("id")
-            if not isinstance(raw_id, int):
+            if str(run.get("conclusion") or "").lower() != _RED or not isinstance(raw_id, int):
                 continue
             jobs: Sequence[Mapping[str, object]] = source.jobs(raw_id)
-            logs: dict[int, str | None] = {}
-            for job in failed_legs(jobs):
+            ids_by_job: dict[int, list[str] | None] = {}
+            for job in blamed_jobs(jobs):
                 job_id = job.get("id")
                 if isinstance(job_id, int):
-                    logs[job_id] = source.log(job_id)
+                    log = source.log(job_id)
+                    ids_by_job[job_id] = None if log is None else parse_failed_ids(log)
             # The change is read only when some log named a test: nothing else consults it.
-            named = any(log and parse_failed_ids(log) for log in logs.values())
-            changed = source.changed_files(run) if named else frozenset()
-            failures += failures_for_run(run, jobs, logs, changed)
+            changed: frozenset[str] | None = frozenset()
+            if any(ids_by_job.values()):
+                changed = source.changed_files(run)
+                if changed is None:
+                    counts.change_unread += 1
+            failures += failures_for_run(run, jobs, ids_by_job, changed)
     return Census(since, counts, aggregate(failures, quarantined), truncated)
 
 
@@ -516,6 +583,11 @@ def render(census: Census, limit: int) -> str:
         f"rule: {ATTRIBUTION_RULE}",
         f"rule: {CANDIDATE_RULE}",
     ]
+    if c.change_unread:
+        lines.append(
+            f"WARNING: {c.change_unread} red run(s) had an unreadable or possibly cut-off change; "
+            "their failures all read touched"
+        )
     for event, (got, total) in census.truncated.items():
         lines.append(
             f"WARNING: TRUNCATED -- {event} returned {got} of {total} runs; narrow --since"

@@ -99,23 +99,40 @@ class FakeSource:
         return self._files.get(raw, frozenset()) if isinstance(raw, int) else None
 
 
-def _log(*lines: str) -> str:
+def _raw(*lines: str) -> str:
     return "\n".join(f"2026-11-29T10:01:02.1234567Z {line}" for line in lines)
+
+
+def _log(*lines: str) -> str:
+    """A job log whose ``lines`` sit inside pytest's short test summary block."""
+    return _raw(
+        "=========================== short test summary info ============================",
+        *lines,
+        "============ 1 failed, 900 passed in 312.04s (0:05:12) ============",
+    )
+
+
+def _ids(*lines: str) -> list[str]:
+    return list(mod.parse_failed_ids(_log(*lines)))
 
 
 # --- log parsing --------------------------------------------------------------------------------
 
 
 def test_failed_and_error_lines_are_parsed_once_each_with_their_parameters() -> None:
-    log = _log(
+    log = _raw(
         "collected 900 items",
+        "FAILED tests/test_quoted.py::test_in_captured_output - not in the summary",
+        "\x1b[1m=== short test summary info ===\x1b[0m",
         f"FAILED {_FLAKY} - AssertionError: slow",
         "FAILED tests/test_x.py::test_p[case one-2] - assert 0 == 1",
         "ERROR tests/test_y.py::TestK::test_m - RuntimeError",
         "\x1b[31mFAILED\x1b[0m tests/test_z.py::test_colour",
         f"FAILED {_FLAKY} - AssertionError: slow",  # the retry pass repeats it
-        "[gw3] node down: worker 'gw3' crashed while running 'tests/test_w.py::test_crash[a]'",
         "FAILED to start something unrelated",
+        "==== 4 failed in 3.00s ====",
+        "FAILED tests/test_after.py::test_past_the_summary",
+        "[gw3] node down: worker 'gw3' crashed while running 'tests/test_w.py::test_crash[a]'",
     )
     assert mod.parse_failed_ids(log) == [
         _FLAKY,
@@ -134,10 +151,24 @@ def test_group_key_strips_the_parameter_suffix() -> None:
 # --- one run ------------------------------------------------------------------------------------
 
 
-def test_the_rollup_job_is_never_counted() -> None:
-    run = _run(1)
-    found = mod.failures_for_run(run, [_GATE], {9: _log(f"FAILED {_FLAKY}")}, frozenset())
-    assert found == []
+def test_the_rollup_and_advisory_jobs_are_not_blamed_beside_a_failed_leg() -> None:
+    leg = _job(1, "test shard 2 (ubuntu-latest, py3.14)")
+    advisory = _job(2, "timing quarantine (ubuntu-latest)")
+    assert mod.blamed_jobs([_GATE, advisory, leg]) == [leg]
+
+
+def test_a_red_run_with_only_a_cancelled_leg_is_keyed_by_that_leg() -> None:
+    timed_out = _job(1, "test shard 3 (windows-2025, py3.14)") | {"conclusion": "cancelled"}
+    timed_out["steps"] = [{"name": "Tests (pytest)", "conclusion": "cancelled"}]
+    found = mod.failures_for_run(_run(1), [_GATE, timed_out], {1: None}, frozenset())
+    assert [f.key for f in found] == ["[no test id] Tests (pytest) (job cancelled)"]
+
+
+def test_a_red_run_with_only_the_rollup_failed_is_still_a_row() -> None:
+    found = mod.failures_for_run(_run(1), [_GATE], {9: []}, frozenset())
+    assert [(f.key, f.job) for f in found] == [
+        ("[no test id] Fail -- a gated leg FAILED", "CI gate")
+    ]
 
 
 def test_a_job_with_no_test_id_is_kept_under_its_failing_step() -> None:
@@ -147,7 +178,7 @@ def test_a_job_with_no_test_id_is_kept_under_its_failing_step() -> None:
         _job(2, "ide build", "Compile"),
         _GATE,
     ]
-    found = mod.failures_for_run(run, jobs, {1: _log("405 passed"), 2: None}, frozenset())
+    found = mod.failures_for_run(run, jobs, {1: [], 2: None}, frozenset())
     assert [(f.key, f.job, f.has_test_id) for f in found] == [
         (
             "[no test id] Step margin -- web console suite",
@@ -161,15 +192,19 @@ def test_a_job_with_no_test_id_is_kept_under_its_failing_step() -> None:
 def test_touched_means_the_test_file_is_in_the_change() -> None:
     run = _run(1)
     jobs = [_job(1, "test (ubuntu-latest, 3.14, 1)")]
-    log = {1: _log(f"FAILED {_FLAKY}", "FAILED tests/test_other.py::test_o")}
-    found = mod.failures_for_run(run, jobs, log, frozenset({mod.file_of(_FLAKY)}))
+    ids = {1: _ids(f"FAILED {_FLAKY}", "FAILED tests/test_other.py::test_o")}
+    found = mod.failures_for_run(run, jobs, ids, frozenset({mod.file_of(_FLAKY)}))
     assert {f.key: f.touched for f in found} == {_FLAKY: True, "tests/test_other.py::test_o": False}
 
 
+def test_a_web_console_id_matches_its_file_under_the_package() -> None:
+    changed = frozenset({"packaging/messagefoundry-webconsole/tests/test_authz.py"})
+    assert mod.touches(changed, "tests/test_authz.py::test_a")
+    assert not mod.touches(changed, "tests/test_z_authz.py::test_a")
+
+
 def test_an_unreadable_change_counts_as_touched() -> None:
-    found = mod.failures_for_run(
-        _run(1), [_job(1, "test")], {1: _log(f"FAILED {_FLAKY}")}, changed=None
-    )
+    found = mod.failures_for_run(_run(1), [_job(1, "test")], {1: [_FLAKY]}, changed=None)
     assert [f.touched for f in found] == [True]
 
 
@@ -178,6 +213,8 @@ def test_the_change_is_the_pr_in_the_queue_and_the_commit_on_main() -> None:
     assert mod.change_of(_run(1, event="push", sha="b" * 40)) == "b" * 10
     merged = _run(1, event="push") | {"head_commit": {"message": "Fix a thing (#321)\n\nbody"}}
     assert mod.change_of(merged) == "PR 321"
+    nightly = _run(1, event="schedule", branch="main") | {"head_commit": {"message": "X (#321)"}}
+    assert mod.change_of(nightly) == "PR 321"
 
 
 def test_a_prs_queue_run_and_its_merged_commit_are_one_change() -> None:
@@ -284,9 +321,74 @@ def test_a_failed_query_fails_closed(capsys: pytest.CaptureFixture[str]) -> None
     assert capsys.readouterr().out == ""
 
 
-def test_the_real_quarantine_list_is_read() -> None:
-    ids = mod.load_quarantine()
-    assert "tests/test_transform_offloop.py::test_slow_handler_does_not_stall_the_loop" in ids
+def test_the_quarantine_is_read_as_the_tests_own_reader_reads_it() -> None:
+    # Compared with the reader rather than pinned to an entry, because the quarantine's exit rule
+    # removes entries in the change that fixes them.
+    from tests import _timing_quarantine
+
+    assert mod.load_quarantine() == _timing_quarantine.node_ids()
+
+
+# --- the live source, with gh replaced --------------------------------------------------------
+
+
+class FakeGh(mod.Gh):  # type: ignore[misc, name-defined]  # loaded by path: Gh is Any to mypy
+    def __init__(self, replies: dict[str, object]) -> None:
+        super().__init__("o/r")
+        self.replies = replies
+        self.calls: list[str] = []
+
+    def _call(self, path: str, *, raw: bool = False) -> object:
+        self.calls.append(path)
+        for prefix, reply in self.replies.items():
+            if path.startswith(prefix):
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+        raise AssertionError(path)
+
+
+def test_an_unread_change_is_counted_and_warned() -> None:
+    logs: dict[int, str | None] = {10: _log(f"FAILED {_FLAKY}")}
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, logs, {1: None})
+    census = mod.run_census(source, "x", frozenset())
+    assert census.counts.change_unread == 1
+    assert census.rows[0].untouched == 0
+    assert "1 red run(s) had an unreadable" in mod.render(census, 10)
+
+
+def test_runs_are_paged_deduplicated_by_id_and_stop_at_the_total() -> None:
+    first = [{"id": n} for n in range(100)]
+    second = [{"id": 99}, {"id": 100}]  # the list moved by one between pages
+
+    class Paged(FakeGh):
+        def _call(self, path: str, *, raw: bool = False) -> object:
+            self.calls.append(path)
+            page = first if path.endswith("page=1") else second
+            return {"total_count": 101, "workflow_runs": page}
+
+    gh = Paged({})
+    runs, total = gh.runs("push", "2026-11-27T00:00:00Z")
+    assert (len(runs), total, len(gh.calls)) == (101, 101, 2)
+    assert "event=push&branch=main" in gh.calls[0]
+
+
+def test_the_change_is_a_compare_in_the_queue_and_a_commit_otherwise_read_once() -> None:
+    files = {"files": [{"filename": "tests/test_a.py"}]}
+    gh = FakeGh({"repos/o/r/compare/main...": files, "repos/o/r/commits/": files})
+    queued = _run(1, pr=7, sha="d" * 40)
+    assert gh.changed_files(queued) == frozenset({"tests/test_a.py"})
+    assert gh.changed_files(queued | {"id": 2}) == frozenset({"tests/test_a.py"})
+    assert gh.changed_files(_run(3, event="push", sha="e" * 40)) == frozenset({"tests/test_a.py"})
+    assert gh.calls == [f"repos/o/r/compare/main...{'d' * 40}", f"repos/o/r/commits/{'e' * 40}"]
+
+
+def test_a_cut_off_or_unreadable_change_reads_as_unknown() -> None:
+    full = {"files": [{"filename": f"f{n}.py"} for n in range(mod.FILES_PAGE_CAP)]}
+    assert FakeGh({"repos/o/r/commits/": full}).changed_files(_run(1, event="push")) is None
+    broken = FakeGh({"repos/o/r/commits/": RuntimeError("rate limited")})
+    assert broken.changed_files(_run(1, event="push")) is None
+    assert FakeGh({"repos/o/r/actions/jobs/": RuntimeError("410")}).log(5) is None
 
 
 def test_parse_since_accepts_relative_and_absolute() -> None:
