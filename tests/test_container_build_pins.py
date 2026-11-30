@@ -113,7 +113,10 @@ def _run_commands(instruction: str) -> list[str]:
     # A body that is not JSON is shell form beginning with the `[` test command.
     if body.startswith("["):
         with contextlib.suppress(json.JSONDecodeError):
-            body = " ".join(json.loads(body))
+            parsed = json.loads(body)
+            # Exec form is a list of strings; `RUN [ 1 ]` is shell form that also parses as JSON.
+            if isinstance(parsed, list) and all(isinstance(word, str) for word in parsed):
+                body = " ".join(parsed)
     return [c.strip() for c in re.split(r"&&|\|\||[;&|]", body)]
 
 
@@ -248,15 +251,17 @@ def test_the_build_frontend_comes_from_the_release_tools_lock() -> None:
 
 
 #: Where apt reads its configuration: source lists, signing keys, and apt.conf, auth.conf and
-#: preferences fragments. A file a RUN leaves at one of these configures a repo, or trusts a key,
-#: for every later apt command in the image and in any image built FROM it.
+#: preferences, each as a single file or a fragment directory. A file a RUN leaves at one of these
+#: configures a repo, or trusts a key, for every later apt command in the image and in any image
+#: built FROM it. A command that names a directory itself, as `cp x /etc/apt/sources.list.d/` does,
+#: writes into it.
 _APT_CONFIG_ROOTS = ("/etc/apt", "/usr/share/keyrings")
 _APT_CONFIG_PATH = re.compile(
-    r"/etc/apt/(?:sources\.list|trusted\.gpg)(?![\w.\-/])"
+    r"/etc/apt/(?:sources\.list|trusted\.gpg|apt\.conf|auth\.conf|preferences)(?![\w.\-/])"
     r"|(?:/etc/apt/(?:sources\.list|trusted\.gpg|apt\.conf|auth\.conf|preferences)\.d"
-    r"|/etc/apt/keyrings|/usr/share/keyrings)/[^\s\"';|&)\]]+"
+    r"|/etc/apt/keyrings|/usr/share/keyrings)(?:/[^\s\"';|&)\]]*)?(?![\w.\-])"
 )
-#: `apt-key add` writes this keyring without naming it.
+#: `apt-key add` writes this keyring, whatever key file it names, unless --keyring names another.
 _APT_KEY_ADD = re.compile(r"\bapt-key\s+(?:\S+\s+)*?add(?=\s|$)")
 _APT_KEY_RING = "/etc/apt/trusted.gpg"
 #: An apt command that reads the configured repos: the verb is the first word after its options.
@@ -277,7 +282,7 @@ def _apt_paths_written(command: str) -> list[str]:
     if _RM.match(command):
         return []
     paths: list[str] = _APT_CONFIG_PATH.findall(command)
-    if _APT_KEY_ADD.search(command) and not paths:
+    if _APT_KEY_ADD.search(command) and "--keyring" not in command:
         paths.append(_APT_KEY_RING)
     return paths
 
@@ -300,13 +305,18 @@ def _apt_config(text: str) -> tuple[list[str], list[str]]:
 
     A path counts as removed only by an rm later in its RUN than both the write and the RUN's last
     apt read. A removal in a LATER RUN still leaves the file in an earlier layer, and a COPY or ADD
-    into apt's configuration makes a layer no RUN can clean, so each of those is left.
+    into apt's configuration, or into a directory above it such as `/` or `/etc`, makes a layer no
+    RUN can clean, so each of those is left.
     """
     written: list[str] = []
     left: list[str] = []
     for line in _instructions(text):
         if (copied := _copy_destination(line)) is not None:
-            if any(copied == r or copied.startswith(r + "/") for r in _APT_CONFIG_ROOTS):
+            above = copied.rstrip("/") + "/"
+            if any(
+                copied == r or r.startswith(above) or copied.startswith(r + "/")
+                for r in _APT_CONFIG_ROOTS
+            ):
                 written.append(copied)
                 left.append(copied)
             continue
@@ -376,6 +386,18 @@ def test_the_apt_config_predicate_fires_on_the_pre_fix_shape_and_its_evasions() 
         "/etc/apt/sources.list.d",
         "/etc/apt/trusted.gpg.d/k.asc",
     ]
+    assert _apt_config_left_behind("COPY rootfs/ /\nCOPY etc/ /etc/\nCOPY . /src\n") == [
+        "/",
+        "/etc",
+    ]
+    # apt-key's keyring though the command names its source key; the single-file apt.conf and
+    # auth.conf; and a fragment directory named as a copy target.
+    named_key = "RUN apt-key add /usr/share/keyrings/k.gpg && apt-get update && rm -f /usr/share/keyrings/k.gpg\n"
+    assert _apt_config_left_behind(named_key) == [_APT_KEY_RING]
+    for single in ("/etc/apt/apt.conf", "/etc/apt/auth.conf", "/etc/apt/preferences"):
+        assert _apt_config_left_behind(f"RUN echo x > {single} && apt-get update\n") == [single]
+    into_dir = "RUN cp /tmp/k.list /etc/apt/sources.list.d/ && apt-get update\n"
+    assert _apt_config_left_behind(into_dir) == ["/etc/apt/sources.list.d/"]
     # A heredoc RUN, whose body this parser cannot read.
     assert len(_apt_config_left_behind(f"RUN <<EOT\ncurl -o {_MS_LIST} x\nEOT\n")) == 1
     # A read after the removal, and a purge whose package name holds a read verb.
@@ -420,11 +442,9 @@ def _words(command: str) -> list[str]:
 
 
 def _is_owner_only(mode: str) -> bool:
-    """Whether an octal mode is 0700. A symbolic mode is not read, so it counts as another mode."""
-    try:
-        return int(mode, 8) == 0o700
-    except ValueError:
-        return False
+    """Whether a mode is the absolute octal 0700. A symbolic mode is not read, so it counts as
+    another mode, and so does `+700`, which GNU chmod reads as bits to ADD."""
+    return re.fullmatch(r"0*700", mode) is not None
 
 
 def _store_dir_op(command: str) -> tuple[bool, str | None]:
@@ -548,6 +568,7 @@ def test_the_store_dir_predicate_fires_on_the_pre_fix_shape_and_its_evasions() -
     for wider in (
         f'chmod 0755 "{_STORE_DIR}"',
         f"/bin/chmod 755 {_STORE_DIR}",
+        f"chmod +700 {_STORE_DIR}",
         f"chmod 755 {_STORE_DIR}/.",
         "chmod -R 755 /var/lib",
         f"install -d -m 0755 {_STORE_DIR}",
@@ -562,6 +583,8 @@ def test_the_store_dir_predicate_fires_on_the_pre_fix_shape_and_its_evasions() -
     # Made owner-only by the command that makes it.
     assert _store_dir_mode_faults(f"RUN mkdir -m 0700 -p {_STORE_DIR}\n") == []
     assert _store_dir_mode_faults(f"RUN install -d -o 10001 -m 700 {_STORE_DIR}\n") == []
+    # A shell-form `[` test whose body also parses as JSON is read as shell, not raised on.
+    assert _run_commands("RUN [ 1 ]") == ["[ 1 ]"]
     # The store path is read from the ENV instruction, never from a comment.
     moved = f"# MEFOR_STORE_PATH={_STORE_DIR}/x.db\nENV A=1 \\\n    MEFOR_STORE_PATH=/data/x.db\n"
     assert _store_paths(moved) == ["/data/x.db"]
