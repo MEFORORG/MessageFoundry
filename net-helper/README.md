@@ -101,8 +101,12 @@ It does three things the manual steps leave to you.
   SYSTEM, Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write there or owns
   it. That is what it checks, and it is narrower than
   [Keep the helper's files where only administrators can write](#keep-the-helpers-files-where-only-administrators-can-write)
-  asks of you: it says nothing about the files already in the folder, or about the parent it
-  inherits from. Pass `-AllowBroadAcl` to install anyway.
+  asks of you: of the files already in the folder it reads only the four it would overwrite
+  (`mefor-net-helper.exe`, `nssm.exe`, `mefor-net-helper.conf` and `net-helper.log`), and it says
+  nothing about the parent the folder inherits from. Overwriting a file keeps its own permissions
+  and owner, so it refuses, before stopping anything, when anyone outside those five can write one
+  of the four; delete each file it names, as an administrator, and re-run. Pass `-AllowBroadAcl` to
+  install anyway.
 
 It does not download NSSM. The pinned archive and its SHA-256 live in `install-service.ps1`, so
 steps 1 to 4 of [Prepare the files once](#prepare-the-files-once-on-any-machine) are still yours to

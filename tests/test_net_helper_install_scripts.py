@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -335,3 +336,226 @@ def test_the_script_parses(ast_report: dict[str, object], name: str) -> None:
     assert isinstance(parse, dict)
     assert name in parse, f"CONTROL FAILED: the harness did not parse {name} -- re-aim this guard"
     assert parse[name] == [], f"{name} has parse errors:\n" + "\n".join(parse[name])
+
+
+# ----------------------------------------------------- BACKLOG #6308: paths, overwritten files, nssm
+
+#: The path cmdlets the helper installer may call, each only with -LiteralPath. -Path and a
+#: positional path read '[' and ']' as a wildcard. New-Item has no -LiteralPath, so it is refused.
+_PATH_CMDLETS = (
+    "Test-Path",
+    "Copy-Item",
+    "Get-Item",
+    "Remove-Item",
+    "Resolve-Path",
+    "Get-ChildItem",
+    "Get-Content",
+    "Set-Content",
+    "Get-Acl",
+    "Set-Acl",
+    "Move-Item",
+    "Get-FileHash",
+    "Get-AuthenticodeSignature",
+)
+_HELPER_LIFTED = (
+    "Test-LegacyNativeArgumentPassing",
+    "ConvertTo-NativeArgument",
+    "Invoke-HelperNssm",
+    "Get-OverwrittenFileHolders",
+)
+_SHARED_WITH_ENGINE = ("Test-LegacyNativeArgumentPassing", "ConvertTo-NativeArgument")
+
+
+@pytest.fixture(scope="module")
+def helper_report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Run the helper installer's own functions over stubs, and read its top level, in one pwsh."""
+    if shutil.which("pwsh") is None:
+        pytest.skip("SKIP (nothing run): pwsh not on PATH")
+    assert _DIR is not None and _INSTALL is not None
+    root = tmp_path_factory.mktemp("helper6308")
+    (root / "broad.exe").write_bytes(b"stand-in\n")
+    (root / "clean.exe").write_bytes(b"stand-in\n")
+    lifted = ", ".join(_psq(n) for n in _HELPER_LIFTED)
+    shared = ", ".join(_psq(n) for n in _SHARED_WITH_ENGINE)
+    cmdlets = ", ".join(_psq(n) for n in _PATH_CMDLETS)
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$res = @{{}}
+$helper = [System.Management.Automation.Language.Parser]::ParseFile(
+    {_psq(str(_INSTALL))}, [ref]$null, [ref]$null)
+$engine = [System.Management.Automation.Language.Parser]::ParseFile(
+    {_psq(str(_DIR / "install-service.ps1"))}, [ref]$null, [ref]$null)
+function Get-Fn($tree, [string]$name) {{
+  $tree.Find({{ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $args[0].Name -eq $name }}, $true)
+}}
+$res['missing'] = @()
+foreach ($n in @({lifted})) {{
+  $fn = Get-Fn $helper $n
+  if (-not $fn) {{ $res['missing'] += $n; continue }}
+  . ([scriptblock]::Create($fn.Extent.Text))
+}}
+$res['shared'] = @{{}}
+foreach ($n in @({shared})) {{
+  $a = Get-Fn $helper $n; $b = Get-Fn $engine $n
+  $res['shared'][$n] = [bool]($a -and $b -and ($a.Extent.Text -ceq $b.Extent.Text))
+}}
+
+# Stubs, defined after the lift so they win.
+$calls = [Collections.Generic.List[string]]::new()
+function nssm-stub {{ $calls.Add(($args -join '|')); $global:LASTEXITCODE = 0 }}
+$NssmPath = 'nssm-stub'
+$broadFor = @{{}}
+function Get-BroadWriteHolders {{ param($Path) if ($broadFor.ContainsKey("$Path")) {{ $broadFor["$Path"] }} }}
+
+function Invoke-Case([string]$Key, [scriptblock]$Body) {{
+  $calls.Clear()
+  $row = @{{ threw = $false; error = ''; value = '' }}
+  try {{ $row['value'] = (@(& $Body) | ForEach-Object {{ "$_" }}) -join '||' }}
+  catch {{ $row['threw'] = $true; $row['error'] = $_.Exception.Message }}
+  $row['calls'] = @($calls)
+  $res[$Key] = $row
+}}
+
+if ($res['missing'].Count -eq 0) {{
+  $PSNativeCommandArgumentPassing = 'Standard'
+  Invoke-Case 'percent' {{ Invoke-HelperNssm set Svc AppDirectory 'C:\\x\\%TEMP%\\y' }}
+  Invoke-Case 'plain' {{ Invoke-HelperNssm set Svc AppDirectory 'C:\\Program Files\\X\\' }}
+  $PSNativeCommandArgumentPassing = 'Legacy'
+  Invoke-Case 'legacy-trailing' {{ Invoke-HelperNssm set Svc AppDirectory 'C:\\Program Files\\X\\' }}
+  Invoke-Case 'legacy-root' {{ Invoke-HelperNssm set Svc AppDirectory 'D:\\' }}
+  $PSNativeCommandArgumentPassing = 'Standard'
+  $broadExe = Join-Path {_psq(str(root))} 'broad.exe'
+  $cleanExe = Join-Path {_psq(str(root))} 'clean.exe'
+  $absent = Join-Path {_psq(str(root))} 'absent.conf'
+  $broadFor[$broadExe] = @('BUILTIN\\Users (Write)')
+  $broadFor[$absent] = @('BUILTIN\\Users (Write)')
+  Invoke-Case 'overwritten' {{ Get-OverwrittenFileHolders -Paths @($broadExe, $cleanExe, $absent) }}
+  $broadFor = @{{}}
+  Invoke-Case 'overwritten-clean' {{ Get-OverwrittenFileHolders -Paths @($broadExe, $cleanExe) }}
+}}
+
+# Every path cmdlet call in the script, and whether it names -LiteralPath.
+$wanted = @({cmdlets})
+$res['path_calls'] = @($helper.FindAll({{
+    $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true) |
+  Where-Object {{ $_.GetCommandName() -in ($wanted + @('New-Item')) }} |
+  ForEach-Object {{
+    $literal = [bool]($_.CommandElements | Where-Object {{
+      $_ -is [System.Management.Automation.Language.CommandParameterAst] -and
+      $_.ParameterName -eq 'LiteralPath' }})
+    @{{ name = $_.GetCommandName(); literal = $literal; text = $_.Extent.Text }} }})
+# Top-level order: the overwritten-file check, the stop, and the first write into the folder.
+$top = @($helper.EndBlock.Statements)
+function First-Offset([scriptblock]$Match) {{
+  $hit = @($helper.FindAll($Match, $true) | Sort-Object {{ $_.Extent.StartOffset }})
+  if ($hit.Count) {{ $hit[0].Extent.StartOffset }} else {{ -1 }}
+}}
+$res['order'] = @{{
+  check = First-Offset {{ $args[0] -is [System.Management.Automation.Language.CommandAst] -and
+    $args[0].GetCommandName() -eq 'Get-OverwrittenFileHolders' }}
+  stop = First-Offset {{ $args[0] -is [System.Management.Automation.Language.CommandAst] -and
+    $args[0].GetCommandName() -eq 'Stop-Service' }}
+  copy = First-Offset {{ $args[0] -is [System.Management.Automation.Language.CommandAst] -and
+    $args[0].GetCommandName() -eq 'Copy-Item' }}
+  conf = First-Offset {{ $args[0] -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+    $args[0].Member.Extent.Text -eq 'WriteAllLines' }}
+}}
+$res | ConvertTo-Json -Depth 6 -Compress
+"""
+    f = root / f"helper-{uuid.uuid4().hex}.ps1"
+    f.write_text(script, encoding="utf-8")
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(f)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert proc.returncode == 0, f"harness failed: {proc.stdout}\n{proc.stderr}"
+    parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _helper_case(report: dict[str, Any], key: str) -> dict[str, Any]:
+    assert not report["missing"], f"install-net-helper.ps1 does not define {report['missing']}"
+    assert key in report, f"CONTROL FAILED: the harness did not run case {key!r}"
+    case = report[key]
+    assert isinstance(case, dict)
+    return case
+
+
+def _list(value: object) -> list[str]:
+    """A JSON value pwsh may have collapsed: one item comes back bare, none as null."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    assert isinstance(value, list), value
+    return [str(v) for v in value]
+
+
+def test_every_helper_path_cmdlet_takes_literal_path(helper_report: dict[str, Any]) -> None:
+    calls = helper_report["path_calls"]
+    calls = [calls] if isinstance(calls, dict) else list(calls or [])
+    assert any(c["name"] == "Test-Path" for c in calls), (
+        "CONTROL FAILED: no Test-Path call was seen"
+    )
+    bad = [c["text"] for c in calls if c["name"] == "New-Item" or not c["literal"]]
+    assert bad == [], (
+        "install-net-helper.ps1 calls a path cmdlet without -LiteralPath, which reads '[' and ']' "
+        f"as a wildcard (BACKLOG #6308): {bad}"
+    )
+
+
+def test_helper_nssm_refuses_a_percent_before_running_nssm(helper_report: dict[str, Any]) -> None:
+    plain = _helper_case(helper_report, "plain")
+    assert not plain["threw"] and _list(plain["calls"]) == [
+        "set|Svc|AppDirectory|C:\\Program Files\\X\\"
+    ], f"positive control: a plain value must reach nssm as it is: {plain}"
+    case = _helper_case(helper_report, "percent")
+    assert case["threw"], "a value holding '%' reached nssm, which expands it at start"
+    assert "%" in case["error"], case["error"]
+    assert _list(case["calls"]) == [], f"nssm ran before the refusal: {case['calls']}"
+
+
+def test_helper_nssm_escapes_for_a_legacy_host(helper_report: dict[str, Any]) -> None:
+    trailing = _helper_case(helper_report, "legacy-trailing")
+    assert _list(trailing["calls"]) == ["set|Svc|AppDirectory|C:\\Program Files\\X\\\\"], (
+        "on a legacy host a quoted value's trailing backslash must be doubled, or nssm reads it as "
+        f"escaping the closing quote: {trailing}"
+    )
+    root = _helper_case(helper_report, "legacy-root")
+    assert _list(root["calls"]) == ["set|Svc|AppDirectory|D:\\"], root
+
+
+@pytest.mark.parametrize("name", _SHARED_WITH_ENGINE)
+def test_helper_escaping_is_the_engine_installers(helper_report: dict[str, Any], name: str) -> None:
+    shared = helper_report["shared"]
+    assert name in shared, f"CONTROL FAILED: the harness did not compare {name}"
+    assert shared[name] is True, (
+        f"{name} in install-net-helper.ps1 differs from install-service.ps1's. The two are one "
+        "definition kept in two places; change both in the same commit."
+    )
+
+
+def test_an_overwritten_file_others_can_write_is_named(helper_report: dict[str, Any]) -> None:
+    clean = _helper_case(helper_report, "overwritten-clean")
+    assert not clean["threw"] and clean["value"] == "", f"positive control failed: {clean}"
+    case = _helper_case(helper_report, "overwritten")
+    assert not case["threw"], case
+    lines = case["value"].split("||") if case["value"] else []
+    assert len(lines) == 1, f"exactly the existing broad file must be named: {lines}"
+    assert "broad.exe" in lines[0] and "BUILTIN\\Users (Write)" in lines[0], lines
+    assert "absent.conf" not in case["value"], "a file that does not exist was reported"
+
+
+def test_overwritten_files_are_checked_before_the_stop_and_the_writes(
+    helper_report: dict[str, Any],
+) -> None:
+    order = helper_report["order"]
+    assert min(order.values()) >= 0, f"CONTROL FAILED: a call was not found: {order}"
+    assert order["check"] < order["stop"] < order["copy"] < order["conf"], (
+        "the overwritten-file check must run before the helper is stopped and before any file in "
+        f"the folder is written: {order}"
+    )
