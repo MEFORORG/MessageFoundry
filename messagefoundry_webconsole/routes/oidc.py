@@ -189,8 +189,8 @@ def _step_up_refusal(
     :func:`flow_retry_continues`'s answer as the page renders (vault BACKLOG #8161 item 34); a no
     is worded as ``pages._reauth_purpose`` says for ``refused_return``. That answer speaks of this
     page's own retry only: at least after a return that consumed nothing, the original flow is
-    still staged, and its real return can still run an auto-retry action. A flow staged toward the
-    console's landing page names no action, so its page keeps the plain wording.
+    still staged, and its real return can still run an auto-retry action. A target that is not a
+    registered action reads as ``/ui``, which always continues, so its page carries no warning.
     """
     next_ = _step_up_target(return_to)
     return reauth_idp_response(
@@ -200,7 +200,7 @@ def _step_up_refusal(
         continues=flow_retry_continues(flow_id, claim, next_),
         error=error,
         status_code=status_code,
-        refused_return=lookup_ui_action(next_) is not None,
+        refused_return=True,
     )
 
 

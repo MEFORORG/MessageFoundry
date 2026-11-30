@@ -1375,10 +1375,10 @@ async def test_a_refused_return_toward_the_landing_page_warns_of_no_action(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A start toward the purge confirmation with no issue stages its flow toward the console's
-    landing page, which names no action. Refused at the IdP, its page names the landing, so a
-    warning about "this action" would contradict the label it sits under. RED at a604827da62,
-    which gave every refused return the action warning; the start head 7274ac4 kept the plain
-    wording here."""
+    landing page. Refused at the IdP, its page names the landing, and a warning about "this
+    action" would contradict that label. A CONTROL, not a fail-before: the landing ``/ui`` is a
+    registered action that always continues, so no refusal page toward it warns, at 7274ac4,
+    a604827da62 or later."""
     service = await _service(engine, _FakeLdap())
     async with _client(engine, service) as c:
         await _federated_sign_in(service, c, monkeypatch)
