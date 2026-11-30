@@ -486,8 +486,14 @@ async def test_a_later_teardown_step_that_raises_still_closes_the_store(
     ):
         await engine.stop()
     assert closed == [True], "the store closed although a later teardown step raised"
-    logged = any("and a cancel is raised in its place" in r.getMessage() for r in caplog.records)
-    assert logged is monitor_cancels, "the error the cancel replaces is logged, and only then"
+    held = [
+        r
+        for r in caplog.records
+        if "'config-write drain' failed; it is held" in r.getMessage() and r.exc_info is not None
+    ]
+    assert len(held) == 1, "the drain's error is logged, with its traceback, when it is held"
+    noted = any("and a cancel is raised in its place" in r.getMessage() for r in caplog.records)
+    assert noted is monitor_cancels, "the replacement is noted when a cancel replaces it, only"
 
 
 async def test_one_failed_read_costs_a_watch_only_that_gap(
@@ -563,7 +569,7 @@ async def test_a_store_close_that_raises_does_not_replace_the_deferred_cancel(
     ):
         await engine.stop()
     assert any(
-        "'store close' failed; the later steps still run" in r.getMessage()
+        "'store close' failed; it is held and raised at the end" in r.getMessage()
         and r.exc_info is not None
         for r in caplog.records
     ), "the close error the cancel replaces is logged, with its traceback"

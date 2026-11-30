@@ -253,7 +253,7 @@ class _StopSteps:
     step starts: a later step can run long, and a process killed during it would otherwise take a
     held error with it (BACKLOG #8190, the Lander's hold H1). The first error is also held and
     raised at the end of the stop, unless something else is raised in its place, and
-    :meth:`replaced` notes that case. So the error raised has been logged too, and none is lost. A
+    :meth:`replaced` notes that case. So a held error raised at the end has been logged too. A
     SystemExit or KeyboardInterrupt is not held here; :meth:`Engine.stop` says where it ends the
     stop."""
 
@@ -269,14 +269,11 @@ class _StopSteps:
         except asyncio.CancelledError:
             self.cancelled = True
         except Exception as exc:  # noqa: BLE001 - the later steps and the store's close still run
-            # Logged now, not at the end: the handler's filters redact it, as every engine log
-            # record is redacted, and the next step may outlast a supervisor's kill window.
+            # Logged now, not at the end, since the next step may outlast a supervisor's kill
+            # window. The record goes through the same handler filters as every engine record.
             if self.failure is None:
                 self.failure, self._failed_step = exc, name
-                why = (
-                    "; the later steps still run, and this error is raised once they have, "
-                    "unless another is raised in its place"
-                )
+                why = "; it is held and raised at the end of the stop, unless another is raised"
             else:
                 why = f" after the {self._failed_step!r} step had failed"
             log.error("engine stop step %r failed%s", name, why, exc_info=exc)
@@ -4638,10 +4635,8 @@ class Engine:
         raised in place of the graph's error. Every step after the graph's stop is held
         again, and the store's close runs; a SystemExit or KeyboardInterrupt there skips the steps
         still left, but not the close. Once the store has closed, a SystemExit or KeyboardInterrupt
-        is raised first, then a cancel, then the first error. Every error a held step raises is
-        logged, with its step's name and traceback, before the next step starts, so a process
-        killed during a later step has already logged it; the error raised at the end is among
-        them, so it is both logged and raised.
+        is raised first, then a cancel, then the first error. :class:`_StopSteps` says when an
+        error a held step raised is logged, one the stop raises at the end included.
 
         Last, once the store's close has run or raised, this engine's lease on the Transit pools
         is released, once (BACKLOG #3929). A stop that ends before it reaches the close keeps the

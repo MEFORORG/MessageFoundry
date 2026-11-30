@@ -537,7 +537,7 @@ def _held_then_noted(caplog: pytest.LogCaptureFixture, step: str, by: str) -> No
     """The engine logged ``step``'s RuntimeError, with its traceback, when it was held, then
     noted that ``by`` is raised in its place, and logged nothing else."""
     held, note = _engine_errors(caplog)
-    assert f"step {step!r} failed; the later steps still run" in held.getMessage()
+    assert f"step {step!r} failed; it is held and raised at the end" in held.getMessage()
     assert held.exc_info is not None and isinstance(held.exc_info[1], RuntimeError)
     assert f"{step!r} failed, as logged when it was held, and {by} is raised" in note.getMessage()
     assert note.exc_info is None, "the replaced error's traceback was logged twice"
@@ -566,7 +566,7 @@ async def test_an_early_stop_step_that_raises_skips_no_later_step(
     assert ran == ["backup", "update check", "intake monitor", "store close"]
     assert len(drain.timeouts) == 1, "the alert-state drain was skipped"
     [record] = _engine_errors(caplog)
-    assert "engine stop step 'backup runner' failed; the later steps still run" in (
+    assert "engine stop step 'backup runner' failed; it is held and raised at the end" in (
         record.getMessage()
     )
     assert record.exc_info is not None and isinstance(record.exc_info[1], RuntimeError)
@@ -607,7 +607,7 @@ async def test_a_second_stop_step_failure_is_logged_and_the_first_is_raised(
             await eng.stop()
     assert ran == ["backup", "update check", "store close"]
     first, second = _engine_errors(caplog)
-    assert "step 'backup runner' failed; the later steps still run" in first.getMessage()
+    assert "step 'backup runner' failed; it is held and raised at the end" in first.getMessage()
     assert first.exc_info is not None and isinstance(first.exc_info[1], RuntimeError)
     assert "'update check runner' failed after the 'backup runner' step" in second.getMessage()
     assert second.exc_info is not None and isinstance(second.exc_info[1], ValueError)
@@ -736,13 +736,13 @@ class _GraphHeld:
     """A graph whose stop waits until the test lets it go, so the log can be read while it runs.
     A slow graph stop can outlast a supervisor's kill window (docs/SERVICE.md)."""
 
-    def __init__(self, ran: list[str]) -> None:
-        self._ran = ran
+    def __init__(self, ran: list[str], name: str = "registry") -> None:
+        self._ran, self._name = ran, name
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
     async def stop(self) -> None:
-        self._ran.append("registry")
+        self._ran.append(self._name)
         self.entered.set()
         await self.release.wait()
 
@@ -832,6 +832,47 @@ async def test_a_held_error_is_logged_before_the_graph_stop_ends(
     before = [key for key in ("backup", "cert", "update") if key in steps]
     assert ran[: len(before) + 1] == [*before, "registry"]
     assert _logged_with_traceback(caplog) == logged, "a held error was logged twice"
+
+
+class _CrlHeld(_GraphHeld):
+    """A CRL reload stop, between the early runners and the graph, that waits until let go."""
+
+    stop_timeout_seconds = 10.0
+
+    async def stop(self, *, timeout: float | None = None) -> None:
+        await super().stop()
+
+
+async def test_a_held_error_is_logged_before_the_next_slow_step_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """H1 says before the next step starts, not only before the graph's stop: a process killed
+    during the budgeted CRL wait, ahead of the graph, has the earlier error logged already."""
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
+    crl = _CrlHeld(ran, "crl")
+    eng._crl_reload_runner = crl  # type: ignore[assignment]
+    eng._backup_runner = _Raises(RuntimeError("before the CRL"), ran, "backup")  # type: ignore[assignment]
+    seen: list[list[str]] = []
+
+    async def observe() -> None:
+        try:
+            await asyncio.wait_for(crl.entered.wait(), 10.0)
+            seen.append(_logged_with_traceback(caplog))
+        finally:
+            crl.release.set()
+
+    async with _recording_close(eng, monkeypatch, ran):
+        with caplog.at_level(logging.ERROR, logger=engine_module.__name__):
+            observer = asyncio.ensure_future(observe())
+            try:
+                with pytest.raises(RuntimeError, match="before the CRL"):
+                    await eng.stop()
+            finally:
+                crl.release.set()
+                await observer
+    assert seen == [["backup runner"]], "not logged while the CRL stop ran"
+    assert ran == ["backup", "crl", "store close"]
 
 
 async def test_a_held_error_survives_the_stop_coroutine_being_closed(
