@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""``measure-store-access.ps1`` takes over nothing it did not make, and its probe stays on loopback.
+
+NOTHING HERE RUNS THE SCRIPT: it installs a service and must run elevated, which only the hosted
+windows-service-smoke leg does. The PowerShell cases lift the functions and assignments they need
+out of the script's AST and call them with stand-ins for the SCM and the uninstaller; the probe
+cases extract the embedded Python probe and run it against loopback servers started here.
+
+What is pinned, by row:
+
+- BACKLOG #7216. The preflight refuses a registered service, one only marked for deletion (and does
+  not call it registered), an existing -DataDir or settings folder, and a volume-root -DataDir. It
+  runs before any top-level statement that deletes or writes, and no statement deletes -DataDir.
+  The cleanup uninstalls only a registration this run's install made, waits out a removal that is
+  still finishing, and reds the run on one still there at its deadline.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests._spawn_lock import run_single
+
+_ROOT = Path(__file__).resolve().parent.parent
+_SCRIPT = _ROOT / "scripts" / "service" / "measure-store-access.ps1"
+_HOSTS = ("pwsh", "powershell")
+
+
+def _psq(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _run(host: str, tmp_path: Path, script: str) -> dict[str, Any]:
+    if shutil.which(host) is None:
+        pytest.skip(f"SKIP (nothing run): {host} not on PATH")
+    f = tmp_path / f"measure-{uuid.uuid4().hex}.ps1"
+    # With a BOM, which Windows PowerShell 5.1 needs to read a non-ASCII path as UTF-8.
+    f.write_text(script, encoding="utf-8-sig")
+    policy = ["-ExecutionPolicy", "Bypass"] if host == "powershell" else []
+    proc = run_single(
+        [host, "-NoProfile", "-NonInteractive", *policy, "-File", str(f)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"harness failed: {proc.stdout}\n{proc.stderr}"
+    result: dict[str, Any] = json.loads(proc.stdout.strip().splitlines()[-1])
+    return result
+
+
+def _lift(functions: list[str]) -> str:
+    """PowerShell that parses the script and dot-sources the named functions out of its AST."""
+    names = ", ".join(_psq(f) for f in functions)
+    return f"""
+$ErrorActionPreference = 'Stop'
+$errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({_psq(str(_SCRIPT))}, [ref]$null, [ref]$errs)
+if (@($errs).Count) {{ throw "the script does not parse: $($errs[0])" }}
+foreach ($name in @({names})) {{
+  $def = $ast.Find({{ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+      $args[0].Name -eq $name }}, $true)
+  if (-not $def) {{ throw "missing function $name" }}
+  . ([scriptblock]::Create($def.Extent.Text))
+}}
+$ServiceName = 'MefW0Test'
+$Order = 'ProvisionFirst'
+"""
+
+
+# --- BACKLOG #7216: the preflight -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_the_preflight_refuses_what_the_run_would_take_over(host: str, tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    settings = tmp_path / "data-settings"
+    script = (
+        _lift(["Get-PreflightRefusal"])
+        + f"""
+$data = {_psq(str(data))}
+$settings = {_psq(str(settings))}
+$res = [ordered]@{{}}
+$res['clean'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'absent'
+$res['registered'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'registered'
+$res['marked'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'marked for deletion'
+$root = [System.IO.Path]::GetPathRoot((Get-Location -PSProvider FileSystem).ProviderPath)
+$res['root'] = Get-PreflightRefusal -Path $root -SettingsPath ($settings + '-unused') -Registration 'absent'
+New-Item -ItemType Directory -Path $data | Out-Null
+Set-Content -LiteralPath (Join-Path $data 'keep.txt') -Value 'keep'
+$res['data'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'absent'
+$res['data_kept'] = Test-Path -LiteralPath (Join-Path $data 'keep.txt')
+Remove-Item -LiteralPath $data -Recurse -Force
+New-Item -ItemType Directory -Path $settings | Out-Null
+$res['settings'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'absent'
+$res | ConvertTo-Json -Compress
+"""
+    )
+    res = _run(host, tmp_path, script)
+    assert res["clean"] == ""
+    registered = str(res["registered"])
+    assert "already registered" in registered and "MefW0Test" in registered
+    assert "uninstall-service.ps1" in registered and "-ServiceName" in registered
+    # A registration only marked for deletion is not a live service, and the text must not say so.
+    marked = str(res["marked"])
+    assert "marked for deletion" in marked
+    assert "registered" not in marked and "running" not in marked
+    assert "volume root" in str(res["root"])
+    assert "already exists" in str(res["data"]) and str(data) in str(res["data"])
+    assert res["data_kept"] is True
+    assert "settings folder" in str(res["settings"]) and str(settings) in str(res["settings"])
+
+
+@pytest.mark.parametrize("host", ["pwsh"])
+def test_the_preflight_runs_before_anything_is_deleted_or_written(
+    host: str, tmp_path: Path
+) -> None:
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({_psq(str(_SCRIPT))}, [ref]$null, [ref]$null)
+$top = @($ast.EndBlock.Statements | Where-Object {{
+    $_ -isnot [System.Management.Automation.Language.FunctionDefinitionAst] }})
+$writers = 'Remove-Item', 'New-Item', 'Set-Content', 'Move-Item', 'Copy-Item'
+$res = [ordered]@{{ statements = $top.Count; preflight = -1; first_writer = -1; datadir_removals = @() }}
+# The control: the line this row removed is one the search below finds.
+$res.control = 'Remove-Item -LiteralPath $DataDir -Recurse -Force' -match '\\$DataDir\\b'
+for ($i = 0; $i -lt $top.Count; $i++) {{
+  $text = $top[$i].Extent.Text
+  if ($res.preflight -lt 0 -and $text -match 'Get-PreflightRefusal') {{ $res.preflight = $i }}
+  $cmds = @($top[$i].FindAll({{ $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true))
+  $hit = @($cmds | Where-Object {{ $writers -contains $_.GetCommandName() }}).Count -gt 0
+  if ($res.first_writer -lt 0 -and ($hit -or $text -match 'WriteAllText|install-service')) {{ $res.first_writer = $i }}
+}}
+$res.datadir_removals = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true) |
+  Where-Object {{ $_.GetCommandName() -eq 'Remove-Item' -and $_.Extent.Text -match '\\$DataDir\\b' }} |
+  ForEach-Object {{ $_.Extent.Text }})
+$res | ConvertTo-Json -Compress
+"""
+    res = _run(host, tmp_path, script)
+    assert res["statements"] > 10, res
+    assert res["control"] is True, res
+    assert res["preflight"] >= 0, "the script no longer calls Get-PreflightRefusal"
+    assert res["first_writer"] > res["preflight"], res
+    assert res["datadir_removals"] in ([], None), res
+
+
+# --- BACKLOG #7216: the cleanup -------------------------------------------------------------------
+
+
+_CLEANUP_STUBS = """
+$script:failures = New-Object System.Collections.ArrayList
+$script:uninstalls = 0
+$script:reads = 0
+$script:after = @('absent')
+$script:throwOnUninstall = $false
+function Add-Failure([string]$Message) { [void]$script:failures.Add($Message) }
+function Format-Annotation([string]$Text) { return $Text }
+function Write-Host { }
+function Get-RegistrationState {
+  if ($script:uninstalls -eq 0) { return 'registered' }
+  $i = [Math]::Min($script:reads, $script:after.Count - 1)
+  $script:reads++
+  return $script:after[$i]
+}
+function Invoke-UninstallService {
+  $script:uninstalls++
+  if ($script:throwOnUninstall) { throw 'sc.exe delete failed (exit 1072)' }
+}
+function Invoke-Case([bool]$Attempted, [string[]]$After, [bool]$Throw, [int]$Seconds) {
+  $script:failures.Clear(); $script:uninstalls = 0; $script:reads = 0
+  $script:after = $After; $script:throwOnUninstall = $Throw
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  Remove-RunRegistration -InstallAttempted $Attempted -Seconds $Seconds
+  return [ordered]@{ uninstalls = $script:uninstalls; reads = $script:reads;
+    failures = @($script:failures); ms = $t.ElapsedMilliseconds }
+}
+"""
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_the_cleanup_removes_only_its_own_registration_and_reds_one_left_behind(
+    host: str, tmp_path: Path
+) -> None:
+    script = (
+        _lift(["Wait-RegistrationGone", "Remove-RunRegistration"])
+        + _CLEANUP_STUBS
+        + """
+$res = [ordered]@{}
+# A run that stopped before its install found a registration: it is not this run's to remove.
+$res['not_attempted'] = Invoke-Case $false @('absent') $false 2
+$res['gone'] = Invoke-Case $true @('absent') $false 2
+# A removal still finishing: marked for deletion on three reads, then gone. Not a red.
+$res['grace'] = Invoke-Case $true @('marked for deletion', 'marked for deletion', 'marked for deletion', 'absent') $false 10
+# Still marked for deletion at the deadline: a red in THIS run, naming the state as it is.
+$res['pending'] = Invoke-Case $true @('marked for deletion') $false 1
+# The uninstall failed and the service stayed registered.
+$res['failed'] = Invoke-Case $true @('registered') $true 1
+$res | ConvertTo-Json -Compress -Depth 4
+"""
+    )
+    case: dict[str, Any] = _run(host, tmp_path, script)
+    assert len(case) == 5, case
+    assert case["not_attempted"]["uninstalls"] == 0
+    assert case["not_attempted"]["failures"] in ([], None)
+    assert case["gone"]["uninstalls"] == 1
+    assert case["gone"]["failures"] in ([], None)
+    assert case["grace"]["uninstalls"] == 1
+    assert case["grace"]["reads"] == 4, case["grace"]
+    assert case["grace"]["failures"] in ([], None)
+    pending = [str(f) for f in case["pending"]["failures"] or []]
+    assert len(pending) == 1, case["pending"]
+    assert "still marked for deletion" in pending[0] and "MefW0Test" in pending[0]
+    assert "registered" not in pending[0]
+    # The poll waited out its deadline rather than reading once.
+    assert case["pending"]["ms"] >= 900, case["pending"]
+    failed = [str(f) for f in case["failed"]["failures"] or []]
+    assert len(failed) == 1 and "still registered" in failed[0], case["failed"]

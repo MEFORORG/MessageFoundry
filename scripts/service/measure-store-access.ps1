@@ -76,11 +76,35 @@
     Run elevated on a disposable Windows host, as the windows-service-smoke CI job does. It
     installs and uninstalls the service and creates -DataDir from scratch.
 
+    IT REFUSES TO START, BEFORE IT DELETES OR WRITES ANYTHING, when the host already holds what it
+    would take over (BACKLOG #7216). At least these refuse, each naming its cause and remedy:
+      - a service named -ServiceName that is registered, or that Windows has marked for deletion
+        and not yet removed. This script would reconfigure the one and uninstall it at the end.
+      - -DataDir, or the settings folder beside it (-DataDir with -settings after it), already
+        existing. Nothing this script did not create in this run is deleted: remove a leftover of
+        an earlier run yourself, or pass a new -DataDir.
+      - a -DataDir that is a volume root, which has no folder beside it for the settings file.
+    The cleanup at the end uninstalls only a registration this run's install made. It then waits
+    for the registration to be gone, and one still there, registered or only marked for deletion,
+    reds THIS run, so the next run on the host is not the first to find it.
+
+    IT RE-OWNS AND LOCKS FOLDERS OUTSIDE -DataDir, and does not undo that. It runs
+    install-service.ps1 with -LockConfigDir and with -ProjectRoot set to this checkout, so the
+    installer re-owns and locks, to SYSTEM and Administrators plus read for the service account, at
+    least the config folder this script writes under the temp directory, the settings folder beside
+    -DataDir, and this checkout's environments folder. The installer also makes a secrets folder
+    beside -DataDir (-DataDir with -secrets after it).
+
 .PARAMETER Order
     ProvisionFirst, StartFirst or StartFirstEndToEnd.
 
 .PARAMETER DataDir
-    A data directory this script owns for the run. It is DELETED first if it exists.
+    A data directory this run creates and owns. It must not exist, and must not be a volume root;
+    see the refusals above.
+
+.PARAMETER ServiceName
+    The service to install, measure and uninstall. No service of that name may be registered, or
+    marked for deletion, when the run starts.
 
 .EXAMPLE
     .\measure-store-access.ps1 -Order ProvisionFirst -DataDir C:\ProgramData\MessageFoundry-w0-provision-first
@@ -113,6 +137,11 @@ $Operator = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $DbPath = Join-Path $DataDir "messagefoundry.db"
 $LogDir = Join-Path $DataDir "logs"
 $CertPath = Join-Path $DataDir "api-generated-cert.pem"
+# The folder the service settings file goes in, beside -DataDir. A volume-root -DataDir is refused
+# before this is used, since 'D:\' would give the drive-relative 'D:-settings'.
+$SettingsDir = "$($DataDir.TrimEnd('\'))-settings"
+# The SCM's key for each registered service, read by Get-RegistrationState.
+$ServicesKey = "HKLM:\SYSTEM\CurrentControlSet\Services"
 $Username = "w0admin"
 $Email = "w0-admin@example.invalid"
 # The ADR 0167 gate's own words (messagefoundry/api/app.py, _assert_security_notice_is_deliverable),
@@ -541,6 +570,109 @@ function Stop-TheService {
     }
 }
 
+function Get-RegistrationState {
+    <#
+      "absent", "marked for deletion" or "registered", for the service named exactly $ServiceName.
+      A registration Windows has only MARKED for deletion keeps its registry key, with DeleteFlag
+      set, until the last handle to it closes, and is not a live service: nothing here calls it one.
+      Get-Service -Name matches a display name too, so its answer is filtered to the exact name.
+    #>
+    $key = "$ServicesKey\$ServiceName"
+    if (Test-Path -LiteralPath $key) {
+        $flag = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).DeleteFlag
+        if ("$flag" -eq "1") { return "marked for deletion" }
+        return "registered"
+    }
+    $named = @(Get-Service -Name $ServiceName -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq $ServiceName })
+    if ($named.Count -gt 0) { return "registered" }
+    return "absent"
+}
+
+function Get-PreflightRefusal {
+    <#
+      Why this run must not start, or "" when it may (BACKLOG #7216). It is read before anything is
+      deleted or written, so a refusal leaves the host as it was. Each text names its cause and its
+      remedy. $Registration is Get-RegistrationState's answer, passed in so the order of the checks
+      does not depend on reading the SCM.
+    #>
+    param([string]$Path, [string]$SettingsPath, [string]$Registration)
+    $root = [System.IO.Path]::GetPathRoot($Path)
+    if ($root -and $Path.TrimEnd('\', '/') -eq $root.TrimEnd('\', '/')) {
+        return ("-DataDir '$Path' is a volume root. This script writes a settings folder beside " +
+            "-DataDir, and a volume root has none beside it. Pass a dedicated folder, such as " +
+            "C:\ProgramData\MessageFoundry-w0-provision-first.")
+    }
+    if ($Registration -eq "marked for deletion") {
+        return ("a service named '$ServiceName' is marked for deletion and not yet removed, so " +
+            "installing that name again would fail. Close whatever still holds it open (a " +
+            "services.msc window, for example) or restart the host, then run again; or pass " +
+            "another -ServiceName.")
+    }
+    if ($Registration -ne "absent") {
+        return ("a service named '$ServiceName' is already registered, and this run did not " +
+            "install it. This script would reconfigure that service and then uninstall it. If it " +
+            "is a leftover of an earlier run, remove it with scripts\service\uninstall-service.ps1; " +
+            "otherwise pass another -ServiceName.")
+    }
+    if (Test-Path -LiteralPath $Path) {
+        return ("-DataDir '$Path' already exists, and this run did not create it. This script " +
+            "deletes no data directory it did not create. If it is a leftover of an earlier run, " +
+            "delete it yourself; otherwise pass a new -DataDir.")
+    }
+    if (Test-Path -LiteralPath $SettingsPath) {
+        return ("the settings folder '$SettingsPath' beside -DataDir already exists, and this run " +
+            "did not create it. This script would write into it and the installer would re-own and " +
+            "lock it. If it is a leftover of an earlier run, delete it yourself; otherwise pass a " +
+            "new -DataDir.")
+    }
+    return ""
+}
+
+function Wait-RegistrationGone {
+    <#
+      Poll until the registration is absent, for at most $Seconds. Returns the last state read, so a
+      registration still marked for deletion at the deadline is reported as that, not as live.
+      sc.exe delete returns before Windows finishes the removal, so one read straight after it
+      would red a removal that was only still finishing.
+    #>
+    param([int]$Seconds = 30)
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        $state = Get-RegistrationState
+        if ($state -eq "absent" -or (Get-Date) -ge $deadline) { return $state }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function Invoke-UninstallService {
+    & (Join-Path $PSScriptRoot "uninstall-service.ps1") -ServiceName $ServiceName -DataDir $DataDir | Out-Host
+}
+
+function Remove-RunRegistration {
+    <#
+      The cleanup's uninstall (BACKLOG #7216). It removes only a registration this run's install
+      made: the preflight refused a run that found one, and $InstallAttempted is set only just
+      before install-service.ps1 runs, so a run that stopped before it removes nothing. After the
+      uninstall it waits for the registration to be gone, and reds THIS run when it is not, so a
+      removal Windows left pending is not first seen by the next run's preflight.
+    #>
+    param([bool]$InstallAttempted, [int]$Seconds = 30)
+    if (-not $InstallAttempted) { return }
+    if ((Get-RegistrationState) -eq "absent") { return }
+    try {
+        Invoke-UninstallService
+    } catch {
+        Write-Host "::warning title=ADR 0183 Wave 0 ($Order)::$(Format-Annotation "uninstall after the arm failed: $($_.Exception.Message)")"
+    }
+    $left = Wait-RegistrationGone -Seconds $Seconds
+    if ($left -ne "absent") {
+        Add-Failure ("the service '$ServiceName' this run installed is still $left $Seconds s after " +
+            "the uninstall, so the next run on this host would be refused on it. Remove it by hand, " +
+            "or restart the host if it is only marked for deletion.")
+    }
+}
+
 function Invoke-ChildProcess {
     <#
       Run one child to completion and return its exit code with its stdout and stderr text. The
@@ -733,6 +865,11 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "measure-store-access.ps1 installs a service and must run elevated."
 }
+# Before anything below deletes or writes (BACKLOG #7216).
+$preflight = Get-PreflightRefusal -Path $DataDir -SettingsPath $SettingsDir -Registration (Get-RegistrationState)
+if ($preflight) { throw "measure-store-access.ps1 refused to run and changed nothing: $preflight" }
+# Set just before install-service.ps1 runs. The cleanup uninstalls nothing while it is false.
+$InstallAttempted = $false
 if (-not $AppExe) { $AppExe = (Get-Command messagefoundry).Source }
 # $AppExe stays as passed for gen-key and the installer. protect-key gets the file Start-Process ran:
 # a bare name from PATH, never $PWD (measured on 5.1 and 7.6, as & does for gen-key), and a path
@@ -746,7 +883,6 @@ $Work = Join-Path $TempRoot "w0-store-access-$Order"
 $ConfigDir = Join-Path $TempRoot "w0-store-access-config"
 $Probe = Join-Path $Work "probe.py"
 
-if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
@@ -908,7 +1044,7 @@ try {
     # The service refuses to start with no --service-config (vault BACKLOG #2626 step 2). This arm
     # sets everything through the environment, so the file holds only a comment. It sits in a folder
     # of its own beside the data directory, which -LockConfigDir locks.
-    $ServiceConfig = Join-Path "$($DataDir.TrimEnd('\'))-settings" "messagefoundry.toml"
+    $ServiceConfig = Join-Path $SettingsDir "messagefoundry.toml"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ServiceConfig) | Out-Null
     [System.IO.File]::WriteAllText($ServiceConfig, "# ADR 0183 store-access arm: set through the service's environment.`n")
     # The installer refuses an editable or user-writable engine install (vault BACKLOG #2626), and
@@ -918,6 +1054,7 @@ try {
     # service ran from the checkout.
     $installArgs = @{}
     if ($PSBoundParameters.ContainsKey('AppExe')) { $installArgs['AppExe'] = $AppExe }
+    $InstallAttempted = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
         -NssmDir $NssmDir -Config $ConfigDir -ServiceConfig $ServiceConfig -ProjectRoot $RepoRoot `
         -DataDir $DataDir -Port $Port -LogLevel INFO -Environment prod -LockConfigDir
@@ -1152,11 +1289,11 @@ try {
     Show-LogTail
 } finally {
     try {
-        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-            & (Join-Path $PSScriptRoot "uninstall-service.ps1") -ServiceName $ServiceName -DataDir $DataDir
-        }
+        Remove-RunRegistration -InstallAttempted $InstallAttempted
     } catch {
-        Write-Host "::warning title=ADR 0183 Wave 0 ($Order)::$(Format-Annotation "uninstall after the arm failed, so the next arm may find this registration: $($_.Exception.Message)")"
+        Add-Failure ("the cleanup could not confirm that the service '$ServiceName' this run " +
+            "installed is gone, so the next run on this host may be refused on it: " +
+            "$($_.Exception.Message)")
     }
     Remove-Item -LiteralPath $Probe -Force -ErrorAction SilentlyContinue
 }
