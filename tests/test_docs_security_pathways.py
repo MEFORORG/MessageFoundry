@@ -576,7 +576,8 @@ def _directory_branches_only_add_refusals(tree: ast.AST) -> list[str]:
     but its answer is held in a local, so the count cannot tell a branch that adds a refusal from
     one that skips a check. So every read of that local must be the bare test of an ``if`` with no
     ``else``. Each such branch must ask the lock, the lapse and ``totp_enabled`` itself, as the
-    local path does, must not reach the lockout feed, and may leave early only by a ``return``,
+    local path does, never as a bare statement that throws the lock's or the lapse's answer away,
+    must not reach the lockout feed, and may leave early only by a ``return``,
     with at most one ``break``, as its last statement. This reads the shape only; what each check
     answers is pinned in ``tests/test_mfa_directory_recheck.py``, and at least a ``return`` that
     hands back a success inside such a branch would pass it."""
@@ -618,6 +619,16 @@ def _directory_branches_only_add_refusals(tree: ast.AST) -> list[str]:
         for asked in ("_mfa_lock_refused", "_mfa_lapsed", "totp_enabled"):
             if asked not in attrs:
                 problems.append(f"{where} no longer asks {asked}")
+        for stmt in ast.walk(inner):
+            # A check asked as a bare statement throws its answer away (review round-b3ad61bb5c).
+            call = stmt.value if isinstance(stmt, ast.Expr) else None
+            call = call.value if isinstance(call, ast.Await) else call
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr in ("_mfa_lock_refused", "_mfa_lapsed")
+            ):
+                problems.append(f"{where} discards the answer of {call.func.attr}")
         if "_register_failure" in attrs:
             problems.append(f"{where} reaches the lockout feed")
         jumps = [n for n in ast.walk(inner) if isinstance(n, ast.Break | ast.Continue)]
@@ -628,60 +639,69 @@ def _directory_branches_only_add_refusals(tree: ast.AST) -> list[str]:
 
 def test_the_directory_branch_guard_tells_an_exemption_from_an_added_refusal() -> None:
     """BACKLOG #8242 item 5: :func:`_directory_branches_only_add_refusals` passes the shape
-    ``verify_mfa`` has, and reds the exempting shapes it is there to catch. RED when: any of the
-    exempting snippets reads as clean, or the refusing one does not."""
+    ``verify_mfa`` has, and reds each exempting shape it is there to catch, for that shape's own
+    reason. RED when: an exempting snippet reads as clean or reds only for another reason, or the
+    refusing one does not read as clean."""
 
     def problems(body: str) -> list[str]:
         return _directory_branches_only_add_refusals(ast.parse(textwrap.dedent(body)))
 
-    refusing = """
-        directory = _is_directory_account(user)
+    asks = (
+        "if await self._mfa_lock_refused(u) or u.totp_enabled and await self._mfa_lapsed(u):"
+        " return r"
+    )
+    refusing = f"""
+        directory = _is_directory_account(u)
         for _ in range(2):
             if directory:
-                if await self._mfa_lock_refused(user):
-                    return refused
-                if user.totp_enabled and await self._mfa_lapsed(user):
-                    return lost
+                {asks}
                 break
-        await self._register_failure(user)
+        await self._register_failure(u)
         """
     assert problems(refusing) == []
     exempting = {
-        "skips the checks": """
-            directory = _is_directory_account(user)
+        "no longer asks _mfa_lock_refused": """
+            directory = _is_directory_account(u)
             for _ in range(2):
                 if directory:
                     break
-                await self._mfa_lock_refused(user)
             """,
-        "an early break": """
-            directory = _is_directory_account(user)
+        "before its last statement": f"""
+            directory = _is_directory_account(u)
             for _ in range(2):
                 if directory:
                     break
-                    await self._mfa_lock_refused(user); await self._mfa_lapsed(user); user.totp_enabled
+                    {asks}
             """,
-        "a negated test": """
-            directory = _is_directory_account(user)
+        "outside a bare": """
+            directory = _is_directory_account(u)
             if not directory:
-                await self._register_failure(user)
+                await self._register_failure(u)
             """,
-        "an else": """
-            directory = _is_directory_account(user)
+        "has an else": f"""
+            directory = _is_directory_account(u)
             if directory:
-                await self._mfa_lock_refused(user); await self._mfa_lapsed(user); user.totp_enabled
+                {asks}
             else:
                 pass
             """,
-        "the feed inside": """
-            directory = _is_directory_account(user)
+        "reaches the lockout feed": f"""
+            directory = _is_directory_account(u)
             if directory:
-                await self._mfa_lock_refused(user); await self._mfa_lapsed(user); user.totp_enabled
-                await self._register_failure(user)
+                {asks}
+                await self._register_failure(u)
+            """,
+        "discards the answer of _mfa_lock_refused": """
+            directory = _is_directory_account(u)
+            if directory:
+                await self._mfa_lock_refused(u)
+                if u.totp_enabled and await self._mfa_lapsed(u):
+                    return r
             """,
     }
-    for label, body in exempting.items():
-        assert problems(body), f"the guard missed an exempting shape: {label}"
+    for reason, body in exempting.items():
+        found = problems(body)
+        assert any(reason in p for p in found), f"the guard missed {reason!r}: {found}"
 
 
 def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> None:

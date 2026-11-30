@@ -1159,6 +1159,39 @@ async def test_an_account_disabled_during_the_passkey_factor_write_ends_the_sess
         await store.close()
 
 
+@requires_webauthn
+async def test_a_refused_revoke_on_the_passkey_account_change_is_tried_again_and_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The passkey leg's revoke on a changed account is tried once more, as the code leg's is, and
+    the row records that neither landed; the ceremony still answers ``session_lost``. RED when:
+    one attempt only, or the refusal reads as landed."""
+    store, service = await _service()
+    try:
+        soft, token, user_id = await _passkey_session(service)
+        attempts: list[str] = []
+
+        async def refused(token_hash: str, **_kwargs: Any) -> None:
+            attempts.append(token_hash)
+            raise OSError("synthetic connection reset")
+
+        async def disabled_elsewhere() -> None:
+            await store.set_user_disabled(user_id, disabled=True)
+            monkeypatch.setattr(store, "revoke_session", refused)
+
+        _during_the_factor_write(monkeypatch, store, disabled_elsewhere)
+        ok, after = await _assert_passkey(service, token, soft)
+        assert not ok and after == token
+        assert attempts == [hash_token(token)] * 2
+        rows = await store.list_audit(action="auth.session_rotation_failed")
+        assert [json.loads(str(r["detail"])) for r in rows] == [
+            {"ceremony": "webauthn_assert", "reason": "account_changed", "revokes_landed": False}
+        ]
+        assert await store.list_audit(action="auth.webauthn_verified") == []
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize(
     "exc",
     [KeyError("synthetic code defect"), asyncio.CancelledError()],
