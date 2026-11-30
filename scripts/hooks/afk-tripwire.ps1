@@ -61,12 +61,14 @@
     first search found. A timeout can still stop either search. Stopping the first loses what it
     would have found, as it always did. Stopping the second loses what the newer rule would have
     found, on a command where the older readings had found nothing to record. Stopping either also
-    loses what the dispatcher writes only after its last guard: a kept ask or allow, other guards'
-    contexts, and the failure notice or exit code for a guard that failed open.
+    loses what the dispatcher writes only after its last guard: at least a kept ask or allow, other
+    guards' contexts, and the failure notice or exit code for a guard that failed open.
 
     WHAT IT DOES NOT SEE (SAIDS section 9: a rule is not a control until something enforces it).
     A script file that runs one of these acts, an alias or variable that spells the command, git
     plumbing that deletes or moves a ref (`update-ref -d`, `branch -D`), and every non-shell tool.
+    Nor the acts IT SEARCHES ONCE OR TWICE says may be left out, nor one only the second search
+    would find where a nested body gains a `'` the command lacks, from a replaced here-string.
     Nor config that does an act without a flag, at least: a `-c` key that runs a command
     (`core.pager`, `core.editor`, `sequence.editor`, `core.sshCommand`, `core.fsmonitor`,
     `diff.external`, `credential.helper`, `gpg.program`) or moves the work tree (`core.worktree`);
@@ -106,8 +108,8 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [sw
       same quote. 'bash' honours a backslash: outside quotes, before `"`, `\`, `$` or a backtick
       inside double quotes, and anywhere inside $'...'. 'pwsh' honours a backtick, outside quotes and
       inside double quotes, and a doubled quote inside either kind. Find-Tripwires reads the text
-      literally and in its shell's dialect, and keeps every hit: a reading that took an escaped quote
-      for a close read the command after it as quoted text.
+      literally and in its shell's dialect, and keeps every hit in that search: a reading that took an
+      escaped quote for a close read the command after it as quoted text.
 
       In 'bash', $'...' opens only after a `$` bash reads as one. An escaped `\$` opens nothing, nor
       does the second `$` of `$$`; a `$` followed by a line join still opens it. -EveryDollar keeps
@@ -356,9 +358,9 @@ function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '
     $skip = @('sudo', 'command', 'exec', 'time', 'nohup', 'env', 'do', 'then', 'else', 'if', 'while', 'until', '!', '.', 'elif')
     # The literal reading, as before, and the reading of the shell that runs the text: $Shell is the
     # tool's (Bash or PowerShell) or the one a `-c` names; unknown reads both. An act any reading
-    # sees is recorded. Reading the other shell's escapes too would shift every later span in text
-    # that merely holds its escape character (a path ending `\` under PowerShell) and record acts
-    # that are only mentioned. A reading whose escape character the text lacks would only repeat the
+    # in this search sees is kept. Reading the other shell's escapes too would shift every later span
+    # in text that merely holds its escape character (a path ending `\` under PowerShell) and record
+    # acts that are only mentioned. A reading whose escape character the text lacks would only repeat the
     # literal one, so it is skipped. Either character counts for either shell, because the literal
     # reading joins a line ending in either, and each shell joins only on its own. A doubled quote
     # alone changes content, never where spans end.
