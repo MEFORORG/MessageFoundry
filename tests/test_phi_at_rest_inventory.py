@@ -879,6 +879,8 @@ _MFBAK_CODEC_FUNCS = frozenset(
         "_verify_archive_blocking",
         "_verify_in_staging",
         "_restore_blocking",
+        # keep-N's head read on a config-only pass (BACKLOG #6606); PHI.md section 3 states it.
+        "_archive_holds_store",
     }
 )
 #: ``dr_backup`` functions that read the EXTRACTED snapshot's own store cells during a full
@@ -1091,6 +1093,9 @@ def _verify_in_staging(staging, match_key):
 
 def _restore_blocking(keys):
     decrypt_stream(src, dst, keys[0])
+
+def _archive_holds_store(path, keys):
+    decrypt_stream(src, sink, keys[0])
 
 def _full_open_check(snap, settings):
     return open_store(settings)

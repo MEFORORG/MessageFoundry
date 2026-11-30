@@ -206,12 +206,13 @@ async def _archive(tmp_path: Path, *, config_only: bool) -> tuple[Path, str]:
     (vault BACKLOG #5220)."""
     key = generate_key()
     data_dir = tmp_path / "source"
-    store = await _keyed_store(data_dir, key)
     config_dir: Path | None = None
     if config_only:
         config_dir = tmp_path / "source_config"
         config_dir.mkdir()
         (config_dir / "feed.py").write_text("# synthetic router\n")
+    # Opened last, right before the `try`, so a setup step that fails cannot leave it open.
+    store = await _keyed_store(data_dir, key)
     try:
         result = await _runner(
             store, data_dir, tmp_path / "archives", key, config_dir=config_dir
@@ -318,6 +319,60 @@ async def test_a_server_db_verify_passes_against_a_read_only_archive_directory(
     # The seam refuses creates; this also catches a delete or rename on the share.
     assert _everything_under(archive_dir) == before
     assert _everything_under(iso) == []
+
+
+def _reseal_without_config_files(archive: Path, key_b64: str, *, keep_dir_entry: bool) -> Path:
+    """The config-only ``archive`` resealed under the same key with every ``config/`` member
+    dropped, so only its manifest is left, and with ``keep_dir_entry`` a bare ``config/``
+    directory member ahead of it. The engine refuses to write such an archive since vault BACKLOG
+    #5220, so an older engine, or a change after the write, is the only source of one."""
+    from messagefoundry.store.backup_codec import decrypt_stream, encrypt_stream
+
+    raw = dr_backup._decode_store_key(key_b64)
+    plain = io.BytesIO()
+    with archive.open("rb") as src:
+        decrypt_stream(src, plain, raw)
+    plain.seek(0)
+    rebuilt = io.BytesIO()
+    with (
+        tarfile.open(fileobj=plain, mode="r:") as old,
+        tarfile.open(fileobj=rebuilt, mode="w") as new,
+    ):
+        if keep_dir_entry:
+            info = tarfile.TarInfo("config/")
+            info.type = tarfile.DIRTYPE
+            new.addfile(info)
+        for member in old:
+            if member.name.startswith("config/"):
+                continue
+            new.addfile(member, old.extractfile(member))
+        assert "manifest.json" in new.getnames()
+    rebuilt.seek(0)
+    resealed = archive.with_name("resealed-" + archive.name)
+    with resealed.open("wb") as dst:
+        encrypt_stream(rebuilt, dst, raw)
+    return resealed
+
+
+@pytest.mark.parametrize("keep_dir_entry", [False, True], ids=["manifest only", "bare config dir"])
+async def test_a_config_only_verify_fails_an_archive_with_no_config_file(
+    tmp_path, monkeypatch, keep_dir_entry
+) -> None:
+    """The config-only verify claimed to prove the archive carries its config and did not check,
+    so an archive with a manifest and no config file passed (BACKLOG #6606). It now fails, naming
+    why and what to do. The control is the archive it was resealed from, which passes."""
+    archive, key = await _archive(tmp_path, config_only=True)
+    _isolate_os_temp(tmp_path, monkeypatch)
+    settings = _server_db_settings(key)
+    control = await run_restore_verify(str(archive), store_settings=settings)
+    assert control.status == "PASS", control.reason
+
+    resealed = _reseal_without_config_files(archive, key, keep_dir_entry=keep_dir_entry)
+    res = await run_restore_verify(str(resealed), store_settings=settings)
+
+    assert res.status == "FAIL"
+    assert res.reason == dr_backup.CONFIG_ONLY_ARCHIVE_HAS_NO_CONFIG
+    assert "nothing to restore" in res.reason and "take a new backup" in res.reason
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "server-db"])

@@ -406,9 +406,9 @@ async def test_keep_n_does_not_reserve_a_slot_for_an_archive_that_is_not_there(
     )
     real_prune = runner._prune_keep_n
 
-    def prune_with_the_published_archive_gone(dest_dir, inst, *, just_written):
+    def prune_with_the_published_archive_gone(dest_dir, inst, *, just_written, holds_store=None):
         Path(just_written).unlink(missing_ok=True)
-        return real_prune(dest_dir, inst, just_written=just_written)
+        return real_prune(dest_dir, inst, just_written=just_written, holds_store=holds_store)
 
     runner._prune_keep_n = prune_with_the_published_archive_gone  # type: ignore[method-assign]
     result = await runner.run_once(now=1000.0)
@@ -1002,6 +1002,18 @@ async def test_a_config_only_pass_whose_walk_adds_nothing_is_refused(
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith("mefor-backup-")] == []
 
 
+async def test_a_config_only_pass_whose_config_dir_cannot_be_listed_is_refused(
+    tmp_path, key_b64
+) -> None:
+    """The second of the three places a config-only pass with nothing to archive is refused: the
+    config dir's own listing fails, here because it is gone. Nothing is published or pruned."""
+    gone = tmp_path / "config"
+    dest, prior, outcome = await _prior_then_config_only(tmp_path, key_b64, config_dir=gone)
+    assert isinstance(outcome, BackupError) and outcome.kind == "snapshot"
+    assert "could not be read (FileNotFoundError); nothing to archive" in str(outcome)
+    assert sorted(p.name for p in dest.iterdir()) == [prior.name]
+
+
 @pytest.mark.parametrize("case", ["include_config off", "no config dir"])
 async def test_a_config_only_pass_with_nothing_to_bundle_is_refused(
     tmp_path, key_b64, case
@@ -1024,18 +1036,191 @@ async def test_a_config_only_pass_with_nothing_to_bundle_is_refused(
     assert sorted(p.name for p in dest.iterdir()) == [prior.name]
 
 
-async def test_a_config_only_pass_with_one_config_file_still_publishes(tmp_path, key_b64) -> None:
-    """The control: one regular file is enough to publish. Keep-N then prunes the prior as it does
-    after any published archive; whether a config-only archive should take a full archive's slot
-    is not this row's question."""
+async def test_a_config_only_pass_with_one_config_file_still_publishes(
+    tmp_path, key_b64, caplog
+) -> None:
+    """The control: one regular file is enough to publish. At ``retention_keep = 1`` the prior
+    full archive is the only one holding a store, so keep-N keeps it beside the new config-only
+    archive rather than leave nothing the store restores from (BACKLOG #6606). Before that, this
+    pass pruned it."""
     cfg = tmp_path / "config"
     cfg.mkdir()
     (cfg / "feed.py").write_text("# router")
-    dest, prior, outcome = await _prior_then_config_only(tmp_path, key_b64, config_dir=cfg)
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.dr_backup"):
+        dest, prior, outcome = await _prior_then_config_only(tmp_path, key_b64, config_dir=cfg)
     assert isinstance(outcome, BackupResult)
-    assert outcome.config_only and outcome.pruned == 1
-    assert sorted(p.name for p in dest.iterdir()) == [Path(outcome.archive_path).name]
-    assert not prior.exists()
+    assert outcome.config_only and outcome.pruned == 0
+    assert sorted(p.name for p in dest.iterdir()) == sorted(
+        [prior.name, Path(outcome.archive_path).name]
+    )
+    assert any(
+        prior.name in r.getMessage() and "beyond retention_keep=1" in r.getMessage()
+        for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]
+
+
+async def _full_then_config_only_passes(
+    tmp_path: Path,
+    key_b64: str | None,
+    *,
+    keep: int,
+    config_only_passes: int,
+    then_full: bool = False,
+    **over: object,
+) -> tuple[Path, Path, list[Path], Path | None]:
+    """One full archive, then ``config_only_passes`` config-only ones, at ``retention_keep = keep``,
+    and with ``then_full`` one more full pass. Returns the destination, the first full archive,
+    the config-only archives oldest first, and the last full archive."""
+    dest = tmp_path / "backups"
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "feed.py").write_text("# router")
+    store = await _store_with_rows(tmp_path / "msg.db", key_b64)
+    ss = _store_settings(tmp_path / "msg.db", key_b64)
+    runner = BackupRunner(
+        store,
+        _settings(dest, key_b64, retention_keep=keep, **over),
+        store_settings=ss,
+        config_dir=cfg,
+    )
+    try:
+        full = await runner.run_once(now=1000.0)
+        assert full is not None and not full.config_only
+        config_only: list[Path] = []
+        for i in range(config_only_passes):
+            result = await runner.run_once(now=2000.0 + i, force_config_only=True)
+            assert result is not None and result.config_only
+            config_only.append(Path(result.archive_path))
+        last: Path | None = None
+        if then_full:
+            again = await runner.run_once(now=3000.0)
+            assert again is not None and not again.config_only
+            last = Path(again.archive_path)
+    finally:
+        await store.close()
+    return dest, Path(full.archive_path), config_only, last
+
+
+@pytest.mark.parametrize("keep", [1, 2, 3])
+async def test_config_only_passes_never_prune_the_newest_full_archive(
+    tmp_path, key_b64, keep
+) -> None:
+    """``retention_keep`` config-only passes in a row, plus one, used to prune every full archive,
+    since each counted the same against keep-N (BACKLOG #6606). The full archive now stays, and
+    the destination holds at most one archive past ``retention_keep``: the newest config-only
+    ones fill the rest."""
+    dest, full, config_only, _ = await _full_then_config_only_passes(
+        tmp_path, key_b64, keep=keep, config_only_passes=keep + 2
+    )
+    remaining = sorted(p.name for p in dest.iterdir())
+    assert full.name in remaining, "a config-only pass pruned the only archive holding a store"
+    assert remaining == sorted([full.name, *(p.name for p in config_only[-keep:])])
+
+
+async def test_config_only_passes_keep_a_plaintext_full_archive(tmp_path) -> None:
+    """The same on a no-key box under ``allow_unencrypted``: a ``.mfbak.plain`` head is read as it
+    is, with no key."""
+    dest, full, config_only, _ = await _full_then_config_only_passes(
+        tmp_path, None, keep=1, config_only_passes=2, allow_unencrypted=True
+    )
+    from messagefoundry.pipeline.dr_backup import _archive_holds_store
+
+    assert full.name.endswith(".mfbak.plain")
+    assert sorted(p.name for p in dest.iterdir()) == sorted([full.name, config_only[-1].name])
+    assert _archive_holds_store(full, keys=[]) is True
+    assert _archive_holds_store(config_only[-1], keys=[]) is False
+
+
+async def test_archive_holds_store_reads_the_first_member_under_the_archive_key(
+    tmp_path, key_b64
+) -> None:
+    """True for a full archive, False for a config-only one, and None, may hold a store, when the
+    head cannot be read: no key in the keyring matches, or the file is not an archive."""
+    from messagefoundry.pipeline.dr_backup import _archive_holds_store, _decode_store_key
+
+    dest, full, config_only, _ = await _full_then_config_only_passes(
+        tmp_path, key_b64, keep=0, config_only_passes=1
+    )
+    key = _decode_store_key(key_b64)
+    other = _decode_store_key(generate_key())
+    assert _archive_holds_store(full, keys=[other, key]) is True
+    assert _archive_holds_store(config_only[0], keys=[key]) is False
+    assert _archive_holds_store(full, keys=[other]) is None
+    junk = dest / "junk.mfbak"
+    junk.write_bytes(b"not an archive")
+    assert _archive_holds_store(junk, keys=[key]) is None
+    assert _archive_holds_store(dest / "gone.mfbak", keys=[key]) is None
+
+
+async def test_the_spared_full_archive_is_pruned_by_the_next_full_pass(tmp_path, key_b64) -> None:
+    """The bound: the archive keep-N spared is pruned as usual once a newer full archive is kept,
+    so the destination is back to ``retention_keep`` archives."""
+    dest, full, config_only, last = await _full_then_config_only_passes(
+        tmp_path, key_b64, keep=2, config_only_passes=3, then_full=True
+    )
+    assert last is not None
+    assert sorted(p.name for p in dest.iterdir()) == sorted([last.name, config_only[-1].name])
+    assert not full.exists()
+
+
+async def test_a_full_archive_under_a_retired_key_still_counts_as_holding_a_store(
+    tmp_path, key_b64
+) -> None:
+    """After a key rotation the old archives are sealed under a retired key. Keep-N reads their
+    heads under the keyring, so the full one is still known to hold a store when a newer kept
+    archive is a config-only one under that same retired key."""
+    dest = tmp_path / "backups"
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "feed.py").write_text("# router")
+    store = await _store_with_rows(tmp_path / "msg.db", key_b64)
+    new_key = generate_key()
+    rotated = StoreSettings(
+        path=str(tmp_path / "msg.db"), encryption_key=new_key, encryption_keys_retired=key_b64
+    )
+    try:
+        before = BackupRunner(
+            store,
+            _settings(dest, key_b64, retention_keep=2),
+            store_settings=_store_settings(tmp_path / "msg.db", key_b64),
+            config_dir=cfg,
+        )
+        full = await before.run_once(now=1000.0)
+        old_config_only = await before.run_once(now=2000.0, force_config_only=True)
+        assert full is not None and old_config_only is not None
+        after = BackupRunner(
+            store,
+            _settings(dest, new_key, retention_keep=2),
+            store_settings=rotated,
+            config_dir=cfg,
+        )
+        newest = await after.run_once(now=3000.0, force_config_only=True)
+        assert newest is not None and newest.key_id != full.key_id
+    finally:
+        await store.close()
+    assert sorted(p.name for p in dest.iterdir()) == sorted(
+        Path(r.archive_path).name for r in (full, old_config_only, newest)
+    )
+
+
+@pytest.mark.parametrize("damaged", ["newest kept", "none"])
+def test_store_archive_to_spare_reads_an_unreadable_head_as_one_that_may_hold_a_store(
+    damaged,
+) -> None:
+    """The choice itself: a doomed archive whose head cannot be read is spared when nothing kept
+    or doomed is known to hold a store, unless a kept head cannot be read either, and a known full
+    archive is preferred to it."""
+    from messagefoundry.pipeline.dr_backup import _store_archive_to_spare
+
+    kept, unread, full = Path("kept"), Path("unread"), Path("full")
+    kinds: dict[Path, bool | None] = {kept: None if damaged == "newest kept" else False}
+    kinds |= {unread: None, full: True}
+    assert _store_archive_to_spare([kept], [unread, full], kinds.__getitem__) == full
+    kinds[full] = False
+    expected = None if damaged == "newest kept" else unread
+    assert _store_archive_to_spare([kept], [unread, full], kinds.__getitem__) == expected
+    kinds[kept] = True
+    assert _store_archive_to_spare([kept], [unread, full], kinds.__getitem__) is None
 
 
 async def test_a_server_db_pass_whose_walk_adds_nothing_keeps_the_last_archive(
@@ -1067,6 +1252,9 @@ async def test_a_server_db_pass_whose_walk_adds_nothing_keeps_the_last_archive(
     finally:
         await store.close()
     assert sorted(p.name for p in dest.glob("mefor-backup-*")) == [Path(good.archive_path).name]
+    # Both runs staged under the destination; neither left a run directory there.
+    staging = dest / ".mefor-staging"
+    assert not staging.exists() or [p.name for p in staging.iterdir()] == []
 
 
 @pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
@@ -1084,26 +1272,43 @@ def test_include_config_off_on_a_server_db_store_is_refused_at_load(backend) -> 
         ServiceSettings.model_validate({"store": store, "backup": backup})
     ServiceSettings.model_validate({"store": store, "backup": {**backup, "include_config": True}})
     ServiceSettings.model_validate({"store": store, "backup": {**backup, "enabled": False}})
+    # With `config_only_on_server_db = false` no pass is config-only there; each is refused at run
+    # time instead (test_server_db_skip_when_config_only_disabled), so the load does not refuse it.
+    ServiceSettings.model_validate(
+        {"store": store, "backup": {**backup, "config_only_on_server_db": False}}
+    )
     # A SQLite store takes a full snapshot, so the same [backup] is not config-only there.
     ServiceSettings.model_validate({"backup": backup})
 
 
 @pytest.mark.parametrize("shape", ["empty", "symlink-only", "one-file"])
 async def test_a_full_pass_records_whether_its_walk_added_a_config_file(
-    tmp_path, key_b64, shape
+    tmp_path, key_b64, shape, caplog
 ) -> None:
     """``config_bundled`` used to say only that the walk was asked to run, so a full pass over a
     dir it added nothing from recorded true. The manifest, the result and the audit row now agree
-    on what the archive carries; the one-file dir is the control."""
+    on what the archive carries; the one-file dir is the control. Such a pass also logs one
+    WARNING naming the dir, as a config dir that cannot be read does (BACKLOG #6606)."""
     from messagefoundry.pipeline.dr_backup import CONFIG_WALK_ADDED_NOTHING
 
     cfg = _config_holding_only(tmp_path, shape)
     # A full pass still succeeds, which the helper asserts.
-    result, manifest, detail, _names = await _full_pass_record(tmp_path, key_b64, cfg)
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.dr_backup"):
+        result, manifest, detail, _names = await _full_pass_record(tmp_path, key_b64, cfg)
     expected = (True, None) if shape == "one-file" else (False, CONFIG_WALK_ADDED_NOTHING)
     assert (manifest["config_bundled"], manifest["config_bundle_error"]) == expected
     assert (result.config_bundled, result.config_bundle_error) == expected
     assert (detail["config_bundled"], detail["config_bundle_error"]) == expected
+    warned = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "added no regular file" in r.getMessage()
+    ]
+    if shape == "one-file":
+        assert warned == []
+    else:
+        (record,) = warned
+        assert str(cfg) in record.getMessage()
 
 
 # --- the archive records what its config walk passed over (vault BACKLOG #5233) ---

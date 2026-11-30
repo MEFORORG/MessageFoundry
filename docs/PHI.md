@@ -1208,7 +1208,11 @@ per tier which of those its code provides, and an operator carries the rest
     the seal**. It checks the extracted snapshot with
     `PRAGMA integrity_check` and a row count over a plain read-only `sqlite3` connection, decrypts no
     cell, and places the file. So a restore needs no store cipher at all, and under `vault_transit` it
-    makes no Transit call; a full restore-verify is the only one of the two that does.
+    makes no Transit call; a full restore-verify is the only one of the two that does. A config-only
+    backup pass also unseals the first frames of each archive at its destination, under a raw DEK
+    picked by `key_id` from the same `resolve_decrypt_keys`, and holds them in memory only, to tell
+    whether the archive's first member is the store snapshot before keep-N prunes; it decrypts no cell
+    and builds no store cipher (BACKLOG #6606).
     And `[backup].allow_unencrypted = true`
     writes a **CLEARTEXT `.mfbak.plain`** — a plaintext PHI-body archive on disk.
   - *File-connector spill dirs* — **plaintext on disk**; there is no cipher on that path, only
@@ -1264,7 +1268,9 @@ per tier which of those its code provides, and an operator carries the rest
   `UploadRetentionRunner` plus an opportunistic pass at save time, a pruned pair audited `upload.prune`
   with the gaps stated in [§2](#2-where-phi-lives--data-at-rest-inventory) (ASVS 5.2.4, #291); an operator `DELETE` is an additional removal path. **`.mfbak` archives** are bounded
   by **keep-N** (`[backup].retention_keep`, `0` = keep all): the `BackupRunner` prunes older archives at
-  the destination and nothing else expires them — there is no age window. **One archive is deliberately
+  the destination and nothing else expires them — there is no age window. A config-only pass can keep
+  one archive more than `retention_keep`, the newest that holds a store snapshot, until the next full
+  pass prunes it; the `retention_keep` row of [CONFIGURATION.md](CONFIGURATION.md) says when (BACKLOG #6606). **One archive is deliberately
   outside that bound:** a backup that fails its restore-verify keeps a `.failed` suffix instead of the
   canonical archive name, which is what stops it spending a retention slot and evicting a good copy — so the
   keep-N glob cannot match it either, **no engine path expires it**, and an operator clears it (ADR 0049,

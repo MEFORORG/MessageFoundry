@@ -285,6 +285,33 @@ def test_backup_error_maps_to_exit_1(tmp_path, key_b64, capsys, monkeypatch) -> 
     assert "backup failed (encrypt)" in out
 
 
+def test_backup_refuses_a_server_db_store_with_include_config_off(
+    tmp_path, capsys, monkeypatch
+) -> None:
+    """The load-time refusal of ``include_config = false`` on a server-DB store reaches the
+    ``backup`` command too, which turns ``enabled`` on for its own run, so it refuses with no
+    ``enabled`` in the file (vault BACKLOG #5220; BACKLOG #6606 item 6). Nothing connects: the
+    load refuses first, and no runner is built."""
+
+    def _no_run(*_a, **_k):
+        raise AssertionError("the backup ran past a refused settings load")
+
+    monkeypatch.setattr("messagefoundry.pipeline.dr_backup.BackupRunner.run_once", _no_run)
+    dest = _toml_str(str(tmp_path / "b"))
+    toml = tmp_path / "messagefoundry.toml"
+    toml.write_text(
+        '[store]\nbackend = "postgres"\nserver = "db.invalid"\ndatabase = "mf"\n'
+        f'username = "svc"\n\n[backup]\ndestination = "{dest}"\ninclude_config = false\n',
+        encoding="utf-8",
+    )
+    rc = main(["backup", "--config", _config_dir(tmp_path), "--service-config", str(toml)])
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert "[backup].include_config = false cannot be combined" in err
+    assert "Set [backup].include_config = true" in err
+    assert not (tmp_path / "b").exists()
+
+
 # --- (6) restore-verify: PASS / missing / KEY_MISMATCH / FAIL ----------------
 
 
