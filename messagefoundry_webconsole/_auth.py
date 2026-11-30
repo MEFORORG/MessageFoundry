@@ -1361,7 +1361,16 @@ def continues_after_reauth(action: UiWriteAction, token: str | None, next_path: 
         return True
     if not token:
         return False
-    return continuation_issued(token, next_path) or _flow_claim_held(hash_token(token), next_path)
+    return _issue_live_for(hash_token(token), next_path)
+
+
+def _issue_live_for(session_hash: str, next_path: str) -> bool:
+    """Whether the session ``session_hash`` holds a live issue for ``next_path`` that a new re-auth
+    could take: in the issued table, or held by a flow whose return is not in its callback. The one
+    rule :func:`continues_after_reauth` and :func:`flow_retry_continues` both read."""
+    return _ISSUED_CONTINUATIONS.issued_to(session_hash, next_path) or _flow_claim_held(
+        session_hash, next_path
+    )
 
 
 @dataclass
@@ -1431,6 +1440,11 @@ _FLOW_CLAIMS: OrderedDict[str, ContinuationClaim] = OrderedDict()
 #: :data:`_FLOW_CLAIMS` nor compares one session's hash against another's (the ASVS 11.2.4 reading
 #: :class:`messagefoundry.auth.webauthn.ChallengeCache.put` records for its probes holds here too).
 _FLOW_CLAIM_IDS: dict[str, dict[str, str]] = {}
+#: The session hash each held flow claim was taken for, by flow id, kept after the claim itself is
+#: dropped, so a refused return whose issue another re-auth took can still ask the session's table
+#: (:func:`flow_retry_continues`). Hashes only, bounded like :data:`_FLOW_CLAIMS`; a flow pushed
+#: out reads as no session, so its refusal page says nothing will run.
+_FLOW_SESSIONS: OrderedDict[str, str] = OrderedDict()
 
 
 def _drop_flow_claim(flow_id: str) -> ContinuationClaim | None:
@@ -1463,22 +1477,24 @@ def flow_retry_continues(flow_id: str, claim: ContinuationClaim | None, next_pat
     unlock page continues only while its issue is live, in the session's table or held by a flow,
     and a refused return can leave it lapsed or dropped. ``claim`` is what :func:`take_flow_claim`
     returned for the flow, or ``None`` before it ran; either names the session, which the callback
-    cannot read from its cookie. With no session to ask, the answer is no, so the page errs toward
-    saying nothing will run. A window-only unlock page always continues, and an auto-retry action
-    never does: the start leg spent its issue."""
-    action = lookup_ui_action(next_path)
-    if action is None or not action.unlock:
+    cannot read from its cookie; failing both, :data:`_FLOW_SESSIONS` does, as after another
+    re-auth took the flow's issue. With no session to ask, the answer is no, so the page errs toward
+    saying nothing will run. A window-only unlock page always continues, and a target that is not
+    an unlock page never does: an auto-retry action's issue was spent by the start leg. Whether a
+    target is an unlock page is :func:`is_unlock_action`'s answer, as on the callback's success
+    branch."""
+    if not is_unlock_action(next_path):
         return False
-    if not action.binds_unlock_grant:
+    action = lookup_ui_action(next_path)
+    if action is None or not action.continues_only_when_issued:
         return True
-    held = claim if claim is not None else _FLOW_CLAIMS.get(flow_id)
-    session_hash = held._session_hash if held is not None else None
+    session_hash = claim._session_hash if claim is not None else None
+    if session_hash is None:
+        held = _FLOW_CLAIMS.get(flow_id)
+        session_hash = held._session_hash if held is not None else _FLOW_SESSIONS.get(flow_id)
     if session_hash is None:
         return False
-    current = _ISSUED_CONTINUATIONS.current_hash(session_hash)
-    return _ISSUED_CONTINUATIONS.issued_to(current, next_path) or _flow_claim_held(
-        session_hash, next_path
-    )
+    return _issue_live_for(_ISSUED_CONTINUATIONS.current_hash(session_hash), next_path)
 
 
 def _take_flow_claim(session_hash: str, next_path: str) -> _Entry | None:
@@ -1503,6 +1519,10 @@ def hold_claim_for_flow(flow_id: str, claim: ContinuationClaim) -> None:
     _FLOW_CLAIM_IDS.setdefault(claim._session_hash, {})[claim._next_path] = flow_id
     while len(_FLOW_CLAIMS) > _REAUTH_CONTINUATION_SESSIONS_MAX:
         _drop_flow_claim(next(iter(_FLOW_CLAIMS)))
+    _FLOW_SESSIONS.pop(flow_id, None)
+    _FLOW_SESSIONS[flow_id] = claim._session_hash
+    while len(_FLOW_SESSIONS) > _REAUTH_CONTINUATION_SESSIONS_MAX:
+        _FLOW_SESSIONS.popitem(last=False)
 
 
 def take_flow_claim(flow_id: str, return_to: str) -> tuple[ContinuationClaim | None, bool]:

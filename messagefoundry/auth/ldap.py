@@ -1016,9 +1016,10 @@ def _points_at_configuration(operation: str, code: int | None) -> bool:
     A code in :data:`_CONFIGURATION_CODES` does on any operation. invalidCredentials (49) does on
     the service-account bind alone (vault BACKLOG #8161 item 1): the DN and password it refused
     are ``[auth].ad_bind_dn`` and its password, which recur on every attempt until an operator
-    fixes them. Read as unavailable, a wrong service password stopped the reconciler's revocation
-    and paged only once the outage lasted. A user bind's 49 is that user's password, and never
-    reaches here: ``authenticate`` reads it as a refused sign-in.
+    fixes them. Read as unavailable, a wrong service password would stop the reconciler's
+    revocation and page only once the outage lasted. A user bind's 49 is that user's password,
+    and never reaches here: ``authenticate``, which the step-up re-bind calls, reads it as a
+    refused password.
     """
     return code in _CONFIGURATION_CODES or (code == 49 and operation == _SERVICE_BIND)
 
@@ -1945,7 +1946,7 @@ class LdapAuthenticator:
             auto_referrals=False,  # BACKLOG #2530: see _refuse_referral
         )
         try:
-            with _socket_faults_as_ldap_error(), _ldap3_call("service-account bind"):
+            with _socket_faults_as_ldap_error(), _ldap3_call(_SERVICE_BIND):
                 bound = conn.bind()
             if not bound:
                 _refuse_service_bind(conn)

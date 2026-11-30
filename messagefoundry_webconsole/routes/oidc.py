@@ -118,6 +118,7 @@ def reauth_idp_response(
     continues: bool,
     error: str | None = None,
     status_code: int = 200,
+    expired: bool = False,
 ) -> HTMLResponse:
     """The step-up page for a session the federated login minted (BACKLOG #296).
 
@@ -125,7 +126,8 @@ def reauth_idp_response(
     after a refused IdP round trip is the same page they started from. ``next_path`` must already be
     a registered /ui action. The destination host comes from CONFIG, never from the request.
     ``continues`` says whether the action will run after the confirmation, and the page names the
-    action either way (vault BACKLOG #2764).
+    action either way (vault BACKLOG #2764). ``expired`` says why it will not, when the session
+    was issued it and the issue is gone (``pages.reauth_idp``).
     """
     available = deps.oidc_enabled and auth.oidc_enabled
     return HTMLResponse(
@@ -136,6 +138,7 @@ def reauth_idp_response(
             destination_host=deps.oidc_authorization_host or None,
             available=available,
             error=error,
+            expired=expired,
         ),
         status_code=status_code,
     )
@@ -186,12 +189,19 @@ def _step_up_refusal(
     retry this page offers continues to it only while the issue has not lapsed. Once it has, the
     put-back drops it and the retry continues to nothing, and this page says so: it asks
     :func:`flow_retry_continues` rather than whether the target is an unlock page (vault BACKLOG
-    #8161 item 34).
+    #8161 item 34). An unlock target that will not continue was issued to the session, so the page
+    says its request expired rather than that the session never started it.
     """
     next_ = _step_up_target(return_to)
     continues = flow_retry_continues(flow_id, claim, next_)
     return reauth_idp_response(
-        deps, auth, next_, continues=continues, error=error, status_code=status_code
+        deps,
+        auth,
+        next_,
+        continues=continues,
+        error=error,
+        status_code=status_code,
+        expired=not continues and is_unlock_action(next_),
     )
 
 

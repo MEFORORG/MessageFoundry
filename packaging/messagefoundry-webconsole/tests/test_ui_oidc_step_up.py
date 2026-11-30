@@ -1061,14 +1061,17 @@ async def test_a_refused_idp_step_up_gives_the_unlock_issue_back_for_the_retry(
         assert page.status_code == 200, page.headers
 
 
+@pytest.mark.parametrize("rate_limited", [False, True], ids=["refused", "rate-limited"])
 @pytest.mark.parametrize("lapsed", [True, False], ids=["issue-lapsed", "issue-live"])
 async def test_the_refusal_page_says_whether_its_retry_continues(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, lapsed: bool
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, lapsed: bool, rate_limited: bool
 ) -> None:
     """Vault BACKLOG #8161 item 34. A refused return gives the held issue back only while it has
-    not lapsed, so the page must say nothing will run once it has. RED when: the page reads only
-    whether the target is an unlock page, and promises a continuation the retry will not make.
-    The live issue is the control: the page names the action without the warning."""
+    not lapsed, so the page must say nothing will run once it has, and that the request expired
+    rather than that the session never started it. A rate-limited return consumes nothing, so the
+    flow still holds the issue, and the page asks it. RED when: the page reads only whether the
+    target is an unlock page, and promises a continuation the retry will not make. The live issue
+    is the control: the page names the action without the warning."""
     from messagefoundry_webconsole import _auth
 
     service = await _service(engine, _FakeLdap())
@@ -1081,7 +1084,48 @@ async def test_the_refusal_page_says_whether_its_retry_continues(
             held = _auth._FLOW_CLAIMS[flow_id]
             assert held._entry is not None
             held._entry = _auth._Entry(0.0, held._entry.unlock)  # its deadline has passed
-        state = dict(parse_qsl(urlsplit(idp_url(start)).query))["state"]
+        c.cookies.delete("mf_session")
+        if rate_limited:
+            monkeypatch.setattr(service, "allow_reauth_attempt", lambda *_a, **_k: False)
+            refused = await _callback(c, idp_url(start))
+            assert refused.status_code == 429, refused.text
+        else:
+            state = dict(parse_qsl(urlsplit(idp_url(start)).query))["state"]
+            refused = await c.get(
+                "/ui/oidc/callback",
+                params={"error": "access_denied", "state": state},
+                headers=_CROSS_SITE_NAV,
+                follow_redirects=False,
+            )
+            assert refused.status_code == 403
+            assert continuation_issued(session, _UNLOCK) is not lapsed
+        assert ("nothing will run" in refused.text) is lapsed
+        assert ("has expired" in refused.text) is lapsed
+        assert "not started by an action" not in refused.text
+
+
+async def test_the_refusal_page_reads_an_issue_another_reauth_gave_back(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vault BACKLOG #8161 item 34, the claim gone. A second start takes the issue from the first
+    flow and, refused, gives it back to the session's table. The first flow's refused return then
+    finds no claim of its own, but its retry would take the table's issue and continue, so the page
+    must not say nothing will run. RED when: a refusal with no claim reads as no session."""
+    from messagefoundry_webconsole.routes import oidc as oidc_routes
+
+    service = await _service(engine, _FakeLdap())
+    async with _client(engine, service) as c:
+        session = await _federated_sign_in(service, c, monkeypatch)
+        issue_continuation(c, _UNLOCK)
+        first = await _start_unlock_step_up(c)
+        first_flow = _flow_id(c)
+        budget = [False]
+        monkeypatch.setattr(oidc_routes, "allow_reauth_attempt", lambda *_a: budget[0])
+        assert (await _start_unlock_step_up(c)).status_code == 429
+        budget[0] = True
+        assert continuation_issued(session, _UNLOCK)  # the issue is back in the table
+        assert _flow_id(c) == first_flow  # the refused start staged nothing
+        state = dict(parse_qsl(urlsplit(idp_url(first)).query))["state"]
         c.cookies.delete("mf_session")
         refused = await c.get(
             "/ui/oidc/callback",
@@ -1089,9 +1133,8 @@ async def test_the_refusal_page_says_whether_its_retry_continues(
             headers=_CROSS_SITE_NAV,
             follow_redirects=False,
         )
-        assert refused.status_code == 403
-        assert continuation_issued(session, _UNLOCK) is not lapsed
-        assert ("nothing will run" in refused.text) is lapsed
+        assert refused.status_code == 403, refused.text
+        assert "nothing will run" not in refused.text
 
 
 async def test_a_retry_after_an_abandoned_idp_prompt_still_continues(

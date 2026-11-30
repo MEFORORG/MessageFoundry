@@ -333,19 +333,27 @@ def sso_challenge() -> Markup:
     return page("Windows SSO", body, nav=Markup(""))
 
 
-def _reauth_purpose(label: str, *, continues: bool) -> Markup:
+def _reauth_purpose(label: str, *, continues: bool, expired: bool = False) -> Markup:
     """What a step-up page says it is confirming (vault BACKLOG #2764).
 
     It names the action, so the operator typing the password can check it. When ``continues`` is
     False the action will NOT run after the confirmation -- the console did not issue it to this
-    session -- and the page says so, rather than letting the operator believe it ran."""
+    session -- and the page says so, rather than letting the operator believe it ran. ``expired``
+    says the console did issue it and the issue is gone, as after a refused federated return
+    (vault BACKLOG #8161 item 34), so the page does not say the session never started it."""
     named = el("p", "Confirm it's you to: ", el("strong", label), class_="muted")
     if continues:
         return named
     warning = el(
         "p",
-        "This confirmation was not started by an action in this session, so nothing will run"
-        " after you confirm. You will return to the console and can start the action yourself.",
+        (
+            "The request this confirmation was for has expired, so nothing will run after you"
+            " confirm. You will return to the console and can open the page again."
+            if expired
+            else "This confirmation was not started by an action in this session, so nothing will"
+            " run after you confirm. You will return to the console and can start the action"
+            " yourself."
+        ),
         class_="banner",
     )
     return Markup(named + warning)  # both halves came from el(), so both are already escaped
@@ -435,6 +443,7 @@ def reauth_idp(
     destination_host: str | None,
     available: bool = True,
     error: str | None = None,
+    expired: bool = False,
 ) -> Markup:
     """The step-up page for a session the federated login minted (BACKLOG #296, ADR 0142 Amendment B).
 
@@ -446,6 +455,7 @@ def reauth_idp(
 
     ``available`` is False when federated sign-in is off in this engine's configuration. The page
     then says so and offers no form, because a password is still not an acceptable substitute.
+    ``expired`` is :func:`_reauth_purpose`'s.
     """
     banner = el("p", error, class_="banner") if error else Markup("")
     where: Markup = Markup("")
@@ -477,7 +487,7 @@ def reauth_idp(
     body = el(
         "div",
         el("h1", "Confirm it's you"),
-        _reauth_purpose(label, continues=continues),
+        _reauth_purpose(label, continues=continues, expired=expired),
         lead,
         banner,
         where,

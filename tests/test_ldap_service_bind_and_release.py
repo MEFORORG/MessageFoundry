@@ -353,7 +353,7 @@ def test_only_the_service_binds_49_joins_the_configuration_codes(
     assert error.configuration is configuration
 
 
-def test_a_user_binds_49_is_still_a_refused_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_user_binds_49_is_still_a_refused_password(monkeypatch: pytest.MonkeyPatch) -> None:
     """THE CONTROL for item 1 on the user's side: a user bind refused with 49 is that user's wrong
     password, so it answers no principal and raises nothing, as on origin/main."""
     _install_fakes(monkeypatch, bind_ok=False)  # the user bind ends with 49

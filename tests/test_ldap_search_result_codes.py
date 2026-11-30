@@ -482,7 +482,9 @@ async def test_a_service_bind_refused_with_49_pages_as_misconfigured_and_never_r
     names = [f"user{i:02d}" for i in range(8)]
     async with _signed_in_estate(monkeypatch, names) as (_directory, service, store, tokens):
         assert service._ldap is not None
-        _refuse_the_service_bind(monkeypatch, service._ldap._s.ad_bind_dn, code)
+        service_dn = service._ldap._s.ad_bind_dn
+        assert service_dn is not None
+        _refuse_the_service_bind(monkeypatch, service_dn, code)
         user = await store.get_user_by_username(names[0])
         assert user is not None
         probe = await service._probe_principal(user)
