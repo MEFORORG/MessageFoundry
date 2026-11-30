@@ -19,9 +19,9 @@ passed to the terminal, an ordinary ACK unchanged, and the reply read under the 
 overall deadline.
 
 The last tests show that deadline also covering the send draining and the close, for a peer that
-stops reading, and every other failure, an unreadable file, a refused connection, a passed deadline
-or a peer that closes early, ending as one line on stderr and exit status 1, never a traceback and
-never 0 (BACKLOG #7169). Each test whose peer stalls bounds the sender itself, so a regression
+stops reading, and at least these failures ending as one line on stderr and exit status 1, not a
+traceback and not 0: an unreadable file, a refused connection, a passed deadline, a peer that
+closes early and a host name that cannot be encoded (BACKLOG #7169). Each test whose peer stalls bounds the sender itself, so a regression
 fails rather than hanging the suite.
 """
 
@@ -431,19 +431,20 @@ def test_a_peer_that_never_reads_cannot_hold_the_send_or_the_close(
     _assert_one_line_naming(capsys, "timed out")
 
 
-def _stall(monkeypatch: pytest.MonkeyPatch, *, drain: bool) -> list[str]:
+def _stall(monkeypatch: pytest.MonkeyPatch, *, drain: bool) -> dict[str, float]:
     """Make ``StreamWriter.wait_closed``, and with ``drain`` also ``StreamWriter.drain``, never end.
 
     That is what a peer whose receive window stays shut does to a large write, and to the close
     that must flush it. A real peer shows it on Linux, as the test above does there, but a Windows
     loopback accepts even a large write whole, so this shows both waits on every platform. The
-    connection is still the real one to the test's loopback listener. Returns the names of the
-    stalled waits as the sender enters them, so a test can show the stall was reached."""
-    entered: list[str] = []
+    connection is still the real one to the test's loopback listener. Returns each stalled wait's
+    name and the ``time.monotonic()`` the sender entered it at, in order, so a test can show the
+    stall was reached and when."""
+    entered: dict[str, float] = {}
 
     def forever(name: str) -> Callable[[asyncio.StreamWriter], Coroutine[None, None, None]]:
         async def wait(self: asyncio.StreamWriter) -> None:
-            entered.append(name)
+            entered[name] = time.monotonic()
             await asyncio.Event().wait()
 
         return wait
@@ -491,17 +492,21 @@ def test_a_drain_that_never_completes_ends_at_the_deadline(
     thread.start()
     module = _load()
     entered = _stall(monkeypatch, drain=True)
-    argv = [str(path), "--port", _port(listener), "--timeout", str(_TIMEOUT)]
+    timeout = 2 * _TIMEOUT  # room to tell one deadline from one per step, below
+    argv = [str(path), "--port", _port(listener), "--timeout", str(timeout)]
     started = time.monotonic()
     try:
         status = _main_within(module, argv, _GAVE_UP_WITHIN)
     finally:
         release.set()
-    elapsed = time.monotonic() - started
+    finished = time.monotonic()
     thread.join(5)
 
-    assert entered == ["drain", "wait_closed"]
-    assert _TIMEOUT - 0.1 <= elapsed < _GAVE_UP_WITHIN, elapsed
+    assert list(entered) == ["drain", "wait_closed"]
+    assert timeout - 0.1 <= finished - started < _GAVE_UP_WITHIN, finished - started
+    # ONE deadline: the drain spent it, so the close gets what is left, about nothing. A close given
+    # a fresh --timeout of its own would hold the sender about `timeout` more.
+    assert finished - entered["wait_closed"] < timeout / 2, finished - entered["wait_closed"]
     assert status == 1
     _assert_one_line_naming(capsys, "timed out")
 
@@ -513,7 +518,7 @@ def test_a_close_that_never_completes_does_not_hold_a_received_ack(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The ACK arrives, then the close never finishes: the sender drops the connection at the
-    # deadline and still reports the ACK it holds.
+    # deadline, still reports the ACK it holds and exits 0, and says on stderr why it waited.
     path = tmp_path / "clean.hl7"
     path.write_bytes(_CLEAN.encode("utf-8"))
     release = threading.Event()
@@ -528,11 +533,41 @@ def test_a_close_that_never_completes_does_not_hold_a_received_ack(
         release.set()
     thread.join(5)
 
-    assert entered == ["wait_closed"]
+    assert list(entered) == ["wait_closed"]
     assert status == 0
     captured = capsys.readouterr()
     assert "--- ACK ---" in captured.out and "MSA|AA|CTRL1" in captured.out
-    assert captured.err == ""
+    assert captured.err == (
+        "send_mllp: the ACK arrived, then the close did not finish by the deadline, so the "
+        "connection was dropped\n"
+    )
+
+
+def test_a_port_outside_the_tcp_range_is_a_usage_error(
+    listener: socket.socket, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "clean.hl7"
+    path.write_bytes(_CLEAN.encode("utf-8"))
+
+    with pytest.raises(SystemExit) as exited:
+        _load().main([str(path), "--port", "70000"])
+
+    assert exited.value.code == 2  # argparse's usage error, not a traceback
+    assert "port must be 1 to 65535" in capsys.readouterr().err
+
+
+def test_a_host_name_that_cannot_be_encoded_exits_non_zero_with_one_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A label past 63 characters fails IDNA encoding, a UnicodeError rather than an OSError.
+    path = tmp_path / "clean.hl7"
+    path.write_bytes(_CLEAN.encode("utf-8"))
+    host = "a" * 64 + ".invalid"
+
+    status = _main_within(_load(), [str(path), "--host", host, "--timeout", "5"], 30)
+
+    assert status == 1
+    _assert_one_line_naming(capsys, "connection failed")
 
 
 def test_a_refused_connection_exits_non_zero_with_one_line(

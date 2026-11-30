@@ -3,7 +3,9 @@
   already bounded the reply, now also covers the send draining and the close, which had none, so
   a peer that stopped reading would have held the helper indefinitely. The whole transfer now
   counts against that deadline, so a large file on a slow link may need a larger `--timeout`. At
-  least an unreadable file, a refused connection, a passed deadline and a peer that closes before
-  its reply each end as one line on stderr naming the failure, never the reply's content, and exit
-  status 1, where they ended as a Python traceback. A file refused by the frame rule still exits
-  3. (`BACKLOG #7169`)
+  least an unreadable file, a refused connection, a passed deadline, a peer that closes before its
+  reply and a host name that cannot be encoded each end as one line on stderr naming the failure,
+  never the reply's content, and exit status 1, where they ended as a Python traceback. A
+  `--port` outside 1 to 65535 is a usage error. A close that fails after the ACK arrived adds one
+  such line after the ACK and still exits 0. A file refused by the frame rule still exits 3.
+  (`BACKLOG #7169`)

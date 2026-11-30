@@ -30,11 +30,14 @@ any other character past ASCII prints as a visible escape. That module states th
 is read under the engine's frame cap. ``--timeout`` bounds the connect, and then one overall
 deadline of the same length covers the send draining, the reply and the close, so a peer that never
 ends its frame, trickles it, or stops reading cannot hold the helper. The whole transfer counts
-against that deadline, so a large file on a slow link may need a larger ``--timeout``.
+against that deadline, so a large file on a slow link may need a larger ``--timeout``. While the system
+resolver holds a host name lookup, the process may still outlast ``--timeout``, until the resolver
+gives up.
 
 At least these failures end as one line on stderr naming their kind, never the reply's content,
 and exit status 1: an unreadable file, a refused or failed connection, a passed deadline, a peer
-that closes before its reply, and a reply over the cap.
+that closes before its reply, and a reply over the cap. A close that fails after the ACK arrived
+adds one such line after the ACK, and the exit status stays 0, since the message was acknowledged.
 """
 
 from __future__ import annotations
@@ -70,62 +73,80 @@ def _printable(ack: bytes) -> str:
     return escape_for_terminal(ack.decode("utf-8", errors="replace").replace("\r", "\n"))
 
 
+def _tcp_port(text: str) -> int:
+    """``--port`` as an int a TCP connect accepts, or a usage error."""
+    port = int(text)
+    if not 0 < port < 65536:
+        raise argparse.ArgumentTypeError(f"port must be 1 to 65535, not {port}")
+    return port
+
+
 def _fail(reason: str, status: int = _FAILED) -> int:
     """Print ``reason`` as one ASCII line on stderr and return ``status``."""
     print(f"send_mllp: {escape_for_terminal(reason, single_line=True)}", file=sys.stderr)
     return status
 
 
-async def _send(host: str, port: int, wire: bytes, timeout: float) -> bytes:
-    """Send one already-framed message and return the body of the first framed reply.
+async def _send(host: str, port: int, wire: bytes, timeout: float) -> tuple[bytes, str | None]:
+    """Send one already-framed message; return the body of the first framed reply, and what
+    went wrong closing the connection after it, if anything.
 
     Connecting is bounded by ``timeout``. Then one deadline, ``timeout`` after the connection
     opens, covers the write draining, the whole reply and the close, not one per step, so a peer
     that stops reading, trickles its reply or never lets the close finish cannot hold the helper."""
     reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
     deadline = asyncio.get_running_loop().time() + timeout
-    replied = False
     try:
         async with asyncio.timeout_at(deadline):
-            writer.write(wire)
-            await writer.drain()
-            decoder = MLLPDecoder(max_frame_bytes=DEFAULT_MAX_FRAME_BYTES)
-            while True:
-                chunk = await reader.read(4096)
-                if not chunk:
-                    raise PeerClosedError("peer closed before sending an ACK")
-                for message in decoder.feed(chunk):
-                    replied = True
-                    return message
+            ack = await _exchange(reader, writer, wire)
     except asyncio.CancelledError:
         # Cancelled from outside, such as by Ctrl+C: drop the connection rather than wait on it.
         writer.transport.abort()
         raise
-    finally:
-        await _close(writer, deadline, replied=replied)
+    except Exception:
+        # The exchange failed, and main reports the error that ended it in its one line. A close
+        # failure after that would be a second report of one failed send, so it is not added.
+        await _close(writer, deadline)
+        raise
+    return ack, await _close(writer, deadline)
 
 
-async def _close(writer: asyncio.StreamWriter, deadline: float, *, replied: bool) -> None:
-    """Close ``writer`` by ``deadline``, aborting a close that cannot flush by then."""
+async def _exchange(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, wire: bytes
+) -> bytes:
+    """Write ``wire``, wait for it to drain, and return the body of the first framed reply."""
+    writer.write(wire)
+    await writer.drain()
+    decoder = MLLPDecoder(max_frame_bytes=DEFAULT_MAX_FRAME_BYTES)
+    while True:
+        chunk = await reader.read(4096)
+        if not chunk:
+            raise PeerClosedError("peer closed before sending an ACK")
+        for message in decoder.feed(chunk):
+            return message
+
+
+async def _close(writer: asyncio.StreamWriter, deadline: float) -> str | None:
+    """Close ``writer`` by ``deadline``, aborting a close that cannot flush by then; return what
+    went wrong, or ``None`` for a clean close."""
     writer.close()
     try:
         async with asyncio.timeout_at(deadline):
             await writer.wait_closed()
-    except TimeoutError:
-        # A close that cannot flush, for a peer that stopped reading: drop it rather than wait.
-        writer.transport.abort()
     except OSError as exc:
-        # Without a reply, main reports the error that ended the exchange, in its one line, and
-        # this one adds nothing. After a reply, the close's failure is the only report of it.
-        if replied:
-            _fail(f"the ACK arrived, then the close failed: {exc}")
+        if isinstance(exc, TimeoutError) and exc.errno is None:
+            # A close that cannot flush, for a peer that stopped reading: drop it, not wait.
+            writer.transport.abort()
+            return "the close did not finish by the deadline, so the connection was dropped"
+        return f"the close failed: {exc}"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", help="path to an HL7 v2 message file")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=2575)
+    parser.add_argument("--port", type=_tcp_port, default=2575)
     parser.add_argument("--timeout", type=float, default=10.0)
     args = parser.parse_args(argv)
 
@@ -143,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     # Each failure is one line naming its kind. None quotes the reply: the cap is named by size, and
     # an OSError's text is the operating system's, not the peer's.
     try:
-        ack = asyncio.run(_send(args.host, args.port, wire, args.timeout))
+        ack, close_fault = asyncio.run(_send(args.host, args.port, wire, args.timeout))
     except MLLPFrameError as exc:
         return _fail(f"reply refused: {exc}")
     except PeerClosedError as exc:
@@ -152,10 +173,12 @@ def main(argv: list[str] | None = None) -> int:
         if exc.errno is None:  # this helper's own deadline, not the operating system's
             return _fail(f"timed out waiting on the peer (--timeout {args.timeout:g} s)")
         return _fail(f"connection failed: {exc}")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:  # UnicodeError: a host name IDNA cannot encode
         return _fail(f"connection failed: {exc}")
     print("--- ACK ---")
     print(_printable(ack))
+    if close_fault is not None:  # after the ACK, which arrived: the send itself succeeded
+        _fail(f"the ACK arrived, then {close_fault}")
     return 0
 
 
