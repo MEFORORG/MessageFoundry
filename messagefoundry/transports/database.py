@@ -2897,7 +2897,7 @@ def _classify_db_error(
     ``shown`` is what the text and ``code`` name, :func:`_shown_state`'s answer for the error,
     which says when a state may be named; ``sqlstate`` classifies the error and is not printed
     (vault BACKLOG #1661, engine PR 3163). ``None`` or empty, at least for an error that is no
-    driver's or whose state was read from asyncpg's message, still classifies the error, but the
+    driver's or whose state was read from a driver's message, still classifies the error, but the
     text and ``code`` name neither a state nor a native number read from ``message``."""
     code = _driver_code(message) if shown else None
     detail = (f"[{shown}]" if shown else "[SQLSTATE withheld]") + (
@@ -2937,9 +2937,9 @@ def _sqlstate(exc: BaseException) -> str | None:
     way, but its state may be a value, so only a driver's own error names it in text
     (:func:`_shown_state`; vault BACKLOG #1661, engine PR 3150 finding 1). Never for a
     ``UnicodeError``, whose first argument is the codec name, nor for a SQLite error, whose
-    ``args[0]`` is its message. An error from a driver whose ``args[0]`` is its message, at least
-    asyncpg's and psycopg's (:func:`~messagefoundry.redaction.args_hold_a_message`), is classified
-    by the same shape; for one, :func:`_shown_state` names a state only from the error's
+    ``args[0]`` is its message. An error from a driver whose ``args[0]`` is its message
+    (:func:`~messagefoundry.redaction.args_hold_a_message`) is classified by the same shape;
+    for one, :func:`_shown_state` names a state only from the error's
     own ``sqlstate`` attribute, and only when that equals the state read. What this returns is an
     exact ``str`` copy (:func:`~messagefoundry.redaction.sqlstate_text`). It reads no attribute but
     ``args``, with ``getattr`` and a default, and reads the class with ``type()``, since
@@ -2953,8 +2953,8 @@ def _sqlstate(exc: BaseException) -> str | None:
 
 
 def _log_sqlstate(exc: BaseException) -> str | None:
-    """:func:`_sqlstate`, read first from a ``sqlstate`` attribute when that is a SQLSTATE, as
-    asyncpg and psycopg set one, for the arms that classify an error a PostgreSQL driver may raise.
+    """:func:`_sqlstate`, read first from a driver's ``sqlstate`` attribute when that is a
+    SQLSTATE, for the arms that classify an error a PostgreSQL driver may raise.
     Past an attribute that is absent, None or no SQLSTATE it reads ``args[0]`` by shape, as
     :func:`_sqlstate` does, that of an error whose ``args[0]`` is its message included
     (:func:`~messagefoundry.redaction.args_hold_a_message`); for one, :func:`_shown_state`
@@ -2981,11 +2981,10 @@ def _shown_state(state: str | None, exc: BaseException) -> str | None:
     error's, whose first argument may be a value such as ``KeyError('MRN42')``'s (engine PR 3150,
     finding 1). The failure is still classified by ``state``; only its text is withheld. A class
     whose driver test raises names nothing (:func:`~messagefoundry.redaction.known_driver_error`).
-    Nor does an error whose ``args[0]`` is its message, at least asyncpg's, psycopg's, psycopg2's
-    and duckdb's (:func:`~messagefoundry.redaction.args_hold_a_message`), when ``state`` is not its
-    ``sqlstate`` attribute: that state was read from its message, such as ``MRN42``. psycopg2 sets
-    no ``sqlstate``, so its state is never named. An attribute that raises when read or compared
-    names nothing.
+    Nor does an error whose ``args[0]`` is its message
+    (:func:`~messagefoundry.redaction.args_hold_a_message`), when ``state`` is not its ``sqlstate``
+    attribute: that state was read from its message, such as ``MRN42``. An attribute that raises
+    when read or compared names nothing.
 
     What it returns is an exact ``str`` copy of a SQLSTATE's data
     (:func:`~messagefoundry.redaction.sqlstate_text`), never a ``str`` subclass, whose
@@ -3039,9 +3038,10 @@ _raised_by_a_driver = raised_by_a_driver
 
 
 def _withheld(exc: BaseException) -> str:
-    """``<type> [driver message withheld]``, for a driver error with no SQLSTATE, with SQLite's
-    result-code name inside the brackets when it has one, since SQLite has no SQLSTATE and that
-    name is its only PHI-free diagnostic."""
+    """``<type> [driver message withheld]``, for a driver error that names no SQLSTATE, whether it
+    has none or its state is not named (:func:`_shown_state`), with SQLite's result-code name
+    inside the brackets when it has one, since SQLite has no SQLSTATE and that name is its only
+    PHI-free diagnostic."""
     name = sqlite_errorname_of(exc)
     code = f" {name}" if name is not None else ""
     return f"{type(exc).__name__} [driver message withheld{code}]"
@@ -3069,13 +3069,14 @@ def _safe_db_error(
     [message withheld under a driver error]`` before any state is read, a label that does not call
     its text a driver's (vault BACKLOG #8153, item 21). ``driver`` is
     :func:`_raised_by_a_driver`'s answer for ``exc`` where the caller already holds it.
-    Otherwise, an error whose state :func:`_shown_state`
-    does not name renders as a driver error with no SQLSTATE does when it is a driver's
-    (:func:`_withheld`), at least an asyncpg or psycopg error whose state was read from its
-    message and a class whose driver test raises, so the line does not show that the withheld
-    message read like a SQLSTATE (vault BACKLOG #8353, item 4). One that is no driver's renders as
-    ``<type> [message withheld]``; and anything else with no SQLSTATE keeps the ``safe_exc``
-    rendering, which is the more useful text for a bug or an unreachable host. That is a bound,
+    Otherwise, a driver error whose state :func:`_shown_state` does not name renders as one with
+    no SQLSTATE does (:func:`_withheld`), at least one whose state was read from its message
+    (:func:`~messagefoundry.redaction.args_hold_a_message`) and a class whose driver test raises,
+    so the line does not show that the withheld message read like a SQLSTATE (vault BACKLOG
+    #8353, item 4). An error that is no driver's and whose ``args[0]`` reads like a SQLSTATE
+    renders as ``<type> [message withheld]``; one that is no driver's with no such state keeps
+    the ``safe_exc`` rendering, which is quoted, redacted text, not credential-free, and is the
+    more useful text for a bug or an unreachable host. That is a bound,
     not a guarantee:
     an error a driver raises as a builtin type with any other arguments, or wraps in another
     library's, is printed as ``safe_exc`` prints it.
