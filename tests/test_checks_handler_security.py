@@ -1846,7 +1846,8 @@ def test_widened_phi_to_log_does_not_widen_impure_transform(tmp_path: Path) -> N
     # The `_pdf_mdm_transforms.py` ingest-time wall-clock fallback as shipped before BACKLOG #7167, in an UNDECORATED
     # helper. phi-to-log now reaches undecorated helpers (#337), but impure-transform stays
     # decorated-scope, so this timestamp fallback must not be flagged — it has no PHI log sink and the
-    # impure rule must not widen (the trade ADR 0144 records; widening it would red the samples gate).
+    # impure rule must not widen (the trade ADR 0144 records). Its stated reason, that widening would
+    # red the samples gate, no longer holds since BACKLOG #7167; whether to widen is an open question.
     (tmp_path / "_pdf_mdm.py").write_text(
         "import time\n\n"
         "def build(pdf, ingest_time=None):\n"

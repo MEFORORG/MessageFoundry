@@ -2281,7 +2281,7 @@ def _check_handler_security(
     :func:`_check_raise_fstring`: static ``ast`` only (never imports/executes the config), lists
     ``*.py`` under ``config_dir`` (helpers included), and skips a broken/unreadable file (``validate``
     reports those) so it never crashes the gate. ``impure-transform`` is scoped to ``@router``/``@handler``
-    bodies (so an undecorated helper's wall-clock fallback is not a false positive); ``phi-to-log`` scans
+    bodies (so an undecorated helper's wall-clock fallback is not flagged); ``phi-to-log`` scans
     every function body — decorated or an undecorated ``_*`` transform helper — keying on the first
     positional parameter as the message symbol (BACKLOG #337); the other four scan the whole module."""
     modules = _config_modules("handler-security", config_dir, required=strict)

@@ -14,7 +14,7 @@ from __future__ import annotations
 import importlib.util
 import time
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,6 +31,15 @@ def _helper() -> ModuleType:
     return module
 
 
+def _without_clock(monkeypatch: pytest.MonkeyPatch, module: ModuleType) -> None:
+    # Replace only the helper's own `time` binding, so no other code in the worker loses the clock.
+    def no_clock() -> float:
+        raise AssertionError("build_mdm_from_pdf read the wall clock")
+
+    fake = SimpleNamespace(strftime=time.strftime, gmtime=time.gmtime, time=no_clock)
+    monkeypatch.setattr(module, "time", fake)
+
+
 def test_ingest_time_is_a_required_keyword() -> None:
     build: Any = _helper().build_mdm_from_pdf
     with pytest.raises(TypeError):
@@ -40,17 +49,17 @@ def test_ingest_time_is_a_required_keyword() -> None:
 def test_a_missing_ingest_time_is_refused_not_read_from_the_clock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def no_clock() -> float:
-        raise AssertionError("build_mdm_from_pdf read the wall clock")
-
-    monkeypatch.setattr(time, "time", no_clock)
+    helper = _helper()
+    _without_clock(monkeypatch, helper)
     with pytest.raises(ValueError, match="ingest_time"):
-        _helper().build_mdm_from_pdf(_PDF, ingest_time=None)
+        helper.build_mdm_from_pdf(_PDF, ingest_time=None)
 
 
-def test_the_same_inputs_rebuild_the_same_message(monkeypatch: pytest.MonkeyPatch) -> None:
-    build = _helper().build_mdm_from_pdf
-    first = build(_PDF, ingest_time=1_780_000_000.0).encode()
-    monkeypatch.setattr(time, "time", lambda: 1_990_000_000.0)
-    assert build(_PDF, ingest_time=1_780_000_000.0).encode() == first
-    assert "20260528" in first.split("\r", 1)[0]
+def test_ingest_time_stamps_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A positive control: the pre-fix helper passed this too. It pins that the timestamp comes from
+    # ingest_time, and that a rebuild from the same inputs is identical.
+    helper = _helper()
+    _without_clock(monkeypatch, helper)
+    first = helper.build_mdm_from_pdf(_PDF, ingest_time=1_780_000_000.0).encode()
+    assert helper.build_mdm_from_pdf(_PDF, ingest_time=1_780_000_000.0).encode() == first
+    assert "|20260528" in first.split("\r", 1)[0]

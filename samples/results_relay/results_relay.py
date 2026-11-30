@@ -70,11 +70,11 @@ def relay_results(msg):  # type: ignore[no-untyped-def]
     identifiers = msg.repetitions("PID-3")
     if len(identifiers) > 1:
         present = [(k, ident) for k, ident in enumerate(identifiers, start=1) if ident]
-        mr = next(
-            (ident for k, ident in present if msg.field("PID-3.5", repetition=k) == "MR"),
-            present[0][1] if present else None,
-        )
-        if mr is not None:
+        if present:
+            mr = next(
+                (ident for k, ident in present if msg.field("PID-3.5", repetition=k) == "MR"),
+                present[0][1],
+            )
             msg.set("PID-3", mr)
 
     # 2) Walk every OBX back to front (occurrence=), so deleting one never shifts an occurrence

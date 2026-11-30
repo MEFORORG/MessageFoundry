@@ -14,16 +14,25 @@ from pathlib import Path
 
 import pytest
 
-from messagefoundry.config.wiring import load_config
+from messagefoundry.config.wiring import Registry, load_config
 from messagefoundry.pipeline.dryrun import dry_run
+from messagefoundry.store.store import MessageStatus
+
+# The Handler validates with the optional [fhir] extra; without it the dry-run ERRORs after routing and
+# lists no handler, which would read as a routing failure (mirrors tests/test_fhir_resource.py).
+pytest.importorskip("fhir.resources")
 
 SAMPLES = Path(__file__).resolve().parents[1] / "samples" / "config"
 _PATIENT = b'{"resourceType": "Patient", "id": "synth-1"}'
 
 
-def _routed(raw: bytes) -> list[str]:
-    result = dry_run(load_config(SAMPLES), raw, inbound="IB_FHIR_INTAKE")
-    return list(result.handlers)
+@pytest.fixture(scope="module")
+def registry() -> Registry:
+    return load_config(SAMPLES)
+
+
+def _routed(registry: Registry, raw: bytes) -> list[str]:
+    return list(dry_run(registry, raw, inbound="IB_FHIR_INTAKE").handlers)
 
 
 @pytest.mark.parametrize(
@@ -31,9 +40,16 @@ def _routed(raw: bytes) -> list[str]:
     [_PATIENT, b"\xef\xbb\xbf" + _PATIENT, b"\xef\xbb\xbf  \n" + _PATIENT],
     ids=["plain", "bom", "bom-then-whitespace"],
 )
-def test_a_fhir_patient_routes_with_or_without_a_bom(raw: bytes) -> None:
-    assert _routed(raw) == ["fhir_handler"]
+def test_a_fhir_patient_routes_with_or_without_a_bom(registry: Registry, raw: bytes) -> None:
+    assert _routed(registry, raw) == ["fhir_handler"]
 
 
-def test_a_non_json_body_after_a_bom_stays_unrouted() -> None:
-    assert _routed(b"\xef\xbb\xbfnot json") == []
+@pytest.mark.parametrize(
+    "raw",
+    [b"\xef\xbb\xbfnot json", " ".encode() + _PATIENT],
+    ids=["bom-then-text", "non-json-whitespace"],
+)
+def test_a_body_fhirpeek_would_refuse_stays_unrouted(registry: Registry, raw: bytes) -> None:
+    # UNROUTED, not ERROR: the sniff must turn such a body away before FhirPeek.parse raises on it.
+    result = dry_run(registry, raw, inbound="IB_FHIR_INTAKE")
+    assert result.disposition is MessageStatus.UNROUTED, result.error
