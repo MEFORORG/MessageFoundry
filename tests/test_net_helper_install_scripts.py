@@ -80,8 +80,8 @@ _SCRIPTS_PS = ", ".join(_psq(name) for name in _SCRIPTS)
 def ast_report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
     if shutil.which("pwsh") is None:
         pytest.skip("SKIP (nothing run): pwsh not on PATH")
-    assert _DIR is not None and _UNINSTALL is not None
-    script = f"""
+    assert _DIR is not None and _UNINSTALL is not None and _INSTALL is not None
+    script = rf"""
 $ErrorActionPreference = 'Stop'
 $report = @{{}}
 
@@ -156,6 +156,64 @@ foreach ($call in $calls) {{
   if ($ok) {{ $guarded++ }}
 }}
 $report['release'] = @{{ defined = $defined; calls = $calls.Count; guarded = $guarded }}
+
+# BACKLOG #6308. Every path call in the helper installer, and whether it reads its path literally.
+$helper = [System.Management.Automation.Language.Parser]::ParseFile(
+    {_psq(str(_INSTALL))}, [ref]$null, [ref]$null)
+$pathCalls = @('Test-Path', 'Copy-Item', 'Get-Item', 'Remove-Item', 'Get-Acl', 'New-Item',
+    'Get-AuthenticodeSignature', 'Get-FileHash', 'Get-Content', 'Set-Content', 'Get-ChildItem')
+$report['path_calls'] = @($helper.FindAll({{ $args[0] -is
+    [System.Management.Automation.Language.CommandAst] }}, $true) |
+  Where-Object {{ $pathCalls -contains $_.GetCommandName() }} |
+  ForEach-Object {{
+    $params = @($_.CommandElements | Where-Object {{
+        $_ -is [System.Management.Automation.Language.CommandParameterAst] }} |
+      ForEach-Object {{ $_.ParameterName }})
+    @{{ text = $_.Extent.Text; literal = ($params -contains 'LiteralPath') }} }})
+$offsets = @{{}}
+foreach ($cmd in @($helper.FindAll({{ $args[0] -is
+    [System.Management.Automation.Language.CommandAst] }}, $true))) {{
+  $key = $cmd.GetCommandName()
+  if (-not $key) {{ continue }}
+  if (-not $offsets.ContainsKey($key)) {{ $offsets[$key] = @() }}
+  $offsets[$key] += $cmd.Extent.StartOffset
+}}
+$report['helper_offsets'] = $offsets
+$report['conf_write'] = @($helper.FindAll({{ $args[0] -is
+    [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+    $args[0].Member.Extent.Text -eq 'WriteAllLines' }}, $true) | ForEach-Object {{ $_.Extent.StartOffset }})
+
+# Invoke-HelperNssm and Get-InstalledFileHolders, lifted and run against stubs.
+foreach ($n in @('Assert-NoNssmExpansion', 'Test-LegacyNativeArgumentPassing',
+    'ConvertTo-NativeArgument', 'Invoke-HelperNssm', 'Get-InstalledFileHolders')) {{
+  $fn = $helper.Find({{ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $args[0].Name -eq $n }}, $true)
+  if (-not $fn) {{ throw "not defined in install-net-helper.ps1: $n" }}
+  . ([scriptblock]::Create($fn.Extent.Text))
+}}
+# Named apart from Invoke-HelperNssm's own $sent, which the stub would otherwise see.
+$nssmGot = [Collections.Generic.List[string]]::new()
+$NssmPath = {{ foreach ($a in $args) {{ $nssmGot.Add("$a") }}; $global:LASTEXITCODE = 0 }}
+$nssm = @{{}}
+try {{ Invoke-HelperNssm set Svc AppDirectory 'C:\%SystemRoot%\x'; $nssm['percent'] = 'ran' }}
+catch {{ $nssm['percent'] = "$($_.Exception.Message)" }}
+$nssm['percent_sent'] = $nssmGot.Count
+$PSNativeCommandArgumentPassing = 'Legacy'
+Invoke-HelperNssm set Svc AppDirectory 'C:\a b\'
+$nssm['legacy'] = $nssmGot[$nssmGot.Count - 1]
+$nssmGot.Clear()
+$PSNativeCommandArgumentPassing = 'Windows'
+Invoke-HelperNssm set Svc AppDirectory 'C:\a b\'
+$nssm['standard'] = $nssmGot[$nssmGot.Count - 1]
+$report['nssm'] = $nssm
+$files = Join-Path ([IO.Path]::GetTempPath()) ("nh-" + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($files)
+try {{
+  foreach ($f in @('broad.exe', 'clean.exe')) {{ [IO.File]::WriteAllText((Join-Path $files $f), 'x') }}
+  function Get-BroadWriteHolders {{ param($Path) if ($Path -like '*broad.exe') {{ 'BUILTIN\Users (Write)' }} }}
+  $report['file_holders'] = @(Get-InstalledFileHolders -Paths @(
+    (Join-Path $files 'broad.exe'), (Join-Path $files 'clean.exe'), (Join-Path $files 'absent.exe')))
+}} finally {{ Remove-Item -LiteralPath $files -Recurse -Force }}
 $report | ConvertTo-Json -Depth 5 -Compress
 """
     f = tmp_path_factory.mktemp("netguard") / f"guard-{uuid.uuid4().hex}.ps1"
@@ -335,3 +393,57 @@ def test_the_script_parses(ast_report: dict[str, object], name: str) -> None:
     assert isinstance(parse, dict)
     assert name in parse, f"CONTROL FAILED: the harness did not parse {name} -- re-aim this guard"
     assert parse[name] == [], f"{name} has parse errors:\n" + "\n".join(parse[name])
+
+
+# --- BACKLOG #6308: literal paths, the file DACLs it overwrites, and nssm's argument guards ---------
+
+
+def test_every_path_call_in_the_helper_installer_is_literal(ast_report: dict[str, object]) -> None:
+    """A '[' or ']' in a folder name is a wildcard to -Path and to a positional path, which can
+    match nothing or another file. Every path call reads its path literally."""
+    calls = ast_report["path_calls"]
+    assert isinstance(calls, list)
+    assert len(calls) >= 5, f"CONTROL FAILED: the harness found only {len(calls)} path calls"
+    loose = [c["text"] for c in calls if not c["literal"]]
+    assert loose == [], "path calls without -LiteralPath:\n" + "\n".join(loose)
+
+
+def test_the_helper_nssm_call_refuses_a_percent_and_escapes_for_the_host(
+    ast_report: dict[str, object],
+) -> None:
+    """Invoke-HelperNssm applies Invoke-Nssm's two guards: '%' is refused before nssm runs, since
+    nssm expands it at start, and each argument is escaped for a legacy host, so a trailing
+    backslash in a path with a space does not escape the quote the host adds."""
+    nssm = ast_report["nssm"]
+    assert isinstance(nssm, dict)
+    assert "cannot contain '%'" in nssm["percent"], nssm
+    assert nssm["percent_sent"] == 0, f"nssm ran with a '%' argument: {nssm}"
+    assert nssm["legacy"] == "C:\\a b\\\\", f"not escaped for a legacy host: {nssm}"
+    assert nssm["standard"] == "C:\\a b\\", f"CONTROL FAILED: escaped twice on a 7.3+ host: {nssm}"
+
+
+def test_an_overwritten_file_is_judged_and_named(ast_report: dict[str, object]) -> None:
+    """A file keeps its own DACL when it is overwritten, so each one that exists is read: one
+    others can write is named, a clean one and an absent one are not."""
+    held = ast_report["file_holders"]
+    assert isinstance(held, list)
+    assert len(held) == 1, f"expected the one broad file only: {held}"
+    assert "broad.exe" in held[0] and "BUILTIN\\Users" in held[0], held
+
+
+def test_the_files_are_judged_before_the_stop_and_after_the_write(
+    ast_report: dict[str, object],
+) -> None:
+    """The overwritten files are read before the helper is stopped, so a refusal costs a message
+    and not a stopped helper, and the written ones are read again after the .conf is written."""
+    offsets = ast_report["helper_offsets"]
+    assert isinstance(offsets, dict)
+    judged = sorted(offsets.get("Get-InstalledFileHolders", []))
+    stops = offsets.get("Stop-Service", [])
+    writes = ast_report["conf_write"]
+    assert isinstance(writes, list)
+    assert len(judged) == 2 and stops and len(writes) == 1, (
+        f"CONTROL FAILED: expected two file reads, a stop and one .conf write: {offsets}, {writes}"
+    )
+    assert judged[0] < min(stops), "the overwritten files are read only after the helper is stopped"
+    assert judged[1] > writes[0], "the written files are not read back after the .conf is written"
