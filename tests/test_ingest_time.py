@@ -69,7 +69,8 @@ def test_outbox_item_created_at_field() -> None:
         created_at=99.0,
     )
     assert item.created_at == 99.0
-    # Defaults to None when a backend doesn't surface it (e.g. SQL Server — no transforms).
+    # Defaults to None when the claim does not project it. The router and transform claims on every
+    # backend do (BACKLOG #7167); SQL Server's unordered outbound claim_ready is one that does not.
     bare = OutboxItem(
         id="1",
         message_id="m",

@@ -12,9 +12,11 @@ provider, unlike the live :func:`~messagefoundry.config.db_lookup.db_lookup` exc
 
 **Value + caveats.** Epoch seconds. In a **Router** it is the message's ingress receipt time; in a
 **Handler** it is when the message was handed to the transform stage (within the router's processing time
-of receipt — sub-second on a healthy pipeline). It is ``None`` where unavailable: **outside a run** (no
-active value), or on a backend that doesn't surface the row timestamp (the **SQL Server** backend, which
-is outbound-only and runs no transforms). A Handler that uses it **must tolerate ``None``** (fall back).
+of receipt — sub-second on a healthy pipeline). Every store backend's router and transform claims
+(SQLite, Postgres and SQL Server, single and batched) carry the row's ``created_at``, so inside a live
+router or transform run it is set. It is ``None`` **outside a run** (no active value, e.g. a helper
+called directly or a test). A helper that may be called that way **must tolerate ``None``** without
+reading a clock (leave the field empty, or use a value already in the message).
 
 **Layering (CLAUDE.md §4).** This config-layer module owns only the active-value holder + the accessor +
 the provider registration; the engine supplies the value per run via ``RunContext.ingest_time`` (the
@@ -36,7 +38,7 @@ __all__ = ["current_ingest_time", "set_active", "reset", "activated"]
 # Active value as a ContextVar (mirrors active_environment._active): the runner publishes the message's
 # enqueue time around each router/transform run (via the run_context provider below), so a call-time
 # current_ingest_time() inside a Handler resolves, and a clean reset restores the prior value. Default
-# None = "no active value" (outside a run, or a backend that doesn't surface it).
+# None = "no active value" (outside a router/transform run).
 _active: ContextVar[float | None] = ContextVar("mefor_active_ingest_time", default=None)
 
 
@@ -72,7 +74,7 @@ def current_ingest_time() -> float | None:
         if ts is not None and not msg["OBR-7"]:
             msg["OBR-7"] = format_hl7_timestamp(ts)
 
-    ``None`` outside a run, or on the SQL Server backend (it runs no transforms). Re-run-stable — the
+    ``None`` outside a router/transform run, on every store backend. Re-run-stable — the
     same message re-derives the same value (it's the persisted enqueue time, not a live clock read), so
     using it keeps a transform pure for at-least-once (unlike :func:`db_lookup`).
 

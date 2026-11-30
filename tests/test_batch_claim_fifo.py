@@ -369,6 +369,20 @@ async def test_limit_claims_at_most_n(store: Any) -> None:
     assert [it.message_id for it in rest] == mids[3:]
 
 
+async def test_batch_items_carry_created_at_like_the_single_claim(store: Any) -> None:
+    """BACKLOG #7167: each batch-claimed item carries its row's created_at, which the worker publishes
+    as the run's ingest time. SQL Server's batch OUTPUT used to leave it out, so a router or transform
+    run under ``fifo_claim_batch > 1`` there would have seen ``current_ingest_time()`` as None."""
+    channel = "IB_CREATED_AT"
+    times = [100.0, 101.5, 102.25]
+    await _seed_ingress(store, channel, times)
+    items = await store.claim_next_fifo_batch(
+        channel, now=200.0, stage=Stage.INGRESS.value, limit=8
+    )
+    assert len(items) == len(times)
+    assert [it.created_at for it in items] == pytest.approx(times)
+
+
 async def test_empty_lane_returns_empty(store: Any) -> None:
     assert (
         await store.claim_next_fifo_batch("NOPE", now=200.0, stage=Stage.INGRESS.value, limit=8)
