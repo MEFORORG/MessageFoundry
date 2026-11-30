@@ -181,6 +181,8 @@ class _SweepConn:
 
 
 def _sweeper(cur: _SweepCursor) -> tuple[SqlServerStore, list[int]]:
+    """``commits`` records 1 for a counted write commit and 0 for a read commit, in order; each
+    is also logged into ``cur.executed`` so a test can see where it fell between statements."""
     store = SqlServerStore.__new__(SqlServerStore)
     commits: list[int] = []
 
@@ -194,10 +196,16 @@ def _sweeper(cur: _SweepCursor) -> tuple[SqlServerStore, list[int]]:
 
     async def _commit(conn: Any) -> None:
         commits.append(1)
+        cur.executed.append("<commit>")
+
+    async def _commit_read(conn: Any) -> None:
+        commits.append(0)
+        cur.executed.append("<commit-read>")
 
     store._acquire = _acquire  # type: ignore[method-assign]
     store._cursor = _cursor  # type: ignore[method-assign]
     store._commit = _commit  # type: ignore[method-assign]
+    store._commit_read = _commit_read  # type: ignore[method-assign]
     return store, commits
 
 
@@ -208,14 +216,33 @@ async def test_the_sweep_counts_what_it_deleted_under_nocount() -> None:
     cur = _SweepCursor(zero=[zero], orphans=[orphan])
     store, commits = _sweeper(cur)
     assert await store.sweep_orphan_attachments() == 2
-    assert commits == [1]
+    # The header DELETE, then each of the two reclaimed groups, then the closing read commit.
+    assert commits == [1, 1, 1, 0]
 
 
 async def test_the_sweep_reports_nothing_when_nothing_went() -> None:
-    """The control: an empty store reclaims nothing and still commits once."""
+    """The control: an empty store reclaims nothing and counts no write commit."""
     store, commits = _sweeper(_SweepCursor(zero=[], orphans=[]))
     assert await store.sweep_orphan_attachments() == 0
-    assert commits == [1]
+    assert commits == [0, 0]
+
+
+async def test_the_sweep_commits_each_step_before_the_next_probe() -> None:
+    """Red before this fix (BACKLOG #5696, the hold on PR 3461): the sweep committed once at its
+    end, so every probe's key-range lock and every deleted header's lock was held for the whole
+    sweep, and a sibling shard's put into a probed gap or incref of the next header waited that
+    long. Now the header DELETE and each group commit before the next probe runs; the live
+    measurement is in ``tests/test_sqlserver_store.py`` (RANGELOCK-5696)."""
+    cur = _SweepCursor(zero=["b" * 64], orphans=["c" * 64, "d" * 64], racing=("e" * 64,))
+    store, _ = _sweeper(cur)
+    assert await store.sweep_orphan_attachments() == 3
+    seq = [sql for sql in cur.executed if sql.startswith(("DELETE", "<commit"))]
+    probes = [i for i, sql in enumerate(seq) if "WITH (HOLDLOCK)" in sql]
+    assert len(probes) == 4  # b's chunks, c, d, and the racing put's group, which it keeps
+    assert seq[0].startswith("DELETE FROM attachment ")
+    for at in probes:
+        assert seq[at - 1].startswith("<commit"), seq
+        assert seq[at + 1].startswith("<commit"), seq
 
 
 async def test_the_sweep_keeps_the_chunks_of_a_put_committing_under_it() -> None:
@@ -280,4 +307,5 @@ async def test_a_failed_sweep_rolls_back_through_the_discarding_rollback_after_t
     with pytest.raises(_Deadlocked):
         await store.sweep_orphan_attachments()
     assert events == ["cursor closed", "rollback_or_discard"]
-    assert commits == []
+    # The header DELETE committed before the first probe failed; that reclaim is kept.
+    assert commits == [1]

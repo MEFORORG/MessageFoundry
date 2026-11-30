@@ -13902,6 +13902,15 @@ class SqlServerStore(ServerCipherWalk):
                         *aged_args,
                     )
                     headers = {str(r[0]) for r in await cur.fetchall()}
+                    # Each step commits on its own, so no lock outlives it (BACKLOG #5696). A
+                    # probe of a missing key also range-locks the next key and the gap before it,
+                    # and one commit at the end held every such lock, and every deleted header's,
+                    # for the whole sweep: a sibling engine shard's put into a gap, or incref of a
+                    # header, waited that long and could pass command_timeout. Each step is a
+                    # complete reclaim on its own, so a failure later keeps the earlier ones and
+                    # a re-run finds the rest. An incref of a header deleted here still finds no
+                    # header and fails loud (BACKLOG #5615).
+                    await (self._commit(conn) if headers else self._commit_read(conn))
                     # Reclaim every header-less chunk group: those of the headers just deleted, and
                     # any left by an incomplete write. A plain read names the candidates; it sees
                     # this transaction's own deletes. Each is then deleted with a locking probe of
@@ -13910,10 +13919,10 @@ class SqlServerStore(ServerCipherWalk):
                     # one statement over every group deleted the chunks of a put that committed
                     # during it, under a header the snapshot could not see: a stored document that
                     # reads back empty (BACKLOG #5696). HOLDLOCK on one key waits on a put's
-                    # uncommitted header and holds off its insert until this commits. A sibling
-                    # ingress that holds a header's lock and increfs a header deleted above can
-                    # still deadlock with a probe; SQL Server then rolls one of the two back, and
-                    # either failure is raised to its caller.
+                    # uncommitted header and holds off its insert until this group commits. A
+                    # sibling ingress that holds a header's lock can still deadlock with a probe;
+                    # SQL Server then rolls one of the two back, and either failure is raised to
+                    # its caller.
                     await cur.execute(
                         "SELECT DISTINCT attachment_id FROM attachment_chunk"
                         " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
@@ -13929,9 +13938,13 @@ class SqlServerStore(ServerCipherWalk):
                         )
                         if await cur.fetchall():
                             groups.add(ref)
-                await self._commit(conn)
+                            await self._commit(conn)
+                        else:
+                            await self._commit_read(conn)
+                # Ends the candidate read's transaction when there was no group to probe.
+                await self._commit_read(conn)
             except Exception:
-                # The transaction may hold the probes' HOLDLOCK locks. After the cursor closes, as
+                # The transaction may hold a probe's HOLDLOCK locks. After the cursor closes, as
                 # put_attachment does, so a discarded connection cannot race its close.
                 await self._rollback_or_discard(conn)
                 raise

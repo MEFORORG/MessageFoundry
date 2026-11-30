@@ -5074,14 +5074,6 @@ async def _rangelock_rcsi(store: Any) -> bool:
 _UPDATE_INCREF = "UPDATE attachment SET refcount = refcount + 1 OUTPUT inserted.id WHERE id=?"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,  # only the blocked asserts; a setup or driver error still fails
-    reason=(
-        "BACKLOG #5696: the sweep holds every probe's key-range lock until one commit at its end,"
-        " so a sibling's put into the gap and incref of the next header wait for the whole sweep"
-    ),
-)
 async def test_the_sweep_does_not_hold_a_probe_range_lock_against_a_sibling(
     store, monkeypatch, capsys
 ) -> None:
