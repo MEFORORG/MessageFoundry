@@ -11,14 +11,19 @@ failover suite (Increment 3); here the leadership gate is a controllable stand-i
 
 from __future__ import annotations
 
+import asyncio
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import load_config
 from messagefoundry.pipeline.cluster import NullCoordinator
-from messagefoundry.pipeline.engine import Engine
+from messagefoundry.pipeline.engine import Engine, _SupportsDemoteHook
+from messagefoundry.pipeline.wiring_runner import TeardownReason
 
 
 class _FlipCoordinator(NullCoordinator):
@@ -38,17 +43,31 @@ class _FlipCoordinator(NullCoordinator):
         return True
 
 
-def _minimal_graph(cfgdir: Path, tmp_path: Path) -> None:
+def _minimal_graph(
+    cfgdir: Path, tmp_path: Path, *, extra_inbound: str | None = None, dirs_of: str | None = None
+) -> None:
+    """``dirs_of`` names the config dir whose ``in`` and ``out`` directories this graph reuses, so
+    a reload to it changes only what ``extra_inbound`` adds."""
     cfgdir.mkdir()
-    inbox = tmp_path / f"in-{cfgdir.name}"
-    inbox.mkdir()
+    tag = dirs_of or cfgdir.name
+    inbox = tmp_path / f"in-{tag}"
+    inbox.mkdir(exist_ok=True)
+    extra = ""
+    if extra_inbound is not None:
+        extra_box = tmp_path / f"{extra_inbound}-{cfgdir.name}"
+        extra_box.mkdir()
+        extra = (
+            f"inbound({extra_inbound!r}, File(directory={str(extra_box)!r}, pattern='*.hl7', "
+            "poll_seconds=0.05), router='r')"
+        )
     (cfgdir / "c.py").write_text(
         textwrap.dedent(
             f"""
             from messagefoundry import inbound, outbound, router, handler, Send, File
             inbound("in", File(directory={str(inbox)!r}, pattern="*.hl7", poll_seconds=0.05),
                     router="r")
-            outbound("out", File(directory={str(tmp_path / f"out-{cfgdir.name}")!r}, filename="x.hl7"))
+            {extra}
+            outbound("out", File(directory={str(tmp_path / f"out-{tag}")!r}, filename="x.hl7"))
 
             @router("r")
             def route(msg):
@@ -433,5 +452,195 @@ async def test_postgres_promotion_uses_recover_on_promotion_not_sweep(tmp_path: 
         assert eng._registry_runner is not None and eng._registry_runner.running is True
         assert len(promotion_calls) == 1  # the on-promotion recovery ran exactly once
         assert reset_calls == []  # NOT the SQL Server reset_stale_inflight branch
+    finally:
+        await eng.stop()
+
+
+# --- BACKLOG #5906: a lease lost after a reload's last leadership read ------------------------------
+
+
+class _EdgeFlipCoordinator(_FlipCoordinator):
+    """A :class:`_FlipCoordinator` with the demotion edge-trigger (ADR 0157 Inc 5): :meth:`demote`
+    fires it, as a real coordinator's fence does when this node stops leading."""
+
+    def __init__(self, *, leader: bool = False) -> None:
+        super().__init__(leader=leader)
+        self._on_demote: Callable[[], None] | None = None
+
+    def set_on_demote(self, callback: Callable[[], None] | None) -> None:
+        self._on_demote = callback
+
+    def demote(self) -> None:
+        self.leader = False
+        if self._on_demote is not None:
+            self._on_demote()
+
+
+class _ReleaseClock(asyncio.Lock):
+    """An ``asyncio.Lock`` that records which task released it, and when, on the loop's clock."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.releases: list[tuple[asyncio.Task[Any] | None, float]] = []
+
+    def release(self) -> None:
+        self.releases.append((asyncio.current_task(), asyncio.get_running_loop().time()))
+        super().release()
+
+
+@pytest.mark.parametrize("edge", [False, True], ids=["poll", "demote-edge"])
+async def test_a_lease_lost_inside_a_reload_is_torn_down_within_the_accepted_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edge: bool
+) -> None:
+    """BACKLOG #5906: the residual ``Engine._reconcile_graph`` states, which the owner accepted on
+    2026-11-30 with a test. A listener the reload binds just before the lease goes is torn down
+    within the owner's bound, measured from the reload's lock release. This pins current
+    behaviour."""
+    cfgdir = tmp_path / "cfg"
+    _minimal_graph(cfgdir, tmp_path)
+    reload_cfg = tmp_path / "cfg2"
+    _minimal_graph(reload_cfg, tmp_path, extra_inbound="in2", dirs_of=cfgdir.name)
+    coord: _FlipCoordinator = (
+        _EdgeFlipCoordinator(leader=True) if edge else _FlipCoordinator(leader=True)
+    )
+    # The variant's premise: only the edge variant gives the engine an edge to register.
+    assert isinstance(coord, _SupportsDemoteHook) is edge
+    eng = await Engine.create(
+        tmp_path / "bound.db",
+        poll_interval=0.05,
+        coordinator=coord,
+        egress_settings=EgressSettings(deny_by_default=False),
+    )
+    eng.add_registry(load_config(cfgdir))
+    await eng.start()
+    loop = asyncio.get_running_loop()
+    try:
+        rr = eng._registry_runner
+        assert rr is not None and rr.running and eng._graph_supervisor is not None
+        interval = eng._graph_reconcile_interval
+        assert 0.1 <= interval <= 1.0
+        # A pass that starts the teardown runs a few awaits before it reaches the stop.
+        pass_slack = 0.25
+        if edge:
+            # From here only the edge may wake the supervisor: one forced pass re-arms its wait on a
+            # poll that cannot elapse inside this test, so a poll that happens to land soon after
+            # the lease goes cannot stand in for the edge.
+            reconcile = eng._reconcile_graph
+            passed = asyncio.Event()
+
+            async def counted(**kwargs: Any) -> None:
+                await reconcile(**kwargs)
+                passed.set()
+
+            monkeypatch.setattr(eng, "_reconcile_graph", counted)
+            eng._graph_reconcile_interval = 3600.0
+            eng._graph_wake.set()
+            await asyncio.wait_for(passed.wait(), timeout=5.0)
+
+        stop_calls: list[tuple[float, dict[str, Any]]] = []
+        stop_called = asyncio.Event()
+        stop_returned = asyncio.Event()
+        runner_stop = rr.stop
+
+        async def timed_stop(**kwargs: Any) -> None:
+            stop_calls.append((loop.time(), kwargs))
+            stop_called.set()
+            try:
+                await runner_stop(**kwargs)
+            finally:
+                stop_returned.set()
+
+        monkeypatch.setattr(rr, "stop", timed_stop)
+        assert not rr._reload_lock.locked()
+        lock = _ReleaseClock()
+        monkeypatch.setattr(rr, "_reload_lock", lock)
+
+        torn = asyncio.Event()
+        torn_at: list[float] = []
+        lost_at: list[float] = []
+        source_stop_errors: list[BaseException] = []
+        edge_woke: list[bool] = []
+        start_inbound = rr._start_inbound_unsafe
+
+        async def bind_then_lose_the_lease(name: str) -> None:
+            await start_inbound(name)
+            if name != "in2":
+                return
+            source = rr._sources[name]  # the listener this reload bound
+            source_stop = source.stop
+
+            async def timed_source_stop() -> None:
+                try:
+                    await source_stop()
+                except BaseException as exc:  # reported below, not read as a timeout
+                    source_stop_errors.append(exc)
+                    raise
+                finally:
+                    torn_at.append(loop.time())
+                    torn.set()
+
+            monkeypatch.setattr(source, "stop", timed_source_stop)
+            # Step 2 of the reload, past its second leadership read: nothing in it refuses on
+            # leadership again.
+            lost_at.append(loop.time())
+            if isinstance(coord, _EdgeFlipCoordinator):
+                coord.demote()
+                # Hold the lock until the pass the edge woke is queued behind it. On a broken edge
+                # this times out, the reload goes on without it, and the assertion below names it.
+                try:
+                    await asyncio.wait_for(stop_called.wait(), timeout=2.0)
+                    edge_woke.append(True)
+                except TimeoutError:
+                    edge_woke.append(False)
+            else:
+                coord.leader = False
+
+        monkeypatch.setattr(rr, "_start_inbound_unsafe", bind_then_lose_the_lease)
+
+        reload_task = asyncio.create_task(rr.reload(load_config(reload_cfg)))
+        # Committed, not refused for the lease: the lease went after the reload's last read.
+        assert await reload_task == ()
+        assert lost_at, "the reload never bound in2, so no lease was lost inside it"
+        released = [at for task, at in lock.releases if task is reload_task]
+        assert len(released) == 1
+        t_release = released[0]
+        assert lost_at[0] <= t_release
+        assert edge_woke == ([True] if edge else []), (
+            "no teardown queued behind the reload within 2s of the demotion edge"
+        )
+
+        # The pass: at once on the edge, otherwise within one poll interval of the release.
+        try:
+            await asyncio.wait_for(stop_called.wait(), timeout=interval + 1.0)
+        except TimeoutError:
+            pytest.fail("no reconcile pass started the teardown within one interval of the release")
+        t_pass, stop_kwargs = stop_calls[0]
+        if edge:
+            assert t_pass - lost_at[0] <= pass_slack, t_pass - lost_at[0]
+        else:
+            assert t_pass <= t_release + interval + pass_slack, t_pass - t_release
+        # The bounded demotion teardown with the budget _stop_graph passes, not an unbounded stop.
+        assert stop_kwargs.get("reason") is TeardownReason.DEMOTE, stop_kwargs
+        budget = stop_kwargs.get("budget_seconds")
+        assert isinstance(budget, float) and budget > 0.0
+
+        # The owner's bound. It holds here with nothing in flight to quiesce; ``_reconcile_graph``
+        # says what a slow quiesce can add.
+        deadline = t_release + (0.0 if edge else interval) + budget
+        try:
+            await asyncio.wait_for(torn.wait(), timeout=max(0.0, deadline - loop.time()) + 0.5)
+        except TimeoutError:
+            pytest.fail(
+                f"the listener the reload bound was not torn down within {deadline - t_release:.2f}s "
+                "of the reload releasing its lock"
+            )
+        assert source_stop_errors == []
+        (t_torn,) = torn_at
+        # Measured from the release: the teardown waits on the reload's lock, so it cannot be earlier.
+        assert t_release <= t_torn <= deadline, (t_torn - t_release, deadline - t_release)
+        # The listener stop is the bounded source phase; the phases after it are not bounded, so
+        # the graph's final state is read once that teardown has returned, with no bound on it.
+        await asyncio.wait_for(stop_returned.wait(), timeout=10.0)
+        assert not rr.running and rr._sources == {}
     finally:
         await eng.stop()

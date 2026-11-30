@@ -3148,7 +3148,17 @@ class Engine:
     ) -> None:
         """Align the running graph with this node's leadership: start it on becoming leader, stop it on
         losing leadership. Serialized by ``_graph_lock`` so overlapping triggers can't double act.
-        The two keywords reach :meth:`_start_graph`."""
+        The two keywords reach :meth:`_start_graph`.
+
+        Residual the owner accepted on 2026-11-30 (BACKLOG #5906): what a reload runs after the
+        lease is lost past the last leadership read ``RegistryRunner.reload`` names stays up until
+        the teardown of a pass of this method (one ``_graph_reconcile_interval`` after the loss, or
+        at once on :meth:`_on_demote_edge`) gets ``_reload_lock`` after that reload and at least any
+        waiter queued ahead of it, and then for :meth:`_stop_graph`'s demotion teardown, whose
+        phases ``RegistryRunner._teardown_body`` bounds by shares of its budget that sum to more
+        than it, and whose overrunning listener stops ``_stop_sources_demote`` abandons rather than
+        ends; at least the ingress write in that window is not epoch-fenced, while claims and
+        terminal resolves are (ADR 0157) and each send re-checks leadership (``_may_send``)."""
         if self._registry_runner is None:
             return
         async with self._graph_lock:
