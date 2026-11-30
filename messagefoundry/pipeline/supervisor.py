@@ -70,6 +70,7 @@ from messagefoundry.pipeline.sharding import (
     require_unified_store,
     shard_ids,
 )
+from messagefoundry.redaction import safe_exc
 from messagefoundry.store.base import backend_converges_transform_state
 
 if TYPE_CHECKING:
@@ -1097,12 +1098,12 @@ async def _stop_crl_reload(crl_reload: CrlReloadRunner, install_signal_handlers:
     if install_signal_handlers:
         loop = asyncio.get_running_loop()
         for sig in _shutdown_signals():
-            try:  # noqa: SIM105
+            try:
                 loop.add_signal_handler(sig, stop.cancel)
-            except (NotImplementedError, ValueError, RuntimeError):
+            except (NotImplementedError, ValueError, RuntimeError) as exc:
                 # Unsupported on Windows event loops, as in _run_supervisor, and off the main
                 # thread. The main task's cancellation still cuts the wait there.
-                pass
+                _log_no_signal_handler(sig, exc, "the CRL reload stop")
     try:
         await asyncio.wait({stop})
     except asyncio.CancelledError:
@@ -1126,12 +1127,12 @@ async def _run_supervisor(
     if install_signal_handlers:
         loop = asyncio.get_running_loop()
         for sig in _shutdown_signals():
-            try:  # noqa: SIM105
+            try:
                 loop.add_signal_handler(sig, runner.cancel)
-            except (NotImplementedError, ValueError):
+            except (NotImplementedError, ValueError) as exc:
                 # add_signal_handler is unsupported on Windows event loops; KeyboardInterrupt below
                 # backstops Ctrl-C there. Non-fatal.
-                pass
+                _log_no_signal_handler(sig, exc, "the supervisor")
 
     # The drain's outcome is read from the supervisor, not from how run() ended.
     try:
@@ -1171,6 +1172,25 @@ async def _run_supervisor(
         )
         return 3
     return 1 if len(supervisor.crash_looped) == len(specs) else 0
+
+
+def _log_no_signal_handler(sig: signal.Signals, exc: Exception, stops: str) -> None:
+    """Say why ``sig`` got no handler to stop ``stops`` (BACKLOG #8190 item 9). A loop that takes
+    none, as on Windows, is expected there, so DEBUG; any other refusal is a WARNING."""
+    if isinstance(exc, NotImplementedError):
+        logger.debug(
+            "supervise: this event loop takes no %s handler; a Ctrl-C still stops %s",
+            sig.name,
+            stops,
+        )
+        return
+    logger.warning(
+        "supervise: no %s handler could be installed to stop %s (%s); a Ctrl-C to the main "
+        "thread still stops it",
+        sig.name,
+        stops,
+        safe_exc(exc),
+    )
 
 
 def _shutdown_signals() -> tuple[signal.Signals, ...]:

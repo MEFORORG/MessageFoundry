@@ -16,6 +16,7 @@ in memory, so no test opens a socket. The engine shards are a fake ``Supervisor`
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 import ssl
 import threading
@@ -256,3 +257,37 @@ def test_a_shutdown_signal_cuts_the_wait_on_a_blocked_crl_pass(
     # Left installed, as _run_supervisor's were, so a late signal is a no-op and never the default
     # action that would kill the process mid-flush.
     assert signal.SIGTERM in fleet.handlers, "a late SIGTERM must still reach a harmless handler"
+
+
+class _StopsAtOnce:
+    async def stop(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("refusal", "level"),
+    [(NotImplementedError(), logging.DEBUG), (ValueError("not the main thread"), logging.WARNING)],
+    ids=["no-handlers-on-this-loop", "refused"],
+)
+def test_a_signal_handler_the_loop_refuses_is_logged(
+    caplog: pytest.LogCaptureFixture, refusal: Exception, level: int
+) -> None:
+    """BACKLOG #8190 item 9: the refusal was passed over with nothing logged. A loop that takes
+    no handler at all, as on Windows, is DEBUG; any other refusal is a WARNING."""
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        def refuse(sig: int, callback: Callable[[], object], *args: object) -> None:
+            raise refusal
+
+        loop.add_signal_handler = refuse  # type: ignore[method-assign]
+        runner: Any = _StopsAtOnce()
+        await supervisor_module._stop_crl_reload(runner, True)
+
+    with caplog.at_level(logging.DEBUG, logger=supervisor_module.__name__):
+        asyncio.run(main())
+    records = [r for r in caplog.records if "handler" in r.getMessage()]
+    assert {r.levelno for r in records} == {level}
+    named = {s.name for s in supervisor_module._shutdown_signals()}
+    assert {n for n in named if any(n in r.getMessage() for r in records)} == named
