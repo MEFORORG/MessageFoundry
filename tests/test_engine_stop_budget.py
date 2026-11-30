@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -379,12 +380,12 @@ async def test_a_cancel_during_the_crl_runner_first_wait_propagates_as_on_main(
         await asyncio.gather(pass_task, return_exceptions=True)
 
 
-async def test_a_cancel_of_engine_stop_during_the_crl_first_wait_leaves_as_on_main(
+async def test_a_cancel_of_engine_stop_during_the_crl_first_wait_still_closes_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """As on main, the CRL stop comes before engine.stop()'s guarded teardown, so a cancel there
-    leaves engine.stop() at once and the store is not closed (measured on main 72ac872c9cd). This
-    pins main's behaviour, which this PR keeps; it is not a property to preserve."""
+    """BACKLOG #8190 items 32 and 68: every stop step is guarded now, so a cancel during the CRL
+    stop is held, the store still closes, and the cancel is raised after it. Before, the CRL stop
+    came ahead of the guarded teardown, and a cancel there left the store open."""
     eng = await _engine(tmp_path)
     runner = CrlReloadRunner(stop_timeout_seconds=30.0)
     pass_task = asyncio.ensure_future(_hangs())
@@ -407,7 +408,7 @@ async def test_a_cancel_of_engine_stop_during_the_crl_first_wait_leaves_as_on_ma
             await stopping
         await asyncio.sleep(0)
         assert pass_task.cancelled()
-        assert closed == []
+        assert closed == [True]
     finally:
         pass_task.cancel()
         await asyncio.gather(pass_task, return_exceptions=True)
@@ -484,3 +485,150 @@ def test_the_watch_deadline_and_the_crl_timeout_are_typed_apart() -> None:
 
     assert not isinstance(remote_debug_watch.StopDeadline(1.5), float)
     assert callable(_swapped)
+
+
+class _Raises:
+    """A stop step that raises ``exc``, and records that it ran."""
+
+    def __init__(self, exc: BaseException, ran: list[str], name: str) -> None:
+        self._exc, self._ran, self._name = exc, ran, name
+
+    async def stop(self) -> None:
+        self._ran.append(self._name)
+        raise self._exc
+
+
+class _Records:
+    def __init__(self, ran: list[str], name: str) -> None:
+        self._ran, self._name = ran, name
+
+    async def stop(self) -> None:
+        self._ran.append(self._name)
+
+
+@contextlib.asynccontextmanager
+async def _recording_close(
+    eng: Engine, monkeypatch: pytest.MonkeyPatch, ran: list[str]
+) -> AsyncIterator[None]:
+    """Record the store's close in ``ran``; close it unrecorded on the way out if the stop did
+    not, so a stop that skips the close cannot leave the store's worker holding the process."""
+    real_close = eng.store.close
+
+    async def _close() -> None:
+        ran.append("store close")
+        await real_close()
+
+    monkeypatch.setattr(eng.store, "close", _close)
+    try:
+        yield
+    finally:
+        if "store close" not in ran:
+            await real_close()
+
+
+def _engine_errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == engine_module.__name__]
+
+
+async def test_an_early_stop_step_that_raises_skips_no_later_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #8190 items 32 and 68: a runner stop ahead of the intake monitor that raised
+    skipped the monitor's stop, the drains and the store's close. Every step runs now, and the
+    error is raised once the store has closed. It is raised, so it is not also logged."""
+    eng = await _engine(tmp_path)
+    drain, _crl, _watch = _attach(eng)
+    ran: list[str] = []
+    eng._backup_runner = _Raises(RuntimeError("synthetic backup stop"), ran, "backup")  # type: ignore[assignment]
+    eng._update_check_runner = _Records(ran, "update check")  # type: ignore[assignment]
+    eng._intake_monitor = _Records(ran, "intake monitor")  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with (
+            caplog.at_level(logging.ERROR, logger=engine_module.__name__),
+            pytest.raises(RuntimeError, match="synthetic backup stop"),
+        ):
+            await eng.stop()
+    assert ran == ["backup", "update check", "intake monitor", "store close"]
+    assert len(drain.timeouts) == 1, "the alert-state drain was skipped"
+    assert _engine_errors(caplog) == []
+
+
+async def test_an_intake_monitor_stop_that_raises_an_error_still_closes_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #8190 item 7: the monitor's stop was guarded against a cancel only, so any other
+    error from it skipped the drains and the store's close."""
+    eng = await _engine(tmp_path)
+    drain, _crl, _watch = _attach(eng)
+    ran: list[str] = []
+    monitor = _Raises(RuntimeError("synthetic monitor stop"), ran, "intake monitor")
+    eng._intake_monitor = monitor  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with pytest.raises(RuntimeError, match="synthetic monitor stop"):
+            await eng.stop()
+    assert ran == ["intake monitor", "store close"]
+    assert len(drain.timeouts) == 1
+    assert eng._intake_monitor is None
+
+
+async def test_a_second_stop_step_failure_is_logged_and_the_first_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only one error can be raised, so each later one is logged when it is held, naming the
+    step, rather than lost."""
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
+    eng._backup_runner = _Raises(RuntimeError("first"), ran, "backup")  # type: ignore[assignment]
+    eng._registry_runner = _Raises(ValueError("second"), ran, "registry")  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with (
+            caplog.at_level(logging.ERROR, logger=engine_module.__name__),
+            pytest.raises(RuntimeError, match="first"),
+        ):
+            await eng.stop()
+    assert ran == ["backup", "registry", "store close"]
+    [record] = _engine_errors(caplog)
+    assert "'registry runner' failed after the 'backup runner' step" in record.getMessage()
+    assert record.exc_info is not None and isinstance(record.exc_info[1], ValueError)
+
+
+async def test_a_cancel_in_an_early_step_is_raised_and_its_held_error_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cancel is raised in place of an error a step raised, so that error is logged."""
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
+    eng._backup_runner = _Raises(RuntimeError("held"), ran, "backup")  # type: ignore[assignment]
+    eng._cert_expiry_runner = _Raises(asyncio.CancelledError(), ran, "cert")  # type: ignore[assignment]
+    eng._update_check_runner = _Records(ran, "update check")  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with (
+            caplog.at_level(logging.ERROR, logger=engine_module.__name__),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await eng.stop()
+    assert ran == ["backup", "cert", "update check", "store close"]
+    [record] = _engine_errors(caplog)
+    assert "failed after the stop was cancelled" in record.getMessage()
+    assert record.exc_info is not None and isinstance(record.exc_info[1], RuntimeError)
+
+
+async def test_a_system_exit_in_a_step_skips_the_rest_but_not_the_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A SystemExit is not held as an error is: the steps left are skipped, the store still
+    closes, and it is raised in place of an earlier error, which is then logged."""
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
+    eng._backup_runner = _Raises(RuntimeError("held"), ran, "backup")  # type: ignore[assignment]
+    eng._cert_expiry_runner = _Raises(SystemExit(3), ran, "cert")  # type: ignore[assignment]
+    eng._update_check_runner = _Records(ran, "update check")  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with (
+            caplog.at_level(logging.ERROR, logger=engine_module.__name__),
+            pytest.raises(SystemExit),
+        ):
+            await eng.stop()
+    assert ran == ["backup", "cert", "store close"]
+    [record] = _engine_errors(caplog)
+    assert "interrupted by SystemExit" in record.getMessage()

@@ -529,21 +529,22 @@ class _FailingBackupRunner:
         raise RuntimeError("synthetic stop step failure")
 
 
-async def test_a_stop_that_raises_before_the_close_keeps_the_lease(
+async def test_a_stop_step_that_raises_still_reaches_the_close_and_releases_the_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Item 1: a stop that raises before it reaches the store's close keeps the lease, since the
-    store and the graph may still use the pools; a later stop that reaches the close releases it."""
+    """Item 1, as BACKLOG #8190 items 32 and 68 changed it: a step that raises no longer skips
+    the store's close, so the lease is released once, the error is still raised, and a later
+    stop releases nothing more."""
     monkeypatch.setattr(row_seal, "_leases", 0)
     eng = await _engine(tmp_path / "e.db")
-    pool = row_seal._transit_pool()
     eng._backup_runner = _FailingBackupRunner()
-    with pytest.raises(RuntimeError, match="synthetic stop step failure"):
-        await eng.stop()
-    assert row_seal._leases == 1
-    assert row_seal._transit_pool() is pool, "the early raise detached pools still in use"
-    eng._backup_runner = None
-    await eng.stop()
+    try:
+        with pytest.raises(RuntimeError, match="synthetic stop step failure"):
+            await eng.stop()
+        assert row_seal._leases == 0
+    finally:
+        eng._backup_runner = None
+        await eng.stop()  # and closes the store, whatever the first stop reached
     assert row_seal._leases == 0
 
 
