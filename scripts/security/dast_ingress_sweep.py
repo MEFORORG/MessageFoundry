@@ -1304,9 +1304,10 @@ def main(argv: list[str] | None = None) -> int:
         verdict = {0: "PASS", 1: "FINDINGS", 2: "COULD NOT MEASURE (fail closed)"}[code]
         receipt["verdict"] = verdict
         lines = receipt_lines(receipt, verdict)
-    except (KeyError, TypeError, ValueError) as exc:
-        # A policy missing a nested key must not escape as a traceback: that exits 1, the FINDINGS
-        # code, and the CI canary loop would read it as a detection.
+    except Exception as exc:  # noqa: BLE001 - a judging failure must be 2, never 1
+        # A policy missing or mis-shaping a nested key must not escape as a traceback: that exits 1,
+        # the FINDINGS code, and the CI canary loop would read it as a detection. load_policy checks
+        # only top-level keys, so a list where a mapping belongs raises AttributeError here.
         annotate("error", f"{_PREFIX}: cannot evaluate the run: {exc!r} (fail closed)")
         return 2
     print("\n".join(lines))

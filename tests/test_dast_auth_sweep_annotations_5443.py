@@ -216,15 +216,29 @@ def test_the_ingress_sweep_prints_no_raw_workflow_command() -> None:
     planted = 'def main():\n    print(f"::error::x {exc}")\n    print(f"::{level}::{m}")\n'
     assert _raw_workflow_command_prints(planted) == [2, 3]
     source = _INGRESS.read_text(encoding="utf-8")
-    assert "annotate(" in source, "the ingress sweep prints no annotation at all; re-read this test"
+    tree = ast.parse(source)
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "annotate"
+    ]
+    # Six sites call it today; fewer means an annotation went missing or moved out of reach.
+    assert len(calls) >= 6, f"the ingress sweep calls annotate() {len(calls)} times"
     raw = _raw_workflow_command_prints(source)
     assert raw == [], f"raw workflow-command prints at lines {raw}; route them through annotate()"
-    tree = ast.parse(source)
-    assert not [
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name in {"annotate", "workflow_value"}
-    ], "the ingress sweep defines its own escape; import the auth sweep's instead"
+
+    def own_escapes(module: ast.Module) -> list[str]:
+        return [
+            node.name
+            for node in ast.walk(module)
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            and node.name in {"annotate", "workflow_value"}
+        ]
+
+    assert own_escapes(ast.parse(planted.replace("def main", "def workflow_value"))), "blind check"
+    assert own_escapes(tree) == [], "the ingress sweep defines its own escape; import the auth one"
 
 
 @pytest.mark.parametrize(
@@ -242,7 +256,32 @@ def test_an_ingress_sweep_failure_is_one_annotation(
 
     monkeypatch.setattr(ingress, "run_sweep", run_sweep)
     assert ingress.main(["--policy", str(ingress.DEFAULT_POLICY)]) == 2
-    lines = capsys.readouterr().err.splitlines()
+    line = _assert_one_ingress_annotation(capsys.readouterr().err)
+    assert "line one%0A::notice::forged%0D%0Aline three %250A" in line, line
+
+
+def test_an_ingress_judging_failure_of_any_kind_exits_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mis-shaped nested policy key raises AttributeError in evaluate(); that must exit 2 with
+    one annotation, not escape as a traceback, which exits 1, the FINDINGS code."""
+
+    async def run_sweep(policy: dict[str, Any], **_: Any) -> dict[str, Any]:
+        return {}
+
+    def evaluate(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
+        raise AttributeError(_FORGED)
+
+    monkeypatch.setattr(ingress, "run_sweep", run_sweep)
+    monkeypatch.setattr(ingress, "evaluate", evaluate)
+    assert ingress.main(["--policy", str(ingress.DEFAULT_POLICY)]) == 2
+    # This arm prints the exception's repr, so the line break arrives as a literal backslash-n.
+    line = _assert_one_ingress_annotation(capsys.readouterr().err)
+    assert "AttributeError(" in line, line
+
+
+def _assert_one_ingress_annotation(stderr: str) -> str:
+    lines = stderr.splitlines()
     assert len(lines) == 1, lines
     assert lines[0].startswith(f"::error::{ingress._PREFIX}: "), lines
-    assert "line one%0A::notice::forged%0D%0Aline three %250A" in lines[0], lines
+    return lines[0]
