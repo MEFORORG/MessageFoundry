@@ -1217,6 +1217,12 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
                 enrolment_code=body.enrolment_code,
             )
         except ValueError as exc:
+            if type(exc) is ValueError:
+                # BACKLOG #8156 items 12, 15: the service's own refusals are ValueError subclasses
+                # (MfaConfirmRefused, EnrolmentCodeRefused). A bare one is a fault, such as
+                # aiosqlite's closed connection, so it goes to the generic 500 and its driver text
+                # never reaches the client.
+                raise
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
         if elevation.token is None:
             if elevation.session_lost:

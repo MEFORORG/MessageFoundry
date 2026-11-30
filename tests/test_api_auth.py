@@ -374,6 +374,42 @@ async def test_mfa_enroll_confirm_and_step_up_gate(
         assert r.status_code == 200
 
 
+async def test_a_driver_value_error_on_the_confirm_is_a_500_without_its_text(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED when: ``POST /me/mfa/confirm`` answers a bare ``ValueError`` from the store, such as
+    aiosqlite's closed connection, as a 400 that echoes the driver's text (BACKLOG #8156 items 12,
+    15), or the guard leaves the rotated session live (item 17). The service's own refusal, a
+    ``ValueError`` subclass, still answers 400 with its message."""
+    service = await _service(
+        engine,
+        AuthSettings(
+            admin_write_min_interval_seconds=0,
+            require_mfa=False,
+            mfa_verify_min_elapsed_seconds=0,
+        ),
+    )
+    uid = await _add(service, "adm", Role.ADMINISTRATOR)
+    async with _client(engine, service, raise_app_exceptions=False) as c:
+        tok = (await _login(c, "adm")).json()["token"]
+        _r, tok = await _reauth(c, tok, purpose="mfa_confirm")
+        unstaged = await c.post("/me/mfa/confirm", json={"code": "123456"}, headers=_auth(tok))
+        assert unstaged.status_code == 400
+        assert unstaged.json()["detail"] == "no enrollment in progress"
+        _r, tok = await _reauth(c, tok, purpose="mfa_enroll")
+        secret = (await c.post("/me/mfa/enroll", headers=_auth(tok))).json()["secret"]
+        _r, tok = await _reauth(c, tok, purpose="mfa_confirm")
+
+        async def closed_connection(*_args: object, **_kwargs: object) -> bool:
+            raise ValueError("no active connection")
+
+        monkeypatch.setattr(engine.store, "enable_totp", closed_connection)
+        r = await c.post("/me/mfa/confirm", json={"code": fresh_totp(secret)}, headers=_auth(tok))
+        assert r.status_code == 500, r.text
+        assert "no active connection" not in r.text
+        assert await engine.store.list_sessions(uid) == []
+
+
 async def test_mfa_verify_accepts_recovery_code_once(engine: Engine) -> None:
     service = await _service(
         engine,

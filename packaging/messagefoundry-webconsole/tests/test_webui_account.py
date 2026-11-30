@@ -275,6 +275,34 @@ async def test_mfa_verify_wrong_code_and_no_enrollment(engine: Engine) -> None:
         assert user is not None and not user.totp_enabled
 
 
+async def test_a_driver_value_error_on_the_console_confirm_is_not_shown_on_the_page(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED when: the console's confirm renders a bare ``ValueError``, such as aiosqlite's closed
+    connection, on the account page as a 400 with the driver's text (BACKLOG #8156 items 12, 15).
+    It goes to the engine's generic 500 instead. The service's own refusals are subclasses, and
+    ``test_mfa_verify_wrong_code_and_no_enrollment`` pins that they still render with a 400."""
+    service = await _service(engine)
+    await _add(service, "op", Role.OPERATOR)
+
+    async def closed_connection(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("no active connection")
+
+    app = create_app(engine, auth=service, serve_ui=True, webauthn_rp_from_request=True)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        await _cookie_login(c, "op")
+        monkeypatch.setattr(service, "confirm_mfa_enrollment", closed_connection)
+        await _mint_action(c, "/ui/account/mfa/confirm")
+        r = await c.post(
+            "/ui/account/mfa/verify",
+            data={"code": "123456"},
+            headers={"Sec-Fetch-Site": "same-origin"},
+        )
+        assert r.status_code == 500, r.text
+        assert "no active connection" not in r.text
+
+
 async def test_mfa_confirm_form_is_unlock_reentry(engine: Engine) -> None:
     # The standalone GET confirm form never re-shows the secret, and the L4b actions sit in the
     # right continuation registries (password POST in NEITHER).

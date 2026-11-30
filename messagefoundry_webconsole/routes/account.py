@@ -713,6 +713,11 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 status_code=400,
             )
         except ValueError as exc:
+            if type(exc) is ValueError:
+                # A fault, not a refusal (BACKLOG #8156 items 12, 15): the service raises its own
+                # refusals as ValueError subclasses, so a bare one, such as aiosqlite's closed
+                # connection, is not shown on the page with its driver text.
+                raise
             # At least: unknown account, no enrollment staged, or a factor bound meanwhile
             # (BACKLOG #3014, #3061) — back to the account page.
             return await _account_response(

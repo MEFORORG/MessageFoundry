@@ -53,6 +53,10 @@ this line.**
   they answered 400. The console reads the refusal-versus-defect rule through
   `api.security.is_account_read_refusal`, which replaces `account_read_errors`. A seam change.
   (`BACKLOG #5559`)
+- **The TOTP confirm no longer shows a bare `ValueError` on the account page.** A bare one, such as
+  aiosqlite's closed connection, is a fault rather than a refusal of the confirm, so it goes to the
+  engine's generic `500` and its driver text no longer reaches the page. The confirm's own
+  refusals still re-render the account page with a 400 and their message. (`BACKLOG #8156`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
