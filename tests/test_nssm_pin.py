@@ -1305,3 +1305,106 @@ def test_the_service_smoke_caches_nssm_only_through_the_installers_check() -> No
     # Caching is a convenience: a failure in it must not skip the smoke steps after it.
     for step in (staging, steps[save]):
         assert step.get("continue-on-error") is True, f"{step.get('name')} can red the smoke"
+
+
+# ---------------------------------------------------------- the owner arm of Get-BroadWriteHolders
+
+# Each case: (key, owner SID GetOwner returns, or None when GetOwner throws; the owner's NAME;
+# whether the folder must read as administrator-owned). Access is empty, so only the owner arm
+# decides. The SIDs are synthetic; none names a real machine.
+_OWNER_CASES: tuple[tuple[str, str | None, str, bool], ...] = (
+    # Positive controls: a refusal-only check would fail these.
+    ("system", "S-1-5-18", "NT AUTHORITY\\SYSTEM", True),
+    ("domain-500", "S-1-5-21-1111-2222-3333-500", "HOST\\Administrator", True),
+    ("domain-512", "S-1-5-21-1111-2222-3333-512", "DOM\\Domain Admins", True),
+    ("domain-518", "S-1-5-21-1111-2222-3333-518", "DOM\\Schema Admins", True),
+    ("domain-519", "S-1-5-21-1111-2222-3333-519", "DOM\\Enterprise Admins", True),
+    # An admin RID with no machine or domain prefix (BACKLOG #6184).
+    ("appcontainer-500", "S-1-15-2-1111-2222-3333-4444-5555-6666-500", "pkg", False),
+    ("capability-512", "S-1-15-3-1024-1111-2222-3333-512", "cap", False),
+    ("service-519", "S-1-5-80-1111-2222-3333-4444-519", "NT SERVICE\\x", False),
+    ("short-domain-500", "S-1-5-21-1111-500", "odd", False),
+    ("long-domain-500", "S-1-5-21-1111-2222-3333-4444-500", "odd", False),
+    ("domain-1500", "S-1-5-21-1111-2222-3333-1500", "HOST\\user", False),
+    ("domain-user", "S-1-5-21-1111-2222-3333-1001", "HOST\\user", False),
+    # The owner could not be read as a SID: its name is never matched (BACKLOG #6184).
+    ("name-ends-500", None, "HOST\\backup-500", False),
+    ("name-like-sid", None, "S-1-5-21-1111-2222-3333-500", False),
+    ("name-like-system", None, "S-1-5-18", False),
+)
+
+
+@pytest.fixture(scope="module")
+def owner_report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """Run the real Get-BroadWriteHolders from BOTH installers over a stubbed Get-Acl, in one pwsh."""
+    if shutil.which("pwsh") is None:
+        pytest.skip("SKIP (nothing run): pwsh not on PATH")
+    root = tmp_path_factory.mktemp("ownerarm")
+    rows = ", ".join(
+        "@{ key = "
+        + _psq(key)
+        + "; sid = "
+        + ("$null" if sid is None else _psq(sid))
+        + "; name = "
+        + _psq(name)
+        + " }"
+        for key, sid, name, _ in _OWNER_CASES
+    )
+    lines = ["& {", "  $ErrorActionPreference = 'Stop'", "  $res = @{}"]
+    for script in _WITH_BLOCK:
+        lines += [
+            "  $tree = [System.Management.Automation.Language.Parser]::ParseFile("
+            f"{_psq(str(_path(script)))}, [ref]$null, [ref]$null)",
+            "  $fn = $tree.Find({ $args[0] -is "
+            "[System.Management.Automation.Language.FunctionDefinitionAst] -and "
+            "$args[0].Name -eq 'Get-BroadWriteHolders' }, $true)",
+            f"  if (-not $fn) {{ throw 'not defined in {script}: Get-BroadWriteHolders' }}",
+            "  . ([scriptblock]::Create($fn.Extent.Text))",
+            # Get-Acl is stubbed AFTER the lift, so the function calls the stand-in.
+            "  foreach ($row in @(" + rows + ")) {",
+            "    $script:case = $row",
+            "    function Get-Acl {",
+            "      param($LiteralPath, $Path, $ErrorAction)",
+            "      $o = [pscustomobject]@{ Owner = $script:case.name; Access = @() }",
+            "      $o | Add-Member -MemberType ScriptMethod -Name GetOwner -Value {",
+            "        if ($null -eq $script:case.sid) { throw 'owner could not be translated' }",
+            "        [pscustomobject]@{ Value = $script:case.sid } }",
+            "      $o",
+            "    }",
+            "    $out = @(Get-BroadWriteHolders -Path 'C:\\stand-in')",
+            f"    $res[{_psq(script)} + '|' + $row.key] = @($out | ForEach-Object {{ \"$_\" }})",
+            "  }",
+        ]
+    lines += ["  $res | ConvertTo-Json -Depth 4 -Compress", "}"]
+    harness = root / f"owner-{uuid.uuid4().hex}.ps1"
+    harness.write_text("\n".join(lines), encoding="utf-8")
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(harness)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"harness failed:\n{(proc.stderr + proc.stdout)[:3000]}"
+    parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+@pytest.mark.parametrize("script", _WITH_BLOCK)
+@pytest.mark.parametrize(
+    ("key", "sid", "name", "admin"), _OWNER_CASES, ids=[c[0] for c in _OWNER_CASES]
+)
+def test_the_owner_arm_trusts_an_admin_rid_only_under_a_domain_sid(
+    owner_report: dict[str, Any], script: str, key: str, sid: str | None, name: str, admin: bool
+) -> None:
+    """An admin RID counts only as the last part of S-1-5-21-a-b-c-RID, read as a SID (#6184)."""
+    found_key = f"{script}|{key}"
+    assert found_key in owner_report, f"CONTROL FAILED: the harness did not run {found_key!r}"
+    found = owner_report[found_key]
+    found = [found] if isinstance(found, str) else list(found or [])
+    if admin:
+        assert found == [], f"{script}: owner {sid} must read as administrator-owned: {found}"
+    else:
+        assert any("(owner, so implicitly WRITE_DAC)" in f and name in f for f in found), (
+            f"{script}: owner {sid!r} named {name!r} must be reported as able to write: {found}"
+        )

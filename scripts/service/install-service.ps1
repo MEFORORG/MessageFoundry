@@ -268,17 +268,32 @@ function Get-BroadWriteHolders {
     # _WIN_ADMIN_RIDS records that the built-in Administrator (500), Domain Admins (512), Schema
     # Admins (518) and Enterprise Admins (519) vary per domain. Without them a folder an admin ran
     # `takeown` on, or one restored from a backup, is refused for being owned by an administrator.
+    #
+    # ONLY UNDER A MACHINE OR DOMAIN PREFIX, and only on a SID (BACKLOG #6184). Those RIDs name an
+    # administrator only as the last part of S-1-5-21-<three sub-authorities>-<RID>, the form
+    # wiring.py's _is_well_known_admin_sid requires. A suffix match alone would also trust an
+    # AppContainer, capability or other non-domain SID whose last part happens to be 500, 512, 518
+    # or 519, and a malformed S-1-5-21-1-500 no Windows API produces. [0-9] and \z, not \d and $:
+    # \d also takes non-ASCII digits, and $ also matches before a trailing newline. The same
+    # accepted limitation as that function's applies: an admin RID under ANOTHER machine's
+    # authority, such as a volume restored from elsewhere, still passes.
+    #
+    # NEVER ON THE OWNER'S NAME. When the owner cannot be read as a SID, the name is all there is,
+    # and a name is account text whoever creates the account chooses, so "backup-500" or a name
+    # spelled like a SID would pass a pattern match. An owner that could not be read as a SID is
+    # reported, so a folder nobody established as administrator-owned is never read as one.
     $ownerSid = $null
     try {
         $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    } catch { $ownerSid = "$($acl.Owner)" }
+    } catch { $ownerSid = $null }
     # COMPARED AS TEXT, NOT CAST. A RID is a 32-bit UNSIGNED value and [int] is signed, so casting
     # overflows on a real SID: measured, TrustedInstaller's last group is 2271478464 and
     # `[int]"2271478464"` throws "Value was either too large or too small for an Int32" -- which
     # under $ErrorActionPreference = "Stop" aborted this whole check on an ordinary Program Files
     # folder. A string compare answers the only question being asked and cannot overflow.
-    $ownerRid = if ($ownerSid -match '-(\d+)$') { $Matches[1] } else { "" }
-    if (($allowed -notcontains $ownerSid) -and ($ownerRid -notin @("500", "512", "518", "519"))) {
+    $ownerIsAdmin = ($null -ne $ownerSid) -and (($allowed -ccontains $ownerSid) -or
+        ($ownerSid -cmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-(500|512|518|519)\z'))
+    if (-not $ownerIsAdmin) {
         $found += "$($acl.Owner) (owner, so implicitly WRITE_DAC)"
     }
 
