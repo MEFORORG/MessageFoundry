@@ -1075,15 +1075,11 @@ async def _full_then_config_only_passes(
     cfg = tmp_path / "config"
     cfg.mkdir()
     (cfg / "feed.py").write_text("# router")
-    store = await _store_with_rows(tmp_path / "msg.db", key_b64)
+    settings = _settings(dest, key_b64, retention_keep=keep, **over)
     ss = _store_settings(tmp_path / "msg.db", key_b64)
-    runner = BackupRunner(
-        store,
-        _settings(dest, key_b64, retention_keep=keep, **over),
-        store_settings=ss,
-        config_dir=cfg,
-    )
+    store = await _store_with_rows(tmp_path / "msg.db", key_b64)
     try:
+        runner = BackupRunner(store, settings, store_settings=ss, config_dir=cfg)
         full = await runner.run_once(now=1000.0)
         assert full is not None and not full.config_only
         config_only: list[Path] = []
@@ -1146,6 +1142,14 @@ async def test_archive_holds_store_reads_the_first_member_under_the_archive_key(
     assert _archive_holds_store(full, keys=[other, key]) is True
     assert _archive_holds_store(config_only[0], keys=[key]) is False
     assert _archive_holds_store(full, keys=[other]) is None
+    plain = dest / "planted.mfbak.plain"
+    with tarfile.open(plain, "w") as tar:
+        info = tarfile.TarInfo("store.db")
+        info.size = 4
+        tar.addfile(info, io.BytesIO(b"SQLi"))
+    # On a keyed box a plaintext archive is one the verify refuses, so its head is not trusted.
+    assert _archive_holds_store(plain, keys=[key]) is None
+    assert _archive_holds_store(plain, keys=[]) is True
     junk = dest / "junk.mfbak"
     junk.write_bytes(b"not an archive")
     assert _archive_holds_store(junk, keys=[key]) is None
@@ -1173,11 +1177,11 @@ async def test_a_full_archive_under_a_retired_key_still_counts_as_holding_a_stor
     cfg = tmp_path / "config"
     cfg.mkdir()
     (cfg / "feed.py").write_text("# router")
-    store = await _store_with_rows(tmp_path / "msg.db", key_b64)
     new_key = generate_key()
     rotated = StoreSettings(
         path=str(tmp_path / "msg.db"), encryption_key=new_key, encryption_keys_retired=key_b64
     )
+    store = await _store_with_rows(tmp_path / "msg.db", key_b64)
     try:
         before = BackupRunner(
             store,
@@ -1201,6 +1205,52 @@ async def test_a_full_archive_under_a_retired_key_still_counts_as_holding_a_stor
     assert sorted(p.name for p in dest.iterdir()) == sorted(
         Path(r.archive_path).name for r in (full, old_config_only, newest)
     )
+
+
+async def test_a_server_db_store_prunes_a_full_archive_as_before(tmp_path, key_b64) -> None:
+    """A server-DB store never runs a full pass, so an archive kept for it would never be pruned.
+    Its config-only passes prune as before, the full archive a SQLite past left included."""
+    from messagefoundry.config.settings import StoreBackend
+
+    dest = tmp_path / "backups"
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "feed.py").write_text("# router")
+    settings = _settings(dest, key_b64, retention_keep=1)
+    ss = _store_settings(tmp_path / "msg.db", key_b64)
+    store = await _store_with_rows(tmp_path / "msg.db", key_b64)
+    try:
+        runner = BackupRunner(store, settings, store_settings=ss, config_dir=cfg)
+        full = await runner.run_once(now=1000.0)
+        assert full is not None and not full.config_only
+        object.__setattr__(store, "backend", StoreBackend.POSTGRES)
+        latest = await runner.run_once(now=2000.0)
+        assert latest is not None and latest.config_only and latest.pruned == 1
+    finally:
+        await store.close()
+    assert sorted(p.name for p in dest.glob("mefor-backup-*")) == [Path(latest.archive_path).name]
+
+
+async def test_a_keyring_that_does_not_resolve_prunes_nothing(
+    tmp_path, key_b64, monkeypatch, caplog
+) -> None:
+    """Without the keyring, an archive under a retired key cannot be told apart, so a config-only
+    pass prunes nothing and says so, rather than read heads under the active key alone."""
+    from messagefoundry.pipeline import dr_backup as dr
+
+    def keyring_fault(*_a: object, **_k: object) -> list[bytes]:
+        raise OSError("synthetic key service fault")
+
+    monkeypatch.setattr(dr, "_decrypt_keyring", keyring_fault)
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.dr_backup"):
+        dest, full, config_only, _ = await _full_then_config_only_passes(
+            tmp_path, key_b64, keep=1, config_only_passes=2
+        )
+    records = [r.getMessage() for r in caplog.records]
+    assert sorted(p.name for p in dest.iterdir()) == sorted(
+        [full.name, *(p.name for p in config_only)]
+    )
+    assert any("pruned nothing on this config-only pass" in m for m in records), records
 
 
 @pytest.mark.parametrize("damaged", ["newest kept", "none"])

@@ -1268,9 +1268,10 @@ per tier which of those its code provides, and an operator carries the rest
   `UploadRetentionRunner` plus an opportunistic pass at save time, a pruned pair audited `upload.prune`
   with the gaps stated in [§2](#2-where-phi-lives--data-at-rest-inventory) (ASVS 5.2.4, #291); an operator `DELETE` is an additional removal path. **`.mfbak` archives** are bounded
   by **keep-N** (`[backup].retention_keep`, `0` = keep all): the `BackupRunner` prunes older archives at
-  the destination and nothing else expires them — there is no age window. A config-only pass can keep
-  one archive more than `retention_keep`, the newest that holds a store snapshot, until the next full
-  pass prunes it; the `retention_keep` row of [CONFIGURATION.md](CONFIGURATION.md) says when (BACKLOG #6606). **One archive is deliberately
+  the destination and nothing else expires them — there is no age window. On a SQLite store a
+  config-only pass can leave more than `retention_keep` archives, at least the newest that holds a
+  store snapshot, until the next full pass prunes; the `retention_keep` row of
+  [CONFIGURATION.md](CONFIGURATION.md) says when (BACKLOG #6606). **One archive is deliberately
   outside that bound:** a backup that fails its restore-verify keeps a `.failed` suffix instead of the
   canonical archive name, which is what stops it spending a retention slot and evicting a good copy — so the
   keep-N glob cannot match it either, **no engine path expires it**, and an operator clears it (ADR 0049,

@@ -814,11 +814,14 @@ class BackupRunner:
         # A store on the frozen v1 writer has no salt: the frames are then sealed under the DEK and
         # charged to the DEK's row, which is where that store's own values are counted too.
         salt = self._store_salt() if key is not None else None
-        # What keep-N reads an archive's first member under, to tell which archives hold a store
-        # snapshot (BACKLOG #6606; see `_prune_keep_n`). Only a config-only pass needs it: a full
-        # pass publishes such an archive itself.
-        peek_keys: list[bytes] = []
-        if config_only and key is not None and s.retention_keep > 0:
+        # Whether keep-N keeps the newest archive holding a store snapshot (BACKLOG #6606; see
+        # `_prune_keep_n`), and the keys it reads archive heads under to tell. Only a config-only
+        # pass on a store whose other passes are full: a full pass publishes such an archive
+        # itself, and a server-DB store never runs the full pass that would prune the one kept.
+        # `None` is a keyring that did not resolve; this pass then prunes nothing.
+        spare_store_archive = config_only and not self._is_server_db() and s.retention_keep > 0
+        peek_keys: list[bytes] | None = []
+        if spare_store_archive and key is not None:
             peek_keys = await self._keep_n_keyring(key)
 
         ext = _ENCRYPTED_EXT if key is not None else _PLAINTEXT_EXT
@@ -1051,7 +1054,17 @@ class BackupRunner:
 
         # keep-N prune runs only after that rename, so the candidate set contains this archive and
         # every earlier archive that also passed — and nothing that failed (AC-6).
-        if config_only:
+        if not spare_store_archive:
+            pruned = self._prune_keep_n(dest_dir, inst, just_written=archive_path)
+        elif peek_keys is None:
+            # Without the keyring an archive under a retired key cannot be told apart, so pruning
+            # could take the only one holding a store. Nothing is pruned; a later pass does it.
+            log.warning(
+                "DR backup: keep-N pruned nothing on this config-only pass: the store's keyring "
+                "did not resolve, so it cannot tell which archives hold a store snapshot"
+            )
+            pruned = 0
+        else:
             # Off the loop: telling which archives hold a store reads and decrypts their heads.
             pruned = await asyncio.to_thread(
                 self._prune_keep_n,
@@ -1060,8 +1073,6 @@ class BackupRunner:
                 just_written=archive_path,
                 holds_store=functools.partial(_archive_holds_store, keys=peek_keys),
             )
-        else:
-            pruned = self._prune_keep_n(dest_dir, inst, just_written=archive_path)
 
         return BackupResult(
             archive_path=str(archive_path),
@@ -1574,13 +1585,13 @@ class BackupRunner:
         ``retention_keep = 1`` that keeps ZERO while the pass reports success -- a data-loss defect,
         not an off-by-one in a report.
 
-        ``holds_store`` is given on a CONFIG-ONLY pass, and keeps the newest archive holding a store
-        snapshot out of the prune (BACKLOG #6606). Every archive counts the same against
-        ``retention_keep``, so without it ``retention_keep`` config-only passes in a row, such as
-        ``messagefoundry backup --config-only`` on a SQLite store, pruned every full archive and left
-        nothing the store could be restored from. :func:`_store_archive_to_spare` says which archive
-        it keeps. It keeps at most one beyond ``retention_keep``, so the destination stays bounded,
-        and the next full pass prunes it as usual."""
+        ``holds_store`` is given on a CONFIG-ONLY pass on a store that is not server-DB, and keeps
+        the newest archive holding a store snapshot out of the prune (BACKLOG #6606). Every archive
+        counts the same against ``retention_keep``, so without it ``retention_keep`` passes of
+        ``messagefoundry backup --config-only`` in a row on a SQLite store pruned every full archive
+        and left nothing the store could be restored from. :func:`_store_archive_to_spare` says which
+        archive it keeps. It keeps at most one beyond ``retention_keep``, and the next full pass
+        prunes it as usual."""
         keep = self._settings.retention_keep
         if keep <= 0:
             return 0
@@ -1736,12 +1747,11 @@ class BackupRunner:
 
     # --- helpers -------------------------------------------------------------
 
-    async def _keep_n_keyring(self, active: bytes) -> list[bytes]:
+    async def _keep_n_keyring(self, active: bytes) -> list[bytes] | None:
         """The store's decrypt-capable keyring, for keep-N to read archive heads under, off the loop
         where :func:`_resolve_off_loop` allows, so an archive under a retired key still counts as
-        holding a store. When the keyring does not resolve, the active key alone is used and the
-        fault is logged; an archive under another key then counts as one that may hold a store
-        (see :func:`_store_archive_to_spare`), so the pass is not failed for it."""
+        holding a store. ``None`` when it does not resolve, logged; the pass then prunes nothing,
+        rather than read heads under the active key alone and take the only full archive."""
         try:
             keys = await _resolve_off_loop(
                 self._store_settings,
@@ -1749,13 +1759,11 @@ class BackupRunner:
                     _decrypt_keyring, self._store_settings, posture=self._hop_posture
                 ),
             )
-        except Exception as exc:  # noqa: BLE001 -- any key-seam fault falls back, logged
+        except Exception as exc:  # noqa: BLE001 -- any fault here only stops this pass's prune
             log.warning(
-                "DR backup: keep-N could not resolve the store's retired keys (%s); it reads "
-                "archive heads under the active key only",
-                safe_exc(exc),
+                "DR backup: keep-N could not resolve the store's keyring (%s)", safe_exc(exc)
             )
-            return [active]
+            return None
         # The active key leads even where the keyring resolved without it; a repeat costs a compare.
         return [active, *keys]
 
@@ -4654,7 +4662,7 @@ def _verify_in_staging(
         return VerifyResult(
             "PASS",
             integrity_ok=True,
-            reason="config-only archive (server-DB store, DBA-delegated DB)",
+            reason="config-only archive: no store to check, and it carries a config file",
         )
     snap = _extract_member(tar_path, _STORE_MEMBER, staging, secure=secure)
     if snap is None:
@@ -6536,9 +6544,15 @@ class _StoreMemberGuard:
         self._raw.write(head)
 
 
-def _first_member_name(head: bytes, *, reader: str = "the config-only restore") -> str | None:
+def _first_member_name(
+    head: bytes,
+    *,
+    reader: str = "the config-only restore",
+    then: str = "the checks after the decrypt decide whether it carries a store",
+) -> str | None:
     """The name of the first member of the tar that ``head`` opens, or ``None`` if it does not parse.
-    ``reader`` names the caller in the debug line."""
+    ``reader`` and ``then`` name the caller, and what follows from a head it cannot read, in the
+    debug line."""
     try:
         with tarfile.open(fileobj=io.BytesIO(head), mode="r:") as tar:
             first = tar.next()
@@ -6546,7 +6560,10 @@ def _first_member_name(head: bytes, *, reader: str = "the config-only restore") 
         # The type alone, never the message: these bytes are decrypted archive content, and a
         # parse error's message is not known never to quote them.
         log.debug(
-            "%s could not read the decrypted tar's first member (%s)", reader, type(exc).__name__
+            "%s could not read the decrypted tar's first member (%s); %s",
+            reader,
+            type(exc).__name__,
+            then,
         )
         return None
     return None if first is None else first.name
@@ -6557,14 +6574,16 @@ class _HeadCollected(Exception):
 
 
 class _HeadSink:
-    """A write-only sink that keeps the first :data:`_GUARD_HEAD_BYTES` of a decrypted archive in
-    memory, then stops the decrypt by raising :class:`_HeadCollected`. Nothing reaches disk."""
+    """A write-only sink that keeps at most the first :data:`_GUARD_HEAD_BYTES` of a decrypted
+    archive in memory, then stops the decrypt by raising :class:`_HeadCollected`. Nothing reaches
+    disk. The decrypt still reads and opens a whole frame, up to the chunk size the archive's
+    header declares, before it writes here."""
 
     def __init__(self) -> None:
         self.head = bytearray()
 
     def write(self, data: bytes) -> int:
-        self.head += data
+        self.head += data[: _GUARD_HEAD_BYTES - len(self.head)]
         if len(self.head) >= _GUARD_HEAD_BYTES:
             raise _HeadCollected
         return len(data)
@@ -6575,12 +6594,16 @@ def _archive_holds_store(path: Path, *, keys: list[bytes]) -> bool | None:
     full backup always writes as ``store.db``: ``True`` or ``False``, or ``None`` when that member
     cannot be read, as for an archive under a key not in ``keys``, or one that is damaged or gone.
     An encrypted archive's head is decrypted, and so authenticated, under its own key, in memory
-    only. For keep-N (BACKLOG #6606)."""
+    only. A plaintext archive is read only where ``keys`` is empty, on a box with no store key:
+    on a keyed box the verify refuses one as a downgrade (BACKLOG #5818), so it is ``None`` here
+    too. For keep-N (BACKLOG #6606)."""
     from messagefoundry.store.backup_codec import MAGIC
 
     try:
         with open(path, "rb") as src:
             if src.read(len(MAGIC)) != MAGIC:
+                if keys:
+                    return None
                 src.seek(0)
                 head = src.read(_GUARD_HEAD_BYTES)
             else:
@@ -6598,7 +6621,9 @@ def _archive_holds_store(path: Path, *, keys: list[bytes]) -> bool | None:
             "DR backup: keep-N could not read the head of %s (%s)", path.name, type(exc).__name__
         )
         return None
-    name = _first_member_name(head, reader="keep-N")
+    name = _first_member_name(
+        head, reader="keep-N", then=f"{path.name} counts as one that may hold a store"
+    )
     return None if name is None else name == _STORE_MEMBER
 
 
@@ -6641,7 +6666,7 @@ def _tar_has_config_file(tar_path: Path) -> bool:
     the first one. A hard link does not count: the backup writes the first copy of a file as a
     regular member, so a link alone names bytes the archive does not hold."""
     with tarfile.open(tar_path, "r:") as tar:
-        return any(m.isfile() and m.name.startswith(_CONFIG_PREFIX) for m in tar)
+        return any(m.isfile() and _is_config_payload_member(m) for m in tar)
 
 
 def _tar_has_member(tar_path: Path, name: str) -> bool:
@@ -6659,8 +6684,8 @@ def _tar_has_member(tar_path: Path, name: str) -> bool:
     return True
 
 
-#: How much of the decrypted tar :class:`_StoreMemberGuard` reads its first member from: room for a
-#: PAX extended header and the header after it, many times over.
+#: How much of the decrypted tar :class:`_StoreMemberGuard` and keep-N's :class:`_HeadSink` read the
+#: first member from: room for a PAX extended header and the header after it, many times over.
 _GUARD_HEAD_BYTES = 64 * 1024
 
 
