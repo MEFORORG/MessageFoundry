@@ -2249,6 +2249,14 @@ class EnrolmentCodeRefused(ValueError):
         super().__init__(ENROLMENT_CODE_REFUSED)
 
 
+class MfaConfirmRefused(ValueError):
+    """:meth:`AuthService.confirm_mfa_enrollment` refused the confirm itself: no such account, no
+    enrolment staged, or a factor bound meanwhile. A ``ValueError`` subclass so the routes can tell
+    it from a bare ``ValueError`` a store driver raises, which is a fault and not a refusal, and
+    must not reach the client as a 400 that carries the driver's text (BACKLOG #8156 items 12, 15).
+    """
+
+
 class EnrolmentCodeIssueRefused(ValueError):
     """An Administrator's, or the host command's, issue of an enrolment code was refused (ADR 0207
     section 4). ``reason`` is a closed-set code; the message is operator-facing and names no code."""
@@ -13851,9 +13859,11 @@ class AuthService:
     ) -> None:
         """Run the cap for the owner of a session that has ALREADY been rotated.
 
-        A failure here is logged, never raised. The old token is gone by now, and the ceremony has
-        committed its own writes (an enabled factor, stored recovery codes, a consumed code), so an
-        exception would strand the user with neither token and lose recovery codes they never saw.
+        A failure here is logged, never raised. The old token is gone by now, so an exception would
+        strand the user with neither token. A ceremony may also have committed its own writes by now
+        (an enabled factor, stored recovery codes, a consumed code), and there it would lose
+        recovery codes they never saw too. The TOTP confirm has not: it rotates before it enables
+        (BACKLOG #1902), so here only its code's step is spent (BACKLOG #8156 item 12).
         Skipping one cap run costs at most one session over the cap until the next sign-in runs it.
 
         **The catch is broad on purpose (BACKLOG #2283).** Every call inside is a store read or
@@ -18520,8 +18530,9 @@ class AuthService:
         """Confirm a staged enrollment by proving a live TOTP code. On success: activate MFA, mint the
         single-use recovery codes (returned **once**, plaintext, for the user to save), mark the
         current session MFA-verified, re-key the session (ASVS 7.2.4), audit + notify. Raises
-        :class:`ValueError` for an unknown account or when no enrollment is staged. Accepts a
-        directory account, for the reason :meth:`begin_mfa_enrollment` states.
+        :class:`MfaConfirmRefused`, a :class:`ValueError`, for an unknown account or when no
+        enrollment is staged. Accepts a directory account, for the reason
+        :meth:`begin_mfa_enrollment` states.
 
         Returns an :class:`Elevation` whose ``recovery_codes`` carry the plaintext codes; a wrong code
         (or a time-step already consumed -- single-use, BACKLOG #1021) elevates nothing and carries
@@ -18556,8 +18567,8 @@ class AuthService:
         **The factor-binding rule is asked again after the lookup** (BACKLOG #3061), as
         :meth:`finish_webauthn_registration` asks it. A pending session on an account that gained a
         passkey since the route's gate asked, for example one bound on another session during the
-        lookup, raises :class:`ValueError` (audited ``auth.mfa_denied``) before the code is checked,
-        so no step is spent, no recovery codes are minted and MFA stays off. A TOTP enabled by
+        lookup, raises :class:`MfaConfirmRefused` (audited ``auth.mfa_denied``) before the code is
+        checked, so no step is spent, no recovery codes are minted and MFA stays off. A TOTP enabled by
         another confirm meanwhile is not refused here: the enable's compare-and-set ends this
         session, as above. A session revoked before that ask returns ``session_lost``, audited
         ``auth.mfa_failed`` with ``reason=session_lost`` and ``phase=enroll`` (BACKLOG #3807).
@@ -18578,10 +18589,10 @@ class AuthService:
         arrived = totp.wall_clock()
         user = await self._load_user(identity.user_id)
         if user is None:
-            raise ValueError("no such user")
+            raise MfaConfirmRefused("no such user")
         secret = await self._totp_secret(user)
         if not secret:
-            raise ValueError("no enrollment in progress")
+            raise MfaConfirmRefused("no enrollment in progress")
         # The stored cell this code is checked against. The enable below turns TOTP on only while
         # the row still holds this cell (BACKLOG #3025), so a begin from another session that
         # stages a different secret inside the ceremony cannot decide which factor is enabled.
@@ -18619,7 +18630,7 @@ class AuthService:
                 await self._audit_factor_refusal(
                     identity, user, op="confirm_mfa_enrollment", ceremony="totp", client=client
                 )
-                raise ValueError(self._TOTP_FACTOR_PRESENT)
+                raise MfaConfirmRefused(self._TOTP_FACTOR_PRESENT)
         # ADR 0207, A3: the code is read here, after the lookup and the factor check, and before
         # the TOTP step is consumed, so a refused code costs the holder no step. Not when the row
         # the lookup returned already has TOTP on (another confirm enabled it meanwhile): that is
@@ -18661,7 +18672,9 @@ class AuthService:
         # the rotation has succeeded; on a lost session MFA stays off and the staged secret stays put,
         # and the user signs in again and confirms with a code from a later step (this one is spent).
         # The cost: if enable_totp itself fails after a good rotation, the new token is never handed
-        # back, so the user is signed out with MFA still off. That fails closed. A retry is not
+        # back, and THE GUARD below asks the store to end the rotated session, so the user signs in
+        # again. MFA stays off unless the enable committed before it failed (BACKLOG #8156 items 10,
+        # 16). That fails closed. A retry is not
         # always a plain one (vault BACKLOG #3113): it needs a code from a later step, since this one
         # is spent, and where the enable matched no row (#2224, below) a reset may have cleared the
         # staged secret, so the user starts the enrolment again.
@@ -18682,128 +18695,157 @@ class AuthService:
             )
         if elevation.token is None:  # not ``ok``, spelled so mypy narrows the token below
             return elevation
-        spent: EnrolmentCodeOutcome | None = None
-        if code_digest is None:
-            enabled = await self._store.enable_totp(
-                identity.user_id, recovery_code_hashes=hashes, expected_secret_cell=verified_cell
-            )
-        else:
-            # ADR 0207 Amendment A, A3: the spend folded into the enable's own conditional write.
-            spent = await self._store.enable_totp_spending_enrolment_code(
-                identity.user_id,
-                recovery_code_hashes=hashes,
-                expected_secret_cell=verified_cell,
-                code_digest=code_digest,
-            )
-            enabled = spent is not None
-        if not enabled:
-            # BACKLOG #2224, #3025: the conditional enable matched no row, for example because an
-            # administrator's reset cleared the staged secret inside the rotation window, a second
-            # confirm enabled TOTP first, or a second begin staged a secret this confirm never
-            # verified. This confirm turns nothing on and its codes are dropped. The
-            # rotated session was stamped MFA-verified against a factor that is gone or not this
-            # ceremony's, so it is ended rather than handed back: ``session_lost``, the same
-            # fail-closed answer as a session revoked before the rotation.
-            #
-            # Known cost: ``_elevated`` already ran the session cap for the rotated session, so
-            # at the cap that run may have ended the account's oldest full session, and it stays
-            # ended. The order is #1902's, rotate first and enable last, and is kept. Vault BACKLOG
-            # #3113 item 8 is declined for that reason: enabling first would undo #1902.
-            #
-            # A store refusal of the revoke is logged, not raised, so the confirm still answers
-            # ``session_lost`` (vault BACKLOG #3113). That covers aiosqlite's closed connection
-            # too, which it raises as a bare ``ValueError`` before sqlite3 is reached. A defect
-            # the helper re-raises still propagates, and the outer ``finally`` writes the refusal
-            # row first, so no exception the revoke raises can skip it.
-            #
-            # THE RETRY (BACKLOG #3025). Left live, the rotated session stays stamped MFA-verified
-            # on a factor that is not enabled, so a revoke the helper logged and answered False
-            # is tried once more. Which raises that covers, and when the session can still stay
-            # live, is stated once, in docs/SECURITY.md under ``auth.mfa_enroll_refused``. A raise
-            # from the first attempt that the helper does not answer False propagates with no
-            # second one, so the retry is never awaited while an exception is propagating; a
-            # cancellation can still land during the retry itself. The retry recovers only a
-            # refusal that has cleared by then, such as a deadlock victim; at least a closed
-            # connection refuses it too. ``session_ended`` records whether either attempt
-            # landed, as far as the confirm saw. The row's own write is soft too, so a store
-            # fault there is logged at ERROR rather than replacing the answer, or a defect
-            # already propagating. Known limit: a cancellation can land after the store
-            # committed a revoke, and the row then says ``session_ended: false`` for a session
-            # that did end.
-            rotated = hash_token(elevation.token)
-            refused = audit_write_errors()
-            session_ended = False
-            try:
-                session_ended = await write_audit_soft(
-                    lambda: self._store.revoke_session(rotated),
-                    log=_log,
-                    message="a refused TOTP enrolment for %s had its revoke refused; retrying",
-                    args=lambda: (scrub_log_argument(identity.username),),
-                    errors=refused,
-                    defects=AUDIT_WRITE_DEFECTS,
+        # THE GUARD (BACKLOG #8156 item 17). From here the rotated token exists, and nobody holds it
+        # until this returns. A raise or a cancellation before then hands it back to no one, so the
+        # guard asks the store to end the rotated session, twice if the first ask does not land,
+        # before the exception propagates, for example ``enable_totp`` raising, or the
+        # ``auth.mfa_enrolled`` row raising after the enable committed. The first leaves MFA off
+        # unless the enable committed before it raised (item 16); the second leaves TOTP on with
+        # recovery codes nobody saw (#1902, item 14). The guard does not change either; it only ends
+        # the session. A cancel that lands during a refused first ask skips the second, as
+        # _revoke_rotated_shielded says. The refused confirm's own exit is not guarded: it ends the
+        # session itself, as THE RETRY says. Not BaseException, for the reason _stamp_to_rotation
+        # gives. A raise inside ``_elevated`` after its rotation, at least its
+        # ``auth.session_rotated`` row or a cancel in its cap run, is not covered here: the rotated
+        # token never reaches this method.
+        rotated = hash_token(elevation.token)
+        guarded = True
+        try:
+            spent: EnrolmentCodeOutcome | None = None
+            if code_digest is None:
+                enabled = await self._store.enable_totp(
+                    identity.user_id,
+                    recovery_code_hashes=hashes,
+                    expected_secret_cell=verified_cell,
                 )
-                if session_ended:
-                    self._forget_reproof_counts((rotated,))
-                if not session_ended:
+            else:
+                # ADR 0207 Amendment A, A3: the spend folded into the enable's own conditional
+                # write.
+                spent = await self._store.enable_totp_spending_enrolment_code(
+                    identity.user_id,
+                    recovery_code_hashes=hashes,
+                    expected_secret_cell=verified_cell,
+                    code_digest=code_digest,
+                )
+                enabled = spent is not None
+            if not enabled:
+                # The refused confirm ends the session itself (THE RETRY, below), so the guard does
+                # not revoke it a third time on a raise from there.
+                guarded = False
+                # BACKLOG #2224, #3025: the conditional enable matched no row, for example because
+                # an administrator's reset cleared the staged secret inside the rotation window, a
+                # second confirm enabled TOTP first, or a second begin staged a secret this confirm
+                # never verified. This confirm turns nothing on and its codes are dropped. The
+                # rotated session was stamped MFA-verified against a factor that is gone or not this
+                # ceremony's, so it is ended rather than handed back: ``session_lost``, the same
+                # fail-closed answer as a session revoked before the rotation.
+                #
+                # Known cost: ``_elevated`` already ran the session cap for the rotated session, so
+                # at the cap that run may have ended the account's oldest full session, and it stays
+                # ended. The order is #1902's, rotate first and enable last, and is kept. Vault
+                # BACKLOG #3113 item 8 is declined for that reason: enabling first would undo #1902.
+                #
+                # A store refusal of the revoke is logged, not raised, so the confirm still answers
+                # ``session_lost`` (vault BACKLOG #3113). That covers aiosqlite's closed connection
+                # too, which it raises as a bare ``ValueError`` before sqlite3 is reached. A defect
+                # the helper re-raises still propagates, and the outer ``finally`` writes the
+                # refusal row first, so no exception the revoke raises can skip it.
+                #
+                # THE RETRY (BACKLOG #3025). Left live, the rotated session stays stamped
+                # MFA-verified though this confirm enabled no factor (BACKLOG #8156 item 10), so a
+                # revoke the helper logged and answered False is tried once more. Which raises that
+                # covers, and when the session can still stay live, is stated once, in
+                # docs/SECURITY.md, in the ``auth.mfa_enroll_refused`` paragraph under "Multi-factor
+                # authentication (TOTP, WP-14)" (item 22). A raise from the first attempt that the
+                # helper does not answer False propagates with no second one, so the retry is never
+                # awaited while an exception is propagating; a cancellation can still land during
+                # the retry itself. The retry recovers only a refusal that has cleared by then, such
+                # as a deadlock victim; at least a closed connection refuses it too.
+                # ``session_ended`` records whether either attempt landed, as far as the confirm
+                # saw. The row's own write is soft too, so a store fault there is logged at ERROR
+                # rather than replacing the answer, or a defect already propagating. Known limit: a
+                # cancellation can land after the store committed a revoke, and the row then says
+                # ``session_ended: false`` for a session that did end.
+                refused = audit_write_errors()
+                session_ended = False
+                try:
                     session_ended = await write_audit_soft(
                         lambda: self._store.revoke_session(rotated),
                         log=_log,
-                        message=(
-                            "a refused TOTP enrolment for %s could not end the session it rotated"
-                        ),
+                        message="a refused TOTP enrolment for %s had its revoke refused; retrying",
                         args=lambda: (scrub_log_argument(identity.username),),
                         errors=refused,
                         defects=AUDIT_WRITE_DEFECTS,
                     )
                     if session_ended:
                         self._forget_reproof_counts((rotated,))
-                        _log.warning(
-                            "a refused TOTP enrolment for %s ended the session it rotated on retry",
-                            scrub_log_argument(identity.username),
+                    if not session_ended:
+                        session_ended = await write_audit_soft(
+                            lambda: self._store.revoke_session(rotated),
+                            log=_log,
+                            message=(
+                                "a refused TOTP enrolment for %s could not end the session it"
+                                " rotated"
+                            ),
+                            args=lambda: (scrub_log_argument(identity.username),),
+                            errors=refused,
+                            defects=AUDIT_WRITE_DEFECTS,
                         )
-            finally:
+                        if session_ended:
+                            self._forget_reproof_counts((rotated,))
+                            _log.warning(
+                                "a refused TOTP enrolment for %s ended the session it rotated on"
+                                " retry",
+                                scrub_log_argument(identity.username),
+                            )
+                finally:
+                    await write_audit_soft(
+                        lambda: self._audit_enroll_refused(
+                            identity, session_ended, verified_cell=verified_cell, client=client
+                        ),
+                        log=_log,
+                        message="a refused TOTP enrolment for %s could not write its refusal row",
+                        args=lambda: (scrub_log_argument(identity.username),),
+                        errors=refused,
+                        defects=AUDIT_WRITE_DEFECTS,
+                    )
+                return Elevation(session_lost=True)
+            await self._audit("auth.mfa_enrolled", actor=identity.username, client=client)
+            # TOTP is on and the session rotated, so a fault here must not lose the token and the
+            # recovery codes (BACKLOG #1902): both writes are soft, logged at ERROR, never raised.
+            # ``defects`` is empty because a raise would report a bound factor as a failure.
+            if spent is not None:
+                used = spent  # narrowed, for the lambda
                 await write_audit_soft(
-                    lambda: self._audit_enroll_refused(
-                        identity, session_ended, verified_cell=verified_cell, client=client
-                    ),
+                    lambda: self._record_code_spent(identity, used, "totp", client=client),
                     log=_log,
-                    message="a refused TOTP enrolment for %s could not write its refusal row",
+                    message="the enrolment code spent by %s could not record its rows",
                     args=lambda: (scrub_log_argument(identity.username),),
-                    errors=refused,
-                    defects=AUDIT_WRITE_DEFECTS,
+                    errors=(RowSealError, *audit_write_errors()),
+                    defects=(),
                 )
-            return Elevation(session_lost=True)
-        await self._audit("auth.mfa_enrolled", actor=identity.username, client=client)
-        # TOTP is on and the session rotated, so a fault here must not lose the token and the
-        # recovery codes (BACKLOG #1902): both writes are soft, logged at ERROR, never raised.
-        # ``defects`` is empty because a raise would report a bound factor as a failure.
-        if spent is not None:
-            used = spent  # narrowed, for the lambda
-            await write_audit_soft(
-                lambda: self._record_code_spent(identity, used, "totp", client=client),
-                log=_log,
-                message="the enrolment code spent by %s could not record its rows",
-                args=lambda: (scrub_log_argument(identity.username),),
-                errors=(RowSealError, *audit_write_errors()),
-                defects=(),
+            else:
+                await self._clear_stale_enrolment_code(user)
+            # ADR 0197 Amendment A: enrolment now comes BEFORE the first rotation, so whoever
+            # intercepts an issued credential can enrol their own authenticator without rotating.
+            # The notice to a must-change account says so, and says what to do.
+            await self._notify_security(
+                MFA_ENABLED,
+                username=user.username,
+                email=user.notify_email,
+                client=client,
+                detail={"issued_credential": True} if user.must_change_password else None,
             )
-        else:
-            await self._clear_stale_enrolment_code(user)
-        # ADR 0197 Amendment A: enrolment now comes BEFORE the first rotation, so whoever intercepts
-        # an issued credential can enrol their own authenticator without rotating. The notice to a
-        # must-change account says so, and says what to do.
-        await self._notify_security(
-            MFA_ENABLED,
-            username=user.username,
-            email=user.notify_email,
-            client=client,
-            detail={"issued_credential": True} if user.must_change_password else None,
-        )
-        # vault BACKLOG #2145: a first sign-in under require_mfa finishes HERE, so without this it
-        # left no baseline and the account's next sign-in failed open again. Not for a NEW
-        # address: see _mark_login_address_known. Last, after the audit row, so no address is known
-        # for an enrolment with no row; tests/test_login_new_ip.py pins the order (BACKLOG #2964).
-        await self._mark_login_address_known(identity.user_id, client, enrolment=user)
+            # vault BACKLOG #2145: a first sign-in under require_mfa finishes HERE, so without this
+            # it left no baseline and the account's next sign-in failed open again. Not for a NEW
+            # address: see _mark_login_address_known. Last, after the audit row, so no address is
+            # known for an enrolment with no row; tests/test_login_new_ip.py pins the order (BACKLOG
+            # #2964).
+            await self._mark_login_address_known(identity.user_id, client, enrolment=user)
+        except (Exception, asyncio.CancelledError) as exc:
+            if guarded:
+                await self._revoke_rotated_shielded(rotated, exc)
+            raise
         return elevation
 
     async def _audit_enroll_refused(

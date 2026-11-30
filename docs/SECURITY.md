@@ -4418,11 +4418,16 @@ revoke once more (BACKLOG #3025). It retries a raise in `audit_write_errors()`
 before it rotates it, so the rotated session is stamped MFA-verified from the moment it exists. It
 can stay live until its own timers end it in at least these cases: the revoke does not land, because
 the first attempt is refused and the retry does not land either, or because the first attempt meets
-a cancellation or a raise the helper does not answer False, so no second attempt runs; `enable_totp`
-itself raises, so no revoke runs; the `auth.session_rotated` audit write raises, after the rotation
-and before `enable_totp`; a cancellation lands during the session-cap run that follows the rotation,
-also before `enable_totp`; or the `auth.mfa_enrolled` audit write raises, after `enable_totp` turned
-TOTP on. While the session lives, it counts as a full session under `[auth].max_sessions_per_user`.
+a cancellation or a raise the helper does not answer False, so no second attempt runs; the
+`auth.session_rotated` audit write raises, after the rotation and before `enable_totp`; or a
+cancellation lands during the session-cap run that follows the rotation, also before `enable_totp`.
+After the rotation has handed the confirm its token, a raised `Exception` or a cancellation, for
+example from `enable_totp` itself or from the `auth.mfa_enrolled` audit write after `enable_totp`
+turned TOTP on, first asks the store to end the rotated session, and asks again when that first ask
+does not land, unless a cancellation lands during it (BACKLOG #8156). The session stays live when no
+ask lands. Ending it changes nothing about TOTP: after the `auth.mfa_enrolled` raise, TOTP stays on
+with recovery codes nobody saw, and so it does wherever `enable_totp` committed before it raised.
+While the session lives, it counts as a full session under `[auth].max_sessions_per_user`.
 Its token is not handed back in any case. The compare is on the stored ciphertext, so at least a
 store-key rotation that re-encrypts the column inside the window refuses too. That refusal reads as
 `secret_replaced` although no second enrolment started.

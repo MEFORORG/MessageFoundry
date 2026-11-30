@@ -2887,6 +2887,156 @@ async def test_a_refused_enable_whose_revoke_hits_a_defect_still_writes_its_refu
         await store.close()
 
 
+async def test_a_refused_enable_whose_refusal_row_raises_still_answers_session_lost(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RED when: a store refusal of the ``auth.mfa_enroll_refused`` row's own write replaces the
+    ``session_lost`` answer, or is not logged at ERROR (BACKLOG #8156 item 4). The revoke itself
+    landed, so the rotated session is gone."""
+    store = await _store()
+    try:
+        service = AuthService(store, AuthSettings(mfa_verify_min_elapsed_seconds=0))
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+        real_enable = store.enable_totp
+
+        async def reset_then_enable(
+            user_id: str,
+            *,
+            recovery_code_hashes: list[str],
+            expected_secret_cell: str | None,
+            now: float | None = None,
+        ) -> bool:
+            await store.disable_totp(user_id)
+            return await real_enable(
+                user_id,
+                recovery_code_hashes=recovery_code_hashes,
+                expected_secret_cell=expected_secret_cell,
+                now=now,
+            )
+
+        real_record = store.record_audit
+
+        async def refuse_refusal_row(action: str, **kwargs: Any) -> Any:
+            if action == "auth.mfa_enroll_refused":
+                raise RuntimeError("the audit write was refused")
+            return await real_record(action, **kwargs)
+
+        monkeypatch.setattr(store, "enable_totp", reset_then_enable)
+        monkeypatch.setattr(store, "record_audit", refuse_refusal_row)
+        with caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"):
+            refused = await service.confirm_mfa_enrollment(
+                identity, fresh_totp(enroll.secret), token=token
+            )
+        assert refused.session_lost is True and refused.token is None
+        assert refused.recovery_codes == ()
+        assert await store.list_sessions(identity.user_id) == []
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("could not write its refusal row" in r.getMessage() for r in errors)
+    finally:
+        await store.close()
+
+
+# --- BACKLOG #8156 item 17: a raise after the rotation ends the rotated session --------------------
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [RuntimeError("the store refused the enable"), asyncio.CancelledError()],
+    ids=["raise", "cancelled"],
+)
+async def test_an_enable_that_raises_ends_the_rotated_session(
+    monkeypatch: pytest.MonkeyPatch, fault: BaseException
+) -> None:
+    """RED when: a raise or a cancellation from ``enable_totp``, after the rotation, leaves the
+    rotated session live and stamped MFA-verified, with its token handed back to no one (BACKLOG
+    #8156 item 17). The exception still propagates, MFA stays off, and the session is ended."""
+    store = await _store()
+    try:
+        service = AuthService(store, AuthSettings(mfa_verify_min_elapsed_seconds=0))
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+
+        async def broken_enable(*_args: object, **_kwargs: object) -> bool:
+            raise type(fault)(*fault.args)
+
+        monkeypatch.setattr(store, "enable_totp", broken_enable)
+        with pytest.raises(type(fault)):
+            await service.confirm_mfa_enrollment(identity, fresh_totp(enroll.secret), token=token)
+        assert await store.list_sessions(identity.user_id) == [], (
+            "the rotated session was left live after the enable raised"
+        )
+        assert (await service.mfa_status(identity)).enabled is False
+    finally:
+        await store.close()
+
+
+async def test_an_enrolled_row_that_raises_ends_the_rotated_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED when: a raise from the ``auth.mfa_enrolled`` row, after the enable committed, leaves the
+    rotated session live with no token handed back (BACKLOG #8156 items 14, 17). TOTP stays on with
+    recovery codes nobody saw: the guard ends the session and does not change that (item 14's
+    TOTP half stays open, so this pins it rather than asserting it away)."""
+    store = await _store()
+    try:
+        service = AuthService(store, AuthSettings(mfa_verify_min_elapsed_seconds=0))
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+        real_record = store.record_audit
+
+        async def refuse_enrolled_row(action: str, **kwargs: Any) -> Any:
+            if action == "auth.mfa_enrolled":
+                raise RuntimeError("the audit write was refused")
+            return await real_record(action, **kwargs)
+
+        monkeypatch.setattr(store, "record_audit", refuse_enrolled_row)
+        with pytest.raises(RuntimeError, match="the audit write was refused"):
+            await service.confirm_mfa_enrollment(identity, fresh_totp(enroll.secret), token=token)
+        assert await store.list_sessions(identity.user_id) == [], (
+            "the rotated session was left live after the enrolled row raised"
+        )
+        assert (await service.mfa_status(identity)).enabled is True
+    finally:
+        await store.close()
+
+
+async def test_the_guard_asks_again_when_its_first_revoke_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED when: the guard gives up after one refused revoke (BACKLOG #8156 item 17). Its first
+    ask is refused by the store, the second lands, and the enable's own exception still
+    propagates, not the refusal."""
+    import sqlite3
+
+    store = await _store()
+    try:
+        service = AuthService(store, AuthSettings(mfa_verify_min_elapsed_seconds=0))
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+
+        async def broken_enable(*_args: object, **_kwargs: object) -> bool:
+            raise RuntimeError("the store refused the enable")
+
+        real_revoke = store.revoke_session
+        revokes: list[str] = []
+
+        async def refused_once(token_hash: str, *, now: float | None = None) -> None:
+            revokes.append(token_hash)
+            if len(revokes) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            await real_revoke(token_hash, now=now)
+
+        monkeypatch.setattr(store, "enable_totp", broken_enable)
+        monkeypatch.setattr(store, "revoke_session", refused_once)
+        with pytest.raises(RuntimeError, match="the store refused the enable"):
+            await service.confirm_mfa_enrollment(identity, fresh_totp(enroll.secret), token=token)
+        assert len(revokes) == 2 and revokes[0] == revokes[1]
+        assert await store.list_sessions(identity.user_id) == []
+    finally:
+        await store.close()
+
+
 # --- BACKLOG #3025: the enable turns on only the secret the confirm verified -----------------------
 
 
