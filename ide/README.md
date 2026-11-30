@@ -207,7 +207,8 @@ and uses your user value or the default instead, until you trust the workspace (
   file is a workspace `.env` by default, or the file `python.envFile` names.
 - `messagefoundry.configDir` (default `samples/config`) — config modules directory. This,
   `serviceConfig` and `messageSetsDir` are relative to the workspace folder. A value set in workspace
-  settings whose spelling names a path outside the first workspace folder is not used, nor is a user
+  settings whose spelling names a path outside the first workspace folder, or on Windows one that
+  starts with a device prefix such as `\\?\`, `\??\` or `\\.\`, is not used, nor is a user
   value that is not text: the next value down applies instead, with a warning, in a trusted window
   too. A command that writes or starts something under one of these settings refuses instead, with
   an error naming the setting, rather than act on the value used in its place: at least the alert,
@@ -231,6 +232,36 @@ and uses your user value or the default instead, until you trust the workspace (
   - on Windows, a folder or file name on it is a device name such as `nul`, `con` or `com1`,
     with or without an extension. Windows can open such a name as the device.
 
+  On a Windows host the same check, in the same places (the writers and those three readers, in a
+  trusted window), also judges a value spelled outside the folder, which earlier releases passed
+  unchecked. It refuses at least these:
+  - a value that starts with a device prefix such as `\\?\`, `\??\` or `\\.\`, at least
+    `\\?\C:\Windows`, before it reads the value's folders. Spell the path with its drive letter
+    or share instead;
+  - a value spelled outside the folder with a server, share, folder or file name on it that ends in
+    a dot or a space or holds a colon, or a folder or file name on it that is a device name, at
+    least `C:/Windows.`, `C:/a:b/c` and `C:/Windows/nul`, before it reads the value's folders.
+    Remove the trailing dot, space or colon, or rename the folder or file;
+  - a value spelled outside the folder whose place cannot be read, at least for a dangling link on
+    it, a folder on it that cannot be read for a reason other than its absence, or a workspace
+    folder that cannot be read. Make those folders readable, or name a path whose folders can be
+    read;
+  - a value spelled outside the folder that reaches it by another spelling, when the same path
+    spelled from the folder is refused by the list above. A junction onto the folder from outside
+    it and the `X$` admin share of the folder's drive on localhost were measured to be placed, with
+    standalone Node v24.20.0, not the editor's runtime. Fix it as for that list.
+
+  The refusal names the setting and lists the causes and remedies. To place a value that passes the
+  first two checks, the check reads each folder on it, shallowest first, by real path and file id.
+  Those reads are synchronous, so on Windows a value on an unreachable share holds the extension
+  host while they wait, each time a command runs the check. Earlier releases did not read such a
+  value, except one spelled with a non-ASCII case variant of the folder. Measured with standalone
+  Node v24.20.0 on Windows 11, for a UNC value on an unreachable server, the check took 21,067 ms,
+  an immediate repeat 5 ms, and the earlier release's check 0 ms. Engine trust also runs the check
+  when a request to the engine fails certificate verification, in a trusted window, before its own
+  rate limit, so failing requests may hold the extension host the same way (read from the code, not
+  measured). Off Windows, a value spelled outside the folder is still not judged.
+
   The fix is a plain folder or file inside the workspace folder. Commands other than New Route and
   the commit hook also take a link's target as an absolute path in user settings, once any
   workspace value for the setting is removed, since a workspace value wins. For a set but
@@ -250,9 +281,11 @@ and uses your user value or the default instead, until you trust the workspace (
   folder lies inside the folder holding the file, as spelled and by real path. Outside such a
   window the workspace folder itself is taken as given, a link included. The alias and name checks
   in the next sentences run on a user-set path outside the workspace folder. They, and the
-  `.code-workspace` rule, run only in the security editor: at least connection edits, the Alert
+  `.code-workspace` rule, are the security editor's own: at least connection edits, the Alert
   Wizard's writes and the status bar's Start and Restart pass the value to the CLI without them,
-  with only their own narrower link check and the other checks this entry describes. On Windows,
+  with only their own link check, which on Windows judges a path outside the folder too (see
+  `messagefoundry.configDir` above, which states its refusals, their remedies and its stall on an
+  unreachable share), and the other checks this entry describes. On Windows,
   the security editor refuses, before any read, such a path with a folder or file name below its
   root that ends in a dot or a space, holds a colon or is a device name. It also refuses, after
   reading the workspace folder, one with a long-path or device prefix before a drive
