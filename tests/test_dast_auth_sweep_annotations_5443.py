@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 
 from scripts.security import dast_auth_sweep as sweep
+from scripts.security import dast_ingress_sweep as ingress
 from scripts.security.dast_target import DastTargetUnusable
 from tests.test_dast_auth_sweep import _policy
 from tests.test_dast_policy_shape_5443 import _receipt
@@ -185,3 +186,63 @@ def test_the_auth_sweep_prints_no_workflow_command_outside_annotate() -> None:
     assert [node for node in prints if id(node) in inside and is_workflow_command(node)]
     raw = [node.lineno for node in prints if id(node) not in inside and is_workflow_command(node)]
     assert raw == [], f"raw workflow-command prints at lines {raw}; route them through annotate()"
+
+
+def _raw_workflow_command_prints(source: str) -> list[int]:
+    """Lines of ``source`` that print a ``::<level>::`` workflow command outside ``annotate()``."""
+    tree = ast.parse(source)
+    inside = {
+        id(inner)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "annotate"
+        for inner in ast.walk(node)
+    }
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "print"
+        and node.args
+        and id(node) not in inside
+        and ast.unparse(node.args[0]).lstrip("f").lstrip("'\"").startswith("::")
+    ]
+
+
+def test_the_ingress_sweep_prints_no_raw_workflow_command() -> None:
+    """S28-81 in the ingress sweep: every annotation it prints goes through the auth sweep's
+    :func:`annotate`, imported rather than copied, so none carries an unescaped value."""
+    # Positive control: the scan finds the raw prints the ingress sweep carried before the fix.
+    planted = 'def main():\n    print(f"::error::x {exc}")\n    print(f"::{level}::{m}")\n'
+    assert _raw_workflow_command_prints(planted) == [2, 3]
+    source = _INGRESS.read_text(encoding="utf-8")
+    assert "annotate(" in source, "the ingress sweep prints no annotation at all; re-read this test"
+    raw = _raw_workflow_command_prints(source)
+    assert raw == [], f"raw workflow-command prints at lines {raw}; route them through annotate()"
+    tree = ast.parse(source)
+    assert not [
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name in {"annotate", "workflow_value"}
+    ], "the ingress sweep defines its own escape; import the auth sweep's instead"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(RuntimeError(_FORGED), id="unexpected-error"),
+        pytest.param(ingress.PolicyError(_FORGED), id="policy-error"),
+    ],
+)
+def test_an_ingress_sweep_failure_is_one_annotation(
+    exc: BaseException, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def run_sweep(policy: dict[str, Any], **_: Any) -> dict[str, Any]:
+        raise exc
+
+    monkeypatch.setattr(ingress, "run_sweep", run_sweep)
+    assert ingress.main(["--policy", str(ingress.DEFAULT_POLICY)]) == 2
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1, lines
+    assert lines[0].startswith(f"::error::{ingress._PREFIX}: "), lines
+    assert "line one%0A::notice::forged%0D%0Aline three %250A" in lines[0], lines
