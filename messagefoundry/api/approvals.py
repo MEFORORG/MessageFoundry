@@ -85,10 +85,12 @@ from messagefoundry.redaction import json_loads_or_refusal, safe_exc
 from messagefoundry.store.base import Store
 from messagefoundry.store.row_seal import (
     APPROVAL_KIND,
+    TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION,
     RowSealError,
     SealFailureThrottle,
     TransitSealUnavailableError,
     TransitSealUnverifiableError,
+    seal_row_ref,
 )
 from messagefoundry.store.store import (
     ANY_CLAIM_OWNER,
@@ -98,6 +100,7 @@ from messagefoundry.store.store import (
     UserRecord,
     approval_seal_ok_async,
 )
+from messagefoundry.transports.http_listener import TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS
 
 log = logging.getLogger(__name__)
 
@@ -253,10 +256,6 @@ _INTERRUPT_REFUSED: Mapping[str, tuple[int, str]] = {
 #: repeat matched only through ``requester_name="any"`` or ``"renamed"`` is not joined there, and
 #: files a second request.
 REJOIN_SCAN_LIMIT = 1000
-
-#: The ``Retry-After`` seconds on the 503 :meth:`ApprovalGate._verified` raises when a Vault transit
-#: Outage leaves a request's seal unchecked (ADR 0217: an Outage answers 503 with ``Retry-After``).
-_TRANSIT_OUTAGE_RETRY_AFTER_SECONDS = 5
 
 #: Faults :meth:`ApprovalGate._read` raises as they are, because they name a defect in the read
 #: path, not a store that is down: a 503 inviting a retry would never clear (BACKLOG #3157).
@@ -3260,13 +3259,15 @@ class ApprovalGate:
                 await self._approval_seal_unverifiable(row.id, exc)
             return None
         except TransitSealUnavailableError as exc:
-            # ADR 0217, the Outage row: refuse the request, record no seal failure, page.
-            self._approval_seal_outage()
+            # ADR 0217, the Outage row: refuse the request, record no seal failure, page, and audit
+            # the refused call itself (vault BACKLOG #8202 item 146). The Retry-After is the shared
+            # temporary-refusal value (item 153).
+            await self._approval_seal_outage(row.id)
             raise ApprovalError(
                 503,
-                "Vault transit could not check this approval request's integrity seal, so "
-                "nothing was done; try again once it answers",
-                headers={"Retry-After": str(_TRANSIT_OUTAGE_RETRY_AFTER_SECONDS)},
+                "Vault transit could not check this approval request's integrity seal; try again"
+                " once it answers",
+                headers={"Retry-After": str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)},
             ) from exc
         if held:
             return row
@@ -3312,20 +3313,38 @@ class ApprovalGate:
             context="a request's integrity seal could not be verified",
         )
 
-    def _approval_seal_outage(self) -> None:
-        """Page a Vault transit Outage met checking a request's seal under the shared
-        ``authority-seal-transit`` subject (ADR 0217, *The four answers*), with no audit row: an
-        Outage records no seal failure. The WARNING is throttled, as :meth:`_read` throttles a
-        store fault's, since the queue reads on every page load."""
+    async def _approval_seal_outage(self, approval_id: str) -> None:
+        """Report a Vault transit Outage met checking request ``approval_id``'s seal (ADR 0217,
+        *The four answers*): a page under the shared ``authority-seal-transit`` subject, then a
+        soft :data:`~messagefoundry.store.row_seal.TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION` row for the
+        refused call (vault BACKLOG #8202 item 146). Neither records a seal failure, so no
+        ``integrity.*`` action is written. The row is not throttled; the WARNING is, as
+        :meth:`_read` throttles a store fault's, since the queue reads on every page load.
+
+        The reason says only that the seal could not be made or checked (ADR 0217 (c) step 4,
+        item 145): this check also runs where an operation or a write may already have run, at
+        least in :meth:`_read_back_request`, so it never says that nothing was done."""
+        ref = seal_row_ref(APPROVAL_KIND, approval_id)
         reason = (
-            f"an {APPROVAL_KIND} request's integrity seal could not be checked because Vault"
-            " transit was unavailable; the request was refused and nothing was done"
+            f"an {APPROVAL_KIND} request's integrity seal could not be made or checked through"
+            f" Vault transit (approval {ref})"
         )
         if self._read_faults_reported.due("transit-outage"):
             log.warning("%s", reason)
+        # The page first, so an audit write that raises a defect cannot skip it.
         pager = getattr(self._store, "seal_pager", None)
         if callable(pager):
             pager().outage(reason)
+        await self._record_audit_soft(
+            ref,
+            TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION,
+            actor="system",
+            detail=json.dumps(
+                {"kind": APPROVAL_KIND, "approval_id": approval_id, "during": "approval"}
+            ),
+            client=None,
+            context="a request's integrity seal could not be made or checked through Vault transit",
+        )
 
     async def _approval_seal_failed(self, approval_id: str) -> None:
         """Report a request whose row failed its integrity seal (BACKLOG #2592): a WARNING, an

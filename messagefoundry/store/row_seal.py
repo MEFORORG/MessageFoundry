@@ -1468,6 +1468,10 @@ async def probe_row_sealer_at_start(sealer: AnyRowSealer | None) -> None:
 
 #: The page an Outage on an authority row raises (ADR 0217, *The four answers*).
 TRANSIT_OUTAGE_SUBJECT: Final = "authority-seal-transit"
+#: The audit action a request refused on an Outage writes where the audit append still works (ADR
+#: 0217, the Outage row; vault BACKLOG #8202 items 146 and 161). Not ``integrity.*``: an Outage
+#: records no seal failure.
+TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION: Final = "authority.seal_unavailable"
 #: The page a Forged authority row raises: ``AUTHORITY_SEAL_SUBJECT`` in ``pipeline/alerts.py``,
 #: which the store may not import, so a test pins the two equal (ADR 0217, *The four answers*).
 AUTHORITY_SEAL_FAILED_SUBJECT: Final = "authority-seal"
