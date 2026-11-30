@@ -6662,8 +6662,9 @@ def test_a_store_shape_error_is_a_refusal_not_a_held_write_error() -> None:
     engine role lacks INSERT on ``audit_log``, it would end the reconcile pass at its first
     revocation. RED if ``or is_store_shape_error(exc)`` is added to ``_is_held_write_error``. The
     controls: a defect and an unnamed class are held, a plain refusal is not, and the same shape
-    error is a revoke defect. Both arms of ``is_store_shape_error``: SQLite's schema-step error,
-    and a server's SQLSTATE 42501 permission denial, the case the ruling named."""
+    error is a revoke defect. Two of the three ways ``is_store_shape_error`` counts an error:
+    SQLite's schema-step error, and SQLSTATE 42501, one of the denials the Lander's ruling named.
+    SQL Server's 42000 with 229 or 230 is not tested here."""
     for exc in (_shape_error(), _PermissionDenied("synthetic: permission denied for audit_log")):
         assert is_store_shape_error(exc), exc  # control: it is a shape error
         assert service_module._is_revoke_defect(exc)  # control: the other classifier differs

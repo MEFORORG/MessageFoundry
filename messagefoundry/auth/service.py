@@ -12463,9 +12463,9 @@ class AuthService:
         paged.
 
         **On the reconciler, a raise here or of a held error ends the pass** (vault BACKLOG #8221
-        item 4), at the cost :meth:`_audit_reconciler_row` states; this call's ``on_refused`` note
-        is lost with the plan. Pages a step raises itself, such as ``administrator_granted``,
-        still go.
+        item 4), at the cost :meth:`_audit_reconciler_row` states; every ``on_refused`` note the
+        pass has made so far is lost with the plan. Pages a step raises itself, such as
+        ``administrator_granted``, still go.
 
         **An error from the retry raises out of here.** The retry may have committed with no row,
         so it is logged at ERROR, ``on_refused`` reports the action, and the first error is raised

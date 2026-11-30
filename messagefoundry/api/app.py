@@ -13164,9 +13164,9 @@ _RECONCILER_AUDIT_ALERT_PREFIX: Final = "directory-reconciler"
 
 def _alert_refused_reconciler_rows(plan: ReconcilePlan, sink: AlertSink) -> None:
     """Page ``audit_write_failed`` once for each action in ``plan.audit_refused``, the rows the
-    pass could not write and noted (BACKLOG #3018 step 2). The service logged each at ERROR with the account; the page carries
-    only the action, as the alert's contract says. A sink that breaks its never-raise contract
-    costs that page only, so the reconcile alerts after it still fire."""
+    pass could not write and noted (BACKLOG #3018 step 2). The service logged each at ERROR; the
+    page carries only the action, as the alert's contract says. A sink that breaks its never-raise
+    contract costs that page only, so the reconcile alerts after it still fire."""
     for action in dict.fromkeys(plan.audit_refused):
         try:
             sink.audit_write_failed(f"{_RECONCILER_AUDIT_ALERT_PREFIX}:{action}", action=action)
