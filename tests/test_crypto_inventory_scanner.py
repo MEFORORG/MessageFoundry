@@ -291,7 +291,9 @@ def test_the_real_cspnonce_draw_is_not_a_false_positive() -> None:
     assert tokens == {"randomBytes"}, tokens
 
 
-def test_prose_naming_a_weak_source_is_not_a_hit() -> None:
+def test_prose_naming_a_weak_source_is_found_but_not_confirmed() -> None:
+    # BACKLOG #5578: every line is scanned for finding, so prose that spells the call is found, but
+    # no view confirms it, so it is marked "(not code)" (and the randomness arm still fails it).
     gate = _gate()
     prose = (
         "// WHY Math.random() cannot be used here: it is xorshift128+.\n"
@@ -300,7 +302,7 @@ def test_prose_naming_a_weak_source_is_not_a_hit() -> None:
         " */\n"
         "/* Math.random() in a block comment is not a call either. */\n"
     )
-    assert gate.randomness_tokens_in(prose) == set()
+    assert gate.randomness_token_views(prose) == ({"Math.random"}, set())
 
 
 def test_a_trailing_comment_cannot_hide_a_call() -> None:
@@ -723,10 +725,13 @@ def test_each_non_python_operation_pattern_fires(line: str, token: str) -> None:
     assert token in _gate().non_python_operation_tokens_in(line + "\n")
 
 
-def test_a_comment_naming_an_operation_is_not_an_operation() -> None:
+def test_a_comment_naming_an_operation_is_not_confirmed_as_one() -> None:
     gate = _gate()
     text = "// we do not call createHash( here\n/*\n * rejectUnauthorized: false is refused\n */\n"
-    assert gate.non_python_operation_tokens_in(text) == set()
+    # Found, since every line is scanned (BACKLOG #5578), and confirmed by neither view.
+    found, verified = gate.non_python_operation_token_views(text)
+    assert found == {"hash:createHash", "tls_context:rejectUnauthorized"}
+    assert verified == set()
 
 
 def test_a_planted_ts_operation_reds_the_non_python_arm(
@@ -1420,14 +1425,15 @@ def test_an_operation_on_a_line_starting_with_a_comment_token_is_found(text: str
     assert "hash:createHash[md5]" in verified
 
 
-def test_a_multi_line_block_comment_still_hides_its_prose() -> None:
-    # The other half: inside a real block, a call named on a *-led prose line is not a call.
-    # cspNonce.ts depends on this; test_the_real_cspnonce_draw_is_not_a_false_positive holds it on
-    # the real file. A prose line with no leading * still counts, as it did before #5578.
+def test_a_multi_line_block_comment_does_not_confirm_its_prose() -> None:
+    # The other half: inside a real block, a call named on a *-led prose line is not confirmed
+    # as a call. A prose line with no leading * is still confirmed, as it was before #5578.
     text = "/**\n * Math.random() is xorshift128+.\n * createHash('md5') too.\n */\n"
+    # Since every line is scanned for finding (BACKLOG #5578), the prose is found, and confirmed
+    # by neither view.
     gate = _gate()
-    assert gate.randomness_tokens_in(text) == set()
-    assert gate.non_python_operation_tokens_in(text) == set()
+    assert gate.randomness_token_views(text) == ({"Math.random"}, set())
+    assert gate.non_python_operation_token_views(text) == ({"hash:createHash[md5]"}, set())
 
 
 # --- BACKLOG #5579: a name imported twice keeps both bindings ---------------------------------------
@@ -1506,7 +1512,7 @@ def test_a_non_newline_line_break_cannot_open_a_phantom_block(text: str) -> None
     assert _gate().randomness_tokens_in(text) == {"Math.random"}
 
 
-def test_a_bom_led_file_keeps_its_doc_comment_prose_out_of_the_randomness_arm(
+def test_a_bom_led_file_does_not_confirm_its_doc_comment_prose(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "ide"
@@ -1519,7 +1525,13 @@ def test_a_bom_led_file_keeps_its_doc_comment_prose_out_of_the_randomness_arm(
         "\ufeff/**\n * header\n */\nconst k = Math.random();\n", encoding="utf-8"
     )
     gate = _gate()
-    assert gate.discover_non_python(root, repo=tmp_path) == {"ide/b.ts": frozenset({"Math.random"})}
+    # a.ts's prose is found, since every line is scanned (BACKLOG #5578), and is not confirmed.
+    found, verified = gate._discover_non_python_views(root, repo=tmp_path)
+    assert found == {
+        "ide/a.ts": frozenset({"Math.random"}),
+        "ide/b.ts": frozenset({"Math.random"}),
+    }
+    assert verified == {"ide/a.ts": frozenset(), "ide/b.ts": frozenset({"Math.random"})}
     # The BOM is dropped for the lexer only. A BOM-led /*-led first line whose code the lexer
     # misreads (a TypeScript ``!`` before a division) is still scanned by the per-line view, as
     # origin/main scans it; dropping the BOM there too hid this draw.
@@ -1617,6 +1629,82 @@ def test_the_lexer_reads_a_regex_after_await_and_default() -> None:
         "const z = await /\\/\\//; const n = 1;\n",
     ):
         assert "const n = 1;" in blank_js_comments(text), text
+
+
+#: BACKLOG #5578's remaining false negative: a U+2028 inside a string is folded to a newline for the
+#: lexer, which ends the string there and reads the string's ``/*`` as a comment opener. The real
+#: call on the next line starts with ``*``, so the per-line view skips it, and the lexer blanks it.
+_HIDDEN_DRAW = 'const n = f("a\u2028/* ")\n  * Math.random();\n// */\n'
+_HIDDEN_OPERATION = "const d = f(\"a\u2028/* \")\n  * createHash('md5');\n// */\n"
+
+
+def test_a_call_both_views_skip_is_still_found_and_marked() -> None:
+    # Found, because every line is scanned for finding; not confirmed, because neither view sees it.
+    gate = _gate()
+    assert gate.randomness_token_views(_HIDDEN_DRAW) == ({"Math.random"}, set())
+    assert gate.non_python_operation_token_views(_HIDDEN_OPERATION) == (
+        {"hash:createHash[md5]"},
+        set(),
+    )
+
+
+@pytest.mark.parametrize("space", ["\x0b", "\x0c"], ids=["vertical-tab", "form-feed"])
+def test_js_whitespace_that_splitlines_splits_does_not_hide_a_skipped_call(space: str) -> None:
+    # VT and FF are JS whitespace, not line terminators, so the every-line scan must not split there.
+    gate = _gate()
+    draw = _HIDDEN_DRAW.replace("Math.random(", f"Math.random{space}(")
+    operation = _HIDDEN_OPERATION.replace("createHash(", f"createHash{space}(")
+    assert gate.randomness_token_views(draw) == ({"Math.random"}, set())
+    assert gate.non_python_operation_token_views(operation) == ({"hash:createHash[md5]"}, set())
+
+
+def test_a_suite_named_only_in_prose_does_not_admit_cipher_string_words() -> None:
+    # The every-line scan finds the prose suite, but only the two views admit cipher-string words,
+    # so a capitalised English word or an unrelated code string does not become a token. A word
+    # the every-line scan alone reads counts only as a literal; quoted, the prose suite is found.
+    gate = _gate()
+    prose = "// We dropped TLS_AES_128_GCM_SHA256 in favour of ALL the others, at LOW cost.\n"
+    level = 'const level = "HIGH";\n'
+    assert gate.non_python_operation_token_views(prose + level) == (set(), set())
+    quoted = "// We dropped `TLS_AES_128_GCM_SHA256`.\n"
+    assert gate.non_python_operation_token_views(quoted) == (
+        {"tls_context:suite[TLS_AES_128_GCM_SHA256]"},
+        set(),
+    )
+    # A hidden real cipher string keeps its words: a quote or a ``:`` join leads each one.
+    hidden = _HIDDEN_DRAW.replace("Math.random()", "g('ECDHE-RSA-AES256-GCM-SHA384:DEFAULT')")
+    found, verified = gate.non_python_operation_token_views(hidden)
+    assert found == {
+        "tls_context:suite[ECDHE-RSA-AES256-GCM-SHA384]",
+        "tls_context:cipher_string[DEFAULT]",
+    }
+    assert verified == set()
+
+
+def test_a_weak_draw_both_views_skip_reds_the_randomness_arm(tmp_path: Path) -> None:
+    gate = _gate()
+    repo = _ts_repo(tmp_path, {"ide/src/planted.ts": _HIDDEN_DRAW})
+    weak = [v for v in gate.check_non_python_randomness(repo)[0] if "WEAK randomness" in v]
+    assert len(weak) == 1 and "ide/src/planted.ts" in weak[0], weak
+    assert "Math.random (not code)" in weak[0], weak
+
+
+def test_an_operation_both_views_skip_reds_the_operation_arm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate()
+    monkeypatch.setattr(gate, "NON_PYTHON_OPERATION_INVENTORY", {})
+    _write_repo(
+        tmp_path,
+        {
+            "ide/src/planted.ts": _HIDDEN_OPERATION,
+            "messagefoundry_webconsole/static/app.js": "var x = 1;\n",
+        },
+    )
+    violations = gate.check_non_python_operations(tmp_path)[0]
+    assert any(
+        "ide/src/planted.ts" in v and "hash:createHash[md5] (not code)" in v for v in violations
+    ), violations
 
 
 def test_a_provider_def_its_module_also_imports_is_still_followed() -> None:
