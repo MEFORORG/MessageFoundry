@@ -1477,13 +1477,13 @@ def test_ftps_connect_passes_context(monkeypatch: pytest.MonkeyPatch) -> None:
 # exchange) and ``FTP.voidcmd`` (the PBSZ and PROT replies) are replaced; the TLS wrap is the code
 # under test.
 
-#: Every socket wait in these loopback tests, on both ends, and the server thread's join. It only
-#: bounds a hang, so it is sized for the runner, not for the handshake, which takes about 30 ms.
-#: At 5 seconds the control handshake timed out on Windows CI runners while tests on the other
-#: xdist workers, normally under 0.1 s, took 2.5 to 4.5 s at the same moment: a runner-wide stall,
-#: not a fault in the session reuse, which only the data handshake reaches. The failing runs took
-#: 5.3 to 8.8 s in all (vault BACKLOG #8687). A real hang costs at most one wait then the join,
-#: 2 x 20 = 40 s, so it still fails inside the 60 s pytest-timeout of the Linux legs.
+#: Every socket wait in these loopback tests, on both ends, and each server thread's join. It only
+#: bounds a hang, so it is sized for a stalled runner, not for the handshake: at 5 s a runner-wide
+#: stall timed out the control handshake, before any session reuse ran (vault BACKLOG #8687, which
+#: holds the measurements). A stall longer than this still fails. A hang costs the client's wait,
+#: then a join: leaving a server closes every socket dialled to it and wakes its accept, so its join
+#: waits only on a thread held outside a socket wait. A server thread held 25 s failed in 40 s, inside
+#: the 60 s pytest-timeout of the Linux legs.
 _LOOPBACK_IO_TIMEOUT = 20.0
 
 
@@ -1495,7 +1495,7 @@ class _LoopbackTlsServer:
     the client closes it, so it never resets one with unread data.
 
     Used as a context manager. Leaving it closes every client socket the test appended to
-    ``clients``, so a failing assert does not leave the thread waiting. ``error`` holds whatever the
+    ``clients`` and shuts the listener, so a failing assert does not leave the thread waiting. ``error`` holds whatever the
     serving thread raised, and ``finished`` whether it ended."""
 
     def __init__(
@@ -1536,6 +1536,10 @@ class _LoopbackTlsServer:
     def __exit__(self, *exc: object) -> None:
         for sock in self.clients:
             sock.close()
+        # On Linux, close() alone does not wake an accept() blocked in another thread; shutdown()
+        # does. Windows refuses shutdown() on a listener, and its close() wakes the accept.
+        with contextlib.suppress(OSError):
+            self._listener.shutdown(socket.SHUT_RDWR)
         self._listener.close()
         self._thread.join(_LOOPBACK_IO_TIMEOUT)
         self.finished = not self._thread.is_alive()
@@ -1570,12 +1574,12 @@ def _ftps_over_loopback(
     server: _LoopbackTlsServer,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    data_address: tuple[str, int] | None = None,
+    data_server: _LoopbackTlsServer | None = None,
 ) -> tuple[ftplib.FTP_TLS, ssl.SSLSocket]:
     """A session object of ``cls`` whose control channel is a real TLS connection to ``server``,
     built from the connector's own verifying context and secured with the real ``prot_p``, and whose
-    data connections are raw loopback connects to ``data_address`` (default: ``server``), appended
-    to ``server.clients``."""
+    data connections are raw loopback connects to ``data_server`` (default: ``server``), appended
+    to that server's ``clients``, so leaving the server they dialled closes them."""
     context = _ftps_ssl_context({"host": "localhost", "tls_ca_file": str(server.ca_file)})
     control = context.wrap_socket(
         socket.create_connection(server.address, timeout=_LOOPBACK_IO_TIMEOUT),
@@ -1587,10 +1591,11 @@ def _ftps_over_loopback(
     def _raw_transfer(
         self: ftplib.FTP, cmd: str, rest: int | str | None = None
     ) -> tuple[Any, None]:
-        server.clients.append(
-            socket.create_connection(data_address or server.address, timeout=_LOOPBACK_IO_TIMEOUT)
+        dialled = data_server or server
+        dialled.clients.append(
+            socket.create_connection(dialled.address, timeout=_LOOPBACK_IO_TIMEOUT)
         )
-        return server.clients[-1], None
+        return dialled.clients[-1], None
 
     monkeypatch.setattr(ftplib.FTP, "voidcmd", lambda self, cmd: "200 ok")
     monkeypatch.setattr(ftplib.FTP, "ntransfercmd", _raw_transfer)
@@ -1692,12 +1697,12 @@ def test_a_failed_data_handshake_closes_the_raw_socket(
         ) as junk,
     ):
         ftp, _control = _ftps_over_loopback(
-            remotefile._SessionReusingFtpTls, tls, monkeypatch, data_address=junk.address
+            remotefile._SessionReusingFtpTls, tls, monkeypatch, data_server=junk
         )
         ftp.context.sslsocket_class = _RecordingSslSocket
         with pytest.raises(ssl.SSLError):
             ftp.ntransfercmd("RETR a.hl7")
-        assert tls.clients[-1].fileno() == -1  # detached: the SSLSocket owned the descriptor
+        assert junk.clients[-1].fileno() == -1  # detached: the SSLSocket owned the descriptor
         assert closed == [True]  # and closed it when the handshake failed
     assert tls.finished and tls.error is None
     assert junk.finished and junk.error is None
