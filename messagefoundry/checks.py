@@ -2281,7 +2281,7 @@ def _check_handler_security(
     :func:`_check_raise_fstring`: static ``ast`` only (never imports/executes the config), lists
     ``*.py`` under ``config_dir`` (helpers included), and skips a broken/unreadable file (``validate``
     reports those) so it never crashes the gate. ``impure-transform`` is scoped to ``@router``/``@handler``
-    bodies (so an undecorated helper's wall-clock fallback is not a false positive); ``phi-to-log`` scans
+    bodies (so an undecorated helper's wall-clock fallback is not flagged); ``phi-to-log`` scans
     every function body — decorated or an undecorated ``_*`` transform helper — keying on the first
     positional parameter as the message symbol (BACKLOG #337); the other four scan the whole module."""
     modules = _config_modules("handler-security", config_dir, required=strict)
@@ -2329,8 +2329,9 @@ def _check_handler_security(
         # helper (BACKLOG #337, CLAUDE.md §9; the decompose-by-role convention steers PHI handling into
         # `_*` helpers, so a lint that only saw decorated bodies skipped the file the convention names),
         # keying on the first positional parameter as the message symbol. impure-transform stays
-        # decorated-scope only, so the shipped `_pdf_mdm_transforms.py` ingest-time wall-clock fallback
-        # in an undecorated helper is not a false positive (the trade ADR 0144 records).
+        # decorated-scope only, so an ingest-time wall-clock fallback in an undecorated helper, the
+        # shape the sample `_pdf_mdm_transforms.py` had until BACKLOG #7167, is not flagged (the trade
+        # ADR 0144 records).
         for node in ast.walk(tree):
             if not isinstance(node, ast.FunctionDef):
                 continue
