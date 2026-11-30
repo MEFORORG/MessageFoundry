@@ -1057,27 +1057,30 @@ def _state_of(start: httpx.Response) -> str:
     return dict(parse_qsl(urlsplit(idp_url(start)).query))["state"]
 
 
-class _HeldReturn:
-    """Holds the first step-up return to reach the service inside its callback, after
-    ``take_flow_claim`` and before ``settle_flow_claim``, until released: a slow IdP exchange, or a
-    restored tab's return overlapping another (vault BACKLOG #8161 holds H1 and H2)."""
+class _HeldReturns:
+    """Holds each of the first ``count`` step-up returns inside its callback until released, right
+    after the service redeemed its flow: consumed on a matching ``state``, left staged on a wrong
+    one. That is where a real return waits, on the IdP exchange or on its refusal's audit write,
+    with its claim pinned by ``take_flow_claim`` and not yet settled (vault BACKLOG #8161 holds H1
+    and H2). Return ``i`` signals ``entered[i]`` and waits for ``release[i]``."""
 
-    def __init__(self, service: AuthService, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
-        self._taken = False
-        for name in ("abandon_oidc_step_up", "complete_oidc_step_up"):
-            monkeypatch.setattr(service, name, self._held(getattr(service, name)))
+    def __init__(
+        self, service: AuthService, monkeypatch: pytest.MonkeyPatch, *, count: int = 1
+    ) -> None:
+        self.entered = [asyncio.Event() for _ in range(count)]
+        self.release = [asyncio.Event() for _ in range(count)]
+        self._calls = 0
+        redeem = service._redeem_step_up_flow
 
-    def _held(self, real: Any) -> Any:
         async def held(*args: Any, **kwargs: Any) -> Any:
-            if not self._taken:
-                self._taken = True
-                self.entered.set()
-                await self.release.wait()
-            return await real(*args, **kwargs)
+            turn, self._calls = self._calls, self._calls + 1
+            redeemed = await redeem(*args, **kwargs)
+            if turn < count:
+                self.entered[turn].set()
+                await self.release[turn].wait()
+            return redeemed
 
-        return held
+        monkeypatch.setattr(service, "_redeem_step_up_flow", held)
 
 
 async def _idp_return(c: httpx.AsyncClient, state: str) -> httpx.Response:
@@ -1099,6 +1102,7 @@ async def _reopening_the_page_continues(c: httpx.AsyncClient) -> None:
     again = await c.get(opened.headers["location"], follow_redirects=False)
     assert again.status_code == 200 and 'action="/ui/reauth/oidc"' in again.text
     assert "Open this page from the console" not in again.text
+    _assert_no_refusal_claim(again.text)  # it continues, so no warning of either wording
     assert _MAY_NOT_CONTINUE not in again.text
 
 
@@ -1294,38 +1298,71 @@ async def test_the_refusal_page_reads_an_issue_another_reauth_gave_back(
 # --- vault BACKLOG #8161 holds H1 and H2: each test follows the retry, and checks the text last ---
 
 
-@pytest.mark.parametrize(
-    ("held", "shown"),
-    [("wrong-state", "wrong-state"), ("refused", "wrong-state"), ("wrong-state", "refused")],
-    ids=["two-wrong-state", "wrong-state-beside-a-refused", "refused-beside-a-wrong-state"],
-)
+@pytest.mark.parametrize("second", ["wrong-state", "refused"])
 async def test_an_overlapping_return_makes_no_claim_its_retry_breaks(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, held: str, shown: str
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, second: str
 ) -> None:
-    """Hold H1, overlapping returns on the purge confirmation, a bound unlock page. One return of
-    the flow is still in its callback when another renders its refusal page, as restored sign-in
-    tabs, or another site opening callbacks, can cause. The issue is pinned to the return in
-    flight, so the page finds no live issue, but once that return settles the retry takes it and
-    continues. RED at 7274ac4 when a wrong-state return renders the page: it said the confirmation
-    "was not started by an action in this session, so nothing will run". The page may say only
-    that the console may not continue."""
+    """Hold H1, overlapping returns on the purge confirmation, a bound unlock page, as restored
+    sign-in tabs, or another site opening callbacks, can cause. A wrong-state return (A) waits on
+    its refusal's audit write while a second return of the same flow (B), another wrong-state or
+    the IdP's real refusal, is in its callback too. A's page renders while B still pins the issue,
+    so it finds no live issue, but once B settles the retry takes the issue and continues. RED at
+    7274ac4: A's page said the confirmation "was not started by an action in this session, so
+    nothing will run". B's page, rendered once nothing pins the issue, is the control: no warning."""
     service = await _service(engine, _FakeLdap())
     async with _client(engine, service) as c:
         session = await _federated_sign_in(service, c, monkeypatch)
         issue_continuation(c, _UNLOCK)
         start = await _start_unlock_step_up(c)
-        state = {"refused": _state_of(start), "wrong-state": "forged-8161-h1"}
-        hold = _HeldReturn(service, monkeypatch)
+        hold = _HeldReturns(service, monkeypatch, count=2)
         c.cookies.delete("mf_session")
-        in_flight = asyncio.create_task(_idp_return(c, state[held]))
-        await hold.entered.wait()
-        page = await _idp_return(c, state[shown])
-        hold.release.set()
-        settled = await in_flight
-        assert (page.status_code, settled.status_code) == (403, 403)
+        a = asyncio.create_task(_idp_return(c, "forged-8161-h1-a"))
+        await hold.entered[0].wait()
+        b_state = _state_of(start) if second == "refused" else "forged-8161-h1-b"
+        b = asyncio.create_task(_idp_return(c, b_state))
+        await hold.entered[1].wait()
+        hold.release[0].set()
+        page = await a
+        hold.release[1].set()
+        control = await b
+        assert (page.status_code, control.status_code) == (403, 403)
         assert await _retry_lands_on_the_page(c, session)
         assert 'action="/ui/reauth/oidc"' in page.text  # the retry the page offers
-        assert (_MAY_NOT_CONTINUE in page.text) is (shown == "wrong-state")
+        assert _MAY_NOT_CONTINUE in page.text
+        _assert_no_refusal_claim(page.text)
+        assert _MAY_NOT_CONTINUE not in control.text
+        _assert_no_refusal_claim(control.text)
+
+
+async def test_a_refused_start_beside_a_return_in_flight_makes_no_claim(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold H1 at the step-up's start. While a return of the flow holding the purge confirmation's
+    issue waits in its callback, a second start toward the page finds the issue pinned, so its
+    claim does not continue. Refused there, here by the per-actor budget, its page must not say
+    nothing will run: once the return settles, the retry takes the issue and continues. RED at
+    7274ac4: the 429 page said the confirmation "was not started by an action in this session"."""
+    from messagefoundry_webconsole.routes import oidc as oidc_routes
+
+    service = await _service(engine, _FakeLdap())
+    async with _client(engine, service) as c:
+        session = await _federated_sign_in(service, c, monkeypatch)
+        issue_continuation(c, _UNLOCK)
+        await _start_unlock_step_up(c)
+        hold = _HeldReturns(service, monkeypatch)
+        c.cookies.delete("mf_session")
+        in_flight = asyncio.create_task(_idp_return(c, "forged-8161-h1"))
+        await hold.entered[0].wait()
+        c.cookies.set("mf_session", session)
+        with monkeypatch.context() as spent:
+            spent.setattr(oidc_routes, "allow_reauth_attempt", lambda *_a: False)
+            page = await _start_unlock_step_up(c)
+        hold.release[0].set()
+        settled = await in_flight
+        assert (page.status_code, settled.status_code) == (429, 403)
+        assert await _retry_lands_on_the_page(c, session)
+        assert 'action="/ui/reauth/oidc"' in page.text
+        assert _MAY_NOT_CONTINUE in page.text
         _assert_no_refusal_claim(page.text)
 
 
@@ -1369,12 +1406,18 @@ async def test_a_refusal_whose_session_lookup_was_lost_makes_no_claim_after_a_re
     no longer open" and that nothing will run."""
     from messagefoundry_webconsole import _auth
 
+    # Fresh tables, so the eviction below touches no other test's entries and leaves none behind.
+    monkeypatch.setattr(_auth, "_ISSUED_CONTINUATIONS", _auth._IssuedContinuations())
+    monkeypatch.setattr(_auth, "_FLOW_CLAIMS", type(_auth._FLOW_CLAIMS)())
+    monkeypatch.setattr(_auth, "_FLOW_CLAIM_IDS", {})
+    monkeypatch.setattr(_auth, "_FLOW_SESSIONS", type(_auth._FLOW_SESSIONS)())
     service = await _service(engine, _FakeLdap())
     async with _client(engine, service) as c:
         session = await _federated_sign_in(service, c, monkeypatch)
         issue_continuation(c, _UNLOCK)
         start = await _start_unlock_step_up(c)
-        # One later start pushes the flow out under a bound of one, as 4,096 would under the real one.
+        # One later start pushes the flow out under a bound of one, as enough later starts would
+        # under the real _REAUTH_CONTINUATION_SESSIONS_MAX.
         action = _auth.lookup_ui_action(_UNLOCK)
         assert action is not None
         bound = _auth._REAUTH_CONTINUATION_SESSIONS_MAX
@@ -1410,18 +1453,18 @@ async def test_the_reauth_page_mid_callback_links_to_the_page_with_no_false_reas
         start = await _start_unlock_step_up(c)
         if outcome == "refusal":
             _idp_answers(service, monkeypatch, subject="S-1-5-21-someone-else")
-        hold = _HeldReturn(service, monkeypatch)
+        hold = _HeldReturns(service, monkeypatch)
         c.cookies.delete("mf_session")
         in_flight = asyncio.create_task(
             _idp_return(c, _state_of(start))
             if outcome == "cancellation"
             else _callback(c, idp_url(start))
         )
-        await hold.entered.wait()
+        await hold.entered[0].wait()
         c.cookies.set("mf_session", session)
         mid = await c.get("/ui/reauth", params={"next": _UNLOCK}, follow_redirects=False)
         c.cookies.delete("mf_session")
-        hold.release.set()
+        hold.release[0].set()
         settled = await in_flight
         assert settled.status_code == (200 if outcome == "success" else 403), settled.text
         if outcome != "success":

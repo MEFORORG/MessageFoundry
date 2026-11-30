@@ -60,9 +60,11 @@ this line.**
   console may not continue to the action, and to start it again from the console if it does not:
   another return of the same flow still in its callback, or a new issue, can make the retry
   continue after the page is shown, so the page does not say where the request came from, whether
-  it is still open, or that nothing will run. The re-auth page also stops counting an issue held by
-  a flow whose own return is still in its callback, which no new re-auth can take; its link to the
-  page states no reason. (`BACKLOG #8161`)
+  it is still open, or that nothing will run. The refusal pages of the step-up's start say the
+  same. The page speaks of its own retry: at least after a return that consumed nothing, the
+  original flow can still return and run an auto-retry action. The re-auth page also stops
+  counting an issue held by a flow whose own return is still in its callback, which no new re-auth
+  can take; its link to the page states no reason. (`BACKLOG #8161`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

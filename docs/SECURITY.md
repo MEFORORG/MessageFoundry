@@ -2289,7 +2289,8 @@ else would need its own authorization rule stated here.
    federated flow mints only while it still holds its issue; the ADR 0065 change cited below
    says when it does not. A re-auth that fails, a refused IdP prompt included, gives it back
    for the retry, though at least a callback that raised an exception drops it instead.
-   The retry continues only while the issue has not lapsed. When the refusal page finds no live
+   The retry continues only while the issue has not lapsed, or a gate has issued the page to
+   the session again meanwhile. When the refusal page finds no live
    issue it says only that the console may not continue, and to start the action again from the
    console if it does not (vault BACKLOG #8161 item 34; vault BACKLOG #3241,
    added items 7 and 9; [ADR 0065](adr/0065-web-ops-dashboard.md) change of 2026-11-05). Auto-retry actions and action-bound unlock pages each have their own per-session

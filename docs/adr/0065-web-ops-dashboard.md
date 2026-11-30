@@ -407,8 +407,8 @@ finds nothing and mints nothing. A password re-auth that fails puts the issue ba
 federated start holds an unlock page's issue for its flow: the callback puts it back when the flow
 ends refused, and drops it when the flow mints. A put-back drops an issue that has lapsed (300
 seconds from the gate's refusal that issued it), so the retry the refusal page offers continues
-only while the issue has not lapsed; after that the retry lands on the console's landing page and
-mints nothing. A refusal page that finds no live issue says only that the console may not
+only while the issue has not lapsed, or a gate has issued the page again meanwhile; otherwise the
+retry lands on the console's landing page and mints nothing. A refusal page that finds no live issue says only that the console may not
 continue, and to start the action again from the console if it does not (vault BACKLOG #8161 item
 34). A new re-auth also takes an issue back from a flow that has not returned, an abandoned IdP prompt for example, and from then on that flow
 mints no grant even if it does return. The console enforces this, not the engine: its callback

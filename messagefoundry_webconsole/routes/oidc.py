@@ -127,8 +127,8 @@ def reauth_idp_response(
     after a refused IdP round trip is the same page they started from. ``next_path`` must already be
     a registered /ui action. The destination host comes from CONFIG, never from the request.
     ``continues`` says whether the action will run after the confirmation, and the page names the
-    action either way (vault BACKLOG #2764). ``refused_return`` marks the page a refused IdP return
-    renders (``pages._reauth_purpose``).
+    action either way (vault BACKLOG #2764). ``refused_return`` marks the page a refused federated
+    step-up renders, at its start or at its IdP return (``pages._reauth_purpose``).
     """
     available = deps.oidc_enabled and auth.oidc_enabled
     return HTMLResponse(
@@ -185,9 +185,11 @@ def _step_up_refusal(
     issued. That leg holds the issue for its flow, and the callback gives it back to the session
     when the flow ends refused (owner ruling 2026-10-13, #3241 R3; vault BACKLOG #3241, added
     items 7 and 9), so the retry this page offers continues to it only while the issue has not
-    lapsed. Whether the retry continues is :func:`flow_retry_continues`'s answer as the page
-    renders (vault BACKLOG #8161 item 34); a no is worded as ``pages._reauth_purpose`` says for
-    ``refused_return``.
+    lapsed, or while a gate has issued it again. Whether the retry continues is
+    :func:`flow_retry_continues`'s answer as the page renders (vault BACKLOG #8161 item 34); a no
+    is worded as ``pages._reauth_purpose`` says for ``refused_return``. That answer speaks of this
+    page's own retry only: at least after a return that consumed nothing, the original flow is
+    still staged, and its real return can still run an auto-retry action.
     """
     next_ = _step_up_target(return_to)
     return reauth_idp_response(
@@ -526,6 +528,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 continues=continues,
                 error=_TOO_MANY_ATTEMPTS,
                 status_code=429,
+                refused_return=True,
             )
         public_origin = getattr(request.app.state, "public_origin", None)
         if not public_origin:
@@ -538,6 +541,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 continues=continues,
                 error="Federated sign-in is unavailable: the console's public address is not set.",
                 status_code=503,
+                refused_return=True,
             )
         try:
             flow_id, authorization_url = await auth.begin_oidc_step_up(
@@ -560,6 +564,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 continues=continues,
                 error="Too many sign-ins in progress. Try again shortly.",
                 status_code=429,
+                refused_return=True,
             )
         except FlowError:
             # Federation off, or a session the federated login did not mint. Neither falls back to
