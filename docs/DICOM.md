@@ -401,16 +401,17 @@ numpy**), lazily imported so a SQLite-only install and a console peek-import sta
   on a send and on Test Connection. Its text is the screened one the engine's own log lines carry, naming the
   library class, and it is raised with no chain, so no traceback prints the library's exception. It is not a
   delivery error, so the worker still treats the failure as an internal error, as it treated the library's
-  exception before, and the row's `last_error` and the worker's fault log get the screened text. An engine
-  fault raised inside that span is named `DicomLibraryError` in the worker's log line and alert too; its own
-  class is in the screened text. Test Connection's result detail gets the screened text, except for a library
+  exception before, and at least the row's `last_error` and the worker's fault log get the screened text. The
+  worker's log line and alert name `DicomLibraryError`, or `DicomLibraryTimeout` for a timeout, and so they do
+  for an engine fault raised inside that span, whose own class is in the screened text and whose message is
+  withheld. Test Connection's result detail and its audit row get the screened text, except for a library
   `TimeoutError`: that leaves as a `DicomLibraryTimeout`, which is still a `TimeoutError`, so the detail is
   Test Connection's fixed timeout line, as it was before. The limit above for a hostile exception class still
   applies. What the SCU loads first is not wrapped and keeps its own text: at least a missing `[dicom]` extra,
   and, on a send, a pydicom without the readers the deflate guard replays.
 
-  **An exception that ends one of pynetdicom's own threads is outside that screen.** At least the reactor
-  thread of an association can end that way, for example on a failure decoding the peer's response. The
+  **An exception that ends one of pynetdicom's own threads is outside that screen.** At least an
+  association's DUL thread can end that way, for example on a failure decoding the peer's response. The
   calling thread then sees only a failed association or an empty status, and the engine's last-resort thread
   hook logs the exception through `safe_exc`, which does not recognise a refused UID.
 

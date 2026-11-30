@@ -1532,9 +1532,7 @@ def test_the_engines_redaction_keeps_the_planted_uid() -> None:
     assert _UID in "".join(traceback.format_exception(RuntimeError(_REFUSAL)))
 
 
-@pytest.mark.parametrize(
-    "policy", ["CONTINUE", "STOP"], ids=["continue-dead-letters", "stop-holds-the-lane"]
-)
+@pytest.mark.parametrize("policy", ["CONTINUE", "STOP"], ids=["continue", "stop"])
 async def test_an_unclassified_library_error_puts_no_library_text_in_last_error(
     policy: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

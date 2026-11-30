@@ -874,8 +874,8 @@ class DicomLibraryError(Exception):
 
     It is not a :class:`DeliveryError`, so the runner treats the failure as an internal error, as
     it treated the library's own exception: only what is written changes. Without it, the library's
-    text would reach the store's ``last_error``, the worker's fault log and Test Connection's result
-    detail, where ``redact()`` does not recognise a refused UID."""
+    text would reach at least the store's ``last_error``, the worker's fault log and Test
+    Connection's result detail and audit row, where ``redact()`` does not recognise a refused UID."""
 
 
 class DicomLibraryTimeout(DicomLibraryError, TimeoutError):
@@ -891,7 +891,8 @@ def _call_screened[T](load: Callable[[], object], call: Callable[[], T]) -> T:
     inside the call is written as the library's are, with its message withheld.
 
     It screens only what ``call`` raises on this thread. An exception that kills one of pynetdicom's
-    own threads, such as its reactor, reaches the process's thread excepthook instead.
+    own threads, such as an association's DUL thread, reaches the process's thread excepthook
+    instead.
 
     The exception is screened and the stand-in raised only after the except arm has ended. An
     exception raised inside the arm, by the screen or by the raise, takes the library's exception as
@@ -922,7 +923,9 @@ def _load_scu_send() -> None:
 def _load_scu_echo() -> None:
     """What the SCU's C-ECHO needs, for :func:`_call_screened`. The deflate guard's readers are not
     among them: Test Connection never reads an object."""
-    import pynetdicom.sop_class  # noqa: F401
+    from pynetdicom.sop_class import (  # type: ignore[attr-defined]  # noqa: F401
+        Verification,  # generated SOP-class const
+    )
 
 
 _TRACEBACK_OF: Any = BaseException.__dict__["__traceback__"]
