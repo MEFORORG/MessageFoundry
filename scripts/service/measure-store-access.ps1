@@ -911,8 +911,27 @@ def _screen(username, db):
     return 0
 
 
-def _call(method, url, cafile, body=None, token=None):
+# The most of any answer the probe reads; the engine's answers here are a few hundred bytes.
+_MAX_READ = 1 << 20
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A 3xx comes back to the caller as its status, and is never followed with the sign-in body or
+    # the session token.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _opener(cafile):
+    # BACKLOG #6186. No proxy: the engine is on loopback, and urllib would otherwise send these calls
+    # through any proxy the environment or the Windows registry names. No redirect: see _NoRedirect.
     ctx = ssl.create_default_context(cafile=cafile)
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx), _NoRedirect
+    )
+
+
+def _call(method, url, cafile, body=None, token=None):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
@@ -920,10 +939,10 @@ def _call(method, url, cafile, body=None, token=None):
     if token:
         req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
+        with _opener(cafile).open(req, timeout=10) as resp:
+            return resp.status, resp.read(_MAX_READ).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", "replace")
+        return exc.code, exc.read(_MAX_READ).decode("utf-8", "replace")
 
 
 def _health(base, cafile, seconds):

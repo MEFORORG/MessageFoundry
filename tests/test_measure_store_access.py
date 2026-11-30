@@ -17,6 +17,11 @@ quote, or ending in a backslash, would have merged with the next argument. Each 
 Windows command-line rules (``ConvertTo-ProcessArgument``), and the cases below read back what the
 child actually received.
 
+BACKLOG #6186: the embedded probe called ``urllib.request.urlopen``, so it would have honoured a proxy
+named in the environment or the registry and followed a redirect with the sign-in body. Its opener now
+has an empty ``ProxyHandler`` and a redirect handler that follows nothing; the cases below run the
+probe's own ``_call`` against a loopback server.
+
 BACKLOG #7216: on a host that already had a service named ``-ServiceName`` or an existing
 ``-DataDir``, the script would have deleted ``-DataDir`` first and uninstalled that service at the
 end. It now refuses before it creates, changes or deletes anything, and its cleanup uninstalls only
@@ -25,12 +30,18 @@ a registration this run made.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import shutil
+import socket
 import sys
+import threading
 import uuid
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -267,3 +278,76 @@ def test_no_argument_is_wrapped_in_bare_quotes_any_more() -> None:
     assert '"`"$_`""' not in src
     assert '--out `"$StoreKeyFile`"' not in src
     assert "--out $(ConvertTo-ProcessArgument $StoreKeyFile)" in src
+
+
+# --- BACKLOG #6186 -------------------------------------------------------------------------------
+
+_PROBE = re.compile(r"^\$ProbeSource = @'\r?\n(.*?)\r?\n'@", re.MULTILINE | re.DOTALL)
+
+
+def _load_probe(tmp_path: Path) -> ModuleType:
+    match = _PROBE.search(_source())
+    assert match, "the $ProbeSource here-string was not found in measure-store-access.ps1"
+    path = tmp_path / f"probe_{uuid.uuid4().hex}.py"
+    path.write_text(match.group(1), encoding="ascii")
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/landed")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = b"landed" if self.path == "/landed" else b"direct"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def loopback() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _dead_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port: int = s.getsockname()[1]
+    return port
+
+
+def test_the_probe_ignores_a_configured_proxy(
+    tmp_path: Path, loopback: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe = _load_probe(tmp_path)
+    # A proxy that nothing listens on: a call that used it would fail to connect.
+    dead = f"http://127.0.0.1:{_dead_port()}"
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, dead)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    assert probe._call("GET", loopback + "/direct", None) == (200, "direct")
+
+
+def test_the_probe_does_not_follow_a_redirect(tmp_path: Path, loopback: str) -> None:
+    probe = _load_probe(tmp_path)
+    status, _ = probe._call("GET", loopback + "/redirect", None)
+    assert status == 302
