@@ -575,3 +575,196 @@ async def test_an_outage_is_a_503_on_the_route(
     assert r.status_code == 503, r.text
     assert "Retry-After" in r.headers
     assert await _changed_rows(engine.store) == []
+
+
+# --- BACKLOG #8262: the reads before the change page and refuse, never a bare 500 -----------------
+
+
+async def _signed_in_service(
+    store: Store, *, require_mfa: bool = False
+) -> tuple[AuthService, Any, str]:
+    """:func:`_account`, also returning the session token the current-password check charges."""
+    service, _identity = await _account(store, require_mfa=require_mfa)
+    out = await service.login("bob", _PASSWORD)
+    assert out.ok and out.identity is not None and out.token is not None
+    return service, out.identity, out.token
+
+
+def _passkey_re_read_raises(
+    monkeypatch: pytest.MonkeyPatch, store: Store, service: AuthService, refusal: Exception
+) -> None:
+    """Make the way-past check's passkey read take its re-read branch, and that re-read of the
+    record raise ``refusal``, as the Unverifiable test above does."""
+
+    async def raising(_uid: str) -> Any:
+        raise refusal
+
+    async def held_gate_passkey(user: Any) -> bool:
+        monkeypatch.setattr(store, "row_sealer", lambda: object())
+        monkeypatch.setattr("messagefoundry.auth.service.passkey_digest", lambda _creds: "moved")
+        monkeypatch.setattr(service, "_load_user", raising)
+        return bool(await service._verified_passkeys(user))
+
+    monkeypatch.setattr(service, "_holds_gate_passkey", held_gate_passkey)
+
+
+async def test_an_unverifiable_record_at_the_enrol_first_check_is_the_seal_refusal(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 1: the route's enrol-first check reaches the passkey re-read; Vault transit failing to
+    verify the record there is the seal refusal, reported, not an unhandled error."""
+    service, identity = await _account(store, require_mfa=True)
+    reported: list[str] = []
+
+    async def report(user_id: str, _exc: Any) -> None:
+        reported.append(user_id)
+
+    refusal = TransitSealUnverifiableError(USER_KIND, 1, 2)
+    _passkey_re_read_raises(monkeypatch, store, service, refusal)
+    monkeypatch.setattr(service, "_user_seal_unverifiable", report)
+    with pytest.raises(UserSealRefused):
+        await service.must_enrol_before_rotating(identity)
+    assert reported == ["u1"]
+
+
+async def test_an_outage_at_the_enrol_first_check_is_paged(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 3: a Vault transit Outage at the same re-read still refuses, and is paged."""
+    service, identity = await _account(store, require_mfa=True)
+    paged: list[str] = []
+    _passkey_re_read_raises(monkeypatch, store, service, TransitSealUnavailableError())
+    monkeypatch.setattr(service, "_user_seal_outage", paged.append)
+    with pytest.raises(TransitSealUnavailableError):
+        await service.must_enrol_before_rotating(identity)
+    assert paged == ["enrol-first check before a password change"]
+
+
+async def test_an_outage_at_the_rotation_passkey_re_read_is_paged(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 3, at the rotation's own early check: paged, raised, nothing written."""
+    service, identity = await _account(store, require_mfa=True)
+    paged: list[str] = []
+    _passkey_re_read_raises(monkeypatch, store, service, TransitSealUnavailableError())
+    monkeypatch.setattr(service, "_user_seal_outage", paged.append)
+    with pytest.raises(TransitSealUnavailableError):
+        await service.change_password(identity, _NEW_PASSWORD)
+    assert paged == ["password change"]
+    monkeypatch.undo()
+    assert await _changed_rows(store) == []
+
+
+async def test_an_unverifiable_record_at_the_current_password_check_is_the_seal_refusal(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4: the current-password check reads the record through ``_load_user``; Vault transit
+    failing to verify it there is the seal refusal, reported."""
+    service, identity, token = await _signed_in_service(store)
+    reported: list[str] = []
+
+    async def unverifiable(_uid: str) -> Any:
+        raise TransitSealUnverifiableError(USER_KIND, 1, 2)
+
+    async def report(user_id: str, _exc: Any) -> None:
+        reported.append(user_id)
+
+    monkeypatch.setattr(service, "_load_user", unverifiable)
+    monkeypatch.setattr(service, "_user_seal_unverifiable", report)
+    with pytest.raises(UserSealRefused):
+        await service.verify_current_password(identity, _PASSWORD, token=token)
+    assert reported == ["u1"]
+
+
+async def test_an_outage_at_the_current_password_check_is_paged(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4, the Outage: refused and paged."""
+    service, identity, token = await _signed_in_service(store)
+    paged: list[str] = []
+
+    async def outage(_uid: str) -> Any:
+        raise TransitSealUnavailableError()
+
+    monkeypatch.setattr(service, "_load_user", outage)
+    monkeypatch.setattr(service, "_user_seal_outage", paged.append)
+    with pytest.raises(TransitSealUnavailableError):
+        await service.verify_current_password(identity, _PASSWORD, token=token)
+    assert paged == ["password change"]
+
+
+async def _password_change_failures(store: Store) -> list[str]:
+    rows = await store.list_audit(action="auth.password_change_failed", limit=50)
+    return [r["detail"] for r in rows]
+
+
+async def test_a_forged_record_at_the_current_password_check_is_not_a_wrong_password(
+    tmp_path: Path,
+) -> None:
+    """Item 5: a record that fails its seal at the current-password check is the seal refusal,
+    audited ``reason=record_refused``, never ``reason=bad_password``: no password was checked."""
+    path = tmp_path / "forged.db"
+    store = await MessageStore.open(path, cipher=make_cipher(generate_key(), write_v2=True))
+    try:
+        service, identity, token = await _signed_in_service(store)
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("UPDATE users SET display_name=? WHERE id=?", ("bent", "u1"))
+            conn.commit()
+        finally:
+            conn.close()
+        with pytest.raises(UserSealRefused):
+            await service.verify_current_password(identity, _PASSWORD, token=token)
+        assert await _password_change_failures(store) == ['{"reason": "record_refused"}']
+        assert len(await store.list_audit(action=AUTHORITY_SEAL_FAILED_ACTION)) == 1
+    finally:
+        await store.close()
+
+
+async def test_a_deleted_record_at_the_current_password_check_is_not_a_seal_refusal(
+    store: MessageStore,
+) -> None:
+    """Item 5's other half, unchanged: a row that is gone is not a seal refusal."""
+    service, identity, token = await _signed_in_service(store)
+    await store.delete_user("u1")
+    check = await service.verify_current_password(identity, _PASSWORD, token=token)
+    assert check.name in ("WRONG", "SESSION_ENDED")
+    assert '{"reason": "record_refused"}' not in await _password_change_failures(store)
+
+
+@pytest.mark.parametrize("method", ["must_enrol_before_rotating", "verify_current_password"])
+async def test_a_seal_refusal_before_the_change_is_a_423_on_the_route(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    c, service, headers = await _signed_in(engine)
+
+    async def refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise UserSealRefused(USER_SEAL_REFUSED)
+
+    monkeypatch.setattr(service, method, refused)
+    try:
+        r = await _post_change(c, headers)
+    finally:
+        await c.aclose()
+    assert r.status_code == 423, r.text
+    assert r.json()["detail"] == USER_SEAL_REFUSED
+    assert await _changed_rows(engine.store) == []
+
+
+@pytest.mark.parametrize("method", ["must_enrol_before_rotating", "verify_current_password"])
+async def test_an_outage_before_the_change_is_a_503_on_the_route(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    c, service, headers = await _signed_in(engine)
+
+    async def outage(*_args: Any, **_kwargs: Any) -> Any:
+        raise TransitSealUnavailableError()
+
+    monkeypatch.setattr(service, method, outage)
+    try:
+        r = await _post_change(c, headers)
+    finally:
+        await c.aclose()
+    assert r.status_code == 503, r.text
+    assert "Retry-After" in r.headers
+    assert await _changed_rows(engine.store) == []
