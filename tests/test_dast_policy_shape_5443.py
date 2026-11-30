@@ -9,8 +9,8 @@ allow-list entry crashed the run to exit 1 after the sweep: a canary that certif
 never happened. ``load_policy`` now checks each value's type, and ``main`` refuses with 2 if the
 post-sweep steps raise anyway.
 
-No live sweep runs here: ``_run`` is stubbed to hand back a hand-built passing receipt, so the only
-thing that can change the exit code is the policy under test.
+No live sweep runs here: ``run_coroutine`` is stubbed to hand back a hand-built passing receipt,
+so the only thing that can change the exit code is the policy under test.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def _stub_sweep(monkeypatch: pytest.MonkeyPatch, receipt: dict[str, Any]) -> Non
         coro.close()  # never started: nothing is measured, the receipt stands in for the sweep
         return dict(receipt)
 
-    monkeypatch.setattr(sweep, "_run", run)
+    monkeypatch.setattr(sweep, "run_coroutine", run)
 
 
 def _main(tmp_path: Path, policy: dict[str, Any], *extra: str) -> int:

@@ -81,7 +81,7 @@ from messagefoundry.parsing.x12.interchange import X12FrameReader  # noqa: E402
 from messagefoundry.store import MessageStatus  # noqa: E402
 from messagefoundry.transports.framing import STX_ETX_CODEC, FrameDecoder, FrameError  # noqa: E402
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT  # noqa: E402
-from scripts.security.dast_auth_sweep import _run, annotation_level  # noqa: E402
+from scripts.security.dast_auth_sweep import annotation_level, run_coroutine  # noqa: E402
 from scripts.security.dast_ingress_target import (  # noqa: E402
     CANARY_DETECTOR,
     PLANES,
@@ -1275,7 +1275,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         policy = apply_profile(load_policy(args.policy), args.profile)
-        receipt = _run(
+        receipt = run_coroutine(
             run_sweep(
                 policy,
                 canary=args.canary,
