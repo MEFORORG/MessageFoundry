@@ -19,6 +19,8 @@ from typing import Any
 
 import pytest
 
+from messagefoundry.parsing.message import Message
+
 _HELPER = Path(__file__).resolve().parents[1] / "samples" / "config" / "_pdf_mdm_transforms.py"
 _PDF = b"%PDF-1.4 synthetic test document\n%%EOF\n"
 _STAMPED = ("MSH-7", "EVN-2", "TXA-4")
@@ -63,10 +65,12 @@ def test_none_leaves_the_stamped_fields_empty_and_reads_no_clock(
     module = _load()
     _no_clock(module, monkeypatch)
     mdm = module.build_mdm_from_pdf(_PDF, ingest_time=None)
+    assert isinstance(mdm, Message)
     assert [mdm.field(f) for f in _STAMPED] == [None, None, None]  # an empty field reads as None
     # The rest of the message is still built: the content-addressed control id and the document.
     assert mdm.field("MSH-9") == "MDM^T02"
-    assert len(mdm.field("MSH-10")) == 16
+    control_id = mdm.field("MSH-10")
+    assert control_id is not None and len(control_id) == 16
     assert mdm.field("OBX-2") == "ED"
     assert mdm.encode() == module.build_mdm_from_pdf(_PDF, ingest_time=None).encode()
 
