@@ -2,11 +2,13 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """Cross-backend store contract: an account write commits its audit row, or neither lands.
 
-BACKLOG #2221 and #3018 step 4. ``set_user_roles``, ``set_user_roles_if_held`` and ``remove_unless_last_admin`` take
-``audits``, and ``revoke_user_sessions`` takes an ``audit`` built from its result. Each appends in
-the write's own transaction, so a landed write leaves exactly one row and a failed append leaves
+BACKLOG #2221 and #3018 step 4. ``set_user_roles``, ``set_user_roles_if_held``,
+``remove_unless_last_admin`` and ``set_password`` (BACKLOG #8262) take ``audits``, and
+``revoke_user_sessions`` takes an ``audit`` built from its result. Each appends in the write's own
+transaction, so a landed write leaves exactly one row and a failed append leaves
 neither the change nor the row. ``remove_unless_last_admin`` appends only when it applies the
-change, so its refusal leaves no row either.
+change, so its refusal leaves no row either, and ``set_password`` only when its write matches a
+row.
 
 ``tests/test_account_write_audit.py`` runs this against SQLite; ``tests/test_postgres_store.py`` and
 ``tests/test_sqlserver_store.py`` run it against the server backends, which only the live-server CI
@@ -153,3 +155,27 @@ async def assert_account_write_audit_contract(store: Any) -> None:
     await sign_in(store, "c")
     assert (await store.revoke_user_sessions("c", audit=no_audit_row)).count == 1
     assert await _rows(store) == before, "a revoke whose audit returned None wrote a row"
+
+    # --- set_password: appended in the write's transaction, only when it writes a row --------
+    # BACKLOG #8262 item 18.
+    unset = await store.get_user("c")
+    assert unset is not None
+    with _refused_append(store) as refusal, pytest.raises(RuntimeError) as raised:
+        await store.set_password(
+            "c", password_hash="h-lost", password_generated=False, audits=(_row("password lost"),)
+        )
+    assert raised.value is refusal
+    kept = await store.get_user("c")
+    assert kept is not None and kept.password_hash == unset.password_hash, (
+        "the password outlived its failed row"
+    )
+    assert not await store.set_password(
+        "absent", password_hash="h-absent", password_generated=False, audits=(_row("absent"),)
+    )
+    assert "absent" not in await _rows(store), "a password write that matched no row was audited"
+    assert await store.set_password(
+        "c", password_hash="h-c", password_generated=False, audits=(_row("password c"),)
+    )
+    changed = await store.get_user("c")
+    assert changed is not None and changed.password_hash == "h-c"
+    assert (await _rows(store)).count("password c") == 1

@@ -13,7 +13,6 @@ requirement does not cover, and a write that lost its compare is a 409. Syntheti
 
 from __future__ import annotations
 
-import logging
 import sqlite3
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
@@ -466,31 +465,55 @@ async def test_the_notice_goes_to_the_checked_address(
     "refusal",
     [CipherError("transit down"), sqlite3.OperationalError("database is locked"), RuntimeError()],
 )
-async def test_a_refused_audit_row_after_the_commit_still_reports_the_change(
-    store: MessageStore,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    refusal: Exception,
+async def test_a_refused_password_changed_row_sets_nothing(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch, refusal: Exception
 ) -> None:
+    """BACKLOG #8262 item 18: the ``auth.password_changed`` row is appended in the write's own
+    transaction, so a store refusal of the row raises with nothing set, rather than a committed
+    change with no row (BACKLOG #5902 logged that loss and reported the change)."""
     service, identity = await _account(store)
     sent: list[str | None] = []
-    real_audit = service._audit
 
-    async def refused(action: str, **kwargs: Any) -> None:
-        if action == "auth.password_changed":
-            raise refusal
-        await real_audit(action, **kwargs)
+    async def refused(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise refusal
 
     async def notify(_event_type: str, *, email: str | None, **_kwargs: Any) -> bool:
         sent.append(email)
         return True
 
-    monkeypatch.setattr(service, "_audit", refused)
+    monkeypatch.setattr(store, "_append_audits", refused)
     monkeypatch.setattr(service, "_notify_security", notify)
-    with caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"):
-        assert await service.change_password(identity, _NEW_PASSWORD) == []
-    assert sent == ["bob@example.org"]
-    assert any("auth.password_changed row" in r.getMessage() for r in caplog.records)
+    with pytest.raises(type(refusal)):
+        await service.change_password(identity, _NEW_PASSWORD)
+    monkeypatch.undo()
+    assert sent == []
+    assert await _changed_rows(store) == []
+    assert (await service.login("bob", _PASSWORD)).ok
+
+
+async def test_a_failed_revoke_after_the_commit_keeps_the_row_and_skips_the_notice(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #8262 items 6 and 18: a session revoke that fails past its retries still fails the
+    request after the change has committed. The change's row committed with it; the notice is not
+    sent, as docs/SECURITY.md states."""
+    service, identity = await _account(store)
+    sent: list[str | None] = []
+
+    async def revoke_failed(*_args: Any, **_kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    async def notify(_event_type: str, *, email: str | None, **_kwargs: Any) -> bool:
+        sent.append(email)
+        return True
+
+    monkeypatch.setattr(service, "_revoke_after_commit", revoke_failed)
+    monkeypatch.setattr(service, "_notify_security", notify)
+    with pytest.raises(sqlite3.OperationalError):
+        await service.change_password(identity, _NEW_PASSWORD)
+    monkeypatch.undo()
+    assert sent == []
+    assert len(await _changed_rows(store)) == 1
     assert (await service.login("bob", _NEW_PASSWORD)).ok
 
 

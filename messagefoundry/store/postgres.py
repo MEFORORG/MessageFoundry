@@ -11302,7 +11302,9 @@ class PostgresStore(ServerCipherWalk):
         require_way_past: TotpUsable | None = None,
         passkey_counts: PasskeyCounts | None = None,
         now: float | None = None,
+        audits: Sequence[AuditAppend] = (),
     ) -> bool:
+        """``audits``: see ``AuthStore.set_password``."""
         now = time.time() if now is None else now
         conditional = conditional_way_past(require_way_past)
         totp_counts = (
@@ -11332,7 +11334,12 @@ class PostgresStore(ServerCipherWalk):
                 totp_counts=totp_counts,
                 passkey_counts=passkey_counts,
             )
-            return await self._write_user(conn, user_id, change) is not None
+            written = await self._write_user(conn, user_id, change)
+            appended = [] if written is None else await self._append_audits(conn, audits, now=now)
+        if written is None:
+            return False
+        tee_audits(audits, appended, ts=now)
+        return True
 
     async def set_password_hash(
         self, user_id: str, *, password_hash: str, now: float | None = None

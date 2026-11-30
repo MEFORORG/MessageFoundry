@@ -17987,10 +17987,12 @@ class AuthService:
         :class:`FactorEnrolmentRequired`; anything else is :class:`PasswordChangeNotApplied`. A
         covered row deleted while either way-past check runs is ``ValueError("no such user")``
         too, not an enrolment refusal. A deletion that lands after the write has committed is not
-        caught: that change is reported as made. So is one whose ``auth.password_changed`` row the
-        store refuses (:func:`~messagefoundry.store.base.audit_write_errors`), logged at ERROR. A
-        session revoke that fails past its retries still raises, as :meth:`_revoke_after_commit`
-        says. The notice goes to the address the checked read held.
+        caught: that change is reported as made. The ``auth.password_changed`` row is appended in
+        the write's own transaction (BACKLOG #8262 item 18), so a store refusal of the row raises
+        from the write with nothing set, and the change commits only with its row. A session
+        revoke that fails past its retries still raises, as :meth:`_revoke_after_commit` says,
+        after the change and its row have committed; the notice is then not sent. The notice goes
+        to the address the checked read held.
         :class:`BreachCorpusUnavailable` propagates from the policy check unchanged: the password
         is refused, never accepted unscreened.
 
@@ -18035,6 +18037,11 @@ class AuthService:
                 password_generated=False,
                 require_way_past=_opened_totp_state if covered else None,
                 passkey_counts=passkey_counts,
+                # In the write's own transaction (BACKLOG #8262 item 18): a change never commits
+                # without its row, and a refused append sets nothing.
+                audits=(
+                    AuditAppend("auth.password_changed", actor=identity.username, client=client),
+                ),
             )
         except RowSealError as exc:
             # The record passed its seal at the read above and failed it at the write, which wrote
@@ -18065,20 +18072,6 @@ class AuthService:
             raise PasswordChangeNotApplied()
         await self._revoke_after_commit(
             identity.user_id, change="password_changed", actor=identity.username, client=client
-        )
-
-        async def row() -> None:
-            await self._audit("auth.password_changed", actor=identity.username, client=client)
-
-        # The change has committed, so a store refusal of its row must not report it as failed
-        # (BACKLOG #5902); the loss is logged, and a defect still raises.
-        await write_audit_soft(
-            row,
-            log=_log,
-            message="the auth.password_changed row of a committed password change could not be"
-            " written",
-            errors=audit_write_errors(),
-            defects=AUDIT_WRITE_DEFECTS,
         )
         # The address the checked read above held: a re-read after the commit could only turn a
         # committed change into a refusal (BACKLOG #5902).

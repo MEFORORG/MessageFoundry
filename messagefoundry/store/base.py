@@ -2677,6 +2677,8 @@ class AuthStore(Protocol):
     # ``judge_totp``'s ``TotpJudgement`` counts it, or (wave 2) a passkey recorded as discoverable,
     # read in the same transaction as the write from the set the account's seal covers.
     # Returns whether a row was written; a conditional caller refuses on False.
+    # ``audits`` are appended in the write's own transaction, and only when it writes a row, so a
+    # landed change leaves its rows and a failed append leaves neither (BACKLOG #8262 item 18).
     async def set_password(
         self,
         user_id: str,
@@ -2687,6 +2689,7 @@ class AuthStore(Protocol):
         require_way_past: TotpUsable | None = None,
         passkey_counts: PasskeyCounts | None = None,
         now: float | None = None,
+        audits: Sequence[AuditAppend] = (),
     ) -> bool: ...
 
     # THE LOGIN-TIME ARGON2 REHASH'S WRITE, AND IT MUST STAY NARROW (ADR 0197 AC-10b). It replaces the

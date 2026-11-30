@@ -16667,7 +16667,9 @@ class SqlServerStore(ServerCipherWalk):
         require_way_past: TotpUsable | None = None,
         passkey_counts: PasskeyCounts | None = None,
         now: float | None = None,
+        audits: Sequence[AuditAppend] = (),
     ) -> bool:
+        """``audits``: see ``AuthStore.set_password``."""
         now = time.time() if now is None else now
         conditional = conditional_way_past(require_way_past)
         totp_counts = (
@@ -16702,11 +16704,17 @@ class SqlServerStore(ServerCipherWalk):
                     passkey_counts=passkey_counts,
                 )
                 written = await self._write_user(cur, user_id, change)
+                appended = (
+                    [] if written is None else await self._append_audits(cur, audits, now=now)
+                )
                 await self._commit(conn)
             except Exception:
                 await conn.rollback()
                 raise
-        return written is not None
+        if written is None:
+            return False
+        tee_audits(audits, appended, ts=now)
+        return True
 
     async def set_password_hash(
         self, user_id: str, *, password_hash: str, now: float | None = None
