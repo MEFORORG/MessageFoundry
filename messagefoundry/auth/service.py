@@ -18697,10 +18697,10 @@ class AuthService:
         if elevation.token is None:  # not ``ok``, spelled so mypy narrows the token below
             return elevation
         # THE GUARD (BACKLOG #8156 item 17). From here the rotated token exists, and nobody holds it
-        # until this returns, so a raise or a cancellation before then ends the rotated session
-        # before it propagates. What it does, and what it leaves, is stated once, in
-        # docs/SECURITY.md, in the ``auth.mfa_enroll_refused`` paragraph. The refused confirm's own
-        # exit is not guarded: it ends the session itself, as THE RETRY says. Not BaseException,
+        # until this returns, so a raise or a cancellation before then asks the store to end the
+        # rotated session before it propagates. What it does, and what it leaves, is stated once,
+        # in docs/SECURITY.md, in the ``auth.mfa_enroll_refused`` paragraph. The refused confirm's
+        # own exit is not guarded: it asks itself, as THE RETRY says. Not BaseException,
         # for the reason _stamp_to_rotation gives. A raise inside ``_elevated`` after its rotation
         # is not covered: the rotated token never reaches this method.
         rotated = hash_token(elevation.token)
