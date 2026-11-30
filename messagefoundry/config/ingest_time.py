@@ -12,11 +12,12 @@ provider, unlike the live :func:`~messagefoundry.config.db_lookup.db_lookup` exc
 
 **Value + caveats.** Epoch seconds. In a **Router** it is the message's ingress receipt time; in a
 **Handler** it is when the message was handed to the transform stage (within the router's processing time
-of receipt — sub-second on a healthy pipeline). Every store backend's router and transform claims
-(SQLite, Postgres and SQL Server, single and batched) carry the row's ``created_at``, so inside a live
-router or transform run it is set. It is ``None`` **outside a run** (no active value, e.g. a helper
-called directly or a test). A helper that may be called that way **must tolerate ``None``** without
-reading a clock (leave the field empty, or use a value already in the message).
+of receipt — sub-second on a healthy pipeline). At least these claims carry the row's ``created_at``
+into the run on SQLite, Postgres and SQL Server: the single FIFO claim, the batched FIFO claim and the
+pooled ``claim_fifo_heads`` (SQL Server's batched claim since BACKLOG #7167). It is ``None`` **outside
+a run** (no active value, e.g. a helper called directly or a test), and would be ``None`` inside one
+on any claim path that left the column out. A Handler or helper that uses it **must tolerate
+``None``** without reading a clock (leave the field empty, or use a value already in the message).
 
 **Layering (CLAUDE.md §4).** This config-layer module owns only the active-value holder + the accessor +
 the provider registration; the engine supplies the value per run via ``RunContext.ingest_time`` (the
@@ -72,9 +73,9 @@ def current_ingest_time() -> float | None:
 
         ts = current_ingest_time()
         if ts is not None and not msg["OBR-7"]:
-            msg["OBR-7"] = format_hl7_timestamp(ts)
+            msg["OBR-7"] = time.strftime("%Y%m%d%H%M%S", time.gmtime(ts))
 
-    ``None`` outside a router/transform run, on every store backend. Re-run-stable — the
+    ``None`` outside a router/transform run (the module docstring says where else). Re-run-stable — the
     same message re-derives the same value (it's the persisted enqueue time, not a live clock read), so
     using it keeps a transform pure for at-least-once (unlike :func:`db_lookup`).
 

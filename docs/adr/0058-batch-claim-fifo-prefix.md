@@ -110,7 +110,10 @@ Why this is correct:
 * STEP 3's `UPDATE … WHERE id IN (…)` claims exactly that due prefix; the `AND status=@pending` is a
   belt-and-suspenders guard (the held U-locks already prevent another claimer). OUTPUT projects the **same
   fields as the single claim** (NO `created_at` — its OUTPUT omits it; the worker's ingest-time is
-  therefore `None` on SQL Server, consistent with the single claim), **plus `inserted.seq`** — the
+  therefore `None` on SQL Server, consistent with the single claim. *Note, 2026-11-30: superseded. The
+  single claim later projected `created_at`, and BACKLOG #7167 made this OUTPUT project it too, so the
+  batched claim's items carry it and the worker's ingest time is set on SQL Server as elsewhere.*),
+  **plus `inserted.seq`** — the
   plaintext FIFO tiebreak (never PHI) used only to re-establish the lane's oldest-first order in memory
   (the OUTPUT clause does not guarantee row order). The H1 `epoch_guard` is appended verbatim so a fenced
   ex-leader claims 0 rows.

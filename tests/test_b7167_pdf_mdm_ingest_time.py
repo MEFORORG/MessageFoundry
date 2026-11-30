@@ -36,7 +36,8 @@ def _load() -> ModuleType:
 
 def _no_clock(module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     # Replace the helper's own ``time`` with one whose clock reads raise, keeping the pure
-    # formatters, so any wall-clock read fails the test.
+    # formatters, so a clock read through that module fails the test. A read by another route,
+    # such as ``datetime.now()`` or ``from time import time``, is not caught here.
     def refuse(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("build_mdm_from_pdf read the clock")
 
