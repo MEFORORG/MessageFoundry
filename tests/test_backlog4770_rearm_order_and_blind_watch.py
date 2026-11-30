@@ -346,14 +346,16 @@ async def test_a_full_store_outage_pages_through_the_in_flight_watch_once_per_ou
 
         await _until(lambda: paged(1))
         reads = calls["inflight_by_lane"]
-        while calls["inflight_by_lane"] < reads + 4:  # several more failed ticks
-            await asyncio.sleep(0.02)
+
+        async def read_since(start: int, n: int) -> bool:
+            return calls["inflight_by_lane"] >= start + n
+
+        await _until(lambda: read_since(reads, 4))  # several more failed ticks
         assert [name for name, _ in sink.stuck] == ["store:inflight-watch"]
-        assert "could not read the store" in sink.stuck[0][1]
+        assert "has failed every check" in sink.stuck[0][1]
         down.clear()
         healed = calls["inflight_by_lane"]
-        while calls["inflight_by_lane"] < healed + 2:  # a read that succeeds ends the outage
-            await asyncio.sleep(0.02)
+        await _until(lambda: read_since(healed, 2))  # reads that succeed end the outage
         down.set()
         await _until(lambda: paged(2))
         assert [name for name, _ in sink.stuck] == ["store:inflight-watch"] * 2
@@ -376,5 +378,34 @@ async def test_a_watch_with_every_age_off_does_not_page_an_outage(
         await asyncio.sleep(0.4)
         assert calls.get("inflight_by_lane", 0) == 0
         assert sink.stuck == []
+    finally:
+        await runner.stop()
+
+
+async def test_a_fault_in_the_outage_check_does_not_end_the_watch(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The outage check reads what the strand check reads, so the fault that failed the tick can
+    fail it too. The watch must outlive that, as it outlives a failed tick. Red under: the outage
+    check called unguarded in the watch loop's except arm, which ends the watch task."""
+    _fast_backoffs(monkeypatch)
+    sink = _StuckSink()
+    runner = _watch_runner(store, tmp_path, sink, age=0.1)
+    ticks = 0
+
+    def broken() -> Any:
+        nonlocal ticks
+        ticks += 1
+        raise RuntimeError("simulated fault in the watch's own reads")
+
+    monkeypatch.setattr(runner, "_inflight_watch_ages", broken)
+    await runner.start()
+    try:
+
+        async def several() -> bool:
+            return ticks >= 6  # three ticks, each failing in both reads
+
+        await _until(several)
+        assert runner._inflight_watch is not None and not runner._inflight_watch.done()
     finally:
         await runner.stop()

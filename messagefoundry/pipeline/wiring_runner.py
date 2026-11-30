@@ -5298,9 +5298,19 @@ class RegistryRunner:
         quiesced only once that row resolves, as :meth:`_dr_park_outbound` parks a live lane. A
         paused lane keeps its pause, and the park becomes the engine's, as a DR-failed lane's
         does: it pages (:meth:`_holds_store_faulted_lane`), and a reload that builds it resumes
-        it. A calendar park passes to the engine, since a window open would only hold it again."""
+        it. A calendar park passes to the engine in its window, since a window open would only
+        hold it again. Outside its window the calendar's park stands, as its queue grows by design
+        there, and the window open's start holds it as the engine's."""
         if name not in self._outbound_paused:
             self._stop_outbound_unsafe(name)
+        oc = self.registry.outbound.get(name)
+        if (
+            name in self._schedule_parked
+            and oc is not None
+            and oc.schedule is not None
+            and not oc.schedule.is_active(self._schedule_clock())
+        ):
+            return
         self._schedule_parked.discard(name)
         self._gate_parked.add(name)
 
@@ -5338,11 +5348,13 @@ class RegistryRunner:
         so its queue grows by design. A lane :meth:`_holds_dr_failed_lane` or
         :meth:`_holds_store_faulted_lane` holds is down by a fault, not by design, and still
         pages (vault BACKLOG #3263, BACKLOG #5148)."""
-        return (
-            name in self._outbound_paused
-            and not self._holds_dr_failed_lane(name)
-            and not self._holds_store_faulted_lane(name)
-        )
+        return name in self._outbound_paused and not self._holds_fault_parked_lane(name)
+
+    def _holds_fault_parked_lane(self, name: str) -> bool:
+        """Whether the engine holds outbound ``name`` down by a fault, not by design: the one test
+        :meth:`_pages_suppressed` and :meth:`_page_fault_held_lanes` share, so the pages one
+        suppresses and the lanes the other pages cannot drift apart."""
+        return self._holds_dr_failed_lane(name) or self._holds_store_faulted_lane(name)
 
     async def _page_fault_held_lanes(self) -> None:
         """Run the buildup and stall checks of each lane :meth:`_holds_dr_failed_lane` or
@@ -5351,9 +5363,7 @@ class RegistryRunner:
         reaches the delivery path that runs them. Both holds are engine parks, so every such
         lane is in ``_gate_parked``."""
         for name in sorted(self._gate_parked):
-            if (
-                self._holds_dr_failed_lane(name) or self._holds_store_faulted_lane(name)
-            ) and self._owns_destination(name):
+            if self._holds_fault_parked_lane(name) and self._owns_destination(name):
                 await self._delivery_failure_alert_checks(name)
 
     async def _preflight_passive_lanes(self) -> None:
@@ -6274,7 +6284,8 @@ class RegistryRunner:
             # An inbound retrying a start already recorded failed said so once, in _record_failed.
             log.log(
                 logging.DEBUG
-                if kind == "inbound" and (kind, name) in self._failed
+                if (kind == "inbound" and (kind, name) in self._failed)
+                or (kind == "outbound" and self._store_held(name))
                 else logging.INFO,
                 "schedule: %s connection %r entering active window — starting",
                 kind,
@@ -11789,7 +11800,7 @@ class RegistryRunner:
             return self._owns_destination(name)
         return name in self.registry.inbound
 
-    async def _clear_stranded(self, worker: str, name: str) -> bool:
+    async def _clear_stranded(self, worker: str, name: str, *, keep: str | None = None) -> bool:
         """Re-pend the rows :meth:`_strand` recorded for lane ``name`` (BACKLOG #4770 A). Returns
         True when none is left, so the lane may claim; False when it must not claim yet, and the
         caller backs off and asks again. A record is re-pended with one ``release_claimed``, which
@@ -11798,7 +11809,11 @@ class RegistryRunner:
         False is returned; leading under another lease, or on a lane no longer this engine's, the
         record is dropped with a WARNING. A failed write keeps the record and returns False, so a
         store that stays down keeps the lane from claiming; it never falls back to claiming.
-        The caller asks only past its pause and halt gates, so a pause or halt never waits on it."""
+        ``keep`` is a row the caller holds claimed right now, left out of the release.
+
+        It sends at most one write per record and never waits, so a pause or halt never waits on
+        it. A per_lane worker asks only past its pause and halt gates; the pooled delivery adapter
+        asks before them, for a head it then hands back unsent (:meth:`_dispatch_delivery`)."""
         key = (worker, name)
         records = self._stranded_rows.get(key)
         while records:
@@ -11807,14 +11822,17 @@ class RegistryRunner:
                 ours = self._stranded_lane_is_ours(worker, name)
                 leading = ours and rec.fence.is_leader()
                 moved = leading and rec.fence.superseded()
-            except Exception:  # noqa: BLE001 — a lease read fault must not wedge or free the lane
-                log.warning(
+            except Exception as exc:  # noqa: BLE001 — a lease read fault must not wedge or free the lane
+                # On the per-lane backoff (BACKLOG #1844), not a traceback per pass.
+                self._stranded_runs[key] = self._stranded_runs.get(key, FailureRun()).record(
+                    log,
+                    exc,
                     "%s worker %r: reading leadership for %d stranded row(s) failed; claiming "
                     "nothing and asking again after a backoff",
                     worker,
                     name,
                     len(rec.ids),
-                    exc_info=True,
+                    level=logging.WARNING,
                 )
                 return False
             if not ours or moved:
@@ -11835,7 +11853,7 @@ class RegistryRunner:
                 return False
             run = self._stranded_runs.get(key, FailureRun())
             try:
-                await self.store.release_claimed(list(rec.ids))
+                await self.store.release_claimed([i for i in rec.ids if i != keep])
             except Exception as exc:  # noqa: BLE001 — the lane is held and asks again; see above
                 self._stranded_runs[key] = run.record(
                     log,
@@ -15359,7 +15377,10 @@ class RegistryRunner:
                 await self._check_inflight_strands()
             except Exception:
                 log.exception("in-flight watch check failed; the next tick retries")
-                self._note_watch_blind(time.monotonic())
+                try:
+                    self._note_watch_blind(time.monotonic())
+                except Exception:  # noqa: BLE001 — the watch must not die of its own page check
+                    log.exception("in-flight watch: the outage page check failed")
             else:
                 self._watch_blind_since = None
                 self._watch_blind_paged = False
@@ -15391,8 +15412,8 @@ class RegistryRunner:
         self._watch_blind_paged = True
         blind = now - self._watch_blind_since
         log.error(
-            "in-flight watch: the store has refused its reads for %.0f s, so a row held in flight "
-            "cannot page until it answers; paging %s",
+            "in-flight watch: every check has failed for %.0f s, as a store refusing its reads "
+            "makes it, so a row held in flight cannot page until one succeeds; paging %s",
             blind,
             _WATCH_BLIND_LANE,
         )
@@ -15400,8 +15421,9 @@ class RegistryRunner:
             self._alert_sink.lane_stuck(
                 _WATCH_BLIND_LANE,
                 detail=(
-                    f"the in-flight watch could not read the store for {blind:.0f} s; a row held "
-                    "in flight would not page until the store answers"
+                    f"the in-flight watch has failed every check for {blind:.0f} s, at least "
+                    "while the store refuses its reads; a row held in flight would not page "
+                    "until a check succeeds"
                 ),
             )
         except Exception:  # noqa: BLE001 — a sink must not raise (contract); keep the watch alive
@@ -15582,9 +15604,12 @@ class RegistryRunner:
         # BACKLOG #4770 A: coalesced batch rows an earlier guard left in flight sit right behind
         # this head, so they go back before the window could coalesce a row past them. Until they
         # do, the head goes back unsent too.
-        if ("delivery", lane) in self._stranded_rows and not await self._clear_stranded(
-            "delivery", lane
-        ):
+        if ("delivery", lane) in self._stranded_rows:
+            # This head may not be the batch's own: a purge, a dead-letter or a lease reclaim can
+            # have resolved it, so the head goes back unsent whatever the re-pend does, and the
+            # lane's next claim takes the lowest pending row. The head is never in the release:
+            # a reclaim can hand a recorded row back as this head.
+            await self._clear_stranded("delivery", lane, keep=item.id)
             return _to_lane_result(await self._refuse_claimed(lane, [item.id]))
         # BACKLOG #82: pace this lane's egress BEFORE the send seam (mirrors the per_lane worker) so one
         # hook covers the single-message AND batch bodies in the POOLED claim mode too.

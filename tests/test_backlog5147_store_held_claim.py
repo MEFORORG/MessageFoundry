@@ -263,3 +263,33 @@ async def test_a_refused_operator_start_records_the_held_lane_as_not_running(
         assert [(row["running"], row["refused"]) for row in rows] == [(False, True)]
     finally:
         await engine.stop()
+
+
+async def test_a_start_outside_the_window_leaves_the_calendar_park_standing(
+    store: MessageStore, tmp_path: Path, judged: None
+) -> None:
+    """An operator start of a store-held lane outside its window holds it, and the park stays
+    the calendar's, whose queue grows by design, so it does not page as a fault hold. The
+    window open's start then holds it as the engine's. Red under: the hold moving the calendar
+    park to the engine whatever the window."""
+    schedule = _day_schedule()
+    hour = [20]  # outside 08:00-17:00
+    runner = _store_stopped_runner(
+        store,
+        tmp_path,
+        connection={"schedule": schedule, "retry": _ONE},
+        schedule_clock=lambda: _at(hour[0]),
+    )
+    await runner.start()
+    try:
+        await runner.stop_outbound("OUT")
+        runner._schedule_parked.add("OUT")  # the calendar's park, as its window close leaves it
+        await runner.start_outbound("OUT")
+        assert not runner.outbound_running("OUT")
+        assert "OUT" in runner._schedule_parked and "OUT" not in runner._gate_parked
+        assert runner._pages_suppressed("OUT")
+        hour[0] = 9
+        await runner._reconcile_schedule("OUT", "outbound", schedule)
+        assert _held(runner) and not runner._pages_suppressed("OUT")
+    finally:
+        await runner.stop()

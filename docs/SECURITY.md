@@ -3124,8 +3124,10 @@ restart, a schedule's window open, a calendar resume and an alert rule's restart
 the CA again and, while the store still stops it, leave the lane held; only the operator control
 route answers the 503. A lane no start reached, such as one that failed at boot on the same fault,
 would be held at its first claim: the row would go back unsent with no attempt spent, and the lane
-would be parked. The next start or reload that builds the lane resumes it. A held lane still pages
-its buildup and stall (BACKLOG #5148), unless an operator stop makes the pause the operator's.
+would be parked. The next start or reload that builds the lane resumes it. A lane the engine holds
+this way still pages its buildup and stall (BACKLOG #5148). At least these make it silent: an
+operator stop, which makes the pause the operator's; a closed schedule window, whose park is the
+calendar's; and a reload that hands the park to the calendar or parks the lane for `auto_start`.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row
 the route writes to `audit_log.detail` would carry that line and the same `reason`. The
