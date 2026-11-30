@@ -253,6 +253,8 @@ from messagefoundry.pipeline.stage_dispatcher import (
     RependWithoutFault,
     StageDispatcher,
     _capped_backoff,
+    claim_position,
+    running_claim_head,
     wait_to_retry,
 )
 from messagefoundry.pipeline.sync_reply import SyncReplyMetrics, SyncReplyResolverImpl
@@ -13045,7 +13047,8 @@ class RegistryRunner:
                         continue
                     return
                 for i, item in enumerate(items):
-                    outcome = await self._process_ingress_item(name, item)
+                    with claim_position(head=i == 0):  # BACKLOG #4609: the G6 ceiling reads it
+                        outcome = await self._process_ingress_item(name, item)
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("router", name, claimed[i + 1 :])
                         return
@@ -13202,7 +13205,9 @@ class RegistryRunner:
         always ``None`` (``(PROCESSED, None)`` where the loop advanced, ``(STOPPED, None)`` on a missing
         inbound or the STOP internal-error policy — the body already ``mark_failed``'d / dead-lettered
         the head per policy). The per_lane loop reads only ``outcome[0]``. Store errors propagate to the
-        caller's backoff. ``repass`` counts restarts after a reload (:meth:`_ingress_row_restarts`)."""
+        caller's backoff. ``repass`` counts restarts after a reload (:meth:`_ingress_row_restarts`).
+        The G6 ceiling below skips a row a batched claim took behind its lane's head, which the
+        caller marks with :func:`claim_position` (BACKLOG #4609)."""
         registry = self.registry  # the graph `inline` below describes (BACKLOG #5707)
         ic = registry.inbound.get(name)
         if ic is None:
@@ -13233,8 +13238,17 @@ class RegistryRunner:
             # delivery cap is dead-lettered (matches mark_failed's `attempts >= max_attempts`
             # semantics, sqlserver.py mark_failed). max_attempts None = retry forever
             # (no ceiling), unchanged.
+            #
+            # The head of the claim only (BACKLOG #4609). A batched claim (fifo_claim_batch > 1)
+            # bumps attempts on every row it takes, and reset_stale_inflight keeps the bumps, so a
+            # row claimed behind a crasher carries the crasher's count. A process crash at row i
+            # leaves rows before it handed off, so the crasher is always the head of the claim that
+            # re-runs it; a tail row's own run never crashed the process. The tail runs in the same
+            # pass as the head, so it becomes a head with its borrowed count only if its own run
+            # then crashes the process, and the count then judges it sooner than its own crashes
+            # alone would (a residual: the claim does not record which run each bump paid for).
             max_attempts = self._delivery_defaults.max_attempts
-            if max_attempts is not None and item.attempts >= max_attempts:
+            if running_claim_head() and max_attempts is not None and item.attempts >= max_attempts:
                 log.warning(
                     "router worker %r: inline item %s exhausted ingress attempts "
                     "(%d >= %d); dead-lettering (poison-crash ceiling G6)",

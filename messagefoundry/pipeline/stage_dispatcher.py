@@ -43,11 +43,13 @@ and the ``busy_violations`` counter assert this holds.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import functools
 import logging
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Protocol
@@ -88,6 +90,31 @@ _CLAIM_RUN_COUNT = IN_THIS_RUN
 _RESPAWN_BACKOFF_BASE_SECONDS = 0.5
 _RESPAWN_BACKOFF_CAP_SECONDS = 30.0
 _RESPAWN_STABLE_SECONDS = 30.0
+
+
+# BACKLOG #4609: whether the row a serializer is running now is the HEAD of its lane's claim. A
+# batched claim (per_lane_limit > 1) bumps `attempts` on every row it takes, so only the head's
+# count says the row itself was re-run after a crash; a tail row's count may be its head's. Set
+# around each body call by claim_position (here in _drain_lane, and in the runner's per-lane router
+# worker); read by the runner's ingress body for the G6 ceiling. A ContextVar rather than a body
+# argument, so every process_item callable and the worker-death wrapper keep their signatures.
+_CLAIM_HEAD: contextvars.ContextVar[bool] = contextvars.ContextVar("claim_head", default=True)
+
+
+@contextlib.contextmanager
+def claim_position(*, head: bool) -> Iterator[None]:
+    """Mark, for the body call it wraps, whether the row is the head of its lane's claim."""
+    token = _CLAIM_HEAD.set(head)
+    try:
+        yield
+    finally:
+        _CLAIM_HEAD.reset(token)
+
+
+def running_claim_head() -> bool:
+    """Whether the row the current body call runs is the head of its lane's claim. True outside
+    :func:`claim_position`, so a caller that marks nothing judges the row as before."""
+    return _CLAIM_HEAD.get()
 
 
 def _capped_backoff(base: float, exp: int, cap: float) -> float:
@@ -2085,7 +2112,8 @@ class StageDispatcher:
                     return self._infra_fault_outcome(
                         lane, items, i, _fresh_open_fault(item.open_fault)
                     )
-                result = await self._process_item(lane, item)
+                with claim_position(head=i == 0):  # BACKLOG #4609: see running_claim_head
+                    result = await self._process_item(lane, item)
                 if result.kind is LaneResultKind.RESOLVED:
                     continue
                 tail = [it.id for it in items[i + 1 :]]
