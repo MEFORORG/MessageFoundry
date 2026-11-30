@@ -167,14 +167,21 @@ def test_the_auth_sweep_prints_no_workflow_command_outside_annotate() -> None:
         if isinstance(node, ast.FunctionDef) and node.name == "annotate"
     )
     inside = {id(node) for node in ast.walk(annotate_def)}
-    raw = [
-        node.lineno
+    prints = [
+        node
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "print"
-        and id(node) not in inside
         and node.args
-        and ast.unparse(node.args[0]).lstrip("f").lstrip("'\"").startswith("::")
     ]
+
+    def is_workflow_command(node: ast.Call) -> bool:
+        return ast.unparse(node.args[0]).lstrip("f").lstrip("'\"").startswith("::")
+
+    # Positive control: the predicate must match the one print that IS a workflow command, the one
+    # inside annotate(), or an empty result below would prove only that the predicate is blind.
+    assert prints
+    assert [node for node in prints if id(node) in inside and is_workflow_command(node)]
+    raw = [node.lineno for node in prints if id(node) not in inside and is_workflow_command(node)]
     assert raw == [], f"raw workflow-command prints at lines {raw}; route them through annotate()"
