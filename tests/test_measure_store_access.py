@@ -14,15 +14,31 @@ What is pinned, by row:
   runs before any top-level statement that deletes or writes, and no statement deletes -DataDir.
   The cleanup uninstalls only a registration this run's install made, waits out a removal that is
   still finishing, and reds the run on one still there at its deadline.
+- BACKLOG #8198 item 12 (this script's half). The secrets directory the installer named is read
+  back from the registered list, exactly one entry naming a folder that is there, before the
+  `nssm set` that replaces the list, and that set names it again. Whether the engine then starts
+  with it is read only on the hosted leg.
+- BACKLOG #6185. Each value reaches a child as one argument, with the old quoting as the control.
+- BACKLOG #6186. The probe follows no redirect and takes no proxy from the environment, each with a
+  stock opener as the control that the server or proxy would have been reached. A reply longer than
+  the probe reads is refused as its own failure (exit 4), not reported as unreachable. The registry
+  proxy on Windows is not exercised: the empty ProxyHandler replaces the one that reads both.
 """
 
 from __future__ import annotations
 
+import http.server
+import importlib.util
 import json
+import re
 import shutil
 import sys
+import threading
+import urllib.request
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -357,3 +373,147 @@ def test_invoke_operator_cli_builds_its_command_line_with_the_quoter() -> None:
     body = text[start : text.index("\nfunction ", start + 1)]
     assert "ConvertTo-ArgvString" in body
     assert '"`"$_`""' not in body
+
+
+# --- BACKLOG #6186: the probe uses no proxy, follows no redirect, and caps its reads -------------
+
+
+_PROBE = re.compile(r"^\$ProbeSource = @'\r?\n(.*?)\r?\n'@", re.MULTILINE | re.DOTALL)
+
+
+@pytest.fixture(scope="module")
+def probe(tmp_path_factory: pytest.TempPathFactory) -> ModuleType:
+    match = _PROBE.search(_SCRIPT.read_text(encoding="utf-8"))
+    assert match, "the $ProbeSource here-string was not found in measure-store-access.ps1"
+    path = tmp_path_factory.mktemp("probe") / "w0_probe.py"
+    path.write_text(match.group(1), encoding="ascii")
+    spec = importlib.util.spec_from_file_location("w0_probe", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Server:
+    """A loopback HTTP server whose replies the test sets per path, counting each path's hits."""
+
+    def __init__(self) -> None:
+        self.routes: dict[str, tuple[int, dict[str, str], bytes]] = {}
+        self.hits: dict[str, int] = {}
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _answer(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                server.hits[self.path] = server.hits.get(self.path, 0) + 1
+                status, headers, body = server.routes.get(self.path, (200, {}, b"ok"))
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = _answer
+            do_POST = _answer
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def total(self) -> int:
+        return sum(self.hits.values())
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def server() -> Iterator[_Server]:
+    s = _Server()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+@pytest.fixture
+def proxy() -> Iterator[_Server]:
+    s = _Server()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def test_the_probe_does_not_follow_a_redirect(probe: ModuleType, server: _Server) -> None:
+    server.routes["/auth/login"] = (302, {"Location": server.base + "/elsewhere"}, b"")
+    status, _ = probe._call("POST", server.base + "/auth/login", None, {"username": "u"})
+    assert status == 302
+    assert server.hits.get("/auth/login") == 1
+    assert server.hits.get("/elsewhere", 0) == 0
+    # The control: a stock opener follows this same redirect, so the server does send one.
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+        urllib.request.Request(server.base + "/auth/login", data=b"{}", method="POST"), timeout=10
+    ) as resp:
+        resp.read()
+    assert server.hits.get("/elsewhere", 0) == 1
+
+
+def test_the_probe_ignores_a_proxy_in_the_environment(
+    probe: ModuleType, server: _Server, proxy: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, proxy.base)
+    status, _ = probe._call("GET", server.base + "/health", None)
+    assert status == 200
+    assert server.hits.get("/health") == 1
+    assert proxy.total() == 0, proxy.hits
+    # The control: a stock opener, built now, sends the same request to the proxy.
+    with urllib.request.build_opener().open(server.base + "/health", timeout=10) as resp:
+        resp.read()
+    assert proxy.total() == 1, proxy.hits
+    assert server.hits.get("/health") == 1
+
+
+def test_the_probe_caps_its_reads(probe: ModuleType, server: _Server) -> None:
+    cap = probe._MAX_REPLY
+    assert cap > 0
+    server.routes["/edge"] = (200, {}, b"a" * cap)
+    server.routes["/big"] = (200, {}, b"a" * (cap + 1))
+    server.routes["/big-error"] = (500, {}, b"a" * (cap + 1))
+    status, text = probe._call("GET", server.base + "/edge", None)
+    assert status == 200 and len(text) == cap
+    for path in ("/big", "/big-error"):
+        with pytest.raises(probe._ReplyTooLarge):
+            probe._call("GET", server.base + path, None)
+    # Not an OSError, so no caller can read it as a network failure.
+    assert not issubclass(probe._ReplyTooLarge, OSError)
+
+
+def test_an_oversized_reply_is_its_own_failure_not_unreachable(
+    probe: ModuleType,
+    server: _Server,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    big: tuple[int, dict[str, str], bytes] = (200, {}, b"a" * (probe._MAX_REPLY + 1))
+    server.routes["/health"] = big
+    assert probe._health(server.base, None, "20") == 4
+    out = capsys.readouterr().out
+    assert "health reply refused" in out and "unreachable" not in out
+    # One read, then a stop: an oversized reply is not retried as a miss would be.
+    assert server.hits.get("/health") == 1
+    server.routes["/auth/login"] = big
+    monkeypatch.setenv("MEFOR_W0_ADMIN_PASSWORD", "synthetic-not-a-secret")
+    assert probe._login(server.base, None, "w0admin") == 4
+    assert "login reply refused" in capsys.readouterr().out

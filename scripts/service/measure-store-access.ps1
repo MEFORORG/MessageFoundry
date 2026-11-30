@@ -943,7 +943,9 @@ Set-Content -LiteralPath (Join-Path $ConfigDir "IB_W0_STORE_ACCESS.py") -Encodin
 # settings, the at-rest gate, open_store(create=True) and provision_first_administrator are the
 # shipped code path. `health` and `login` speak https pinned to the engine's own minted certificate.
 # `screen` runs provision-admin's password policy on a candidate and exits 3 on a refusal, which
-# New-SyntheticPassword reads as "draw again"; keep 3 for that meaning alone.
+# New-SyntheticPassword reads as "draw again"; keep 3 for that meaning alone. `health` and `login`
+# exit 4 on a reply longer than the probe reads, which is its own failure and not "unreachable".
+# They use no proxy and follow no redirect (BACKLOG #6186).
 $ProbeSource = @'
 import json
 import os
@@ -983,8 +985,43 @@ def _screen(username, db):
     return 0
 
 
+# The most of one reply the probe reads. /health and the sign-in answer in far less; a longer reply
+# is not the engine's answer, and is refused as that rather than read without end (BACKLOG #6186).
+_MAX_REPLY = 64 * 1024
+
+
+class _ReplyTooLarge(Exception):
+    # Not an OSError, so _health reports it as itself and never as "unreachable".
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A redirect comes back as its own status and is never followed: the sign-in posts the
+    # password, and the probe talks to the loopback engine alone (BACKLOG #6186).
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _read(resp):
+    chunks = []
+    size = 0
+    while True:
+        chunk = resp.read(_MAX_REPLY + 1 - size)
+        if not chunk:
+            return b"".join(chunks).decode("utf-8", "replace")
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > _MAX_REPLY:
+            raise _ReplyTooLarge(f"the reply ran past {_MAX_REPLY} bytes")
+
+
 def _call(method, url, cafile, body=None, token=None):
     ctx = ssl.create_default_context(cafile=cafile)
+    # The empty ProxyHandler stands in for the default one, which would take a proxy from the
+    # environment or the registry (BACKLOG #6186).
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx), _NoRedirect()
+    )
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
@@ -992,20 +1029,25 @@ def _call(method, url, cafile, body=None, token=None):
     if token:
         req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
+        with opener.open(req, timeout=10) as resp:
+            return resp.status, _read(resp)
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", "replace")
+        with exc:
+            return exc.code, _read(exc)
 
 
 def _health(base, cafile, seconds):
     # Retries inside one process until the deadline; the certificate is minted during startup, so
-    # early misses are ordinary. Prints the last outcome only.
+    # early misses are ordinary. Prints the last outcome only. An oversized reply is not a miss:
+    # it stops at once with exit 4.
     deadline = time.monotonic() + float(seconds)
     last = "never tried"
     while time.monotonic() < deadline:
         try:
             status, _ = _call("GET", base + "/health", cafile)
+        except _ReplyTooLarge as exc:
+            print(f"health reply refused: {exc}, which is not the engine's answer")
+            return 4
         except (OSError, ssl.SSLError) as exc:
             last = f"unreachable: {exc}"
         else:
@@ -1019,6 +1061,14 @@ def _health(base, cafile, seconds):
 
 
 def _login(base, cafile, username):
+    try:
+        return _login_once(base, cafile, username)
+    except _ReplyTooLarge as exc:
+        print(f"login reply refused: {exc}, which is not the engine's answer")
+        return 4
+
+
+def _login_once(base, cafile, username):
     password = os.environ.pop("MEFOR_W0_ADMIN_PASSWORD")
     status, text = _call(
         "POST", base + "/auth/login", cafile, {"username": username, "password": password}
