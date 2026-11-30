@@ -172,12 +172,8 @@ def _refuse_control(path: str, value: str, seps: Seps) -> None:
     subcomponent separator, or an escape sequence that decodes to a C0 control character
     (:func:`_escape_to_c0`) (vault BACKLOG #5540). It runs on what a rule other than a ``keep``
     writes and on an OBX-5 value the free-text rule preserves, which ``surrogates._no_control``
-    never sees. ``seps`` is read from the first MSH that carries four encoding characters
-    (``read_message_seps``). So in a batch, a later message that declares another escape
-    character, or a C0 separator the first MSH does not declare, is at least not checked by this
-    refusal under its own delimiters; nor, unlike on the engine adapter, is a message whose BHS or
-    FHS ahead of that MSH declares another escape character. The same check is in
-    ``messagefoundry_toolkit/anon/hl7.py``."""
+    never sees. For the limit on batch input, see ``docs/PHI.md`` section 9. The same check is
+    in ``messagefoundry_toolkit/anon/hl7.py``."""
     structure = (seps.field + seps.component + seps.repetition + seps.subcomponent).replace(
         "\x00", ""
     )
@@ -199,12 +195,10 @@ def _escape_to_c0(value: str, seps: Seps) -> bool:
     engine's parser: a hex escape (``\\X07\\``, ``\\X09\\``; an ``x`` in lower case counts too),
     its body read pair by pair by ``surrogates._decode_hex``, which reads a pair as that parser
     does, or a ``.br``, ``.sp`` or ``.ce`` command, which it decodes to a CR. A sequence is the
-    text between an escape character and the next one, and is paired in the whole value, in each
-    repetition, in each component and in each subcomponent, since a reader may decode at any of
-    those levels. The escape character is ``seps.escape``, the first MSH's, so an escape sequence
-    written with another escape character a BHS, an FHS or a later MSH declares is at least not
-    found. Not refused, at least: a delimiter escape such as ``\\T\\``, which decodes to a
-    separator the message declares, even a C0 one."""
+    text between one ``seps.escape`` and the next, paired at each level ``seps`` splits ``value``
+    into. For the limit on batch input, see ``docs/PHI.md`` section 9. Not refused, at least: a
+    delimiter escape such as ``\\T\\``, which decodes to a separator the message declares, even a
+    C0 one."""
     escape = seps.escape
     if escape not in value:
         return False
