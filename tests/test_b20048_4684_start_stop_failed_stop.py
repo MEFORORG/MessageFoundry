@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #4684, engine PR 2560's findings N1, N2 and N4, on the failed-stop path.
+
+N1: an inbound whose stop() keeps failing no longer keeps start() from building the graph. The
+start records it failed (ADR 0031), binds nothing in its place, and keeps it registered.
+N2: stop() settles a prior demotion's abandoned stops even when its teardown raised, and start()
+settles them before it binds.
+N4: when the failed-start unwind's teardown also fails, the start error is the one raised.
+
+Deliberately ASCII-only: pytest echoes a failing body to a cp1252 console on Windows.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+
+import pytest
+
+from messagefoundry.config.models import ConnectorType
+from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.wiring import ConnectionSpec, InboundConnection, Registry
+from messagefoundry.pipeline import wiring_runner
+from messagefoundry.pipeline.wiring_runner import RegistryRunner
+from messagefoundry.store import MessageStore
+
+
+class _StubbornSource:
+    """A source whose stop() fails while ``failing`` is set."""
+
+    def __init__(self) -> None:
+        self.failing = True
+        self.stop_calls = 0
+
+    async def stop(self) -> None:
+        self.stop_calls += 1
+        if self.failing:
+            raise OSError("synthetic stop failure")
+
+
+@pytest.fixture
+async def store(tmp_path: Path):
+    s = await MessageStore.open(tmp_path / "engine.db")
+    yield s
+    await s.close()
+
+
+def _runner(store: MessageStore, inbox: Path) -> RegistryRunner:
+    reg = Registry()
+    reg.add_inbound(
+        InboundConnection(
+            "IB_FILE",
+            ConnectionSpec(
+                ConnectorType.FILE,
+                {"directory": str(inbox), "pattern": "*.hl7", "poll_seconds": 0.05},
+            ),
+            router="r",
+        )
+    )
+    reg.add_router("r", lambda m: [])
+    return RegistryRunner(
+        reg, store, poll_interval=0.02, egress=EgressSettings(deny_by_default=False)
+    )
+
+
+async def test_n1_a_stop_that_keeps_failing_does_not_block_start(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    runner = _runner(store, inbox)
+    stubborn = _StubbornSource()
+    runner._sources["IB_FILE"] = stubborn  # type: ignore[assignment]  # a teardown's residue
+
+    await runner.start()  # red on main: re-raises the residual teardown's stop failure
+    try:
+        assert runner.running
+        assert stubborn.stop_calls == 1
+        kept: object = runner._sources["IB_FILE"]
+        assert kept is stubborn  # still registered, not rebound over
+        failed = runner._failed[("inbound", "IB_FILE")]
+        assert "was not bound again" in failed.reason
+    finally:
+        stubborn.failing = False
+        await runner.stop()
+    assert stubborn.stop_calls == 2  # the next stop() stopped it again
+    assert runner._sources == {}
+
+
+async def test_n2_stop_settles_abandoned_stops_when_its_teardown_raised(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wiring_runner, "_PENDING_STOP_SETTLE_SECONDS", 0.05)
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    runner = _runner(store, inbox)
+    stubborn = _StubbornSource()
+    runner._sources["IB_FILE"] = stubborn  # type: ignore[assignment]
+    abandoned = asyncio.create_task(asyncio.sleep(3600), name="demote-stop:IB_OLD")
+    runner._pending_source_stops = [abandoned]
+
+    with pytest.raises(OSError, match="synthetic stop failure"):
+        await runner.stop()
+
+    assert abandoned.done()  # red on main: the raise skipped the settle
+    assert runner._pending_source_stops == []
+    stubborn.failing = False
+    await runner.stop()
+
+
+async def test_n2_start_settles_abandoned_stops_before_it_binds(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(wiring_runner, "_PENDING_STOP_SETTLE_SECONDS", 0.05)
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    runner = _runner(store, inbox)
+    abandoned = asyncio.create_task(asyncio.sleep(3600), name="demote-stop:IB_OLD")
+    runner._pending_source_stops = [abandoned]
+
+    await runner.start()
+    try:
+        assert abandoned.done()  # red on main: start() never settled it
+        assert runner._pending_source_stops == []
+    finally:
+        await runner.stop()
+
+
+async def test_n4_a_failed_unwind_does_not_replace_the_start_error(
+    store: MessageStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    runner = _runner(store, inbox)
+    stubborn = _StubbornSource()
+
+    async def bind(name: str) -> None:
+        runner._sources[name] = stubborn  # type: ignore[assignment]
+
+    async def boom() -> None:
+        raise RuntimeError("synthetic start failure")
+
+    monkeypatch.setattr(runner, "_start_inbound_unsafe", bind)
+    monkeypatch.setattr(runner, "_start_pooled_dispatchers", boom)
+
+    with (
+        caplog.at_level(logging.ERROR, logger=wiring_runner.log.name),
+        pytest.raises(RuntimeError, match="synthetic start failure"),  # red on main: the OSError
+    ):
+        await runner.start()
+
+    assert stubborn.stop_calls == 1
+    assert "the unwind's teardown also failed" in caplog.text
+    assert not runner.running
+    stubborn.failing = False
+    await runner.stop()

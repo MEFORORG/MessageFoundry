@@ -1451,6 +1451,14 @@ and `Engine.stop()`'s later steps, the coordinator stop and the store close amon
 run. (The `8bf008396` build tore the drain side down before raising; the Lander held that build
 for clearing it under a still-live listener.)
 
+*Amended 2026-11-30, BACKLOG #4684:* three of these are changed. `start()`'s teardown of residual
+state no longer ends at a failed stop: the rest of the teardown runs, the inbound whose stop failed
+stays registered, and the start records it failed (ADR 0031), binds nothing in its place, and builds
+the rest of the graph, so the drain side cleared there is rebuilt at once. `stop()` settles a prior
+demotion's abandoned stops before it re-raises a stop failure, and `start()` settles them before it
+binds. A stop failure in the failed-start unwind is logged, and the start error is the one raised.
+`stop()`'s own failed-stop path, which keeps the drain side, is unchanged.
+
 Two findings from review of this amendment are closed in it, not left open: the cleared drain side
 under a still-live listener (fixed above, *Joined is not stopped*), and a third cancel leaving cut
 stops unjoined (it cannot happen, step 4 of *What an outer cancel does now*).
