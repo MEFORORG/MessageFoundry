@@ -266,15 +266,19 @@ async def test_a_pooled_batch_lane_delivers_its_stranded_extras_before_a_later_r
         raise RuntimeError("simulated store fault in the batch body")
 
     monkeypatch.setattr(runner, "_deliver_coalesced_batch", coalesce_then_fault)
-    h = await store.enqueue_message(channel_id="IB", raw=RAW, deliveries=[("OB", "1")], now=1.0)
-    e = await store.enqueue_message(channel_id="IB", raw=RAW_B, deliveries=[("OB", "2")], now=2.0)
-    later = await store.enqueue_message(
-        channel_id="IB", raw=RAW_C, deliveries=[("OB", "3")], now=3.0
-    )
     await runner.start()
-    runner._batch["OB"] = BatchConfig(max_count=2, max_wait_ms=50)
     try:
-        runner.notify_work()
+        # Paused while the rows go in, so the first claim sees all three and the batch config.
+        await runner.stop_outbound("OB")
+        runner._batch["OB"] = BatchConfig(max_count=2, max_wait_ms=50)
+        h = await store.enqueue_message(channel_id="IB", raw=RAW, deliveries=[("OB", "1")], now=1.0)
+        e = await store.enqueue_message(
+            channel_id="IB", raw=RAW_B, deliveries=[("OB", "2")], now=2.0
+        )
+        later = await store.enqueue_message(
+            channel_id="IB", raw=RAW_C, deliveries=[("OB", "3")], now=3.0
+        )
+        await runner.start_outbound("OB")
 
         async def holding() -> bool:
             return calls.get("reschedule_claimed", 0) >= 1

@@ -5298,21 +5298,27 @@ class RegistryRunner:
         quiesced only once that row resolves, as :meth:`_dr_park_outbound` parks a live lane. A
         paused lane keeps its pause, and the park becomes the engine's, as a DR-failed lane's
         does: it pages (:meth:`_holds_store_faulted_lane`), and a reload that builds it resumes
-        it. A calendar park passes to the engine in its window, since a window open would only
-        hold it again. Outside its window the calendar's park stands, as its queue grows by design
-        there, and the window open's start holds it as the engine's."""
+        it. Inside its schedule window a calendar park passes to the engine, since a window open
+        would only hold it again. Outside it the park is the calendar's, whichever door held the
+        lane, as its queue grows by design there, and the window open's start holds it as the
+        engine's."""
         if name not in self._outbound_paused:
             self._stop_outbound_unsafe(name)
-        oc = self.registry.outbound.get(name)
-        if (
-            name in self._schedule_parked
-            and oc is not None
-            and oc.schedule is not None
-            and not oc.schedule.is_active(self._schedule_clock())
-        ):
+        if self._outside_window(name):
+            self._gate_parked.discard(name)
+            self._schedule_parked.add(name)
             return
         self._schedule_parked.discard(name)
         self._gate_parked.add(name)
+
+    def _outside_window(self, name: str) -> bool:
+        """Whether outbound ``name`` declares a schedule whose window is closed now."""
+        oc = self.registry.outbound.get(name)
+        return (
+            oc is not None
+            and oc.schedule is not None
+            and not oc.schedule.is_active(self._schedule_clock())
+        )
 
     async def _hold_store_held_rows(
         self, name: str, ids: list[str]
@@ -5336,11 +5342,13 @@ class RegistryRunner:
         check (:meth:`_store_held`, BACKLOG #5147, #5148). Its buildup and stall checks still
         page, as :meth:`_holds_dr_failed_lane`'s do and for the same reason: the lane is down by
         a fault, not by design. An operator stop makes the pause the operator's, and then they
-        are silent as on any paused lane."""
+        are silent as on any paused lane. So is a lane whose schedule window is closed, which a
+        window close leaves engine-parked because a held lane does not read as running."""
         return (
             self._store_held(name)
             and name in self._gate_parked
             and ("outbound", name) not in self._filtered
+            and not self._outside_window(name)
         )
 
     def _pages_suppressed(self, name: str) -> bool:
@@ -11871,6 +11879,7 @@ class RegistryRunner:
             if records and records[0] is rec:
                 records.pop(0)
         self._stranded_rows.pop(key, None)
+        self._stranded_runs.pop(key, None)  # a later episode starts its own run
         return True
 
     async def _release_tail_on_stop(self, worker: str, name: str, ids: Sequence[str]) -> bool:
@@ -15412,8 +15421,9 @@ class RegistryRunner:
         self._watch_blind_paged = True
         blind = now - self._watch_blind_since
         log.error(
-            "in-flight watch: every check has failed for %.0f s, as a store refusing its reads "
-            "makes it, so a row held in flight cannot page until one succeeds; paging %s",
+            "in-flight watch: every check has failed for %.0f s, so a row held in flight cannot "
+            "page until one succeeds; a store refusing its reads does this, and the tracebacks "
+            "above name the fault; paging %s",
             blind,
             _WATCH_BLIND_LANE,
         )
@@ -15421,9 +15431,9 @@ class RegistryRunner:
             self._alert_sink.lane_stuck(
                 _WATCH_BLIND_LANE,
                 detail=(
-                    f"the in-flight watch has failed every check for {blind:.0f} s, at least "
-                    "while the store refuses its reads; a row held in flight would not page "
-                    "until a check succeeds"
+                    f"the in-flight watch has failed every check for {blind:.0f} s, so a row "
+                    "held in flight would not page until one succeeds; a store refusing its "
+                    "reads does this, and the server log names the fault"
                 ),
             )
         except Exception:  # noqa: BLE001 — a sink must not raise (contract); keep the watch alive

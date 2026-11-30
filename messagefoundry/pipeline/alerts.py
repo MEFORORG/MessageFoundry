@@ -1238,7 +1238,7 @@ class LoggingAlertSink:
 
     def lane_stuck(self, name: str, *, detail: str) -> None:
         log.warning(
-            "ALERT lane_stuck: lane %r retrying a persistent infra fault (retry_forever): %s",
+            "ALERT lane_stuck: lane %r is stuck: %s",
             name,
             detail,
         )

@@ -1412,10 +1412,11 @@ stopped also re-arms a router, transform or response lane of it that is STOPPED,
 infra-fault bound stopped while the log was down, except a pooled lane kept STOPPED because it
 holds claimed rows whose return to the queue never landed. Under the pooled claim mode only, a connection
 restart leaves STOPPED a lane that still holds claimed rows whose return to the queue never landed;
-under per_lane the restart respawns such a worker, and it can claim past rows left in flight.
+under per_lane the restart respawns such a worker, which re-pends the rows its predecessor
+recorded before it claims, unless another node took the lead since (BACKLOG #4770).
 Any later notify_work broadcast re-arms such a lane, at least a reload, a replay, a resend, an
-inject or a dead-letter replay, and it can then claim past the unlanded rows; until one arrives it
-stays STOPPED. At least a service restart returns them to the queue first, because the engine does that as it starts, so restart the service
+inject or a dead-letter replay, and it re-pends the unlanded rows it recorded before it claims,
+unless their lease moved, when it can claim past them; until one arrives it stays STOPPED. At least a service restart returns them to the queue first, because the engine does that as it starts, so restart the service
 to recover it.
 **Fix the disk first — the restart is refused while the log is still unwritable.** The engine
 re-checks by writing a real record to each dead sink at the moment you ask, so a restart issued
