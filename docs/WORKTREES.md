@@ -566,11 +566,18 @@ another, or in no listed worktree, once the path is normalised; a `.` or `..` se
 space or a doubled separator can do that. Each stays placed in the worktree its `cwd` places it in as
 written, if any, so that worktree keeps its veto. For either, check the named record and the path or paths the refusal
 names, then run again. At least these also refuse the run: a record whose `cwd` is not a fully
-qualified path string (a one-item array counts as its item); a record placed in a listed worktree
-whose `startedAt` is present but not a usable time (at least a JSON array, true, false, or an empty
-or non-numeric string); and a record whose `cwd` makes the nested check throw. For each, check the
-named record, then run again.
-None of the first three can be placed in any candidate, no shape here clears any candidate, and a file caught *half-written* is exactly
+qualified path string (a one-item array counts as its item); a file that holds a list, unless the
+list is exactly one record; a record whose `cwd` names a gone sibling `<primary>-<slug>` only once the
+path is normalised, such as one with a `..` segment or a doubled separator; a record placed in a
+listed worktree whose `startedAt` is present but not a usable time (at least a JSON array, true,
+false, or an empty or non-numeric string); and a record whose `cwd` makes the nested check throw. For
+each, check the named record and any path it names, then run again.
+A refusal repeats while its cause remains. Change or remove a named record only when you know its
+session has ended, for example because you ended it yourself. A `DEAD` or `STALE` row does not show
+that. If you are not sure, leave the record as it is and let the run refuse. The fence may not see a
+live session whose record is changed or removed, so a later run could clear the worktree it is in.
+A file that will not parse and a record with no usable `cwd` can be placed in no candidate. No shape
+here clears any candidate, and a file caught *half-written* is exactly
 what a session that launched a second ago looks like. An unavailable fence turns every candidate
 into a SKIP and exits **2**. There is deliberately no override flag.
 

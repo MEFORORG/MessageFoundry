@@ -245,11 +245,11 @@ function Get-UnplaceableCwdReason {
     if (Test-Path -LiteralPath $Cwd) {
         if (-not $RepoCommonNorm) { return '' }
         if ((Get-OwningGitCommonDir $Cwd) -ne $RepoCommonNorm) { return '' }
-        return 'cwd is a checkout of this repository that `git worktree list` no longer carries, so it can be attributed to no worktree and clears none'
+        return 'cwd is a checkout of this repository that `git worktree list` no longer carries, so it can be attributed to no worktree and clears none. Check the named record and its cwd, then run again'
     }
     $norm = ConvertTo-Norm $Cwd
     if ($PrimaryNorm -and $norm.StartsWith("$PrimaryNorm-")) {
-        return 'cwd no longer exists and is named as a worktree of this repository, so the session in it can be attributed to no worktree and clears none'
+        return 'cwd no longer exists and is named as a worktree of this repository, so the session in it can be attributed to no worktree and clears none. Check the named record and its cwd, then run again'
     }
     return ''
 }
@@ -458,7 +458,7 @@ function Get-WorktreeOccupancy {
         # '0' and drop out of every count rather than fault.
         $rawCwd = Get-RecordField $e.Record 'cwd'
         if (-not $rawCwd) {
-            $faults += [pscustomobject]@{ File = $e.File; Why = 'no cwd in the record, so it cannot be placed in any worktree' }
+            $faults += [pscustomobject]@{ File = $e.File; Why = 'no cwd this fence can use (it is missing, empty or not a path, or the file holds a list instead of one record), so it cannot be placed in any worktree. Check the named record, then run again' }
             continue
         }
         # A cwd that is not a fully qualified path string -- a JSON true or a number, cast to 'True'
@@ -534,7 +534,7 @@ function Get-WorktreeOccupancy {
     elseif ($faults.Count -gt 0) {
         # See the header: an unplaceable record could name ANY worktree, so it clears none of them, and
         # a half-written file is what a session that just launched looks like.
-        $detail = "$($faults.Count) fault(s) in session records that could not be placed or fenced, so the roster is incomplete and no worktree can be cleared: $(($faults | ForEach-Object { "$($_.File) ($($_.Why))" }) -join '; ')"
+        $detail = "$($faults.Count) fault(s) in session records that could not be placed or fenced, so the roster is incomplete and no worktree can be cleared: $(($faults | ForEach-Object { "$($_.File) ($($_.Why))" }) -join '; '). Change or remove a named record only when you know its session has ended; otherwise leave it, because the fence may not see a live session whose record is changed or removed"
     }
     elseif ($records.Count -eq 0) {
         $detail = "$($roots.Count) config root(s) examined, but not one readable session record in them"

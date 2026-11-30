@@ -723,3 +723,66 @@ def test_the_cwd_started_at_and_nested_check_faults_name_a_remedy(fx: Fixture) -
     )
     assert why[str(nul)].startswith("cwd could not be checked for a deregistered checkout nested")
     assert why[str(nul)].endswith(" Check the named record and its cwd, then run again")
+
+
+# --- Lander hold at 64cd060f6fd: the unlisted checkout and the cwd the fence cannot use --------------
+
+
+def test_the_unlisted_checkout_and_unusable_cwd_faults_name_a_cause_and_remedy(
+    fx: Fixture,
+) -> None:
+    """Seven faults, three texts, and one caution on the whole refusal. On origin/main the two gone
+    siblings, the nested-array cwds and the two-record file cost no refusal. A list of two records
+    whose cwds are good has cwds, so a text that says only "no cwd in the record" is false for it. A
+    list of exactly one record is read as that record."""
+    sessions = fx.root / "sessions"
+    gone = [
+        fx.write_session(cwd=f"{fx.repo.parent}{gap}\\{fx.repo.name}-gone", session_id=sid)
+        for gap, sid in ((r"\x\..", "e1e1e1e1-0101"), ("\\", "e2e2e2e2-0202"))
+    ]
+    missing = fx.write_session(cwd=fx.repo, session_id="e3e3e3e3-0303", drop=("cwd",))
+    rec = json.loads(missing.read_text(encoding="utf-8")) | {"cwd": str(fx.repo)}
+    unusable = [missing]
+    for name, value in (
+        ("e4e4e4e4-0404", rec | {"cwd": [[None]]}),
+        ("e5e5e5e5-0505", rec | {"cwd": [[0]]}),
+        ("e6e6e6e6-0606", [rec, rec]),
+    ):
+        unusable.append(sessions / f"{name}.json")
+        unusable[-1].write_text(json.dumps(value), encoding="utf-8")
+    one = rec | {"sessionId": "e7e7e7e7-0707"}
+    (sessions / "e7e7e7e7-0707.json").write_text(json.dumps([one]), encoding="utf-8")
+    orphan = fx.sibling("orphan")
+    _deregister(fx, orphan, "orphan-branch")
+    on_disk = fx.write_session(cwd=orphan, session_id="e8e8e8e8-0808")
+
+    occ = fx.occupancy(stop=True)
+
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == 7, occ["UnplaceableFiles"]
+    assert [s["SessionId"] for s in occ["Sessions"]] == ["e7e7e7e7-0707"], occ["Sessions"]
+    why = dict(f.split(" -- ", 1) for f in occ["UnplaceableFiles"])
+    expected = {
+        str(f): (
+            "no cwd this fence can use (it is missing, empty or not a path, or the file holds a "
+            "list instead of one record), so it cannot be placed in any worktree. Check the named "
+            "record, then run again"
+        )
+        for f in unusable
+    }
+    for f in gone:
+        expected[str(f)] = (
+            "cwd no longer exists and is named as a worktree of this repository, so the session in "
+            "it can be attributed to no worktree and clears none. Check the named record and its "
+            "cwd, then run again"
+        )
+    expected[str(on_disk)] = (
+        "cwd is a checkout of this repository that `git worktree list` no longer carries, so it "
+        "can be attributed to no worktree and clears none. Check the named record and its cwd, "
+        "then run again"
+    )
+    assert why == expected
+    assert occ["Detail"].endswith(
+        ". Change or remove a named record only when you know its session has ended; otherwise "
+        "leave it, because the fence may not see a live session whose record is changed or removed"
+    ), occ["Detail"]
