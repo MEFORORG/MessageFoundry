@@ -8999,10 +8999,12 @@ class PostgresStore(ServerCipherWalk):
         No ``inflight`` row is locked: every finalizing write that finishes one takes the finalize
         lock before it commits, and this transaction holds that lock until its own commit, so no
         finalizer that read the queue before this commit can write a terminal status over the one
-        written here. ``route_handoff`` takes no finalize lock and writes the message's status as
-        it consumes its ``inflight`` ingress row; the module header says why pipeline order keeps it
-        clear of a finalize, and a replay of such a message finds no ``dead`` or ``pending`` row and
-        writes no status. Rows, then the finalize lock, then the message row is the order the
+        written here. ``handoff`` and ``route_handoff`` take no finalize lock and write the
+        message's status as they consume an ``inflight`` row; the module header says why pipeline
+        order keeps them clear of a finalize. An ``inflight`` row is not held, so one its writer
+        commits back to ``pending`` while the replay waits, or a ``pending`` row a handoff commits
+        meanwhile, is matched by the UPDATE and re-queued with its attempts and backoff reset, as
+        any ``pending`` row is. Rows, then the finalize lock, then the message row is the order the
         finalizing writers take (at least a completion and ``cancel_queued``). A ``pending``
         row is locked before the finalize lock: left unlocked, the UPDATE would lock it while
         holding the finalize lock, and a cancel or completion holding that row and waiting on the

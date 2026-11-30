@@ -824,7 +824,7 @@ async def test_replay_of_a_done_and_dead_message_does_not_deadlock_a_purge(store
     its ``done`` rows, with no finalize lock. Replay in recover mode used to lock every queue row of
     the message, its ``done`` row included, before the message row, so the two took one pair of
     locks in opposite orders: 40P01, the purge or the replay rolled back. Recover locks only the
-    ``dead``, ``pending`` and ``inflight`` rows, as main's UPDATE did, so both commit.
+    ``dead`` and ``pending`` rows, the ones main's UPDATE locked, so both commit.
 
     The replay is paused on its finalize lock, held here, after it has taken its row locks. The
     purge then runs to its end; at 7daf25e5715 it waited on the replay's lock on the ``done`` row,
@@ -928,12 +928,13 @@ async def test_replay_does_not_lock_inflight_rows_a_lease_sweep_holds(store) -> 
         await held.start()
         try:
             await writer.fetch(lock_row, r2.id)
+            writer_pid = await writer.fetchval("SELECT pg_backend_pid()")
             replay = asyncio.create_task(store.replay(mid, now=5.0, audit=no_operator_audit))
-            # Until the replay has finished, or waits on a lock this database holds.
+            # Until the replay has finished, or waits on the writer's lock on r2.
             for _ in range(200):
                 if replay.done() or await probe.fetchval(
-                    "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database"
-                    " WHERE NOT l.granted AND d.datname = current_database()"
+                    "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                    writer_pid,
                 ):
                     break
                 await asyncio.sleep(0.025)

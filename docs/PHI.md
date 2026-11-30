@@ -1236,7 +1236,8 @@ per tier which of those its code provides, and an operator carries the rest
   serves nothing and writes an `attachment_download_refused` row naming the reason (BACKLOG
   #2387). For damaged chunks the answer names the remedy: restore the store from a backup taken
   before the damage. A resend of the same document does not repair it, since a put of content
-  already stored keeps the stored chunks. A chunk that does not decrypt, at least one altered, or one
+  already stored keeps the stored chunks, and a restore returns every table to the backup, not only
+  the attachment. A chunk that does not decrypt, at least one altered on a store with an encryption key, or one
   moved under the default cell-bound encryption (`[store].aad_bind`), is not this refusal: the
   route answers 500, logs an ERROR and writes no audit row. `response.body` is exposed by `GET /messages/{id}/responses`
   only when the caller *also* holds `messages:view_raw` and `messages:view_summary` (vault BACKLOG

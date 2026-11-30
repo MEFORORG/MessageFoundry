@@ -9323,15 +9323,17 @@ def create_app(
             # completion markers are never replayed (BACKLOG #1580), so name that case as well. So
             # does a message with a row still in flight and nothing else to re-queue: replay
             # leaves it to its worker rather than re-send its delivered legs (BACKLOG #5730). And so
-            # does one whose rows changed between two attempts of one replay, which then changes
-            # nothing (PR 3461 hold, item 6), so the text names that case and its remedy too.
+            # does one whose rows changed while the replay ran: between two attempts of one SQL
+            # Server replay, or on Postgres an inflight row the replay saw that finished while it
+            # waited on the finalize lock (PR 3461 hold, item 6), so the text names that case and
+            # its remedy too.
             raise HTTPException(
                 409,
-                f"replay re-queued nothing for message {message_id}: at least, it errored, was"
-                " filtered, routed nowhere, has a row still in flight, had the bodies it would"
-                " re-send erased by retention, or its only sends went into a pass-through"
-                " inbound, which replay never retransmits; or its rows changed while the replay"
-                " ran, so check it and try again",
+                f"replay re-queued nothing for message {message_id}. Causes include at least:"
+                " it errored, was filtered, routed nowhere, has a row still in flight, had the"
+                " bodies it would re-queue erased by retention, or its only sends went into a"
+                " pass-through inbound, which replay never retransmits; or its rows changed while"
+                " the replay ran, so check it and try again",
             )
         return ReplayResult(message_id=message_id, requeued=requeued)
 

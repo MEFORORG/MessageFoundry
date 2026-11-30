@@ -124,8 +124,8 @@ async def test_postgres_locks_rows_then_finalize_before_it_counts() -> None:
     pg, _conn, calls, isolation = _postgres_fake(stuck=1, requeued=1)
     assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 1
     assert isolation == ["read_committed"]
-    # The stuck rows, a pending one included, so the UPDATE never waits on a row under the finalize
-    # lock, and no done row, which the purge locks after the message row (PR 3461 hold, item A).
+    # The dead and pending rows, so the UPDATE never waits on a row under the finalize lock; no
+    # inflight row (hold item 2) and no done row, which the purge locks after the message row.
     assert calls[0] == (
         "SELECT id FROM queue WHERE message_id=$1 AND status = ANY($2::text[])"
         " ORDER BY seq FOR UPDATE"

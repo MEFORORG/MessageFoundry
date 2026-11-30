@@ -384,8 +384,8 @@ class AbandonedTransactionError(RuntimeError):
     """A writer found another block's transaction open and could not roll it back
     (:func:`_roll_back_abandoned`).
 
-    The guard refuses the writer rather than run it on a connection that may still hold that
-    transaction; the caller's write did not happen (BACKLOG #1803)."""
+    The writer is refused rather than run on a connection that may still hold that transaction;
+    the caller's write did not happen (BACKLOG #1803)."""
 
 
 def _warn_unsealable_orphans(skipped: list[Any], lane: str, what: str, missing: str) -> None:
