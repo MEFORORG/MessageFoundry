@@ -167,14 +167,16 @@ async def test_n1_an_unwound_start_alerts_nothing_for_the_stuck_listener(
         raise RuntimeError("synthetic start failure")
 
     monkeypatch.setattr(runner, "_start_pooled_dispatchers", boom)
-    with pytest.raises(RuntimeError, match="synthetic start failure"):  # red on main: the OSError
-        await runner.start()
+    try:
+        with pytest.raises(RuntimeError, match="synthetic start failure"):  # red on main: OSError
+            await runner.start()
 
-    assert not runner.running
-    assert sink.stopped == []  # no "engine continues" page for a start that did not continue
-    assert runner.inbound_failed("IB_FILE") is None
-    stubborn.failing = False
-    await runner.stop()
+        assert not runner.running
+        assert sink.stopped == []  # no "engine continues" page for a start that did not continue
+        assert runner.inbound_failed("IB_FILE") is None
+    finally:
+        stubborn.failing = False
+        await runner.stop()
 
 
 async def test_n1_a_demotion_stops_the_stuck_listener_like_any_other(

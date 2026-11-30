@@ -1459,8 +1459,9 @@ graph, rebuilding the drain side that teardown cleared. Each inbound whose stop 
 has succeeded, so an unwound start pages nothing, `start()` records it failed with the stop's own
 failure and alerts (ADR 0031), so `/status` shows the failure beside a listener that reads as
 running. One the start would not have bound, because the graph no longer holds it or the start
-skipped it, is alerted with no record. An operator start of it binds nothing and resolves no
-alert. Every other path treats it as any registered listener: a later stop, restart, reload or
+skipped it, is alerted with no record. Either way the recovery the line names is an engine
+restart. An operator start of it binds nothing, and of a recorded one resolves no alert; an
+operator start of an unrecorded one still resolves its alert, which is left open too. Every other path treats it as any registered listener: a later stop, restart, reload or
 SHUTDOWN stops it again, a SHUTDOWN stop that fails again raises as before, and a DEMOTE stops it
 as it stops any listener, logging a stop that fails and abandoning one that overruns its budget.
 A failed per-connection stop still forgets its source, as it did, so a later bind of that name can

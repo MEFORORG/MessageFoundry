@@ -6605,7 +6605,13 @@ class RegistryRunner:
             await source.stop()
 
     def _record_failed(
-        self, name: str, exc: BaseException, *, kind: Direction, store_fault: bool | None = None
+        self,
+        name: str,
+        exc: BaseException,
+        *,
+        kind: Direction,
+        store_fault: bool | None = None,
+        recovery: str | None = None,
     ) -> None:
         """Isolate a connection that failed to build/bind (ADR 0031): record the reason, log it
         loudly, and alert — the engine keeps the rest of the graph running. Reuses the AlertSink
@@ -6618,7 +6624,10 @@ class RegistryRunner:
 
         The line's class (:class:`FailedLine`) is read off ``exc``'s explicit cause chain, unless
         ``store_fault`` names it for a fixed line recorded with no cause: the passive preflight's,
-        whose cause would put a refusal's traceback in this ERROR (vault BACKLOG #5146)."""
+        whose cause would put a refusal's traceback in this ERROR (vault BACKLOG #5146).
+
+        ``recovery`` replaces the line's default recovery hint, for a failure the default would
+        steer an operator wrong on (BACKLOG #4684 N1)."""
         fixed = isinstance(exc, TrustAnchorError) and exc.fixed_text
         reason = safe_exc(exc, limit=_ANCHOR_LINE_LIMIT) if fixed else safe_exc(exc)
         if store_fault is None:
@@ -6633,7 +6642,7 @@ class RegistryRunner:
         self._log_and_alert_start_failure(
             f"{kind} connection {name!r}",
             name,
-            "reload or restart it" if kind == "inbound" else "reload",
+            recovery or ("reload or restart it" if kind == "inbound" else "reload"),
             reason,
             exc,
         )
@@ -6656,15 +6665,14 @@ class RegistryRunner:
                 "be live, so nothing was bound in its place"
             )
             stuck.__cause__ = failure
+            # Not "reload or restart it": a reload's or a restart's stop that fails again forgets
+            # the source, and the bind after it lands over the listener.
+            recovery = "restart the engine"
             if name in bindable:
-                self._record_failed(name, stuck, kind="inbound")
+                self._record_failed(name, stuck, kind="inbound", recovery=recovery)
             else:
                 self._log_and_alert_start_failure(
-                    f"inbound connection {name!r}",
-                    name,
-                    "stop or restart the engine",
-                    safe_exc(stuck),
-                    stuck,
+                    f"inbound connection {name!r}", name, recovery, safe_exc(stuck), stuck
                 )
 
     def _log_and_alert_start_failure(
@@ -8156,26 +8164,22 @@ class RegistryRunner:
     @staticmethod
     def _log_failed_source_stops(
         names: list[str], tasks: list[asyncio.Task[None]]
-    ) -> list[BaseException]:
-        """Log each stop that failed, by inbound name, and return the failures. A stop that ended
-        cancelled is a failure, as a RuntimeError: nobody cancelled this teardown, and a bare
-        CancelledError raised from it reads as the caller's own cancel (the graph supervisor would
-        exit on it)."""
-        failed: list[BaseException] = []
+    ) -> dict[str, BaseException]:
+        """Log each stop that failed, by inbound name, and return the failures by name, in stop
+        order. A stop that ended cancelled is a failure, as a RuntimeError: nobody cancelled this
+        teardown, and a bare CancelledError raised from it reads as the caller's own cancel (the
+        graph supervisor would exit on it)."""
+        failed: dict[str, BaseException] = {}
         for name, task in zip(names, tasks, strict=True):
-            failure = RegistryRunner._stop_failure(name, task)
+            failure: BaseException | None = (
+                RuntimeError(f"inbound {name!r}: stop() ended cancelled")
+                if task.cancelled()
+                else task.exception()
+            )
             if failure is not None:
                 log.warning("inbound %r: stop() failed: %s", name, safe_exc(failure))
-                failed.append(failure)
+                failed[name] = failure
         return failed
-
-    @staticmethod
-    def _stop_failure(name: str, task: asyncio.Task[None]) -> BaseException | None:
-        """A joined stop task's failure, or ``None`` for a clean stop. One that ended cancelled is a
-        RuntimeError, for the reason :meth:`_log_failed_source_stops` gives."""
-        if task.cancelled():
-            return RuntimeError(f"inbound {name!r}: stop() ended cancelled")
-        return task.exception()
 
     def _forget_stopped_sources(self, names: list[str], tasks: list[asyncio.Task[None]]) -> None:
         """After a failed or cut source phase: drop each inbound whose stop() returned cleanly,
@@ -8317,11 +8321,9 @@ class RegistryRunner:
             if failed_stops:
                 self._forget_stopped_sources(names, tasks)
                 if not keep_unstopped_sources:
-                    raise failed_stops[0]
+                    raise next(iter(failed_stops.values()))
                 unstopped = {  # kept past the clear at the end
-                    name: (self._sources[name], failure)
-                    for name, task in zip(names, tasks, strict=True)
-                    if (failure := self._stop_failure(name, task)) is not None
+                    name: (self._sources[name], failure) for name, failure in failed_stops.items()
                 }
             # ADR 0066 D3 ordering: stop the pooled dispatchers AFTER the sources are stopped — so a
             # listener can no longer mark_ready an already-cleared dispatcher — NOT right after
