@@ -57,8 +57,8 @@ def route(msg):
 @handler("pdf_mdm_handler")
 def handle(msg):
     # RawMessage.raw_bytes recovers the exact PDF; build the MDM (base64 the bytes into OBX-5). Pure: same
-    # PDF in -> same MDM out (control id = content hash; timestamp = the re-run-stable ingest time), so an
-    # at-least-once re-run re-derives identical output. The MDM rides the outbound row terminally (no
+    # PDF in -> same MDM out (control id = content hash; timestamp = the re-run-stable ingest time, left
+    # empty when the engine has none), so an at-least-once re-run re-derives identical output. The MDM rides the outbound row terminally (no
     # detach needed — it was never over-threshold at ingress).
     mdm = build_mdm_from_pdf(msg.raw_bytes, ingest_time=current_ingest_time())
     return Send("OB_EPIC_PDF_MDM", mdm)

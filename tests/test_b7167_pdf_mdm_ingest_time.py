@@ -6,7 +6,9 @@ It used to default ``ingest_time`` to ``None`` and fall back to ``time.time()``,
 deploying site that copied or imported it without passing ``ingest_time`` would have stamped MSH-7,
 EVN-2 and TXA-4 from a live clock, and an at-least-once re-run would have re-derived a different
 message (CLAUDE.md section 2: transforms must be pure). ``ingest_time`` is now a required keyword, and
-a ``None`` (no run active) is refused rather than replaced by the clock. Synthetic bytes only.
+a ``None`` leaves the timestamp fields empty rather than reading the clock or raising. ``None`` is what a
+Handler sees at least on a SQL Server store's batched claim, so raising there would have dead-lettered
+every PDF that store delivers. Synthetic bytes only.
 """
 
 from __future__ import annotations
@@ -57,13 +59,17 @@ def test_ingest_time_is_a_required_keyword() -> None:
         build(_PDF)
 
 
-def test_a_missing_ingest_time_is_refused_not_read_from_the_clock(
+def test_a_none_ingest_time_leaves_the_timestamps_empty_without_the_clock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     helper = _helper()
     _without_clock(monkeypatch, helper)
-    with pytest.raises(ValueError, match="ingest_time"):
-        helper.build_mdm_from_pdf(_PDF, ingest_time=None)
+    mdm = helper.build_mdm_from_pdf(_PDF, ingest_time=None)
+    for field in ("MSH-7", "EVN-2", "TXA-4"):
+        assert not mdm.field(field), field
+    # Still a whole message, and re-run-stable: a rebuild from the same inputs is byte-identical.
+    assert mdm.field("MSH-9") == "MDM^T02"
+    assert helper.build_mdm_from_pdf(_PDF, ingest_time=None).encode() == mdm.encode()
 
 
 def test_ingest_time_stamps_the_message(monkeypatch: pytest.MonkeyPatch) -> None:
