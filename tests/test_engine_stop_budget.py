@@ -579,16 +579,16 @@ async def test_a_second_stop_step_failure_is_logged_and_the_first_is_raised(
     eng = await _engine(tmp_path)
     ran: list[str] = []
     eng._backup_runner = _Raises(RuntimeError("first"), ran, "backup")  # type: ignore[assignment]
-    eng._registry_runner = _Raises(ValueError("second"), ran, "registry")  # type: ignore[assignment]
+    eng._update_check_runner = _Raises(ValueError("second"), ran, "update check")  # type: ignore[assignment]
     async with _recording_close(eng, monkeypatch, ran):
         with (
             caplog.at_level(logging.ERROR, logger=engine_module.__name__),
             pytest.raises(RuntimeError, match="first"),
         ):
             await eng.stop()
-    assert ran == ["backup", "registry", "store close"]
+    assert ran == ["backup", "update check", "store close"]
     [record] = _engine_errors(caplog)
-    assert "'registry runner' failed after the 'backup runner' step" in record.getMessage()
+    assert "'update check runner' failed after the 'backup runner' step" in record.getMessage()
     assert record.exc_info is not None and isinstance(record.exc_info[1], ValueError)
 
 
@@ -609,26 +609,75 @@ async def test_a_cancel_in_an_early_step_is_raised_and_its_held_error_logged(
             await eng.stop()
     assert ran == ["backup", "cert", "update check", "store close"]
     [record] = _engine_errors(caplog)
-    assert "failed after the stop was cancelled" in record.getMessage()
+    assert "'backup runner' failed, and a cancel is raised in its place" in record.getMessage()
     assert record.exc_info is not None and isinstance(record.exc_info[1], RuntimeError)
 
 
-async def test_a_system_exit_in_a_step_skips_the_rest_but_not_the_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "graph_stop",
+    [RuntimeError("graph stop"), asyncio.CancelledError(), SystemExit(3)],
+    ids=["error", "cancel", "system-exit"],
+)
+async def test_a_graph_stop_that_fails_ends_the_stop_with_the_store_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    graph_stop: BaseException,
 ) -> None:
-    """A SystemExit is not held as an error is: the steps left are skipped, the store still
-    closes, and it is raised in place of an earlier error, which is then logged."""
+    """The graph's stop is the one step not held: a graph whose stop failed may still be
+    serving, so nothing that needs it stopped runs, the store stays open and the Transit lease is
+    kept. An earlier held error is logged, since this one is raised in its place."""
     eng = await _engine(tmp_path)
+    drain, _crl, _watch = _attach(eng)
     ran: list[str] = []
     eng._backup_runner = _Raises(RuntimeError("held"), ran, "backup")  # type: ignore[assignment]
+    eng._registry_runner = _Raises(graph_stop, ran, "registry")  # type: ignore[assignment]
+    eng._intake_monitor = _Records(ran, "intake monitor")  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with (
+            caplog.at_level(logging.ERROR, logger=engine_module.__name__),
+            pytest.raises(type(graph_stop)),
+        ):
+            await eng.stop()
+    assert ran == ["backup", "registry"]
+    assert drain.timeouts == []
+    assert not eng._store_close_reached
+    [record] = _engine_errors(caplog)
+    assert f"'backup runner' failed, and {type(graph_stop).__name__}" in record.getMessage()
+
+
+async def test_a_system_exit_ahead_of_the_graph_ends_the_stop_with_the_store_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A SystemExit is not held as an error is. Ahead of the graph's stop it ends the stop there,
+    so the store is not closed under a graph that was never stopped."""
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
     eng._cert_expiry_runner = _Raises(SystemExit(3), ran, "cert")  # type: ignore[assignment]
     eng._update_check_runner = _Records(ran, "update check")  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with pytest.raises(SystemExit):
+            await eng.stop()
+    assert ran == ["cert"]
+
+
+async def test_a_system_exit_after_the_graph_skips_the_rest_but_not_the_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After the graph's stop, a SystemExit skips the steps left, the store still closes, and it
+    is raised in place of an earlier error, which is then logged."""
+    eng = await _engine(tmp_path)
+    drain, _crl, _watch = _attach(eng)
+    ran: list[str] = []
+    eng._backup_runner = _Raises(RuntimeError("held"), ran, "backup")  # type: ignore[assignment]
+    eng._intake_monitor = _Raises(SystemExit(3), ran, "intake monitor")  # type: ignore[assignment]
     async with _recording_close(eng, monkeypatch, ran):
         with (
             caplog.at_level(logging.ERROR, logger=engine_module.__name__),
             pytest.raises(SystemExit),
         ):
             await eng.stop()
-    assert ran == ["backup", "cert", "store close"]
+    assert ran == ["backup", "intake monitor", "store close"]
+    assert drain.timeouts == [], "a step after the SystemExit ran"
     [record] = _engine_errors(caplog)
-    assert "interrupted by SystemExit" in record.getMessage()
+    assert "'backup runner' failed, and SystemExit is raised in its place" in record.getMessage()

@@ -1185,8 +1185,8 @@ def _log_no_signal_handler(sig: signal.Signals, exc: Exception, stops: str) -> N
         )
         return
     logger.warning(
-        "supervise: no %s handler could be installed to stop %s (%s); a Ctrl-C to the main "
-        "thread still stops it",
+        "supervise: no %s handler could be installed to stop %s (%s); that signal keeps the "
+        "handling it had before, which may not stop it cleanly",
         sig.name,
         stops,
         safe_exc(exc),

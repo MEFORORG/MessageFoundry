@@ -245,15 +245,14 @@ class _StopBudget:
 
 
 class _StopSteps:
-    """What :meth:`Engine.stop`'s steps raised, held so that every later step and the store's close
-    still run (BACKLOG #8190 items 7, 32 and 68).
+    """What :meth:`Engine.stop`'s steps raised, held so that the later steps still run (BACKLOG
+    #8190 items 7, 32 and 68).
 
-    Each step runs inside :meth:`step`. A cancel is noted and raised once the store has closed. The
-    first ordinary error is held and raised then, unless a cancel or a SystemExit or
-    KeyboardInterrupt replaces it, and :meth:`replaced` logs it in that case; every later one is
-    logged when it is held. So each error is either raised or logged, never both and never
-    neither. A SystemExit or KeyboardInterrupt is not held here: it skips the steps left, the store
-    still closes, and it is raised in place of anything else."""
+    Each step runs inside :meth:`step`. A cancel is noted and raised at the end of the stop. The
+    first ordinary error is held and raised then, unless something else is raised in its place,
+    and :meth:`replaced` logs it in that case; every later one is logged when it is held. So each
+    error is either raised or logged, never both and never neither. A SystemExit or
+    KeyboardInterrupt is not held here; :meth:`Engine.stop` says where it ends the stop."""
 
     def __init__(self) -> None:
         self.cancelled = False
@@ -278,12 +277,13 @@ class _StopSteps:
                 )
 
     def replaced(self, by: str) -> None:
-        """Log the held error, which ``by`` is raised in place of."""
+        """Log the held error, which ``by`` is raised in place of. It says nothing of which came
+        first, since either can."""
         if self.failure is not None:
             log.error(
-                "an engine stop step or the store close failed after the stop was %s (the %r step)",
-                by,
+                "engine stop step %r failed, and %s is raised in its place",
                 self._failed_step,
+                by,
                 exc_info=self.failure,
             )
 
@@ -4625,15 +4625,18 @@ class Engine:
         they wait for (the owner ruled on 2026-11-22 that the budget wins).
         docs/SERVICE.md, *Start / stop / status*, says what each cut loses.
 
-        A step that raises or is cancelled skips none of the steps after it, and the store's close
-        still runs (BACKLOG #8190). Once the store has closed, a SystemExit or KeyboardInterrupt is
-        raised first, then a cancel, then the first error; every error not raised is logged. A
-        SystemExit or KeyboardInterrupt skips the steps still left, but not the close.
+        An error or cancel in a stop step ahead of the graph's stop skips none of the steps after
+        it (BACKLOG #8190). The graph's stop is the one step that is not held: when it raises or is
+        cancelled, the graph may still be serving, so the stop ends there with the store open, as
+        does a SystemExit or KeyboardInterrupt before it. Every step after the graph's stop is held
+        again, and the store's close runs; a SystemExit or KeyboardInterrupt there skips the steps
+        still left, but not the close. Once the store has closed, a SystemExit or KeyboardInterrupt
+        is raised first, then a cancel, then the first error. Every error not raised is logged.
 
         Last, once the store's close has run or raised, this engine's lease on the Transit pools
-        is released, once (BACKLOG #3929). Since every step is guarded, a stop reaches the close
-        unless it raises before its first step; such a stop keeps the lease, since the store and
-        the graph may still be using the pools, and a later stop that reaches the close releases it. It waits for the pools' running calls only when the steps
+        is released, once (BACKLOG #3929). A stop that ends before it reaches the close keeps the
+        lease, since the store and the graph may still be using the pools; a later stop that
+        reaches the close releases it. It waits for the pools' running calls only when the steps
         ended or raised an ordinary error; a cancel, KeyboardInterrupt or SystemExit gets no
         wait."""
         budget = _StopBudget(budget_seconds)
@@ -4682,14 +4685,13 @@ class Engine:
         watch_kept = alert_kept + _STOP_WAIT_SHARE_SECONDS + config_kept
         crl_kept = watch_kept + _STOP_WAIT_SHARE_SECONDS + STOP_FLOOR_SECONDS
         retention_kept = crl_kept + _STOP_WAIT_SHARE_SECONDS
-        # Every step below runs inside steps.step(), so one that raises or is cancelled skips none
-        # of the later steps or the store's close (BACKLOG #8190; _StopSteps says what is raised
+        # Every step but the graph's own stop runs inside steps.step(), so one that raises or is
+        # cancelled skips none of the later steps (BACKLOG #8190; _StopSteps says what is raised
         # after). A count, not a flag, as in IntakeBoundMonitor.stop: a cancel a step absorbed on
         # its own is still raised once the store has closed.
         steps = _StopSteps()
         me = asyncio.current_task()
         baseline = me.cancelling() if me is not None else 0
-        fatal: BaseException | None = None
         try:
             # Quiesce the active-passive graph supervisor FIRST (Workstream A1) so it can't reconcile
             # (and re-start the graph) while we tear down. A no-op single-node (never spawned).
@@ -4760,9 +4762,17 @@ class Engine:
             if self._reference_runner is not None:
                 with steps.step("reference sync runner"):
                     await self._reference_runner.stop()
+            # Not held: a graph whose stop raised or was cancelled may still be serving, and every
+            # step after this one needs it stopped, the store's close and the lease release too.
             if self._registry_runner is not None:
-                with steps.step("registry runner"):
-                    await self._registry_runner.stop()
+                await self._registry_runner.stop()
+        except BaseException as exc:
+            # The graph's stop failed, or a SystemExit or KeyboardInterrupt came ahead of it: the
+            # stop ends here with the store open, as it did before every step was held.
+            steps.replaced(type(exc).__name__)
+            raise
+        fatal: BaseException | None = None
+        try:
             # After the graph, so the listeners are already closed when the monitor opens the gate on
             # its way out; stopping it first would let a paused listener read again during shutdown.
             if self._intake_monitor is not None:
@@ -4802,9 +4812,10 @@ class Engine:
             # start() raised (then there's just nothing to cancel). NullCoordinator is a no-op.
             # ADR 0157 Inc 5: drop the edge-trigger BEFORE stopping the coordinator, so a clean
             # step-down cannot fire a wake into a supervisor that is already gone.
-            with steps.step("coordinator"):
-                if isinstance(self._coordinator, _SupportsDemoteHook):
+            if isinstance(self._coordinator, _SupportsDemoteHook):
+                with steps.step("coordinator demote hook"):
                     self._coordinator.set_on_demote(None)
+            with steps.step("coordinator"):
                 await self._coordinator.stop()
             # Cancel the background pool warm-up if still running (best-effort; the store is about to close).
             # It releases any connections it holds in its own finally, but at shutdown the pool closes anyway.
@@ -4831,16 +4842,28 @@ class Engine:
             if drain is not None:
                 with steps.step("alert-state drain"):
                     await drain(budget.wait(_ALERT_STATE_DRAIN_SECONDS, kept=alert_kept))
+        except GeneratorExit:
+            raise  # the coroutine is being closed: it must not await the store's close
         except BaseException as exc:  # noqa: BLE001 - SystemExit, KeyboardInterrupt: held for the close
             fatal = exc
         self._store_close_reached = True  # stop() releases the Transit pool lease from here on
-        with steps.step("store close"):
-            await self.store.close()
+        try:
+            with steps.step("store close"):
+                await self.store.close()
+        except BaseException as exc:
+            steps.replaced(type(exc).__name__)
+            if fatal is not None:
+                log.error(
+                    "a %s from the store close was raised in place of a %s from a stop step",
+                    type(exc).__name__,
+                    type(fatal).__name__,
+                )
+            raise
         if fatal is not None:
-            steps.replaced(f"interrupted by {type(fatal).__name__}")
+            steps.replaced(type(fatal).__name__)
             raise fatal  # never replaced by a cancel or an error
         if steps.cancelled or (me is not None and me.cancelling() > baseline):
-            steps.replaced("cancelled")
+            steps.replaced("a cancel")
             raise asyncio.CancelledError
         if steps.failure is not None:
             raise steps.failure

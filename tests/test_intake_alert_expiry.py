@@ -486,7 +486,7 @@ async def test_a_later_teardown_step_that_raises_still_closes_the_store(
     ):
         await engine.stop()
     assert closed == [True], "the store closed although a later teardown step raised"
-    logged = any("failed after the stop was cancelled" in r.getMessage() for r in caplog.records)
+    logged = any("and a cancel is raised in its place" in r.getMessage() for r in caplog.records)
     assert logged is monitor_cancels, "the error the cancel replaces is logged, and only then"
 
 
@@ -563,7 +563,8 @@ async def test_a_store_close_that_raises_does_not_replace_the_deferred_cancel(
     ):
         await engine.stop()
     assert any(
-        "store close failed after the stop was cancelled" in r.getMessage() for r in caplog.records
+        "'store close' failed, and a cancel is raised in its place" in r.getMessage()
+        for r in caplog.records
     ), "the close error the cancel replaces is logged"
 
 
