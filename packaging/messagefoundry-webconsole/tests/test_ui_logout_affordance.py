@@ -310,6 +310,7 @@ async def _signed_in_operator(engine: Engine) -> tuple[AuthService, str]:
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     outcome = await service.login("op", PW)
     assert outcome.ok and outcome.token is not None

@@ -672,6 +672,7 @@ async def test_a_password_beside_another_runs_totp_is_never_granted(
             password_hash="synthetic-hash-of-the-other-run",
             password_generated=False,
             must_change_password=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         return enabled
 

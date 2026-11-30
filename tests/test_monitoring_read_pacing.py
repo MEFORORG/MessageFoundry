@@ -65,6 +65,7 @@ async def _service(engine: Engine, **overrides: object) -> AuthService:
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         await service.set_channel_scope(user_id, [ALL_CHANNELS], actor="test")
     return service
@@ -231,7 +232,11 @@ async def _scoped_service(engine: Engine, **overrides: object) -> AuthService:
     op = await service.store.get_user(op_id)
     assert op is not None and op.password_hash is not None
     await service.store.set_password(
-        op_id, password_hash=op.password_hash, must_change_password=False, password_generated=False
+        op_id,
+        password_hash=op.password_hash,
+        must_change_password=False,
+        password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     for name in ("vw", "op"):
         user = await service.store.get_user_by_username(name)

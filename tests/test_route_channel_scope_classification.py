@@ -393,6 +393,7 @@ async def _probe_user(service: AuthService, username: str, scope: list[str]) -> 
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     await service.set_channel_scope(user_id, scope, actor="admin")
 

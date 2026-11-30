@@ -126,6 +126,7 @@ async def create_local_user_chosen(service: AuthService, *, password: str, **kwa
         password_hash=await asyncio.to_thread(hash_password, password),
         must_change_password=True,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     return created.user_id
 

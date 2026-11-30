@@ -131,6 +131,7 @@ async def _add_user(
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     if scope is not None:
         await service.set_channel_scope(user_id, scope, actor="admin")

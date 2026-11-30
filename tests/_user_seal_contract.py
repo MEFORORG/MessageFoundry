@@ -211,6 +211,7 @@ async def assert_user_seal_contract(store: Any, raw: RawSql) -> None:
         password_hash=hash_password(chosen),
         password_generated=False,
         must_change_password=False,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     rotated_token = await h.token(rotated)
     rotated_identity = await h.service.identity_for_token(rotated_token)
@@ -311,7 +312,11 @@ async def assert_user_seal_contract(store: Any, raw: RawSql) -> None:
         lambda: store.set_user_channel_scope(bent, '["IB_A"]', source="manual"),
         lambda: store.record_login_success(bent, audits=()),
         lambda: store.set_password(
-            bent, password_hash="h", password_generated=False, must_change_password=False
+            bent,
+            password_hash="h",
+            password_generated=False,
+            must_change_password=False,
+            audits=(),  # the store write under test, no audited flow: no row, as on main
         ),
         lambda: store.consume_totp_step(bent, 5),
     ):

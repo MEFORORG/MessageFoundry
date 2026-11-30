@@ -530,6 +530,7 @@ async def test_status_names_the_failed_lookup(tmp_path: Path, dials: list[str]) 
                 password_hash=u.password_hash,
                 must_change_password=False,
                 password_generated=False,
+                audits=(),  # a test's direct store write, not an audited flow: no row, as on main
             )
         await eng.start()
         transport = httpx.ASGITransport(app=create_app(eng, auth=service))

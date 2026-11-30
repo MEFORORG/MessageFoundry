@@ -221,6 +221,7 @@ async def seeded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
                 password_hash=user.password_hash,
                 must_change_password=False,
                 password_generated=False,
+                audits=(),  # a test's direct store write, not an audited flow: no row, as on main
             )
 
         mid = await engine.store.enqueue_message(

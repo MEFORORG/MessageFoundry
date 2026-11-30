@@ -171,6 +171,7 @@ async def test_a_password_changed_after_the_request_is_flagged(engine: Engine) -
         password_hash=hash_password("another-strong-passphrase"),
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
 
     await _release(gate, approval_id, checker)
@@ -300,6 +301,7 @@ async def test_a_resolver_whose_password_changed_after_the_request_is_flagged(
         password_hash=hash_password("another-strong-passphrase"),
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
 
     await _resolve_it(gate, approval_id, resolver)

@@ -694,6 +694,7 @@ async def test_responses_route_rbac_and_audit(tmp_path: Any) -> None:
                 password_hash=u.password_hash,
                 must_change_password=False,
                 password_generated=False,
+                audits=(),  # a test's direct store write, not an audited flow: no row, as on main
             )
         # Seed a message with one captured reply.
         mid = await engine.store.enqueue_message(

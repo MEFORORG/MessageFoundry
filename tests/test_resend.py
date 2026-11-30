@@ -476,6 +476,7 @@ async def test_resend_requires_access_to_the_alternate_outbound_channel(tmp_path
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         await service.set_channel_scope(uid, ["in1"], actor="admin")  # origin only, NOT OB2
         mid = await engine.store.enqueue_message(
@@ -538,6 +539,7 @@ async def test_resend_denied_without_the_resend_permission(tmp_path: Path) -> No
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         mid = await engine.store.enqueue_message(
             channel_id="in1", raw=ADT, deliveries=[("OB1", TRANSFORMED)], source_type="file"
@@ -602,6 +604,7 @@ async def test_resend_grant_is_audited_even_when_it_fails_downstream(tmp_path: P
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         await service.set_channel_scope(uid, ["in1", "OB2"], actor="admin")  # BOTH origin + target
         mid = await engine.store.enqueue_message(

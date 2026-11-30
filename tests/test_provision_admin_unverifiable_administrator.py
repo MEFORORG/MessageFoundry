@@ -97,6 +97,7 @@ async def _earlier_holder(store: MessageStore, service: AuthService) -> str:
         password_hash=await asyncio.to_thread(hash_password, _HOLDER_PASSWORD),
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     staged_cell = await store.set_totp_secret(_HOLDER, secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
     assert await store.enable_totp(

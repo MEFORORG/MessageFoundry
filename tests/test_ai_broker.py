@@ -417,6 +417,7 @@ async def test_ai_chat_requires_ai_assist_permission(
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
     app = create_app(engine, auth=service, ai_settings=_managed_ai())
     async with _client(app) as c:

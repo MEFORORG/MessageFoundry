@@ -132,7 +132,11 @@ async def test_unprovisioned_operator_is_told_why_the_console_is_empty(engine: E
     assert user is not None and user.password_hash is not None
     assert user.channel_scope is None  # nobody has granted anything: the shipped create path
     await service.store.set_password(
-        uid, password_hash=user.password_hash, must_change_password=False, password_generated=False
+        uid,
+        password_hash=user.password_hash,
+        must_change_password=False,
+        password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     async with _client(engine, service) as c:
         await _cookie_login(c, "fresh")

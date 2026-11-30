@@ -96,6 +96,7 @@ async def _scoped_operator(service: AuthService) -> None:
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     await service.set_channel_scope(user_id, [_ALLOWED], actor="test")
 
@@ -227,6 +228,7 @@ async def test_a_refused_per_name_control_redirects_with_its_line(
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         async with _client(engine, service) as c:
             await _login(c)

@@ -81,6 +81,7 @@ async def _admin_headers(service: AuthService, client: httpx.AsyncClient) -> dic
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     login = await client.post(
         "/auth/login", json={"username": "adm", "password": PW, "provider": "local"}

@@ -73,6 +73,7 @@ async def _add(service: AuthService, username: str, *roles: Role) -> str:
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     return user_id
 
@@ -402,6 +403,7 @@ async def _require_a_password_change(service: AuthService, uid: str) -> None:
         password_hash=user.password_hash,
         must_change_password=True,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
 
 

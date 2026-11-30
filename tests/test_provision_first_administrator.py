@@ -200,6 +200,7 @@ async def test_an_interrupted_provision_is_completed_by_re_running(crashed_after
                 password_hash="not-the-operators",
                 must_change_password=False,
                 password_generated=False,
+                audits=(),  # a test's direct store write, not an audited flow: no row, as on main
             )
             row = await store.get_user_by_username("site-admin")
             assert row is not None and row.password_claimed_at is not None, "the state under test"
@@ -1657,6 +1658,7 @@ async def test_the_service_refuses_no_address_and_writes_nothing() -> None:
             password_hash=await asyncio.to_thread(hash_password, "the-earlier-holders-passphrase"),
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         staged_cell = await store.set_totp_secret(
             "roleless", secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
@@ -3445,6 +3447,7 @@ async def test_the_repair_branch_clears_the_earlier_holders_factors_and_sessions
             password_hash=await asyncio.to_thread(hash_password, "the-earlier-holders-passphrase"),
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         staged_cell = await store.set_totp_secret(
             "earlier", secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
@@ -3742,6 +3745,7 @@ async def test_a_sign_in_during_the_repair_does_not_survive_into_the_administrat
             password_hash=await asyncio.to_thread(hash_password, "the-earlier-holders-passphrase"),
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         minted: list[str] = []
         real_set_password = store.set_password

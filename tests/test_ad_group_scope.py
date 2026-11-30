@@ -541,6 +541,7 @@ async def _admin_service(engine: Engine) -> AuthService:
         password_hash=boss.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     return service
 

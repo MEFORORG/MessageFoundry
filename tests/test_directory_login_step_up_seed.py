@@ -401,6 +401,7 @@ async def test_the_local_password_leg_still_counts_login_as_the_first_verificati
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     async with _client(engine, service) as c:
         r = await c.post(

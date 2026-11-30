@@ -191,6 +191,7 @@ async def _deployer(engine: Engine) -> tuple[httpx.AsyncClient, Any]:
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     app = create_app(engine, auth=service)
     transport = reproving_transport(PW, app=app)

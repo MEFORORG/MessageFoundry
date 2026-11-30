@@ -59,6 +59,7 @@ async def _token(engine: Engine, svc: AuthService, *roles: Role) -> str:
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     out = await svc.login("u", PW)
     assert out.token is not None

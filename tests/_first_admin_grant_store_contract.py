@@ -57,6 +57,7 @@ async def provisioned_row(store: Any, user_id: str, *, totp: bool) -> str | None
         password_hash=hash_of(user_id),
         password_generated=False,
         must_change_password=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     if not totp:
         return None

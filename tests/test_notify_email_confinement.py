@@ -85,6 +85,7 @@ async def _add_local(service: AuthService, username: str, *, email: str | None =
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     await service.set_channel_scope(user_id, [ALL_CHANNELS], actor="test")
     return user_id

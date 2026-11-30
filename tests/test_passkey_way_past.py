@@ -496,6 +496,7 @@ async def test_a_passkey_flipped_to_discoverable_outside_the_store_opens_nothing
             password_generated=False,
             must_change_password=False,
             require_way_past=_opened_totp_state,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         census = await lockable_account_census(store, AuthSettings(), way_past_rp_id=RP)
         assert census.no_way_past == (identity.username,)
@@ -1030,6 +1031,7 @@ async def test_a_refused_totp_does_not_open_the_rotation_gate(secret: str, rotat
             password_generated=False,
             must_change_password=False,
             require_way_past=_opened_totp_state,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         row = await store.get_user(identity.user_id)
         assert row is not None and row.password_hash != "h-chosen"
@@ -1110,7 +1112,10 @@ async def test_the_reset_list_names_an_account_the_requirement_does_not_lock(out
         settings = AuthSettings(require_mfa=outside != "require_mfa_off")
         if outside == "issued_password":
             assert await store.set_password(
-                identity.user_id, password_hash="h-issued", password_generated=True
+                identity.user_id,
+                password_hash="h-issued",
+                password_generated=True,
+                audits=(),  # a test's direct store write, not an audited flow: no row, as on main
             )
         row = await store.get_user(identity.user_id)
         assert row is not None and row.password_generated == (outside == "issued_password")
@@ -1488,6 +1493,7 @@ async def test_a_passkey_under_a_refused_hash_scheme_is_no_way_past() -> None:
             password_generated=False,
             must_change_password=False,
             require_way_past=_opened_totp_state,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         census = await lockable_account_census(store, AuthSettings(), way_past_rp_id=RP)
         assert census.no_way_past == (identity.username,) and census.passkey_only == ()
@@ -1681,6 +1687,7 @@ async def test_a_usable_judgement_of_a_cell_that_moved_does_not_open_the_rotatio
             password_hash="$argon2id$synthetic-not-a-real-hash",
             password_generated=False,
             require_way_past=_opened_totp_state,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         assert reads == [identity.user_id], "the planted pre-lock read was not used"
         assert written is not moved

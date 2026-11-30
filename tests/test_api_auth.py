@@ -145,6 +145,7 @@ async def _clear_must_change(service: AuthService, user_id: str) -> None:
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     # BACKLOG #1152: an unset channel scope now denies. This file gates on ROLES and PERMISSIONS and
     # asserts nothing about the channel axis (grep: zero references to channel_scope /

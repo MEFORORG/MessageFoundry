@@ -527,6 +527,7 @@ async def _assert_unreadable_passkeys_beside_a_totp(
             password_generated=False,
             must_change_password=False,
             require_way_past=_opened_totp_state,
+            audits=(),  # the store write under test, no audited flow: no row, as on main
         )
 
     for case, corrupt in corrupt_passkeys.items():
@@ -659,6 +660,7 @@ async def _assert_counters_stay_apart_and_clear(store: Any) -> None:
         must_change_password=True,
         now=step_until + 20.0,
         password_generated=False,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     user = await store.get_user("lock-u2")
     assert user is not None and _lockout_columns(user) == (0, None, 1, 0, None, 0)
@@ -705,7 +707,11 @@ async def _assert_generated_credential(store: Any) -> None:
 
     # --- set_password stores what its caller states, both ways --------------------------------------
     assert await store.set_password(
-        "gen-u1", password_hash="h-chosen", password_generated=False, must_change_password=False
+        "gen-u1",
+        password_hash="h-chosen",
+        password_generated=False,
+        must_change_password=False,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     user = await store.get_user("gen-u1")
     assert user is not None and user.password_generated is False
@@ -715,7 +721,11 @@ async def _assert_generated_credential(store: Any) -> None:
         await _fail(store, "gen-u1", now=start + i)
     assert (await _fail(store, "gen-u1", now=start + THRESHOLD))[1] is True
     assert await store.set_password(
-        "gen-u1", password_hash="h-issued", password_generated=True, must_change_password=True
+        "gen-u1",
+        password_hash="h-issued",
+        password_generated=True,
+        must_change_password=True,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     user = await store.get_user("gen-u1")
     assert user is not None and user.password_generated is True
@@ -782,6 +792,7 @@ async def _assert_conditional_rotation_on_a_passkey(store: Any) -> None:
                 password_generated=False,
                 must_change_password=False,
                 require_way_past=_opened_totp_state,
+                audits=(),  # the store write under test, no audited flow: no row, as on main
             )
         )
 
@@ -1134,6 +1145,7 @@ async def _assert_refused_totp_is_no_way_past(store: Any) -> None:
             password_generated=False,
             must_change_password=False,
             require_way_past=True,
+            audits=(),  # the store write under test, no audited flow: no row, as on main
         )
     assert not await store.set_password(
         "rot-rf1",
@@ -1141,6 +1153,7 @@ async def _assert_refused_totp_is_no_way_past(store: Any) -> None:
         password_generated=False,
         must_change_password=False,
         require_way_past=_opened_totp_state,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     ), "a refused TOTP opened the rotation"
     user = await store.get_user("rot-rf1")
     assert user is not None and user.password_hash == "h-issued"
@@ -1169,6 +1182,7 @@ async def _assert_conditional_rotation(store: Any) -> None:
         password_generated=False,
         must_change_password=False,
         require_way_past=_opened_totp_state,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     user = await store.get_user("rot-u1")
     assert user is not None
@@ -1195,6 +1209,7 @@ async def _assert_conditional_rotation(store: Any) -> None:
         password_generated=False,
         must_change_password=False,
         require_way_past=_opened_totp_state,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     user = await store.get_user("rot-u1")
     assert user is not None and user.password_hash == "h-issued" and user.password_generated
@@ -1211,6 +1226,7 @@ async def _assert_conditional_rotation(store: Any) -> None:
         password_generated=False,
         must_change_password=False,
         require_way_past=_opened_totp_state,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     user = await store.get_user("rot-u1")
     assert user is not None
@@ -1241,7 +1257,11 @@ async def _assert_conditional_rotation(store: Any) -> None:
     assert await store.consume_totp_step("rot-u1", 1_000)
     # An unknown user matches no row either way.
     assert not await store.set_password(
-        "no-such-user", password_hash="x", password_generated=False, must_change_password=False
+        "no-such-user",
+        password_hash="x",
+        password_generated=False,
+        must_change_password=False,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     await store.delete_user("rot-u1")
 

@@ -315,6 +315,7 @@ async def _add_reader(service: AuthService, username: str, role: Role) -> None:
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     # A wired notifier makes the API refuse an account with no notification address.
     await service.store.set_user_notify_email(user_id, email=f"{username}@example.test")
@@ -763,6 +764,7 @@ async def _contended_or_wrong_sign_in(
         password_hash=user.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     world.since = time.time()
     if contended:

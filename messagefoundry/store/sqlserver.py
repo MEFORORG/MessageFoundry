@@ -16667,7 +16667,7 @@ class SqlServerStore(ServerCipherWalk):
         require_way_past: TotpUsable | None = None,
         passkey_counts: PasskeyCounts | None = None,
         now: float | None = None,
-        audits: Sequence[AuditAppend] = (),
+        audits: Sequence[AuditAppend],
     ) -> bool:
         """``audits``: see ``AuthStore.set_password``."""
         now = time.time() if now is None else now

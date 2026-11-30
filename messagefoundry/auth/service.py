@@ -5710,6 +5710,9 @@ class AuthService:
             password_hash=password_hash,
             must_change_password=False,
             password_generated=False,
+            # No row with this write, as on main: the run's record is the
+            # `auth.first_administrator_provisioned` row written once the grant has landed.
+            audits=(),
         )
         plain_codes: tuple[str, ...] = ()
         staged_cell: str | None = None
@@ -20232,6 +20235,10 @@ class AuthService:
                 password_hash=temp_hash,
                 must_change_password=True,
                 password_generated=True,
+                # No row with this write, as on main: the reset's record is the one
+                # `auth.mfa_reset` row below, which a directory account, with no password write,
+                # gets too.
+                audits=(),
             )
         await self._store.disable_totp(user_id)
         removed = await self._store.delete_all_webauthn_credentials(user_id)
@@ -20246,6 +20253,7 @@ class AuthService:
                 password_hash=temp_hash,
                 must_change_password=True,
                 password_generated=True,
+                audits=(),  # the same restore of the first write: its one row is below, as on main
             )
             stamped = await self._load_user(user_id)
             issued = IssuedCredential(
@@ -22509,6 +22517,9 @@ class AuthService:
             password_hash=await self._argon2(hash_password, temp),
             must_change_password=True,
             password_generated=True,
+            # No row with this write, as on main: the reset's `auth.password_reset` row is written
+            # below, after the session revoke and the address clear, in main's order.
+            audits=(),
         )
         # Invalidate any live sessions on reset.
         await self._revoke_after_commit(user_id, change="password_reset", actor=actor)

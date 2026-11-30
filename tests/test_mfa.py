@@ -3252,6 +3252,7 @@ async def test_an_account_with_no_must_change_flag_gets_the_same_gate() -> None:
             password_hash=await asyncio.to_thread(hash_password_for_test, admin.password),
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         off = AuthService(store, AuthSettings(require_mfa=False))
         out = await off.login(admin.username, admin.password)
@@ -3427,7 +3428,11 @@ async def test_the_census_names_a_covered_chosen_password_with_no_totp_and_only_
         )
         disabled_id, _ = await _created_holder(service, username="disabled")
         await store.set_password(
-            disabled_id, password_hash="h", password_generated=False, must_change_password=False
+            disabled_id,
+            password_hash="h",
+            password_generated=False,
+            must_change_password=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         # Named although disabled: it is lockable the moment it is re-enabled (review round 2).
         await store.set_user_disabled(disabled_id, disabled=True)
@@ -3580,6 +3585,7 @@ async def test_a_rotation_landing_between_the_resets_writes_cannot_leave_a_chose
                 password_generated=False,
                 must_change_password=False,
                 require_way_past=_opened_totp_state,
+                audits=(),  # a test's direct store write, not an audited flow: no row, as on main
             ), "the holder's conditional write must match here, TOTP is still on"
             await real_disable(user_id, **k)
 

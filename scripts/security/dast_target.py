@@ -182,6 +182,7 @@ async def _provision(service: AuthService, username: str, role: Role, password: 
         password_hash=await asyncio.to_thread(hash_password, password),
         must_change_password=False,
         password_generated=False,
+        audits=(),  # DAST target setup, not an audited change: no row, as on main
     )
 
 

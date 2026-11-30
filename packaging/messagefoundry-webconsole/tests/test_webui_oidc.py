@@ -1099,6 +1099,7 @@ async def test_the_password_page_is_not_refused_for_a_new_address(engine: Engine
         password_hash=user.password_hash,
         must_change_password=True,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     async with _client_from(engine, service, "10.0.0.1") as a:
         await _cookie_login(a, "fresh")

@@ -219,7 +219,11 @@ async def _setup(engine: Engine) -> tuple[AuthService, str]:
     row = await service.store.get_user(boss)
     assert row is not None and row.password_hash is not None
     await service.store.set_password(
-        boss, password_hash=row.password_hash, must_change_password=False, password_generated=False
+        boss,
+        password_hash=row.password_hash,
+        must_change_password=False,
+        password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     target = await create_local_user_chosen(
         service,

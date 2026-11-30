@@ -326,6 +326,7 @@ async def test_dry_run_reload_audits_config_reload_check_under_the_acting_user(
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
 
         transport = httpx.ASGITransport(app=create_app(eng, auth=service))

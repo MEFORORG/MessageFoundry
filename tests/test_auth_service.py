@@ -311,6 +311,7 @@ async def test_claimed_temp_password_is_not_gated() -> None:
             password_hash=hash_password("the-users-own-chosen-passphrase"),
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         await store._db.execute(
             "UPDATE users SET password_changed_at=? WHERE id=?",

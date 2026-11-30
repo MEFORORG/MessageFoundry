@@ -193,6 +193,7 @@ async def _admin_client(
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
     app = create_app(engine, auth=service)
     transport = httpx.ASGITransport(app=app)

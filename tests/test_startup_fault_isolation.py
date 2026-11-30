@@ -156,7 +156,11 @@ async def _provision_viewer(service: AuthService, username: str = "vw", role: st
     u = await service.store.get_user(uid)
     assert u is not None and u.password_hash is not None
     await service.store.set_password(
-        uid, password_hash=u.password_hash, must_change_password=False, password_generated=False
+        uid,
+        password_hash=u.password_hash,
+        must_change_password=False,
+        password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
 
 
@@ -697,6 +701,7 @@ async def test_status_reports_failed_inbounds_and_scopes_their_names(tmp_path: P
                 password_hash=u.password_hash,
                 must_change_password=False,
                 password_generated=False,
+                audits=(),  # a test's direct store write, not an audited flow: no row, as on main
             )
 
         await engine.start()  # degraded — does NOT raise (ADR 0031)

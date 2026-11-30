@@ -1953,7 +1953,12 @@ async def test_set_password_claim_stamp_round_trip(store) -> None:
     # must_change_password False = a credential the holder chose, so this call records the claim. This
     # is the arity that carries the EXTRA positional argument in the middle of the list.
     await store.set_password(
-        "u3", password_hash="h1", must_change_password=False, now=2_000.0, password_generated=False
+        "u3",
+        password_hash="h1",
+        must_change_password=False,
+        now=2_000.0,
+        password_generated=False,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     claimed = await store.get_user("u3")
     assert claimed is not None
@@ -1967,7 +1972,12 @@ async def test_set_password_claim_stamp_round_trip(store) -> None:
     # Second rotation: COALESCE makes the claim write-once, so the stamp must NOT move. The other two
     # timestamps moving to 3000.0 is what makes that a real assertion — it proves this UPDATE ran.
     await store.set_password(
-        "u3", password_hash="h2", must_change_password=False, now=3_000.0, password_generated=False
+        "u3",
+        password_hash="h2",
+        must_change_password=False,
+        now=3_000.0,
+        password_generated=False,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     rotated = await store.get_user("u3")
     assert rotated is not None
@@ -1978,7 +1988,12 @@ async def test_set_password_claim_stamp_round_trip(store) -> None:
     # empty claim_args tuple, so the column is absent from the SET list and the statement can neither
     # stamp nor clear it. Both arities are hand-bound; neither was executed on this leg before this test.
     await store.set_password(
-        "u3", password_hash="h3", must_change_password=True, now=4_000.0, password_generated=False
+        "u3",
+        password_hash="h3",
+        must_change_password=True,
+        now=4_000.0,
+        password_generated=False,
+        audits=(),  # the store write under test, no audited flow: no row, as on main
     )
     reset = await store.get_user("u3")
     assert reset is not None

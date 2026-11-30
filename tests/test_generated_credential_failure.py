@@ -347,6 +347,7 @@ async def _signed_in_admin(service: AuthService, c: httpx.AsyncClient) -> str:
         password_hash=row.password_hash,
         must_change_password=False,
         password_generated=False,
+        audits=(),  # a test's direct store write, not an audited flow: no row, as on main
     )
     r = await c.post("/auth/login", json={"username": admin.username, "password": admin.password})
     assert r.status_code == 200, r.text

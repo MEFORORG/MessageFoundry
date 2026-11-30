@@ -567,6 +567,7 @@ async def _console(
             password_hash=user.password_hash,
             must_change_password=False,
             password_generated=False,
+            audits=(),  # a test's direct store write, not an audited flow: no row, as on main
         )
         transport = httpx.ASGITransport(app=create_app(engine, auth=service, serve_ui=True))
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
