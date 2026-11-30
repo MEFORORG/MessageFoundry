@@ -169,7 +169,8 @@ def test_an_error_whose_driver_test_raises_is_classified_by_shape() -> None:
     assert database._connection_lost(exc)
     assert database._shown_state("08S01", exc) is None
     named = _Unclassable(_VALUE, "dup (900123) (SQLExecDirectW)")
-    assert database._safe_db_error(named) == "_Unclassable [message withheld]"
+    # Withheld as a driver's message, since its class may be a driver's (vault BACKLOG #8353 item 4).
+    assert database._safe_db_error(named) == "_Unclassable [driver message withheld]"
     assert _VALUE not in database._poll_log_line(named, under=False)
     assert _VALUE not in database._credential_free_detail(named)
 
@@ -471,7 +472,9 @@ def test_the_traceback_line_never_reads_a_message_as_a_sqlstate(make: type[Excep
     assert database._log_sqlstate(exc) == _VALUE  # classified by shape, as on 2c4ced1906e
     assert database._sqlstate(exc) == _VALUE
     assert database._shown_state(_VALUE, exc) is None
-    assert database._safe_db_error(exc) == f"{make.__name__} [message withheld]"
+    # As one whose message has no SQLSTATE's shape renders (vault BACKLOG #8353, item 4).
+    assert database._safe_db_error(exc) == f"{make.__name__} [driver message withheld]"
+    assert database._safe_db_error(exc) == database._safe_db_error(make("mrn 42"))
 
 
 def test_an_asyncpg_sqlstate_attribute_is_still_read() -> None:

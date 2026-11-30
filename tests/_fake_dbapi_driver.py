@@ -7,12 +7,24 @@ package above it, declares the DB-API ``apilevel``, and only such an error is re
 (vault BACKLOG #1661; engine PR 3150, finding 1). This module declares it, so every class here is a
 driver's. A fake cursor that raised ``Exception("08S01", ...)`` stood in for pyodbc's error; it now
 raises :class:`DriverError`, which carries the same arguments.
+
+Only pyodbc's error names a SQLSTATE from ``args[0]`` (``redaction._SQLSTATE_IN_ARGS_DRIVERS``,
+vault BACKLOG #8353 item 2), so the conftest adds :data:`PYODBC_STAND_INS` to that allow-list for
+the session: this module, under the ``tests`` package, and the synthetic driver modules some test
+files build for pyodbc's shape. A test of a driver that is NOT pyodbc names a module outside it.
 """
 
 from __future__ import annotations
 
 #: The DB-API 2.0 marker that makes this module a driver's.
 apilevel = "2.0"
+
+#: Top-level package names whose driver errors the tests read as pyodbc's, ``args[0]`` a SQLSTATE:
+#: this module's package, and the modules ``tests/test_database_driver_error_text.py``,
+#: ``tests/test_b611_database_connector.py`` and ``tests/test_database_transport.py`` build.
+PYODBC_STAND_INS = frozenset(
+    {"tests", "synthetic_w5_dbapi_driver", "b611_fake_driver", "synthetic_dbapi_driver"}
+)
 
 
 class DriverError(Exception):
@@ -27,4 +39,10 @@ class ConnectionDriverError(ConnectionError):
     """:class:`DriverError`'s shape on a ``ConnectionError`` base, for a fake that raised one."""
 
 
-__all__ = ["ConnectionDriverError", "DriverError", "RuntimeDriverError", "apilevel"]
+__all__ = [
+    "PYODBC_STAND_INS",
+    "ConnectionDriverError",
+    "DriverError",
+    "RuntimeDriverError",
+    "apilevel",
+]
