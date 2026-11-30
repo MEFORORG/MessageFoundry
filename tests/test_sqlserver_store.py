@@ -4939,7 +4939,7 @@ async def test_attachment_aged_sweep_keeps_a_fresh_refcount_0_attachment(store) 
 # BACKLOG #5696: the startup sweep's key-range locks, measured live. The sweep deletes each
 # header-less chunk group under a HOLDLOCK probe of its own header key. Under key-range locking a
 # probe of a MISSING key also locks the next key and the gap before it, so a sibling engine shard's
-# put into that gap, or incref of that next header, waits for the probe's commit. These two tests
+# put into that gap, or incref of that next header, waits for the probe's commit. The tests below
 # measure that wait on the leg's server and print it with a stable prefix, so the numbers can be
 # read from the CI log (grep RANGELOCK-5696). Synthetic ids and ciphertext only; nothing decrypts.
 # =====================================================================================================
@@ -4947,9 +4947,11 @@ async def test_attachment_aged_sweep_keeps_a_fresh_refcount_0_attachment(store) 
 # The second session's lock wait, bounded so a held lock fails its statement with 1222 rather than
 # hanging the leg past pytest's per-test timeout.
 _RANGELOCK_SHORT_MS = 2000
-_RANGELOCK_LONG_MS = 20000
-# Ids under one prefix that sorts after every hex content address the suite writes, so no other
-# test's key, or its ghost record, can sit in the gaps measured here.
+_RANGELOCK_LONG_MS = 15000
+_RANGELOCK_LOGIN_S = 10
+# Ids under one prefix that sorts after every hex content address the suite writes. Each test
+# adds its own letter after it, later in the file sorting later, so no earlier test's key, or the
+# ghost record its fixture's DELETE leaves, can sit in the gaps a later test measures.
 _RL = "r5696-"
 
 
@@ -5039,8 +5041,10 @@ def _rangelock_session(store: Any, lock_timeout_ms: int) -> Any:
 
     from messagefoundry.store.sqlserver import connection_string
 
-    conn = pyodbc.connect(connection_string(store._settings), autocommit=True, timeout=15)
-    conn.timeout = lock_timeout_ms // 1000 + 15  # a query bound past the lock bound, never under it
+    conn = pyodbc.connect(
+        connection_string(store._settings), autocommit=True, timeout=_RANGELOCK_LOGIN_S
+    )
+    conn.timeout = lock_timeout_ms // 1000 + 5  # a query bound past the lock bound, never under it
     cur = conn.cursor()
     cur.execute(f"SET LOCK_TIMEOUT {int(lock_timeout_ms)}")
     cur.close()
@@ -5100,11 +5104,18 @@ async def _rangelock_rcsi(store: Any) -> bool:
 
 async def _finish(sweep: asyncio.Task[int]) -> None:
     """Cancel a sweep task a failed test left running, and wait for it to unwind, so it does not
-    still hold a pooled connection while the fixture closes the store."""
+    still hold a pooled connection while the fixture closes the store. The sweep's own
+    cancellation or error is swallowed here; a cancellation of this test's task is not."""
     if not sweep.done():
         sweep.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await asyncio.wait_for(sweep, timeout=15)
+    try:
+        await asyncio.wait_for(sweep, timeout=5)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise
+    except Exception:  # noqa: S110 - the test's own failure is already propagating
+        pass
 
 
 _UPDATE_INCREF = "UPDATE attachment SET refcount = refcount + 1 OUTPUT inserted.id WHERE id=?"
@@ -5115,18 +5126,20 @@ _INSERT_HEADER = (
 
 
 async def _sibling_waits_at_a_paused_probe(
-    store: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, *, after: bool
+    store: Any, monkeypatch: pytest.MonkeyPatch, capsys: Any, *, tag: str, after: bool
 ) -> tuple[bool, bool]:
-    """Seed two header-less groups around a live header, pause the sweep (before probe 2, or with
-    ``after`` right after probe 1's rows), and from a second session insert a header into the gap
-    probe 1 covers and incref the next header. Prints both waits; returns whether each hit the
-    lock timeout. The sweep is then released and must reclaim both groups."""
+    """Seed two header-less groups around a live header, under ids prefixed with ``tag``; pause
+    the sweep (before probe 2, or with ``after`` right after probe 1's rows); and from a second
+    session insert a header into the gap probe 1 covers and incref the next header. Prints both
+    waits; returns whether each hit the lock timeout. The sweep is then released and must reclaim
+    both groups."""
     rcsi = await _rangelock_rcsi(store)
     _rangelock_print(capsys, f"rcsi={'on' if rcsi else 'off'}")
     # The store refuses to open with RCSI off (BACKLOG #1628), so this is the mode it runs in.
     assert rcsi
-    first, second = f"{_RL}a1", f"{_RL}d"  # header-less chunk groups, probed in this order
-    gap, nxt = f"{_RL}b", f"{_RL}c"  # gap lies between first and nxt; nxt is the next header key
+    pre = f"{_RL}{tag}-"
+    first, second = f"{pre}a1", f"{pre}d"  # header-less chunk groups, probed in this order
+    gap, nxt = f"{pre}b", f"{pre}c"  # gap lies between first and nxt; nxt is the next header key
     await asyncio.to_thread(_rangelock_seed, store, [(nxt, 1)], [(first, 2), (second, 2)])
 
     reached, release = asyncio.Event(), asyncio.Event()
@@ -5134,7 +5147,7 @@ async def _sibling_waits_at_a_paused_probe(
     sweep = asyncio.create_task(store.sweep_orphan_attachments())
     sibling = None
     try:
-        await asyncio.wait_for(reached.wait(), timeout=15)
+        await asyncio.wait_for(reached.wait(), timeout=10)
         sibling = await asyncio.to_thread(_rangelock_session, store, _RANGELOCK_SHORT_MS)
         put_wait, put_blocked = await asyncio.to_thread(
             _rangelock_timed, sibling, _INSERT_HEADER, (gap, "text/plain", 1, 1, 1000.0)
@@ -5172,7 +5185,7 @@ async def test_the_sweep_does_not_hold_a_probe_range_lock_against_a_sibling(
     and incref the next header. The hold on PR 3461 asks that neither wait for the sweep: both
     must finish inside the second session's lock timeout while the sweep is still paused."""
     put_blocked, incref_blocked = await _sibling_waits_at_a_paused_probe(
-        store, monkeypatch, capsys, after=False
+        store, monkeypatch, capsys, tag="g", after=False
     )
     assert not put_blocked, "a put into the probed gap waited for the sweep"
     assert not incref_blocked, "an incref of the next header waited for the sweep"
@@ -5186,7 +5199,7 @@ async def test_a_probe_range_lock_is_held_until_its_group_commits(
     the second session and the 1222 check detect a range lock that is held, so the test above
     cannot pass on an instrument that sees none."""
     put_blocked, incref_blocked = await _sibling_waits_at_a_paused_probe(
-        store, monkeypatch, capsys, after=True
+        store, monkeypatch, capsys, tag="h", after=True
     )
     assert put_blocked, "a put into the gap of an uncommitted probe did not wait"
     assert incref_blocked, "an incref of the next header of an uncommitted probe did not wait"
@@ -5197,10 +5210,12 @@ async def test_the_sweep_of_a_few_hundred_orphans_is_timed_with_a_sibling_incref
 ) -> None:
     """BACKLOG #5696, the measurement only: time a sweep of 300 orphans (150 refcount-0
     attachments and 150 header-less groups, three chunks each), and how long a sibling's incref
-    of the header just after the first probed key waits once the sweep has begun probing. On a
-    sweep that holds its range locks to one commit, the incref waits for about the rest of the
-    sweep; that wait, set against command_timeout, is what the hold asks for. Asserts only what
-    the sweep reclaims. Every bound below sums under the leg's 60 s per-test timeout."""
+    of the header just after the first probed key waits. The sweep is held before probe 2 while
+    the sibling logs in and sends the incref, then released ``held`` seconds later, so the incref
+    is known to be in flight while the rest of the sweep runs. On a sweep that holds its range
+    locks to one commit, the incref waits for about ``held`` plus the rest of the sweep; that
+    wait, set against command_timeout, is what the hold asks for. Asserts only what the sweep
+    reclaims. The bounds below sum to under the leg's 60 s per-test timeout, seeding included."""
     count = 300
     orphans = [f"{_RL}o-{i:04d}" for i in range(count)]
     # Sorts just after orphans[0], a header-less group, so it is probe 1's next key.
@@ -5213,29 +5228,40 @@ async def test_the_sweep_of_a_few_hundred_orphans_is_timed_with_a_sibling_incref
         [(live, 3), *((ref, 3) for ref in orphans)],
     )
 
-    started = asyncio.Event()
-    _seam_at_probe(store, monkeypatch, 2, started, None)
+    held = 0.25
+    started, release = asyncio.Event(), asyncio.Event()
+    _seam_at_probe(store, monkeypatch, 2, started, release)
     begun = time.perf_counter()
     sweep = asyncio.create_task(store.sweep_orphan_attachments())
     sibling = None
+    incref: asyncio.Future[tuple[float, bool]] | None = None
     try:
-        await asyncio.wait_for(started.wait(), timeout=10)
-        probing = time.perf_counter()
+        await asyncio.wait_for(started.wait(), timeout=8)
+        paused = time.perf_counter()
         sibling = await asyncio.to_thread(_rangelock_session, store, _RANGELOCK_LONG_MS)
-        incref_wait, incref_blocked = await asyncio.to_thread(
-            _rangelock_timed, sibling, _UPDATE_INCREF, (live,)
+        incref = asyncio.ensure_future(
+            asyncio.to_thread(_rangelock_timed, sibling, _UPDATE_INCREF, (live,))
         )
-        reclaimed = await asyncio.wait_for(sweep, timeout=10)
+        await asyncio.sleep(held)
+        released = time.perf_counter()
+        release.set()
+        reclaimed = await asyncio.wait_for(sweep, timeout=8)
         ended = time.perf_counter()
+        incref_wait, incref_blocked = await asyncio.wait_for(incref, timeout=20)
     finally:
+        release.set()
         await _finish(sweep)
+        if incref is not None and not incref.done():
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(incref, timeout=20)
         if sibling is not None:
             await asyncio.to_thread(sibling.close)
     _rangelock_print(
         capsys,
-        f"sweep orphans={count} chunks_each=3 sweep_total_s={ended - begun:.3f}"
-        f" probe_phase_s={ended - probing:.3f} incref_next_header_s={incref_wait:.3f}"
-        f" incref_blocked={incref_blocked} lock_timeout_ms={_RANGELOCK_LONG_MS}",
+        f"sweep orphans={count} chunks_each=3 refcount0_phase_s={paused - begun:.3f}"
+        f" held_s={held:.3f} rest_of_sweep_s={ended - released:.3f}"
+        f" incref_next_header_s={incref_wait:.3f} incref_blocked={incref_blocked}"
+        f" lock_timeout_ms={_RANGELOCK_LONG_MS}",
     )
     assert reclaimed == count
     assert await _a_refcount(store, live) == (1 if incref_blocked else 2)
