@@ -1631,8 +1631,11 @@ class ApprovalGate:
         **The audit log must accept the release before the operation runs (BACKLOG #1940).** The
         claim (``pending`` to ``executing``) and its ``approval.release_attempted`` row are ONE
         write (vault BACKLOG #2255). If it fails the approve is refused with 503, nothing runs, and
-        the request stays pending. Once the operation has run, the outcome write does not raise; see
-        :meth:`_settle`.
+        the request stays pending. Once the executor has returned, the approve can still end with
+        ``CancelledError`` or :class:`OperationInterrupted`, at least when it is cancelled or a
+        write after the executor is cut by a cancel (:meth:`_shielded`). The operation ran either
+        way. CORRECTED 2026-11-29 (BACKLOG #1562 item 1): this said the outcome write does not
+        raise.
 
         **The writes on this path answer a mapped status in a store outage (vault BACKLOG #2255).** A
         refusal's own audit row (at least ``approval.too_early``, ``approval.stale_requester``,
@@ -2072,12 +2075,18 @@ class ApprovalGate:
         """Move a completed release from ``executing`` to ``approved`` with its
         ``approval.approved`` row (:meth:`_settle`).
 
-        The operation has run by the time this is called, so nothing here raises (BACKLOG #1940). A
-        500 would tell the approver the release failed, and a new request would then run the
-        operation a second time. If ``approval.approved`` is lost, what is lost is the result
+        The operation has run by the time this is called, so a raise here would mislead (BACKLOG
+        #1940): a 500 would tell the approver the release failed, and a new request would then run
+        the operation a second time. A cancel is not caught: a ``CancelledError`` raised in
+        :meth:`_settle` escapes it and this method, and what :meth:`approve` answers then is
+        :meth:`_shielded`'s. CORRECTED 2026-11-29 (BACKLOG #1562 item 1): this said nothing here
+        raises.
+
+        If ``approval.approved`` is lost to a store fault, what is lost is the result
         summary: the ``approval.release_attempted`` row written with the claim already records the
         release against both identities. The loss is logged at ERROR, result included (the
-        executors return counts and step names, never message content)."""
+        executors return counts and step names, never message content). A cancel can instead lose
+        it with no summary logged, and leave the row ``executing``."""
         await self._settle(
             approval_id,
             status="approved",
