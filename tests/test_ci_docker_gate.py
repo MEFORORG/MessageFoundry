@@ -15,6 +15,9 @@ docker arm in ``ci.yml``'s ``changes`` job. This file pins that arm. The invaria
    ubuntu pool's queue, and a renamed module is caught here rather than by the nightly.
 5. **It still refuses unrelated paths**, including two shape probes that match only if the regex
    loses its ``\\.py$`` anchor.
+6. **The build context the images read is filtered as intended** (BACKLOG #5996): ``.dockerignore``
+   keeps secrets, stores and key bundles out at any depth, and drops no tracked file a Dockerfile
+   COPYs. That half is at the end of this file, with its own reader of the ``.dockerignore`` rule.
 
 THE RUN RATE, measured 2026-11-05 over the 544 first-parent commits on engine ``main``
 (``4b006afc69``) since 2026-10-04, each read with ``git diff-tree --name-only -r``: the arms that
@@ -485,8 +488,9 @@ def test_a_parsed_workflow_is_a_fresh_copy_each_call() -> None:
 #
 # THE RULE IMPLEMENTED, read from moby/patternmatcher, the matcher BuildKit and the classic builder
 # read .dockerignore with, with no new dependency:
-#   - a line is trimmed; a blank line or one starting with ``#`` is skipped; a leading ``!``
-#     re-includes; the pattern is then cleaned (``posixpath.normpath`` standing in for Go's
+#   - a leading byte-order mark is dropped and the file split on newlines; a line starting with
+#     ``#`` is skipped, then a line is trimmed and a blank one skipped; a leading ``!`` re-includes,
+#     and a bare ``!`` fails the reader as the builder refuses it; the pattern is then cleaned (``posixpath.normpath`` standing in for Go's
 #     ``filepath.Clean``) and one leading ``/`` dropped, so every pattern is anchored at the
 #     build-context ROOT. Unlike .gitignore, a pattern with no slash does NOT match at any depth.
 #   - ``**`` matches any number of path segments, zero included; ``*`` matches within one segment;
@@ -501,6 +505,9 @@ def test_a_parsed_workflow_is_a_fresh_copy_each_call() -> None:
 
 #: One .dockerignore rule: whether it excludes (``False`` for a ``!`` rule), and its compiled form.
 _Rule = tuple[bool, re.Pattern[str]]
+#: The UTF-8 byte-order mark the builder trims from line 1. Built by ``chr``, not written as a
+#: literal, because tests/test_ci_path_lists.py greps this module's str literals as path text.
+_BOM = chr(0xFEFF)
 
 
 def _glob_regex(pattern: str) -> str:
@@ -522,7 +529,9 @@ def _glob_regex(pattern: str) -> str:
 def _dockerignore_rules(text: str) -> tuple[_Rule, ...]:
     """Each rule of a .dockerignore, in file order."""
     rules: list[_Rule] = []
-    for raw in text.splitlines():
+    # Go's line scanner splits on "\n" alone; str.splitlines would also split on form feeds and
+    # other separators. A trailing "\r" goes with the strip below.
+    for raw in text.removeprefix(_BOM).split("\n"):
         if raw.startswith("#"):
             continue
         line = raw.strip()
@@ -531,6 +540,8 @@ def _dockerignore_rules(text: str) -> tuple[_Rule, ...]:
         excludes = not line.startswith("!")
         if not excludes:
             line = line[1:].strip()
+            if not line:
+                pytest.fail("a bare `!` line, which the builder refuses as an illegal pattern")
         if "[" in line or "\\" in line:
             pytest.fail(f"this reader implements no `[...]` class or `\\` escape: {raw!r}")
         pattern = posixpath.normpath(line).removeprefix("/")
@@ -572,6 +583,10 @@ def _repo_rules() -> tuple[_Rule, ...]:
         ("a?c", "a/c", False),
         ("**/.env.*", ".env.local", True),
         ("**/.env.*", "x/my.env.local", False),
+        ("**/.git", ".git", True),
+        ("**/.git", "a/b/.git/config", True),
+        ("**/.git", "a/foo.git", False),
+        (_BOM + "*.db", "x.db", True),
         ("*.env\n!keep.env", "keep.env", False),
         ("!keep.env\n*.env", "keep.env", True),
         ("# *.env\n", "a.env", False),
@@ -609,8 +624,19 @@ def test_the_dockerignore_reader_on_planted_rules(ignore: str, path: str, expect
         "tls/api.key.replaced",
         "bootstrap-admin.txt",
         "x/bootstrap-admin.txt",
+        "docker/secrets.env.bak",
+        "x/store.db-journal",
+        "logs/engine.log.gz",
+        "logs/app.txt.gz",
+        "backups/mefor-backup-dev-20261130T000000Z.mfbak",
+        "backups/mefor-backup-dev-20261130T000000Z.mfbak.part",
+        "backups/mefor-backup-dev-20261130T000000Z.mfbak.plain",
+        "backups/mefor-backup-dev-20261130T000000Z.mfbak.plain.part",
+        "docker/secrets/MEFOR_API_TLS_KEY_PASSWORD",
         "docker/tls/api.crt",
         "docker/pg-tls/server.crt",
+        "harness_io/received.hl7",
+        "_verify_feed/fixture.hl7",
     ],
 )
 def test_dockerignore_keeps_secrets_and_stores_out_at_any_depth(path: str) -> None:
@@ -626,10 +652,15 @@ def _copied_tracked_files() -> tuple[str, ...]:
     not list the tracked files. A skip raises, so it is never cached."""
     try:
         proc = subprocess.run(
-            ["git", "-C", str(_ROOT), "ls-files", "-z"], capture_output=True, check=False
+            ["git", "-C", str(_ROOT), "ls-files", "-z"],
+            capture_output=True,
+            timeout=120,
+            check=False,
         )
     except FileNotFoundError as exc:
         pytest.skip(f"git is not on PATH, so the tracked files cannot be listed: {exc}")
+    except subprocess.TimeoutExpired:
+        pytest.fail("git ls-files ran past 120 s, so the tracked files were not listed")
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", "backslashreplace").strip()
         pytest.skip(f"git ls-files failed ({proc.returncode}), so no tracked list: {stderr}")
@@ -656,6 +687,14 @@ def _copied_tracked_files() -> tuple[str, ...]:
 def _copied_files_excluded(rules: tuple[_Rule, ...]) -> list[str]:
     """Each tracked file the images COPY that ``rules`` exclude."""
     return [path for path in _copied_tracked_files() if _excluded(path, rules)]
+
+
+@pytest.mark.parametrize("dockerfile", [_DOCKERFILE, _SMOKE_DOCKERFILE])
+def test_no_per_dockerfile_ignore_file_replaces_the_root_one(dockerfile: Path) -> None:
+    """BuildKit reads ``<Dockerfile>.dockerignore`` beside a Dockerfile IN PLACE OF the root
+    .dockerignore, so one would silently void every rule the tests above check."""
+    beside = dockerfile.with_name(dockerfile.name + ".dockerignore")
+    assert not beside.exists(), f"{beside} replaces the root .dockerignore for that build"
 
 
 def test_dockerignore_excludes_no_tracked_file_the_images_copy() -> None:
