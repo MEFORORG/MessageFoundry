@@ -64,18 +64,18 @@ def route(msg):  # type: ignore[no-untyped-def]
 @handler("relay_results")
 def relay_results(msg):  # type: ignore[no-untyped-def]
     # 1) Collapse PID-3's identifier repetition list to the MR identifier the EHR expects.
-    #    repetitions() iterates the ~-list; a whole-field write replaces the whole list.
+    #    repetitions() iterates the ~-list; a whole-field write replaces the whole list. An empty
+    #    repetition reads as None, so the no-MR fallback is the first NON-empty one, and a PID-3 of
+    #    only empty repetitions is left as it arrived (BACKLOG #7168).
     identifiers = msg.repetitions("PID-3")
     if len(identifiers) > 1:
+        present = [(k, ident) for k, ident in enumerate(identifiers, start=1) if ident]
         mr = next(
-            (
-                ident
-                for k, ident in enumerate(identifiers, start=1)
-                if msg.field("PID-3.5", repetition=k) == "MR"
-            ),
-            identifiers[0],
+            (ident for k, ident in present if msg.field("PID-3.5", repetition=k) == "MR"),
+            present[0][1] if present else None,
         )
-        msg.set("PID-3", mr)
+        if mr is not None:
+            msg.set("PID-3", mr)
 
     # 2) Walk every OBX back to front (occurrence=), so deleting one never shifts an occurrence
     #    still to visit: drop each cancelled result and remap each kept test code in place. Editing
