@@ -282,17 +282,16 @@ _PREFLIGHT_EXIT_WAIT = 5.0
 async def _end_preflight_child(process: asyncio.subprocess.Process) -> None:
     """Kill the pre-flight child if it is still running, and reap it.
 
-    The wait is shielded, so a second cancellation arriving during the reap interrupts only this
-    await, not the wait itself. It is bounded, so a refused kill cannot hang the caller."""
+    The wait is bounded, so a refused kill cannot hang the caller."""
     if process.returncode is None:
         try:
             process.kill()
         except ProcessLookupError:
-            pass  # it exited between the check and the kill
+            logger.debug("config pre-flight: its child exited before the kill")
         except OSError as exc:  # a refusal, or a handle already gone
             logger.warning("config pre-flight: could not kill its child process (%s)", exc)
     try:
-        await asyncio.wait_for(asyncio.shield(process.wait()), timeout=_PREFLIGHT_EXIT_WAIT)
+        await asyncio.wait_for(process.wait(), timeout=_PREFLIGHT_EXIT_WAIT)
     except TimeoutError:
         logger.warning(
             "config pre-flight: its child process did not exit within %gs of being killed",
@@ -324,7 +323,8 @@ async def preflight_shard_config(config: str) -> str | None:
             f"config {config!r} did not finish loading under an engine shard's import path "
             f"within {PREFLIGHT_SECONDS:g}s; no engine shard was started"
         )
-    except BaseException:
+    except (asyncio.CancelledError, Exception):
+        # Not GeneratorExit: a coroutine closed with no running loop could not await the reap.
         # A cancelled supervise (a stop during start-up) would otherwise leave the child loading
         # the config on its own, unreaped, after the supervisor has gone (vault BACKLOG #6835).
         await _end_preflight_child(process)

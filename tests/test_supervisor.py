@@ -1598,18 +1598,18 @@ async def test_a_cancelled_preflight_kills_and_reaps_its_child(
     not leave that child running, or unreaped, behind it."""
     started: list[asyncio.subprocess.Process] = []
     real_exec = asyncio.create_subprocess_exec
+    # A child that would outlive the test by far if nothing ended it; `-c` ignores the trailing
+    # config argument the pre-flight appends.
+    sleeper = "import time; time.sleep(120)  # BACKLOG 6835 probe"
 
     async def _capture(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
         process = await real_exec(*args, **kwargs)
-        started.append(process)
+        if sleeper in args:  # only this test's child, never another task's subprocess
+            started.append(process)
         return process
 
-    # A child that would outlive the test by far if nothing ended it; `-c` ignores the trailing
-    # config argument the pre-flight appends.
     monkeypatch.setattr(
-        supervisor_mod,
-        "python_child_argv",
-        lambda _module: [sys.executable, "-c", "import time; time.sleep(120)"],
+        supervisor_mod, "python_child_argv", lambda _module: [sys.executable, "-c", sleeper]
     )
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _capture)
     task = asyncio.create_task(preflight_shard_config("unused-config"))
@@ -1621,6 +1621,9 @@ async def test_a_cancelled_preflight_kills_and_reaps_its_child(
         assert len(started) == 1
         assert started[0].returncode is not None  # killed AND reaped before the cancel propagated
     finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         for process in started:
             if process.returncode is None:
                 process.kill()
