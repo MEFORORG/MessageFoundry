@@ -114,7 +114,9 @@ def _wait_until(done: Callable[[], object], what: str) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _no_leftover_threads() -> Iterator[None]:
+def _no_leftover_threads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # The lapse and renewal warnings are hourly per process; each test starts with none logged.
+    monkeypatch.setattr(crypto_transit, "_logged_at", {})
     yield
     gc.collect()
     _wait_until(lambda: not _renewal_threads(), "a renewal thread outlived its test")
@@ -342,6 +344,68 @@ def test_vault_answering_no_further_renewal_ends_the_thread_for_good() -> None:
     assert _renewal_threads() == []
 
 
+def test_a_lease_shorter_than_the_last_warns_of_a_max_ttl_cap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A role, mount or default max TTL is not in lookup-self: Vault shows it by renewing for
+    less each time. Warned once, from Vault's answers rather than this process's clock."""
+    clock = _Clock()
+    fake = _FakeToken(_renewable(ttl=100), lease=100)
+    leases = iter([100, 60, 20])
+
+    def shrinking(token: str) -> dict[str, Any]:
+        fake.renewals.append((threading.get_ident(), token))
+        return {"auth": {"lease_duration": next(leases), "renewable": True}}
+
+    fake.renew_for = shrinking  # type: ignore[method-assign]
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    _renewal(fake, 100, clock)._run(_Stop(clock, rounds=3))
+    capped = [r.getMessage() for r in caplog.records if "max TTL caps it" in r.getMessage()]
+    assert len(capped) == 1 and "for 60 s, less than the 100 s before" in capped[0]
+
+
+def test_a_thread_that_cannot_start_gates_no_call(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A process out of threads: the build and every call still succeed, with a WARNING."""
+    fake = _FakeToken(_renewable(ttl=600))
+    _use(monkeypatch, fake)
+
+    def no_thread(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    cipher = build_transit_cipher(StoreSettings())
+    stored = cipher.encrypt("synthetic", aad=b"cell")
+    assert cipher.decrypt(stored, aad=b"cell") == "synthetic"
+    assert any("RuntimeError" in r.getMessage() for r in caplog.records)
+    monkeypatch.undo()
+
+
+def test_the_finalizer_signal_takes_no_lock() -> None:
+    """Collection can run the finalizer on the renewal thread while it holds the lock."""
+    clock = _Clock()
+    renewal = _renewal(_FakeToken(_renewable()), 100, clock)
+    with renewal._lock:
+        renewal.signal()  # would deadlock if it took the lock
+    assert renewal._stop.is_set()
+
+
+def test_a_lifetime_past_what_datetime_holds_does_not_refuse_the_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeToken(
+        _renewable(ttl=600, explicit_max_ttl=86400, issue_time="9999-12-31T23:00:00Z")
+    )
+    _use(monkeypatch, fake)
+    cipher = build_transit_cipher(StoreSettings())
+    cipher.close_connections()
+    huge = _FakeToken({"ttl": 10**12, "renewable": False})
+    _use(monkeypatch, huge)
+    build_transit_cipher(StoreSettings())  # read as unreported: a WARNING, never a refusal
+
+
 def test_two_ciphers_over_one_token_both_renew_it_harmlessly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -368,7 +432,31 @@ def test_the_transit_hop_needs_renew_self(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("MEFOR_STORE_TRANSIT_KEY", _KEY_NAME)
     needed = crypto_transit.transit_cipher_required_capabilities()
     assert needed["auth/token/renew-self"] == frozenset({"update"})
-    assert needed["auth/token/lookup-self"] == frozenset({"read"})
+    # Every hop's probe needs lookup-self; listed here it would read as an over-grant on a token
+    # the connector-secret hop shares.
+    assert "auth/token/lookup-self" not in needed
+
+
+def test_the_shipped_transit_grant_reads_clean_under_enforce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The required set as it ships, each path granted exactly: still clean, so adding renew-self
+    makes nothing new refuse or warn."""
+    monkeypatch.setenv("MEFOR_STORE_TRANSIT_KEY", _KEY_NAME)
+    needed = crypto_transit.transit_cipher_required_capabilities()
+    reading = VaultTokenReading(
+        looked_up=True,
+        policies=("mefor-store",),
+        ttl=3600,
+        renewable=True,
+        explicit_max_ttl=0,
+        required=needed,
+        capabilities={path: tuple(caps) for path, caps in needed.items()},
+    )
+    hop = vault_hop(_TRANSIT, reading)
+    assert hop.state is HopState.CLEAN, hop.detail
+    outcome = vault_preflight_outcome(hop, enforcing=True, over_grant_accepted=False)
+    assert outcome is PreflightOutcome.CLEAN
 
 
 _TRANSIT = VaultConsumer("vault.store", "transit", "store Transit cipher", "minimal")

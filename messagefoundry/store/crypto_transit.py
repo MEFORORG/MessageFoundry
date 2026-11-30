@@ -738,9 +738,21 @@ def _warn_now(*parts: object) -> None:
     _warn_quietly(lambda: parts, stacklevel=3)
 
 
+def _warn_hourly(kind: object, *parts: object) -> None:
+    """:func:`_warn_when_due` for a warning whose parts are already made: at most once per
+    :data:`_WARNING_LOG_INTERVAL_S` for each ``kind``, so a DR backup pass that builds a cipher
+    every time, or a renewal that keeps failing, does not repeat it at every turn."""
+    _warn_when_due(lambda: kind, lambda: parts)
+
+
+#: The longest lifetime, in seconds, read as one (about ten years). Anything longer is read as
+#: unreported, so no time arithmetic on a figure Vault sent can overflow and refuse the start.
+_SECONDS_MAX = 10 * 366 * 86400
+
+
 def _seconds(value: object) -> int | None:
     """A whole number of seconds Vault sent, or ``None`` for anything else."""
-    return value if type(value) is int and value >= 0 else None
+    return value if type(value) is int and 0 <= value <= _SECONDS_MAX else None
 
 
 def _vault_time(value: object) -> datetime | None:
@@ -789,28 +801,42 @@ def _read_token_lifetime(client: Any) -> _TokenLifetime | None:
         return None
 
 
+def _after(start: datetime | None, seconds: int, fallback: str) -> str:
+    """``start`` plus ``seconds`` as a log time, or ``fallback`` where there is no start or the
+    sum is past the last date ``datetime`` holds. Never isoformat in a log line: the redaction
+    filter reads one as a date of birth (:func:`~messagefoundry.redaction.log_timestamp`)."""
+    if start is None:
+        return fallback
+    try:
+        return log_timestamp(start + timedelta(seconds=seconds))
+    except OverflowError:
+        return fallback
+
+
 def _lapse_warning(lifetime: _TokenLifetime, now: datetime) -> tuple[object, ...] | None:
-    """The one WARNING a token that renewal cannot keep alive gets at start, or ``None``: a TTL
-    token that is not renewable, or a renewable one with an ``explicit_max_ttl`` cap. A token with
-    no TTL never lapses and gets none. Not a refusal, under any enforcement."""
+    """The WARNING a token that renewal cannot keep alive gets when the cipher is built, or
+    ``None``: a TTL token that is not renewable, or a renewable one with an ``explicit_max_ttl``
+    cap. A token with no TTL never lapses and gets none. Not a refusal, under any enforcement. A
+    cap that an auth role, a mount or Vault's own default puts on the token is not in lookup-self,
+    so the renewal thread warns of that one when Vault first renews the token for less."""
     if lifetime.ttl == 0:
         return None
     if not lifetime.renewable:
-        at = lifetime.expire_time or now + timedelta(seconds=lifetime.ttl)
+        in_ttl = f"{lifetime.ttl} s from now"
+        at = (
+            log_timestamp(lifetime.expire_time)
+            if lifetime.expire_time is not None
+            else _after(now, lifetime.ttl, in_ttl)
+        )
         return (
             "the store Vault token is not renewable, so it lapses at %s, and every Transit call "
             "fails from then on; restart the engine with a new token before then, or give it a "
             "renewable token",
-            # Never isoformat in a log line: the redaction filter reads one as a date of birth.
-            log_timestamp(at),
+            at,
         )
     if lifetime.explicit_max_ttl:
         cap = lifetime.explicit_max_ttl
-        when = (
-            log_timestamp(lifetime.issue_time + timedelta(seconds=cap))
-            if lifetime.issue_time is not None
-            else f"{cap} s after it was issued"
-        )
+        when = _after(lifetime.issue_time, cap, f"{cap} s after it was issued")
         return (
             "the store Vault token is renewed, but its explicit_max_ttl of %d s caps it, so it "
             "lapses at %s whatever renewal does, and every Transit call fails from then on; "
@@ -831,7 +857,7 @@ class _TokenRenewal:
     the token renews no further.
 
     It holds the client builder and never the cipher, so a cipher nothing else holds is still
-    collected, and the cipher's finalizer stops it. Its own client is built and closed on its own
+    collected, and the cipher's finalizer signals it (:meth:`signal`). Its own client is built and closed on its own
     thread, as every other thread's is (BACKLOG #5963)."""
 
     def __init__(
@@ -857,10 +883,27 @@ class _TokenRenewal:
             if self._finished or (self._thread is not None and self._thread.is_alive()):
                 return
             self._stop = stop = threading.Event()
-            self._thread = threading.Thread(
+            thread = threading.Thread(
                 target=self._run, args=(stop,), name=_RENEW_THREAD_NAME, daemon=True
             )
-            self._thread.start()
+            try:
+                thread.start()
+            except Exception as exc:  # noqa: BLE001 -- the renewal never gates a call; logged
+                # At least RuntimeError, when the process can start no more threads. The next
+                # start, at a later client build, tries again.
+                _warn_now(
+                    "could not start the store Vault token's renewal thread (%s); the token is "
+                    "not renewed until it starts",
+                    type(exc).__name__,
+                )
+                return
+            self._thread = thread
+
+    def signal(self) -> None:
+        """Set the thread's event, taking no lock and waiting for nothing. The cipher's finalizer
+        calls this: collection can run on any thread, the renewal thread among them while it holds
+        the lock, so a finalizer that took it could wait forever."""
+        self._stop.set()
 
     def stop(self, join_s: float = _RENEW_JOIN_S) -> None:
         """Set the thread's event, and wait up to ``join_s`` seconds for it to end."""
@@ -900,6 +943,7 @@ class _TokenRenewal:
     def _run(self, stop: threading.Event) -> None:
         client: Any = None
         failures = 0
+        last_lease: int | None = None
         delay = self._wait(failures)
         try:
             while not stop.wait(delay):
@@ -910,13 +954,32 @@ class _TokenRenewal:
                 except Exception as exc:  # noqa: BLE001 -- a failed renewal is a log line only
                     failures += 1
                     delay = self._wait(failures)
-                    _warn_now(
-                        "could not renew the store Vault token (%s); trying again in %.0f s",
-                        type(exc).__name__,
+                    name = type(exc).__name__
+                    # Hourly per type: a lapsed or revoked token fails every try for as long as
+                    # the cipher lives, and the Transit calls already fail loudly then.
+                    _warn_hourly(
+                        ("transit-token-renew-failed", name),
+                        "could not renew the store Vault token (%s); trying again in %.0f s, and "
+                        "this warning is repeated at most hourly",
+                        name,
                         delay,
                     )
                     continue
                 failures = 0
+                if last_lease is not None and lease < last_lease:
+                    # Vault's own answer, not this process's clock: a lease shorter than the last
+                    # one is a max TTL (an auth role's, a mount's or Vault's default) that
+                    # lookup-self does not report, and renewal cannot pass it.
+                    _warn_hourly(
+                        "transit-token-renew-capped",
+                        "Vault renewed the store Vault token for %d s, less than the %d s before, "
+                        "so a max TTL caps it and it lapses within %d s whatever renewal does; "
+                        "restart the engine with a new token before then",
+                        lease,
+                        last_lease,
+                        lease,
+                    )
+                last_lease = lease
                 with self._lock:
                     self._expires_at = self._clock() + lease
                 if lease == 0 or not renewable:
@@ -995,7 +1058,7 @@ class TransitCipher(_UnmarkedPolicy):
         self._renewal = renewal
         if renewal is not None:
             renewal.start()
-            weakref.finalize(self, renewal.stop, 0.0)
+            weakref.finalize(self, renewal.signal)
 
     @property
     def _client(self) -> Any:
@@ -1986,7 +2049,8 @@ def build_transit_cipher(
     renewal: _TokenRenewal | None = None
     if lifetime is not None:
         if (lapse := _lapse_warning(lifetime, datetime.now(UTC))) is not None:
-            _warn_now(*lapse)
+            # Hourly: a DR backup pass builds a cipher each time, and would repeat it each pass.
+            _warn_hourly("transit-token-lapse", *lapse)
         if lifetime.renewable and lifetime.ttl > 0:
             renewal = _TokenRenewal(build_client, lifetime.ttl)
     return TransitCipher(
@@ -2009,14 +2073,15 @@ def transit_cipher_required_capabilities() -> dict[str, frozenset[str]]:
     ``transit/hmac/<audit key>``, which is the data key when no audit key is set, and the audit
     walk's check (:meth:`TransitCipher.verify_audit_hmac`, BACKLOG #2720) and the row seal check
     (:meth:`TransitCipher.verify_seal_hmac`, ADR 0217) update ``transit/verify/<audit key>``. The
-    build reads the token's lifetime (``auth/token/lookup-self``, read) and the renewal thread
-    renews it (``auth/token/renew-self``, update; BACKLOG #5609). Raises
-    :class:`KeyProviderError` when the data-key name is not set or either name is malformed, as
-    the cipher itself does (:func:`_key_names`)."""
+    renewal thread updates ``auth/token/renew-self`` (BACKLOG #5609). The build also reads
+    ``auth/token/lookup-self``, which is left out here on purpose: every hop's own privilege probe
+    reads it too, so it is the grant ``privilege_check._SELF_READ_GRANT`` names for every hop, and
+    listing it for this hop alone would report it as an over-grant on a token another hop shares.
+    Raises :class:`KeyProviderError` when the data-key name is not set or either name is
+    malformed, as the cipher itself does (:func:`_key_names`)."""
     key_name, audit_key = _key_names()
     read, update = frozenset({"read"}), frozenset({"update"})
     return {
-        "auth/token/lookup-self": read,
         "auth/token/renew-self": update,
         f"{TRANSIT_MOUNT}/keys/{key_name}": read,
         f"{TRANSIT_MOUNT}/encrypt/{key_name}": update,

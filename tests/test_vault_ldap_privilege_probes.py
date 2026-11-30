@@ -573,7 +573,7 @@ class _RecordingToken:
         self._paths = transit.paths
 
     def lookup_self(self) -> dict[str, Any]:
-        self._paths.add("auth/token/lookup-self")
+        # Not recorded: the required set leaves lookup-self to the grant every hop's probe needs.
         return {"data": {"ttl": 0, "renewable": False}}  # no expiry: no renewal thread
 
     def renew_self(self) -> dict[str, Any]:
