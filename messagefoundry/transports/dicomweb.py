@@ -71,8 +71,8 @@ from messagefoundry.transports.base import (
     DeliveryResponse,
     DestinationConnector,
     NegativeAckError,
-    positive_seconds,
     register_destination,
+    request_timeout_seconds,
 )
 from messagefoundry.transports.bounded_read import (
     EgressReplyError,
@@ -758,8 +758,8 @@ class DicomWebDestination(DestinationConnector):
             # BACKLOG #1241: and the control-char screen alone is not enough for a value that becomes a
             # path SEGMENT — refuse at construction, where the operator sees it, not at the URL layer.
             _reject_non_uid(self.study_uid, "study_uid")
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        self.timeout: float = positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        self.timeout: float = request_timeout_seconds(
             s.get("timeout_seconds", 30.0), knob="timeout_seconds", transport="DICOMweb destination"
         )
         self.encoding: str = s.get("encoding", "utf-8")

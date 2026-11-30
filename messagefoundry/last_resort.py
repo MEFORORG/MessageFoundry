@@ -27,6 +27,7 @@ from messagefoundry.redaction import safe_exc
 if TYPE_CHECKING:  # annotations only -- see the runtime note on install_loop_exception_handler
     import asyncio
     from collections.abc import Coroutine
+    from concurrent.futures import ThreadPoolExecutor
 
 _log = logging.getLogger("messagefoundry.last_resort")
 
@@ -69,8 +70,14 @@ def install_loop_exception_handler(loop: asyncio.AbstractEventLoop | None = None
     (loop or asyncio.get_running_loop()).set_exception_handler(_handle_loop_exception)
 
 
-def run_guarded[T](coro: Coroutine[Any, Any, T]) -> T:
+def run_guarded[T](
+    coro: Coroutine[Any, Any, T], *, default_executor: ThreadPoolExecutor | None = None
+) -> T:
     """``asyncio.run(coro)``, with :func:`_handle_loop_exception` installed on the loop it creates.
+
+    ``default_executor``, when given, becomes that loop's default executor before it runs anything,
+    so ``asyncio.run``'s closing wait for it is whatever its ``shutdown`` waits: ``supervise`` passes
+    one that bounds the wait (BACKLOG #5894).
 
     Use this for EVERY event loop the engine starts, except the one uvicorn owns (BACKLOG #1789).
     That loop gets the handler from the API lifespan. Any other loop would otherwise report a task
@@ -90,6 +97,8 @@ def run_guarded[T](coro: Coroutine[Any, Any, T]) -> T:
     def _loop_with_handler() -> asyncio.AbstractEventLoop:
         loop = asyncio.new_event_loop()
         install_loop_exception_handler(loop)
+        if default_executor is not None:
+            loop.set_default_executor(default_executor)
         return loop
 
     return asyncio.run(coro, loop_factory=_loop_with_handler)
