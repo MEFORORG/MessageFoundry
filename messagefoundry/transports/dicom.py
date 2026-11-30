@@ -868,6 +868,55 @@ def _drop_library_text_from_chain(exc: BaseException) -> None:
     exc.__cause__ = None if link is None else _library_cause_class(_type_name(link))()
 
 
+class DicomLibraryError(Exception):
+    """Stands in for an exception pydicom or pynetdicom raised on the SCU's path that no arm
+    classified, holding only :func:`_safe_library_exc`'s text and no chain.
+
+    It is not a :class:`DeliveryError`, so the runner treats the failure as an internal error, as
+    it treated the library's own exception: only what is written changes. Without it, the library's
+    text would reach the store's ``last_error``, the worker's fault log and Test Connection's result
+    detail, where ``redact()`` does not recognise a refused UID."""
+
+
+class DicomLibraryTimeout(DicomLibraryError, TimeoutError):
+    """A :class:`DicomLibraryError` for a library ``TimeoutError``, so a caller's arm for a timeout,
+    such as Test Connection's, still takes it."""
+
+
+def _call_screened[T](call: Callable[[], T]) -> T:
+    """``call()``, the SCU's one boundary for a library failure. A :class:`DeliveryError` leaves with
+    its chain replaced by :func:`_drop_library_text_from_chain`; any other ``Exception`` leaves as a
+    :class:`DicomLibraryError`. :func:`_load_scu_library` runs first, outside it, so a deploy error
+    keeps its own text; an engine fault inside the call is written as the library's are, with its
+    message withheld.
+
+    The exception is screened and the stand-in raised only after the except arm has ended. An
+    exception raised inside the arm, by the screen or by the raise, takes the library's exception as
+    its ``__context__``, and a traceback prints that link's text whatever ``from None`` says."""
+    _load_scu_library()
+    try:
+        return call()
+    except DeliveryError as exc:
+        _drop_library_text_from_chain(exc)
+        raise
+    except Exception as exc:  # noqa: BLE001 - a library failure no arm classified; screened below
+        failure = exc
+    text = _safe_library_exc(failure)
+    # By its type: isinstance can read the exception's __class__, which runs its class's code.
+    stand_in = DicomLibraryTimeout if issubclass(type(failure), TimeoutError) else DicomLibraryError
+    del failure  # this frame stays on the stand-in's traceback
+    raise stand_in(text)
+
+
+def _load_scu_library() -> None:
+    """Import what the SCU calls, ahead of :func:`_call_screened`'s screen, so a missing ``[dicom]``
+    extra, or a pydicom without the readers the deflate guard replays, stays a deploy error with its
+    own text rather than one the screen withholds."""
+    load_dcmread()
+    load_header_readers()
+    import pynetdicom.sop_class  # noqa: F401
+
+
 _TRACEBACK_OF: Any = BaseException.__dict__["__traceback__"]
 
 
@@ -3093,13 +3142,13 @@ class DicomScuDestination(DestinationConnector):
         """Blocking: :meth:`_store_object`, then drop the object's unanswered count on any permanent
         refusal. The runner dead-letters that row, or holds it on a lane-stopping fault, so a count
         left behind would only shorten a later send of it (vault BACKLOG #4908). The final
-        ``unanswered-over-ceiling`` refusal has already dropped its own."""
+        ``unanswered-over-ceiling`` refusal has already dropped its own. The send's library failures
+        leave through :func:`_call_screened`."""
         try:
-            self._store_object(object_bytes)
-        except DeliveryError as exc:
-            if isinstance(exc, NegativeAckError) and exc.permanent:
+            _call_screened(lambda: self._store_object(object_bytes))
+        except NegativeAckError as exc:
+            if exc.permanent:
                 self._forget_object(object_bytes)
-            _drop_library_text_from_chain(exc)
             raise
 
     def _store_object(self, object_bytes: bytes) -> None:
@@ -3235,10 +3284,10 @@ class DicomScuDestination(DestinationConnector):
         self._classify(status_ds, sop_class=logged_class, sop_instance=sop_instance)
 
     def _release(self, assoc: Any) -> None:
-        """Release ``assoc``. A raise here would replace the delivery error in flight, and
-        :meth:`_c_store` scrubs only a delivery error's chain, so the library's text would reach the
-        runner. So it is logged, screened, and never raised. The peer's status has already decided
-        the delivery: a store it confirmed stays delivered, since a retry would store it again.
+        """Release ``assoc``. A raise here would replace the outcome in flight, a delivery error or
+        the peer's status, with an internal error. So it is logged, screened, and never raised. The
+        peer's status has already decided the delivery: a store it confirmed stays delivered, since a
+        retry would store it again.
 
         A release that raises has left pynetdicom's reactor paused, so the association's thread,
         its socket and the peer's slot for it would stay up. So it is aborted, and an abort that
@@ -3370,7 +3419,8 @@ class DicomScuDestination(DestinationConnector):
     async def test_connection(self) -> None:
         # C-ECHO is DICOM's connectivity ping (the probe_tcp_reachable analog for DIMSE). Blocking — run
         # it off the loop so the API's "Test Connection" never stalls the event loop.
-        await asyncio.to_thread(self._c_echo)
+        # A library failure leaves through the screen, whose text is what the result detail carries.
+        await asyncio.to_thread(_call_screened, self._c_echo)
 
     def _c_echo(self) -> None:
         from pynetdicom.sop_class import (  # type: ignore[attr-defined]

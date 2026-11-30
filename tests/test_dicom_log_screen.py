@@ -811,37 +811,47 @@ def _raiser(exc: BaseException) -> Callable[..., Any]:
     return fail
 
 
+async def _runner_holding_one_row(store: Any, scu: Any) -> tuple[Any, Any]:
+    """A runner with ``scu`` as its outbound ``OB_SCU``, and the claimed row of one object queued
+    for it in ``store``."""
+    from messagefoundry.config.models import RetryPolicy
+    from messagefoundry.config.settings import EgressSettings
+    from messagefoundry.config.wiring import Registry
+    from messagefoundry.pipeline.wiring_runner import RegistryRunner
+    from tests._dicom_sample import make_sr_part10
+    from tests.test_dicom_scu import _carry
+
+    payload = _carry(make_sr_part10())
+    await store.enqueue_message(
+        channel_id="IB", raw=payload, deliveries=[("OB_SCU", payload)], now=100.0
+    )
+    item = await store.claim_next_fifo("OB_SCU")
+    assert item is not None
+    runner = RegistryRunner(Registry(), store, egress=EgressSettings(deny_by_default=False))
+    runner._destinations["OB_SCU"] = scu
+    runner._retry["OB_SCU"] = RetryPolicy()
+    runner._simulate["OB_SCU"] = False
+    return runner, item
+
+
 async def _worker_fault_text(
     fault: Exception, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, status: int = 0x0000
 ) -> str:
     """One object sent through the real delivery arm with every write of its failure to the store
     raising ``fault``, and what the worker's fault log then writes through the engine's
     ``RedactionFilter``. The caller patches the library failure; this undoes it."""
-    from messagefoundry.config.models import RetryPolicy
-    from messagefoundry.config.settings import EgressSettings
-    from messagefoundry.config.wiring import Registry
     from messagefoundry.logging_setup import RedactionFilter
-    from messagefoundry.pipeline.wiring_runner import RegistryRunner, _WorkerFaultLog
+    from messagefoundry.pipeline.wiring_runner import _WorkerFaultLog
     from messagefoundry.store import MessageStore
-    from tests._dicom_sample import make_sr_part10
-    from tests.test_dicom_scu import _carry, _scu, _storage_scp
+    from tests.test_dicom_scu import _scu, _storage_scp
 
     async def locked(*args: Any, **kwargs: Any) -> Any:
         raise fault
 
     store = await MessageStore.open(tmp_path / "chain.db")
     try:
-        payload = _carry(make_sr_part10())
-        await store.enqueue_message(
-            channel_id="IB", raw=payload, deliveries=[("OB_SCU", payload)], now=100.0
-        )
-        item = await store.claim_next_fifo("OB_SCU")
-        assert item is not None
         with _storage_scp(status=status) as port:
-            runner = RegistryRunner(Registry(), store, egress=EgressSettings(deny_by_default=False))
-            runner._destinations["OB_SCU"] = _scu(port)
-            runner._retry["OB_SCU"] = RetryPolicy()
-            runner._simulate["OB_SCU"] = False
+            runner, item = await _runner_holding_one_row(store, _scu(port))
             monkeypatch.setattr(store, "mark_failed", locked)
             monkeypatch.setattr(store, "dead_letter_now", locked)
             with pytest.raises(type(fault)) as raised:
@@ -1504,3 +1514,129 @@ async def test_a_library_class_that_cannot_be_rebuilt_still_fails_as_a_delivery_
     with _storage_scp() as port, pytest.raises(DeliveryError) as raised:
         await _scu(port).send(_carry(make_sr_part10()))
     assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+def _associate_that_raises(monkeypatch: pytest.MonkeyPatch, exc: BaseException) -> None:
+    """The association step raises ``exc``, which no arm of the SCU classifies."""
+    from pynetdicom import AE
+
+    monkeypatch.setattr(AE, "associate", _raiser(exc))
+
+
+@pytest.mark.parametrize(
+    "policy", ["CONTINUE", "STOP"], ids=["continue-dead-letters", "stop-holds-the-lane"]
+)
+async def test_an_unclassified_library_error_puts_no_library_text_in_last_error(
+    policy: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # vault BACKLOG #6637 item 22, path 1: through the real delivery arm and the real store.
+    from messagefoundry.config.models import InternalErrorPolicy
+    from messagefoundry.store import MessageStore
+    from tests.test_dicom_scu import _scu
+
+    _associate_that_raises(monkeypatch, RuntimeError(_REFUSAL))
+    store = await MessageStore.open(tmp_path / "unclassified.db")
+    try:
+        # Port 1 is never dialled: the association step raises.
+        runner, item = await _runner_holding_one_row(store, _scu(1))
+        runner._internal_error["OB_SCU"] = InternalErrorPolicy[policy]
+        await runner._process_delivery_item("OB_SCU", item)
+        rows = await store.outbox_for(item.message_id)
+    finally:
+        await store.close()
+    last_error = rows[0]["last_error"]
+    assert "internal error" in last_error and "RuntimeError" in last_error  # CONTROL
+    assert _UID not in last_error, last_error
+
+
+async def test_an_unclassified_library_error_logs_no_library_text_on_a_store_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Item 22, path 2: a store fault that is not a driver's follows, so the worker's fault log
+    # prints the whole chain of the SCU's own exception.
+    _associate_that_raises(monkeypatch, RuntimeError(_REFUSAL))
+    written = await _worker_fault_text(
+        StoreAcquireTimeout("sqlite: store pool acquire timed out after 5s"), tmp_path, monkeypatch
+    )
+    assert _UID not in written, written
+    assert "StoreAcquireTimeout" in written and "DicomLibraryError" in written  # CONTROL
+    assert "RuntimeError" in written  # the library class is still named
+
+
+@pytest.mark.parametrize("step", ["associate", "send_c_echo"])
+async def test_test_connection_carries_no_library_text(
+    step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Item 22, path 3: what api/app.py puts in the result detail is safe_exc() of this.
+    from pynetdicom import AE
+    from pynetdicom.association import Association
+
+    from messagefoundry.redaction import safe_exc
+    from messagefoundry.transports.base import DeliveryError
+    from tests.test_dicom_scu import _scu, _storage_scp
+
+    owner: Any = AE if step == "associate" else Association
+    monkeypatch.setattr(owner, step, _raiser(RuntimeError(_REFUSAL)))
+    with _storage_scp() as port, pytest.raises(Exception) as raised:
+        await _scu(port).test_connection()
+    assert _UID not in safe_exc(raised.value)
+    assert "RuntimeError" in safe_exc(raised.value)  # CONTROL: the class is named
+    assert isinstance(raised.value, dicom_module.DicomLibraryError)
+    assert not isinstance(raised.value, DeliveryError)  # still an internal error, as before
+    # Raised outside the handler: no chain holds the library's exception, implicitly or not.
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize("library", [RuntimeError, TimeoutError])
+@pytest.mark.parametrize("entry", ["send", "test_connection"])
+async def test_an_unclassified_library_error_leaves_with_no_chain(
+    entry: str, library: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests._dicom_sample import make_sr_part10
+    from tests.test_dicom_scu import _carry, _scu
+
+    _associate_that_raises(monkeypatch, library(_REFUSAL))
+    scu = _scu(1)
+    with pytest.raises(dicom_module.DicomLibraryError) as raised:
+        if entry == "send":
+            await scu.send(_carry(make_sr_part10()))
+        else:
+            await scu.test_connection()
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    # A library timeout is still a TimeoutError, so Test Connection's own arm for one takes it.
+    assert isinstance(raised.value, TimeoutError) is (library is TimeoutError)
+    rendered = "".join(traceback.format_exception(raised.value))
+    assert library.__name__ in rendered  # CONTROL
+    assert _UID not in rendered, rendered
+
+
+async def test_a_deploy_error_before_the_screen_keeps_its_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The CONTROL for the screen's start: a pydicom without the readers the deflate guard replays
+    # is a deploy error, raised before any library call, so it is not rewrapped.
+    from tests._dicom_sample import make_sr_part10
+    from tests.test_dicom_scu import _carry, _scu
+
+    refusal = RuntimeError("the installed pydicom has no read_preamble")
+    monkeypatch.setattr(dicom_module, "load_header_readers", _raiser(refusal))
+    with pytest.raises(RuntimeError) as raised:
+        await _scu(1).send(_carry(make_sr_part10()))
+    assert raised.value is refusal
+
+
+async def test_a_classified_delivery_error_is_not_rewrapped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The CONTROL for the wrap: a refusal the SCU classifies keeps its own type and text.
+    from pynetdicom.association import Association
+
+    from messagefoundry.transports.base import DeliveryError
+    from tests._dicom_sample import make_sr_part10
+    from tests.test_dicom_scu import _carry, _scu, _storage_scp
+
+    monkeypatch.setattr(Association, "send_c_store", _raiser(RuntimeError(_REFUSAL)))
+    with _storage_scp() as port, pytest.raises(DeliveryError) as raised:
+        await _scu(port).send(_carry(make_sr_part10()))
+    assert type(raised.value) is DeliveryError and "failed:" in str(raised.value)
