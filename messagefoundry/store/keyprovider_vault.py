@@ -303,8 +303,12 @@ def _build_client(
     return client
 
 
-def _client_build_refusal(exc: BaseException) -> str:
+def _client_build_refusal(
+    exc: BaseException, *, cell: str = f"[store].key_provider={_EXTRA!r}"
+) -> str:
     """How :meth:`VaultKeyProvider.active_key` words a client build that failed (BACKLOG #3471).
+    ``cell`` names the setting the refusal is about; ``crypto_transit.build_transit_cipher`` passes
+    its own (BACKLOG #4881).
 
     A hop refusal keeps its text only when it is the hop's marked one, as the mount's handler keeps
     it. Any other ``ValueError`` keeps its text through ``codec_safe_str``, subclasses too: the
@@ -318,7 +322,7 @@ def _client_build_refusal(exc: BaseException) -> str:
         text = codec_safe_str(exc)
     else:
         text = safe_exc(exc)
-    return f"[store].key_provider={_EXTRA!r}: the Vault client could not be built: {text}"
+    return f"{cell}: the Vault client could not be built: {text}"
 
 
 def vault_failure_text(exc: BaseException) -> str:
