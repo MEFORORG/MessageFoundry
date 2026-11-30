@@ -90,7 +90,9 @@
 .PARAMETER DataDir
     A data directory for this run alone. It must not exist yet: the script creates it, refuses to
     run when it is already there, and leaves it behind afterwards so its logs can be read. Delete it
-    yourself before the next run with the same path.
+    yourself before the next run with the same path. The installer also makes a "<DataDir>-secrets"
+    folder beside it, names it to the service as MEFOR_SECRETS_DIRECTORY, and this run keeps that
+    name in the service's environment (BACKLOG #8198 item 12).
 
 .PARAMETER ServiceName
     The service this run registers and removes. No service of that name may be registered when the
@@ -459,6 +461,25 @@ function Get-PreexistingRefusal {
     }
     if ($problems.Count -eq 0) { return "" }
     return ("measure-store-access.ps1 refuses to run and changed nothing: " + ($problems -join "; ") + ".")
+}
+
+function Join-ServiceEnvironment {
+    <#
+      The service's NSSM environment list $Existing with every NAME=value entry of $Set laid over it
+      (BACKLOG #8198 item 12). An existing entry whose name $Set also sets is dropped; every other
+      entry is kept, in order, so what the installer named (at least MEFOR_SECRETS_DIRECTORY and
+      MEFOR_CUSTODY_DIRECTORY) survives. Windows variable names ignore case, so the match does too.
+    #>
+    param([AllowNull()][string[]]$Existing, [Parameter(Mandatory)][string[]]$Set)
+    $names = @($Set | ForEach-Object {
+            if ($_.IndexOf('=') -lt 1) { throw "'$_' is not a NAME=value environment entry" }
+            $_.Substring(0, $_.IndexOf('=') + 1)
+        })
+    $kept = @($Existing | Where-Object {
+            $entry = $_
+            $entry -and -not @($names | Where-Object { $entry.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count
+        })
+    return [string[]](@($kept) + @($Set))
 }
 
 function Show-LogTail {
@@ -1006,25 +1027,49 @@ try {
     # fine. The CA+CRL goes in the data directory, whose inherited ACL lets the service account read it.
     $syslogCa = (& python (Join-Path $PSScriptRoot "..\ci\make_syslog_ca_crl.py") (Join-Path $DataDir "syslog-ca")).Trim()
     if (-not (Test-Path -LiteralPath $syslogCa)) { throw "make_syslog_ca_crl.py produced no CA+CRL bundle" }
-    $global:LASTEXITCODE = $null
-    & $Nssm set $ServiceName AppEnvironmentExtra `
-        "MEFOR_STORE_ENCRYPTION_KEY_FILE=$StoreKeyFile" `
-        "MEFOR_ALERTS_EMAIL_SMTP_HOST=127.0.0.1" `
-        "MEFOR_ALERTS_EMAIL_SMTP_PORT=2525" `
-        "MEFOR_ALERTS_EMAIL_FROM=mefor-w0@example.invalid" `
-        "MEFOR_ALERTS_EMAIL_TO=mefor-w0@example.invalid" `
-        "MEFOR_SECURITY_DELETE_MESSAGE_BODIES_AFTER_DAYS=30" `
-        "MEFOR_RETENTION_DEAD_LETTER_DAYS=30" `
-        "MEFOR_RETENTION_SEARCH_PRESET_DAYS=30" `
-        "MEFOR_SECURITY_ALLOW_KEEPING_TRANSFORM_STATE_INDEFINITELY=true" `
-        "MEFOR_LOGGING_FORWARD_HOST=siem.invalid" `
-        "MEFOR_EGRESS_ALLOWED_SYSLOG=siem.invalid" `
-        "MEFOR_LOGGING_FORWARD_PROTOCOL=tls" `
-        "MEFOR_LOGGING_FORWARD_TLS_CA_FILE=$syslogCa" `
-        "MEFOR_LOGGING_FORWARD_TLS_CRL_FILE=$syslogCa" `
-        "MEFOR_SECURITY_BLOCK_UNLISTED_OUTBOUND=true" `
-        "MEFOR_SECURITY_REQUIRE_MFA=false" | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "nssm set AppEnvironmentExtra failed (exit $LASTEXITCODE)" }
+    # BACKLOG #8198 item 12: laid over the list the installer wrote, never in place of it. `nssm set
+    # AppEnvironmentExtra` replaces the whole list, which dropped the MEFOR_SECRETS_DIRECTORY and
+    # MEFOR_CUSTODY_DIRECTORY the installer named, so the engine here started without the secrets
+    # directory a deploying site's service would read. The merged list goes straight to the registry
+    # value NSSM reads, as the installer writes it, and is read back.
+    $armEnvironment = @(
+        "MEFOR_STORE_ENCRYPTION_KEY_FILE=$StoreKeyFile",
+        "MEFOR_ALERTS_EMAIL_SMTP_HOST=127.0.0.1",
+        "MEFOR_ALERTS_EMAIL_SMTP_PORT=2525",
+        "MEFOR_ALERTS_EMAIL_FROM=mefor-w0@example.invalid",
+        "MEFOR_ALERTS_EMAIL_TO=mefor-w0@example.invalid",
+        "MEFOR_SECURITY_DELETE_MESSAGE_BODIES_AFTER_DAYS=30",
+        "MEFOR_RETENTION_DEAD_LETTER_DAYS=30",
+        "MEFOR_RETENTION_SEARCH_PRESET_DAYS=30",
+        "MEFOR_SECURITY_ALLOW_KEEPING_TRANSFORM_STATE_INDEFINITELY=true",
+        "MEFOR_LOGGING_FORWARD_HOST=siem.invalid",
+        "MEFOR_EGRESS_ALLOWED_SYSLOG=siem.invalid",
+        "MEFOR_LOGGING_FORWARD_PROTOCOL=tls",
+        "MEFOR_LOGGING_FORWARD_TLS_CA_FILE=$syslogCa",
+        "MEFOR_LOGGING_FORWARD_TLS_CRL_FILE=$syslogCa",
+        "MEFOR_SECURITY_BLOCK_UNLISTED_OUTBOUND=true",
+        "MEFOR_SECURITY_REQUIRE_MFA=false"
+    )
+    $parametersKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName\Parameters"
+    $installed = (Get-Item -LiteralPath $parametersKey -ErrorAction Stop).GetValue('AppEnvironmentExtra', $null)
+    $merged = Join-ServiceEnvironment -Existing $installed -Set $armEnvironment
+    Set-ItemProperty -LiteralPath $parametersKey -Name 'AppEnvironmentExtra' -Value $merged -Type MultiString -ErrorAction Stop
+    $stored = @((Get-Item -LiteralPath $parametersKey -ErrorAction Stop).GetValue('AppEnvironmentExtra', $null))
+    $missing = @($merged | Where-Object { $stored -cnotcontains $_ })
+    if ($missing.Count -gt 0) {
+        throw "the service's environment does not hold $($missing.Count) of the entries written to it, the first named '$(($missing[0] -split '=', 2)[0])'"
+    }
+    # The engine must start with the secrets directory the installer made, as the service smoke's
+    # does (ci.yml), so the arm measures the environment a deploying site's service would run in.
+    $secretsEntry = @($stored | Where-Object { $_ -like "MEFOR_SECRETS_DIRECTORY=*" })
+    if ($secretsEntry.Count -ne 1) {
+        throw "the service's environment names $($secretsEntry.Count) secrets directories, not the one the installer made"
+    }
+    $secretsDir = $secretsEntry[0].Substring("MEFOR_SECRETS_DIRECTORY=".Length)
+    if (-not (Test-Path -LiteralPath $secretsDir -PathType Container)) {
+        throw "the secrets directory '$secretsDir' the installer named to the service is not there"
+    }
+    Add-Reading "the service's environment keeps the installer's MEFOR_SECRETS_DIRECTORY '$secretsDir'"
 
     # ADR 0197 Amendment A: under [security].require_mfa, provision-admin enrols an authenticator app
     # at an interactive console, which this unattended smoke does not have, and the product offers no

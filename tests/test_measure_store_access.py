@@ -8,6 +8,10 @@ script's AST (as ``tests/test_measure_store_access_gate_refusal.py`` does) and c
 its host, ``pwsh`` or ``powershell``, and skips where that host is missing or the case needs Windows.
 The source-text cases need neither.
 
+BACKLOG #8198 item 12: the arm set the service's environment with ``nssm set ... AppEnvironmentExtra``,
+which replaces the whole list, so the engine it measured would have started without the
+``MEFOR_SECRETS_DIRECTORY`` the installer named. Its entries are now laid over the installer's list.
+
 BACKLOG #7216: on a host that already had a service named ``-ServiceName`` or an existing
 ``-DataDir``, the script would have deleted ``-DataDir`` first and uninstalled that service at the
 end. It now refuses before it creates, changes or deletes anything, and its cleanup uninstalls only
@@ -157,3 +161,62 @@ def test_the_cleanup_uninstalls_only_a_service_this_run_registered() -> None:
     assert re.match(r"if \(\$UninstallAtEnd -and ", finally_block[guard:]), finally_block[
         guard:uninstall
     ]
+
+
+# --- BACKLOG #8198 item 12 -----------------------------------------------------------------------
+
+
+def _join(host: str, tmp_path: Path, existing: list[str] | None, entries: list[str]) -> object:
+    # [string[]] of ConvertFrom-Json's output, since Windows PowerShell 5.1 emits a JSON array as ONE
+    # object, which @() would wrap as a single element.
+    existing_ps = (
+        "$null"
+        if existing is None
+        else f"([string[]](ConvertFrom-Json -InputObject {_psq(json.dumps(existing))}))"
+    )
+    script = _lift(["Join-ServiceEnvironment"]) + (
+        f"""
+$set = [string[]](ConvertFrom-Json -InputObject {_psq(json.dumps(entries))})
+try {{ $r = @(Join-ServiceEnvironment -Existing {existing_ps} -Set $set); $out = @{{ list = $r }} }}
+catch {{ $out = @{{ error = "$($_.Exception.Message)" }} }}
+ConvertTo-Json -Compress -InputObject $out
+"""
+    )
+    return _run(host, tmp_path, script)
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_installers_entries_survive_the_arms_environment(tmp_path: Path, host: str) -> None:
+    installed = [
+        r"MEFOR_SECRETS_DIRECTORY=C:\ProgramData\MessageFoundry-w0-secrets",
+        r"MEFOR_CUSTODY_DIRECTORY=C:\ProgramData\MessageFoundry-w0-custody",
+        "mefor_security_require_mfa=true",
+    ]
+    arm = [
+        r"MEFOR_STORE_ENCRYPTION_KEY_FILE=C:\d\store.key.dpapi",
+        "MEFOR_SECURITY_REQUIRE_MFA=false",
+    ]
+    got = _join(host, tmp_path, installed, arm)
+    assert got == {"list": [installed[0], installed[1], *arm]}, got
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_an_empty_installed_list_takes_the_arms_entries(tmp_path: Path, host: str) -> None:
+    assert _join(host, tmp_path, None, ["A=1", "B=2"]) == {"list": ["A=1", "B=2"]}
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_an_entry_with_no_name_is_refused_rather_than_clearing_the_list(
+    tmp_path: Path, host: str
+) -> None:
+    got = _join(host, tmp_path, ["MEFOR_SECRETS_DIRECTORY=C:\\s"], ["=x"])
+    assert isinstance(got, dict)
+    assert "is not a NAME=value environment entry" in str(got.get("error"))
+
+
+def test_the_arm_no_longer_replaces_the_service_environment_wholesale() -> None:
+    src = _source()
+    assert not re.search(r"\$Nssm\s+set\s+\$ServiceName\s+AppEnvironmentExtra", src)
+    assert "Join-ServiceEnvironment -Existing $installed -Set $armEnvironment" in src
+    # The secrets directory the installer named must be there to start the engine with.
+    assert 'Where-Object { $_ -like "MEFOR_SECRETS_DIRECTORY=*" }' in src
