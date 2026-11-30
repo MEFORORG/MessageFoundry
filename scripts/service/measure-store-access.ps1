@@ -756,6 +756,23 @@ function Invoke-ChildProcess {
     return $result
 }
 
+function ConvertTo-ArgvString {
+    <#
+      One command line that the Windows argv rules (CommandLineToArgvW and the C runtime, which
+      Python and .NET's own parser follow) split back into exactly $Values (BACKLOG #6185). Each
+      value is quoted, each quote in it is escaped, and a run of backslashes is doubled where a quote
+      follows it, the closing quote included. Wrapping each value in quotes and nothing more let a
+      quote, or a trailing backslash such as a folder's 'C:\data\', merge one value with the next.
+    #>
+    param([string[]]$Values)
+    $parts = foreach ($v in $Values) {
+        $escaped = [regex]::Replace("$v", '(\\*)"', { param($m) ($m.Groups[1].Value * 2) + '\"' })
+        $escaped = [regex]::Replace($escaped, '(\\+)$', { param($m) $m.Groups[1].Value * 2 })
+        '"' + $escaped + '"'
+    }
+    return (@($parts) -join " ")
+}
+
 function Invoke-OperatorCli {
     <#
       Run the Python probe as THIS identity, through Invoke-ChildProcess. Secrets reach the child
@@ -764,8 +781,8 @@ function Invoke-OperatorCli {
     param([string[]]$Arguments, [hashtable]$Secrets)
     foreach ($k in $Secrets.Keys) { Set-Item -Path "Env:$k" -Value $Secrets[$k] }
     try {
-        $quoted = @("`"$Probe`"") + ($Arguments | ForEach-Object { "`"$_`"" })
-        $c = Invoke-ChildProcess -FilePath $Python -Arguments ($quoted -join " ") -WorkingDirectory $RepoRoot
+        $argv = ConvertTo-ArgvString (@($Probe) + @($Arguments))
+        $c = Invoke-ChildProcess -FilePath $Python -Arguments $argv -WorkingDirectory $RepoRoot
     } finally {
         foreach ($k in $Secrets.Keys) { Remove-Item -Path "Env:$k" -ErrorAction SilentlyContinue }
     }
@@ -1094,8 +1111,8 @@ try {
     $StoreKeyFile = Join-Path $DataDir "store.key.dpapi"
     $env:MEFOR_STORE_ENCRYPTION_KEY = $StoreKey
     try {
-        $protect = (Invoke-ChildProcess -FilePath $AppExeFile `
-            -Arguments "protect-key --out `"$StoreKeyFile`" --grant-account `"$ServiceIdentity`"")
+        $protect = (Invoke-ChildProcess -FilePath $AppExeFile -Arguments (ConvertTo-ArgvString @(
+            "protect-key", "--out", $StoreKeyFile, "--grant-account", $ServiceIdentity)))
     } finally {
         Remove-Item Env:MEFOR_STORE_ENCRYPTION_KEY -ErrorAction SilentlyContinue
     }

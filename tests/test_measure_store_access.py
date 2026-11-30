@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -284,3 +285,75 @@ $res | ConvertTo-Json -Compress
     assert res["sets"] == 1, res
     assert res["names"] == 1, "the nssm set no longer names MEFOR_SECRETS_DIRECTORY"
     assert res["reads"] == 1 and res["read_first"] is True, res
+
+
+# --- BACKLOG #6185: one value per argument ----------------------------------------------------
+
+
+#: Values a naive "$_" quote would merge or split: a quote, a trailing backslash (a folder such as
+#: 'C:\data\'), backslashes before a quote, a UNC prefix, a space, and an empty value.
+_ARGV_VALUES = [
+    "plain",
+    "has space",
+    'has"quote',
+    "C:\\data\\",
+    'x\\"y',
+    "\\\\server\\share\\",
+    "",
+    "last",
+]
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_each_value_reaches_the_child_as_one_argument(host: str, tmp_path: Path) -> None:
+    echo = tmp_path / "echo_argv.py"
+    echo.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="ascii")
+    values = ", ".join(_psq(v) for v in _ARGV_VALUES)
+    script = (
+        _lift(["ConvertTo-ArgvString", "Invoke-ChildProcess"])
+        + f"""
+$py = {_psq(sys.executable)}
+$vals = @({values})
+$fixed = Invoke-ChildProcess -FilePath $py -Arguments (ConvertTo-ArgvString (@({_psq(str(echo))}) + $vals))
+# The control: the quoting this row replaced, on the same values.
+$naive = (@({_psq(str(echo))}) + $vals | ForEach-Object {{ "`"$_`"" }}) -join " "
+$old = Invoke-ChildProcess -FilePath $py -Arguments $naive
+[ordered]@{{ fixed = $fixed.Out.Trim(); fixed_code = $fixed.Code; old = $old.Out.Trim() }} | ConvertTo-Json -Compress
+"""
+    )
+    res = _run(host, tmp_path, script)
+    assert res["fixed_code"] == 0, res
+    assert json.loads(res["fixed"]) == _ARGV_VALUES
+    # The control shows the values are ones the old quoting got wrong.
+    assert json.loads(res["old"]) != _ARGV_VALUES, res["old"]
+
+
+@pytest.mark.parametrize("host", ["pwsh"])
+def test_no_child_command_line_is_quoted_by_hand(host: str, tmp_path: Path) -> None:
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({_psq(str(_SCRIPT))}, [ref]$null, [ref]$null)
+$calls = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.CommandAst] -and
+    $args[0].GetCommandName() -eq 'Invoke-ChildProcess' }}, $true))
+$res = [ordered]@{{
+  calls = $calls.Count
+  built = @($calls | Where-Object {{ $_.Extent.Text -match 'ConvertTo-ArgvString' }}).Count
+}}
+$res | ConvertTo-Json -Compress
+"""
+    res = _run(host, tmp_path, script)
+    # Invoke-OperatorCli's call and protect-key's.
+    assert res["calls"] >= 2, res
+    assert res["built"] + 1 == res["calls"], (
+        "an Invoke-ChildProcess call builds its command line without ConvertTo-ArgvString; "
+        "only Invoke-OperatorCli's may pass the string it built: "
+        f"{res}"
+    )
+
+
+def test_invoke_operator_cli_builds_its_command_line_with_the_quoter() -> None:
+    text = _SCRIPT.read_text(encoding="utf-8")
+    start = text.index("function Invoke-OperatorCli {")
+    body = text[start : text.index("\nfunction ", start + 1)]
+    assert "ConvertTo-ArgvString" in body
+    assert '"`"$_`""' not in body
