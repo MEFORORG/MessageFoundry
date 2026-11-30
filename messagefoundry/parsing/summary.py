@@ -6,13 +6,18 @@ Computed once at ingest and stored in its own column (outside the serialized bod
 search/list view never reparses HL7. PHI-bearing (MRN, patient name) — see the store's audit
 note. Tolerant: any missing field is simply omitted.
 
-Control characters never reach the summary as themselves (BACKLOG #2823). ``Peek.field`` decodes
-HL7 escapes, so a hex escape such as ``\X00\`` or ``\X1C\`` becomes a raw NUL or frame byte. A
-raw NUL is store-hostile (Postgres refuses it in a text cell) and a frame byte has no place in a
-one-line display value, so each such character is written back as the HL7 hex escape a sender
-would use for it. A backslash is left as itself, so a sender's literal ``\X00\`` text reads the
-same as an escaped NUL; the summary is a display value, and the raw message keeps the difference.
-``unescape`` itself is unchanged: other readers of a field want the decoded text.
+C0, DEL and C1 control characters never reach the summary as themselves (BACKLOG #2823).
+``Peek.field`` decodes HL7 escapes, so a hex escape such as ``\X00\`` or ``\X1C\`` becomes a raw
+NUL or frame byte. A raw NUL is store-hostile (Postgres refuses it in a text cell) and a frame byte
+has no place in a display value, so each is replaced by ONE stand-in character: a C0 character or
+DEL by its Unicode control picture (U+2400 to U+2421), which still says which byte it was, and a C1
+character by U+FFFD. Tab is kept, as every other neutraliser here keeps it.
+
+One character for one, deliberately. An escape several characters long would multiply a summary
+that the message's escape budget already lets reach about 16 million characters, and the inject
+path's summary bounds are measured on the unreplaced text. The raw message keeps the original
+bytes. ``unescape`` itself is unchanged: other readers of a field want the decoded text. Other
+invisible characters (format controls, line and paragraph separators) are not replaced here.
 """
 
 from __future__ import annotations
@@ -23,9 +28,16 @@ __all__ = ["summarize"]
 
 _ORDER_TYPES = {"ORM", "ORU"}
 
-#: Every control character (Unicode category Cc: C0, DEL and C1) to its HL7 hex escape, so the
-#: summary is one printable line on every store backend (BACKLOG #2823).
-_CONTROL_ESCAPES = str.maketrans({c: f"\\X{c:02X}\\" for c in (*range(0x20), *range(0x7F, 0xA0))})
+#: Each Unicode Cc character but tab to one stand-in (BACKLOG #2823): a C0 character or DEL to its
+#: control picture, a C1 character to U+FFFD. One for one, so a pass is linear and the summary's
+#: length is unchanged.
+_CONTROL_STAND_INS = str.maketrans(
+    {
+        **{c: 0x2400 + c for c in range(0x20) if c != 0x09},
+        0x7F: 0x2421,
+        **dict.fromkeys(range(0x80, 0xA0), 0xFFFD),
+    }
+)
 
 
 def _patient_name(peek: Peek) -> str | None:
@@ -55,4 +67,4 @@ def summarize(peek: Peek) -> str:
         if accession:
             parts.append(f"Acc {accession}")
 
-    return " · ".join(parts).translate(_CONTROL_ESCAPES)
+    return " · ".join(parts).translate(_CONTROL_STAND_INS)
