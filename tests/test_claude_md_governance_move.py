@@ -41,6 +41,8 @@ _BLOCK = re.compile(
 _LIST_ITEM = re.compile(r"^(\s*)- (.+)$")
 # A stub's lead sentence may wrap; this many non-list lines may sit between it and its list.
 _STUB_GAP = 3
+# A moved line shorter than this may be ordinary prose CLAUDE.md legitimately repeats.
+_MIN_LINE = 60
 
 
 def _read(path: Path) -> str:
@@ -141,12 +143,34 @@ def test_stubs_and_moved_text_index_each_other() -> None:
     assert mismatches(claude, governance) == []
 
 
+def moved_lines_still_in(claude: str, blocks: list[str]) -> list[str]:
+    """Moved lines of at least ``_MIN_LINE`` characters that CLAUDE.md still carries.
+
+    Every long line is checked, not one per block, so a re-paste of any one paragraph is caught.
+    """
+    claude_lines = {" ".join(ln.split()) for ln in claude.splitlines()}
+    found = []
+    for block in blocks:
+        for line in block.splitlines():
+            folded = " ".join(line.split())
+            if len(folded) >= _MIN_LINE and folded in claude_lines:
+                found.append(folded)
+    return found
+
+
 def test_the_moved_text_left_claude_md() -> None:
-    claude = _read(CLAUDE_MD)
-    for block in moved_blocks(_read(GOVERNANCE)):
-        # The block's longest line: absent means the block is too, and a partial re-paste is caught.
-        body = max(block.splitlines(), key=len)
-        assert body not in claude, body
+    assert moved_lines_still_in(_read(CLAUDE_MD), moved_blocks(_read(GOVERNANCE))) == []
+
+
+def test_a_re_pasted_paragraph_fails_the_left_check() -> None:
+    """Positive control: one moved paragraph pasted back into CLAUDE.md is reported."""
+    blocks = moved_blocks(_read(GOVERNANCE))
+    paragraph = re.split(r"\n\s*\n", blocks[1])[1]
+    pasted = _read(CLAUDE_MD) + "\n" + paragraph + "\n"
+    found = moved_lines_still_in(pasted, blocks)
+    assert found, "a re-pasted moved paragraph went unreported"
+    long_lines = [ln for ln in paragraph.splitlines() if len(" ".join(ln.split())) >= _MIN_LINE]
+    assert len(found) == len(long_lines)
 
 
 def test_a_lead_removed_from_governance_fails_the_check() -> None:

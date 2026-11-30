@@ -17,11 +17,13 @@ acting on a held pull request.
 
 Read the moved text with these notes, which are not part of it:
 
-- The quotations of owner rulings and delegated records below that name `CLAUDE.md` section 5 as a
-  location, at least the owner confirmation of 2026-11-15 in the Repair Manager's chat, the
-  delegated record d20261127T025715932-3a52ad and the 2026-11-11 delegated question, name
-  `CLAUDE.md` section 5 because that is where this text stood when they were given (note added
-  2026-11-30). They were not altered, and they now refer to the text in this file.
+- Some passages below name `CLAUDE.md` section 5 as the place this text stands, at least the
+  owner confirmation of 2026-11-15 in the Repair Manager's chat, the 2026-11-11 delegated question,
+  and the text decided under record d20261127T025715932-3a52ad. They were written while this text
+  stood in `CLAUDE.md` section 5, and they were not altered. The text they named now stands in this
+  file (note added 2026-11-30).
+- A bare section number in the moved text, such as *"which section 0 forbids"*, means that section
+  of root `CLAUDE.md`.
 - Some positional references point at paragraphs that stayed in `CLAUDE.md` section 5. At least:
   in the repair-Builder paragraph, *"as the paragraph above says"* about a non-trivial fix going to
   a spawned Manager session names `CLAUDE.md`'s paragraph led *"A MANAGER AND THE LANDER MAY SPAWN A

@@ -87,7 +87,7 @@ Measured 2026-09-05: that context was already absent from live branch protection
 owner retired the label and the seat rather than restore the gate. **CORRECTED 2026-09-29:** this
 paragraph read *"Nothing now requires that anyone read a PR before it merges."* Since an owner ruling
 that day, the Lander merges only on proof that code review ran, or sends the change to code review.
-CLAUDE.md section 5 carries the rule. No machine gate beyond the required check set blocks a merge.
+`docs/roles/GOVERNANCE.md`, moved from CLAUDE.md section 5, carries the rule. No machine gate beyond the required check set blocks a merge.
 
 Nothing in this system gets pushed to anybody. Everything is polled.
 
@@ -332,7 +332,8 @@ Console's retirement on 2026-09-10. A Manager talks to the Lander and leaves the
 Arming a PR and then pushing to it is a silent race with two outcomes. If the merge fires first,
 your push is dropped: the PR reads MERGED and the branch stays alive. If the push lands first, a
 write-access push leaves auto-merge armed, so the new head can merge with no review. Nothing
-reports either one. The safeguards are in the 2026-10-07 note under that roster.
+reports either one. The safeguards are in the 2026-10-07 note, which moved from that roster
+to `docs/roles/GOVERNANCE.md` on 2026-11-30.
 
 Never announce a hold, a freeze, or a promise about future state. A 2026-08-01 rehearsal of that
 shape stayed "in force" for hours after its condition had cleared. `main` moved four times underneath
@@ -1155,7 +1156,9 @@ Only the line breaks and indent were joined.
 Read each as `CLAUDE.md` at `7a5b150de6d`. There, *this rule*, *this paragraph*, *this read*, *this
 line*, *that sentence* and *the bold sentence* mean the passage the heading names, and *the next
 paragraph* means the one after it in `CLAUDE.md`. Where a block and `CLAUDE.md` now disagree,
-`CLAUDE.md` wins.
+`CLAUDE.md` wins. Since 2026-11-30 the rules some of these blocks sat beside, at least the
+repair-Builder, Repair Manager transfer, auto-merge safeguard and merge-bullet ones, stand in
+`docs/roles/GOVERNANCE.md`, and for those blocks that file wins instead.
 
 ### After *THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE*, in *The KORUS roster*
 
