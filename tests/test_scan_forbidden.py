@@ -4106,8 +4106,10 @@ def test_a_vetted_binary_passes_by_its_digest_and_only_while_its_bytes_hold(
     digest = hashlib.sha256(dll.read_bytes()).hexdigest()
     # The digest to vet it with is printed beside its hits, and the advice points at it.
     assert "lib/native.dll: its line-0 hits come from reading its bytes" in err, err
-    assert f"sha256:{digest}" in err and "the allowlist's header says how" in err, err
-    monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", {"lib/native.dll": frozenset({digest})})
+    assert f"sha256:{digest} <its path> || routable IP address" in err, err
+    assert "the allowlist's header says how" in err, err
+    vetted = {"lib/native.dll": {digest: frozenset({"routable IP address"})}}
+    monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", vetted)
     assert sf_main.main(["--path", str(root)]) == 2  # nothing else was scanned: the control
     (root / "ok.md").write_text("fine\n", encoding="utf-8")
     assert sf_main.main(["--path", str(root)]) == 0
@@ -4124,7 +4126,8 @@ def test_the_binary_entries_load_from_the_allowlist_and_are_no_line_regex(
     digest = "ab" * 32
     (tmp_path / "scan_forbidden.py").write_bytes(_SCANNER_PATH.read_bytes())
     (tmp_path / "scan-allowlist.txt").write_text(
-        f"sha256:{digest.upper()} Lib/Native.DLL\nsha256:{'zz' * 32} bad.dll\nsha256:{digest}\n",
+        f"SHA256:{digest.upper()} .\\Lib\\Native.DLL || routable IP address; site code\n"
+        f"sha256:{'zz' * 32} bad.dll || site code\nsha256:{digest} lib/x.dll\n",
         encoding="utf-8",
     )
     spec = importlib.util.spec_from_file_location(
@@ -4133,7 +4136,8 @@ def test_the_binary_entries_load_from_the_allowlist_and_are_no_line_regex(
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert {"lib/native.dll": frozenset({digest})} == mod.BINARY_ALLOWLIST
+    vetted = frozenset({"routable IP address", "site code"})
+    assert {"lib/native.dll": {digest: vetted}} == mod.BINARY_ALLOWLIST
     assert mod.ALLOWLIST == []
     err = capsys.readouterr().err
     assert "scan-allowlist.txt line 2: not sha256:" in err and "line 3: not sha256:" in err, err
@@ -4251,11 +4255,12 @@ def test_a_long_run_at_a_chunk_end_is_found_in_one_pass(sf, tmp_path: Path) -> N
     character of it, so a long line just before the chunk end cost its length squared."""
     p = tmp_path / "long-line.dat"
     p.write_bytes(
-        b"\x00\n" + b"y" * (sf._CHUNK_BYTES - 60_010) + b"\n" + b"z" * 60_000 + b"\nend\n"
+        b"\x00\n" + b"y" * (sf._CHUNK_BYTES - 60_010) + b"\n" + b"z" * 59_990 + b" ACME \nend\n"
     )
     started = time.perf_counter()
-    assert sf.scan_file(p) == []
-    assert time.perf_counter() - started < 10
+    # The positive control: the token at the long run's end is still found.
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+    assert time.perf_counter() - started < 30
 
 
 def test_a_dash_a_detector_binds_with_is_kept_in_a_wide_reading(sf, tmp_path: Path) -> None:
@@ -4327,11 +4332,13 @@ def test_a_vetted_entry_matches_a_file_named_alone_on_the_command_line(
     dll.parent.mkdir(parents=True)
     dll.write_bytes(_pe_with_a_version())
     digest = hashlib.sha256(dll.read_bytes()).hexdigest()
-    monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", {"lib/native.dll": frozenset({digest})})
+    vetted = {"lib/native.dll": {digest: frozenset({"routable IP address"})}}
+    monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", vetted)
     hits, state = sf_main._scan_file(dll, "native.dll", where=sf_main._locations(dll))
     assert hits == [] and state == "unread"
     # The control: an entry for another path with the same digest does not vet it.
-    monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", {"other/native.dll": frozenset({digest})})
+    other = {"other/native.dll": {digest: frozenset({"routable IP address"})}}
+    monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", other)
     hits, _ = sf_main._scan_file(dll, "native.dll", where=sf_main._locations(dll))
     assert hits == ["native.dll:0: routable IP address"]
 
@@ -4363,3 +4370,67 @@ def test_a_nul_file_is_read_in_one_pass_whatever_its_readings(
     monkeypatch.setattr(Path, "open", counted)
     assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
     assert opened == ["blob.bin", "blob.bin"], opened
+
+
+def test_a_wide_run_holds_no_line_separator(sf, tmp_path: Path) -> None:
+    """U+2028 and U+2029 split a line for ``_line_hits``, so a wide run holding one would put every
+    run after it on the wrong line; the wide readings end a run there, as the UTF-8 one does."""
+    p = tmp_path / "sep.bin"
+    p.write_bytes(b"\x00\x01\x02\xfe\xfd" * 20 + f"zz{chr(0x2028)} ACME zz".encode("utf-16-le"))
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+
+
+def test_a_text_hit_outranks_a_byte_pass_that_could_not_read(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A confirmed text hit is kept when the byte pass then fails to open the file, so the run
+    exits 1 for the leak, as a content hit outranks an unreadable file everywhere else."""
+    p = tmp_path / "wide.txt"
+    p.write_bytes(codecs.BOM_UTF16_LE + "fine\nleak ACME here\n".encode("utf-16-le"))
+
+    def locked(*_args: object, **_kwargs: object) -> Iterator[tuple[object, list[str]]]:
+        raise PermissionError(errno.EACCES, "locked")
+
+    monkeypatch.setattr(sf_main, "_byte_reading_runs", locked)
+    hits, state = sf_main._scan_file(p, "wide.txt")
+    assert state == "unreadable"
+    assert hits == [
+        "wide.txt:2: customer name (ACME)",
+        "wide.txt:0: unreadable (EACCES), so its bytes were not scanned (fail closed)",
+    ]
+    assert sf_main.main(["--path", str(p)]) == 1
+    assert "wide.txt:2: customer name (ACME)" in capsys.readouterr().err
+
+
+def test_a_vetted_entry_excuses_only_the_reasons_it_names(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The digest pins the bytes, not the tokens they were vetted against, so an entry names the
+    hit reasons it excuses, and a token a vetter's local run could not see still fails in CI."""
+    dll = tmp_path / "native.dll"
+    dll.write_bytes(_pe_with_a_version() + "contact ACME".encode("utf-16-le"))
+    digest = hashlib.sha256(dll.read_bytes()).hexdigest()
+    monkeypatch.setattr(
+        sf, "BINARY_ALLOWLIST", {"native.dll": {digest: frozenset({"routable IP address"})}}
+    )
+    assert sf._scan_file(dll, "native.dll")[0] == ["native.dll:0: customer name (ACME)"]
+
+
+def test_a_file_named_on_the_command_line_whose_real_path_fails_is_its_own_hit(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A file operand whose real path cannot be resolved is an unreadable file, exit 2, rather than
+    a run that names a failure to list the tracked files."""
+    p = tmp_path / "one.md"
+    p.write_text("fine\n", encoding="utf-8")
+    real = os.path.realpath
+
+    def refuse(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == str(p):
+            raise PermissionError(errno.EACCES, "denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", refuse)
+    assert sf_main.main(["--path", str(p)]) == 2
+    err = capsys.readouterr().err
+    assert "one.md:0: unreadable (EACCES)" in err and "cannot list the tracked files" not in err

@@ -936,7 +936,8 @@ INVENTORY: dict[str, frozenset[str]] = {
     # BACKLOG #5583: SHA-256 over a file the leak scan vets whole by a `sha256:` line in
     # scan-allowlist.txt, so the entry excuses the file only while its bytes are the ones vetted.
     # A CHANGE DETECTOR, not a security control -- no secret, no key, no message authentication;
-    # the digest is compared with one committed in the allowlist and never stored or printed.
+    # the digest is compared with one committed in the allowlist, printed beside the file's hits so
+    # the line can be copied, and never stored.
     # SHA-256 only because it is this tree's convention for pinning a file, as the rows above say.
     "scripts/security/scan_forbidden.py": frozenset({"hashlib"}),
     # BACKLOG #1323 -- ELEVEN SITES THE GATE COULD NOT SEE AT ALL until the TLS-policy seam was

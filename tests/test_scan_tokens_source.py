@@ -998,7 +998,10 @@ def test_shipped_allowlist_survives_its_own_validator() -> None:
         for ln in (_ROOT / "scripts" / "security" / "scan-allowlist.txt")
         .read_text(encoding="utf-8")
         .splitlines()
-        if ln.strip() and not ln.strip().startswith("#")
+        if ln.strip()
+        and not ln.strip().startswith("#")
+        # A sha256: line vets a file, not a line, and is no regex entry.
+        and not ln.strip().lower().startswith("sha256:")
     ]
     assert len(mod.ALLOWLIST) == len(committed)
 
