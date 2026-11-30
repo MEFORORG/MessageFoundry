@@ -13904,14 +13904,14 @@ class SqlServerStore(ServerCipherWalk):
                     # class's candidates and is committed at once, which releases its snapshot.
                     #
                     # Refcount-0 attachments first, each in one transaction: its header, then its
-                    # chunks, in content-address order as the decrefs take header locks (BACKLOG
-                    # #5099). The header DELETE re-checks refcount on the latest committed row
-                    # and holds that key, so an incref landing during it waits, then finds no
-                    # header and fails loud rather than keeping a live header whose chunks are
-                    # gone (BACKLOG #5615). A put of the same content dedups on the header until
-                    # the commit, and after it finds neither header nor chunks. OUTPUT, not
-                    # rowcount, reports what went (see _exec_terminal on SET NOCOUNT ON): there
-                    # rowcount is -1 and the sweep reported nothing reclaimed (S05-46).
+                    # chunks, in content-address order. The header DELETE re-checks refcount on
+                    # the latest committed row and holds that key, so an incref landing during
+                    # it waits, then finds no header and fails loud rather than keeping a live
+                    # header whose chunks are gone (BACKLOG #5615). A put of the same content
+                    # dedups on the header until the commit, and after it finds neither header
+                    # nor chunks. OUTPUT, not rowcount, reports what went (see _exec_terminal on
+                    # SET NOCOUNT ON): there rowcount is -1 and the sweep reported nothing
+                    # reclaimed (S05-46).
                     await cur.execute(
                         f"SELECT id FROM attachment WHERE refcount<=0{aged}", *aged_args
                     )
@@ -13963,9 +13963,19 @@ class SqlServerStore(ServerCipherWalk):
                 # The open transaction may hold one reclaim's locks. After the cursor closes, as
                 # put_attachment does, so a discarded connection cannot race its close.
                 await self._rollback_or_discard(conn)
+                if headers or groups:
+                    # Those reclaims are committed, so say so: the caller logs only the failure.
+                    log.warning(
+                        "orphaned attachment sweep failed after reclaiming %d (%d refcount-0,"
+                        " %d incomplete-write); the next startup sweeps the rest",
+                        len(headers) + len(groups),
+                        len(headers),
+                        len(groups),
+                    )
                 raise
-        # A group reclaimed that is not among the refcount-0 attachments above is an incomplete write.
-        incomplete = len(groups - headers)
+        # Each refcount-0 attachment took its own chunks, so every group probed is an incomplete
+        # write.
+        incomplete = len(groups)
         reclaimed = len(headers) + incomplete
         if reclaimed:
             log.info(

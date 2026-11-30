@@ -8,9 +8,10 @@
   second deleter of the same row gets nothing back.
 * #5696: the startup sweep reads what it deleted from OUTPUT, which a session-wide
   ``SET NOCOUNT ON`` cannot hide, and probes each group's header with a locking read. The fake
-  models the two reads RCSI gives; no test here or on a live leg runs the race on a server. The
-  sweep tests in ``tests/test_sqlserver_store.py`` run only on the gated SQL Server legs and cover
-  the counts.
+  models the two reads RCSI gives; no test here or on a live leg runs the put race on a server.
+  The sweep also commits each reclaim on its own, which the tests here check by statement order.
+  The sweep tests in ``tests/test_sqlserver_store.py`` run only on the gated SQL Server legs and
+  cover the counts and, as RANGELOCK-5696, how long a sibling session waits on a probe's lock.
 """
 
 from __future__ import annotations
@@ -254,6 +255,30 @@ async def test_the_sweep_commits_each_reclaim_before_the_next_one() -> None:
         assert seq[at - 1].startswith("<commit"), seq
         assert seq[at + 1].startswith("<commit"), seq
     assert cur.chunks == {"e" * 64: 2}
+
+
+async def test_the_sweep_keeps_an_attachment_increffed_after_its_candidate_read() -> None:
+    """BACKLOG #5696: the refcount-0 candidates come from a plain read, so an incref can commit
+    before the attachment's own DELETE. That DELETE re-checks refcount, finds the header live,
+    and the sweep keeps header and chunks, with a read commit rather than a counted one."""
+    live, zero = "b" * 64, "c" * 64
+
+    class _IncreffedCursor(_SweepCursor):
+        async def execute(self, sql: str, *params: Any) -> None:
+            if sql.startswith("DELETE FROM attachment OUTPUT deleted.id"):
+                assert "AND refcount<=0" in sql
+                if params[0][0] == live:
+                    self.executed.append(sql)
+                    self._current = []  # the latest committed row has refcount 1
+                    return
+            await super().execute(sql, *params)
+
+    cur = _IncreffedCursor(zero=[live, zero], orphans=[])
+    store, commits = _sweeper(cur)
+    assert await store.sweep_orphan_attachments() == 1
+    assert live in cur.headers
+    assert cur.chunks == {live: 2}
+    assert commits == [0, 0, 1, 0]  # candidate read, the kept one, the reclaimed one, groups read
 
 
 async def test_the_sweep_keeps_the_chunks_of_a_put_committing_under_it() -> None:
