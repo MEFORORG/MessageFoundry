@@ -78,9 +78,9 @@ def _registry(inbox: Path, outdir: Path) -> Registry:
 
 
 def _runner(reg: Registry, store: MessageStore, mode: str) -> RegistryRunner:
-    extra: dict[str, Any] = {}
+    extra: dict[str, Any] = {"claim_mode": mode}
     if mode == "pooled":
-        extra = {"claim_mode": "pooled", "pooled_sweep_interval": 0.05}
+        extra["pooled_sweep_interval"] = 0.05
     return RegistryRunner(
         reg,
         store,

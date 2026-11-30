@@ -1,6 +1,6 @@
 # ADR 0157 — Demotion safety: fence scope on post-claim writes, and a bounded graph stop
 
-**Status:** Accepted **Date:** 2026-08-01 **Implemented:** 2026-08-02 (Inc 1, 4, 5), 2026-09-10 (Inc 0), 2026-09-25 (Inc 2), 2026-09-26 (Inc 3), 2026-10-30 (Inc 0 on SQL Server) **Amended:** 2026-09-28 (Amendment A, at the end), 2026-09-29 (Amendment A's term widened), 2026-10-11 (a note under Amendment A's "Not chosen here: a per-claim term", BACKLOG #2415; seat decision under owner delegation 2026-10-08, not an owner ruling), 2026-10-30 (a note under Amendment B's "Not covered" paragraph for the Database source: a writing `poll_statement` is now refused, BACKLOG #2178), 2026-11-11 (Amendment C, at the end: two DEAD writes leave a resolved row as it is, vault BACKLOG #4607 step 6), 2026-11-28 (Amendment D, at the end: the DEAD siblings decline a resolved row, and the startup sweeps take row locks before finalize locks, BACKLOG #5724, #5729), 2026-11-30 (a note under Amendment B's "Not changed here": a failed stop no longer blocks `start()`, both stop and start settle abandoned stops, and a failed unwind keeps the start error, vault BACKLOG #4684)
+**Status:** Accepted **Date:** 2026-08-01 **Implemented:** 2026-08-02 (Inc 1, 4, 5), 2026-09-10 (Inc 0), 2026-09-25 (Inc 2), 2026-09-26 (Inc 3), 2026-10-30 (Inc 0 on SQL Server) **Amended:** 2026-09-28 (Amendment A, at the end), 2026-09-29 (Amendment A's term widened), 2026-10-11 (a note under Amendment A's "Not chosen here: a per-claim term", BACKLOG #2415; seat decision under owner delegation 2026-10-08, not an owner ruling), 2026-10-30 (a note under Amendment B's "Not covered" paragraph for the Database source: a writing `poll_statement` is now refused, BACKLOG #2178), 2026-11-11 (Amendment C, at the end: two DEAD writes leave a resolved row as it is, vault BACKLOG #4607 step 6), 2026-11-28 (Amendment D, at the end: the DEAD siblings decline a resolved row, and the startup sweeps take row locks before finalize locks, BACKLOG #5724, #5729), 2026-11-30 (a note under Amendment B's "Not changed here": both stop and start settle abandoned stops, a failed unwind keeps the start error, and a start that refuses on a failing stop is kept as decided, vault BACKLOG #4684)
 
 > **Amendment A (2026-09-28, BACKLOG #2078, #2348):** `mark_failed`'s retry branch, and
 > `mark_batch_failed`'s, now carry a status term on all three backends, by owner ruling. It was
@@ -1452,21 +1452,20 @@ and `Engine.stop()`'s later steps, the coordinator stop and the store close amon
 run. (The `8bf008396` build tore the drain side down before raising; the Lander held that build
 for clearing it under a still-live listener.)
 
-*Amended 2026-11-30 (vault BACKLOG #4684, findings N1, N2 and N4):* three of these are changed.
-**N1:** `start()`'s residual-state teardown goes on past a failed source stop. The drain side
-(dispatchers, workers, destinations) comes down, so the start builds one fresh graph and never a
-second consumer over the old one. Each source whose stop failed stays in `_sources`, so the bind
-skips it rather than binding over a listener that may still be live, and once the binds ran it is
-recorded failed and alerted (`connection_stopped`, "failed to start"). Its name reads as running
-while its listener may be dead; the failed record and the alert are the operator signal for that.
-A name a reload dropped from the graph stays in `_sources` until the next `stop()`, which retries
-the stop. A DEMOTE teardown abandons it like any listener, and a SHUTDOWN `stop()` still raises a
-failed stop, as before. **N2:** `stop()` settles a prior demotion's abandoned stops when its
-teardown raises too, and `start()` settles them before it binds, so `_settle_pending_source_stops`
-now has two callers, not the one the Database bullet above names. **N4:** a stop failure in the
-failed-start unwind is logged at ERROR with its traceback, and the start error is the one raised.
-Unchanged: a failed per-connection `stop_inbound` still forgets the source, so a later bind can
-land over a listener that may still be live, and the `Engine.stop()` case above. The tests are
+*Amended 2026-11-30 (vault BACKLOG #4684, findings N1, N2 and N4):* two of these are changed and
+one is kept as decided. **N1, kept as built:** `start()` still refuses while an inbound's stop
+keeps failing, because that failed stop leaves the whole graph's drain side (dispatchers, workers,
+destinations) running on purpose, its listener possibly still feeding it, and building a second
+graph over it would put two consumers on one lane, the single-consumer hazard of D7. A build that
+kept the stuck source registered and started past it was tried and dropped: at least a running
+`reload()` then re-stops it and rolls back, and an operator start of it reports success without
+binding. **N2:** `stop()` settles a prior demotion's abandoned stops when its teardown raises
+too, and `start()` settles them before it binds, so `_settle_pending_source_stops` now has two
+callers, not the one the Database bullet above names. That can hold a re-promotion for up to
+`_PENDING_STOP_SETTLE_SECONDS` while a drain finishes. **N4:** a stop failure in the failed-start
+unwind is logged at ERROR with its traceback, and the start error is the one raised. Unchanged:
+a failed per-connection `stop_inbound` still forgets the source, so a later bind can land over a
+listener that may still be live, and the `Engine.stop()` case above. The tests are
 `tests/test_b20048_4684_start_stop_failed_stop.py`.
 
 Two findings from review of this amendment are closed in it, not left open: the cleared drain side

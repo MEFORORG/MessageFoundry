@@ -3,15 +3,14 @@
 """A failed inbound stop on the runner's start and stop paths (vault BACKLOG #4684, engine PR
 2560's findings N1, N2 and N4, kept open in ADR 0157 Amendment B's *Not changed here*).
 
-* N1: ``start()`` on residual state re-ran the teardown and raised again whenever a source's stop
-  kept failing, so the graph never started. Now the drain side comes down past the failed stop,
-  the source stays registered and is not bound again, and it is recorded failed and alerted.
+* N1, kept as built (decided): ``start()`` on residual state re-runs the teardown and refuses
+  while a source's stop keeps failing, with the drain side left as it was. The N1 test pins that.
 * N2: ``stop()`` settled a prior demotion's abandoned stops only after a teardown that did not
   raise, and ``start()`` never settled them.
 * N4: a stop failure in ``start()``'s failed-start unwind replaced the start error.
 
-Each test is red on the code before the fix. Deliberately ASCII-only: pytest echoes a failing
-body to a cp1252 console on Windows.
+The N2 and N4 tests are red on the code before the fix; the N1 test is a pin, green there too.
+Deliberately ASCII-only: pytest echoes a failing body to a cp1252 console on Windows.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ from messagefoundry.config.models import ConnectorType
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import ConnectionSpec, InboundConnection, Registry
 from messagefoundry.pipeline import wiring_runner
-from messagefoundry.pipeline.wiring_runner import RegistryRunner, TeardownReason
+from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore
 
 
@@ -109,56 +108,24 @@ def _residual(runner: RegistryRunner) -> tuple[Any, _Destination]:
     return stuck, old
 
 
-async def test_n1_start_builds_the_graph_past_a_stop_that_keeps_failing(
+async def test_n1_start_refuses_while_a_stop_keeps_failing(
     store: MessageStore, tmp_path: Path
 ) -> None:
-    alerts = _Alerts()
-    runner = _runner(_graph(tmp_path, "IB_STUCK", "IB_OK"), store, alerts)
+    """A pin of the decided N1 behaviour: the failed stop leaves the drain side running on purpose,
+    so start() refuses rather than build a second graph over it."""
+    runner = _runner(_graph(tmp_path, "IB_STUCK"), store, _Alerts())
     stuck, old = _residual(runner)
 
-    await runner.start()
-    try:
-        assert runner.running  # the graph started
-        assert old.closed and "OB_OLD" not in runner._destinations  # the old drain side came down
-        assert stuck.stop_calls == 1  # the residual teardown tried its stop again
-        assert runner._sources["IB_STUCK"] is stuck  # kept, and not bound over
-        assert "IB_OK" in runner._sources and runner._sources["IB_OK"] is not stuck
-        line = runner._failed[("inbound", "IB_STUCK")]
-        assert "did not stop" in line.reason and "port release failed" in line.reason
-        assert [n for n, _ in alerts.stopped] == ["IB_STUCK"]
-        # A fresh drain side was built, so its backlog still drains: per-lane workers, or the
-        # pooled stage dispatchers, whichever claim mode this runner defaults to.
-        assert runner._dispatchers or "IB_STUCK" in runner._router_workers
-    finally:
-        runner._sources.pop("IB_STUCK", None)  # so the fixture's stop can finish
-        await runner.stop()
-
-
-async def test_n1_a_demotion_abandons_the_kept_source_like_any_listener(
-    store: MessageStore, tmp_path: Path
-) -> None:
-    runner = _runner(_graph(tmp_path, "IB_STUCK"), store, _Alerts())
-    stuck, _old = _residual(runner)
-    await runner.start()
-
-    await runner.stop(reason=TeardownReason.DEMOTE, budget_seconds=0.5)  # never raises
-
-    assert stuck.stop_calls == 2
-    assert runner._sources == {} and not runner.running
-
-
-async def test_n1_a_shutdown_still_raises_the_kept_sources_failed_stop(
-    store: MessageStore, tmp_path: Path
-) -> None:
-    runner = _runner(_graph(tmp_path, "IB_STUCK"), store, _Alerts())
-    stuck, _old = _residual(runner)
-    await runner.start()
-
     with pytest.raises(OSError, match="port release failed"):
-        await runner.stop()
+        await runner.start()
 
-    assert runner._sources == {"IB_STUCK": stuck}  # as for any failing stop
+    assert not runner.running
+    assert stuck.stop_calls == 1
+    # The drain side was not rebuilt, nor torn down under the possibly live listener.
+    assert not old.closed and list(runner._destinations) == ["OB_OLD"]
+    assert runner._sources == {"IB_STUCK": stuck} and not runner._dispatchers
     runner._sources.clear()
+    runner._destinations.clear()
     await runner.stop()
 
 
