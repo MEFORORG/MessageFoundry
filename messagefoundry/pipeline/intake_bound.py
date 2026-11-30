@@ -542,8 +542,9 @@ class IntakeBoundMonitor:
                 watched[gen.id] = (gen.count, since)
                 continue
             try:
-                # No wait_for: cancelling a write on SQLite's one writer connection would leave a
-                # transaction to unwind. The store's own busy and command timeouts bound it.
+                # No bound of its own here: it waits as long as the store lets it, so a stalled
+                # store holds the sweep. Avoiding a cancel is not the reason, since stop()
+                # cancels the sweep task, this write included (BACKLOG #8190 item 11).
                 resolved = await self._store.resolve_alert_generation(
                     alert_id=gen.id, through_count=gen.count
                 )

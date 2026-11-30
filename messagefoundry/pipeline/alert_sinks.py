@@ -233,10 +233,8 @@ class _ResolveFence:
         event_type: str,
         connection: str,
         writer_id: str,
-        verdict: bool,
     ) -> None:
         self._store = store
-        self._verdict = verdict
         self._event_type = event_type
         self._connection = connection
         self._writer_id = writer_id
@@ -281,7 +279,7 @@ class _ResolveFence:
             seen=seen[0] if seen else None,
             now=now,
         )
-        if not closed and self._verdict:
+        if not closed:
             # The UPDATE has committed, so a fault here must not reach the retry loop: a retry
             # would run the resolve again and end in a false "gave up" ERROR. Not knowing, keep
             # what the clear dropped (superseded), which is the safe side.
@@ -2506,14 +2504,14 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
 
                 on_settled = settle_cleared
 
-            # Only a settle callback reads the superseded verdict, so only then is it paid for.
+            # Every resolve has a settle callback by here, and it reads the superseded verdict, so
+            # a fenced resolve that closes nothing always pays for the re-read (BACKLOG #8190 item 4).
             fence = (
                 _ResolveFence(
                     cast(_FencedStore, store),
                     event_type=inverse_of,
                     connection=connection,
                     writer_id=self._writer_id,
-                    verdict=on_settled is not None,
                 )
                 if _fences(store)
                 else None
