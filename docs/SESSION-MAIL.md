@@ -65,7 +65,8 @@ against fixture settings and fixture mail only. The end-to-end verification belo
 not cover it.** **A session that never takes a turn is still not reached**: no
 hook fires while a session sits idle with nobody typing, and the tier that tried to cover that window had
 its old `Stop` wiring retired; since 2026-11-29 it is revived as opt-in on `UserPromptSubmit` and `Stop`,
-unmeasured (see the urgent-tier paragraph below).
+and its wake of a session idle at a prompt was measured to pass the same day (see the urgent-tier
+paragraph below). **CORRECTED 2026-11-29:** this sentence ended *"unmeasured"*.
 
 The coordination banner (`scripts/worktree/session-context.ps1`) is a *different* hook that shares the
 `SessionStart` event and is deliberately still absent. **Install one tier at a time with
@@ -83,9 +84,11 @@ first"*; ADR 0161's 2026-11-29 note holds the record. The installer now carries 
 tier, on `UserPromptSubmit` as the rebuild path below says and on `Stop`, under their own marker so the
 retired row never strips them, installed only when `-Script mail-watch` names them. The installer's
 header states which runs add, keep and strip them; it is not restated here.
-**CORRECTED 2026-11-29:** this paragraph opened *"The urgent tier ... is RETIRED"*, of the whole tier. The open
-question is whether a rewake wakes a session idle at a prompt;
-[`scripts/coord/mail-wake-probe.ps1`](../scripts/coord/mail-wake-probe.ps1) states how to measure it.
+**CORRECTED 2026-11-29:** this paragraph opened *"The urgent tier ... is RETIRED"*, of the whole tier. Whether
+a rewake wakes a session idle at a prompt was measured with
+[`scripts/coord/mail-wake-probe.ps1`](../scripts/coord/mail-wake-probe.ps1) on 2026-11-29, and it passed;
+ADR 0161's MEASURED note records the result, the raised wait, and why an announce no longer wakes a
+session. **CORRECTED 2026-11-29:** the sentence before this one said that question was open.
 **CORRECTED 2026-10-01.** This paragraph used to say the tier *"is registered on `Stop` as well"*,
 measured 2026-08-17 in every root then installed. That was true from 2026-08-12, when it was wired
 without the decision, until the retirement. Before that, this line read "armed in code and registered
@@ -784,15 +787,15 @@ paragraph used to say the tier *"is not wired and is not in the installer's wiri
 false from 2026-08-12, and that the default tier had not yet delivered mail in real use, which the
 receipts have since disproved. The decision stood on its other ground: nobody has measured the latency
 a second tier would cut.
-**2026-11-29:** rebuilt as opt-in rows on `UserPromptSubmit` and `Stop`, pending the wake measurement;
-see the REVIVED note near the top of this file.
+**2026-11-29:** rebuilt as opt-in rows on `UserPromptSubmit` and `Stop`, pending the wake measurement,
+which passed the same day; see the REVIVED note near the top of this file.
 
 **If it is ever rebuilt, arm it on `UserPromptSubmit`, not `SessionStart`.** The phantom measurement
 makes this concrete, and it fixes both objections at once:
 
 | armed on | watchers per launch | re-arms? |
 |---|---|---|
-| `SessionStart` | **six** -- five belonging to sessions that never become conversations, each polling every 3 s for up to 15 minutes | no; one-shot |
+| `SessionStart` | **six** -- five belonging to sessions that never become conversations, each polling every 3 s for up to 15 minutes, the watcher's settings when this was measured | no; one-shot |
 | `UserPromptSubmit` | **one per real turn**, none for phantoms -- measured, only the prompting session emits it | **yes, automatically**, every turn |
 
 **The re-arming property is the stronger of the two arguments, and it is worth separating them because
@@ -814,8 +817,9 @@ reader to discard both if the count ever came back different.
 **CORRECTED 2026-11-29:** the re-arming bullet above is true only of turns that start with a submitted
 prompt. A turn started by a wake is not one, so `UserPromptSubmit` alone would arm no new watcher after
 a wake. The revival therefore arms on `Stop` as well, which ends every turn, woken ones included; that
-re-arming is unmeasured, and `scripts/coord/mail-wake-probe.ps1` step 7 measures it with a second probe.
-The installer's opt-in rows' comment names what the two armings cost. Do not read the bullet as settled.
+re-arming was measured with `scripts/coord/mail-wake-probe.ps1` step 7 on 2026-11-29, and a second probe
+woke the session again after a woken turn (ADR 0161's MEASURED note). The installer's opt-in rows'
+comment names what the two armings cost. Do not read the bullet as settled.
 
 ---
 

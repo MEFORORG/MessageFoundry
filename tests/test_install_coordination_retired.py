@@ -13,8 +13,9 @@ runs the real installer against a fixture settings file, never a real config roo
 
 The owner revived the tier on 2026-11-29 ("Revive it, measure first"; ADR 0161). The old Stop row stays
 retired; two new rows arm the watcher on UserPromptSubmit and on Stop, under their own marker, and are
-OPT-IN until the wake measurement in ``scripts/coord/mail-wake-probe.ps1`` passes. The installer's
-header states which runs add, keep and strip them; the tests after the retired ones pin that.
+OPT-IN. The wake measurement in ``scripts/coord/mail-wake-probe.ps1`` passed on 2026-11-29; making the
+rows defaults is a separate change. The installer's header states which runs add, keep and strip them;
+the tests after the retired ones pin that.
 """
 
 from __future__ import annotations
@@ -313,6 +314,52 @@ def test_naming_it_adds_exactly_one_row_on_each_boundary(installed: Path) -> Non
     )
 
 
+def _watch_param(name: str) -> int:
+    """A ``[int]$<name> = <n>`` default out of mail-watch.ps1, so the test follows the shipped value."""
+    src = (ROOT / WATCH_REL).read_text(encoding="utf-8")
+    m = re.search(rf"^\s*\[int\]\${name}\s*=\s*(\d+)\s*,?\s*$", src, re.MULTILINE)
+    assert m, f"could not find ${name}'s default in {WATCH_REL}"
+    return int(m.group(1))
+
+
+def test_the_installed_wait_spans_hours_and_stays_under_its_own_timeout(tmp_path: Path) -> None:
+    """A session idle for hours is still woken, and the watcher ends before Claude Code kills it.
+
+    Claude Code enforces the hook timeout on an asyncRewake hook, and a watcher killed at the timeout
+    looks like one that found nothing, so the wait must stay under it with room for pwsh's startup and
+    arming. Both halves are read from what the installer WRITES -- the entry's timeout and the
+    -MaxWaitSeconds its command passes -- so the pair cannot drift between the row and the settings
+    file. ADR 0161's MEASURED note records why the window is hours.
+    """
+    settings = tmp_path / "settings.json"
+    rc, out = _run(settings, "-Script", "mail-watch")
+    assert rc == 0, out
+    d = _load(settings)
+    for event in OPT_IN_EVENTS:
+        (h,) = _urgent_entries(d, event)
+        timeout = int(h["timeout"])
+        m = re.search(r"& \$s -MaxWaitSeconds (\d+); exit \$LASTEXITCODE", str(h["command"]))
+        assert m, f"the {event} entry passes no wait: {h['command']!r}"
+        wait = int(m.group(1))
+        assert wait >= 3 * 3600, (
+            f"{event}: a wait of {wait}s does not span an idle stretch of hours"
+        )
+        assert timeout - wait >= 300, (event, timeout, wait)
+
+
+def test_the_scripts_default_wait_fits_every_timeout_a_row_was_installed_with() -> None:
+    """An entry installed before the installer passed a wait runs the script's default.
+
+    The smallest timeout a mail-watch row has been installed with is 1200 s (the retired row's, which
+    the fixture above reproduces), so the default must stay at least 300 s under it, or every such
+    entry is killed at its timeout instead of ending on its own. The poll interval is pinned beside it:
+    an arrival waits up to one interval to wake.
+    """
+    old_timeout = int(_INSTALLED_WAKE_ENTRY["hooks"][0]["timeout"])
+    assert old_timeout - _watch_param("MaxWaitSeconds") >= 300
+    assert 1 <= _watch_param("PollSeconds") <= 5
+
+
 def test_a_broader_substring_does_not_opt_in(tmp_path: Path) -> None:
     """`-Script mail` selects the drain; it must not opt a root into the watcher as a side effect."""
     settings = tmp_path / "settings.json"
@@ -396,4 +443,25 @@ def test_status_reports_the_opt_in_rows_both_ways(tmp_path: Path) -> None:
     rc, out = _run(settings, "-Status")
     assert rc == 0, out
     for event in OPT_IN_EVENTS:
-        assert "OPT-IN, INSTALLED" in _status_line(out, event, "OPT-IN")
+        line = _status_line(out, event, "OPT-IN")
+        assert "OPT-IN, INSTALLED" in line and "STALE" not in line, line
+
+
+def test_status_names_an_opt_in_entry_installed_at_an_older_timeout(tmp_path: Path) -> None:
+    """A root installed before the window was raised keeps its old timeout across ordinary installs.
+
+    -Status must tell that root apart from a current one, or nothing shows which roots still lose idle
+    mail after the old short window.
+    """
+    settings = tmp_path / "settings.json"
+    assert _run(settings, "-Script", "mail-watch")[0] == 0
+    d = _load(settings)
+    for event in OPT_IN_EVENTS:
+        (h,) = _urgent_entries(d, event)
+        h["timeout"] = 1200
+    settings.write_text(json.dumps(d), encoding="utf-8")
+    rc, out = _run(settings, "-Status")
+    assert rc == 0, out
+    for event in OPT_IN_EVENTS:
+        line = _status_line(out, event, "OPT-IN")
+        assert "STALE" in line and "1200" in line, line

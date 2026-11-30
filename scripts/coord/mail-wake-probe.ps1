@@ -6,7 +6,8 @@
 
 .DESCRIPTION
     The owner ruled on 2026-11-29 to revive scripts/hooks/mail-watch.ps1, measuring first (ADR 0161,
-    BACKLOG #1215). Its installer row is opt-in until this measurement passes. The mechanism, a rewake
+    BACKLOG #1215). This procedure passed on 2026-11-29, and ADR 0161 records the result; the
+    installer's rows are still opt-in until a separate change makes them defaults. The mechanism, a rewake
     on exit code 2, was verified on 2026-08-05 for a watcher armed at SessionStart. What has never been
     shown is the case the tier exists for: a session sitting idle at a prompt, nobody typing, woken by
     mail on its own. This script supplies the mail; a person watches the session.
@@ -28,8 +29,11 @@
          END WERE NOT HELD: the session must answer at once and return to the prompt. A prompt that
          hangs, or is erased, or a turn that does not end, means a hook ran synchronously, where its
          exit 2 blocks; record that as a FAIL and uninstall (step 8). The idle window opens at the end
-         of each turn: the watcher armed at that Stop polls for up to 900 s from it (mail-watch.ps1,
-         MaxWaitSeconds), so step 5 must send inside that window, counted from the turn's end.
+         of each turn: the watcher armed at that Stop polls from it for the -MaxWaitSeconds the
+         installed command passes, which the installer sets a margin under the row's timeout
+         (install-coordination.ps1, New-WakeShimCommand), so step 5 must send inside that window,
+         counted from the turn's end. A root installed before the installer passed a wait runs
+         mail-watch.ps1's shorter default until step 1 runs there again.
       4. Leave the session idle. Type nothing into it.
       5. From another shell, run this script with -To set to that worktree's path:
            pwsh -NoProfile -File scripts\coord\mail-wake-probe.ps1 -To <worktree path> -ToSessionId <session id> -DelaySeconds 30
@@ -37,7 +41,7 @@
          whose hook payload carries a session id cannot show or consume it first. A reader whose
          payload has no session_id is not filtered (mail-drain.ps1 skips the address test without
          one), so it can still show or consume the note. No other mail should reach that box during
-         the run: any arrival spends the one-shot watcher.
+         the run: any arrival but a [SESSION-ANNOUNCE] broadcast spends the one-shot watcher.
       6. Watch the idle session. PASS: it starts a turn on its own, before anyone types, and the
          injected wake carries the printed token: read it in the session's transcript, not only in
          the model's reply, which the mail's reply rule may keep to a line without the token. FAIL:
@@ -49,8 +53,9 @@
       8. To take the tier off that root again:
            pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Script mail-watch -Uninstall -SettingsPath <root>\settings.json
 
-    A FAIL does not prove the mechanism broken: a send more than 900 s after the turn ended had no watcher
-    left to wake it. Repeat with the send inside that window before recording a fail.
+    A FAIL does not prove the mechanism broken: a send later than the watcher's wait (step 3) after the
+    turn ended had no watcher left to wake it. Repeat with the send inside that window before recording
+    a fail.
 
     This script only sends. It does not install, read the recipient's session, or decide the result.
 

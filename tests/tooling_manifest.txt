@@ -241,6 +241,7 @@ tests/test_session_mail_held.py
 tests/test_session_mail.py
 tests/test_session_mail_toplevel.py
 tests/test_session_mail_wake_mode.py
+tests/test_session_mail_watch_announce.py
 tests/test_session_mail_watch_prompt_arming.py
 tests/test_session_mail_watch_standdown.py
 tests/test_install_coordination_retired.py

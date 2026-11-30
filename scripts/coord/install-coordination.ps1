@@ -45,10 +45,11 @@
 
     OPT-IN, INSTALLED ONLY WHEN NAMED WITH -Script mail-watch
       UserPromptSubmit, Stop (async rewake) -> scripts/hooks/mail-watch.ps1          (the urgent mail tier, revived
-                                                                                     2026-11-29 pending a wake
-                                                                                     measurement; ADR 0161)
+                                                                                     2026-11-29; its wake
+                                                                                     measurement passed the
+                                                                                     same day; ADR 0161)
     An INSTALL that does not name them neither adds nor strips them, so a root they were installed on
-    for the measurement keeps them across an ordinary re-install. Any -Uninstall whose filters select
+    keeps them across an ordinary re-install, at the timeout it was installed with. Any -Uninstall whose filters select
     one removes it, named or not: at least a bare -Uninstall, -Only UserPromptSubmit -Uninstall and
     -Only Stop -Uninstall do. They carry their own marker, so the retired Stop row strips only a
     legacy entry.
@@ -228,6 +229,10 @@ function New-ShimCommand([string]$RelativeScript, [string]$Marker = $MARKER) {
     )
 }
 
+# Seconds a wake row's watcher must finish before its hook timeout: pwsh's startup and arming, and a
+# drain run that starts just before the wait ends.
+$WAKE_WAIT_MARGIN = 300
+
 # The WAKE shim, for the asyncRewake tier. It differs from the shared shim in exactly one way, and that
 # one way is the whole reason it is a separate builder: IT PROPAGATES THE SCRIPT'S EXIT CODE.
 #
@@ -242,7 +247,13 @@ function New-ShimCommand([string]$RelativeScript, [string]$Marker = $MARKER) {
 # end of the command. Outside a repo, or with no checkout carrying the script, nothing ran and there is
 # no exit code to forward -- so the fall-through `exit 0` is reached instead. Forwarding an unset or
 # stale $LASTEXITCODE from a hook that never ran is how a rewake fires on a session with no mail.
-function New-WakeShimCommand([string]$RelativeScript, [string]$Marker = $WAKE_MARKER) {
+#
+# -MaxWait, when above 0, is passed to the script as -MaxWaitSeconds, so the wait is written into the
+# settings file beside the timeout it must stay under, and the two cannot drift apart on an installed
+# root. The script's own default stays below every timeout a row has ever been installed with, so an
+# entry installed before the argument existed keeps the wait it had.
+function New-WakeShimCommand([string]$RelativeScript, [string]$Marker = $WAKE_MARKER, [int]$MaxWait = 0) {
+    $call = if ($MaxWait -gt 0) { "& `$s -MaxWaitSeconds $MaxWait" } else { '& $s' }
     return (
         "# $Marker`n" +
         '$c = (& git rev-parse --path-format=absolute --git-common-dir 2>$null); ' +
@@ -251,7 +262,7 @@ function New-WakeShimCommand([string]$RelativeScript, [string]$Marker = $WAKE_MA
         'foreach ($b in $bases) { ' +
         'if (-not $b) { continue } ' +
         "`$s = Join-Path `$b.Trim() '$RelativeScript'; " +
-        'if (Test-Path -LiteralPath $s) { & $s; exit $LASTEXITCODE } } }' + "`n" +
+        "if (Test-Path -LiteralPath `$s) { $call; exit `$LASTEXITCODE } } }" + "`n" +
         'exit 0'
     )
 }
@@ -388,9 +399,10 @@ $WIRING = @(
     # (claude -p) asyncRewake alone falls through to the SYNCHRONOUS path and this watcher would block
     # the session for its full timeout. Setting async forces the background branch unconditionally.
     #
-    # TIMEOUT 1200 AGAINST THE SCRIPT'S OWN 900s WAIT. The script requires its wait to stay comfortably
-    # under the hook timeout, because a watcher killed at timeout is indistinguishable from one that
-    # found nothing. 300s of headroom, not a round number chosen to look tidy.
+    # TIMEOUT 1200 AGAINST THE SCRIPT'S DEFAULT 900s WAIT. The script requires its wait to stay
+    # comfortably under the hook timeout, because a watcher killed at timeout is indistinguishable from
+    # one that found nothing. 300s of headroom, not a round number chosen to look tidy. This row passes
+    # no wait, so an entry it left installed runs the script's default, which stays 900s for it.
     #
     # ONE-SHOT, STATED RATHER THAN PAPERED OVER: the rewake belongs to the process Claude Code spawned
     # and is tracked by hook id, so the watcher cannot re-arm itself. Each Stop arms one. After a
@@ -407,34 +419,52 @@ $WIRING = @(
     # was added by Manager decision d20261129T044846600-500d24, under the owner's ruling of 2026-11-29
     # (Revive it, measure first), because the ruling's purpose is the IDLE
     # window and Stop is where it opens: it re-arms after every turn, a turn started by a wake
-    # included, and starts the 900s watch at idle rather than at the prompt. Two arming points do not
+    # included, and starts the watch at idle rather than at the prompt. Two arming points do not
     # mean two watchers: the newest watcher for a session wins (mail-watch.ps1), so the Stop watcher
     # stands the prompt's down, and the next prompt's stands the Stop one down. EXCEPT for a session
     # whose id is unmarkable (ConvertTo-SessionKey refuses it): it publishes no claim, so nothing stands
-    # down, and arming at both boundaries doubles what such a session accumulates. The async pair, the
-    # `exit $LASTEXITCODE` wake shim and the 1200s timeout carry over from the retired row above for
-    # the reasons it records.
+    # down, and arming at both boundaries doubles what such a session accumulates. The async pair and
+    # the `exit $LASTEXITCODE` wake shim carry over from the retired row above for the reasons it
+    # records.
     #
-    # WHAT THIS ARMING COSTS, unmeasured and stated so the measurement looks for it. At least: each
-    # wake costs an extra model turn, and that turn's Stop drain then re-renders the same mail as it
-    # consumes it, because a wake shows and holds rather than consuming; output at Stop re-invokes the
-    # model, so that re-render is likely a second extra turn; an arrival DURING a turn wakes the running
+    # TIMEOUT 14400, AND THE WAIT PASSED WITH IT. At the script's 900s default a session idle longer
+    # than 15 minutes had no watcher, and measured 2026-11-29 two notes sat unseen in an idle Manager's
+    # inbox for over an hour. Claude Code enforces the timeout on an asyncRewake hook even in the
+    # background (code.claude.com/docs/en/hooks, "Run hooks in the background"), and documents no
+    # maximum, so four hours is a choice: long enough for an idle stretch of hours, short enough that
+    # an abandoned session's watcher still ends the same day. The shim passes -MaxWaitSeconds as the
+    # row's Timeout less $WAKE_WAIT_MARGIN, the headroom the retired row explains, so the pair is
+    # written into settings.json together (New-WakeShimCommand). The 14400 is the docs' word, not a
+    # measurement: the wake probe ran under the 1200 rows, and no run has yet held a watcher past
+    # 1200s. A clamp below 14400 inside Claude Code would kill watchers silently.
+    #
+    # WHAT THIS ARMING COSTS. At least: each wake costs an extra model turn, and that turn's Stop drain
+    # then re-renders the same mail as it consumes it, because a wake shows and holds rather than
+    # consuming; output at Stop re-invokes the model, so that re-render costs a second extra turn
+    # (measured 2026-11-29, an open finding in ADR 0161); an announce does not wake (mail-watch.ps1
+    # leaves [SESSION-ANNOUNCE] broadcasts to the boundary drain, since with the tier on every root
+    # each announce woke every idle peer); an arrival DURING a turn wakes the running
     # session mid-turn, for mail the turn's own Stop drain would have shown; mail written before a
     # watcher starts is that boundary's drain's, so mail it leaves over its caps waits for the next
     # boundary rather than waking anyone; mail written at or after the watcher starts is an arrival even
     # when that boundary's drain also listed it, so mail landing while the watcher arms may be shown
     # twice, once by the drain and once by a wake (Manager decision d20261129T062131653-5f1d2f,
-    # duplicates over loss); and an idle stretch longer than 900s has no watcher after that. A
-    # synchronous run of this hook would hold the prompt or the stop, and its exit 2 would block it;
-    # the async pair is what is meant to prevent that.
+    # duplicates over loss); an idle stretch longer than the watcher's wait has no watcher after that;
+    # and the UserPromptSubmit watcher now lives through a long turn, so an arrival at any point in a
+    # turn of up to four hours wakes it mid-turn, where at 900s only the first 15 minutes did. That
+    # row keeps the long wait because a turn that is interrupted fires no Stop, and its watcher is then
+    # the only one left. A synchronous run of this hook would hold the prompt or the stop, and its
+    # exit 2 would block it; the async pair is what is meant to prevent that.
     #
-    # OPT-IN UNTIL THE WAKE MEASUREMENT PASSES. Nothing has yet shown that a rewake reaches a session
-    # sitting IDLE at a prompt; scripts/coord/mail-wake-probe.ps1 states the procedure that would. So
-    # a run installs these rows only when -Script names them (mail-watch), and a run that does not name
-    # them leaves an installed copy exactly as it found it. Making them default rows is a later change,
-    # made once the measurement is recorded in ADR 0161.
-    @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/mail-watch.ps1"; Timeout = 1200; Msg = "Watching for urgent mail"; Marker = $URGENT_MARKER; Shim = "wake"; Async = $true; OptIn = $true }
-    @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/mail-watch.ps1"; Timeout = 1200; Msg = "Watching for urgent mail"; Marker = $URGENT_MARKER; Shim = "wake"; Async = $true; OptIn = $true }
+    # STILL OPT-IN, THOUGH THE WAKE MEASUREMENT PASSED. scripts/coord/mail-wake-probe.ps1's procedure
+    # passed on 2026-11-29 (ADR 0161 records it): a rewake woke a session idle at a prompt in about 3 s,
+    # and again after a woken turn. These rows are still OptIn until a separate change makes them
+    # defaults, so a run installs them only when -Script names them (mail-watch), and a run that does
+    # not name them leaves an installed copy exactly as it found it, its timeout included: a root
+    # installed under the old 1200, whose command passes no wait, keeps the script's 900s default and
+    # so a 15-minute window until `-Script mail-watch` runs there again.
+    @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/mail-watch.ps1"; Timeout = 14400; Msg = "Watching for urgent mail"; Marker = $URGENT_MARKER; Shim = "wake"; Async = $true; OptIn = $true }
+    @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/mail-watch.ps1"; Timeout = 14400; Msg = "Watching for urgent mail"; Marker = $URGENT_MARKER; Shim = "wake"; Async = $true; OptIn = $true }
 )
 
 # The unfiltered table, kept so a filter that matches nothing can tell the operator what DOES exist.
@@ -541,8 +571,12 @@ if ($Status) {
                 continue
             }
             if ($w.OptIn) {
-                # Absent is this row's default, so it never reads MISSING.
+                # Absent is this row's default, so it never reads MISSING. An install leaves an unnamed
+                # opt-in entry as found, timeout included, so an entry whose timeout is not the row's
+                # says so: for mail-watch that is a root still on the old short window.
                 $state = if ($ours.Count -gt 0) { "OPT-IN, INSTALLED" } else { "OPT-IN, absent (default; -Script $($w.Stem) installs it)" }
+                $stale = @(@($ours | ForEach-Object { @($_.hooks) }) | Where-Object { $_ -and [string]$_.command -match [regex]::Escape($w.Marker) -and [int]$_.timeout -ne $w.Timeout } | ForEach-Object { [int]$_.timeout })
+                if ($stale.Count -gt 0) { $state = "OPT-IN, INSTALLED, STALE (timeout $($stale -join ', ') against the row's $($w.Timeout); -Script $($w.Stem) updates it)" }
                 Write-Host ("    {0,-16} {1,-38} {2}" -f $w.Event, $w.Script, $state)
                 continue
             }
@@ -587,7 +621,13 @@ foreach ($path in $SettingsPath) {
                             switch ($w.Shim) {
                                 "announce" { New-AnnounceShimCommand }
                                 "notice" { New-NoticeShimCommand $w.Script $w.Marker $w.Notice }
-                                "wake" { New-WakeShimCommand $w.Script $w.Marker }
+                                "wake" {
+                                    $wait = if ($w.OptIn) { $w.Timeout - $WAKE_WAIT_MARGIN } else { 0 }
+                                    # A wait of 0 or less would drop the argument and run the script's
+                                    # default past this row's own timeout, so refuse the row instead.
+                                    if ($w.OptIn -and $wait -le 0) { throw "install-coordination: $($w.Event) $($w.Script) has Timeout $($w.Timeout), not above the $WAKE_WAIT_MARGIN s wake margin; nothing was written." }
+                                    New-WakeShimCommand $w.Script $w.Marker $wait
+                                }
                                 default { New-ShimCommand $w.Script $w.Marker }
                             }
                         )

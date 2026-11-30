@@ -531,3 +531,70 @@ Two results, and the second is the one that matters:
 >   idle at a prompt, with nobody typing. `scripts/coord/mail-wake-probe.ps1` states the procedure
 >   in its header. Making the row a default is a later change, made only after a pass and its wake
 >   latency are recorded here.
+>   **CORRECTED 2026-11-29:** the measurement ran the same day and passed; the next section records
+>   it. The rest of this bullet still holds: the rows are still opt-in.
+
+## Measured 2026-11-29: the idle wake passes, and three changes followed
+
+> **MEASURED 2026-11-29 (BACKLOG #1215).** Recorded by the Manager that ran it, with
+> `scripts/coord/mail-wake-probe.ps1` against a fresh desktop-app session on one config root with
+> the tier installed.
+>
+> - **The prompt and the turn's end were NOT held.** The session answered at once and went idle.
+> - **Probe 1 PASSED, latency about 3 s.** Its note was queued at 22:28:31.2Z; the session woke with
+>   no prompt and showed the probe's printed marker at 22:28:34Z.
+> - **Probe 2, the re-arm after a woken turn, PASSED, latency about 2 s.** Its note was queued at
+>   22:29:29.9Z and shown at 22:29:31Z. So the `Stop` arming
+>   re-arms after a turn that no prompt started, as the revival intended.
+> - **OPEN FINDING, not fixed here: each delivered message costs two turns.** After each wake the
+>   session took a second turn that showed the same mail again: the woken turn's `Stop` drain
+>   re-renders and consumes what the wake showed and held, and output at `Stop` re-invokes the
+>   model. The REVIVED note above predicted this as likely; it is now measured.
+> - **Installed beyond one root.** After the pass the tier was installed on all 10 config roots
+>   (2026-11-29). The installer's rows are still `OptIn`; making them defaults is a separate change.
+>
+> **Three changes followed, in `scripts/hooks/mail-watch.ps1` and the installer's opt-in rows:**
+>
+> 1. **The idle window is hours, not 15 minutes.** An idle Manager got two Lander notes at 14:41
+>    and 14:53 CT on 2026-11-29, and they sat in its inbox until 16:06, because the watcher gave up
+>    after 900 s and nothing else wakes an idle session. The opt-in rows now carry a hook timeout of
+>    14400 s, and the installed command passes `-MaxWaitSeconds 14100`, keeping the 300 s margin the
+>    script requires, so the pair is written into the settings file together. Claude Code's hooks
+>    reference says it *"still enforces `timeout` on a hook you run with `asyncRewake`"* and states no
+>    maximum, so four hours is a choice rather than a cap. **Unmeasured:** the probes above ran under
+>    the 1200 s rows, so nothing yet shows Claude Code letting a watcher live past 1200 s; a watcher
+>    process older than that on a re-installed root would show it. `install-coordination.ps1 -Status`
+>    names an installed entry whose timeout is not the row's as STALE. The script's own default stays 900 s: an
+>    entry installed at the old 1200 s passes no wait, so it keeps that 15-minute window, and is
+>    never killed at its timeout, until `install-coordination.ps1 -Script mail-watch` runs there
+>    again. A session whose id is unmarkable publishes no claim, so nothing stands its watchers down;
+>    its wait stays capped at 900 s rather than letting hours of watchers pile up.
+> 2. **An announce does not wake a session.** Once every root had the tier, an announce from
+>    another worktree woke the probe session with no probe token in it, so every
+>    `[SESSION-ANNOUNCE]` broadcast woke every idle peer at one or two turns each. The watcher now
+>    leaves out of what it acts on a message in the hook's own envelope: kind `broadcast`, a first
+>    line starting with the tag, and a last line starting with the hook's fixed `via:` text. It waits
+>    in the inbox for the boundary drain, which shows it if it is still live; the hook's 120-minute
+>    TTL means an announce that outlives a longer idle stretch is swept to `expired/` unshown. A
+>    hand-sent broadcast, a note quoting the tag, and a file the watcher cannot read or parse, or one
+>    too long to be an announce, all still wake.
+> 3. **The idle poll is cheaper, and what a watcher costs is measured.** An inbox with no `*.json`
+>    file is now answered by one directory enumeration, before any listing or predicate. Measured on
+>    2026-11-29 on one Windows host against a fixture box, one watcher armed at `Stop`, old and new
+>    code run side by side, CPU from the process's own CPU time over 120 s after a 60 s warm-up,
+>    working set sampled every 5 s, three pairs each:
+>
+>    | inbox while idle | old CPU, 120 s | new CPU, 120 s | working set, both |
+>    |---|---|---|---|
+>    | exists and is empty, as a `Stop` drain leaves it | 0.92 to 1.14 s | 0.61 to 0.66 s | 118 to 144 MB |
+>    | never created | 0.39 to 0.61 s | 0.45 to 0.72 s | 120 to 142 MB |
+>
+>    One pass of the loop body, timed in-process over 2000 passes, fell from 9.5 ms to 0.6 ms of CPU
+>    for an empty inbox; for a missing one, both are about 1 ms, and the whole-process difference is
+>    inside the run-to-run spread. A bare `pwsh` sleeping in a loop held 79 to 95 MB, so most of a
+>    watcher's memory is the process, and nothing here reduces it: an idle session's watcher holds
+>    about 120 to 140 MB for up to four hours. At about 0.5 percent of one core, four idle hours cost
+>    about 75 s of CPU. **The poll interval stays 3 s:** paired runs at 5 s used MORE CPU than at
+>    3 s, for the old loop and the new alike (0.80 to 1.03 s against 0.50 to 0.66 s per 120 s), by a
+>    mechanism nobody measured. A one-time garbage collection after arming was also tried, and
+>    dropped: it changed neither number.
