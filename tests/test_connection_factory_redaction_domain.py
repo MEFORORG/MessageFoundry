@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import functools
 import importlib
 import inspect
 import json
@@ -120,12 +121,20 @@ def _is_credential_param(name: str) -> bool:
     return any(t in low for t in CREDENTIAL_ISH)
 
 
-def _factories_returning_a_spec() -> list[tuple[str, str]]:
+@functools.cache
+def _factories_returning_a_spec() -> tuple[tuple[str, str], ...]:
     """AST-enumerate `(module, name)` for every function annotated `-> ConnectionSpec`.
 
     Annotation-based on purpose: it needs no import, no execution and no registry, so a factory cannot
     hide from the domain by being unexported. `messagefoundry.__all__` is NOT the domain -- four of
     these are public and absent from it, and one of those four is the leak this file exists for.
+
+    CACHED, and returned as a tuple so no caller can change the cached copy (BACKLOG #8688). Every
+    call used to parse every module in the package, and
+    ``tests/test_credential_parameter_mapping.py::test_the_domain_is_every_spec_returning_factory``
+    called it once per factory it looks up, which took that test near the per-test ``--timeout`` on a
+    CI runner. A test that changes ``PKG`` or the files under it must call ``cache_clear()`` on the
+    copy of this module it uses; ``FACTORIES`` below is built at import and is not recomputed.
     """
     found: list[tuple[str, str]] = []
     for path in sorted(PKG.rglob("*.py")):
@@ -142,7 +151,7 @@ def _factories_returning_a_spec() -> list[tuple[str, str]]:
                 and not node.name.startswith("_")
             ):
                 found.append((mod, node.name))
-    return found
+    return tuple(found)
 
 
 def _resolve(mod: str, name: str) -> Any | None:
@@ -574,6 +583,25 @@ def test_the_domain_covers_every_spec_returning_function() -> None:
         f"domain shrank to {len(covered)}; it was 23 when #1206 was fixed. A shrinking domain is how "
         "this defect class recurs -- it has done so four times."
     )
+
+
+def test_the_domain_walk_is_cached() -> None:
+    """BACKLOG #8688. Uncached, a caller that looks the domain up in a loop re-parses the package each
+    time, and a test that does so can cross the per-test ``--timeout``; under xdist that reports only
+    a crashed worker, with no stack dump.
+
+    pytest loads this file as a bare module, and its importers load it again as ``tests.``, each copy
+    with its own cache, so both are checked. The result must be non-empty: two empty tuples are the
+    same object in CPython, so an empty result would pass the identity check with no cache at all.
+    """
+    from tests import test_connection_factory_redaction_domain as imported
+
+    for walk in (_factories_returning_a_spec, imported._factories_returning_a_spec):
+        first = walk()
+        assert first, (
+            "the walk found no spec-returning factory, so the identity check proves nothing"
+        )
+        assert walk() is first, "the domain walk is not cached"
 
 
 def test_the_injection_vocabulary_covers_every_key_the_engine_itself_classifies() -> None:
