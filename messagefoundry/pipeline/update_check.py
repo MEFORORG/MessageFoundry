@@ -12,7 +12,9 @@ content, no dependency list, no host data.
 :class:`UpdateCheckRunner` clones the established background-monitor pattern of
 :class:`~messagefoundry.pipeline.cert_expiry.CertExpiryRunner` /
 :class:`~messagefoundry.pipeline.retention.RetentionRunner`: a small, engine-owned, cooperatively-
-cancellable task whose ``run_once`` is a deterministic test seam (the loop only governs cadence). On a
+cancellable task whose ``run_once`` is a deterministic test seam (the loop only governs cadence). The
+loop itself reads the metadata in a thread, since the read scans the import path's directories, and
+hands the result to the same diff (vault BACKLOG #6836). On a
 diff it raises one advisory ``update_available`` AlertSink event and stores the latest result so the
 ``/status`` field can read it. The live-egress path (ADR 0026 §2) is **not** built here.
 
@@ -103,19 +105,19 @@ def installed_pinned_version() -> str | None:
 
     Also ``None``, with a warning, when the metadata cannot be read: ``importlib.metadata`` suppresses
     only some read errors, so another ``OSError``, or a METADATA file that is not UTF-8
-    (``UnicodeDecodeError``, a ``ValueError``), escapes it; and a METADATA file with no ``Version``
-    gives ``None`` despite the annotation, with a DeprecationWarning saying it will become a
-    ``KeyError`` (vault BACKLOG #6836). A version diff must never fail because of the install it
-    reads."""
+    (``UnicodeDecodeError``, a ``ValueError``), escapes it (vault BACKLOG #6836). The ``Version`` is
+    read with ``.get`` rather than through ``metadata.version``, which for a METADATA file with no
+    ``Version`` returns ``None`` with a DeprecationWarning that it will become a ``KeyError``, and
+    raises that warning where warnings are errors. A version diff must never fail because of the
+    install it reads."""
     try:
-        pinned: object = metadata.version(PACKAGE_NAME)
+        package = metadata.metadata(PACKAGE_NAME)
     except metadata.PackageNotFoundError:
         return None
     except (OSError, ValueError) as exc:
         log.warning("update check: could not read the installed version metadata (%s)", exc)
         return None
-    except KeyError:  # a missing Version, once importlib.metadata stops returning None for it
-        pinned = None
+    pinned = package.get("Version") if package is not None else None
     if not isinstance(pinned, str):
         log.warning("update check: the installed version metadata names no version")
         return None
@@ -217,8 +219,9 @@ class UpdateCheckRunner:
     def run_once(self) -> UpdateCheckResult:
         """Run the no-network diff once: compare the running version against the installed/pinned one,
         store the result for ``/status``, and emit a single ``update_available`` alert when the running
-        build is older. Synchronous (metadata read only — no I/O that blocks meaningfully) and pure of
-        side effects beyond the (best-effort) alert + the stored result. Never raises on a sink error."""
+        build is older. Synchronous, so it reads the metadata on the calling thread: the supervised loop
+        does not call it, and reads in a thread instead. Pure of side effects beyond the (best-effort)
+        alert + the stored result. Never raises on a sink error."""
         return self._apply(self._pinned_source())
 
     def _apply(self, pinned: str | None) -> UpdateCheckResult:

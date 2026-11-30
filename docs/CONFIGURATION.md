@@ -1430,7 +1430,7 @@ Because the local diff is cheap and PHI-safe it is **on by default** (zero phone
 | Key | Type | Default | Notes |
 |---|---|---|---|
 | `enabled` | bool | `true` | emit the `/status` field + the `update_available` alert. `false` = suppress both |
-| `check_interval_seconds` | float | `86400` | diff cadence (the diff is trivial; daily is ample). Must be a finite number `> 0`: NaN and `inf` are refused at load |
+| `check_interval_seconds` | float | `86400` | diff cadence (the diff is trivial; daily is ample). Must be `> 0` |
 | `mode` | str | `"local"` | the no-network diff (the only MVP value). `"live"` (the constrained-egress path, ADR 0026 §2) is **defined but rejected at load**, so a config can never silently turn the check into a phone-home out of a PHI system |
 | `index_url`, `index_allowed_hosts` | str / list | unset | forward-compat for the future `"live"` mode only — **accepted-but-unused** in the MVP |
 

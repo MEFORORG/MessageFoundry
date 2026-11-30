@@ -10,6 +10,7 @@ import errno
 import logging
 import math
 import threading
+import warnings
 from importlib import metadata
 from pathlib import Path
 
@@ -135,14 +136,15 @@ def test_settings_bad_mode_rejected() -> None:
 
 
 def test_settings_bad_interval_rejected() -> None:
-    with pytest.raises(ValueError, match="finite number > 0"):
+    with pytest.raises(ValueError, match="must be > 0"):
         UpdateCheckSettings(check_interval_seconds=0)
 
 
 @pytest.mark.parametrize("interval", [math.nan, math.inf])
 def test_settings_non_finite_interval_rejected(interval: float) -> None:
-    # Vault BACKLOG #6836: NaN passed the ``<= 0`` test; cert_monitor's validator already refuses it.
-    with pytest.raises(ValueError, match="finite number > 0"):
+    # Vault BACKLOG #6836 suspected NaN passed the field's ``<= 0`` test. It does, but the model-wide
+    # non-finite refusal (BACKLOG #5769) catches it after; this pins that the runner never sees one.
+    with pytest.raises(ValueError, match="finite number"):
         UpdateCheckSettings(check_interval_seconds=interval)
 
 
@@ -242,25 +244,43 @@ def test_metadata_that_is_not_utf8_reads_as_no_pinned_version(
     assert "could not read the installed version metadata" in caplog.text
 
 
-def test_metadata_with_no_version_reads_as_no_pinned_version(
+def test_readable_probe_metadata_reads_its_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Measured on 3.14: metadata.version returns None, not a string, when METADATA names no
-    Version, and the diff would then fail on it."""
+    """The control: the same probe distribution, readable, is found and its version read."""
+    _install_probe_distribution(
+        tmp_path, b"Metadata-Version: 2.1\nName: mefor-probe-6836\nVersion: 1.0\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(update_check_mod, "PACKAGE_NAME", "mefor-probe-6836")
+    assert installed_pinned_version() == "1.0"
+
+
+def test_metadata_with_no_version_reads_as_no_pinned_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Measured on 3.14: metadata.version returns None for a METADATA with no Version, with a
+    DeprecationWarning that it will become a KeyError, so a run with warnings as errors raised it."""
     _install_probe_distribution(tmp_path, b"Metadata-Version: 2.1\nName: mefor-probe-6836\n")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(update_check_mod, "PACKAGE_NAME", "mefor-probe-6836")
-    assert installed_pinned_version() is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
+            assert installed_pinned_version() is None
+    assert "names no version" in caplog.text
 
 
 def test_an_os_error_reading_metadata_reads_as_no_pinned_version(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def _unreadable(_name: str) -> str:
+    def _unreadable(_name: str) -> metadata.PackageMetadata:
         raise OSError(errno.EIO, "I/O error")
 
-    monkeypatch.setattr(metadata, "version", _unreadable)
-    assert installed_pinned_version() is None
+    monkeypatch.setattr(metadata, "metadata", _unreadable)
+    with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
+        assert installed_pinned_version() is None
+    assert "could not read the installed version metadata" in caplog.text
 
 
 async def test_a_failing_pinned_source_does_not_fail_start(
