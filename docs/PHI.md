@@ -2777,7 +2777,7 @@ both are described below:
 | The leak-check refuses when | Where it looks |
 | --- | --- |
 | The message has no parseable MSH, or its structure cannot be parsed (`AnonError`) | The whole message |
-| The first line, or any later `MSH`, `BHS` or `FHS` line, names other delimiters than the message's first `MSH` (`AnonError`, raised by the anonymizer before the leak-check runs, on both adapters; BACKLOG #5540). A single message can meet this refusal: a line break in a free-text value becomes a segment break, so text after it that starts with `MSH|`, `BHS|` or `FHS|` reads as a header line, and is refused unless it names the first `MSH`'s delimiters. Repair or remove the header line whose delimiters differ, then retry | The whole message |
+| The first line, or any later `MSH`, `BHS` or `FHS` line, names other encoding characters than the message's first `MSH` (`AnonError`, raised by the anonymizer before the leak-check runs, on both adapters; BACKLOG #5540). A header line other than the first `MSH` that names another field separator is refused before this check, as a line no rule can reach whose first field is not a segment id: that row, below, applies, with its advice. A single message can meet this refusal: a line break in a free-text value becomes a segment break, so text after it that starts with `MSH|`, `BHS|` or `FHS|` reads as a header line, and is refused unless it names the first `MSH`'s encoding characters. Anonymize each message on its own, under its own header line; do not delete or edit a header line to get past this refusal | The whole message |
 | A known partner, vendor or site token, or a routable IPv4 address, survives | The whole message |
 | A routable IPv6 address appears. An IPv6 address the check can read counts unless it is unspecified, loopback, link-local, unique-local, multicast without the P flag, or in a documentation range (`2001:db8::/32`, `3fff::/20`). A multicast address with the P flag set is refused, whether or not it embeds a prefix: that includes the RFC 3306 and RFC 3956 forms and source-specific `ff3x::/32`. An IPv4-mapped or IPv4-compatible one counts when its IPv4 part is routable. An allowed address is not routable on the internet, but it can still name a site or a device: a unique-local address carries its site's random Global ID, and a link-local one built from a MAC carries that MAC. The forms it cannot read are below (BACKLOG #5654) | Fields no rule maps, what a retarget of a default field leaves past its first component, and the components an `id`, `mrn`, `ssn` or `dln` rule keeps past its first, as for the SSN and phone rows. In the MSH header, MSH-2 past its four encoding characters and every field from MSH-3 on that no rule rewrites, a field under a `keep` included, as written and decoded, and the part past component 1 of a header field an `id`, `mrn`, `ssn` or `dln` rule rewrites. Not checked, at least: MSH-1, the encoding characters, and component 1 of a field a rule rewrites, which holds the surrogate |
 | The header's `MSH-12` version is made of digits and dots, and one run of digits is longer than 32 (`AnonError`, raised by the anonymizer before the leak-check runs) | The header |
@@ -3002,18 +3002,19 @@ fields hold delimiters. An overlay with such a rule is refused when it loads, wi
 that names the file and the field (vault BACKLOG #2997). A rule set built in code is refused at
 each message. A `keep` on any of them is allowed, because it rewrites nothing. A rule
 for field 0 of any segment, which is the segment id, is refused whatever its kind: `PID-0` is not
-a whole-field address, so the rule is refused when it is built or loaded (BACKLOG #2330). A later
-MSH line that carries data where `MSH-2`'s encoding characters belong names other delimiters
-than the first `MSH`, so both anonymizers refuse the message (BACKLOG #5540). Data after the four
-encoding characters is not refused by that check, and no rule can scrub it. Repair or remove
-that line.
+a whole-field address, so the rule is refused when it is built or loaded (BACKLOG #2330). Data
+after the four encoding characters of a later MSH line's `MSH-2` is not refused by the
+encoding-character row above, and no rule can scrub it. Repair or remove that line. Not checked,
+at least: data where the first `MSH`'s encoding characters belong, such as `MSH|123-45-6789|`.
+Both anonymizers read it as the message's delimiters and emit it (BACKLOG #5540).
 
 **The two anonymizers still differ on some inputs, at least these:**
 
 - A header not in capitals, such as `Msh`. The engine refuses the message. The tee emits it.
 - A line ahead of the header that is not a BHS or FHS and that the check does not refuse: a line
   with fields, or a bare id the header's version defines. The tee emits the line, and its
-  leak-check walks it against the header's version. The engine's parser refuses at least a message that leads with a `PID` line.
+  leak-check walks it against the header's version. The engine's parser refuses at least a
+  message that leads with a `PID` line.
 - Whitespace after the last field of the last line. The engine's parser trims it before a rule
   reads the value, and the tee does not. So a date in that field is filled by the engine and
   emptied by the tee. A control byte there that the parser's trim removes, at least TAB, FF,

@@ -78,6 +78,11 @@ _C0_ESCAPES = ["\x07", "\x1b", "\x01", "\x1a"]
 
 
 _C0_ESCAPE_REFUSAL = "declares a C0 control character as its escape or truncation"
+#: The remedy the C0 escape refusal states, and the tee's run line repeats.
+_C0_ESCAPE_REMEDY = (
+    "Declare an escape and truncation character in MSH-2 that is not a control character, "
+    "then retry."
+)
 
 
 @pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
@@ -91,6 +96,7 @@ def test_a_message_that_declares_a_c0_escape_character_is_refused(
     ruled field holds the byte: MSH-2 itself, and every field no rule maps, would still carry it."""
     with pytest.raises(anon.AnonError, match=_C0_ESCAPE_REFUSAL) as caught:
         anon.anonymize(_pid(cx4.format(e=escape), f"^~{escape}&"), salt=_SALT)
+    assert _C0_ESCAPE_REMEDY in str(caught.value)
     assert _NEEDLE not in str(caught.value)
     assert _MARK not in str(caught.value)
 
@@ -370,7 +376,10 @@ def test_no_hex_escape_the_site_code_pass_rewrites_decodes_to_a_c0_byte(
 
 _FIRST_LINE_REFUSAL = "first line names other delimiters than its MSH"
 #: The remedy both delimiter refusals state, and the tee's run line repeats.
-_HEADER_REMEDY = "Repair or remove the header line whose delimiters differ, then retry."
+_HEADER_REMEDY = (
+    "Anonymize each message on its own, under its own header line; do not delete or edit a "
+    "header line to get past this refusal."
+)
 
 
 @pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
@@ -473,8 +482,9 @@ def test_the_tee_run_line_gives_a_header_refusal_its_own_remedy(
 ) -> None:
     """``python -m tee anonymize-captures`` prints no refusal's own text, so its run line is where
     the remedy has to be. A message refused for a first line or a later header line naming other
-    delimiters, or for a C0 escape character, is told to repair or remove the header line, never
-    to extend the rule map or add a keep, which would not help."""
+    encoding characters is told to anonymize each message under its own header line, and one
+    refused for a C0 escape character to declare one that is not a control character. Neither is
+    told to extend the rule map or add a keep, which would not help."""
     monkeypatch.setattr("tee.__main__._configure_logging", lambda level: None)
     path = str(tmp_path / "hdr.db")
     raws = [
@@ -502,8 +512,10 @@ def test_the_tee_run_line_gives_a_header_refusal_its_own_remedy(
     out = tmp_path / "ds.jsonl"
     assert tee_main(["anonymize-captures", "--db", path, "--out", str(out)]) == 1
     (error,) = [line for line in capsys.readouterr().err.splitlines() if line.startswith("error:")]
-    assert f"{len(raws)} of them had a header line that names other delimiters" in error
+    assert "2 of them had a header line that names other delimiters" in error
     assert _HEADER_REMEDY in error
+    assert "1 of them declared a C0 control character as the escape" in error
+    assert _C0_ESCAPE_REMEDY in error
     assert "xtend the rule map or add a keep" not in error
     assert "For the others:" not in error
     assert _NEEDLE not in error and _MARK not in error

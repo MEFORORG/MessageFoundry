@@ -53,13 +53,29 @@ from .surrogates import (
 
 
 class HeaderDelimitersRefused(AnonError):
-    """A header line names other delimiters than the first MSH, or declares a C0 escape or
-    truncation character (vault BACKLOG #5540). Body-free. Neither a rule nor a keep helps,
-    because the header line is the cause: :data:`HEADER_LINE_REMEDY` is the remedy."""
+    """The first line, or a later MSH, BHS or FHS line, names other delimiters than the first
+    MSH (vault BACKLOG #5540). Body-free. Neither a rule nor a keep helps, and deleting or editing
+    the header line would defeat the refusal: its text states :data:`HEADER_LINE_REMEDY`."""
 
 
 #: The remedy a :class:`HeaderDelimitersRefused` states.
-HEADER_LINE_REMEDY = "Repair or remove the header line whose delimiters differ, then retry."
+HEADER_LINE_REMEDY = (
+    "Anonymize each message on its own, under its own header line; do not delete or edit a "
+    "header line to get past this refusal."
+)
+
+
+class ControlEscapeRefused(AnonError):
+    """An MSH, BHS or FHS line's MSH-2 declares a C0 control character as its escape or truncation
+    character (vault BACKLOG #5540). Body-free. Neither a rule nor a keep helps: its text states
+    :data:`CONTROL_ESCAPE_REMEDY`."""
+
+
+#: The remedy a :class:`ControlEscapeRefused` states.
+CONTROL_ESCAPE_REMEDY = (
+    "Declare an escape and truncation character in MSH-2 that is not a control character, "
+    "then retry."
+)
 
 
 def _segment_id(path: str) -> str:
@@ -198,9 +214,9 @@ def _refuse_c0_escape_character(text: str) -> None:
             continue
         encoding = line[4:].split(line[3], 1)[0]
         if any(char < " " for char in encoding[2:3] + encoding[4:]):
-            raise HeaderDelimitersRefused(
+            raise ControlEscapeRefused(
                 "message MSH-2 declares a C0 control character as its escape or truncation "
-                "character — refusing to emit"
+                "character — refusing to emit. " + CONTROL_ESCAPE_REMEDY
             )
 
 
