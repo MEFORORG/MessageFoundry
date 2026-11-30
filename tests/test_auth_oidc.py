@@ -566,6 +566,8 @@ _MALFORMED_AMRS = [
     pytest.param(["mfa", True], id="bool-element"),
     pytest.param(["mfa", ["x"]], id="nested-array-element"),
     pytest.param(["mfa", {"a": 1}], id="object-element"),
+    pytest.param([5, "mfa"], id="first-element"),
+    pytest.param(["pwd", "mfa", 5], id="third-element"),
     pytest.param("mfa", id="bare-string"),
     pytest.param(None, id="null"),
     pytest.param({"mfa": True}, id="object"),
@@ -592,7 +594,8 @@ def test_a_malformed_amr_does_not_satisfy_the_mfa_gate(
         "id_token amr is malformed and it carries no configured acr MFA indication"
     )
     assert [r.getMessage() for r in caplog.records] == [
-        "OIDC id_token amr is not an array of strings; it is read as no amr"
+        "OIDC id_token amr is not an array of strings; it is read as no amr. "
+        "Make the identity provider send amr as an array of strings"
     ]
 
 

@@ -460,7 +460,10 @@ def _check_mfa_gate(
     )
     amr: tuple[str, ...] = () if malformed_amr or not isinstance(raw_amr, list) else tuple(raw_amr)
     if malformed_amr:
-        _log.warning("OIDC id_token amr is not an array of strings; it is read as no amr")
+        _log.warning(
+            "OIDC id_token amr is not an array of strings; it is read as no amr. "
+            "Make the identity provider send amr as an array of strings"
+        )
     acr = claims.get("acr")
     acr_str = acr if isinstance(acr, str) else None
 

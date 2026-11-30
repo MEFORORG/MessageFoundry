@@ -914,7 +914,7 @@ below that, at 1 s, because M is an average and some people are faster. The comm
   step-up faster than the floor on every try. The step-up is then refused each time. At such a site,
   list the `amr` values that method sends in `oidc_callback_floor_exempt_amr` (BACKLOG #2388),
   rather than setting `oidc_callback_min_elapsed_seconds` to `0`. A callback whose signature-verified
-  `amr` names a listed value skips the floor, and every other callback keeps it. The exemption proves
+  `amr` is an array of strings and names a listed value skips the floor, and every other callback keeps it (for an `amr` of any other shape, the `oidc_require_mfa_claim` row of [CONFIGURATION.md](CONFIGURATION.md#auth--authentication--rbac) gives the refusal and the fix). The exemption proves
   a device or a stored credential answered, not that a person acted, so it is a named loosening
   ([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md)). A value `oidc_mfa_amr_values` also accepts is
   refused at load while the claim gate is on. **This paragraph is the source of record for which
