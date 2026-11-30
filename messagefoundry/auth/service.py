@@ -18724,8 +18724,8 @@ class AuthService:
                 )
                 enabled = spent is not None
             if not enabled:
-                # The refused confirm ends the session itself (THE RETRY, below), so the guard does
-                # not revoke it a third time on a raise from there.
+                # The refused confirm asks for its own revoke (THE RETRY, below), outside this
+                # guard, so the guard does not ask a third time on a raise from there.
                 guarded = False
                 # BACKLOG #2224, #3025: the conditional enable matched no row, for example because
                 # an administrator's reset cleared the staged secret inside the rotation window, a
@@ -18842,7 +18842,8 @@ class AuthService:
                 # Named before any await, so a cancel that lands during the revoke, and replaces
                 # this exception, cannot lose the original class from the log.
                 _log.error(
-                    "a TOTP enrolment for %s raised %s after its rotation; ending the session",
+                    "a TOTP enrolment for %s raised %s after its rotation; asking the store to"
+                    " end its session",
                     scrub_log_argument(identity.username),
                     type(exc).__name__,
                 )
@@ -18866,7 +18867,8 @@ class AuthService:
                         )
                     except Exception:  # noqa: BLE001 -- the original exception is the answer
                         _log.exception(
-                            "a TOTP enrolment for %s could not record the session it ended",
+                            "a TOTP enrolment for %s could not record its request to end the"
+                            " session",
                             scrub_log_argument(identity.username),
                         )
             raise

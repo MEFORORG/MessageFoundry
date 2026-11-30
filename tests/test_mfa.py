@@ -2946,7 +2946,7 @@ async def test_a_refused_enable_whose_refusal_row_raises_still_answers_session_l
     ids=["raise", "cancelled"],
 )
 async def test_an_enable_that_raises_ends_the_rotated_session(
-    monkeypatch: pytest.MonkeyPatch, fault: BaseException
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fault: BaseException
 ) -> None:
     """RED when: a raise or a cancellation from ``enable_totp``, after the rotation, leaves the
     rotated session live and stamped MFA-verified, with its token handed back to no one (BACKLOG
@@ -2961,10 +2961,19 @@ async def test_an_enable_that_raises_ends_the_rotated_session(
             raise type(fault)(*fault.args)
 
         monkeypatch.setattr(store, "enable_totp", broken_enable)
-        with pytest.raises(type(fault)):
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(type(fault)),
+        ):
             await service.confirm_mfa_enrollment(identity, fresh_totp(enroll.secret), token=token)
         assert await store.list_sessions(identity.user_id) == [], (
             "the rotated session was left live after the enable raised"
+        )
+        # The guard only asks the store; its log line must not say the session ended.
+        assert any(
+            r.levelno == logging.ERROR
+            and "after its rotation; asking the store to end its session" in r.getMessage()
+            for r in caplog.records
         )
         assert (await service.mfa_status(identity)).enabled is False
         rows = await store.list_audit(action="auth.session_rotation_failed", limit=10)
@@ -3017,7 +3026,7 @@ async def test_an_enrolled_row_that_raises_ends_the_rotated_session(
 
 
 async def test_a_defect_writing_the_guards_row_does_not_replace_the_original_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """RED when: a defect from the guard's ``auth.session_rotation_failed`` row propagates in
     place of the exception the confirm raised (BACKLOG #8156 item 17, review round-c666e443)."""
@@ -3038,9 +3047,16 @@ async def test_a_defect_writing_the_guards_row_does_not_replace_the_original_err
 
         monkeypatch.setattr(store, "enable_totp", broken_enable)
         monkeypatch.setattr(store, "record_audit", defective_row)
-        with pytest.raises(RuntimeError, match="the store refused the enable"):
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(RuntimeError, match="the store refused the enable"),
+        ):
             await service.confirm_mfa_enrollment(identity, fresh_totp(enroll.secret), token=token)
         assert await store.list_sessions(identity.user_id) == []
+        assert any(
+            "could not record its request to end the session" in r.getMessage()
+            for r in caplog.records
+        )
     finally:
         await store.close()
 

@@ -4421,19 +4421,14 @@ the first attempt is refused and the retry does not land either, or because the 
 a cancellation or a raise the helper does not answer False, so no second attempt runs; the
 `auth.session_rotated` audit write raises, after the rotation and before `enable_totp`; a
 cancellation lands during the session-cap run that follows the rotation, also before `enable_totp`;
-or, after `AuthService.confirm_mfa_enrollment` has returned the new token, a cancellation or a code
-defect stops the route before it answers, for example while it counts the account's other sessions.
-That last case asks for no revoke and writes no failure row, and TOTP is on.
-Outside the refused confirm's own revoke, which the first case above covers, a raised `Exception` or a
-cancellation after the rotation has handed `AuthService.confirm_mfa_enrollment` its token and before
-that method returns, for example from `enable_totp` itself or from the `auth.mfa_enrolled` audit
-write after `enable_totp` turned TOTP on, first asks the store to end the rotated session, and asks
-again when that first ask does not land, unless a cancellation lands during it (BACKLOG #8156).
-Except on a cancellation, it then writes `auth.session_rotation_failed` with reason `raised`,
-softly, and `revokes_landed`. The session stays
-live when no ask lands. Ending it changes nothing about TOTP: after the `auth.mfa_enrolled` raise,
-TOTP stays on with recovery codes nobody saw, and so it does wherever `enable_totp` committed before
-it raised.
+or the route fails after `AuthService.confirm_mfa_enrollment` has returned the new token.
+Between the rotation handing `AuthService.confirm_mfa_enrollment` its token and that method
+returning, a raised `Exception` or a cancellation first asks the store to end the rotated session,
+and asks again when that first ask does not land, unless a cancellation lands during it (BACKLOG
+#8156). Except on a cancellation, it then attempts an `auth.session_rotation_failed` row with reason
+`raised`. This guard does not cover the refused confirm's exit, or anything after the confirm
+returns. The session stays live when no ask lands. Asking changes nothing about TOTP: wherever
+`enable_totp` committed, TOTP stays on with recovery codes nobody saw.
 While the session lives, it counts as a full session under `[auth].max_sessions_per_user`.
 Its token is not handed back in any case. The compare is on the stored ciphertext, so at least a
 store-key rotation that re-encrypts the column inside the window refuses too. That refusal reads as
