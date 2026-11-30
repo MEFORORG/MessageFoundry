@@ -38,7 +38,7 @@ from messagefoundry.config.settings import TlsSettings
 from messagefoundry.config.tls_policy import TrustAnchorPolicy
 from messagefoundry.pipeline import Engine
 from messagefoundry.transports import ai_broker as ai_broker_mod
-from messagefoundry.transports.ai_broker import AiBroker
+from messagefoundry.transports.ai_broker import AiBroker, AiOpenerSlot
 from tests.test_ai_broker_revocation_guard import (  # noqa: F401  # fixtures, used by name
     _ENFORCING,
     _broker,
@@ -87,63 +87,86 @@ def _join_each_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     the call's arguments and its future the call's result: the route's broker build holds the
     app's opener slot that way, and its chat call the broker. A collection that runs before that
     worker is scheduled again finds the slot, its opener and the context still reachable, so a
-    test asserting they are gone failed at random on a loaded runner. Joined, no thread outlives
-    its call, so whatever such a test still finds held is held by something else."""
+    test asserting they are gone failed at random on a loaded runner. Joined, no thread a
+    ``to_thread`` call ran on outlives the call. A thread reached another way, at least
+    ``loop.run_in_executor`` and Starlette's own thread pool, is not joined. The call still runs
+    off the loop, as the route's comment needs: the broker build takes a lock a worker may hold."""
 
     async def to_thread(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        loop = asyncio.get_running_loop()
         call = functools.partial(contextvars.copy_context().run, func, *args, **kwargs)
-        executor = ThreadPoolExecutor(max_workers=1)
-        try:
-            return await loop.run_in_executor(executor, call)
-        finally:
-            # Blocks the loop only until a worker whose call has already returned exits.
-            executor.shutdown(wait=True)
+        # Leaving the block joins the worker on the loop's thread: at once for a call that has
+        # returned, and for the rest of the call if the await is cancelled first.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return await asyncio.get_running_loop().run_in_executor(executor, call)
 
     monkeypatch.setattr(asyncio, "to_thread", to_thread)
 
 
-def _workers_keep_their_last_item(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
-    """Make every thread-pool worker keep the work item it just ran, after the call's result is
-    delivered, until its own executor is shut down. That is the competing reference behind
-    BACKLOG #8413, made on purpose: a worker the OS has not yet rescheduled holds the item for a
-    moment, and this one holds it until something waits for the worker to exit. Returns what
-    releases every worker still holding, for the caller's ``finally``."""
-    holds: dict[threading.Thread, threading.Event] = {}
-    guard = threading.Lock()
-    released = threading.Event()
+class _KeptItems:
+    """Make a thread-pool worker that ran one of the route's AI calls keep that work item, after
+    the call's result is delivered, until a shutdown that joins the worker begins. That is the
+    competing reference behind BACKLOG #8413, made on purpose: a worker the OS has not yet
+    rescheduled holds the item for a moment, and this one holds it until something waits for it.
 
-    def hold_for(worker: threading.Thread) -> threading.Event:
-        with guard:
-            hold = holds.setdefault(worker, threading.Event())
-            if released.is_set():  # a call still running at release must not hold for ever
+    Only an item whose call carries an ``AiOpenerSlot`` or an ``AiBroker`` is kept, so every
+    other pool in the process runs as it does. ``count`` is how many were kept, so a test can
+    show the hold engaged. ``release`` lets every kept item go, for the caller's ``finally``."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.count = 0
+        self._holds: dict[threading.Thread, threading.Event] = {}
+        self._guard = threading.Lock()
+        self._released = False
+        run = concurrent.futures.thread._WorkItem.run
+        shutdown = ThreadPoolExecutor.shutdown
+
+        def run_then_keep(item: object, *args: Any, **kwargs: Any) -> None:
+            run(item, *args, **kwargs)  # type: ignore[arg-type]
+            if _carries_the_route(item):
+                with self._guard:
+                    self.count += 1
+                # ``item``, with its task and its future, stays referenced while this waits.
+                self._hold(threading.current_thread()).wait()
+
+        def release_then_shut_down(
+            executor: ThreadPoolExecutor, wait: bool = True, *, cancel_futures: bool = False
+        ) -> None:
+            # Only a shutdown that joins releases: one that does not leaves the race open.
+            if wait:
+                with executor._shutdown_lock:
+                    workers = list(executor._threads)
+                for worker in workers:
+                    self._hold(worker).set()
+            shutdown(executor, wait=wait, cancel_futures=cancel_futures)
+
+        monkeypatch.setattr(concurrent.futures.thread._WorkItem, "run", run_then_keep)
+        monkeypatch.setattr(ThreadPoolExecutor, "shutdown", release_then_shut_down)
+
+    def _hold(self, worker: threading.Thread) -> threading.Event:
+        with self._guard:
+            hold = self._holds.setdefault(worker, threading.Event())
+            if self._released:  # an item kept after release must not wait for ever
                 hold.set()
             return hold
 
-    run = concurrent.futures.thread._WorkItem.run
-    shutdown = ThreadPoolExecutor.shutdown
-
-    def run_then_keep(self: object, ctx: object) -> None:
-        run(self, ctx)  # type: ignore[arg-type]
-        # ``self``, the item, with its task and its future, stays referenced while this waits.
-        hold_for(threading.current_thread()).wait()
-
-    def release_then_shut_down(
-        self: ThreadPoolExecutor, wait: bool = True, *, cancel_futures: bool = False
-    ) -> None:
-        for worker in list(self._threads):
-            hold_for(worker).set()
-        shutdown(self, wait=wait, cancel_futures=cancel_futures)
-
-    def release_all() -> None:
-        with guard:
-            released.set()
-            for hold in holds.values():
+    def release(self) -> None:
+        with self._guard:
+            self._released = True
+            for hold in self._holds.values():
                 hold.set()
 
-    monkeypatch.setattr(concurrent.futures.thread._WorkItem, "run", run_then_keep)
-    monkeypatch.setattr(ThreadPoolExecutor, "shutdown", release_then_shut_down)
-    return release_all
+
+def _carries_the_route(item: object) -> bool:
+    """Whether a work item's call carries the route's opener slot or broker. ``asyncio.to_thread``
+    and the stand-in above submit ``partial(Context.run, func, *args, **kwargs)``; any other shape
+    reads as not the route's, which the caller's ``count`` floor turns into a red."""
+    task = getattr(item, "task", None)
+    fn = task[0] if isinstance(task, tuple) and task else None
+    if not isinstance(fn, functools.partial):
+        return False
+    values = [*fn.args, *fn.keywords.values()]
+    values += [getattr(value, "__self__", None) for value in values]
+    return any(isinstance(value, (AiOpenerSlot, AiBroker)) for value in values)
 
 
 def _still_held(ref: weakref.ref[ssl.SSLContext]) -> bool:
@@ -228,15 +251,16 @@ async def test_a_pool_worker_that_keeps_its_last_item_does_not_hold_the_opener(
     monkeypatch: pytest.MonkeyPatch,
     pki: _Pki,  # noqa: F811 - the imported fixture
 ) -> None:
-    """BACKLOG #8413: the test above, with every pool worker keeping the item it just ran, the
-    route's opener slot among what that item holds, until something waits for the worker to
-    exit. Red before the fix: the default executor's worker still held the slot when the test
-    collected, as one a loaded runner had not yet rescheduled did at random."""
-    release_all = _workers_keep_their_last_item(monkeypatch)
+    """BACKLOG #8413: the test above, with each pool worker that ran one of the route's calls
+    keeping that item, the app's opener slot or the broker among what it holds, until something
+    joins the worker. Red before the fix: the default executor's worker still held the slot when
+    the test collected, as one a loaded runner had not yet rescheduled did at random."""
+    kept = _KeptItems(monkeypatch)
     try:
         await _the_app_alone_holds_its_opener(engine, monkeypatch, pki)
+        assert kept.count >= 1  # the control: the hold engaged on the route's calls
     finally:
-        release_all()
+        kept.release()
 
 
 async def _the_app_alone_holds_its_opener(
