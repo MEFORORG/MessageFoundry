@@ -1061,6 +1061,39 @@ async def test_a_refused_idp_step_up_gives_the_unlock_issue_back_for_the_retry(
         assert page.status_code == 200, page.headers
 
 
+@pytest.mark.parametrize("lapsed", [True, False], ids=["issue-lapsed", "issue-live"])
+async def test_the_refusal_page_says_whether_its_retry_continues(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, lapsed: bool
+) -> None:
+    """Vault BACKLOG #8161 item 34. A refused return gives the held issue back only while it has
+    not lapsed, so the page must say nothing will run once it has. RED when: the page reads only
+    whether the target is an unlock page, and promises a continuation the retry will not make.
+    The live issue is the control: the page names the action without the warning."""
+    from messagefoundry_webconsole import _auth
+
+    service = await _service(engine, _FakeLdap())
+    async with _client(engine, service) as c:
+        session = await _federated_sign_in(service, c, monkeypatch)
+        issue_continuation(c, _UNLOCK)
+        start = await _start_unlock_step_up(c)
+        if lapsed:
+            flow_id = _auth._FLOW_CLAIM_IDS[_auth.hash_token(session)][_UNLOCK]
+            held = _auth._FLOW_CLAIMS[flow_id]
+            assert held._entry is not None
+            held._entry = _auth._Entry(0.0, held._entry.unlock)  # its deadline has passed
+        state = dict(parse_qsl(urlsplit(idp_url(start)).query))["state"]
+        c.cookies.delete("mf_session")
+        refused = await c.get(
+            "/ui/oidc/callback",
+            params={"error": "access_denied", "state": state},
+            headers=_CROSS_SITE_NAV,
+            follow_redirects=False,
+        )
+        assert refused.status_code == 403
+        assert continuation_issued(session, _UNLOCK) is not lapsed
+        assert ("nothing will run" in refused.text) is lapsed
+
+
 async def test_a_retry_after_an_abandoned_idp_prompt_still_continues(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:

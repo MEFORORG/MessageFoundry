@@ -408,8 +408,8 @@ federated start holds an unlock page's issue for its flow: the callback puts it 
 ends refused, and drops it when the flow mints. A put-back drops an issue that has lapsed (300
 seconds from the gate's refusal that issued it), so the retry the refusal page offers continues
 only while the issue has not lapsed; after that the retry lands on the console's landing page and
-mints nothing, although the refusal page does not say so. A new re-auth also takes an issue back
-from a flow that has not returned, an abandoned IdP prompt for example, and from then on that flow
+mints nothing, and the refusal page says nothing will run (vault BACKLOG #8161 item 34). A new
+re-auth also takes an issue back from a flow that has not returned, an abandoned IdP prompt for example, and from then on that flow
 mints no grant even if it does return. The console enforces this, not the engine: its callback
 (`take_flow_claim`) passes `mint_grant=False` to `complete_oidc_step_up` unless the flow still
 holds its issue, not yet lapsed, as the callback starts, and no other re-auth can take the issue

@@ -76,10 +76,12 @@ from .. import pages
 from .._auth import (
     CLEAR_SITE_DATA_HEADER,
     CLEAR_SITE_DATA_VALUE,
+    ContinuationClaim,
     allow_reauth_attempt,
     assert_same_origin,
     claim_continuation,
     clear_oidc_flow_cookie,
+    flow_retry_continues,
     has_live_session,
     hold_claim_for_flow,
     is_unlock_action,
@@ -162,7 +164,14 @@ def _step_up_return_key(user_id: str) -> str:
 
 
 def _step_up_refusal(
-    deps: UiDeps, auth: AuthService, return_to: str, *, error: str | None, status_code: int
+    deps: UiDeps,
+    auth: AuthService,
+    return_to: str,
+    *,
+    flow_id: str,
+    claim: ContinuationClaim | None,
+    error: str | None,
+    status_code: int,
 ) -> HTMLResponse:
     """The step-up page a refused IdP return renders. It offers the IdP leg again and never a
     password field.
@@ -175,23 +184,32 @@ def _step_up_refusal(
     the issue for its flow, and the callback gives it back to the session when the flow ends
     refused (owner ruling 2026-10-13, #3241 R3; vault BACKLOG #3241, added items 7 and 9), so the
     retry this page offers continues to it only while the issue has not lapsed. Once it has, the
-    put-back drops it and the retry continues to nothing, though this page still names the action
-    as one that runs.
+    put-back drops it and the retry continues to nothing, and this page says so: it asks
+    :func:`flow_retry_continues` rather than whether the target is an unlock page (vault BACKLOG
+    #8161 item 34).
     """
     next_ = _step_up_target(return_to)
+    continues = flow_retry_continues(flow_id, claim, next_)
     return reauth_idp_response(
-        deps, auth, next_, continues=is_unlock_action(next_), error=error, status_code=status_code
+        deps, auth, next_, continues=continues, error=error, status_code=status_code
     )
 
 
 def _step_up_landing(
-    request: Request, deps: UiDeps, auth: AuthService, outcome: OidcStepUp
+    request: Request,
+    deps: UiDeps,
+    auth: AuthService,
+    outcome: OidcStepUp,
+    *,
+    flow_id: str,
+    claim: ContinuationClaim | None,
 ) -> Response:
     """The callback's answer for a STEP-UP flow (BACKLOG #296).
 
     Every branch is a document served from this origin, never a 303 onward, for the reason
     :func:`pages.oidc_landing` gives: the session cookie is SameSite=Strict, and a redirect issued
-    in answer to the IdP's cross-site navigation would reach the next page without it.
+    in answer to the IdP's cross-site navigation would reach the next page without it. ``flow_id``
+    and ``claim`` let a refusal say whether its retry continues (:func:`_step_up_refusal`).
     """
     if outcome.elevation.session_lost:
         resp: Response = login_redirect_response()
@@ -199,7 +217,15 @@ def _step_up_landing(
         return resp
     token = outcome.elevation.token
     if token is None:
-        resp = _step_up_refusal(deps, auth, outcome.return_to, error=outcome.error, status_code=403)
+        resp = _step_up_refusal(
+            deps,
+            auth,
+            outcome.return_to,
+            flow_id=flow_id,
+            claim=claim,
+            error=outcome.error,
+            status_code=403,
+        )
         if outcome.flow_consumed:
             # The refusal ended the flow, so its cookie goes too. One that consumed nothing (a
             # state mismatch) skips this: the flow waits for the real IdP return, which needs the
@@ -542,7 +568,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # flow (owner ruling 2026-10-13, #3241 R3; vault BACKLOG #3241, added items 7 and 9): the
         # callback puts it back when the flow ends refused, so the retry the refusal page offers
         # continues only while the issue has not lapsed, and drops it on a success, so one issue
-        # mints one grant.
+        # mints at most one grant.
         if action.unlock:
             hold_claim_for_flow(flow_id, claim)
         return _idp_hop(request, auth, flow_id, authorization_url, session=True)
@@ -577,7 +603,13 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                     scrub_log_argument(client or "<unknown>"),
                 )
                 return _step_up_refusal(
-                    deps, auth, staged.return_to, error=_TOO_MANY_ATTEMPTS, status_code=429
+                    deps,
+                    auth,
+                    staged.return_to,
+                    flow_id=flow_id or "",
+                    claim=None,
+                    error=_TOO_MANY_ATTEMPTS,
+                    status_code=429,
                 )
         elif not auth.allow_login_attempt(client):
             # The limiter runs on BOTH legs (ADR 0142): the callback is equally unauthenticated.
@@ -649,7 +681,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 consumed=step_up.flow_consumed,
                 minted=step_up.elevation.token is not None,
             )
-            return _step_up_landing(request, deps, auth, step_up)
+            return _step_up_landing(request, deps, auth, step_up, flow_id=flow_id, claim=claim)
         if error is not None or not code or not state:
             # The IdP reported a failure, or the callback is malformed. The service checks
             # `state` before it ends the flow (BACKLOG #3198), so a forged `error=` cannot cancel

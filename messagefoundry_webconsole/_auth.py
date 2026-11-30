@@ -68,6 +68,7 @@ __all__ = [
     "claim_continuation",
     "continues_after_reauth",
     "continuation_issued",
+    "flow_retry_continues",
     "hold_claim_for_flow",
     "settle_flow_claim",
     "take_flow_claim",
@@ -1289,7 +1290,12 @@ class _IssuedContinuations:
 
     def issued(self, token: str | None, next_path: str) -> bool:
         """Whether a live entry exists for this session and ``next_path``. Does not consume it."""
-        entries = self._sessions.get(hash_token(token)) if token else None
+        return bool(token) and self.issued_to(hash_token(token or ""), next_path)
+
+    def issued_to(self, session_hash: str, next_path: str) -> bool:
+        """:meth:`issued`, for a session known by its hash, such as a federated callback's, which
+        carries no session cookie."""
+        entries = self._sessions.get(session_hash)
         entry = entries.get(next_path) if entries else None
         return entry is not None and entry.deadline > time.monotonic()
 
@@ -1413,9 +1419,12 @@ def claim_continuation(
 
 #: The claims a federated step-up start leg holds for its staged flow, by flow id (vault BACKLOG
 #: #3241, added items 7 and 9). The callback carries no session cookie, so the claim waits here
-#: until the flow resolves: a refusal puts the entry back, so the retry the refusal page offers
-#: continues only while the entry has not lapsed, and a success drops it. Bounded like the issued table; an entry for a flow that
-#: never returns lapses with the continuation's TTL, which costs only that continuation.
+#: until the flow resolves: a refusal that consumed the flow puts the entry back, so the retry the
+#: refusal page offers continues only while the entry has not lapsed, and a success drops it. A
+#: return that consumed nothing, such as a mismatched ``state`` or a rate-limited return, leaves
+#: the entry held for the flow (:func:`settle_flow_claim`). Bounded like the issued table; an
+#: entry for a flow that never returns lapses with the continuation's TTL, which costs only that
+#: continuation.
 _FLOW_CLAIMS: OrderedDict[str, ContinuationClaim] = OrderedDict()
 #: The same claims by session hash and then ``next``, to their flow id: at most one per pair, since a
 #: new re-auth for the pair takes the held one first. Dict probes only, so a lookup neither walks
@@ -1437,10 +1446,39 @@ def _drop_flow_claim(flow_id: str) -> ContinuationClaim | None:
 
 
 def _flow_claim_held(session_hash: str, next_path: str) -> bool:
-    """Whether a held flow claim keeps a live entry for this session and ``next_path``."""
+    """Whether a held flow claim keeps a live entry for this session and ``next_path`` that a new
+    re-auth could take. Not while the flow's own return is in its callback, since
+    :func:`_take_flow_claim` refuses it then, so this read does not promise a continuation the take
+    would refuse (vault BACKLOG #8161 item 36)."""
     flow_id = _FLOW_CLAIM_IDS.get(session_hash, {}).get(next_path)
     claim = _FLOW_CLAIMS.get(flow_id) if flow_id is not None else None
-    return claim is not None and claim.deadline() > time.monotonic()
+    return claim is not None and not claim._returns and claim.deadline() > time.monotonic()
+
+
+def flow_retry_continues(flow_id: str, claim: ContinuationClaim | None, next_path: str) -> bool:
+    """Whether a new federated re-auth for ``next_path``, started from the page a refused return
+    of the step-up flow ``flow_id`` renders, would continue to it (vault BACKLOG #8161 item 34).
+
+    The page used to say an unlock page continues whenever ``next_path`` was one. An action-bound
+    unlock page continues only while its issue is live, in the session's table or held by a flow,
+    and a refused return can leave it lapsed or dropped. ``claim`` is what :func:`take_flow_claim`
+    returned for the flow, or ``None`` before it ran; either names the session, which the callback
+    cannot read from its cookie. With no session to ask, the answer is no, so the page errs toward
+    saying nothing will run. A window-only unlock page always continues, and an auto-retry action
+    never does: the start leg spent its issue."""
+    action = lookup_ui_action(next_path)
+    if action is None or not action.unlock:
+        return False
+    if not action.binds_unlock_grant:
+        return True
+    held = claim if claim is not None else _FLOW_CLAIMS.get(flow_id)
+    session_hash = held._session_hash if held is not None else None
+    if session_hash is None:
+        return False
+    current = _ISSUED_CONTINUATIONS.current_hash(session_hash)
+    return _ISSUED_CONTINUATIONS.issued_to(current, next_path) or _flow_claim_held(
+        session_hash, next_path
+    )
 
 
 def _take_flow_claim(session_hash: str, next_path: str) -> _Entry | None:

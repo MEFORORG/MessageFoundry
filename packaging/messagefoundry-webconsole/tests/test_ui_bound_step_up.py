@@ -771,6 +771,35 @@ def test_a_held_flow_claim_counts_as_continuing_and_follows_a_rotation(
     assert not _auth.continues_after_reauth(action, "new", page)
 
 
+def test_a_flow_claim_in_its_own_callback_does_not_count_as_continuing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vault BACKLOG #8161 item 36. While the flow's own return is in its callback, a new re-auth
+    cannot take the held issue, so the re-auth page's read must not say it continues. RED when:
+    ``_flow_claim_held`` ignores the return in progress. CONTROL: once the return settles having
+    consumed nothing, the issue is held, and counted, again."""
+    monkeypatch.setattr(_auth, "_ISSUED_CONTINUATIONS", _auth._IssuedContinuations())
+    monkeypatch.setattr(_auth, "_FLOW_CLAIMS", type(_auth._FLOW_CLAIMS)())
+    monkeypatch.setattr(_auth, "_FLOW_CLAIM_IDS", {})
+    page = "/ui/unlock/page"
+    action = _auth.UiWriteAction(
+        re.compile(re.escape(page)),
+        None,
+        auto_retry=False,
+        unlock=True,
+        action="config_reload",
+        label="a page",
+    )
+    _auth._ISSUED_CONTINUATIONS.issue("tok", page, unlock=True)
+    _auth.hold_claim_for_flow("flow-1", _auth.claim_continuation(action, "tok", page))
+    assert _auth.continues_after_reauth(action, "tok", page)
+    in_callback, _mint = _auth.take_flow_claim("flow-1", page)
+    assert not _auth.continues_after_reauth(action, "tok", page)
+    assert not _auth.claim_continuation(action, "tok", page).continues  # the take agrees
+    _auth.settle_flow_claim("flow-1", in_callback, consumed=False, minted=False)
+    assert _auth.continues_after_reauth(action, "tok", page)
+
+
 def _get_request(path: str, token: str) -> Request:
     """A same-origin GET for ``path`` on the session ``token``, as a gate refusal sees it."""
     return Request(
