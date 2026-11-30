@@ -575,44 +575,78 @@ _MALFORMED_AMRS = [
 
 @pytest.mark.parametrize("amr", _MALFORMED_AMRS)
 def test_a_malformed_amr_does_not_satisfy_the_mfa_gate(
-    rsa_key: rsa.RSAPrivateKey, amr: Any
+    rsa_key: rsa.RSAPrivateKey, amr: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Each array also carries ``mfa``, the default accepted value, so only the malformed part tells
     it from a passing token. Before BACKLOG #8370 the stray element was dropped and the token signed
-    in as MFA-verified; the non-array shapes were already read as none and refused here."""
+    in as MFA-verified; the non-array shapes were already read as none and refused here. The detail
+    and a WARNING name the malformed amr, and neither carries a claim value."""
     jws = _mint(rsa_key, "k1", _good_claims(amr=amr))
-    with pytest.raises(oidc.ClaimsError) as exc:
+    with (
+        caplog.at_level("WARNING", logger="messagefoundry.auth.oidc.claims"),
+        pytest.raises(oidc.ClaimsError) as exc,
+    ):
         oidc.validate_id_token(jws, _policy(), _cache_for(rsa_key), clock=lambda: 1_000_100)
     assert exc.value.reason == "mfa_claim_missing"
+    assert str(exc.value) == (
+        "id_token amr is malformed and it carries no configured acr MFA indication"
+    )
+    assert [r.getMessage() for r in caplog.records] == [
+        "OIDC id_token amr is not an array of strings; it is read as no amr"
+    ]
 
 
+@pytest.mark.parametrize(
+    "policy_over",
+    [
+        pytest.param({"require_mfa_claim": False}, id="gate-off"),
+        pytest.param({"required_acr_values": ["phr"]}, id="gate-met-by-acr"),
+    ],
+)
 @pytest.mark.parametrize("amr", _MALFORMED_AMRS)
-def test_a_malformed_amr_is_observed_as_none_with_the_gate_off_or_met_by_acr(
-    rsa_key: rsa.RSAPrivateKey, amr: Any
+def test_a_malformed_amr_is_observed_as_none_where_the_token_signs_in(
+    rsa_key: rsa.RSAPrivateKey, amr: Any, policy_over: dict[str, Any]
 ) -> None:
     """Where the token signs in without its amr, the principal carries no amr, so the audit row and
     the callback-floor exemption read none of the malformed claim's strings. Before BACKLOG #8370
     they read ``("mfa",)`` from the element cases."""
-    claims = _good_claims(amr=amr, acr="phr")
-    jws = _mint(rsa_key, "k1", claims)
-    gate_off = _policy(require_mfa_claim=False)
-    met_by_acr = _policy(required_acr_values=["phr"])
-    for policy in (gate_off, met_by_acr):
-        principal = oidc.validate_id_token(
-            jws, policy, _cache_for(rsa_key), clock=lambda: 1_000_100
-        )
-        assert principal.amr == ()
+    jws = _mint(rsa_key, "k1", _good_claims(amr=amr, acr="phr"))
+    principal = oidc.validate_id_token(
+        jws, _policy(**policy_over), _cache_for(rsa_key), clock=lambda: 1_000_100
+    )
+    assert principal.amr == ()
 
 
-def test_a_well_formed_amr_is_still_observed_whole(rsa_key: rsa.RSAPrivateKey) -> None:
+@pytest.mark.parametrize("amr", [["pwd", "mfa"], ["mfa", ""]])
+def test_a_well_formed_amr_is_still_observed_whole(
+    rsa_key: rsa.RSAPrivateKey, amr: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
     """Negative control: an array of strings passes the gate and is carried as sent, a blank
-    element included, so the shape test does not read a good amr as none."""
-    for amr in (["pwd", "mfa"], ["mfa", ""]):
-        jws = _mint(rsa_key, "k1", _good_claims(amr=amr))
+    element included, with no WARNING, so the shape test does not read a good amr as none."""
+    jws = _mint(rsa_key, "k1", _good_claims(amr=amr))
+    with caplog.at_level("WARNING", logger="messagefoundry.auth.oidc.claims"):
         principal = oidc.validate_id_token(
             jws, _policy(), _cache_for(rsa_key), clock=lambda: 1_000_100
         )
-        assert principal.amr == tuple(amr)
+    assert principal.amr == tuple(amr)
+    assert caplog.records == []
+
+
+def test_an_absent_amr_keeps_the_gate_detail_and_logs_nothing(
+    rsa_key: rsa.RSAPrivateKey, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Negative control for the new detail: a token that sent no amr is not reported as malformed."""
+    claims = _good_claims()
+    del claims["amr"]
+    jws = _mint(rsa_key, "k1", claims)
+    with (
+        caplog.at_level("WARNING", logger="messagefoundry.auth.oidc.claims"),
+        pytest.raises(oidc.ClaimsError) as exc,
+    ):
+        oidc.validate_id_token(jws, _policy(), _cache_for(rsa_key), clock=lambda: 1_000_100)
+    assert exc.value.reason == "mfa_claim_missing"
+    assert str(exc.value) == "id_token carries no configured amr/acr MFA indication"
+    assert caplog.records == []
 
 
 # --- claims: a malformed nonce rejects as an audited ClaimsError, not a 500 (BACKLOG #1016) ---------

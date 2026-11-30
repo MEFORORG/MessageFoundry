@@ -19,6 +19,7 @@ and ``auth_time`` the engine session is capped by.
 from __future__ import annotations
 
 import hmac
+import logging
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -40,6 +41,8 @@ from messagefoundry.transports.signing import (
     unverified_jws_header,
     verify_compact_jws,
 )
+
+_log = logging.getLogger(__name__)
 
 # Closed set of reject reasons. The browser layer refuses any slug not in here, so a new reason cannot
 # silently reflect attacker/IdP-influenced text into a response or an audit row.
@@ -453,12 +456,15 @@ def _check_mfa_gate(
     # once the stray part is dropped (BACKLOG #8370). So it satisfies no gate arm, grants no
     # callback-floor exemption, and the audit row records none, gate on or off. It is not refused
     # outright: with the gate off the engine requires no ``amr``, and with the gate on a token whose
-    # only MFA indication sat in it meets the gate's own refusal below.
-    amr: tuple[str, ...] = (
-        tuple(raw_amr)
-        if isinstance(raw_amr, list) and all(isinstance(v, str) for v in raw_amr)
-        else ()
+    # only MFA indication sat in it meets the gate's own refusal below. The WARNING and the refusal's
+    # detail say the amr was malformed, so the cause can be told from an IdP that sent no MFA amr;
+    # neither carries a claim value.
+    malformed_amr = "amr" in claims and not (
+        isinstance(raw_amr, list) and all(isinstance(v, str) for v in raw_amr)
     )
+    amr: tuple[str, ...] = () if malformed_amr or not isinstance(raw_amr, list) else tuple(raw_amr)
+    if malformed_amr:
+        _log.warning("OIDC id_token amr is not an array of strings; it is read as no amr")
     acr = claims.get("acr")
     acr_str = acr if isinstance(acr, str) else None
 
@@ -470,6 +476,11 @@ def _check_mfa_gate(
     amr_ok = bool(accepted_amr & set(amr))
     acr_ok = acr_str is not None and acr_str in accepted_acr
     if not (amr_ok or acr_ok):
+        if malformed_amr:
+            raise ClaimsError(
+                "mfa_claim_missing",
+                "id_token amr is malformed and it carries no configured acr MFA indication",
+            )
         raise ClaimsError(
             "mfa_claim_missing",
             "id_token carries no configured amr/acr MFA indication",
