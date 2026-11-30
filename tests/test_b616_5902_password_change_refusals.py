@@ -483,8 +483,11 @@ async def test_a_refused_password_changed_row_sets_nothing(
 
     monkeypatch.setattr(store, "_append_audits", refused)
     monkeypatch.setattr(service, "_notify_security", notify)
-    with pytest.raises(type(refusal)):
+    with pytest.raises(type(refusal)) as raised:
         await service.change_password(identity, _NEW_PASSWORD)
+    # The append's own error, never one mapped to another refusal (UserSealRefused is also a
+    # RuntimeError).
+    assert raised.value is refusal
     monkeypatch.undo()
     assert sent == []
     assert await _changed_rows(store) == []

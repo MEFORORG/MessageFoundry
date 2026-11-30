@@ -16680,36 +16680,39 @@ class SqlServerStore(ServerCipherWalk):
         # The write helper reads ``OUTPUT``, never ``cursor.rowcount`` (see ``_RESOLVE_OUTPUT``),
         # and a conditional rotation must know whether it matched. The passkeys the condition reads
         # are read in the write's own transaction; a removal that commits before the write moves
-        # the record's seal, so the write's compare loses.
-        async with self._acquire() as conn, self._cursor(conn) as cur:
+        # the record's seal, so the write's compare loses. With audits the in-process
+        # ``_audit_lock`` is taken before the connection, the order ``_execute_with_audits`` uses,
+        # and a failed rollback discards the connection (BACKLOG #1940, #8262).
+        appended: list[AppendedAuditRow] = []
+        async with self._audit_lock if audits else nullcontext(), self._acquire() as conn:
             try:
-                # The account row first, under UPDLOCK, so a concurrent removal waits; the
-                # passkeys only where its TOTP does not already count (way_past_passkeys).
-                passkeys: list[WebAuthnCredential] = []
-                if conditional:
-                    passkeys = await way_past_passkeys(
-                        await self._read_user_record(cur, user_id),
-                        lambda: self._account_passkeys(cur, user_id),
+                async with self._cursor(conn) as cur:
+                    # The account row first, under UPDLOCK, so a concurrent removal waits; the
+                    # passkeys only where its TOTP does not already count (way_past_passkeys).
+                    passkeys: list[WebAuthnCredential] = []
+                    if conditional:
+                        passkeys = await way_past_passkeys(
+                            await self._read_user_record(cur, user_id),
+                            lambda: self._account_passkeys(cur, user_id),
+                            totp_counts=totp_counts,
+                        )
+                    change = password_change(
+                        password_hash=password_hash,
+                        password_generated=password_generated,
+                        must_change_password=must_change_password,
+                        require_way_past=conditional,
+                        now=now,
+                        passkeys=passkeys,
+                        sealed=self._row_sealer is not None,
                         totp_counts=totp_counts,
+                        passkey_counts=passkey_counts,
                     )
-                change = password_change(
-                    password_hash=password_hash,
-                    password_generated=password_generated,
-                    must_change_password=must_change_password,
-                    require_way_past=conditional,
-                    now=now,
-                    passkeys=passkeys,
-                    sealed=self._row_sealer is not None,
-                    totp_counts=totp_counts,
-                    passkey_counts=passkey_counts,
-                )
-                written = await self._write_user(cur, user_id, change)
-                appended = (
-                    [] if written is None else await self._append_audits(cur, audits, now=now)
-                )
-                await self._commit(conn)
+                    written = await self._write_user(cur, user_id, change)
+                    if written is not None:
+                        appended = await self._append_audits(cur, audits, now=now)
+                    await self._commit(conn)
             except Exception:
-                await conn.rollback()
+                await self._rollback_or_discard(conn)
                 raise
         if written is None:
             return False
