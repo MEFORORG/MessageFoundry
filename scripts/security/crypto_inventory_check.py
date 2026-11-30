@@ -2171,9 +2171,15 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # owns no key and decides no TLS policy: the test that mints the throwaway certificate does.
     "harness/sinks/email.py": frozenset({"tls_context:.wrap_socket()"}),
     # BACKLOG #1167 (ASVS 11.2.4): both session-list routes flag the caller's own session by a
-    # constant-time compare of two token hashes.
+    # constant-time compare of two token hashes. Vault BACKLOG #8202 item 161: the seal refusal
+    # backstop keys its report throttle by seal_row_digest, an unkeyed SHA-256 of a row's kind and
+    # stored id held in memory only (ADR 0217, *A ref is for reading*), never a secret.
     "messagefoundry/api/auth_routes.py": frozenset(
-        {"compare:via messagefoundry.credential", "hash:via messagefoundry.auth.tokens"}
+        {
+            "compare:via messagefoundry.credential",
+            "hash:via messagefoundry.auth.tokens",
+            "hash:via messagefoundry.store.row_seal",
+        }
     ),
     "messagefoundry/tray/poller.py": frozenset({"tls_context:via messagefoundry.tray.probe"}),
     "messagefoundry/verify/federation.py": frozenset(

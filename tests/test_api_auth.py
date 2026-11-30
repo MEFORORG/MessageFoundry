@@ -222,6 +222,102 @@ async def test_a_write_the_store_refuses_for_a_failing_seal_answers_409(
         assert "integrity check" in r.json()["detail"]
 
 
+def _seal_refusal(cause: str) -> Exception:
+    from messagefoundry.store.row_seal import (
+        RowSealError,
+        RowSealUnverifiableError,
+        TransitSealUnavailableError,
+        TransitSealUnverifiableError,
+    )
+
+    return {
+        "forged": RowSealError("user", "u-synthetic"),
+        "unverifiable-write": RowSealUnverifiableError(
+            "user", "u-synthetic", stored_version=5, probe_version=3
+        ),
+        "unverifiable-read": TransitSealUnverifiableError("user", 5, 3),
+        "outage": TransitSealUnavailableError(),
+    }[cause]
+
+
+@pytest.mark.parametrize("cause", ["forged", "unverifiable-write", "unverifiable-read", "outage"])
+async def test_the_api_backstop_reports_and_answers_every_seal_refusal_type(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """Vault BACKLOG #8202 item 161, ADR 0217 (c) item 3: a seal refusal no route answered reaches
+    the API's backstop, which pages and audits it under its own cause before it answers: Forged 409
+    with ``main``'s text, Unverifiable 409 with the recovery text, Outage 503 with ``Retry-After``,
+    never the generic 500. A Forged or Unverifiable row is reported once per throttle window; each
+    Outage-refused request writes its own row, and no Outage writes a seal failure."""
+    from messagefoundry.auth.service import (
+        AUTHORITY_SEAL_FAILED_ACTION,
+        AUTHORITY_SEAL_UNVERIFIABLE_ACTION,
+    )
+    from messagefoundry.store.row_seal import (
+        AUTHORITY_SEAL_FAILED_SUBJECT,
+        TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION,
+        TRANSIT_OUTAGE_SUBJECT,
+        UNVERIFIABLE_SUBJECT_PREFIX,
+    )
+    from messagefoundry.transports.http_listener import TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS
+
+    service = await _service(engine)
+    await _add(service, "viewer", Role.VIEWER)
+    pages: list[str] = []
+    engine.store.seal_pager().arm(lambda subject, _reason: pages.append(subject))
+    async with _client(engine, service) as c:
+        token = (await _login(c, "viewer")).json()["token"]
+
+        async def refused(_user_id: str) -> list[Any]:
+            raise _seal_refusal(cause)
+
+        monkeypatch.setattr(service, "list_sessions", refused)
+        answers = [await c.get("/me/sessions", headers=_auth(token)) for _ in range(2)]
+
+    actions = {
+        "forged": AUTHORITY_SEAL_FAILED_ACTION,
+        "unverifiable-write": AUTHORITY_SEAL_UNVERIFIABLE_ACTION,
+        "unverifiable-read": AUTHORITY_SEAL_UNVERIFIABLE_ACTION,
+        "outage": TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION,
+    }
+    rows = await engine.store.list_audit(action=actions[cause], limit=50)
+    for r in answers:
+        detail = r.json()["detail"]
+        if cause == "outage":
+            assert r.status_code == 503
+            assert r.headers["Retry-After"] == str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)
+        else:
+            assert r.status_code == 409
+        if cause.startswith("unverifiable"):
+            assert "could not be verified by Vault transit" in detail
+            assert "The seal may be planted" in detail
+            assert "forged" not in detail.lower() and "integrity check" not in detail
+        if cause == "forged":
+            assert "integrity check" in detail
+    assert "u-synthetic" not in json.dumps([r.json() for r in answers])
+    if cause == "outage":
+        assert len(rows) == 2  # each refused request is audited
+        assert pages == [TRANSIT_OUTAGE_SUBJECT, TRANSIT_OUTAGE_SUBJECT]
+        for action in (AUTHORITY_SEAL_FAILED_ACTION, AUTHORITY_SEAL_UNVERIFIABLE_ACTION):
+            assert await engine.store.list_audit(action=action, limit=50) == []
+    else:
+        assert len(rows) == 1  # throttled per row
+        detail = json.loads(str(rows[0]["detail"]))
+        assert detail["kind"] == "user" and detail["during"] == "api"
+        assert detail["route"] == "/me/sessions"
+        if cause == "unverifiable-read":
+            assert detail["ref"] == ""
+            assert pages == [f"{UNVERIFIABLE_SUBJECT_PREFIX}:*"]
+        else:
+            assert detail["ref"] == "u-synthetic"
+        if cause == "unverifiable-write":
+            assert len(pages) == 1 and pages[0].startswith(f"{UNVERIFIABLE_SUBJECT_PREFIX}:user:")
+        if cause.startswith("unverifiable"):
+            assert (detail["stored_version"], detail["probe_version"]) == (5, 3)
+        if cause == "forged":
+            assert pages == [AUTHORITY_SEAL_FAILED_SUBJECT]
+
+
 async def test_security_events_feed_lists_callers_auth_events(engine: Engine) -> None:
     # WP-L3-05 (ASVS 6.3.5/6.3.7): /me/security-events surfaces the caller's own audited auth.* events.
     service = await _service(engine)
