@@ -79,6 +79,7 @@ title, and a reader reads both. A reader pages through the whole issue listing, 
 | `ref` | On a `rating` or `outcome` record, the decision it refers to. |
 | `rating` | `agree` or `disagree`, on a `rating` record. |
 | `note` | Free text. A tripwire's note names the acts, never the command text, which can carry a secret. |
+| `tags` | Optional, added 2026-11-30, still version 1: the tags `-Tag` gave, empty on a record without them. `decision.ps1`'s header says what a tag may hold and which tag the digest lists. |
 
 ### 3. The kill switch
 

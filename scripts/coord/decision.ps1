@@ -80,6 +80,14 @@
     each -Predicate and -Alternative value is also split at newlines: one argument may carry
     several, one per line. Called in-process (`& decision.ps1`), an array works as well.
 
+    TAGS. -Tag files the record under one or more tags, split at newlines like -Predicate, in the
+    record's `tags` field, an optional field of schema version 1: a record logged without one, or
+    before the field existed, reads back with none. A tag is lower-case letters and digits, joined by
+    single hyphens; anything else is refused before anything is written. One tag is in use:
+    `refusal-affected-work`. The owner's rule of 2026-11-30 (decision d20261130T212032740-ab4069,
+    condition 5) has every decision on refusal-affected work logged with it BEFORE the act, and
+    digest.ps1 lists every record that carries it, in its section "Refusal-affected work".
+
     The seat defaults to the one this session declared in the seat registry, found by its session
     id; the session id defaults to $env:CLAUDE_CODE_SESSION_ID. Only this worktree's two boxes and
     this host's records count, so a seat declared from another worktree is not found. A record that
@@ -89,6 +97,10 @@
     decision.ps1 -Log -Item 3905 -Class B -Recommendation 'split the fix into two PRs' `
       -Alternative 'one PR' -Predicate 'live-state=gh pr view 2460 read 17:02Z' `
       -Undo 'close the second PR' -Confidence 80
+
+.EXAMPLE
+    decision.ps1 -Log -Item 4100 -Class B -Recommendation 'rerun the refused push' `
+      -Undo 'delete the pushed branch' -Tag refusal-affected-work
 
 .EXAMPLE
     decision.ps1 -List -Day 2026-10-21 -Seat manager
@@ -126,6 +138,7 @@ param(
     [string]$Ref = '',
     [ValidateSet('', 'agree', 'disagree')][string]$Rating = '',
     [string]$Note = '',
+    [string[]]$Tag = @(),
     [switch]$NoPost,
     [string]$Day = '',
     [ValidateRange(1, 100)][int]$Days = 1,
@@ -511,6 +524,13 @@ if ($Reviewed -eq 'yes' -and -not $ReviewedBy) {
     exit 2
 }
 
+$Tag = @($Tag | ForEach-Object { $_ -split '\r?\n' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+foreach ($t in $Tag) {
+    if (-not (Test-DecisionTag $t)) {
+        [Console]::Error.WriteLine("decision.ps1: -Tag '$t' is not a tag: lower-case letters and digits, joined by single hyphens. Nothing was written.")
+        exit 2
+    }
+}
 $Predicate = @($Predicate | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_.Trim() })
 $Alternative = @($Alternative | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_.Trim() })
 $preds = foreach ($p in $Predicate) {
@@ -550,6 +570,7 @@ $record = [ordered]@{
     # PENDING until the gate answers, below. A record left PENDING (the gate crashed or hung, or a
     # flusher posted it first) counts toward the chain floor like any unsampled Class B decision.
     gate           = $(if ($gated) { 'PENDING' } else { '' })
+    tags           = @($Tag)
 }
 
 function Complete-Log([string]$How, [int]$Code) {

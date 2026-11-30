@@ -137,6 +137,7 @@ def test_the_digest_has_every_section_and_is_written_privately(sb: Sandbox) -> N
         "## Decisions by class",
         "## Your blind sample",
         "## Reversals and tripwire hits",
+        "## Refusal-affected work",
         "## Class C questions for you, bundled",
         "## Spend",
         "## Collisions",
@@ -461,3 +462,96 @@ def test_end_to_end_a_logged_decision_is_sampled_and_rated(sb: Sandbox) -> None:
     assert f"### `{did}`" in proc.stdout
     assert sb.run(DIGEST, "-Rate", did, "agree").returncode == 0
     assert [r["ref"] for r in ratings(sb)] == [did]
+
+
+# --- Refusal-affected work (owner rule 2026-11-30, decision d20261130T212032740-ab4069, cond. 5) ---
+
+REFUSAL = "## Refusal-affected work"
+REFUSAL_NONE = "None: no record in the window carries the tag `refusal-affected-work`."
+
+
+def refusal_section(out: str) -> list[str]:
+    """The section's bullet and none lines, between its heading and the next heading."""
+    assert out.count(REFUSAL) == 1, out
+    body = out.split(REFUSAL, 1)[1].split("\n## ", 1)[0]
+    return [ln for ln in body.splitlines() if ln.startswith(("- ", "None"))]
+
+
+def test_refusal_affected_work_lists_each_tagged_record_and_no_other(sb: Sandbox) -> None:
+    """The positive control is the tagged records themselves: a filter that matched nothing would
+    leave the section at its none line, and the equality below would fail on it."""
+    tagged = rec(
+        item="4100",
+        seat="builder",
+        recommendation="rerun the refused push",
+        undo="delete the pushed branch",
+        tags=["refusal-affected-work"],
+    )
+    # Ten days back is inside the window, so a day with no digest does not hide a tagged record.
+    earlier = rec(
+        day=days_before(10), item="4101", seat="manager", tags=["other", "refusal-affected-work"]
+    )
+    # The section shows a later outcome record's outcome, as the decision list does.
+    reversal = rec("outcome", ref=tagged["id"], outcome="reversed", seat="lander")
+    untagged = rec(item="4102", undo="untagged undo", tags=["other"])
+    old_schema = rec(item="4103", undo="old-schema undo")  # no `tags` field at all
+    seed_vault(sb, [tagged, earlier, reversal, untagged, old_schema])
+    lines = refusal_section(digest(sb, "-Sample", "0"))
+    assert lines == [
+        f"- `{earlier['id']}` decision, seat manager, item 4101: outcome pending; undo: none named",
+        f"- `{tagged['id']}` decision, seat builder, item 4100: outcome reversed; "
+        "undo: delete the pushed branch",
+    ], lines
+
+
+def test_refusal_affected_work_prints_none_when_nothing_is_tagged(sb: Sandbox) -> None:
+    seed_vault(sb, [rec(item="1", tags=["other"]), rec(item="2")])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [REFUSAL_NONE]
+
+
+def test_refusal_affected_work_shows_with_the_kill_switch_on(sb: Sandbox) -> None:
+    sb.set_state(variables={"MEFOR_AFK_KILL": "on"})
+    tagged = rec(item="7", undo="revert it", tags=["refusal-affected-work"])
+    seed_vault(sb, [tagged])
+    out = digest(sb, "-Sample", "0")
+    assert "Kill switch: **ON**" in out
+    assert refusal_section(out) == [
+        f"- `{tagged['id']}` decision, seat manager, item 7: outcome pending; undo: revert it"
+    ]
+
+
+def test_refusal_affected_work_keeps_a_blind_samples_give_aways_hidden(sb: Sandbox) -> None:
+    tagged = rec(item="8", recommendation="go", undo="secret undo", tags=["refusal-affected-work"])
+    seed_vault(sb, [tagged])
+    out = digest(sb, "-Sample", "1")
+    assert refusal_section(out) == [
+        f"- `{tagged['id']}` decision, seat manager, item 8: in your blind sample, so its outcome "
+        "and undo are shown once you rate it"
+    ]
+    assert "secret undo" not in out
+
+
+def test_refusal_affected_work_says_a_none_may_be_an_unread_log(sb: Sandbox) -> None:
+    seed_vault(sb, [rec(item="1", tags=["refusal-affected-work"])])
+    sb.set_state(fail=True)
+    assert refusal_section(digest(sb, code=4)) == [
+        "None found, but the log was not fully read (INCOMPLETE above), "
+        "so a tagged record may be missing."
+    ]
+
+
+@pytest.mark.timeout(GUARDED_TIMEOUT_S)
+def test_end_to_end_a_record_logged_with_the_tag_is_in_the_digest(sb: Sandbox) -> None:
+    day = utc_day_with_room()
+    args = ("-Log", "-Item", "9", "-Class", "B", "-Seat", "manager", "-Recommendation", "go")
+    reviewed = ("-Reviewed", "yes", "-ReviewedBy", "a reviewer")
+    tag = ("-Undo", "close the PR", "-Tag", "refusal-affected-work")
+    tagged = sb.run(DECISION, *args, *reviewed, *tag)
+    assert tagged.returncode == 0, tagged.stderr
+    plain = sb.run(DECISION, *args, *reviewed)
+    assert plain.returncode == 0, plain.stderr
+    did = tagged.stdout.split()[1]
+    lines = refusal_section(digest(sb, "-Day", day, "-Sample", "0"))
+    assert lines == [
+        f"- `{did}` decision, seat manager, item 9: outcome pending; undo: close the PR"
+    ]

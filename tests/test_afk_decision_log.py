@@ -110,6 +110,7 @@ def test_log_posts_one_comment_to_the_days_issue_with_the_full_schema(sb: Sandbo
     assert rec["undo"] == "close the second PR" and rec["confidence"] == 80
     assert rec["reviewed"] == "yes" and rec["reviewedBy"] == "a fresh-context reviewer"
     assert rec["outcome"] == "pending" and rec["gate"] == "" and rec["buildsOn"] == []
+    assert rec["tags"] == []
     assert rec["session"] == "sess-test-0001" and rec["posted"] is True
     assert sb.spool() == [], "a posted record stayed in the spool"
 
@@ -457,6 +458,22 @@ def test_an_incomplete_record_is_refused_before_anything_is_written(
     proc = sb.run(DECISION, *args)
     assert proc.returncode == 2, (proc.stdout, proc.stderr)
     assert needs in proc.stderr
+    assert sb.spool() == [] and sb.calls == []
+
+
+def test_tag_is_logged_split_at_newlines_and_deduplicated(sb: Sandbox) -> None:
+    tags = "refusal-affected-work\nother-tag\nrefusal-affected-work"
+    proc = sb.run(DECISION, *B_DECISION, "-Tag", tags)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    (row,) = _list(sb)
+    assert row["tags"] == ["refusal-affected-work", "other-tag"]
+
+
+@pytest.mark.parametrize("bad", ["Refusal", "two words", "trailing-", "a--b", "under_score"])
+def test_a_malformed_tag_is_refused_before_anything_is_written(sb: Sandbox, bad: str) -> None:
+    proc = sb.run(DECISION, *B_DECISION, "-Tag", bad)
+    assert proc.returncode == 2, (proc.stdout, proc.stderr)
+    assert "is not a tag" in proc.stderr
     assert sb.spool() == [] and sb.calls == []
 
 

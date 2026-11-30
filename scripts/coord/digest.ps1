@@ -8,7 +8,9 @@
 .DESCRIPTION
     THE DIGEST is built from scripts/coord/decision.ps1's log alone, for one UTC day (-Day, default
     today), and holds at least: the kill switch's state; the day's decisions by class; the blind
-    sample; reversals and tripwire hits; the open Class C questions, bundled; spend (not in the log,
+    sample; reversals and tripwire hits; every record in the -Window tagged refusal-affected-work
+    (decision.ps1 -Tag), with an explicit none line when there is none, whatever the kill switch
+    reads; the open Class C questions, bundled; spend (not in the log,
     so it says so); collisions, meaning two sessions logging on one item; Class D commands; and the
     calibration table per seat and class.
 
@@ -239,6 +241,32 @@ foreach ($r in $rev) {
 foreach ($r in $trip) {
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
     $md.Add("- tripwire ``$($r.id)``, $(if ($r.seat) { $r.seat } else { 'unknown seat' }), session $($r.session): $(Get-Short ([string]$r.note))$flag")
+}
+$md.Add('')
+
+# REFUSAL-AFFECTED WORK. The owner's rule of 2026-11-30 (decision d20261130T212032740-ab4069,
+# condition 5) has this digest list every record tagged refusal-affected-work. Unconditional, so
+# it shows with the kill switch on, and it reads the whole window, so a record from an earlier day
+# is not missed by a day with no digest. A record still in the blind sample keeps its outcome and
+# undo hidden, as the sections above do.
+$md.Add('## Refusal-affected work')
+$md.Add('')
+$md.Add("Every record tagged ``$script:DecisionRefusalTag`` in the $Window days ending $Day (owner rule of 2026-11-30, decision d20261130T212032740-ab4069, condition 5).")
+$md.Add('')
+$refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag })
+if (-not $refusal.Count) {
+    $md.Add($(if ($res.Complete) {
+                "None: no record in the window carries the tag ``$script:DecisionRefusalTag``."
+            } else {
+                "None found, but the log was not fully read (INCOMPLETE above), so a tagged record may be missing."
+            }))
+}
+foreach ($r in $refusal) {
+    $who = if ($r.seat) { "seat $($r.seat)" } else { 'unknown seat' }
+    $head = "- ``$($r.id)`` $($r.kind), $who, item $(if ($r.item) { $r.item } else { '(none)' })"
+    if ($hiddenAnyDay -contains [string]$r.id) { $md.Add("${head}: in your blind sample, so its outcome and undo are shown once you rate it"); continue }
+    $undo = if ([string]$r.undo) { Get-Short ([string]$r.undo) 160 } else { 'none named' }
+    $md.Add("${head}: outcome $(Get-Outcome $r); undo: $undo")
 }
 $md.Add('')
 
