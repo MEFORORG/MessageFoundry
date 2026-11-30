@@ -10186,7 +10186,9 @@ class AuthService:
         except LdapError as exc:
             if isinstance(exc, LdapUnansweredError) and exc.configuration:
                 # BACKLOG #3010. A deleted or moved search base, or one the service account may not
-                # read, refuses every probe on every pass. Read as UNAVAILABLE it would stop
+                # read, refuses every probe on every pass, and so does a service-account bind
+                # refused with invalidCredentials (vault BACKLOG #8161 item 1; a user bind's 49
+                # never reaches here). Read as UNAVAILABLE it would stop
                 # revocation without a page; MISCONFIGURED alerts instead, and never strikes or
                 # revokes this account. DEBUG here, as for a referral: the reconciler logs one
                 # ERROR per pass carrying the first refusal's text. That text is the engine's own,

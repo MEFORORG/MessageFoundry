@@ -315,6 +315,52 @@ def test_any_other_service_bind_refusal_names_its_result_code() -> None:
     assert dc.searches == []
 
 
+def test_a_service_bind_refused_with_49_is_a_configuration_fault() -> None:
+    """Vault BACKLOG #8161 item 1, through a real ldap3 stack. A wrong service password recurs on
+    every pass until an operator fixes ``[auth].ad_bind_dn`` or its password, so the refusal reads
+    as a configuration fault, names that setting, and is not called the directory being unavailable.
+    RED before the fix: ``configuration`` was False and the text said "unavailable"."""
+    refused = _done(49, tag=_BIND_RESPONSE)
+    with (
+        _scripted_dc(lambda _raw: [], bind_reply=lambda _raw: refused) as (_dc, authenticator),
+        pytest.raises(ldap_module.LdapUnansweredError) as err,
+    ):
+        authenticator.probe_principal("alice")
+    assert err.value.configuration
+    assert err.value.operation == "service-account bind" and err.value.code == 49
+    text = str(err.value)
+    assert "the engine reads it as a fault in the configuration" in text
+    assert "unavailable" not in text
+    assert "check [auth].ad_bind_dn and its password" in text
+
+
+@pytest.mark.parametrize(
+    ("operation", "code", "configuration"),
+    [
+        pytest.param("service-account bind", 49, True, id="service-bind-49"),
+        pytest.param("service-account bind", 34, True, id="service-bind-34"),
+        pytest.param("user search", 32, True, id="search-32"),
+        # THE CONTROLS: a 49 on any other operation, and an outage code on the service bind.
+        pytest.param("user bind", 49, False, id="user-bind-49"),
+        pytest.param("user search", 49, False, id="search-49"),
+        pytest.param("service-account bind", 52, False, id="service-bind-52"),
+    ],
+)
+def test_only_the_service_binds_49_joins_the_configuration_codes(
+    operation: str, code: int, configuration: bool
+) -> None:
+    error = ldap_module.LdapUnansweredError("synthetic", code=code, operation=operation)
+    assert error.configuration is configuration
+
+
+def test_a_user_binds_49_is_still_a_refused_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """THE CONTROL for item 1 on the user's side: a user bind refused with 49 is that user's wrong
+    password, so it answers no principal and raises nothing, as on origin/main."""
+    _install_fakes(monkeypatch, bind_ok=False)  # the user bind ends with 49
+    answer = LdapAuthenticator(_ad_settings()).authenticate("alice", _PASSWORD)
+    assert answer.principal is None
+
+
 _REFUSED = "which refused the bind; the engine reads the directory as unavailable until it is fixed"
 _CONFIGURATION = "which refused the bind; the engine reads it as a fault in the configuration"
 _NO_ANSWER = "which is not an answer; the engine reads it as the directory not answering"
@@ -323,8 +369,11 @@ _NO_ANSWER = "which is not an answer; the engine reads it as the directory not a
 @pytest.mark.parametrize(
     ("operation", "code", "bind", "verdict"),
     [
-        pytest.param("service-account bind", 49, True, _REFUSED, id="bind-49"),
+        # Vault BACKLOG #8161 item 1: the service account's 49 is its configured password.
+        pytest.param("service-account bind", 49, True, _CONFIGURATION, id="bind-49"),
         pytest.param("service-account bind", 34, True, _CONFIGURATION, id="bind-34"),
+        # THE CONTROL for bind-49: the reading is the service bind's alone, keyed on the operation.
+        pytest.param("user bind", 49, True, _REFUSED, id="user-bind-49-not-configuration"),
         pytest.param("service-account bind", 8, True, _NO_ANSWER, id="bind-8-judged-nothing"),
         pytest.param("service-account bind", 52, True, _NO_ANSWER, id="bind-52-outage"),
         pytest.param("service-account bind", None, True, _NO_ANSWER, id="bind-no-code"),

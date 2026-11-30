@@ -445,6 +445,63 @@ async def test_a_refused_user_search_base_above_the_breaker_floor_pages_and_neve
         assert detail is None or _LEAK not in detail
 
 
+def _refuse_the_service_bind(monkeypatch: pytest.MonkeyPatch, service_dn: str, code: int) -> None:
+    """Over the ldap3 double already installed, end the service account's bind with ``code``."""
+    base = ldap3.Connection
+
+    class RefusedServiceBind(base):  # type: ignore[misc, valid-type]
+        def bind(self) -> bool:
+            if self._bind_dn != service_dn:
+                return bool(super().bind())
+            self.result = _result(code)
+            # ldap.py closes a refused bind's socket through ldap3's strategy; the base double
+            # carries none, which would log as an engine defect.
+            self.strategy = SimpleNamespace(close=lambda: None)
+            return False
+
+    monkeypatch.setattr(ldap3, "Connection", RefusedServiceBind)
+
+
+@pytest.mark.parametrize(
+    ("code", "misconfigured"),
+    [
+        (49, True),  # invalidCredentials: [auth].ad_bind_dn or its password is wrong
+        # THE CONTROL: an outage code on the same bind is still a plain outage.
+        (RESULT_UNAVAILABLE, False),
+    ],
+    ids=["49-invalidCredentials", "52-unavailable"],
+)
+async def test_a_service_bind_refused_with_49_pages_as_misconfigured_and_never_revokes(
+    monkeypatch: pytest.MonkeyPatch, code: int, misconfigured: bool
+) -> None:
+    """Vault BACKLOG #8161 item 1, through the real authenticator and reconciler. A wrong service
+    password refuses every probe on every pass. RED before the fix: each probe read UNAVAILABLE, so
+    the pass was a plain outage that paged nobody until a run of them lasted, though the error
+    named the setting to fix. Now each probe reads MISCONFIGURED and every pass aborts as
+    ``directory_misconfigured``, which pages. Neither revokes."""
+    names = [f"user{i:02d}" for i in range(8)]
+    async with _signed_in_estate(monkeypatch, names) as (_directory, service, store, tokens):
+        assert service._ldap is not None
+        _refuse_the_service_bind(monkeypatch, service._ldap._s.ad_bind_dn, code)
+        user = await store.get_user_by_username(names[0])
+        assert user is not None
+        probe = await service._probe_principal(user)
+        expected = ProbeOutcome.MISCONFIGURED if misconfigured else ProbeOutcome.UNAVAILABLE
+        assert probe.outcome is expected
+        if misconfigured:
+            assert probe.detail is not None
+            assert "check [auth].ad_bind_dn and its password" in probe.detail
+            assert _LEAK not in probe.detail
+        for _ in range(4):  # far past ad_session_recheck_strikes
+            plan = await _pass(service)
+            assert plan.revocations == ()
+            assert (plan.aborted == MISCONFIGURED_ABORT) is misconfigured
+        assert await _alive(service, tokens) == set(names)
+        assert await _audited(store, "auth.ad_session_revoked") == []
+        refused = await _audited(store, "auth.ad_reconcile_misconfigured")
+        assert len(refused) == (4 if misconfigured else 0)
+
+
 async def test_a_busy_account_beside_a_departed_one_is_left_alone_while_the_other_is_revoked(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

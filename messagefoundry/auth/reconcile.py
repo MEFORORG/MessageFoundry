@@ -127,7 +127,9 @@ class ProbeOutcome(Enum):
     #: The directory refused the search with a result code that points at the configuration rather
     #: than at a passing load: noSuchObject, invalidDNSyntax or insufficientAccessRights
     #: (``LdapUnansweredError.configuration``, BACKLOG #3010). A deleted or moved search base, or one
-    #: the service account may not read, answers so for every account. Contributes nothing for this
+    #: the service account may not read, answers so for every account, and so does a service-account
+    #: bind refused with one of those codes or invalidCredentials (vault BACKLOG #8161 item 1).
+    #: Contributes nothing for this
     #: account, like :attr:`UNAVAILABLE`: no strike, no revocation, no strike reset, no recorded
     #: outcome, and it never moves the ADR 0195 hold. Unlike it, it alerts, because it recurs on
     #: every pass until the configuration is fixed: read as unavailable, it would stop revocation

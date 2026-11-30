@@ -271,11 +271,12 @@ class LdapUnansweredError(LdapError):
     @property
     def configuration(self) -> bool:
         """Whether the code points at the configuration rather than at a passing load
-        (:data:`_CONFIGURATION_CODES`): noSuchObject (32), invalidDNSyntax (34) and
-        insufficientAccessRights (50). Such a code recurs on every attempt until the configuration
+        (:func:`_points_at_configuration`): noSuchObject (32), invalidDNSyntax (34) and
+        insufficientAccessRights (50) on any operation, and invalidCredentials (49) on the
+        service-account bind. Such a code recurs on every attempt until the configuration
         changes, so the session reconciler reads it as misconfigured, which alerts, and not as
         unavailable, which pages only once an outage lasts (BACKLOG #3010, #3709)."""
-        return self.code in _CONFIGURATION_CODES
+        return _points_at_configuration(self.operation, self.code)
 
 
 class LdapUndecodableError(LdapError):
@@ -1003,6 +1004,24 @@ _UNANSWERED_HINTS: dict[int, str] = {
 #: for a transient code must not make it page as a misconfiguration.
 _CONFIGURATION_CODES = frozenset({32, 34, 50})
 
+#: The engine's name for the service-account bind, the one operation whose invalidCredentials (49)
+#: points at the configuration too (:func:`_points_at_configuration`).
+_SERVICE_BIND = "service-account bind"
+
+
+def _points_at_configuration(operation: str, code: int | None) -> bool:
+    """Whether ``operation`` ending with ``code`` points at the configuration rather than at a
+    passing load (:attr:`LdapUnansweredError.configuration`).
+
+    A code in :data:`_CONFIGURATION_CODES` does on any operation. invalidCredentials (49) does on
+    the service-account bind alone (vault BACKLOG #8161 item 1): the DN and password it refused
+    are ``[auth].ad_bind_dn`` and its password, which recur on every attempt until an operator
+    fixes them. Read as unavailable, a wrong service password stopped the reconciler's revocation
+    and paged only once the outage lasted. A user bind's 49 is that user's password, and never
+    reaches here: ``authenticate`` reads it as a refused sign-in.
+    """
+    return code in _CONFIGURATION_CODES or (code == 49 and operation == _SERVICE_BIND)
+
 
 def _refuse_unanswered(
     conn: Any, operation: str, *, answers: frozenset[int] | None = None, bind: bool = False
@@ -1089,8 +1108,10 @@ def _unanswered(operation: str, code: int | None, *, bind: bool = False) -> Ldap
     # reads it as a configuration refusal, which alerts (LdapUnansweredError.configuration).
     # A bind the directory refused, such as with invalidCredentials, is an answer, so it is
     # called a refusal, not "not an answer" (BACKLOG #3017 L3).
+    # A service-account bind refused with invalidCredentials is a configuration fault too, and its
+    # hint names the setting to fix (vault BACKLOG #8161 item 1).
     refused = bind and code in _REFUSING_BIND_CODES
-    if code in _CONFIGURATION_CODES:
+    if _points_at_configuration(operation, code):
         reading = "the engine reads it as a fault in the configuration"
     elif refused:
         reading = "the engine reads the directory as unavailable until it is fixed"
@@ -1709,7 +1730,7 @@ def _refuse_service_bind(conn: Any) -> NoReturn:
     :func:`_ldap3_call` refuses it first. A result that is not a dict, or one that reads success
     although the bind did not bind, still refuses, naming no code.
     """
-    _refuse_unanswered(conn, "service-account bind", bind=True)
+    _refuse_unanswered(conn, _SERVICE_BIND, bind=True)
     raise LdapError("AD refused the service-account bind, with no refusing result code to name")
 
 
