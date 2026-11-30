@@ -62,6 +62,16 @@ from .surrogates import (
 )
 
 
+class HeaderDelimitersRefused(AnonError):
+    """A header line names other delimiters than the first MSH, or declares a C0 escape or
+    truncation character (vault BACKLOG #5540). Body-free. Neither a rule nor a keep helps,
+    because the header line is the cause: :data:`HEADER_LINE_REMEDY` is the remedy."""
+
+
+#: The remedy a :class:`HeaderDelimitersRefused` states.
+HEADER_LINE_REMEDY = "Repair or remove the header line whose delimiters differ, then retry."
+
+
 def _segment_id(path: str) -> str:
     return path.split("-", 1)[0]
 
@@ -168,8 +178,9 @@ def _refuse_other_first_line_delimiters(text: str, seps: Seps) -> None:
     as before."""
     named = _named_delimiters(text.strip().split("\r", 1)[0])
     if named is not None and named != _seps_tuple(seps):
-        raise AnonError(
-            "message's first line names other delimiters than its MSH; refusing to emit"
+        raise HeaderDelimitersRefused(
+            "message's first line names other delimiters than its MSH; refusing to emit. "
+            + HEADER_LINE_REMEDY
         )
 
 
@@ -206,14 +217,13 @@ def _refuse_later_header_delimiters(text: str, seps: Seps) -> None:
     for line in text.strip().split("\r")[1:]:
         named = _named_delimiters(line)
         if named is not None and named != expected:
-            raise AnonError(_LATER_HEADER_REFUSAL)
+            raise HeaderDelimitersRefused(_LATER_HEADER_REFUSAL)
 
 
 #: Names the cause and the remedy, and never the message body.
 _LATER_HEADER_REFUSAL = (
     "message has an MSH, BHS or FHS line after the first that names other delimiters than its "
-    "first MSH — refusing to emit. Split the batch and anonymize each message on its own, "
-    "under its own delimiters. Then retry."
+    "first MSH — refusing to emit. " + HEADER_LINE_REMEDY
 )
 
 
@@ -229,7 +239,7 @@ def _refuse_c0_escape_character(text: str) -> None:
             continue
         encoding = line[4:].split(line[3], 1)[0]
         if any(char < " " for char in encoding[2:3] + encoding[4:]):
-            raise AnonError(
+            raise HeaderDelimitersRefused(
                 "message MSH-2 declares a C0 control character as its escape or truncation "
                 "character — refusing to emit"
             )

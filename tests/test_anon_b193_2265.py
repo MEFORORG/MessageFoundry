@@ -291,12 +291,26 @@ def test_a_keep_on_msh_2_is_allowed_and_the_field_is_still_scanned(
     checked: Callable[..., str],
 ) -> None:
     """A KEEP rewrites nothing, so it is not refused. It also hides nothing: a second MSH line
-    with the dashed number where MSH-2 belongs is still refused. The anonymizer now refuses it
-    first, because that line names other delimiters than the first MSH (vault BACKLOG #5540),
-    and the leak-check, run on the text the keep would emit, still catches the number."""
+    with the dashed number in MSH-2 is still refused by the leak-check. The number sits after
+    the line's four encoding characters, so the line names the first MSH's delimiters and the
+    anonymizer's delimiter refusal (vault BACKLOG #5540) does not catch it first."""
     rules = _with("MSH-2", SurrogateKind.KEEP)
     clean = _SECOND.replace(_SSN, "")
     assert clean in checked("\r".join((_HEADER, _PID, clean)), salt=_SALT, rules=rules)
+    with pytest.raises(Exception, match="SSN-shaped value in MSH-2") as exc:
+        checked("\r".join((_HEADER, _PID, rf"MSH|^~\&{_SSN}|APP2")), salt=_SALT, rules=rules)
+    assert type(exc.value).__name__ == "LeakError"
+
+
+@_NO_SCANNER
+@_CHECKED
+def test_a_later_msh_with_the_number_where_msh_2_belongs_is_refused_twice(
+    checked: Callable[..., str],
+) -> None:
+    """With the dashed number where MSH-2's encoding characters belong, the line names other
+    delimiters than the first MSH, so the anonymizer refuses it first (vault BACKLOG #5540).
+    The leak-check, run on the text the keep would emit, still catches the number too."""
+    rules = _with("MSH-2", SurrogateKind.KEEP)
     leaky = "\r".join((_HEADER, _PID, f"MSH|{_SSN}|APP2"))
     with pytest.raises(
         (AnonError, TeeAnonError), match="names other delimiters than its first MSH"

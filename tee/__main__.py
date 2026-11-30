@@ -50,6 +50,7 @@ from pathlib import Path
 
 from tee import __version__, mefor_api, mllp
 from tee.anon import anonymize_checked
+from tee.anon.hl7 import HEADER_LINE_REMEDY, HeaderDelimitersRefused
 from tee.anon.keying import Keyer
 from tee.anon.leak import (
     MALFORMED_LINE_ADVICE,
@@ -894,6 +895,10 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
     # Messages refused because no site-code surrogate could avoid a declared separator digit. A
     # keep does not help: the site-code pass reads a kept field too.
     site_code_refused = 0
+    # Messages refused because a header line names other delimiters than the first MSH, or
+    # declares a C0 escape or truncation character (BACKLOG #5540). Neither a rule nor a keep
+    # helps: the header line is the cause.
+    header_refused = 0
 
     def _tally(report: LeakReport) -> None:
         nonlocal residue_reports, residue_mixed
@@ -926,6 +931,8 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
                 separator_paths[exc.path] = None
             elif isinstance(exc, SiteCodeSeparatorRefused):
                 site_code_refused += 1
+            elif isinstance(exc, HeaderDelimitersRefused):
+                header_refused += 1
             continue
         except Exception:  # fail closed on ANY anonymizer error — never surface/emit the body
             failed += 1  # it is a count, not a leak (LeakError, or anything else)
@@ -969,7 +976,7 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
         ]
         if residue_reports:
             # A keep is the wrong advice here: it would leave the whole field.
-            if residue_reports < failed - separator_refused - site_code_refused:
+            if residue_reports < failed - separator_refused - site_code_refused - header_refused:
                 rest = ["For the others:", *steps]
             elif residue_mixed:
                 rest = ["At least one of them also had another cause:", *steps]
@@ -991,7 +998,7 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
                 "value: point the field at drop in an overlay.",
                 *(
                     ["For the others:", *steps]
-                    if separator_refused < failed - site_code_refused
+                    if separator_refused < failed - site_code_refused - header_refused
                     else ["Then retry."]
                 ),
             ]
@@ -1002,7 +1009,19 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
                 "without a digit the message declares as a separator or escape character. A keep "
                 "does not help: the site-code pass reads a kept field too. Point each field that "
                 "holds a site code at drop in an overlay.",
-                *(["For the others:", *steps] if site_code_refused < failed else ["Then retry."]),
+                *(
+                    ["For the others:", *steps]
+                    if site_code_refused < failed - header_refused
+                    else ["Then retry."]
+                ),
+            ]
+        if header_refused:
+            # Neither a rule nor a keep helps here: the header line is the cause.
+            steps = [
+                f"{header_refused} of them had a header line that names other delimiters than "
+                "the first MSH, or declares a C0 escape or truncation character. "
+                f"{HEADER_LINE_REMEDY}",
+                *(["For the others:", *steps] if header_refused < failed else []),
             ]
         print(
             f"error: {failed} of {len(rows)} message(s) failed anonymization, still carried a "

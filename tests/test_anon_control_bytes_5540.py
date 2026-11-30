@@ -18,8 +18,10 @@ the value. A control row beside each shows what still passes. Every value here i
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import Iterator
+from pathlib import Path
 from types import ModuleType
 
 import pytest
@@ -29,7 +31,9 @@ import tee.anon as tee_anon
 from messagefoundry.parsing.message import Message
 from messagefoundry_toolkit.anon import leak as engine_leak
 from messagefoundry_toolkit.anon import surrogates as engine_surrogates
+from tee.__main__ import main as tee_main
 from tee.anon import surrogates as tee_surrogates
+from tee.store import RelayStore
 
 _SALT = "b5540-control-salt-0123456789abcdef-012345"
 #: A value in a field no rule rewrites, after the scrubbed one, so a leaked body would show.
@@ -365,6 +369,8 @@ def test_no_hex_escape_the_site_code_pass_rewrites_decodes_to_a_c0_byte(
 
 
 _FIRST_LINE_REFUSAL = "first line names other delimiters than its MSH"
+#: The remedy both delimiter refusals state, and the tee's run line repeats.
+_HEADER_REMEDY = "Repair or remove the header line whose delimiters differ, then retry."
 
 
 @pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
@@ -380,6 +386,8 @@ def test_a_first_line_naming_another_escape_character_is_refused(
     assert _has_c0(Message.parse(message).field("OBX-5.1"))
     with pytest.raises(anon.AnonError, match=_FIRST_LINE_REFUSAL) as caught:
         anon.anonymize(message, salt=_SALT)
+    assert _HEADER_REMEDY in str(caught.value)
+    assert "split" not in str(caught.value).lower()
     assert _MARK not in str(caught.value)
 
 
@@ -413,7 +421,8 @@ def test_a_later_header_line_naming_other_delimiters_is_refused(
     message = f"{_pid('HOSP')}\r{later}\rPID|1||{_NEEDLE}36^^^H^MR"
     with pytest.raises(anon.AnonError, match=_LATER_HEADER_REFUSAL) as caught:
         anon.anonymize(message, salt=_SALT)
-    assert "Split the batch" in str(caught.value)
+    assert _HEADER_REMEDY in str(caught.value)
+    assert "split" not in str(caught.value).lower()
     assert _NEEDLE not in str(caught.value)
     assert _MARK not in str(caught.value)
 
@@ -438,3 +447,64 @@ def test_a_later_short_header_whose_defaults_differ_is_refused(anon: ModuleType)
     message = f"{_pid('HOSP', '^~\\#')}\rMSH|^~\\|APP\rPID|1||{_NEEDLE}36^^^H^MR"
     with pytest.raises(anon.AnonError, match=_LATER_HEADER_REFUSAL):
         anon.anonymize(message, salt=_SALT)
+
+
+@pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
+@pytest.mark.parametrize("header", ["MSH", "BHS", "FHS"])
+def test_a_free_text_line_break_before_a_header_id_is_refused(
+    anon: ModuleType, header: str
+) -> None:
+    """A single message can meet the later-header refusal: a line break in a free-text value
+    becomes a segment break, so text after it that starts with ``MSH|``, ``BHS|`` or ``FHS|``
+    reads as a header line naming other delimiters. Before vault BACKLOG #5540 both adapters
+    emitted it; the refusal is accepted as fail-closed."""
+    message = (
+        f"{_header()}\rPID|1||{_NEEDLE}34^^^H^MR\r"
+        f"OBX|1|TX|X^Y||Culture shows\n{header}|group A isolated|seen|||||F|{_MARK}"
+    )
+    with pytest.raises(anon.AnonError, match=_LATER_HEADER_REFUSAL) as caught:
+        anon.anonymize(message, salt=_SALT)
+    assert _HEADER_REMEDY in str(caught.value)
+    assert _MARK not in str(caught.value)
+
+
+def test_the_tee_run_line_gives_a_header_refusal_its_own_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``python -m tee anonymize-captures`` prints no refusal's own text, so its run line is where
+    the remedy has to be. A message refused for a first line or a later header line naming other
+    delimiters, or for a C0 escape character, is told to repair or remove the header line, never
+    to extend the rule map or add a keep, which would not help."""
+    monkeypatch.setattr("tee.__main__._configure_logging", lambda level: None)
+    path = str(tmp_path / "hdr.db")
+    raws = [
+        f"BHS|^~#&|A\r{_pid('HOSP')}",
+        f"{_pid('HOSP')}\rBHS|^~#&|A\rPID|1||{_NEEDLE}36^^^H^MR",
+        _pid("HOSP", "^~\x07&"),
+    ]
+    for raw in raws:
+        with pytest.raises(tee_anon.AnonError):
+            tee_anon.anonymize(raw, salt=_SALT)
+
+    async def seed() -> None:
+        store = await RelayStore.open(path)
+        try:
+            for n, raw in enumerate(raws):
+                await store.record_capture(
+                    direction="corepoint_copy", control_id=f"H{n}", raw=raw.encode("latin-1")
+                )
+        finally:
+            await store.close()
+
+    asyncio.run(seed())
+    monkeypatch.setenv("MEFOR_ANON_SALT", _SALT)
+
+    out = tmp_path / "ds.jsonl"
+    assert tee_main(["anonymize-captures", "--db", path, "--out", str(out)]) == 1
+    (error,) = [line for line in capsys.readouterr().err.splitlines() if line.startswith("error:")]
+    assert f"{len(raws)} of them had a header line that names other delimiters" in error
+    assert _HEADER_REMEDY in error
+    assert "xtend the rule map or add a keep" not in error
+    assert "For the others:" not in error
+    assert _NEEDLE not in error and _MARK not in error
+    assert not out.exists()
