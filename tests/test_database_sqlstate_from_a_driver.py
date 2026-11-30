@@ -17,13 +17,19 @@ import asyncio
 import logging
 import sqlite3
 import sys
+import types
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 
-from messagefoundry.redaction import UNDER_A_DRIVER_ERROR, safe_exc, safe_traceback
+from messagefoundry.redaction import (
+    UNDER_A_DRIVER_ERROR,
+    driver_sqlstate_of,
+    safe_exc,
+    safe_traceback,
+)
 from messagefoundry.transports import database
 from messagefoundry.transports.base import DeliveryError, NegativeAckError
 from tests._fake_dbapi_driver import DriverError
@@ -804,3 +810,57 @@ async def test_a_shaped_hyt00_setter_failure_discards_and_retries(
     assert pool.returned and pool.free == [] and rig.conn.closed
     assert _VALUE not in safe_exc(caught.value)
     assert _VALUE not in caplog.text
+
+
+# --- vault BACKLOG #8353 item 2 (#1661's harm): every driver whose args[0] is its message -------
+
+
+def _driver_class(
+    monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
+) -> type[Exception]:
+    """An error class from ``module``, a driver's, faked: neither psycopg, psycopg2 nor duckdb is
+    installed here, so the package is a stand-in declaring the DB-API ``apilevel`` each declares."""
+    package = types.ModuleType(module.split(".")[0])
+    package.apilevel = "2.0"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    return type("_MessageInArgs", (Exception,), {"__module__": module, **attrs})
+
+
+#: Each driver's error shape when it names no state, from its source or reference: psycopg (3)
+#: sets ``sqlstate`` None on an error with no code, psycopg2 holds its code in ``pgcode`` and has
+#: no ``sqlstate``, and duckdb's errors carry no state. The message is ``args[0]`` in each.
+_MESSAGE_IN_ARGS_SHAPES = [
+    pytest.param("psycopg.errors", {"sqlstate": None}, id="psycopg"),
+    pytest.param("psycopg2.errors", {"pgcode": None}, id="psycopg2.errors"),
+    pytest.param("psycopg2", {"pgcode": None}, id="psycopg2"),
+    pytest.param("duckdb", {}, id="duckdb"),
+    pytest.param("_duckdb", {}, id="_duckdb"),
+]
+
+
+@pytest.mark.parametrize(("module", "attrs"), _MESSAGE_IN_ARGS_SHAPES)
+def test_a_message_in_args_is_never_printed_as_a_sqlstate(
+    monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
+) -> None:
+    """Red on main: these drivers were listed by exclusion, so a message of five letters or
+    digits, such as ``MRN42``, printed as the SQLSTATE on the traceback line and as the state on
+    the connector's log line. It is still classified by shape, as asyncpg's is."""
+    exc = _raised(_driver_class(monkeypatch, module, attrs)(_VALUE))
+    assert driver_sqlstate_of(exc) is None
+    assert _VALUE not in safe_traceback((type(exc), exc, None))
+    assert database._shown_state(_VALUE, exc) is None
+    assert _VALUE not in database._safe_db_error(exc)
+    assert database._log_sqlstate(exc) == _VALUE  # classified by shape, as asyncpg's is
+
+
+def test_a_psycopg_sqlstate_attribute_is_still_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Control: psycopg's own ``sqlstate`` attribute, as its SQLSTATE subclasses set it, still
+    names the state on both lines."""
+    exc = _raised(
+        _driver_class(monkeypatch, "psycopg.errors", {"sqlstate": "23505"})(
+            f"duplicate key ({_VALUE})"
+        )
+    )
+    assert driver_sqlstate_of(exc) == "23505"
+    assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
+    assert database._safe_db_error(exc) == "_MessageInArgs [23505]"
