@@ -1127,8 +1127,8 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
 
 
 _PAST_A_FILE = (
-    "the path continues past a file, so it names no file; correct the path, or the target of the "
-    "link that leads here, so that it ends at the anchor file"
+    "the path, as this check reads it, continues past a file; correct the path, or the target of "
+    "the link that leads here, so that it ends at the anchor file, and use no link under /proc"
 )
 
 
@@ -1360,15 +1360,20 @@ def posix_path_verdict(
         # are not judged. An account that could swap it for a folder gets its own finding, on the
         # file's owner or on a folder or link above it. At the end of the path, or past "." alone,
         # they are judged, and the fix text may offer this file's own chmod.
+        past = f"; {_PAST_A_FILE}" if todo else ""
         if all(c == "." for c in todo):
             if not stat.S_ISREG(child_st.mode):
-                findings.append(ChainFinding(child, FILE, True, "it is not a regular file"))
+                findings.append(ChainFinding(child, FILE, True, f"it is not a regular file{past}"))
             else:
                 regular = child
                 if child_st.mode & 0o022:
                     findings.append(
                         ChainFinding(
-                            child, FILE, True, "group or others can write to it", writable=True
+                            child,
+                            FILE,
+                            True,
+                            f"group or others can write to it{past}",
+                            writable=True,
                         )
                     )
         break

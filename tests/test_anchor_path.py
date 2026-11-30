@@ -1895,14 +1895,17 @@ def test_posix_a_dot_after_a_file_keeps_its_definite_finding(
     mode: int, reason: str, tail: str
 ) -> None:
     """Control for #6063: past "." alone, the file's type and mode count as they did at
-    origin/main 84da2a4b932, so the new indeterminate finding never loosens a verdict. Its verdict
-    is the same at a85056b15a6, so a red there is the new reason text alone."""
-    v = _posix("/srv/a.pem" + tail, {"/srv": (0, D755), "/srv/a.pem": (0, mode)})
+    origin/main 84da2a4b932, so the verdict matches main's and the new indeterminate finding never
+    loosens it. The definite finding's reason adds the past-a-file cause, so the enforce refusal
+    names it: a chmod alone would not clear it, since the path still goes on past the file."""
+    anchor = "/srv/a.pem" + tail
+    v = _posix(anchor, {"/srv": (0, D755), "/srv/a.pem": (0, mode)})
     assert v.ok is False
     assert [(f.reason, f.insecure) for f in v.findings] == [
         (ap._PAST_A_FILE, False),
-        (reason, True),
+        (f"{reason}; {ap._PAST_A_FILE}", True),
     ]
+    assert ap._PAST_A_FILE in _enforced(anchor, v)
 
 
 def test_posix_another_accounts_file_the_path_passes_still_refuses() -> None:

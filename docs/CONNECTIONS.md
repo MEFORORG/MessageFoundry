@@ -2427,7 +2427,8 @@ above that name with `..` before any other name, or where the walk passed a `pro
 host with no `/proc/self/mountinfo`. A path that goes on past a file, by so much as a trailing
 `/` or `/.`, names no file. Where the walk meets one, it never passes as clean: it is at least
 `path_indeterminate`, which warns at `warn` and refuses at `enforce` unless a matching pin lets
-it through as above. The remedy is to end the path, or that link's target, at the file.
+it through as above. The remedy is to end the path, or that link's target, at the file, and to
+use no link under `/proc`.
 
 An `SSLKEY` file, and an `SSLCERT` file when no `SSLKEY` is set, takes the key-wrap check
 (BACKLOG #1352, #3090) when the connection is built, with `sslpassword` as its passphrase. A key
