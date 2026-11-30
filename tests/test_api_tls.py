@@ -3553,18 +3553,25 @@ async def test_service_cert_grant_writes_no_authorization_row(tmp_path: Path) ->
 # --- #200 residual: runtime KEX enforcement + a real (mutual) TLS handshake on the built context ----
 
 
-def _handshake(
+def _drive_handshake(
     server_ctx: ssl.SSLContext,
     client_ctx: ssl.SSLContext,
     *,
     client_cert: tuple[Path, Path] | None,
     server_hostname: str = "localhost",
-) -> str | None:
+    timeout: float = 5,
+) -> tuple[str | None, OSError | None, OSError | None]:
     """Drive a REAL TLS handshake over a loopback socket using ``server_ctx`` (the exact context the serve
-    path builds via :func:`build_api_ssl_context`). Returns the negotiated cipher name on success; raises
-    ``ssl.SSLError`` when the handshake is refused. ``client_cert`` presents a client cert (mTLS).
-    ``server_hostname`` is the name the client verifies against -- it must be a SAN of the server's
-    certificate, so the minted-pair arms pass ``[api].host`` rather than the ``localhost`` default."""
+    path builds via :func:`build_api_ssl_context`). Returns ``(cipher, client_error, server_error)``.
+    ``client_cert`` presents a client cert (mTLS). ``server_hostname`` is the name the client verifies
+    against -- it must be a SAN of the server's certificate, so the minted-pair arms pass ``[api].host``
+    rather than the ``localhost`` default.
+
+    A TIMEOUT ON EITHER SIDE FAILS THE TEST HERE, and is never returned as an error. ``TimeoutError``
+    subclasses ``OSError``, so a caller that read any ``OSError`` as a refusal would pass a negative
+    test of a security control on a runner stall, a server that never answered, while proving nothing.
+    ``pytest.fail`` raises an exception that no ``except OSError`` or ``pytest.raises(OSError)``
+    catches."""
     import socket
     import threading
 
@@ -3574,7 +3581,7 @@ def _handshake(
     lsock.bind(("127.0.0.1", 0))
     lsock.listen(1)
     host, port = lsock.getsockname()
-    server_err: list[BaseException] = []
+    server_err: list[OSError] = []
 
     def _serve_once() -> None:
         try:
@@ -3606,9 +3613,9 @@ def _handshake(
     t = threading.Thread(target=_serve_once, daemon=True)
     t.start()
     client_cipher: str | None = None
-    client_err: BaseException | None = None
+    client_err: OSError | None = None
     try:
-        with socket.create_connection((host, port), timeout=5) as raw:  # noqa: SIM117
+        with socket.create_connection((host, port), timeout=timeout) as raw:  # noqa: SIM117
             with client_ctx.wrap_socket(raw, server_hostname=server_hostname) as cs:
                 cipher = cs.cipher()
                 client_cipher = cipher[0] if cipher else None
@@ -3621,16 +3628,62 @@ def _handshake(
     ) as exc:  # ssl.SSLError subclasses OSError; a server-side abort surfaces as OSError too
         client_err = exc
     finally:
-        t.join(timeout=5)
+        t.join(timeout=timeout)
         lsock.close()
-    # A refusal may surface on EITHER side (TLS 1.3: the client can finish before the server validates the
-    # peer cert, so a missing-client-cert rejection appears server-side, and a rejected client sees a
-    # connection abort). Surface either as an OSError so the caller can assert on it uniformly.
+    server_first = server_err[0] if server_err else None
+    for side, err in (("client", client_err), ("server", server_first)):
+        if isinstance(err, TimeoutError):
+            pytest.fail(
+                f"the TLS handshake timed out on the {side} side ({err!r}), which is a stall and "
+                "not a refusal: nothing here shows the peer was refused"
+            )
+    return client_cipher, client_err, server_first
+
+
+def _handshake(
+    server_ctx: ssl.SSLContext,
+    client_ctx: ssl.SSLContext,
+    *,
+    client_cert: tuple[Path, Path] | None,
+    server_hostname: str = "localhost",
+) -> str | None:
+    """:func:`_drive_handshake`, returning the negotiated cipher name on success and raising the
+    refusal otherwise. A refusal may surface on EITHER side (TLS 1.3: the client can finish before
+    the server validates the peer cert, so a missing-client-cert rejection appears server-side, and a
+    rejected client sees an alert or a connection reset). The client's error is raised first. A
+    caller that needs the server's view of a refusal uses :func:`_refused_handshake`."""
+    cipher, client_err, server_err = _drive_handshake(
+        server_ctx, client_ctx, client_cert=client_cert, server_hostname=server_hostname
+    )
     if client_err is not None:
         raise client_err
-    if server_err:
-        raise server_err[0]
-    return client_cipher
+    if server_err is not None:
+        raise server_err
+    return cipher
+
+
+def _refused_handshake(
+    server_ctx: ssl.SSLContext,
+    client_ctx: ssl.SSLContext,
+    *,
+    client_cert: tuple[Path, Path] | None,
+    expect: tuple[type[ssl.SSLError], str],
+) -> None:
+    """Drive a handshake the SERVER must refuse, and assert the server's error is ``expect``: an
+    instance of its type, carrying its OpenSSL ``reason``.
+
+    The server's error is the refusal evidence. The client's view of the same refusal is not
+    stable: measured on CPython 3.14 / OpenSSL 3.5 on Windows, a refused mTLS client saw either the
+    server's alert or a bare ``ConnectionResetError``, while the server's error held one reason
+    across runs. So the client's error is only reported, never asserted on."""
+    _, client_err, server_err = _drive_handshake(server_ctx, client_ctx, client_cert=client_cert)
+    if server_err is None:
+        pytest.fail(
+            f"the server completed the handshake it had to refuse (client saw {client_err!r})"
+        )
+    kind, reason = expect
+    assert isinstance(server_err, kind), (client_err, server_err)
+    assert server_err.reason == reason, (client_err, server_err)
 
 
 def _strict_ca_and_leaf(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -3751,10 +3804,14 @@ def _kex_group_accepted(server_ctx: ssl.SSLContext, ca: Path, group: str) -> boo
     # A ValueError here is a bug in this test's group table, not a finding — let it raise loudly rather
     # than degrade into "not accepted", which would silently manufacture the result we want.
     client.set_ecdh_curve(group)
-    try:
-        return bool(_handshake(server_ctx, client, client_cert=None))
-    except OSError:
+    cipher, client_err, server_err = _drive_handshake(server_ctx, client, client_cert=None)
+    if client_err is None and server_err is None:
+        return bool(cipher)
+    # "Not accepted" needs TLS's own refusal on one side. A bare reset or refused connection on both
+    # sides is not evidence about groups, so it fails here rather than reading as "refused".
+    if any(isinstance(err, ssl.SSLError) for err in (client_err, server_err)):
         return False
+    pytest.fail(f"{group}: neither side raised an ssl.SSLError ({client_err!r}, {server_err!r})")
 
 
 @PY315_TLS_TRIPWIRE
@@ -3812,6 +3869,32 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
     assert not non_approved["sect571r1"], f"a binary-field curve was accepted — {table}"
 
 
+def test_a_stalled_handshake_fails_the_test_rather_than_reading_as_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guard under every negative handshake in this file: a server that accepts the connection
+    and never answers raises ``TimeoutError`` on the client, an ``OSError``, so before this guard the
+    refusal arms below passed on a stall. Each refusal helper must fail the test instead.
+
+    Mutation: drop the ``TimeoutError`` check in ``_drive_handshake``. Red: DID NOT RAISE, because the
+    stall comes back as a client error that a refusal arm would read as the refusal."""
+    import socket
+
+    ca, cert, key = _strict_ca_and_leaf(tmp_path)
+    server_ctx = build_api_ssl_context(
+        ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key), tls_client_ca_file=str(ca))
+    )
+
+    def _never_answers(raw: socket.socket, **_kw: object) -> ssl.SSLSocket:
+        while raw.recv(4096):  # reads the ClientHello, writes nothing, until the client hangs up
+            pass
+        raise ConnectionAbortedError("the client hung up")
+
+    monkeypatch.setattr(server_ctx, "wrap_socket", _never_answers)
+    with pytest.raises(pytest.fail.Exception, match="timed out on the client side"):
+        _drive_handshake(server_ctx, _verifying_client_ctx(ca), client_cert=None, timeout=0.5)
+
+
 def test_real_mutual_tls_handshake_on_built_context(tmp_path: Path) -> None:
     # A REAL mutual-TLS handshake against the exact server context the serve path builds (CERT_REQUIRED via
     # tls_client_ca_file). A client presenting the trusted cert completes; a client presenting NO cert is
@@ -3824,9 +3907,13 @@ def test_real_mutual_tls_handshake_on_built_context(tmp_path: Path) -> None:
     # Positive: the client presents the trusted leaf cert → mutual handshake succeeds.
     cipher = _handshake(server_ctx, _verifying_client_ctx(ca), client_cert=(cert, key))
     assert cipher
-    # Negative: no client cert → the server (CERT_REQUIRED) refuses the handshake.
-    with pytest.raises(OSError):
-        _handshake(server_ctx, _verifying_client_ctx(ca), client_cert=None)
+    # Negative: no client cert → the server (CERT_REQUIRED) refuses the handshake, for that reason.
+    _refused_handshake(
+        server_ctx,
+        _verifying_client_ctx(ca),
+        client_cert=None,
+        expect=(ssl.SSLError, "PEER_DID_NOT_RETURN_A_CERTIFICATE"),
+    )
 
 
 # --- BACKLOG #1181 (ASVS 12.3.5): the three arms the mutual-TLS test above leaves open -------------
@@ -3845,8 +3932,13 @@ def test_a_client_certificate_the_configured_ca_did_not_sign_is_refused(tmp_path
     server_ctx = build_api_ssl_context(
         ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key), tls_client_ca_file=str(ca))
     )
-    with pytest.raises(OSError):
-        _handshake(server_ctx, _verifying_client_ctx(ca), client_cert=(stranger_cert, stranger_key))
+    # The server's own verification of the presented chain is the refusal, not a reset or a stall.
+    _refused_handshake(
+        server_ctx,
+        _verifying_client_ctx(ca),
+        client_cert=(stranger_cert, stranger_key),
+        expect=(ssl.SSLCertVerificationError, "CERTIFICATE_VERIFY_FAILED"),
+    )
 
 
 def test_dropping_the_client_ca_admits_the_same_uncertificated_peer(tmp_path: Path) -> None:
