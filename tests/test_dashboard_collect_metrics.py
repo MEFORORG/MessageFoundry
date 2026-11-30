@@ -1681,7 +1681,7 @@ def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
         "PARTIAL",
     ):
         assert one(status) == {"1": (0, 1)}, status
-    for row in ("", "see above"):  # a line with no row number is no ledger row
+    for row in ("", "see above"):  # a line with no row number is not counted
         assert one("SHIPPED", row=row) == {}
 
 
@@ -1703,17 +1703,19 @@ def test_a_repeated_row_refuses_the_rows_tab(tmp_path: Path) -> None:
 
 
 def test_a_rows_line_with_an_unreadable_number_is_reported(tmp_path: Path) -> None:
-    rows = [*_CUT_ROWS, ["20003", "#4101", "P3", "", ""], ["20003", "4102, 4103", "P3", "", ""]]
-    rows += [
-        ["20003", "see above", "", "", ""],
-        ["20003", "", "", "", ""],
-        ["", "4104", "", "", ""],
-    ]
+    notes = [["", ""], ["see above", ""], ["", "see above"], ["Re-cut 2026-11-26", ""]]
+    damaged = [["20003", r] for r in ("#4101", "4102, 4103", "see above", "", "#REF!")]
+    damaged += [[b, "4104"] for b in ("1a", "TBD", "", "#REF!")]
+    damaged += [["", "#4105"], ["#REF!", "#REF!"]]  # neither cell is a whole number
+    m = _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": [*_CUT_ROWS, *notes]}))
+    assert m.detail["rows_total"] == 6
+    assert "partial_error" not in m.detail
+    rows = [*_CUT_ROWS, *notes, *damaged]
     m = _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": rows}))
     assert m.detail["rows_total"] == 6
     assert m.detail["partial_error"] == (
-        "2 lines on the 'Rows' tab hold a Batch or Row that is no whole number, so they are not "
-        "counted"
+        "11 lines on the 'Rows' tab have a whole-number Batch, or a digit or '#' in Row, but not "
+        "a whole number in both, and are not counted"
     )
 
 
