@@ -1143,6 +1143,33 @@ async def test_a_refusal_only_a_failed_attempt_met_is_reported_as_retried(
     assert len(pages) == 1 and pages[0].endswith("a retry of the revoke then committed")
 
 
+async def test_a_refusal_two_failed_attempts_met_is_reported_by_each_and_the_text_says_so(
+    transit: tuple[MessageStore, FakeBackend, Path],
+    pages: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vault BACKLOG #8202 item 2: held failed attempts are not deduplicated against each other, so
+    a refusal two failed attempts met is audited by each, and ``committing``'s docstring no longer
+    says a retry that meets the same refusals reports each once."""
+    from messagefoundry.store.store import deferred_revoke_reports
+
+    store, _, path = transit
+    await _user(store, "u-1")
+    kept = await _session(store, "u-1")
+    _plant(path, "users", "authz_seal", "id", "u-1")
+    _forged_kept_session(monkeypatch, store)
+    async with deferred_revoke_reports():
+        for _ in range(2):
+            with pytest.raises(RowSealError):
+                await store.revoke_user_sessions(
+                    "u-1", except_token_hash=hash_token(kept), audit=no_audit_row
+                )
+    assert len(await _audits(store, "integrity.authority_seal_unverifiable")) == 2
+    doc = " ".join((RevokeSealOutcome.committing.__doc__ or "").split())
+    assert "reports each once" not in doc
+    assert "once per held attempt that met it" in doc
+
+
 async def test_a_report_failure_is_logged_with_its_class_and_re_raised(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

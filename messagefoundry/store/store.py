@@ -1949,8 +1949,10 @@ class RevokeSealOutcome:
         paged, and each held Forged or Unverifiable refusal is logged, audited softly and paged.
         The text does not claim the revoke rolled back: an error after a commit landed reaches here
         too. Inside a :func:`deferred_revoke_reports` scope, which a caller that retries a failed
-        revoke opens, the report is held for the scope instead, so a retry that meets the same
-        refusals reports each once (decision d20261110T063908944-857965, item 4). That report never
+        revoke opens, the report is held for the scope instead, so a refusal the committing retry
+        also met is reported by that retry alone (decision d20261110T063908944-857965, item 4); one
+        that only failed attempts met can be reported once per held attempt that met it, as
+        :func:`deferred_revoke_reports` says (vault BACKLOG #8202 item 2). That report never
         raises, so the transaction's exception is the one the caller sees; it runs to completion
         through a cancel, and a cancel that lands meanwhile is raised in place of a transaction
         exception that was not itself a cancel.
