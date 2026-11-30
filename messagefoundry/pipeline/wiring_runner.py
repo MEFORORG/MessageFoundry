@@ -5228,7 +5228,7 @@ class RegistryRunner:
         no connector, charged an attempt or dead-lettered for a fault found at the takeover (ADR
         0048). The scheduler and an alert rule's restart leave it alone. A reload, or an operator
         start, builds it again, and resumes it only once the build succeeds. Its buildup and stall
-        checks still page, as on any failed lane (ADR 0031): :meth:`_page_dr_failed_lanes` runs
+        checks still page, as on any failed lane (ADR 0031): :meth:`_page_fault_held_lanes` runs
         them, since its park keeps them off the delivery path. An operator stop makes the pause
         the operator's, and then they are silent as on any paused lane. A lane a #122 halt kept
         from being built is not failed, and is silent as every lane the halt holds is."""
@@ -5246,20 +5246,45 @@ class RegistryRunner:
         reaches it, and builds it before it resumes it."""
         return self._dr_unbuilt.get(name, False)
 
+    def _store_held(self, name: str) -> bool:
+        """Whether outbound ``name`` has no connector and its failed line records the store
+        stopping its CA check (:meth:`failed_on_store_fault`). Nothing is known against its CA,
+        so a row it claims is not charged for it (BACKLOG #5147)."""
+        return name not in self._destinations and self.failed_on_store_fault("outbound", name)
+
+    def _holds_store_faulted_lane(self, name: str) -> bool:
+        """Whether the engine holds outbound ``name`` parked because the store stopped its CA
+        check (:meth:`_store_held`, BACKLOG #5147, #5148). Its buildup and stall checks still
+        page, as :meth:`_holds_dr_failed_lane`'s do and for the same reason: the lane is down by
+        a fault, not by design. An operator stop makes the pause the operator's, and then they
+        are silent as on any paused lane."""
+        return (
+            self._store_held(name)
+            and name in self._gate_parked
+            and ("outbound", name) not in self._filtered
+        )
+
     def _pages_suppressed(self, name: str) -> bool:
         """Whether outbound ``name``'s buildup, saturation and stall pages are off: it is paused,
-        so its queue grows by design. A lane :meth:`_holds_dr_failed_lane` holds is down by a
-        fault, not by design, and still pages (vault BACKLOG #3263)."""
-        return name in self._outbound_paused and not self._holds_dr_failed_lane(name)
+        so its queue grows by design. A lane :meth:`_holds_dr_failed_lane` or
+        :meth:`_holds_store_faulted_lane` holds is down by a fault, not by design, and still
+        pages (vault BACKLOG #3263, BACKLOG #5148)."""
+        return (
+            name in self._outbound_paused
+            and not self._holds_dr_failed_lane(name)
+            and not self._holds_store_faulted_lane(name)
+        )
 
-    async def _page_dr_failed_lanes(self) -> None:
-        """Run the buildup and stall checks of each lane :meth:`_holds_dr_failed_lane` holds and
-        this engine shard owns (vault BACKLOG #3263). The in-flight watch calls it on its own
-        clock, since a parked lane never reaches the delivery path that runs them."""
-        if not self._dr_unbuilt:
-            return
-        for name in sorted(self._dr_unbuilt):
-            if self._holds_dr_failed_lane(name) and self._owns_destination(name):
+    async def _page_fault_held_lanes(self) -> None:
+        """Run the buildup and stall checks of each lane :meth:`_holds_dr_failed_lane` or
+        :meth:`_holds_store_faulted_lane` holds and this engine shard owns (vault BACKLOG #3263,
+        BACKLOG #5148). The in-flight watch calls it on its own clock, since a parked lane never
+        reaches the delivery path that runs them. Both holds are engine parks, so every such
+        lane is in ``_gate_parked``."""
+        for name in sorted(self._gate_parked):
+            if (
+                self._holds_dr_failed_lane(name) or self._holds_store_faulted_lane(name)
+            ) and self._owns_destination(name):
                 await self._delivery_failure_alert_checks(name)
 
     async def _preflight_passive_lanes(self) -> None:
@@ -15105,7 +15130,7 @@ class RegistryRunner:
             except Exception:
                 log.exception("in-flight watch check failed; the next tick retries")
             # Its own guard: it logs its own faults, so a strand-check failure must not skip it.
-            await self._page_dr_failed_lanes()
+            await self._page_fault_held_lanes()
 
     async def _check_inflight_strands(self, now: float | None = None) -> None:
         """Page on a row held in flight past the lane's age threshold (BACKLOG #1611 part B, P3-03).
