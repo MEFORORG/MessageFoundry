@@ -633,7 +633,9 @@ def _copied_tracked_files() -> tuple[str, ...]:
     if proc.returncode != 0:
         stderr = proc.stderr.decode("utf-8", "backslashreplace").strip()
         pytest.skip(f"git ls-files failed ({proc.returncode}), so no tracked list: {stderr}")
-    tracked = [p for p in proc.stdout.decode("utf-8").split("\0") if p]
+    # Split the bytes, not a str: tests/test_ci_path_lists.py greps every str literal in this
+    # module, and a NUL among them makes grep read its corpus as a binary file.
+    tracked = [p.decode("utf-8") for p in proc.stdout.split(b"\0") if p]
     assert tracked, "git ls-files listed nothing; the guard below would be vacuous"
     sources = {
         source
