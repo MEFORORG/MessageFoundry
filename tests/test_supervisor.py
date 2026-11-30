@@ -1661,3 +1661,58 @@ async def test_a_preflight_past_its_deadline_is_refused_and_its_child_reaped(
             if process.returncode is None:
                 process.kill()
                 await process.wait()
+
+
+class _FakePreflightChild:
+    """A stand-in for the pre-flight child: its kill raises ``kill_error``, and its wait ends only
+    once ``exited`` is set."""
+
+    def __init__(self, kill_error: BaseException | None) -> None:
+        self.returncode: int | None = None
+        self.kills = 0
+        self._kill_error = kill_error
+        self.exited = asyncio.Event()
+
+    def kill(self) -> None:
+        self.kills += 1
+        if self._kill_error is not None:
+            raise self._kill_error
+
+    async def wait(self) -> int:
+        await self.exited.wait()
+        self.returncode = -9
+        return self.returncode
+
+
+@pytest.mark.asyncio
+async def test_a_refused_preflight_kill_is_logged_and_the_reap_still_bounded(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vault BACKLOG #6836: a kill the OS refuses is logged, and the wait after it is bounded, so a
+    child that never exits cannot hang the caller."""
+    monkeypatch.setattr(supervisor_mod, "_PREFLIGHT_EXIT_WAIT", 0.2)
+    child = _FakePreflightChild(PermissionError(13, "Access is denied"))
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with caplog.at_level(logging.WARNING, logger=supervisor_mod.__name__):
+        await supervisor_mod._end_preflight_child(child)  # type: ignore[arg-type]
+    assert loop.time() - started < 5.0
+    assert child.kills == 1
+    assert "could not kill its child process" in caplog.text
+    assert "had not exited" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_preflight_child_gone_before_the_kill_is_reaped_quietly(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The control: a child that exited before the kill is reaped with no warning."""
+    monkeypatch.setattr(supervisor_mod, "_PREFLIGHT_EXIT_WAIT", 5.0)
+    child = _FakePreflightChild(ProcessLookupError())
+    child.exited.set()
+    with caplog.at_level(logging.WARNING, logger=supervisor_mod.__name__):
+        await supervisor_mod._end_preflight_child(child)  # type: ignore[arg-type]
+    assert child.kills == 1
+    assert child.returncode == -9
+    assert "could not kill" not in caplog.text
+    assert "had not exited" not in caplog.text
