@@ -79,8 +79,8 @@ Each is a `CONTROL DECISION: yes` below. Confidence is in the recommendation.
 
 ## Owner rulings
 
-The owner ruled on every entry on 2026-11-06 (UTC), in the Manager's chat, on this ADR at
-`94b485c2e15f541a5177f6e2fe213140bcf0fff2`; the verbatim record is engine PR 2565 comment
+The owner ruled on every entry but the last on 2026-11-06 (UTC), in the Manager's chat, on this
+ADR at `94b485c2e15f541a5177f6e2fe213140bcf0fff2`; the verbatim record is engine PR 2565 comment
 [6676450688](https://github.com/MEFORORG/MessageFoundry/pull/2565#issuecomment-6676450688). The
 selections, verbatim:
 
@@ -89,12 +89,16 @@ selections, verbatim:
 - Ruling 3, a narrowing write to an unverifiable user row: **"Refuse, end sessions (Recommended)"**.
 - Ruling 7: **"Accept as listed (Recommended)"**.
 - A later ruling, on 2026-11-20 (UTC) in the batch 616 Manager's chat, on the store-fault residual
-  of a re-auth due a clear (see the Outage amendment): **"Accept, file a row (Recommended)"**,
-  recorded on PR 3100 comment
+  of a re-auth due a clear, as PR 3100 merged it at `9421dcbf2729` (see the 2026-11-19 amendment
+  to the Outage row): **"Accept, file a row (Recommended)"**, recorded on PR 3100 comment
   [7041132815](https://github.com/MEFORORG/MessageFoundry/pull/3100#issuecomment-7041132815).
+  CORRECTED 2026-11-29 (vault BACKLOG #8289 items 3, 5 and 7): this entry named no commit and
+  read "(see the Outage amendment)", and the sentence above read "ruled on every entry on
+  2026-11-06".
 
-**What differs from the ruled text at `94b485c2e1`** (every difference `git diff 94b485c2e1` shows
-in this file, apart from this section, the status line and *Open findings carried to the build*):
+**What differs from the ruled text at `94b485c2e1`** (at least these differences `git diff
+94b485c2e1` shows in this file, apart from this section, the status line and *Open findings carried
+to the build*; CORRECTED 2026-11-29, vault BACKLOG #8289 item 6: this read "every difference"):
 
 1. Ruling 2, its body paragraph on failing rows, the control summary and a slice 3 test: a failing
    user row's outcome is left out of the ADR 0195 hold's `u` and `r`, its latch and
@@ -326,8 +330,9 @@ cancelled, whether or not a clear was due; (b) the clear itself raises, at least
 Outage refusing the audit-chain MAC of the rows the clear appends (`CipherError`). In both it drops
 any purpose grant minted for the rotated token, never hands that token back, and asks the store to
 revoke the rotated session through a shielded, best-effort revoke that ends nothing else. The
-federated step-up, `complete_oidc_step_up`, also raises and withholds its token when its hard row
-raises, but it neither drops its grant nor revokes its rotated session.
+federated step-up, `complete_oidc_step_up`, does the same when its hard row raises or is cancelled
+(BACKLOG #8289 item 66). CORRECTED 2026-11-29: this read "also raises and withholds its token when
+its hard row raises, but it neither drops its grant nor revokes its rotated session".
 
 The user is signed out because the rotation already retired the caller's old token, not because
 of the revoke. If the revoke fails, the rotated session stays live, but no caller holds its token.
@@ -357,12 +362,31 @@ where that first write commits and then raises, and every later write, the revok
 refused, this PR can leave the original token live, stamped and unrotated, where main leaves it
 unstamped because main's first write is the clear; main can reach the same state for a fault that
 begins one write later (d20261120T042802906-777260), and here the lockout counters stay uncleared.
-The owner accepted this residual on 2026-11-20, in the batch 616 Manager's chat (recorded on PR
-3100, comment
-[7041132815](https://github.com/MEFORORG/MessageFoundry/pull/3100#issuecomment-7041132815)). A
-follow-up row, to be filed by the Lander under ledger ruling R2, is to change the re-auth writes so
-that a fault where the stamp commits and then raises leaves no worse a state than main; the ruling
-names re-ordering the writes or adding a revoke that does not depend on later writes. The Lander's
+The owner accepted this residual (see *Owner rulings*). Vault BACKLOG #8289 is the follow-up row:
+change the re-auth writes so that a fault where the stamp commits and then raises, and every later
+write, the revoke included, is refused, leaves no worse a state than main. The ruling's record, not
+the owner's answer, names re-ordering the writes or adding a revoke that does not depend on later
+writes. CORRECTED 2026-11-29 (vault BACKLOG #8289 items 1, 2, 4 and 8): this read "The owner
+accepted this residual on 2026-11-20, in the batch 616 Manager's chat (recorded on PR 3100, comment
+7041132815). A follow-up row, to be filed by the Lander under ledger ruling R2, is to change the
+re-auth writes so that a fault where the stamp commits and then raises leaves no worse a state than
+main; the ruling names re-ordering the writes or adding a revoke that does not depend on later
+writes."
+
+**BACKLOG #8289 re-orders the writes (2026-11-29).** `reauth` now rotates the session first and
+then writes its step-up stamp to the ROTATED hash, so the residual above no longer holds: under that
+fault the caller's old token is already retired, and the rotated token is never handed back. A
+refusal at the stamp, or at the read of the rotated session that follows it, asks the store to end
+the rotated session, best effort. A store refusal or an Outage there answers `session_lost` and
+writes `auth.session_rotation_failed` with `after_rotation` set; any other exception is re-raised
+after the revoke. When that revoke is refused too, the rotated session stays live with no holder,
+and its stamp may have landed. The stamp window is still armed on the old hash, with nothing
+stamped, from the start of the ceremony to the rotation, so a refusal before the rotation, at least
+the factor-binding check's, still revokes the old hash. The read after the stamp is there because
+the stamp is rowcount-blind: a revoke of the rotated session landing before it would otherwise read
+as stamped and reach the clear. A revoke landing after that read is not seen. A re-auth due a clear
+is still signed out where cases (a) and (b) say; the order change does not move that sign-out. The
+federated step-up keeps its stamp before its rotation. The Lander's
 earlier acceptance d20261120T032446206-33a44d was withdrawn before that ruling
 (d20261120T045030279-68e180). The 2026-11-19 /driver question quoted above covered only a re-auth
 due a clear during an Outage. On a re-auth with no clear due, the revoke in case (a) during an

@@ -4141,12 +4141,18 @@ nothing to clear makes no such check:
 
 **A password re-auth that holds a rotated token asks the store, best effort, to revoke that session
 when its hard `auth.reauth` row write raises or is cancelled, or when its clear raises (BACKLOG
-#5900, PR 3100).** In both cases it raises and never hands back the rotated token. The user is
-signed out because the rotation already retired the old token, not because of the revoke. Which
-revoke outcomes are recorded where, the federated step-up's gap, and the Lander's delegated decision
-that accepts this sign-out during a Vault transit Outage, are stated once, in the 2026-11-19
-amendment to the Outage row of
-[ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md).
+#5900, PR 3100), and when its step-up stamp is refused (BACKLOG #8289).** It never hands back the
+rotated token. The user is signed out because the rotation already retired the old token, not
+because of the revoke. The re-auth rotates before it stamps, and writes the stamp to the rotated
+session, so a stamp fault finds the caller's old token already retired. The federated step-up asks
+for the same revoke when its hard row raises or is cancelled. Which revoke outcomes are recorded
+where, which exceptions are raised and which answered, and the Lander's delegated decision that
+accepts this sign-out during a Vault transit Outage, are stated once, in the 2026-11-19 amendment to
+the Outage row of
+[ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md)
+and the BACKLOG #8289 paragraph after it. CORRECTED 2026-11-29 (vault BACKLOG #8289 items 12 and
+66): this paragraph named no stamp refusal and pointed to "the federated step-up's gap", which
+BACKLOG #8289 closed.
 
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP
