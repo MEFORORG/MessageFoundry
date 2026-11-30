@@ -6,13 +6,11 @@ It used to default ``ingest_time`` to ``None`` and fall back to ``time.time()``,
 deploying site that copied or imported it without passing ``ingest_time`` would have stamped MSH-7,
 EVN-2 and TXA-4 from a live clock, and an at-least-once re-run would have re-derived a different
 message (CLAUDE.md section 2: transforms must be pure). ``ingest_time`` is now a required keyword, and
-a ``None`` leaves the timestamp fields empty rather than reading the clock or raising. A Handler sees
-``None`` outside a run, and, before the store fix that came with this row, inside one on a SQL Server
-store with ``claim_mode = "per_lane"`` and ``fifo_claim_batch`` above 1, whose batched claim did not
-project ``created_at`` (``tests/test_b7167_sqlserver_batch_created_at.py`` pins the fix). Raising would
-make every PDF a transform ERROR wherever ``None`` reaches it, where origin/main stamped it from the
-clock. The empty fields are not free: a receiver that enforces MSH-7 or EVN-2 would refuse the message.
-Synthetic bytes only.
+a ``None`` leaves the timestamp fields empty rather than reading the clock or raising. A Handler can
+still see ``None``, inside a run too; the ``messagefoundry.config.ingest_time`` module docstring says
+when. Raising would make every PDF a transform ERROR wherever ``None`` reaches it, where origin/main
+stamped it from the clock. The empty fields are not free: a receiver that enforces MSH-7 or EVN-2 would
+refuse the message. Synthetic bytes only.
 """
 
 from __future__ import annotations

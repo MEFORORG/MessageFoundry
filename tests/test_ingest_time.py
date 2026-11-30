@@ -69,8 +69,8 @@ def test_outbox_item_created_at_field() -> None:
         created_at=99.0,
     )
     assert item.created_at == 99.0
-    # Defaults to None when the caller passes none (a hand-built item). Every ingress and routed claim
-    # sets it, SQL Server's batched FIFO claim included since BACKLOG #7167.
+    # Defaults to None when the caller passes none (a hand-built item). Which claims set it, and when
+    # current_ingest_time() is None: the ingest_time module docstring.
     bare = OutboxItem(
         id="1",
         message_id="m",

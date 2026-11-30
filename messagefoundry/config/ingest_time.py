@@ -80,8 +80,9 @@ def current_ingest_time() -> float | None:
             msg["OBR-7"] = format_hl7_timestamp(ts)
 
     ``None`` when no ingest time is active, outside a run or inside one (the module docstring says
-    when). Re-run-stable — the same message re-derives the same value (it's the persisted enqueue time, not a live clock read), so
-    using it keeps a transform pure for at-least-once (unlike :func:`db_lookup`).
+    when). Re-run-stable — the same message re-derives the same value (it's the persisted enqueue
+    time, not a live clock read), so using it keeps a transform pure for at-least-once (unlike
+    :func:`db_lookup`).
 
     It is **persisted-once and immutable per message** (re-run-stable), but as of ADR 0059 it is **NOT
     guaranteed non-decreasing across messages in a lane**: per-lane FIFO now orders by ``seq`` (the row's

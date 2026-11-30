@@ -12,7 +12,8 @@ it.
 The live proof is ``tests/test_batch_claim_fifo.py::test_batch_items_carry_the_rows_created_at``, which
 runs on SQL Server only on the CI leg that sets ``MEFOR_TEST_SQLSERVER``. This file runs everywhere: a
 fake cursor answers the claim's UPDATE with exactly the columns its OUTPUT clause names, the way the
-server does, so an OUTPUT that omits ``created_at`` yields an item without it.
+server does, so an OUTPUT that omits ``created_at`` fails here: on the base it yielded items whose
+``created_at`` was ``None``, and with the decode in place it would raise ``KeyError``.
 """
 
 from __future__ import annotations
@@ -94,9 +95,9 @@ async def test_the_batch_claim_projects_created_at() -> None:
     assert update.startswith("UPDATE queue SET status=")
     assert "inserted.created_at" in update
     assert [it.id for it in items] == ["row-0", "row-1", "row-2"]  # seq order, re-sorted
-    assert [it.created_at for it in items] == [1_000.0, 1_001.0, 1_002.0]
-    # Positive control: the fake decodes the other OUTPUT columns, so a None above is the projection.
+    # Positive control: the fake decodes the other OUTPUT columns, so a None below is the projection.
     assert [it.payload for it in items] == ["body-0", "body-1", "body-2"]
+    assert [it.created_at for it in items] == [1_000.0, 1_001.0, 1_002.0]
 
 
 async def test_the_batch_claim_projects_what_the_single_claim_does() -> None:

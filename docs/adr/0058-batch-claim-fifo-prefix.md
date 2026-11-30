@@ -93,7 +93,7 @@ ORDER BY created_at, seq;
 -- STEP 3 — claim exactly the due prefix (U-locks from STEP 1 still held in this txn)
 UPDATE queue SET status=@inflight, attempts=attempts+1, updated_at=@now
 OUTPUT inserted.id, inserted.message_id, inserted.channel_id, inserted.destination_name,
-       inserted.handler_name, inserted.payload, inserted.attempts, inserted.created_at, inserted.seq
+       inserted.handler_name, inserted.payload, inserted.attempts, inserted.seq
 WHERE id IN (@id1, @id2, …) AND status=@pending <epoch_guard>;
 ```
 
@@ -115,11 +115,12 @@ Why this is correct:
   plaintext FIFO tiebreak (never PHI) used only to re-establish the lane's oldest-first order in memory
   (the OUTPUT clause does not guarantee row order). The H1 `epoch_guard` is appended verbatim so a fenced
   ex-leader claims 0 rows.
-  **Corrected 2026-11-30 (BACKLOG #7167).** The "no `created_at`" clause above stopped being true of the
-  single claim when ADR 0082 (#134) made it project `inserted.created_at`, and the batch claim kept the
-  omission, so a router or transform run on SQL Server with `fifo_claim_batch` above 1 would have read a
-  `None` ingest time. The batch OUTPUT now projects `inserted.created_at` too, as the single claim and
-  `claim_fifo_heads` do; the STEP 3 listing above shows it.
+  **Corrected 2026-11-30 (BACKLOG #7167).** The "no `created_at`" clause above, and the STEP 3 listing's
+  OUTPUT, stopped being true of the single claim when ADR 0082 (#134) made it project
+  `inserted.created_at`, and the batch claim kept the omission, so a router or transform run on SQL
+  Server with `claim_mode = "per_lane"` and `fifo_claim_batch` above 1 would have read a `None` ingest
+  time. The default pooled mode claims through `claim_fifo_heads`, which already projected it. The batch
+  OUTPUT now projects `inserted.created_at` too; the code is the record, not the listing above.
 
 **Why NOT the earlier single-statement window-CTE.** An earlier draft fused all three into one statement:
 `WITH locked AS (SELECT TOP(N) …, SUM(…) OVER (ORDER BY created_at, seq …) AS notdue_through FROM queue
