@@ -588,6 +588,10 @@ in the machine-wide environment's registry key, where the engine could read that
 key file for
 the store key, and the secrets directory for the rest (see
 [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)).
+**After you remove a variable from the machine-wide environment, restart the host before you
+start the service again.** Until the host restarts, the service may still start with the value
+you removed, and the machine-wide refusal above, which reads that registry key, no longer sees
+it.
 
 **While a list holds a value `serve` or `supervise` refused, edit it in the registry, never with
 `nssm get` or `nssm set`.** `nssm get` prints every value in the list, and `nssm set` takes the
@@ -1000,10 +1004,20 @@ NSSM environment.
 >
 > Each one's settings and preconditions are in [CONFIGURATION.md](CONFIGURATION.md), under
 > [`[store]`](CONFIGURATION.md#store--message-store--db) and
-> [`[secrets]`](CONFIGURATION.md#secrets--connector-secretprovider-selection). For any other source, fetch the secret in your
-> service-start wrapper and export it as the corresponding `MEFOR_*` variable, or place the DPAPI key
-> file via your provisioning tool. That covers Windows Credential Manager, Azure Key Vault via a
-> **managed identity**, and any credential with no reference field. An AD **gMSA** has no
+> [`[secrets]`](CONFIGURATION.md#secrets--connector-secretprovider-selection). For any other source, have your
+> provisioning tool create the secret as a file in the service's secrets directory, one file per
+> setting named as its variable, as
+> [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
+> says, or have it place the DPAPI key file. That covers Windows Credential Manager, Azure Key
+> Vault via a **managed identity**, and any credential with no reference field that the directory
+> supplies: an engine secret setting or a `MEFOR_VALUE_*` value. A Vault token is the exception:
+> its routes are in
+> [CONFIGURATION.md](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory), under *A
+> Vault token in this directory*. A file in the secrets directory is plain, protected by its
+> access list alone.
+> **Do not export it from a service-start wrapper instead.** That puts the secret in the
+> engine's environment, where the engine names or refuses only some secrets
+> ([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)). An AD **gMSA** has no
 > secret to export: for the SQL Server store, run the service as the gMSA with
 > `[store].auth = "integrated"`, as the walkthrough linked above describes.
 
