@@ -86,9 +86,10 @@ USAGE
     python scripts/ci/flake_census.py --since 2026-11-25 --json
 
 EXIT
-    0  the report was produced and covers the whole window, whatever it found
-    3  the report was produced but is INCOMPLETE: a red run had no readable job log, or an event
-       query was truncated; the header says which
+    0  the report was produced, every event query was complete, and every red run had at least
+       one readable job log; a single unreadable log is a header WARNING, not this verdict
+    3  the report was produced but is INCOMPLETE: a red run had no readable job log (or no jobs),
+       or an event query was truncated; the header says which
     2  a query for runs or jobs failed, the quarantine list could not be read, or --since did not
        parse; nothing is printed as though it were the whole window
 """
@@ -174,15 +175,17 @@ _SUMMARY_START = "short test summary info"
 #: A summary line. The node id is ``<file>.py::<test>``, or the bare ``<file>.py`` pytest prints for
 #: a collection error (``ERROR tests/test_x.py - ImportError: ...``).
 _SUMMARY_LINE = re.compile(r"\A(?:FAILED|ERROR) (?P<node>\S+\.py(?:::.+?)?)(?: - .*)?\Z")
-#: A line SHAPED like a summary line, wherever it sits: the parser's positive floor (see
+#: A summary-block line SHAPED like a failure entry: the parser's positive floor (see
 #: :class:`ParsedLog`).
-_SUMMARY_SHAPED = re.compile(r"\A(?:FAILED|ERROR) \S")
+_SUMMARY_SHAPED = re.compile(r"\A(?:FAILED|ERROR)\b")
 #: What closes the summary block: a ``=`` rule, any pytest stats line (``-q`` prints it bare, as
-#: ``1 failed, 2 passed in 1.6s`` or ``2 warnings, 1 error in 3s``), ``no tests ran``, or the
-#: Actions runner's own ``##[...]`` markers at the end of the step.
+#: ``1 failed, 2 passed in 1.6s`` or ``2 warnings, 1 error in 3s``; the ``in <n>s`` tail is required
+#: so a crash message's own text does not close the block), ``no tests ran in``, or the Actions
+#: runner's own ``##[...]`` markers at the end of the step.
 _SUMMARY_END = re.compile(
-    r"\A(?:=|##\[|no tests ran\b"
-    r"|\d+ (?:failed|passed|errors?|skipped|deselected|warnings?|xfailed|xpassed|rerun)\b)"
+    r"\A(?:=|##\[|no tests ran in [0-9.]+s"
+    r"|\d+ (?:failed|passed|errors?|skipped|deselected|warnings?|xfailed|xpassed|rerun)\b"
+    r".* in [0-9.]+s\b)"
 )
 #: xdist's own line. Matched only on an UNINDENTED line, so a copy quoted in a traceback, which
 #: pytest indents, is not read. Captured stdout is printed as it was written, so an unindented copy
@@ -198,13 +201,14 @@ _MERGE_QUEUE_BASE = re.compile(r"\Agh-readonly-queue/(?P<base>.+)/pr-(?P<pr>\d+)
 class ParsedLog:
     """What one job log said.
 
-    ``reported`` is True when the log shows pytest REPORTING failures: a summary banner, or an
-    unindented line shaped like a summary line. A log that reported and yet yielded no id is the
-    parser's positive floor tripping (the format moved). A log that never reported is a step that
-    was killed, hung or crashed before pytest could summarise, which is not parser drift.
+    ``reported`` is True when a short-summary block held a ``FAILED``/``ERROR`` entry. A banner
+    alone does not count: a ``-rs`` step prints one listing only ``SKIPPED`` lines. A failed pytest
+    step whose log reported and yet yielded no id is the parser's positive floor tripping (the format
+    moved). One that never reported ended before pytest summarised a failure: killed, hung, crashed,
+    or stopped early (a conftest import error, an internal error), which is not parser drift.
     """
 
-    ids: list[str]
+    ids: tuple[str, ...]
     reported: bool
 
 
@@ -223,20 +227,21 @@ def parse_log(log: str) -> ParsedLog:
         line = _TIMESTAMP.sub("", _ANSI.sub("", raw)).rstrip()
         # The banner is a rule line of its own; a line that merely mentions it is not one.
         if line.startswith("=") and _SUMMARY_START in line:
-            in_summary = reported = True
+            in_summary = True
             continue
         if in_summary and _SUMMARY_END.match(line):
             in_summary = False
-        reported = reported or bool(_SUMMARY_SHAPED.match(line))
+        if in_summary and _SUMMARY_SHAPED.match(line):
+            reported = True
         found = (_SUMMARY_LINE.match(line) if in_summary else None) or _CRASHED.match(line)
         if found:
             seen.setdefault(found.group("node").strip(), None)
-    return ParsedLog(list(seen), reported)
+    return ParsedLog(tuple(seen), reported)
 
 
 def parse_failed_ids(log: str) -> list[str]:
-    """:func:`parse_log`'s node ids alone."""
-    return parse_log(log).ids
+    """:func:`parse_log`'s node ids alone, as a list."""
+    return list(parse_log(log).ids)
 
 
 def group_key(node_id: str) -> tuple[str, str]:
@@ -554,7 +559,11 @@ class Gh:
             )
             if not isinstance(payload, dict):
                 break
-            total = int(payload.get("total_count") or 0)
+            if page == 1:
+                # The first page's count: a run created while later pages are read raises the
+                # count, but it sits on page one, already read, so a later count would read as
+                # truncation that narrowing --since cannot clear.
+                total = int(payload.get("total_count") or 0)
             batch = payload.get("workflow_runs")
             runs = [r for r in batch if isinstance(r, dict)] if isinstance(batch, list) else []
             # Keyed by id: the list is newest-first and keeps growing while it is paged, so a run
@@ -680,12 +689,16 @@ def run_census(source: Source, since: str, quarantined: frozenset[str]) -> Censu
                     ids_by_job[job_id] = None
                     continue
                 parsed = parse_log(log)
-                ids_by_job[job_id] = parsed.ids
-                if not parsed.ids and parsed.reported:
-                    counts.pytest_unparsed += 1
-                elif not parsed.ids and first_failed_step(job).endswith(_PYTEST_STEP_SUFFIX):
-                    counts.pytest_unreported += 1
-            if ids_by_job and all(ids is None for ids in ids_by_job.values()):
+                ids_by_job[job_id] = list(parsed.ids)
+                # Only a failed pytest step is judged: another step's failure has no summary to
+                # read, and an earlier passing step's summary says nothing about it.
+                if not parsed.ids and first_failed_step(job).endswith(_PYTEST_STEP_SUFFIX):
+                    if parsed.reported:
+                        counts.pytest_unparsed += 1
+                    else:
+                        counts.pytest_unreported += 1
+            # No job to read (an empty jobs list) or no log readable: the census did not look.
+            if all(ids is None for ids in ids_by_job.values()):
                 counts.runs_unread += 1
             # The change is read only when some log named a test: nothing else consults it.
             changed: frozenset[str] | None = frozenset()
@@ -725,8 +738,9 @@ def render(census: Census, limit: int) -> str:
         )
     if c.pytest_unreported:
         lines.append(
-            f"NOTE: {c.pytest_unreported} pytest step(s) ended without a summary (killed, hung "
-            "or crashed); each is a [no test id] row"
+            f"NOTE: {c.pytest_unreported} failed pytest step(s) ended without summarising a "
+            "failure (killed, hung, crashed, or stopped early such as a conftest import error); "
+            "each is a [no test id] row"
         )
     if c.change_unread:
         lines.append(

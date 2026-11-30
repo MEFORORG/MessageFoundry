@@ -221,7 +221,7 @@ def test_a_killed_pytest_step_is_noted_not_called_parser_drift() -> None:
     census = mod.run_census(source, "x", frozenset())
     assert (census.counts.pytest_unparsed, census.counts.pytest_unreported) == (0, 1)
     text = mod.render(census, 10)
-    assert "1 pytest step(s) ended without a summary" in text
+    assert "1 failed pytest step(s) ended without summarising a failure" in text
     assert "moved past the parser" not in text
 
 
@@ -231,6 +231,30 @@ def test_a_reported_failure_the_parser_cannot_read_is_parser_drift() -> None:
     census = mod.run_census(source, "x", frozenset())
     assert (census.counts.pytest_unparsed, census.counts.pytest_unreported) == (1, 0)
     assert "moved past the parser" in mod.render(census, 10)
+
+
+def test_a_skipped_only_summary_before_a_non_pytest_failure_is_neither_drift_nor_hang() -> None:
+    log = _raw(
+        "=== short test summary info ===",
+        "SKIPPED [1] tests/test_s.py:3: no server",
+        "1 passed, 1 skipped in 2.00s",
+        "::error::the pin check failed",
+    )
+    source = FakeSource([_run(1)], {1: [_job(10, "sql server", "Check the pin")]}, {10: log}, {})
+    census = mod.run_census(source, "x", frozenset())
+    assert (census.counts.pytest_unparsed, census.counts.pytest_unreported) == (0, 0)
+
+
+def test_a_red_run_with_no_jobs_makes_the_census_incomplete() -> None:
+    census = mod.run_census(FakeSource([_run(1)], {1: []}, {}, {}), "x", frozenset())
+    assert (census.counts.runs_unread, census.complete) == (1, False)
+
+
+def test_text_inside_a_summary_entry_does_not_close_the_block() -> None:
+    log = _log(
+        f"FAILED {_FLAKY} - AssertionError: got", "2 errors were logged", "FAILED tests/t.py::b"
+    )
+    assert mod.parse_failed_ids(log) == [_FLAKY, "tests/t.py::b"]
 
 
 def test_a_red_run_with_no_readable_log_makes_the_census_incomplete(
@@ -428,16 +452,16 @@ def test_the_advisory_and_fail_fast_premises_hold_in_ci_yml() -> None:
 
     If a job gains job-level ``continue-on-error``, or a matrix turns fail-fast on, the census
     would blame an advisory job or read a sibling stopped by fail-fast as a hang. This goes red
-    first.
+    first. Any value other than absent or ``false`` counts as advisory, an expression included:
+    ``continue-on-error: ${{ matrix.experimental }}`` makes some legs unable to fail the run.
     """
-    import yaml
+    from tests._workflow_contexts import jobs_of
 
-    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
-    jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+    jobs = jobs_of("ci.yml")
     advisory = {
-        str(job.get("name", key)).split(" (", 1)[0].strip().lower()
+        mod._bare({"name": job.get("name", key)})
         for key, job in jobs.items()
-        if job.get("continue-on-error") is True
+        if job.get("continue-on-error") not in (None, False)
     }
     assert advisory == set(mod._ADVISORY_JOBS)
     fail_fast = {
@@ -486,7 +510,8 @@ def test_runs_are_paged_deduplicated_by_id_and_stop_at_the_total() -> None:
         def _call(self, path: str, *, raw: bool = False) -> object:
             self.calls.append(path)
             page = first if path.endswith("page=1") else second
-            return {"total_count": 101, "workflow_runs": page}
+            # A run created between the reads raises page two's count; it sits on page one.
+            return {"total_count": 101 if page is first else 102, "workflow_runs": page}
 
     gh = Paged({})
     runs, total = gh.runs("push", "2026-11-27T00:00:00Z")
