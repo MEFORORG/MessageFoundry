@@ -529,6 +529,21 @@ def _no_held_store_pin_refusal() -> None:
         anchors._STORE_PIN_FIRST_CHECKED.clear()  # a release compares with it
 
 
+@pytest.fixture(autouse=True)
+def _pyodbc_stand_ins_hold_a_sqlstate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow-list the suite's stand-ins for pyodbc's error as drivers whose ``args[0]`` is the
+    SQLSTATE, for each test, so the shipped ``redaction._SQLSTATE_IN_ARGS_DRIVERS`` names only
+    real drivers (vault BACKLOG #8353 item 2)."""
+    from messagefoundry import redaction
+    from tests._fake_dbapi_driver import SQLSTATE_IN_ARGS_STAND_INS
+
+    monkeypatch.setattr(
+        redaction,
+        "_SQLSTATE_IN_ARGS_DRIVERS",
+        redaction._SQLSTATE_IN_ARGS_DRIVERS | SQLSTATE_IN_ARGS_STAND_INS,
+    )
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _no_libpq_root_certificate_read() -> Iterator[None]:
     """Keep every psqlODBC build off the runner's own libpq root certificate (BACKLOG #3090, step

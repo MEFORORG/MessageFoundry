@@ -2030,6 +2030,13 @@ deadlock, timeout — SQLSTATE class `08`/`40` or `HYTxx`) → `DeliveryError`, 
 **permanent** failure (constraint / data / syntax) **and a payload that doesn't match the statement** →
 `NegativeAckError` → **dead-letter** (a retry can't fix it).
 
+**Which errors name their SQLSTATE (BACKLOG #1661).** The connector's driver errors are pyodbc's,
+on both dialects. An error pyodbc built from the ODBC driver's diagnostic is classified by its
+SQLSTATE as above, and its text, log line and traceback line name that state and never quote the
+driver's message. An error pyodbc raises itself, such as a parameter-count mismatch or a closed
+connection, carries a fixed pyodbc sentence where the state would be. No state is read from it,
+so it is not classified as above, and its line names no state.
+
 **Connection faults (BACKLOG #5713).** Some permanent failures are the connection's, not the
 message's. These stop the lane and keep the queue under the default `credential_fault_policy`
 (ADR 0095), so the queued rows are not dead-lettered one by one.

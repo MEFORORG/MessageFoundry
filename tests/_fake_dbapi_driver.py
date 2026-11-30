@@ -14,6 +14,12 @@ from __future__ import annotations
 #: The DB-API 2.0 marker that makes this module a driver's.
 apilevel = "2.0"
 
+#: The test stand-ins for pyodbc's error, whose ``args[0]`` is the SQLSTATE: this module and
+#: ``tests/test_database_driver_error_text.py``'s synthetic driver. ``tests/conftest.py`` adds them
+#: to ``redaction._SQLSTATE_IN_ARGS_DRIVERS`` for each test, so the shipped list names only real
+#: drivers (vault BACKLOG #8353 item 2).
+SQLSTATE_IN_ARGS_STAND_INS = frozenset({__name__, "synthetic_w5_dbapi_driver"})
+
 
 class DriverError(Exception):
     """pyodbc's shape: ``args[0]`` the SQLSTATE, ``args[1]`` the driver's message."""
@@ -27,4 +33,10 @@ class ConnectionDriverError(ConnectionError):
     """:class:`DriverError`'s shape on a ``ConnectionError`` base, for a fake that raised one."""
 
 
-__all__ = ["ConnectionDriverError", "DriverError", "RuntimeDriverError", "apilevel"]
+__all__ = [
+    "SQLSTATE_IN_ARGS_STAND_INS",
+    "ConnectionDriverError",
+    "DriverError",
+    "RuntimeDriverError",
+    "apilevel",
+]

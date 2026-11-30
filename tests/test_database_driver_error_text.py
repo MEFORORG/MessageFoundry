@@ -37,6 +37,8 @@ _DUPLICATE = (
     "[23000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]Violation of PRIMARY KEY "
     f"constraint 'PK_p'. The duplicate key value is (MRN{_SYNTHETIC_ID}). (2627) (SQLExecDirectW)"
 )
+#: One of the stand-ins for pyodbc ``tests/conftest.py`` allow-lists, so this error, pyodbc's
+#: shape, is from a driver whose ``args[0]`` is its SQLSTATE (vault BACKLOG #8353 item 2).
 _DRIVER_MODULE = "synthetic_w5_dbapi_driver"
 
 

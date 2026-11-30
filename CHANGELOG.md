@@ -12,6 +12,19 @@ All notable changes to MessageFoundry are documented here. The format follows
   `LIN` or `PAT` in a 270), was kept in `X12SegmentError.segment_id` and `message`, as the 0.5.3
   notes said. It is now `None`, shown as `?`, and `line` still locates it. Sender text the walk
   accepts as a segment at that point is still kept. (`BACKLOG #5370`)
+- **Only pyodbc's errors name a SQLSTATE read from their first argument.** The DATABASE connector
+  and the log's redaction named the first argument of any database driver's error as its
+  SQLSTATE when it had five letters or digits, unless the driver was asyncpg, known to put its
+  message there. Any other such driver, at least one the engine was never checked against, would
+  print an identifier from its message as a state. That is now the other way round: only an
+  error of pyodbc's is read that way, and not one of another driver's class built on it. A class
+  from a module that is no driver's, such as a wrapper library's, that inherits pyodbc's error is
+  still read as pyodbc's. Any other driver's error names a state only from its own `sqlstate`
+  attribute. Otherwise it names none, in at least the connector's error text and `code`, which
+  reads `db`, the stored `last_error`, log lines and traceback lines. Retry and dead-letter
+  decisions are unchanged. The server store's own SQLSTATE reader is unchanged. To find a state
+  withheld from another driver's error, read the database server's own error log.
+  (`BACKLOG #1661`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
