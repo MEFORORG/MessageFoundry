@@ -8,8 +8,9 @@ EVN-2 and TXA-4 from a live clock, and an at-least-once re-run would have re-der
 message (CLAUDE.md section 2: transforms must be pure). ``ingest_time`` is now a required keyword, and
 a ``None`` leaves the timestamp fields empty rather than reading the clock or raising. ``None`` is what a
 Handler sees at least on a SQL Server store with ``claim_mode = "per_lane"`` and ``fifo_claim_batch`` above
-1 (its batched claim does not project ``created_at``), so raising would have dead-lettered every PDF on such
-a deploying site, which origin/main delivers. Synthetic bytes only.
+1 (its batched claim does not project ``created_at``), so raising would have made every PDF a transform
+ERROR on such a deploying site, where origin/main stamped it from the clock. The empty fields are not free:
+a receiver that enforces MSH-7 or EVN-2 would refuse the message. Synthetic bytes only.
 """
 
 from __future__ import annotations
