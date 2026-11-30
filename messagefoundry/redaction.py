@@ -645,8 +645,11 @@ _SAFE_SUFFIX_MAX = 2
 
 def _basename(name: str) -> str:
     """The last path component of ``name``, taking either separator. Callers pass a basename already;
-    this makes the name helpers total rather than trusting that."""
-    return name.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    this makes the name helpers total rather than trusting that. Trailing separators are dropped
+    first (BACKLOG #6130): a directory-style ``drops/MRN123/`` names ``MRN123``, where splitting it
+    as given left an empty name, so :func:`safe_name` gave every such path one label and
+    :func:`safe_exc` swapped nothing."""
+    return name.rstrip("/\\").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
 
 
 def _safe_suffixes(base: str) -> str:
@@ -3265,7 +3268,7 @@ def safe_exc(
         return f"{name}: {_HOLDER_TEXT}"
     raw = str(exc) if engine is None else engine
     # A backslash is an ordinary character in a POSIX or SFTP name, so the part after the last `/`
-    # is swapped too, and it is what is left when the name ends in a backslash.
+    # is swapped too, which keeps such a name ending in a backslash whole.
     tail = file_name.rsplit("/", 1)[-1] if file_name else ""
     if file_name and (base := _basename(file_name) or tail):
         label = safe_name(file_name)

@@ -1894,6 +1894,19 @@ def test_safe_exc_file_name_covers_a_bare_basename_too() -> None:
     assert "MRN123456789" not in out and "550" in out
 
 
+@pytest.mark.parametrize("sep", ["/", "\\", "//", "/\\"])
+def test_a_path_ending_in_a_separator_names_its_last_component(sep: str) -> None:
+    """BACKLOG #6130: splitting ``drops/MRN123456789/`` as given left an empty basename, so every such
+    path took the digest of nothing as one shared label, and ``safe_exc`` swapped nothing."""
+    first, second = f"drops{sep}MRN123456789{sep}", f"drops{sep}MRN987654321{sep}"
+    assert safe_name(first) == safe_name("MRN123456789")
+    assert safe_name(first) != safe_name(second)
+    exc = OSError(f"[Errno 21] Is a directory: '{first}'")
+    out = safe_exc(exc, file_name=first)
+    assert "MRN123456789" not in out
+    assert safe_name(first) in out and "Errno 21" in out
+
+
 def test_safe_name_is_exported() -> None:
     assert "safe_name" in redaction.__all__
 
