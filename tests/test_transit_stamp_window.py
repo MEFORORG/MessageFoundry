@@ -1066,6 +1066,99 @@ async def test_an_account_disabled_during_the_rotation_ends_the_rotated_session(
         await store.close()
 
 
+# --- BACKLOG #8289 items 17 and 28: the passkey leg's clear is a compare-and-set too ------------
+
+
+def _during_the_factor_write(
+    monkeypatch: pytest.MonkeyPatch, store: MessageStore, step: Any
+) -> None:
+    """Run ``step`` just after the store writes the session's factor stamp, as another session's
+    write landing between the holder re-read and the counter clear would."""
+    stamp = store.mark_session_mfa_verified
+
+    async def stamping(*args: Any, **kwargs: Any) -> Any:
+        result = await stamp(*args, **kwargs)
+        await step()
+        return result
+
+    monkeypatch.setattr(store, "mark_session_mfa_verified", stamping)
+
+
+async def _passkey_session(service: AuthService) -> tuple[object, str, str]:
+    """An admin with TOTP and a passkey enrolled, and a fresh pre-MFA session: ``(the
+    authenticator, the session token, the account id)``."""
+    identity, enrolling, password = await login_admin(service)
+    _, enrolled = await _enroll_totp(service, identity, enrolling)
+    soft, _ = await _enroll_passkey(service, identity, enrolled)
+    out = await service.login(ADMIN_USERNAME, password)
+    assert out.ok and out.token is not None
+    return soft, out.token, identity.user_id
+
+
+@requires_webauthn
+async def test_a_lock_committed_during_the_passkey_factor_write_survives_the_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The passkey leg's clear passes ``expected=``, so a sign-in failure another session commits
+    during the factor write is not erased. The assertion was proved, so the session still rotates
+    and the success row is written. RED when: the clear is unconditional, as on main, and the
+    failure and its lock are wiped."""
+    store, service = await _service()
+    try:
+        soft, token, user_id = await _passkey_session(service)
+        locked_until = time.time() + 600
+
+        async def a_failure_elsewhere() -> None:
+            await store.record_login_failure(user_id, failed_attempts=3, locked_until=locked_until)
+
+        _during_the_factor_write(monkeypatch, store, a_failure_elsewhere)
+        ok, after = await _assert_passkey(service, token, soft)
+        assert ok and after != token
+        user = await store.get_user(user_id)
+        assert user is not None
+        assert user.failed_attempts == 3 and user.locked_until == locked_until
+        assert len(await store.list_audit(action="auth.webauthn_verified")) == 1
+        assert await store.list_audit(action="auth.session_rotation_failed") == []
+    finally:
+        await store.close()
+
+
+@requires_webauthn
+async def test_an_account_disabled_during_the_passkey_factor_write_ends_the_session(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An account changed between the holder re-read and the clear is no full authentication: the
+    stamped session is ended before any rotation, nothing is cleared, no success row is written,
+    and the ceremony answers ``session_lost`` with the refusal recorded as a refused rotation. RED
+    when: the clear is unconditional, as on main, and the counters are cleared for a disabled
+    account."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="messagefoundry.auth.service")
+    store, service = await _service()
+    try:
+        soft, token, user_id = await _passkey_session(service)
+        await store.record_login_failure(user_id, failed_attempts=2, locked_until=None)
+
+        async def disabled_elsewhere() -> None:
+            await store.set_user_disabled(user_id, disabled=True)
+
+        _during_the_factor_write(monkeypatch, store, disabled_elsewhere)
+        ok, after = await _assert_passkey(service, token, soft)
+        assert not ok and after == token  # no rotated token came back
+        await _assert_lost(
+            store, service, token, ceremony="webauthn_assert", reason="account_changed"
+        )
+        assert await store.list_audit(action="auth.webauthn_verified") == []
+        user = await store.get_user(user_id)
+        assert user is not None and user.failed_attempts == 2
+        messages = [r.getMessage() for r in caplog.records]
+        window = [m for m in messages if "ceremony did not complete" in m]
+        assert window and all("on _AccountChangedAfterProof" in m for m in window)
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize(
     "exc",
     [KeyError("synthetic code defect"), asyncio.CancelledError()],

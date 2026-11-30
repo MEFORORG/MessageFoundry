@@ -450,7 +450,8 @@ class _RotationStoreError(Exception):
 
 class _AccountChangedAfterProof(Exception):
     """The revoke cause :meth:`AuthService._revoke_rotated_shielded` logs when ``verify_mfa``'s
-    post-rotation clear found the account gone or changed since its re-read (BACKLOG #5782). It is
+    post-rotation clear found the account gone or changed since its re-read (BACKLOG #5782), and
+    the one ``finish_webauthn_assertion`` passes for its own clear's (BACKLOG #8289 item 28). It is
     never raised: the revoke takes a cause and logs its class, so this names that event there."""
 
 
@@ -21336,7 +21337,34 @@ class AuthService:
             # the session, so the order is not forced. ``verify_mfa`` moved its own clear and row
             # after the rotation (BACKLOG #5782); this leg has not followed, so a session lost at
             # the rotation here still leaves a success on record.
-            await self._store.record_login_success(user.id, now=now, audits=())
+            #
+            # A compare-and-set against ``user``, the holder re-read just before the factor write,
+            # as verify_mfa's clear is (BACKLOG #8289 items 17 and 28). A failure or a lock another
+            # session commits during the factor write is kept (``lockout_changed``): nothing is
+            # cleared, and the success row is still written, since the assertion was proved. An
+            # account gone or changed since that read is no full authentication, so the stamped
+            # session is ended, the refusal recorded as a refused rotation, and the ceremony
+            # answers ``session_lost``.
+            cleared = await self._store.record_login_success(
+                user.id, now=now, expected=full_authentication_snapshot(user), audits=()
+            )
+            if cleared == "lockout_changed":
+                _log.info(
+                    "a passkey assertion of account id %r found its lockout state changed since "
+                    "its re-read, so it cleared nothing",
+                    user.id,
+                )
+            elif cleared != "written":
+                revoked = await self._revoke_stamped_shielded(
+                    hash_token(token), _AccountChangedAfterProof()
+                )
+                await self._audit_rotation_failed(
+                    ceremony="webauthn_assert",
+                    actor=user.username,
+                    client=client,
+                    failure={"reason": cleared, "revokes_landed": revoked},
+                )
+                return Elevation(session_lost=True)
             await self._window_audit(
                 window, "auth.webauthn_verified", actor=user.username, client=client
             )

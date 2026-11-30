@@ -4080,15 +4080,18 @@ queue. A lock answers as the leg's locked refusal, audited `reason=locked`. By t
 spent: the code leg has consumed the TOTP step or the single-use recovery code, with no refund.
 On the passkey leg the challenge is spent, and the sign count has moved, because the passkey did
 sign that challenge, except where the compare-and-set missed.
-**A window remains on the passkey leg, and it is accepted.** It runs from the re-read through the
-factor stamp to `record_login_success`, which clears both lockout counters unconditionally. A
-change landing there is not seen: for example, a run of wrong codes on another session of the same
-account can set the second-step lock there, and the passkey leg, which takes no account queue,
-would then clear it. The re-read does not check the session's expiry either; the rotation that
-follows refuses an expired session, but only after the counters are cleared. Closing the window
-would take a store write conditional on the state the re-read saw, which the passkey leg does not
-make. The re-read narrows it from the whole proof check to those writes.
-**The code leg makes that write (BACKLOG #5782).** Its clear and its `auth.mfa_verified` row come
+**The passkey leg's clear is a compare-and-set on the row the re-read returned (BACKLOG #8289
+item 28).** CORRECTED 2026-11-29: this paragraph said the clear was unconditional, so a lock set
+between the re-read and the clear would be erased. A failure or a lock committed there, at least
+during the factor stamp, is now kept, and the success row is still written. An account gone, or
+changed in a column the write compares other than the lockout columns (the password re-auth
+paragraph below names them), ends the stamped session before any rotation, best effort, is
+recorded as `auth.session_rotation_failed` with the clear's answer, and the caller signs in again.
+Unlike the code leg, the clear and the `auth.webauthn_verified` row still come before the
+rotation, so a session lost at the rotation leaves both on record. The re-read does not check the
+session's expiry; the rotation that follows refuses an expired session, but only after the
+counters are cleared.
+**The code leg makes the same write, after its rotation (BACKLOG #5782).** Its clear and its `auth.mfa_verified` row come
 after the rotation, so a session revoked before the rotation, or lost at it, records no success
 and clears nothing. The clear is a compare-and-set on the row the re-read returned: a failure or
 a lock committed since, at least during the rotation's wait for the account's re-proof lock, is
@@ -7841,9 +7844,10 @@ lock, and only once that lock has lapsed. Control 1 refuses a password-only sign
 credential is verified, so a sign-in reaches the successful-login write under a live sign-in lock
 only as a combined sign-in with both factors right. A session holder reaches it too, with a good
 TOTP or recovery code (`verify_mfa`) or a good passkey assertion (`finish_webauthn_assertion`),
-because the sign-in lock refuses neither leg. Each success makes that write, the code leg's
-(BACKLOG #5782, from `_mfa_verified_after_rotation`) only while the row still holds what its
-re-read saw before the stamp, so a lock or failure committed since is kept. Nothing reaches the
+because the sign-in lock refuses neither leg. Each success makes that write only while the row
+still holds what its re-read saw before the stamp, so a lock or failure committed since is kept:
+the code leg's from `_mfa_verified_after_rotation` (BACKLOG #5782), the passkey leg's since
+BACKLOG #8289 item 28. Nothing reaches the
 successful-login write under a live second-step lock, which refuses every sign-in and both of those
 legs. A good password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
 decided only with neither lock live and written only while the row still holds what the proof
