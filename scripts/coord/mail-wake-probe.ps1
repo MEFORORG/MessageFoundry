@@ -41,7 +41,8 @@
          whose hook payload carries a session id cannot show or consume it first. A reader whose
          payload has no session_id is not filtered (mail-drain.ps1 skips the address test without
          one), so it can still show or consume the note. No other mail should reach that box during
-         the run: any arrival but a [SESSION-ANNOUNCE] broadcast spends the one-shot watcher.
+         the run: an arrival spends the one-shot watcher once a wake shows it. A broadcast sent with
+         mail.ps1 -NoWake, as the announce hook's are, does not.
       6. Watch the idle session. PASS: it starts a turn on its own, before anyone types, and the
          injected wake carries the printed token: read it in the session's transcript, not only in
          the model's reply, which the mail's reply rule may keep to a line without the token. FAIL:

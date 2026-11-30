@@ -1230,8 +1230,9 @@ def mail_stub(tmp_path: Path, *, exit_code: int = 0, name: str = "mail-stub") ->
     stub.write_text(
         "param([switch]$Send,[string]$To,[string]$Body,[string]$ToSessionId,"
         "[int]$TtlMinutes,[string]$Kind,[switch]$List,[switch]$Status,"
-        "[switch]$Json,[string]$MailRoot)\n"
+        "[switch]$Json,[string]$MailRoot,[switch]$NoWake)\n"
         "$log = '" + lit + "'\n"
+        'Add-Content -LiteralPath $log -Value ("NOWAKE|" + [bool]$NoWake)\n'
         'Add-Content -LiteralPath $log -Value ("SEND|" + $To + "|" + $Kind + "|" + $TtlMinutes)\n'
         'foreach ($l in ($Body -split "`n")) { Add-Content -LiteralPath $log -Value ("BODY|" + $l) }\n'
         "exit " + str(exit_code) + "\n",
@@ -1330,6 +1331,9 @@ def test_a_cross_login_peer_is_mailed_and_reads_MAILED(repo: Path, tmp_path: Pat
         extra=("-MailScript", str(stub)),
     )
     assert sends(log) == [ACCT["Cwd"]], f"the cross-login peer was not mailed: {sends(log)!r}"
+    # Without this mark, mail-watch.ps1 wakes an idle peer for this announce.
+    marks = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.startswith("NOWAKE|")]
+    assert marks == ["NOWAKE|True"], marks
     assert any(ACCT["Worktree"] in ln for ln in peer_lines(p.stdout, "MAILED"))
     assert not any(ACCT["Worktree"] in ln for ln in peer_lines(p.stdout, "SKIP"))
     assert mail_counts(sd) == [1], f"the receipt did not record the send: {receipts(sd)!r}"

@@ -51,16 +51,19 @@
     shown-marker under box/<key>/shown/ is what distinguishes them, and reading it is not rendering:
     delivery still happens in exactly one place.
 
-    AN ANNOUNCE DOES NOT WAKE A SESSION. A [SESSION-ANNOUNCE] broadcast from announce-session.ps1 is
-    left out of what the watcher acts on and waits in the inbox for the boundary drain, because with
-    the tier on every root each announce woke every idle peer (measured 2026-11-29). A file that
-    cannot be read is wake-worthy. The block above the poll loop says exactly what counts.
+    AN ANNOUNCE DOES NOT WAKE A SESSION. announce-session.ps1 sends its mail with mail.ps1 -NoWake,
+    and a broadcast so marked is left out of what the watcher acts on and waits in the inbox for the
+    boundary drain. On 2026-11-29 announces woke an idle session, at one or two turns each (ADR 0161,
+    MEASURED note). The mark decides, never the body, so no text makes this filter hold a message
+    back. The block above the poll loop says exactly what counts.
 
-    INSTALLED, IT WAITS FOR HOURS, NOT MINUTES, so a session left idle for hours is still woken: the
-    installer's opt-in rows pass -MaxWaitSeconds beside their hook timeout. The MaxWaitSeconds comment
-    says why the default is shorter. A long-lived watcher is an idle pwsh process, held to one per
-    session by the newest-watcher-wins claim below; an unmarkable session id has no claim, so its wait
-    is capped (see the claim block). The measured cost is in ADR 0161.
+    INSTALLED, IT WAITS FOR UP TO ABOUT FOUR HOURS, NOT MINUTES: the installer's opt-in rows pass
+    -MaxWaitSeconds beside their hook timeout. No run has yet shown a watcher living past 1200 s. The
+    MaxWaitSeconds comment says why the default is shorter. A long-lived watcher is an idle pwsh
+    process, held to one per session id by the newest-watcher-wins claim below; an unmarkable session
+    id has no claim, so its wait is capped (see the claim block). It stops when the process that
+    started it ends, and it leaves the folder it started in, so that folder can be deleted (see the
+    two blocks just above the poll loop). The measured cost is in ADR 0161.
 
     NEWEST WATCHER WINS, AND THE CLAIM FILE IS NEVER DELETED. Each watcher publishes a token to
     mefor-coord/mail/watch/<sessionKey>.owner and stands itself down once that file names someone else,
@@ -82,12 +85,13 @@
 param(
     # How long to wait for mail before giving up quietly. Must stay comfortably under the hook's
     # configured timeout: a watcher killed at timeout is indistinguishable from one that found nothing.
-    # Claude Code enforces that timeout on an asyncRewake hook even though it runs in the background
-    # (code.claude.com/docs/en/hooks, "Run hooks in the background").
+    # Claude Code's docs say it enforces that timeout on an asyncRewake hook but not on an async one
+    # (code.claude.com/docs/en/hooks, "Run hooks in the background"). They do not say which rule holds
+    # for an entry that sets both, as the installer's does, so the wait must fit the timeout.
     #
     # THE INSTALLER PASSES THE REAL WAIT; THIS DEFAULT IS ONLY THE FALLBACK. At 900 s a session idle
-    # past 15 minutes had no watcher (measured 2026-11-29: two notes sat unseen for over an hour), so
-    # install-coordination.ps1's opt-in rows pass -MaxWaitSeconds as their hook timeout less a margin,
+    # past 15 minutes has no watcher, so install-coordination.ps1's opt-in rows pass
+    # -MaxWaitSeconds as their hook timeout less a margin,
     # written into the settings file beside that timeout. The default stays under every timeout a row
     # has ever been installed with (1200 s), because an entry installed before the argument existed
     # runs this default under its old timeout until the installer runs there again.
@@ -277,57 +281,82 @@ try {
     }
 
     # --- AN ANNOUNCE NEVER WAKES A SESSION ------------------------------------------------------------
-    # announce-session.ps1 mails every live peer a [SESSION-ANNOUNCE] broadcast on a session's prompt,
-    # and with the tier on every root each one woke every idle peer (ADR 0161, MEASURED note). An
-    # announce is worth reading at the next turn, not worth a turn of its own, so it is left out of what
+    # announce-session.ps1 mails the peers the session tools cannot reach. An announce is worth reading
+    # at the next turn, not worth a turn of its own (ADR 0161, MEASURED note), so it is left out of what
     # this watcher acts on and stays in the inbox for the boundary drain -- which shows it if it is
     # still live then. The hook gives an announce a 120-minute TTL because a stale one is worth
-    # nothing, so across a longer idle stretch the drain sweeps it to expired/ unshown instead.
+    # nothing, so across a longer idle stretch the drain sweeps it to expired/ unshown instead. A wake
+    # shows only the mail the watcher named, so in a woken turn a waiting announce is not shown before
+    # that turn's Stop.
     #
-    # The test is the hook's own envelope, not the drain's render shortcut: kind 'broadcast', a first
-    # line starting with the tag and a space, and a last line starting with the hook's fixed `via:`
-    # text (Format-AnnounceBody). The drain keys its one-line render on a stricter header regex, which
-    # a worktree path with a space fails, and such an announce must not wake either. A hand-sent
-    # broadcast ('[SESSION-ANNOUNCE] URGENT ...') carries no such via line, so it still wakes, as do a
-    # note that quotes the tag and a broadcast without it. A file over $ANNOUNCE_MAX_BYTES is
-    # wake-worthy unread; no announce is that long (mail.ps1 caps a body well under it), so reading it
-    # could only cost memory.
+    # THE TEST IS THE SENDER'S MARK, NEVER THE BODY. announce-session.ps1 passes mail.ps1 -NoWake, which
+    # writes `noWake` true on a broadcast and refuses any other kind. Here a file is left out only when
+    # it is one JSON object whose kind is the string broadcast, in any letter case, and whose noWake is
+    # the JSON value true. Matching the announce's text instead cannot tell the hook's message from one
+    # typed in the same shape, so it can hold back urgent words. A broadcast sent without -NoWake is
+    # never left out, whatever it says, and neither is an announce from a checkout older than the mark.
+    # A file over $NO_WAKE_MAX_BYTES is not left out, and is not read; no announce is that long
+    # (mail.ps1 caps a body well under it), so reading it could only cost memory.
     #
-    # THE FAILURE DIRECTION IS AN EXTRA WAKE, NEVER A LOST ONE. A file that cannot be read or parsed,
-    # or is not a JSON object, is treated as wake-worthy. Anyone who can write the box can also write a
-    # file shaped like an announce, and the cost of that is only that the file waits for the boundary
-    # drain, which is where every message waited before this tier existed.
+    # A FILE THIS FILTER CANNOT READ OR PARSE IS NOT LEFT OUT. It is named to the drain, as it was
+    # before this filter existed, and the session wakes only if the drain then shows something. Anyone
+    # who can write the box can also write the mark, and the cost of that is only that their own file
+    # waits for the boundary drain, where all mail waited before this tier existed.
     #
     # Each file is read once per write: the verdict is cached on name, write time and length, the same
     # triple the pending signature uses, so a rewritten file is read again. The cache is cleared when
     # it grows past a bound rather than pruned, since a cleared entry costs only one more read.
-    $ANNOUNCE_MAX_BYTES = 8192
-    # announce-session.ps1's last body line, fixed text. Keep in step with Format-AnnounceBody there.
-    $ANNOUNCE_VIA = 'via: the announce hook over the mail lane;'
-    $announceSeen = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $isAnnounce = {
+    $NO_WAKE_MAX_BYTES = 8192
+    $noWakeSeen = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $isNoWake = {
         param($file, [string]$ck)
         $verdict = $false
         try {
-            if ($file.Length -le $ANNOUNCE_MAX_BYTES) {
-                $m = Read-CoordText $file.FullName | ConvertFrom-Json -EA Stop
+            if ($file.Length -le $NO_WAKE_MAX_BYTES) {
+                # -NoEnumerate, or a one-element array would unwrap into the object inside it.
+                $m = Read-CoordText $file.FullName | ConvertFrom-Json -NoEnumerate -EA Stop
                 $verdict = ($m -is [System.Management.Automation.PSCustomObject]) -and
-                    ([string]$m.kind -eq 'broadcast') -and
-                    ([string]$m.body).StartsWith('[SESSION-ANNOUNCE] ', [StringComparison]::Ordinal) -and
-                    (@(([string]$m.body).TrimEnd() -split "`n")[-1].Trim().StartsWith($ANNOUNCE_VIA, [StringComparison]::Ordinal))
+                    ($m.noWake -is [bool]) -and $m.noWake -and ($m.kind -is [string]) -and
+                    [string]::Equals($m.kind, 'broadcast', [StringComparison]::OrdinalIgnoreCase)
             }
         }
-        catch { }
-        if ($announceSeen.Count -ge 1000) { $announceSeen.Clear() }
-        $announceSeen[$ck] = $verdict
+        catch { $verdict = $false }
+        if ($noWakeSeen.Count -ge 1000) { $noWakeSeen.Clear() }
+        $noWakeSeen[$ck] = $verdict
         return $verdict
     }
+
+    # --- STOP WHEN THE PROCESS THAT STARTED THIS ONE ENDS -----------------------------------------------
+    # A child can outlive the process that started it. A wake is this process's exit code, which that
+    # process reads, so once it has ended a wake reaches nobody -- but the drain would still mark the
+    # mail shown and write a receipt saying so. So the watcher stops at its first pass after that
+    # process ends (tests/test_session_mail_watch_announce.py checks this with a fixture parent).
+    #
+    # ONLY A CLEAR YES STOPS IT. A parent that cannot be found or read leaves the watch running, as
+    # before. What this does not see, at least: a session end where Claude Code starts the hook through
+    # another process that outlives it, and /clear, if that keeps the same process. A parent that ends
+    # after a pass's check and before that pass's drain still gets its mail marked.
+    $parent = $null
+    try { $parent = (Get-Process -Id $PID -EA Stop).Parent } catch { }
+
+    # --- LEAVE THE STARTING FOLDER ----------------------------------------------------------------------
+    # Windows will not delete a folder that is a live process's current directory, so a watcher would
+    # block deleting that folder, usually its worktree, for its whole wait. $PSHOME holds the pwsh
+    # this process runs, so it exists and is not a worktree. This is set here, once every path above
+    # is resolved. It moves the process directory and NOT PowerShell's location, which is what a child
+    # process starts in, so the drain still starts where this hook did and answers for the same box.
+    try { [System.IO.Directory]::SetCurrentDirectory($PSHOME) } catch { }
 
     $deadline = [DateTime]::UtcNow.AddSeconds($MaxWaitSeconds)
     while ([DateTime]::UtcNow -lt $deadline) {
         # The OFF switch is checked every pass, not once at arm time: it exists to reach sessions that
         # are ALREADY running, and a watcher armed an hour ago is exactly such a session.
         if (Test-Path -LiteralPath (Join-Path $root 'OFF')) { exit 0 }
+
+        # The process that started this one has ended; the block above the loop says why that stops it.
+        $ended = $false
+        if ($parent) { try { $ended = $parent.HasExited -eq $true } catch { } }
+        if ($ended) { exit 0 }
 
         # Stand down if a newer watcher has claimed this session. Checked every pass for the same
         # reason the OFF switch is: the event that makes this watcher pointless happens long after it
@@ -369,27 +398,27 @@ try {
             #
             # This is not a second copy of the drain's delivery logic: it asks only "is there anything
             # new for me", and the drain remains the one place a message is rendered, receipted and
-            # consumed. An UNMARKABLE session falls back to the inbox test less announces, which is the
-            # old behaviour and the old cost -- the drain has already told that session it cannot record displays for
-            # it, and a one-shot watcher fires at most once anyway.
+            # consumed. An UNMARKABLE session falls back to the inbox test less no-wake broadcasts: the
+            # drain has already told that session it cannot record displays for it, and a one-shot
+            # watcher fires at most once anyway.
             $pending = @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue |
                 Where-Object {
                     if ($skip.Contains($_.Name)) { return $false }
                     $armTicks = 0L
                     if ($armSkip.TryGetValue($_.Name, [ref]$armTicks) -and $armTicks -eq $_.LastWriteTimeUtc.Ticks) { return $false }
-                    # A cached announce verdict first: an announce waits unshown for hours by design,
+                    # A cached no-wake verdict first: an announce can wait unshown for up to its TTL,
                     # so it should not pay the name parse and marker probe below on every pass.
                     $ck = "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)|$($_.Length)"
                     $known = $false
-                    if ($announceSeen.TryGetValue($ck, [ref]$known) -and $known) { return $false }
+                    if ($noWakeSeen.TryGetValue($ck, [ref]$known) -and $known) { return $false }
                     $p = Split-MailFileName -Name $_.Name
                     if (-not $p) { return $false }   # a name we did not mint; the drain will not show it
                     # Test-FilePresent, not File.Exists -- this channel's one probe, for the reason its
                     # header gives. Its failure direction here is an extra wake, never a missed one.
                     if ($sessionKey -and (Test-FilePresent -Path (Join-Path $shownDir "$($p.Stem)--$sessionKey.marker"))) { return $false }
-                    # Last, so a file is read only once it is otherwise a candidate (see $isAnnounce).
-                    if ($announceSeen.TryGetValue($ck, [ref]$known)) { return -not $known }
-                    -not (& $isAnnounce $_ $ck)
+                    # Last, so a file is read only once it is otherwise a candidate (see $isNoWake).
+                    if ($noWakeSeen.TryGetValue($ck, [ref]$known)) { return -not $known }
+                    -not (& $isNoWake $_ $ck)
                 })
             # At most 50 names per drain run: the drain shows fewer than that, and the names travel as
             # one command-line argument, which has a length limit.
@@ -434,6 +463,9 @@ try {
                 # Stop drain shows it.
                 $wakeFile = Join-Path $boxDir "$WAKE_OUT_PREFIX$([guid]::NewGuid().ToString('N'))$WAKE_OUT_SUFFIX"
                 $out = $null
+                # A child cannot start in a deleted folder, and the block above the loop lets the starting
+                # folder be deleted. The drain then starts in the folder the box is keyed on instead.
+                if (-not (Test-Path -LiteralPath (Get-Location).ProviderPath)) { Set-Location -LiteralPath $boxPath }
                 # The finally runs on the `exit 2` too, so a delivered wake leaves no file behind.
                 try {
                     $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)

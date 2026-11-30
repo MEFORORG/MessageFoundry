@@ -159,6 +159,8 @@ foreach ($s in $specs) {
             to         = [ordered]@{ cwd = $Cwd; sessionId = [string]$s.toSessionId }
             body       = [string]$s.body
         }
+        # Only when a spec gives it, and as the type it gives: mail.ps1 writes it only for -NoWake.
+        if ($null -ne $s.noWake) { $o.noWake = $s.noWake }
         $text = $o | ConvertTo-Json -Depth 8
     }
     # UTF-8 without a BOM, NOT -Encoding ascii: a hostile-unicode fixture has to survive the write so

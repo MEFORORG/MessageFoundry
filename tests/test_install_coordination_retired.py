@@ -77,14 +77,14 @@ _FOREIGN_STOP_ENTRY: dict[str, Any] = {
 }
 
 
-def _run(settings: Path, *args: str) -> tuple[int, str]:
+def _run(settings: Path, *args: str, installer: Path = INSTALLER) -> tuple[int, str]:
     proc = subprocess.run(
         [
             "pwsh",
             "-NoProfile",
             "-NonInteractive",
             "-File",
-            str(INSTALLER),
+            str(installer),
             "-SettingsPath",
             str(settings),
             *args,
@@ -360,6 +360,33 @@ def test_the_scripts_default_wait_fits_every_timeout_a_row_was_installed_with() 
     assert 1 <= _watch_param("PollSeconds") <= 5
 
 
+@pytest.mark.parametrize(("timeout", "installs"), [(300, False), (301, True)])
+def test_a_wake_row_whose_timeout_leaves_no_wait_is_refused(
+    tmp_path: Path, timeout: int, installs: bool
+) -> None:
+    """A wait of 0 would drop the argument, and the script's longer default would outlive the timeout.
+
+    It runs a copy of the installer with both rows' timeout changed. 301 is the control: the same copy
+    still installs, with the one second left as its wait.
+    """
+    assert _SRC.count("Timeout = 14400;") == len(OPT_IN_EVENTS)
+    copy = tmp_path / "install-coordination.ps1"
+    copy.write_text(
+        _SRC.replace("Timeout = 14400;", f"Timeout = {timeout};"), encoding="utf-8", newline=""
+    )
+    settings = tmp_path / "settings.json"
+    rc, out = _run(settings, "-Script", "mail-watch", installer=copy)
+    if installs:
+        assert rc == 0, out
+        for event in OPT_IN_EVENTS:
+            (h,) = _urgent_entries(_load(settings), event)
+            assert "-MaxWaitSeconds 1;" in str(h["command"]), h["command"]
+    else:
+        assert rc == 1, out
+        assert "s wake margin; nothing was written" in " ".join(out.split()), out
+        assert not settings.exists()
+
+
 def test_a_broader_substring_does_not_opt_in(tmp_path: Path) -> None:
     """`-Script mail` selects the drain; it must not opt a root into the watcher as a side effect."""
     settings = tmp_path / "settings.json"
@@ -465,3 +492,53 @@ def test_status_names_an_opt_in_entry_installed_at_an_older_timeout(tmp_path: Pa
     for event in OPT_IN_EVENTS:
         line = _status_line(out, event, "OPT-IN")
         assert "STALE" in line and "1200" in line, line
+
+
+@pytest.mark.parametrize(
+    ("timeout", "printed"),
+    [
+        pytest.param(None, "timeout none against", id="missing"),
+        pytest.param("4h", 'timeout "4h" against', id="text"),
+        # The number the row wants, but as text, must not read as current.
+        pytest.param("14400", 'timeout "14400" against', id="the-number-as-text"),
+        pytest.param([14400], "timeout [14400] against", id="the-number-in-a-list"),
+        pytest.param(14400.4, "timeout 14400.4 against", id="a-fraction-over"),
+        pytest.param(True, "timeout true against", id="true"),
+    ],
+)
+def test_status_prints_any_timeout_as_it_is_and_reports_every_row(
+    tmp_path: Path, timeout: object, printed: str
+) -> None:
+    """One bad value must not end the report, and must not read as the row's own timeout."""
+    settings = tmp_path / "settings.json"
+    assert _run(settings, "-Script", "mail-watch")[0] == 0
+    d = _load(settings)
+    for event in OPT_IN_EVENTS:
+        (h,) = _urgent_entries(d, event)
+        if timeout is None:
+            del h["timeout"]
+        else:
+            h["timeout"] = timeout
+    settings.write_text(json.dumps(d), encoding="utf-8")
+    rc, out = _run(settings, "-Status")
+    assert rc == 0, out
+    for event in OPT_IN_EVENTS:
+        line = _status_line(out, event, "OPT-IN")
+        assert "STALE" in line and printed in line, line
+
+
+def test_status_names_an_entry_whose_command_passes_another_wait(tmp_path: Path) -> None:
+    """The row's timeout beside a command that passes no wait is still the old 15-minute window."""
+    settings = tmp_path / "settings.json"
+    assert _run(settings, "-Script", "mail-watch")[0] == 0
+    d = _load(settings)
+    for event in OPT_IN_EVENTS:
+        (h,) = _urgent_entries(d, event)
+        assert " -MaxWaitSeconds 14100;" in h["command"]
+        h["command"] = h["command"].replace(" -MaxWaitSeconds 14100;", ";")
+    settings.write_text(json.dumps(d), encoding="utf-8")
+    rc, out = _run(settings, "-Status")
+    assert rc == 0, out
+    for event in OPT_IN_EVENTS:
+        line = _status_line(out, event, "OPT-IN")
+        assert "STALE (its command is not the row's" in line, line

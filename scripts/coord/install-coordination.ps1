@@ -428,22 +428,25 @@ $WIRING = @(
     # records.
     #
     # TIMEOUT 14400, AND THE WAIT PASSED WITH IT. At the script's 900s default a session idle longer
-    # than 15 minutes had no watcher, and measured 2026-11-29 two notes sat unseen in an idle Manager's
-    # inbox for over an hour. Claude Code enforces the timeout on an asyncRewake hook even in the
-    # background (code.claude.com/docs/en/hooks, "Run hooks in the background"), and documents no
+    # than 15 minutes has no watcher. Claude Code's docs say it enforces the timeout on an asyncRewake
+    # hook but not on an async one (code.claude.com/docs/en/hooks, "Run hooks in the background"). They
+    # do not say which rule holds for an entry that sets both, as these do, and they document no
     # maximum, so four hours is a choice: long enough for an idle stretch of hours, short enough that
-    # an abandoned session's watcher still ends the same day. The shim passes -MaxWaitSeconds as the
+    # an abandoned session's watcher still ends within about four hours. The shim passes
+    # -MaxWaitSeconds as the
     # row's Timeout less $WAKE_WAIT_MARGIN, the headroom the retired row explains, so the pair is
-    # written into settings.json together (New-WakeShimCommand). The 14400 is the docs' word, not a
-    # measurement: the wake probe ran under the 1200 rows, and no run has yet held a watcher past
-    # 1200s. A clamp below 14400 inside Claude Code would kill watchers silently.
+    # written into settings.json together (New-WakeShimCommand). The 14400 is not measured: the wake
+    # probe ran under the 1200 rows, and no run has yet held a watcher past 1200s.
+    # A clamp below 14400 inside Claude Code would kill watchers silently.
     #
     # WHAT THIS ARMING COSTS. At least: each wake costs an extra model turn, and that turn's Stop drain
     # then re-renders the same mail as it consumes it, because a wake shows and holds rather than
     # consuming; output at Stop re-invokes the model, so that re-render costs a second extra turn
-    # (measured 2026-11-29, an open finding in ADR 0161); an announce does not wake (mail-watch.ps1
-    # leaves [SESSION-ANNOUNCE] broadcasts to the boundary drain, since with the tier on every root
-    # each announce woke every idle peer); an arrival DURING a turn wakes the running
+    # (measured 2026-11-29, an open finding in ADR 0161); a hook announce does not wake
+    # (announce-session.ps1 marks it with mail.ps1 -NoWake, and mail-watch.ps1 leaves it to the boundary
+    # drain), so it is not shown mid-turn or in a woken turn before that turn's Stop, and one whose
+    # 120-minute TTL ends first is swept unshown, with an expired-unshown receipt;
+    # an arrival DURING a turn wakes the running
     # session mid-turn, for mail the turn's own Stop drain would have shown; mail written before a
     # watcher starts is that boundary's drain's, so mail it leaves over its caps waits for the next
     # boundary rather than waking anyone; mail written at or after the watcher starts is an arrival even
@@ -572,11 +575,21 @@ if ($Status) {
             }
             if ($w.OptIn) {
                 # Absent is this row's default, so it never reads MISSING. An install leaves an unnamed
-                # opt-in entry as found, timeout included, so an entry whose timeout is not the row's
-                # says so: for mail-watch that is a root still on the old short window.
+                # opt-in entry as found, timeout included, so an entry that is not the row's says so: for
+                # mail-watch that is a root still on the old short window. The timeout is compared and
+                # printed as JSON text, so a missing one, a number written as text and any other value
+                # print as what they are instead of ending the report. The command is compared too,
+                # because it carries the wait: the row's timeout beside an old command is still the old
+                # short window.
                 $state = if ($ours.Count -gt 0) { "OPT-IN, INSTALLED" } else { "OPT-IN, absent (default; -Script $($w.Stem) installs it)" }
-                $stale = @(@($ours | ForEach-Object { @($_.hooks) }) | Where-Object { $_ -and [string]$_.command -match [regex]::Escape($w.Marker) -and [int]$_.timeout -ne $w.Timeout } | ForEach-Object { [int]$_.timeout })
-                if ($stale.Count -gt 0) { $state = "OPT-IN, INSTALLED, STALE (timeout $($stale -join ', ') against the row's $($w.Timeout); -Script $($w.Stem) updates it)" }
+                $want = New-WakeShimCommand $w.Script $w.Marker ($w.Timeout - $WAKE_WAIT_MARGIN)
+                $stale = @(foreach ($h in @($ours | ForEach-Object { @($_.hooks) })) {
+                        if (-not $h -or [string]$h.command -notmatch [regex]::Escape($w.Marker)) { continue }
+                        $t = if ($null -eq $h.timeout) { 'none' } else { ConvertTo-Json -InputObject $h.timeout -Compress -WarningAction SilentlyContinue }
+                        if ($t -cne "$($w.Timeout)") { "timeout $t against the row's $($w.Timeout)" }
+                        elseif ([string]$h.command -cne $want) { "its command is not the row's, so it may pass another wait" }
+                    })
+                if ($stale.Count -gt 0) { $state = "OPT-IN, INSTALLED, STALE ($($stale -join ', '); -Script $($w.Stem) updates it)" }
                 Write-Host ("    {0,-16} {1,-38} {2}" -f $w.Event, $w.Script, $state)
                 continue
             }

@@ -555,29 +555,42 @@ Two results, and the second is the one that matters:
 >
 > **Three changes followed, in `scripts/hooks/mail-watch.ps1` and the installer's opt-in rows:**
 >
-> 1. **The idle window is hours, not 15 minutes.** An idle Manager got two Lander notes at 14:41
->    and 14:53 CT on 2026-11-29, and they sat in its inbox until 16:06, because the watcher gave up
->    after 900 s and nothing else wakes an idle session. The opt-in rows now carry a hook timeout of
->    14400 s, and the installed command passes `-MaxWaitSeconds 14100`, keeping the 300 s margin the
->    script requires, so the pair is written into the settings file together. Claude Code's hooks
->    reference says it *"still enforces `timeout` on a hook you run with `asyncRewake`"* and states no
->    maximum, so four hours is a choice rather than a cap. **Unmeasured:** the probes above ran under
->    the 1200 s rows, so nothing yet shows Claude Code letting a watcher live past 1200 s; a watcher
->    process older than that on a re-installed root would show it. `install-coordination.ps1 -Status`
->    names an installed entry whose timeout is not the row's as STALE. The script's own default stays 900 s: an
+> 1. **The wait is up to about four hours, not 15 minutes.** An idle Manager got two Lander notes at
+>    14:41 and 14:53 CT on 2026-11-29, and they sat in its inbox until 16:06. No root had the tier
+>    installed then, so nothing woke it. Installing the tier would still not cover a session idle for
+>    more than 15 minutes, because a watcher gives up after 900 s. The opt-in rows now carry a hook
+>    timeout of 14400 s, and the installed command passes `-MaxWaitSeconds 14100`, keeping the 300 s
+>    margin the script requires, so the pair is written into the settings file together. Claude
+>    Code's hooks reference says it *"still enforces `timeout` on a hook you run with `asyncRewake`"*,
+>    and that it does not for an `async` hook. It does not say which holds for an entry that sets
+>    both, as these do, and it states no maximum, so four hours is a choice rather than a cap.
+>    **Unmeasured:** the probes above ran under the 1200 s rows, so nothing yet shows Claude Code
+>    letting a watcher live past 1200 s; a watcher process older than that on a re-installed root
+>    would show it. `install-coordination.ps1 -Status` names an installed entry as STALE when its
+>    timeout or its command is not the row's. The script's own default stays 900 s: an
 >    entry installed at the old 1200 s passes no wait, so it keeps that 15-minute window, and is
 >    never killed at its timeout, until `install-coordination.ps1 -Script mail-watch` runs there
 >    again. A session whose id is unmarkable publishes no claim, so nothing stands its watchers down;
 >    its wait stays capped at 900 s rather than letting hours of watchers pile up.
-> 2. **An announce does not wake a session.** Once every root had the tier, an announce from
->    another worktree woke the probe session with no probe token in it, so every
->    `[SESSION-ANNOUNCE]` broadcast woke every idle peer at one or two turns each. The watcher now
->    leaves out of what it acts on a message in the hook's own envelope: kind `broadcast`, a first
->    line starting with the tag, and a last line starting with the hook's fixed `via:` text. It waits
->    in the inbox for the boundary drain, which shows it if it is still live; the hook's 120-minute
->    TTL means an announce that outlives a longer idle stretch is swept to `expired/` unshown. A
->    hand-sent broadcast, a note quoting the tag, and a file the watcher cannot read or parse, or one
->    too long to be an announce, all still wake.
+> 2. **The announce hook's mail does not wake a session.** Three announces woke the one probe
+>    session, at one or two turns each; no other session was measured. `announce-session.ps1` now
+>    sends with `mail.ps1 -NoWake`, which writes `noWake` true on the message and refuses any kind
+>    but `broadcast`. The watcher leaves out only a message that is one JSON object of that kind with
+>    that mark, and never reads the body to decide. An earlier version matched the announce's text,
+>    and a hand-typed message in the same shape did not wake. A marked announce waits in the inbox
+>    for the boundary drain, which shows it if it is still live; the hook's 120-minute TTL means an
+>    announce left waiting longer is swept to `expired/` unshown, with an `expired-unshown` receipt.
+>    In a woken turn it is not shown before that turn's `Stop`. Any message without the mark is
+>    treated as before, whatever it says. A file the filter cannot read or parse, or one over
+>    8192 bytes, is still passed to the drain, and the session wakes only if the drain shows
+>    something from it.
+>    **Two limits on a long-lived watcher came with the raised wait.** It stops at the first pass
+>    after the process that started it ends. In a run against a fixture parent, a watcher without
+>    that check marked mail shown, and wrote its receipt, after its parent had ended. Whether Claude
+>    Code stops a hook itself when an interactive session ends is not measured or documented, and
+>    this check cannot see a session end behind another process that outlives it, nor `/clear` if
+>    that keeps the same process. A watcher also moves its process directory to PowerShell's own
+>    folder, because Windows will not delete a folder that is a live process's current directory.
 > 3. **The idle poll is cheaper, and what a watcher costs is measured.** An inbox with no `*.json`
 >    file is now answered by one directory enumeration, before any listing or predicate. Measured on
 >    2026-11-29 on one Windows host against a fixture box, one watcher armed at `Stop`, old and new

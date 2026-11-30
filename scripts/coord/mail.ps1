@@ -148,6 +148,11 @@ param(
     # raise this default again without re-stating what gap it now has to cover.
     [Parameter(ParameterSetName = 'Send')][int]$TtlMinutes = 4320,
     [Parameter(ParameterSetName = 'Send')][ValidateSet('note', 'handoff', 'alert', 'broadcast')][string]$Kind = 'note',
+    # The sender's own statement that this broadcast is not worth waking an idle session for. It sets
+    # `noWake` on the message. mail-watch.ps1's no-wake filter reads that field and never the body,
+    # so no text makes it hold a message back. Meant for announce-session.ps1. It is refused with any
+    # kind but broadcast, so a note, a handoff and an alert cannot be sent this way.
+    [Parameter(ParameterSetName = 'Send')][switch]$NoWake,
 
     [Parameter(ParameterSetName = 'List', Mandatory)][switch]$List,
     # The caller's OWN sent mail still in a recipient's inbox (not consumed) whose TTL falls within
@@ -489,6 +494,9 @@ $root = Get-MailRoot -Override $MailRoot
 
 if ($Send) {
     if (-not $Body) { throw "-Body is required." }
+    if ($NoWake -and $Kind -ne 'broadcast') {
+        throw "-NoWake is only for -Kind broadcast, not '$Kind'. Nothing was sent. Drop -NoWake and re-run."
+    }
     if ($Body.Length -gt $MAIL_CAP_BODY_BYTES) {
         throw ("-Body is $($Body.Length) characters; the receiver renders at most $MAIL_CAP_BODY_BYTES per message and " +
             "truncates the rest. Write the long form to a file in your worktree and mail the PATH. " +
@@ -693,6 +701,7 @@ if ($Send) {
     $written = @()
     foreach ($r in $rows) {
         $msg = New-Message -Body $Body -ToCwd $r.Cwd -ToSessionId $ToSessionId -Kind $Kind -TtlMinutes $TtlMinutes
+        if ($NoWake) { $msg.noWake = $true }
         try {
             $p = Write-Message -Root $root -Key $r.Key -Message $msg
             $written += [pscustomobject]@{ To = $r.To; Key = $r.Key; Id = $msg.id; File = $p; Status = 'queued'; Error = '' }

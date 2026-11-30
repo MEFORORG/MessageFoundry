@@ -331,7 +331,7 @@ function Send-AnnounceMail {
         $exe = Join-Path $PSHOME 'pwsh.exe'
         if (-not (Test-Path -LiteralPath $exe)) { $exe = 'pwsh' }
         $out = & $exe -NoProfile -NonInteractive -File $Script -Send -To $To `
-            -Kind 'broadcast' -TtlMinutes $TtlMinutes -Body $Body 2>&1
+            -Kind 'broadcast' -NoWake -TtlMinutes $TtlMinutes -Body $Body 2>&1
         if ($LASTEXITCODE -eq 0) { return [pscustomobject]@{ Ok = $true; Why = '' } }
         return [pscustomobject]@{ Ok = $false; Why = (Get-Clean (($out | Out-String)) 120) }
     } catch {
