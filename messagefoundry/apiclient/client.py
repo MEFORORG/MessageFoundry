@@ -133,9 +133,9 @@ _BEARER_PREFIX = "Bearer "
 # package stays engine-free, so it must not import transports/ or parsing/ to share a number.
 MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
-# Reply headers that describe the ON-THE-WIRE framing of a body we have already read and decoded.
-# They must not ride onto the in-memory replacement response: httpx would try to gunzip an
-# already-gunzipped body (Content-Encoding), or advertise a length that is no longer the body's
+# Reply headers that describe the ON-THE-WIRE framing of a body we have already read. They must not
+# ride onto the in-memory replacement response: httpx would decode its body again by any
+# Content-Encoding named (Content-Encoding), or advertise a length that is no longer the body's
 # (Content-Length, Transfer-Encoding). Every other header carries through -- Content-Type, and the
 # X-MFA-Required / X-Step-Up-Required / X-Step-Up-Action / X-Step-Up-Via headers _request reads.
 _FRAMING_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
@@ -242,11 +242,17 @@ class StepUpRequired(ApiError):
         self.action = action
 
 
-def _is_identity_encoded(headers: httpx.Headers) -> bool:
-    """Whether a reply's body is not content-encoded: no ``Content-Encoding``, or only ``identity``
-    (BACKLOG #1577). ``tray/probe.py`` keeps its own copy, for the layering reason the bounds give."""
-    codings = [c.strip().lower() for c in ",".join(headers.get_list("content-encoding")).split(",")]
-    return all(c in ("", "identity") for c in codings)
+def _has_encoded_body(response: httpx.Response) -> bool:
+    """Whether ``response`` may carry a content-encoded body (BACKLOG #1577): a ``Content-Encoding``
+    other than ``identity``, on a reply that can have a body at all. A ``HEAD`` reply and a 1xx,
+    204 or 304 status have none, so a coding named on one inflates nothing. ``tray/probe.py``
+    keeps its own copy, for the layering reason the bounds give; a test pins the two together."""
+    if response.request.method == "HEAD" or response.status_code < 200:
+        return False
+    if response.status_code in (204, 304):
+        return False
+    codings = response.headers.get_list("content-encoding", split_commas=True)
+    return any(c.strip().lower() not in ("", "identity") for c in codings)
 
 
 def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
@@ -276,7 +282,7 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     pool under the console's repeating background poll, which fails as a hang rather than as an error.
     """
     try:
-        if not _is_identity_encoded(streaming.headers):
+        if _has_encoded_body(streaming):
             # The header's value is not echoed: it is the responder's text, not ours.
             raise ApiError(
                 "engine reply is content-encoded; this client asks for identity and refuses an "

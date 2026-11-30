@@ -102,6 +102,33 @@ def test_apiclient_still_reads_an_identity_reply(
     assert stream.closed
 
 
+@pytest.mark.parametrize(
+    ("method", "status", "encoding", "expected"),
+    [
+        ("GET", 200, None, False),
+        ("GET", 200, "identity", False),
+        ("GET", 200, "gzip", True),
+        ("GET", 200, " Identity , br", True),
+        ("GET", 403, "gzip", True),
+        ("GET", 204, "gzip", False),
+        ("GET", 304, "gzip", False),
+        ("GET", 101, "gzip", False),
+        ("HEAD", 200, "gzip", False),
+    ],
+)
+def test_the_two_encoded_body_tests_agree(
+    method: str, status: int, encoding: str | None, expected: bool
+) -> None:
+    """``tray/probe.py`` keeps its own copy of the apiclient's test for ADR 0113's layering; this
+    pins the two together, and pins the bodiless statuses neither refuses."""
+    headers = {} if encoding is None else {"content-encoding": encoding}
+    reply = httpx.Response(
+        status, headers=headers, request=httpx.Request(method, "http://127.0.0.1:8765/x")
+    )
+    assert client_module._has_encoded_body(reply) is expected
+    assert probe_module._has_encoded_body(reply) is expected
+
+
 def test_tray_probe_discards_a_compressed_reply_unread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
     stream = _CountingStream(_BOMB)

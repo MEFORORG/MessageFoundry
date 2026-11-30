@@ -167,11 +167,16 @@ def _safe_json(body: bytes | None) -> object:
         return None
 
 
-def _is_identity_encoded(headers: httpx.Headers) -> bool:
-    """Whether a reply's body is not content-encoded: no ``Content-Encoding``, or only ``identity``
-    (BACKLOG #1577). A copy of ``apiclient``'s, kept here for ADR 0113's layering."""
-    codings = [c.strip().lower() for c in ",".join(headers.get_list("content-encoding")).split(",")]
-    return all(c in ("", "identity") for c in codings)
+def _has_encoded_body(response: httpx.Response) -> bool:
+    """Whether ``response`` may carry a content-encoded body (BACKLOG #1577): a ``Content-Encoding``
+    other than ``identity``, on a reply that can have a body at all. A copy of ``apiclient``'s
+    ``_has_encoded_body``, kept here for ADR 0113's layering; a test pins the two together."""
+    if response.request.method == "HEAD" or response.status_code < 200:
+        return False
+    if response.status_code in (204, 304):
+        return False
+    codings = response.headers.get_list("content-encoding", split_commas=True)
+    return any(c.strip().lower() not in ("", "identity") for c in codings)
 
 
 def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
@@ -192,9 +197,10 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     ``/ui``). A transport failure still raises ``httpx.HTTPError`` for the callers to map to
     ``DOWN``/``UNKNOWN``, and it can now surface mid-body rather than only at connect.
 
-    The body is drained rather than dropped unread so the connection returns to the pool: the poller
-    runs ``/health`` then ``/ui`` sequentially on one client, and abandoning a socket per probe would
-    force a fresh connect on every tick.
+    A body within the ceiling is drained rather than dropped unread so the connection returns to the
+    pool: the poller runs ``/health`` then ``/ui`` sequentially on one client, and abandoning a
+    socket per probe would force a fresh connect on every tick. An oversized or encoded reply is
+    abandoned instead, and its connection closed.
 
     ``follow_redirects`` is passed explicitly rather than left to the client default. ``/ui`` answers
     ``303``; a followed redirect would turn it into the ``200`` login page and destroy the only
@@ -205,7 +211,7 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     request = client.build_request("GET", path, headers={"Accept-Encoding": "identity"})
     response = client.send(request, stream=True, follow_redirects=False)
     try:
-        if not _is_identity_encoded(response.headers):
+        if _has_encoded_body(response):
             # Discarded unread, as an oversized body is: the engine compresses nothing.
             return response.status_code, None
         chunks: list[bytes] = []
