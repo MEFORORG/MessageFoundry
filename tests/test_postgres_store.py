@@ -2397,7 +2397,7 @@ async def test_reference_purge_mark_waits_for_a_sync_and_judges_its_commit(
     cutoff = time.time() - 3600
     await _old_orphan_set(store)
     real = store._pool
-    committed: dict[str, float] = {}
+    blocked = {"seen": False}
     holder: list[asyncio.Task[None]] = []
 
     async def hold_pointer() -> None:
@@ -2420,31 +2420,41 @@ async def test_reference_purge_mark_waits_for_a_sync_and_judges_its_commit(
                     " WHERE name = 'orphan'",
                     time.time() if synced_at == "fresh" else 2.0,
                 )
+                pid = await conn.fetchval("SELECT pg_backend_pid()")
                 ready.set()
-                await asyncio.sleep(1.0)
-                committed["at"] = time.monotonic()
+                # Commit only once a backend is seen waiting on this transaction, or after 5 s.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    waiting = await real.fetchval(
+                        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                        pid,
+                    )
+                    if waiting:
+                        blocked["seen"] = True
+                        break
+                    await asyncio.sleep(0.05)
 
         holder.append(asyncio.create_task(run()))
         await asyncio.wait_for(ready.wait(), timeout=10)
 
     store._pool = _MarkHookPool(real, hold_pointer)
     try:
-        await asyncio.wait_for(
-            store.purge_reference_snapshots(older_than=cutoff, declared={"declared"}), timeout=20
-        )
-        done = time.monotonic()
-    finally:
-        store._pool = real
-        if holder:
-            await asyncio.wait_for(holder[0], timeout=20)
-    try:
-        # The purge returned only after the holder's transaction ended, so its mark waited for it.
-        assert done >= committed["at"]
+        try:
+            await asyncio.wait_for(
+                store.purge_reference_snapshots(older_than=cutoff, declared={"declared"}),
+                timeout=20,
+            )
+        finally:
+            store._pool = real
+            if holder:
+                await asyncio.wait_for(holder[0], timeout=20)
+        # pg_blocking_pids saw the mark wait on the holder's pointer write.
+        assert blocked["seen"]
         assert await _pointer(store) == expected
     finally:
         # The raw row is not sealed, and the next test's store reads every reference row at open,
-        # before its fixture truncates. Take it out here.
-        await store._pool.execute("DELETE FROM reference WHERE name = 'orphan'")
+        # before its fixture truncates. Take it out on every path.
+        await real.execute("DELETE FROM reference WHERE name = 'orphan'")
 
 
 async def test_reference_rows_rotate_on_reencrypt_to_active(store) -> None:

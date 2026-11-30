@@ -13191,7 +13191,9 @@ class PostgresStore(ServerCipherWalk):
             # recomputes SET from the newest committed row, so the mark applies only if that row is
             # still older than the cutoff. Moving the check into the WHERE would test the snapshot's
             # row instead and skip that wait, leaving a pointer unmarked that this statement marks.
-            # The eviction below is unchanged, so this process still drops its copy as before.
+            # The eviction below is unchanged, so this process still drops its copy as before, even a
+            # copy its own sync installed in that window. On a single node no converge reloads it, so
+            # reference(name) raises until the set's next sync, as it did before this change.
             await self._pool.execute(
                 "UPDATE reference_version SET"
                 " row_count = CASE WHEN synced_at < $2 THEN 0 ELSE row_count END,"

@@ -110,7 +110,8 @@ async def test_a_sync_between_the_delete_and_the_mark_is_not_marked() -> None:
     # follower's converge would load an empty set over rows the store still holds.
     assert pool.pointer("orphan") == ("v2", 1)
     assert pool.rows("orphan") == [("v2", "k1")]
-    # Eviction is unchanged: this process drops its copy, as before, and a converge reloads it.
+    # Eviction is unchanged: this process drops its copy, as before. In a cluster a converge reloads
+    # the live rows; on a single node nothing does until the set's next sync, also as before.
     assert "orphan" not in store._reference_cache
     assert "orphan" not in store._reference_versions
 
