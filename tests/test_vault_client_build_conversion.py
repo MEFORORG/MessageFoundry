@@ -18,6 +18,7 @@ import pytest
 from messagefoundry.config import secretprovider_vault
 from messagefoundry.config.secretprovider import SecretProviderError
 from messagefoundry.config.settings import SecretsSettings, StoreSettings
+from messagefoundry.config.tls_policy import InsecureHopRefused
 from messagefoundry.store import crypto_transit
 from messagefoundry.store.base import build_store_cipher
 from messagefoundry.store.keyprovider import KeyProviderError
@@ -82,6 +83,24 @@ def test_store_open_seam_reports_a_transit_client_build_failure_as_a_key_failure
     monkeypatch.setattr(crypto_transit, "_build_client", _refusing(lambda: ValueError(_TEXT)))
     with pytest.raises(KeyProviderError, match="Vault Transit cipher could not be built"):
         build_store_cipher(StoreSettings(cipher_provider="vault_transit"))
+
+
+def test_a_hop_refusal_from_the_build_passes_through_both_sites(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hop refusal is a ``ValueError`` too, but its readers key on its class, so neither site
+    converts it."""
+    supply_vault_hop(monkeypatch, STORE, SECRETS)
+    monkeypatch.setenv("MEFOR_STORE_TRANSIT_KEY", "mefor-store")
+    hop = InsecureHopRefused("synthetic hop refusal")
+    monkeypatch.setattr(crypto_transit, "_build_client", _refusing(lambda: hop))
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _refusing(lambda: hop))
+    with pytest.raises(InsecureHopRefused) as transit:
+        crypto_transit.build_transit_cipher(StoreSettings())
+    assert transit.value is hop
+    with pytest.raises(InsecureHopRefused) as kv:
+        secretprovider_vault.build_provider(SecretsSettings()).resolve("mefor/ad")
+    assert kv.value is hop
 
 
 def test_transit_cipher_own_type_from_the_build_passes_through(

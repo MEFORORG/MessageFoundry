@@ -274,16 +274,11 @@ def _token_setting() -> str | None:
 
 def _client_build_refusal(exc: BaseException) -> str:
     """How :meth:`VaultSecretProvider.resolve` words a client build that failed (BACKLOG #4881),
-    as ``store/keyprovider_vault.py``'s twin words the store hop's. A hop refusal keeps its text
-    only when it is the hop's marked one. Any other ``ValueError`` keeps its text through
+    as ``store/keyprovider_vault.py``'s twin words the store hop's. A hop refusal never reaches
+    here: the caller lets it pass as itself. A ``ValueError`` keeps its text through
     ``codec_safe_str``: the engine's own refusals (the TLS suite assertion) are that type. An
     ``OSError`` or ``re.error`` is rendered by ``safe_exc``, redacted and bounded."""
-    if isinstance(exc, InsecureHopRefused):
-        text = vault_hop_refusal_text(exc, _VAULT_KV_CONNECTOR)
-    elif isinstance(exc, ValueError):
-        text = codec_safe_str(exc)
-    else:
-        text = safe_exc(exc)
+    text = codec_safe_str(exc) if isinstance(exc, ValueError) else safe_exc(exc)
     return f"[secrets].provider={_EXTRA!r}: the Vault client could not be built: {text}"
 
 
@@ -322,6 +317,9 @@ class VaultSecretProvider:
                 posture=self._posture,
                 revocation_reason=self._settings.vault_revocation_attested_reason,
             )
+        except InsecureHopRefused:
+            # Kept as itself: at least `provision` reports a hop refusal by its class.
+            raise
         except (ValueError, OSError, re.error) as exc:
             refusal = _client_build_refusal(exc)
         if refusal is not None:

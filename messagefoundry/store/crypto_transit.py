@@ -59,6 +59,7 @@ import weakref
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+from messagefoundry.config.tls_policy import InsecureHopRefused
 from messagefoundry.logging_guard import _last_resort
 from messagefoundry.redaction import json_loads_or_refusal
 from messagefoundry.store.crypto import (
@@ -1677,6 +1678,9 @@ def build_transit_cipher(
     try:
         ca_kwargs.update(_vault_ca_kwargs(addr))
         client = build_client()
+    except InsecureHopRefused:
+        # Kept as itself: the store-open seam reads a hop refusal by its class to pick its text.
+        raise
     except (ValueError, OSError, re.error) as exc:
         refusal = _client_build_refusal(exc, cell=f"[store].cipher_provider={PROVIDER_NAME!r}")
     if refusal is not None:
