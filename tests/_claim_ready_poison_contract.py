@@ -5,9 +5,9 @@
 19 healthy rows are due first, then 60 poison rows, then a late row L arrives before claim 5;
 ``claim_ready`` runs at limit 20, once a second. A poison row's payload does not open, and its
 dead-letter write raises an engine error (a ``TypeError``) every time. Before the fix, the first
-claim raised and threw away the 19 rows it had opened, every later claim raised too, and the claimed
-rows stayed ``inflight`` until the next start; the backoff design tried on engine PR 3444 instead
-livelocked the lane.
+claim raised and threw away the 19 rows it had opened, the claims that met only poison rows raised
+too, and the claimed rows stayed ``inflight`` until recovery; the backoff design tried on engine PR
+3444 instead livelocked the lane.
 
 Each backend supplies ``patch_open``, which makes its claim's open raise ``CipherError`` for the
 given message ids. The scenario patches ``dead_letter_now`` itself. Synthetic data only.
@@ -15,12 +15,14 @@ given message ids. The scenario patches ``dead_letter_now`` itself. Synthetic da
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from messagefoundry.store import MessageStatus, OutboxStatus
+from messagefoundry.store.queue_tag import QUEUE_TAG_FAILED_ACTION, QUEUE_UNOPENABLE_ACTION
 
 DEST = "OB_POISON_5723"
 HEALTHY = 19
@@ -84,12 +86,26 @@ async def run_poison_scenario(
     assert raised == [1, 2, 3]
     # Every poison row reached a terminal, visible disposition: DEAD in the queue, ERROR on the
     # message, so it is counted and listed rather than left inflight or silently dropped.
+    refs: list[str] = []
     for message_id in poison:
         rows = list(await store.outbox_for(message_id))
+        refs += [str(r["id"])[:12] for r in rows]
         assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value], message_id
         message = await store.get_message(message_id)
         assert message is not None
         assert str(message["status"]) == MessageStatus.ERROR.value, message_id
+    # Each poison row has one audit row, which names the plain refusal it is and holds only the
+    # row's short id and stage, beside its channel. None says that a tag failed.
+    audited = [
+        (str(r["channel_id"]), json.loads(str(r["detail"])))
+        for r in await store.list_audit(limit=10_000, action=QUEUE_UNOPENABLE_ACTION)
+    ]
+    ours = [(c, d) for c, d in audited if d["queue_row"] in refs]
+    assert sorted(ours, key=lambda a: str(a[1]["queue_row"])) == [
+        ("IB", {"queue_row": ref, "stage": "outbound"}) for ref in sorted(refs)
+    ]
+    tagged = await store.list_audit(limit=10_000, action=QUEUE_TAG_FAILED_ACTION)
+    assert not [r for r in tagged if json.loads(str(r["detail"]))["queue_row"] in refs]
     # And every healthy row, L included, is still counted: inflight, claimed once.
     for message_id in [*healthy, late]:
         rows = list(await store.outbox_for(message_id))

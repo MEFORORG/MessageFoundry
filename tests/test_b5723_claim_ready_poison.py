@@ -14,7 +14,9 @@ import asyncio
 import json
 import logging
 import pathlib
+import sqlite3
 import traceback
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -32,6 +34,7 @@ from messagefoundry.store.crypto import (
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.queue_tag import (
     QUEUE_TAG_FAILED_ACTION,
+    QUEUE_UNOPENABLE_ACTION,
     QueueTagError,
     no_retry,
     settle_unsettled_claim,
@@ -89,13 +92,16 @@ class _Sink:
 _ROW = {"id": "row-1", "message_id": "m", "stage": "outbound", "channel_id": "IB"}
 
 
-async def _settle(sink: _Sink, error: Exception, open_error: BaseException | None) -> None:
+async def _settle(
+    sink: _Sink, error: Exception, open_error: BaseException | None, *, write_bug: bool = True
+) -> None:
     await settle_unsettled_claim(
         sink,
         make_cipher(generate_key(), write_v2=True),
         _ROW,
         error,
         open_error=open_error,
+        write_bug=write_bug,
         dead_letter=sink.dead_letter,
     )
 
@@ -107,7 +113,7 @@ async def test_a_refused_row_whose_dead_letter_hits_an_engine_error_is_dead_lett
     caplog.set_level(logging.ERROR)
     await _settle(sink, TypeError("secret text"), CipherError("bad cell"))
     assert sink.dead_lettered == ["row-1"]
-    assert sink.audited == []  # not a tag failure
+    assert sink.audited == [QUEUE_UNOPENABLE_ACTION]  # not a tag failure
     messages = [r.getMessage() for r in caplog.records]
     assert any("row-1" in m and "TypeError at " in m for m in messages), messages
     assert not any("secret text" in m for m in messages)
@@ -123,38 +129,26 @@ async def test_a_tag_failed_row_settled_here_is_still_reported() -> None:
 
 
 async def test_a_tag_failed_row_whose_fallback_fails_is_still_reported() -> None:
-    """Round-2 review finding: the integrity signal must not depend on the fallback write."""
+    """Round-2 review finding: the integrity signal does not depend on the fallback write, since
+    the report comes first."""
     sink = _Sink(fail_with=TypeError("shared code is broken too"))
     await _settle(sink, TypeError("bug"), QueueTagError("t"))
     assert sink.dead_lettered == ["row-1"]
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
 
 
-async def test_a_declined_row_whose_error_the_claims_report_raised_is_not_reported_again(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_an_error_after_the_dead_letter_write_is_not_reported_or_written(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The claim's own report ran (its audit row is written) and its alert step raised; the
-    fallback's mark_failed declines the row it already dead-lettered, so no second report."""
-    sink = _Sink(dead=0)
-    cipher = make_cipher(generate_key(), write_v2=True)
-
-    def _broken_alert(*_a: Any, **_kw: Any) -> None:
-        raise KeyError("SYNTH")
-
-    with monkeypatch.context() as patched:
-        patched.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
-        with pytest.raises(KeyError) as raised:
-            await queue_tag.report_queue_tag_failure(sink, cipher, _ROW, error=QueueTagError("t"))
-    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
-    await settle_unsettled_claim(
-        sink,
-        cipher,
-        _ROW,
-        raised.value,
-        open_error=QueueTagError("t"),
-        dead_letter=sink.dead_letter,
-    )
-    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+    """An error from any step but the dead-letter write itself: this step neither reports nor
+    writes, so what the claim had already reported is never repeated."""
+    sink = _Sink()
+    caplog.set_level(logging.ERROR)
+    await _settle(sink, KeyError("SYNTH"), QueueTagError("t"), write_bug=False)
+    assert (sink.audited, sink.dead_lettered) == ([], [])
+    [message] = [r.getMessage() for r in caplog.records]
+    assert "row-1" in message and "KeyError" in message and "writes nothing" in message
+    assert "SYNTH" not in message
 
 
 async def test_a_declined_row_the_claims_report_never_reached_is_reported(
@@ -162,7 +156,7 @@ async def test_a_declined_row_the_claims_report_never_reached_is_reported(
 ) -> None:
     """PR 3462 hold item 1: a dead-letter that commits and then raises before the claim's
     report runs. mark_failed declines the resolved row, so this report is its only audit row and
-    alert, and its outcome claims no write the fallback did not make."""
+    alert, and its outcome says that whether the row was written is unknown."""
     outcomes: list[str] = []
 
     def _alert(*_a: Any, outcome: str, **_kw: Any) -> None:
@@ -172,22 +166,25 @@ async def test_a_declined_row_the_claims_report_never_reached_is_reported(
     sink = _Sink(dead=0)
     await _settle(sink, TypeError("bug"), QueueTagError("t"))
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
-    assert outcomes == [queue_tag.UNOPENABLE_NOT_WRITTEN_OUTCOME]
+    assert outcomes == [queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME]
 
 
 async def test_a_failing_fallback_report_is_an_error_line(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """If the fallback's report raises too, an ERROR line names the row and the error's type."""
+    """If the fallback's report raises too, an ERROR line names the row and the error's type, and
+    no fallback write follows."""
 
     async def _broken_report(*_a: Any, **_kw: Any) -> None:
         raise KeyError("stage")
 
     monkeypatch.setattr(queue_tag, "report_queue_tag_failure", _broken_report)
     caplog.set_level(logging.ERROR)
-    await _settle(_Sink(), TypeError("bug"), QueueTagError("t"))
+    sink = _Sink()
+    await _settle(sink, TypeError("bug"), QueueTagError("t"))
+    assert sink.dead_lettered == []
     assert any(
-        "could not report the tag failure" in r.getMessage()
+        "could not report the refusal" in r.getMessage()
         and "row-1" in r.getMessage()
         and "KeyError" in r.getMessage()
         and r.levelno == logging.ERROR
@@ -266,8 +263,10 @@ async def test_the_report_lets_every_alert_error_propagate_by_default(
     kind: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The owner ruled on 2026-11-29 for claim_ready; the Manager reads that as limiting containment
-    to the claim_ready settle path. Only that path contains an alert error. Every other caller gets origin/main's report, which has no try around the alert step,
-    so any error there propagates, after the audit row was attempted."""
+    to the claim_ready settle path, which alone passes ``contain_alert``. Without it, the report
+    has no try around the alert step, as on origin/main, so any error there leaves the report,
+    after the audit row was attempted. ``report_after_log_error`` makes that report too, and logs
+    its error so the log step's error is the one its caller raises."""
 
     error = kind("SYNTH")
 
@@ -286,7 +285,9 @@ async def test_the_report_lets_every_alert_error_propagate_by_default(
 
 def test_only_the_settle_path_contains_the_alert() -> None:
     """Every call of the report in the engine passes no ``contain_alert``, except the one in
-    ``settle_unsettled_claim``, so those callers behave as on origin/main. A ``**kwargs`` call
+    ``settle_unsettled_claim``, so an alert-step error leaves every other report, as on
+    origin/main. It does not see a handler around a call: ``report_after_log_error`` has one, on a
+    path where origin/main made no report. A ``**kwargs`` call
     counts as containing, and so does any other mention of the name that is not a plain call (a
     ``functools.partial`` or an attribute access). It does not see a call through a
     ``from ... import report_queue_tag_failure as other`` alias, nor a ``getattr`` by string."""
@@ -398,6 +399,27 @@ async def test_sqlite_claim_next_fifo_batch_lets_an_alert_error_propagate(
         await store.close()
 
 
+async def test_sqlite_another_claim_reports_and_raises_when_its_log_step_raises(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``claim_next_fifo_batch`` shares the handling: its log step's error still propagates, as on
+    origin/main, but no longer skips the report of the row it made DEAD."""
+    store, dest = await _tag_failed_store(tmp_path, monkeypatch, RuntimeError("SYNTH-ALERT"))
+    error = KeyError("SYNTH-LOG")
+
+    def _broken_log(_exc: BaseException) -> str:
+        raise error
+
+    try:
+        monkeypatch.setattr(queue_tag, "unopenable_log_text", _broken_log)
+        with pytest.raises(KeyError) as raised:
+            await store.claim_next_fifo_batch(dest, stage="outbound", limit=10)
+        assert raised.value is error
+        assert len(await _audited_rows(store)) == 1
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("kind", _ALERT_ERROR_TYPES, ids=lambda k: k.__name__)
 async def test_sqlite_response_body_read_lets_an_alert_error_propagate(
     kind: type[Exception], tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -496,8 +518,9 @@ async def test_sqlite_claim_ready_settles_outside_its_handler_and_contains_the_a
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """claim_ready contains the alert error: a poison row whose fallback report's alert step
-    raises a KeyError is named on an ERROR line and the claim returns the healthy row. The settle
-    runs with no exception being handled, so nothing it raises carries the claim's error."""
+    raises a KeyError is named on an ERROR line, is left for recovery rather than written DEAD, and
+    the claim returns the healthy row. The settle runs with no exception being handled, so nothing
+    it raises carries the claim's error."""
     import sys
 
     import messagefoundry.store.store as store_module
@@ -520,7 +543,7 @@ async def test_sqlite_claim_ready_settles_outside_its_handler_and_contains_the_a
                 raise QueueTagError("t")
             return await opener(row)
 
-        async def _dead_letter_unopenable(*_a: Any) -> None:
+        async def _broken_dead_letter(*_a: Any, **_kw: Any) -> bool:
             raise TypeError("SYNTH-DRIVER-TEXT")
 
         def _broken_alert(*_a: Any, **_kw: Any) -> None:
@@ -534,7 +557,7 @@ async def test_sqlite_claim_ready_settles_outside_its_handler_and_contains_the_a
             await settle(*a, **kw)
 
         monkeypatch.setattr(store, "_outbox_item_from_row", _open)
-        monkeypatch.setattr(store, "_dead_letter_unopenable", _dead_letter_unopenable)
+        monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
         monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
         monkeypatch.setattr(store_module, "settle_unsettled_claim", _spy)
         caplog.set_level(logging.ERROR)
@@ -543,31 +566,35 @@ async def test_sqlite_claim_ready_settles_outside_its_handler_and_contains_the_a
         assert [i.message_id for i in items] == [healthy]
         assert handling == [None]
         rows = list(await store.outbox_for(bad))
-        assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
+        assert [str(r["status"]) for r in rows] == [OutboxStatus.INFLIGHT.value]
         messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert any("could not report the tag failure" in m and "KeyError" in m for m in messages)
+        assert any("could not report the refusal" in m and "KeyError" in m for m in messages)
         assert not any("SYNTH" in m for m in messages), messages
     finally:
         await store.close()
 
 
 @pytest.mark.parametrize(
-    ("error", "open_error"),
+    ("error", "open_error", "write_bug"),
     [
-        (OSError("connection reset"), CipherError("bad cell")),  # a store fault
-        (TypeError("bug"), None),  # an engine error in the open itself, on every row
-        (TypeError("bug"), CipherUnavailableError("down")),  # after a no-verdict fault
-        (ValueError("not a bug"), CipherError("bad cell")),
+        (CipherError("bad cell"), QueueTagError("t"), False),  # raised after the write
+        (TypeError("bug"), None, False),  # an engine error in the open itself, on every row
+        (TypeError("bug"), CipherUnavailableError("down"), False),  # after a no-verdict fault
+        (TypeError("bug"), ValueError("not a cipher error"), True),  # SQLite's broader open catch
     ],
-    ids=["store-fault", "open-engine-error", "no-verdict", "other"],
+    ids=["after-the-write", "open-engine-error", "no-verdict", "not-a-cipher-error"],
 )
 async def test_a_row_that_is_not_poison_is_left_as_it_stands(
-    error: Exception, open_error: BaseException | None, caplog: pytest.LogCaptureFixture
+    error: Exception,
+    open_error: BaseException | None,
+    write_bug: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """BACKLOG #5735: none of these says the row's own cell is bad, so none dead-letters it."""
+    """None of these is a dead-letter write that hit an engine error for a poison row, so
+    none is dead-lettered here (BACKLOG #5735)."""
     sink = _Sink()
     caplog.set_level(logging.ERROR)
-    await _settle(sink, error, open_error)
+    await _settle(sink, error, open_error, write_bug=write_bug)
     assert sink.dead_lettered == []
     assert any("row-1" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
     assert not any("goes on" in r.getMessage() for r in caplog.records)
@@ -622,8 +649,13 @@ def _server_stub(
             raise open_error if open_error is not None else CipherError("bad cell")
         return SimpleNamespace(id=row["id"]) if backend == "postgres" else "body"
 
-    async def _dead_letter_unopenable(*_a: Any) -> None:
+    async def dead_letter_now(*_a: Any) -> bool:
         raise TypeError("dead_letter_now() got an unexpected keyword argument")
+
+    async def _dead_letter_unopenable(*a: Any) -> Any:
+        if backend == "postgres":
+            return await PostgresStore._dead_letter_unopenable(stub, *a)  # type: ignore[arg-type]
+        return await SqlServerStore._dead_letter_unopenable(stub, *a)  # type: ignore[arg-type]
 
     marked_at: list[float | None] = []
 
@@ -635,13 +667,21 @@ def _server_stub(
         marked_at.append(now)
         return SimpleNamespace(dead=1)
 
+    audited: list[str] = []
+
+    async def record_audit(action: str, **_kw: Any) -> None:
+        audited.append(action)
+
     stub = SimpleNamespace(
+        record_audit=record_audit,
+        audited=audited,
         _settings=SimpleNamespace(lease_ttl_seconds=30.0),
         _owner="node-a",
         _leader_epoch=None,
         _lease_key=None,
         _cipher=None,
         _dead_letter_unopenable=_dead_letter_unopenable,
+        dead_letter_now=dead_letter_now,
         mark_failed=mark_failed,
         marked=marked,
         marked_at=marked_at,
@@ -694,7 +734,14 @@ async def _server_claim(backend: str, stub: SimpleNamespace) -> list[Any]:
 
 def _rows(ids: list[str]) -> list[dict[str, Any]]:
     return [
-        {"id": i, "message_id": f"m-{i}", "channel_id": "IB", "attempts": 1, "payload": "x"}
+        {
+            "id": i,
+            "message_id": f"m-{i}",
+            "channel_id": "IB",
+            "stage": "outbound",  # PostgreSQL returns it; SQL Server's claim adds it
+            "attempts": 1,
+            "payload": "x",
+        }
         for i in ids
     ]
 
@@ -708,6 +755,7 @@ async def test_the_server_claim_returns_the_healthy_rows_past_a_poison_row(backe
     items = await _server_claim(backend, stub)
     assert [i.id for i in items] == healthy
     assert stub.marked == ["p0"]
+    assert stub.audited == [QUEUE_UNOPENABLE_ACTION]
 
 
 @pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
@@ -734,11 +782,11 @@ async def test_sqlite_fallback_dead_event_takes_the_claims_time(
                 raise CipherError("bad cell")
             return await opener(row)
 
-        async def _dead_letter_unopenable(*_a: Any) -> None:
+        async def _broken_dead_letter(*_a: Any, **_kw: Any) -> bool:
             raise TypeError("SYNTH")
 
         monkeypatch.setattr(store, "_outbox_item_from_row", _open)
-        monkeypatch.setattr(store, "_dead_letter_unopenable", _dead_letter_unopenable)
+        monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
         items = await store.claim_ready(10, now=12345.0, destination_name=dest)
         assert [i.message_id for i in items] == [healthy]
         dead = [e for e in await store.events_for(bad) if e["event"] == "dead"]
@@ -925,11 +973,11 @@ async def test_sqlite_claim_ready_clears_its_locals_on_a_cancel_mid_loop(
                 raise asyncio.CancelledError
             return await opener(row)
 
-        async def _dead_letter_unopenable(*_a: Any) -> None:
+        async def _broken_dead_letter(*_a: Any, **_kw: Any) -> bool:
             raise TypeError("SYNTH")
 
         monkeypatch.setattr(store, "_outbox_item_from_row", _open)
-        monkeypatch.setattr(store, "_dead_letter_unopenable", _dead_letter_unopenable)
+        monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
         with pytest.raises(asyncio.CancelledError) as raised:
             await store.claim_ready(10, now=10.0, destination_name=dest)
         _assert_cleared(_claim_frame_locals(raised.value))
@@ -1008,7 +1056,7 @@ async def test_sqlite_a_dead_letter_that_commits_then_raises_is_still_audited_an
         rows = list(await store.outbox_for(bad))
         assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
         assert audited == [QUEUE_TAG_FAILED_ACTION]
-        assert alerted == [queue_tag.UNOPENABLE_NOT_WRITTEN_OUTCOME]
+        assert alerted == [queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME]
     finally:
         await store.close()
 
@@ -1040,7 +1088,7 @@ async def test_a_fallback_report_cipher_error_is_logged(
     caplog.set_level(logging.ERROR)
     await _settle(_Sink(), TypeError("bug"), QueueTagError("t"))
     assert any(
-        "could not report the tag failure" in r.getMessage() and "CipherError" in r.getMessage()
+        "could not report the refusal" in r.getMessage() and "CipherError" in r.getMessage()
         for r in caplog.records
     )
 
@@ -1056,19 +1104,12 @@ async def test_the_fallback_reason_names_only_the_two_error_types() -> None:
     assert sink.reasons == [_REASON.format(open="QueueTagError", name="AttributeError")]
 
 
-@pytest.mark.parametrize(
-    "where", ["dead-letter-write", "before-the-write", "set-aside", "fault-report"]
-)
-async def test_sqlite_the_fallback_dead_event_reason_is_true_in_each_case(
-    where: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+async def test_sqlite_the_fallback_dead_event_reason_is_true(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Hold item 3, one case per step of the claim's handling that can raise an engine error and
-    leave the row for the fallback to write DEAD: the dead-letter write itself, the step before
-    it, the set-aside after a failed write, and the tag-failure report after a failed write. Each
-    dead event's reason is the same true text, and none says the write failed."""
-    import messagefoundry.store.store as store_module
-
-    store, dest, healthy, bad = await _two_row_store(tmp_path, f"reason-{where}")
+    """Hold item 3, on a real store: the one dead event names the two error types, and does not
+    say that the first write failed, which is unknown."""
+    store, dest, healthy, bad = await _two_row_store(tmp_path, "reason")
     try:
         opener = store._outbox_item_from_row
 
@@ -1077,110 +1118,109 @@ async def test_sqlite_the_fallback_dead_event_reason_is_true_in_each_case(
                 raise QueueTagError("t")
             return await opener(row)
 
-        async def _async_type_error(*_a: Any, **_kw: Any) -> None:
+        async def _type_error(*_a: Any, **_kw: Any) -> None:
             raise TypeError("SYNTH")
-
-        async def _store_fault(*_a: Any, **_kw: Any) -> None:
-            raise OSError("SYNTH")
-
-        def _sync_type_error(*_a: Any, **_kw: Any) -> Any:
-            raise TypeError("SYNTH")
-
-        writes: list[str] = []
-        dead_letter_now = store.dead_letter_now
-
-        async def _record_write(row_id: str, *a: Any, **kw: Any) -> bool:
-            writes.append(row_id)
-            return await dead_letter_now(row_id, *a, **kw)
-
-        audited: list[str] = []
-        record_audit = store.record_audit
-
-        async def _record_audit(action: str, **kw: Any) -> Any:
-            audited.append(action)
-            return await record_audit(action, **kw)
 
         monkeypatch.setattr(store, "_outbox_item_from_row", _open)
-        monkeypatch.setattr(store, "record_audit", _record_audit)
-        if where == "dead-letter-write":
-            monkeypatch.setattr(store, "dead_letter_now", _async_type_error)
-        elif where == "before-the-write":
-            monkeypatch.setattr(store_module, "is_transient_open_failure", _sync_type_error)
-            monkeypatch.setattr(store, "dead_letter_now", _record_write)
-        elif where == "set-aside":
-            monkeypatch.setattr(store, "dead_letter_now", _store_fault)
-            monkeypatch.setattr(store, "_set_aside_claimed", _async_type_error)
-        else:
-            monkeypatch.setattr(store, "dead_letter_now", _store_fault)
-            monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _sync_type_error)
-
+        monkeypatch.setattr(store, "dead_letter_now", _type_error)
         items = await store.claim_ready(10, now=10.0, destination_name=dest)
         assert [i.message_id for i in items] == [healthy]
-        rows = list(await store.outbox_for(bad))
-        assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
         reasons = [str(e["detail"]) for e in await store.events_for(bad) if e["event"] == "dead"]
         assert len(reasons) == 1, reasons
         assert reasons[0].endswith(_REASON.format(open="QueueTagError", name="TypeError"))
         assert "dead-letter write failed" not in reasons[0]
-        assert writes == []
-        assert audited == [QUEUE_TAG_FAILED_ACTION]
     finally:
         await store.close()
 
 
-# --- PR 3462 hold 3: one refusal, one report ----------------------------------------------------
+# --- PR 3462: the fallback reports first, and stands in for the dead-letter write alone ---------
 
 
 @pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
-async def test_the_server_claim_reports_a_set_aside_row_once(backend: str) -> None:
+@pytest.mark.parametrize("step", ["set-aside", "log", "log-after-a-landed-write"])
+async def test_the_server_claim_leaves_a_row_whose_later_step_raised(
+    backend: str, step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dead-letter write faults, then its set-aside or its log step raises an engine error, or
+    the write lands and its log step raises one: the healthy row is returned, and the claim's one report is neither lost nor repeated."""
     rows = [{**r, "stage": "outbound"} for r in _rows(["h0", "p0"])]
     stub = _server_stub(backend, rows, {"p0"}, open_error=QueueTagError("t"))
     audited: list[str] = []
 
-    async def _fault(*_a: Any) -> Any:
-        audited.append("claim")
-        return queue_tag.QueueOpenFault("SYNTH")
+    async def _write(*_a: Any) -> bool:
+        if step == "log-after-a-landed-write":
+            return True
+        raise OSError("SYNTH")
 
     async def _set_aside(*_a: Any) -> None:
+        raise TypeError("SYNTH")
+
+    def _log_text(_exc: BaseException) -> str:
         raise TypeError("SYNTH")
 
     async def _record_audit(action: str, **_kw: Any) -> None:
         audited.append(action)
 
-    stub._dead_letter_unopenable = _fault
+    stub.dead_letter_now = _write
     stub._set_aside_claimed = _set_aside
     stub.record_audit = _record_audit
+    if step != "set-aside":
+        monkeypatch.setattr(queue_tag, "unopenable_log_text", _log_text)
     assert [i.id for i in await _server_claim(backend, stub)] == ["h0"]
-    assert stub.marked == ["p0"]
-    assert audited == ["claim"]
+    assert stub.marked == []
+    assert audited == [QUEUE_TAG_FAILED_ACTION]
 
 
 @pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
-async def test_the_server_claim_reports_the_row_after_a_set_aside_row(backend: str) -> None:
-    """What the claim reported for one row says nothing about the next: p0's report ran before its
-    set-aside raised, and p1's never ran, so the fallback reports p1 and only p1."""
+async def test_the_server_claim_decides_each_row_on_its_own(backend: str) -> None:
+    """What one row's write did says nothing about the next: p0's write hits an engine error, so
+    it is reported and written here. p1's write faults and its set-aside raises, so it is not."""
     rows = [{**r, "stage": "outbound"} for r in _rows(["p0", "p1", "h0"])]
     stub = _server_stub(backend, rows, {"p0", "p1"}, open_error=QueueTagError("t"))
-    audited: list[str] = []
+    steps: list[str] = []
+    mark_failed = stub.mark_failed
 
-    async def _fault_then_raise(row: Any, *_a: Any) -> Any:
-        if row["id"] == "p1":
-            raise TypeError("SYNTH")
-        audited.append("claim p0")
-        return queue_tag.QueueOpenFault("SYNTH")
+    async def _bug_then_fault(row_id: str, *_a: Any) -> bool:
+        raise TypeError("SYNTH") if row_id == "p0" else OSError("SYNTH")
 
     async def _set_aside(*_a: Any) -> None:
         raise TypeError("SYNTH")
 
-    async def _record_audit(action: str, *, detail: str, **_kw: Any) -> None:
-        audited.append(f"{action} {json.loads(detail)['queue_row']}")
+    async def _record_audit(_action: str, *, detail: str, **_kw: Any) -> None:
+        steps.append(f"audit {json.loads(detail)['queue_row']}")
 
-    stub._dead_letter_unopenable = _fault_then_raise
+    async def _mark_failed(row_id: str, *a: Any) -> Any:
+        steps.append(f"write {row_id}")
+        return await mark_failed(row_id, *a)
+
+    stub.dead_letter_now = _bug_then_fault
     stub._set_aside_claimed = _set_aside
     stub.record_audit = _record_audit
+    stub.mark_failed = _mark_failed
     assert [i.id for i in await _server_claim(backend, stub)] == ["h0"]
-    assert stub.marked == ["p0", "p1"]
-    assert audited == ["claim p0", f"{QUEUE_TAG_FAILED_ACTION} p1"]
+    assert steps == ["audit p0", "write p0", "audit p1"]
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
+@pytest.mark.parametrize(
+    "fault", [OSError, TypeError, asyncio.CancelledError], ids=lambda k: k.__name__
+)
+async def test_the_server_fallback_writes_nothing_until_its_audit_row_is_written(
+    backend: str, fault: type[BaseException]
+) -> None:
+    rows = [{**r, "stage": "outbound"} for r in _rows(["h0", "p0"])]
+    stub = _server_stub(backend, rows, {"p0"}, open_error=QueueTagError("t"))
+
+    async def _record_audit(*_a: Any, **_kw: Any) -> None:
+        raise fault("SYNTH")
+
+    stub.record_audit = _record_audit
+    if fault is asyncio.CancelledError:
+        with pytest.raises(asyncio.CancelledError):
+            await _server_claim(backend, stub)
+    else:
+        assert [i.id for i in await _server_claim(backend, stub)] == ["h0"]
+    assert stub.marked == []
 
 
 async def _audited_rows(store: MessageStore) -> list[str]:
@@ -1192,54 +1232,6 @@ async def _audited_rows(store: MessageStore) -> list[str]:
         details = [str(r["detail"]) for r in await cur.fetchall()]
     assert not any("SYNTH" in d or "MSH" in d for d in details), details
     return [str(json.loads(d)["queue_row"]) for d in details]
-
-
-async def test_sqlite_the_row_after_a_set_aside_row_is_still_reported(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """As on the servers, on a real store. The unordered claim fixes no order, so the two bad rows
-    differ by call order: the first one's write faults, its report runs and its set-aside raises;
-    the second one's write raises an engine error before any report. Each has one audit row and
-    one alert."""
-    store, dest, healthy, bad = await _two_row_store(tmp_path, "two-bad")
-    try:
-        also_bad = await store.enqueue_message(
-            channel_id="IB", raw="MSH|c", deliveries=[(dest, "C")], now=3.0
-        )
-        opener = store._outbox_item_from_row
-        calls: list[str] = []
-
-        async def _open(row: Any) -> Any:
-            if row["message_id"] in (bad, also_bad):
-                raise QueueTagError("t")
-            return await opener(row)
-
-        async def _fault_then_raise(row_id: str, *_a: Any, **_kw: Any) -> bool:
-            calls.append(row_id)
-            if len(calls) == 1:
-                raise OSError("SYNTH")
-            raise TypeError("SYNTH")
-
-        async def _set_aside(*_a: Any) -> None:
-            raise TypeError("SYNTH")
-
-        delivered: list[str] = []
-        store._cipher.set_tag_failure_hook(  # type: ignore[attr-defined]
-            lambda _table, reason: delivered.append(reason)
-        )
-        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
-        monkeypatch.setattr(store, "dead_letter_now", _fault_then_raise)
-        monkeypatch.setattr(store, "_set_aside_claimed", _set_aside)
-
-        items = await store.claim_ready(10, now=10.0, destination_name=dest)
-        assert [i.message_id for i in items] == [healthy]
-        assert len(calls) == 2
-        refs = [row_id[:12] for row_id in calls]
-        assert sorted(await _audited_rows(store)) == sorted(refs)
-        assert len(delivered) == 2, delivered
-        assert refs[0] in delivered[0] and refs[1] in delivered[1]
-    finally:
-        await store.close()
 
 
 async def test_sqlite_a_fallback_that_commits_then_hits_a_store_fault_is_audited_and_alerted(
@@ -1293,88 +1285,689 @@ async def test_sqlite_a_fallback_that_commits_then_hits_a_store_fault_is_audited
         await store.close()
 
 
+#: The error each step of one claim's handling raises in a case, before or after its real call.
+type _Faults = dict[str, tuple[str, type[BaseException]]]
+_BUG: Any = ("before", TypeError)
+_BUG_AFTER: Any = ("after", TypeError)
+_STORE: Any = ("before", OSError)
+_STORE_AFTER: Any = ("after", OSError)
+_CANCEL: Any = ("before", asyncio.CancelledError)
+_CANCEL_AFTER: Any = ("after", asyncio.CancelledError)
+
+
+#: Each case: the faults, what the claim raises, the bad row's status after it, and then its
+#: (audit rows, delivered alerts) after it and after the recovery.
+_STEP_CASES: list[
+    tuple[_Faults, type[BaseException] | None, str, tuple[int, int], tuple[int, int]]
+] = [
+    # The write hits a bug: report first, then the fallback write.
+    ({"write": _BUG}, None, "dead", (1, 1), (1, 1)),
+    ({"write": _BUG_AFTER}, None, "dead", (1, 1), (1, 1)),
+    ({"write": _BUG, "log": _BUG}, None, "dead", (1, 1), (1, 1)),
+    # No complete report, no fallback write: the row is recovered, as on origin/main, and then
+    # reported again. origin/main reports these rows only after the recovery. An audit write that
+    # commits and then raises may leave a second audit row.
+    ({"write": _BUG, "audit": _STORE}, None, "inflight", (0, 1), (1, 2)),
+    ({"write": _BUG, "audit": _STORE_AFTER}, None, "inflight", (1, 1), (2, 2)),
+    ({"write": _BUG, "alert": _BUG}, None, "inflight", (1, 0), (2, 1)),
+    ({"write": _BUG, "alert": _STORE}, None, "inflight", (1, 0), (2, 1)),
+    # A cancel never makes the fallback's own write leave a DEAD row without its report.
+    ({"write": _BUG, "audit": _CANCEL}, asyncio.CancelledError, "inflight", (0, 0), (1, 1)),
+    ({"write": _BUG, "fallback": _CANCEL}, asyncio.CancelledError, "inflight", (1, 1), (2, 2)),
+    (
+        {"write": _BUG, "fallback": _CANCEL_AFTER},
+        asyncio.CancelledError,
+        "dead",
+        (1, 1),
+        (1, 1),
+    ),
+    ({"write": _BUG, "fallback": _STORE_AFTER}, OSError, "dead", (1, 1), (1, 1)),
+    # The claim's first write landed before it raised, as it can on origin/main, so nothing claims
+    # the row again: a report that then fails or is cancelled is not made again.
+    ({"write": _BUG_AFTER, "audit": _STORE}, None, "dead", (0, 1), (0, 1)),
+    ({"write": _BUG_AFTER, "audit": _CANCEL}, asyncio.CancelledError, "dead", (0, 0), (0, 0)),
+    # Every later step: left as the claim left it, and nothing is repeated. A
+    # fallback write here would leave each of the first three DEAD with no audit row.
+    (
+        {"write": _STORE, "audit": _STORE, "set-aside": _BUG},
+        None,
+        "inflight",
+        (0, 1),
+        (1, 2),
+    ),
+    ({"write": _STORE, "audit": _STORE, "alert": _BUG}, None, "inflight", (0, 0), (1, 1)),
+    ({"write": _STORE, "log": _BUG}, None, "inflight", (1, 1), (2, 2)),
+    ({"write": _STORE_AFTER, "log": _BUG}, None, "dead", (1, 1), (1, 1)),
+    ({"write": _STORE, "set-aside": _BUG}, None, "inflight", (1, 1), (2, 2)),
+    ({"write": _STORE_AFTER, "set-aside": _BUG}, None, "dead", (1, 1), (1, 1)),
+    ({"write": _STORE, "alert": _BUG}, None, "inflight", (1, 0), (2, 1)),
+    ({"alert": _BUG}, None, "dead", (1, 0), (1, 0)),
+    ({"alert": _BUG, "fallback": _BUG}, None, "dead", (1, 0), (1, 0)),
+    ({"classify": _BUG}, None, "inflight", (0, 0), (1, 1)),
+    # The write landed and the log step raised: the report is still made, and an error in that
+    # report does not replace the log step's, so it decides whether the claim raises.
+    ({"log": _BUG}, None, "dead", (1, 1), (1, 1)),
+    ({"log": _BUG, "alert": _STORE}, None, "dead", (1, 0), (1, 0)),
+    ({"log": _STORE, "alert": _BUG}, OSError, "dead", (1, 0), (1, 0)),
+]
+
+
 @pytest.mark.parametrize(
-    ("case", "broken_alerts", "outcomes"),
-    [
-        # B: the write faults, the full report runs, and then the set-aside raises.
-        ("write-faults", 0, [queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME]),
-        ("write-commits-then-faults", 0, [queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME]),
-        # C: the write faults, and the report's alert raises after its audit row. Only the alert
-        # is tried again, so the DEAD row gets one if that second try works.
-        ("write-faults", 1, ["was dead-lettered"]),
-        ("write-faults", 2, []),
-        # H: the write lands, the report's alert raises, and then the fallback raises.
-        ("fallback-raises", 1, [queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME]),
-        ("fallback-raises", 2, []),
+    ("faults", "raises", "status", "reports", "recovered"),
+    _STEP_CASES,
+    ids=[
+        "+".join(f"{step}-{when}-{kind.__name__}" for step, (when, kind) in case[0].items())
+        for case in _STEP_CASES
     ],
-    ids=["B", "B-committed", "C-alert-recovers", "C", "H-alert-recovers", "H"],
 )
-async def test_sqlite_one_refusal_is_audited_once_and_alerted_at_most_once(
-    case: str,
-    broken_alerts: int,
-    outcomes: list[str],
+async def test_sqlite_each_step_fault_leaves_the_expected_row_and_reports(
+    faults: _Faults,
+    raises: type[BaseException] | None,
+    status: str,
+    reports: tuple[int, int],
+    recovered: tuple[int, int],
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Real audit rows and delivered alerts on a real store, where the claim's own report ran
-    before the fallback did. ``broken_alerts`` is how many alert steps raise an engine error. The
-    row is DEAD and the healthy row is returned in every case, and no text of an injected error,
-    and no body, reaches a log line, an audit row or an alert."""
-    store, dest, healthy, bad = await _two_row_store(tmp_path, "once")
+    """Real audit rows and delivered alerts on a real store, with a fault at one or more steps of
+    one claim. ``reports`` is the bad row's (audit rows, delivered alerts) after that claim, and
+    ``recovered`` is the same after ``reset_stale_inflight`` and a second claim with no fault, which
+    leaves the row DEAD in every case. The healthy row is returned unless an error outside the
+    settled set propagates. Every case that does not raise has an ERROR line naming the row, and no
+    text of an injected error, and no body, reaches a log line, an audit row or an alert."""
+    import messagefoundry.store.store as store_module
+
+    store, dest, healthy, bad = await _two_row_store(tmp_path, "steps")
     try:
         opener = store._outbox_item_from_row
-        dead_letter_now = store.dead_letter_now
+        armed = True
 
         async def _open(row: Any) -> Any:
             if row["message_id"] == bad:
                 raise QueueTagError("t")
             return await opener(row)
 
-        async def _store_fault(*_a: Any, **_kw: Any) -> Any:
-            raise OSError("SYNTH")
+        def _fault(step: str, when: str) -> None:
+            due = faults.get(step)
+            if armed and due is not None and due[0] == when:
+                raise due[1]("SYNTH")
 
-        async def _commit_then_fault(*a: Any, **kw: Any) -> Any:
-            await dead_letter_now(*a, **kw)
-            raise OSError("SYNTH")
+        def _sync(step: str, real: Any) -> Any:
+            def _wrapped(*a: Any, **kw: Any) -> Any:
+                _fault(step, "before")
+                return real(*a, **kw)
 
-        async def _type_error(*_a: Any, **_kw: Any) -> Any:
-            raise TypeError("SYNTH")
+            return _wrapped
 
-        alert = queue_tag.alert_queue_tag_failure
-        tried: list[str] = []
+        def _async(step: str, real: Any) -> Any:
+            async def _wrapped(*a: Any, **kw: Any) -> Any:
+                _fault(step, "before")
+                result = await real(*a, **kw)
+                _fault(step, "after")
+                return result
 
-        def _alert(*a: Any, outcome: str, **kw: Any) -> None:
-            tried.append(outcome)
-            if len(tried) <= broken_alerts:
-                raise TypeError("SYNTH")
-            alert(*a, outcome=outcome, **kw)
+            return _wrapped
 
         delivered: list[str] = []
         store._cipher.set_tag_failure_hook(  # type: ignore[attr-defined]
             lambda _table, reason: delivered.append(reason)
         )
+        classify = _sync("classify", queue_tag.is_transient_open_failure)
         monkeypatch.setattr(store, "_outbox_item_from_row", _open)
-        monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _alert)
-        if case == "fallback-raises":
-            monkeypatch.setattr(store, "mark_failed", _type_error)
-        else:
-            write = _store_fault if case == "write-faults" else _commit_then_fault
-            monkeypatch.setattr(store, "dead_letter_now", write)
-            if not broken_alerts:
-                monkeypatch.setattr(store, "_set_aside_claimed", _type_error)
+        monkeypatch.setattr(queue_tag, "is_transient_open_failure", classify)
+        monkeypatch.setattr(store_module, "is_transient_open_failure", classify)
+        for name, step in (("unopenable_log_text", "log"), ("alert_queue_tag_failure", "alert")):
+            monkeypatch.setattr(queue_tag, name, _sync(step, getattr(queue_tag, name)))
+        for name, step in (
+            ("dead_letter_now", "write"),
+            ("record_audit", "audit"),
+            ("reschedule_claimed", "set-aside"),
+            ("mark_failed", "fallback"),
+        ):
+            monkeypatch.setattr(store, name, _async(step, getattr(store, name)))
         caplog.set_level(logging.DEBUG, logger="messagefoundry")
 
-        items = await store.claim_ready(10, now=10.0, destination_name=dest)
-        assert [i.message_id for i in items] == [healthy]
-        rows = list(await store.outbox_for(bad))
-        assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
-        ref = str(rows[0]["id"])[:12]
-        assert await _audited_rows(store) == [ref]
-        assert len(delivered) == len(outcomes), delivered
-        for reason, outcome in zip(delivered, outcomes, strict=True):
+        if raises is None:
+            items = await store.claim_ready(10, now=10.0, destination_name=dest)
+            assert [i.message_id for i in items] == [healthy]
+        else:
+            with pytest.raises(raises):
+                await store.claim_ready(10, now=10.0, destination_name=dest)
+        [row] = list(await store.outbox_for(bad))
+        row_id, ref = str(row["id"]), str(row["id"])[:12]
+        assert str(row["status"]) == status
+        assert (len(await _audited_rows(store)), len(delivered)) == reports
+        if raises is None:
+            errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+            assert any(row_id in m for m in errors), errors
+        outcome = (
+            queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME if "write" in faults else "was dead-lettered"
+        )
+        for reason in delivered:
             assert outcome in reason and ref in reason
+
+        armed = False
+        await store.reset_stale_inflight()
+        await store.claim_ready(10, now=4e9, destination_name=dest)
+        [row] = list(await store.outbox_for(bad))
+        assert str(row["status"]) == OutboxStatus.DEAD.value
+        audited = await _audited_rows(store)
+        assert (len(audited), len(delivered)) == recovered
+        assert set(audited) <= {ref}
         logged = [r.getMessage() for r in caplog.records]
         assert not any("SYNTH" in m or "MSH" in m for m in [*logged, *delivered]), logged
     finally:
         await store.close()
+
+
+async def _two_bad_rows(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[MessageStore, str, str, list[str], list[str]]:
+    """A SQLite store with one healthy row and two that fail their tags. Returns the store, the
+    destination, the healthy message, the refused rows' ids in the order the claim opens them, and
+    the alerts the cipher's hook delivers. The unordered claim fixes no order, so a test targets
+    the refused rows by that order."""
+    store, dest, healthy, bad = await _two_row_store(tmp_path, "two-bad")
+    also_bad = await store.enqueue_message(
+        channel_id="IB", raw="MSH|c", deliveries=[(dest, "C")], now=3.0
+    )
+    opener = store._outbox_item_from_row
+    opened: list[str] = []
+    delivered: list[str] = []
+
+    async def _open(row: Any) -> Any:
+        if row["message_id"] not in (bad, also_bad):
+            return await opener(row)
+        if row["id"] not in opened:
+            opened.append(row["id"])
+        raise QueueTagError("t")
+
+    store._cipher.set_tag_failure_hook(  # type: ignore[attr-defined]
+        lambda _table, reason: delivered.append(reason)
+    )
+    monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+    return store, dest, healthy, opened, delivered
+
+
+async def _statuses(store: MessageStore) -> dict[str, str]:
+    async with store._read() as db:
+        cur = await db.execute("SELECT id, status FROM queue")
+        return {str(r["id"]): str(r["status"]) for r in await cur.fetchall()}
+
+
+async def test_sqlite_the_claim_decides_each_row_on_its_own(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As on the servers, on a real store: the first refused row's write hits an engine error, so
+    the fallback writes it. The second one's write faults and its set-aside raises, so it is
+    reported once and left ``inflight``."""
+    store, dest, healthy, opened, delivered = await _two_bad_rows(tmp_path, monkeypatch)
+    try:
+
+        async def _bug_then_fault(row_id: str, *_a: Any, **_kw: Any) -> bool:
+            raise TypeError("SYNTH") if row_id == opened[0] else OSError("SYNTH")
+
+        async def _set_aside(*_a: Any) -> None:
+            raise TypeError("SYNTH")
+
+        monkeypatch.setattr(store, "dead_letter_now", _bug_then_fault)
+        monkeypatch.setattr(store, "_set_aside_claimed", _set_aside)
+        items = await store.claim_ready(10, now=10.0, destination_name=dest)
+        assert [i.message_id for i in items] == [healthy]
+        statuses = await _statuses(store)
+        assert [statuses[r] for r in opened] == ["dead", "inflight"]
+        assert sorted(await _audited_rows(store)) == sorted(r[:12] for r in opened)
+        assert [opened[0][:12] in delivered[0], opened[1][:12] in delivered[1]] == [True, True]
+        assert len(delivered) == 2, delivered
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("first", ["write", "classify"])
+@pytest.mark.parametrize(
+    ("step", "fault", "raises"),
+    [
+        (None, None, False),
+        ("audit", OSError, False),
+        ("audit", TypeError, False),
+        ("audit", asyncio.CancelledError, True),
+        ("alert", TypeError, False),
+        ("alert", OSError, True),
+        ("write", TypeError, False),
+        ("log", TypeError, False),
+        ("log", OSError, True),
+    ],
+)
+async def test_sqlite_a_row_after_a_contained_error_is_reported_before_its_write(
+    first: str,
+    step: str | None,
+    fault: type[BaseException] | None,
+    raises: bool,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """origin/main raises at the first refused row's engine error, and leaves the second one
+    ``inflight`` and recoverable. This claim goes on, so it reports the second row before it writes
+    it. A fault in that report leaves the row ``inflight``, and after recovery both rows are DEAD
+    and audited."""
+    import messagefoundry.store.store as store_module
+
+    store, dest, healthy, opened, delivered = await _two_bad_rows(tmp_path, monkeypatch)
+    try:
+        armed = True
+        steps: list[str] = []
+
+        def _fault(name: str) -> None:
+            """Raise the case's fault, at its step of the second refused row."""
+            if armed and len(opened) == 2 and step == name:
+                assert fault is not None
+                raise fault("SYNTH")
+
+        def _sync(name: str, real: Any) -> Any:
+            def _wrapped(*a: Any, **kw: Any) -> Any:
+                if armed and len(opened) == 2:
+                    steps.append(name)
+                _fault(name)
+                if armed and name == first and len(opened) == 1:
+                    raise TypeError("SYNTH")
+                return real(*a, **kw)
+
+            return _wrapped
+
+        def _async(name: str, real: Any) -> Any:
+            async def _wrapped(*a: Any, **kw: Any) -> Any:
+                if armed and len(opened) == 2:
+                    steps.append(name)
+                _fault(name)
+                if armed and name == first and len(opened) == 1:
+                    raise TypeError("SYNTH")
+                return await real(*a, **kw)
+
+            return _wrapped
+
+        classify = _sync("classify", queue_tag.is_transient_open_failure)
+        monkeypatch.setattr(store_module, "is_transient_open_failure", classify)
+        for name, label in (("unopenable_log_text", "log"), ("alert_queue_tag_failure", "alert")):
+            monkeypatch.setattr(queue_tag, name, _sync(label, getattr(queue_tag, name)))
+        for name, label in (("dead_letter_now", "write"), ("record_audit", "audit")):
+            monkeypatch.setattr(store, name, _async(label, getattr(store, name)))
+        caplog.set_level(logging.WARNING)
+
+        if raises:
+            assert fault is not None
+            with pytest.raises(fault):
+                await store.claim_ready(10, now=10.0, destination_name=dest)
+        else:
+            items = await store.claim_ready(10, now=10.0, destination_name=dest)
+            assert [i.message_id for i in items] == [healthy]
+        later, ref = opened[1], opened[1][:12]
+        in_report = step in ("audit", "alert")
+        status = (await _statuses(store))[later]
+        assert status == ("inflight" if in_report else "dead")
+        assert ("write" in steps) is not in_report
+        audits = (await _audited_rows(store)).count(ref)
+        alerts = [d for d in delivered if ref in d]
+        assert audits == (0 if step == "audit" else 1)
+        cancelled = fault is asyncio.CancelledError
+        assert len(alerts) == (0 if step == "alert" or cancelled else 1)
+        assert all(queue_tag.UNOPENABLE_REPORTED_FIRST_OUTCOME in d for d in alerts)
+        if not in_report:
+            assert steps.index("audit") < steps.index("alert") < steps.index("write")
+        if step == "audit" and not cancelled:
+            assert any(
+                later in m and "no dead-letter write is tried" in m
+                for m in (r.getMessage() for r in caplog.records)
+            )
+
+        armed = False
+        await store.reset_stale_inflight()
+        await store.claim_ready(10, now=4e9, destination_name=dest)
+        statuses = await _statuses(store)
+        assert [statuses[r] for r in opened] == ["dead", "dead"]
+        assert set(await _audited_rows(store)) == {r[:12] for r in opened}
+        assert all(any(r[:12] in d for d in delivered) for r in opened)
+        assert not any("SYNTH" in r.getMessage() for r in caplog.records)
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
+@pytest.mark.parametrize(
+    ("fault", "raises"),
+    [(None, False), (OSError, False), (asyncio.CancelledError, True)],
+)
+async def test_the_server_claim_reports_a_row_after_a_contained_error_before_its_write(
+    backend: str, fault: type[BaseException] | None, raises: bool
+) -> None:
+    """As on SQLite: p0's write hits an engine error, so p1 is reported before its first write, and
+    is neither written nor set aside when that report's audit write raises or is cancelled."""
+    rows = [{**r, "stage": "outbound"} for r in _rows(["p0", "p1", "h0"])]
+    stub = _server_stub(backend, rows, {"p0", "p1"}, open_error=QueueTagError("t"))
+    steps: list[str] = []
+
+    async def _write(row_id: str, *_a: Any) -> bool:
+        steps.append(f"write {row_id}")
+        if row_id == "p0":
+            raise TypeError("SYNTH")
+        return True
+
+    async def _record_audit(_action: str, *, detail: str, **_kw: Any) -> None:
+        ref = json.loads(detail)["queue_row"]
+        steps.append(f"audit {ref}")
+        if ref == "p1" and fault is not None:
+            raise fault("SYNTH")
+
+    async def _set_aside(*_a: Any) -> None:
+        steps.append("set aside")
+
+    stub.dead_letter_now = _write
+    stub.record_audit = _record_audit
+    stub._set_aside_claimed = _set_aside
+    if raises:
+        with pytest.raises(asyncio.CancelledError):
+            await _server_claim(backend, stub)
+    else:
+        assert [i.id for i in await _server_claim(backend, stub)] == ["h0"]
+    assert stub.marked == ["p0"]
+    expected = ["write p0", "audit p0", "audit p1"]
+    assert steps == (expected if fault is not None else [*expected, "write p1"])
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres", "sqlserver"])
+@pytest.mark.parametrize(
+    ("write", "log_raises", "fallback"),
+    [
+        (TypeError, False, True),  # the fallback writes it, and does not report it again
+        (OSError, False, False),  # the claim's fault report is not owed
+        (OSError, True, False),  # nor is the one after the failed log line
+        (None, True, False),  # nor the one after a landed write's failed log line
+    ],
+    ids=["write-bug", "write-fault", "write-fault+log", "log"],
+)
+async def test_a_row_reported_before_its_write_is_not_reported_again(
+    backend: str,
+    write: type[Exception] | None,
+    log_raises: bool,
+    fallback: bool,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first refused row's write hits an engine error, so the second is reported before its
+    write. Whatever its write or its log line then raises, it has one report in this claim."""
+    audited: list[str] = []
+    alerted: list[str] = []
+    marked: list[str] = []
+    later = False
+
+    async def _write(row_id: str, *_a: Any, **_kw: Any) -> bool:
+        nonlocal later
+        if not written:
+            written.append(row_id)
+            raise TypeError("SYNTH")
+        later = True
+        if write is not None:
+            raise write("SYNTH")
+        return True
+
+    written: list[str] = []
+    log_text = queue_tag.unopenable_log_text
+    alert = queue_tag.alert_queue_tag_failure
+
+    def _log_text(exc: BaseException) -> str:
+        if later and log_raises:
+            raise TypeError("SYNTH")
+        return log_text(exc)
+
+    def _alert(cipher: object, row: Any, **kw: Any) -> None:
+        alerted.append(str(row["id"]))
+        alert(cipher, row, **kw)
+
+    async def _record_audit(_action: str, *, detail: str, **_kw: Any) -> None:
+        audited.append(json.loads(detail)["queue_row"])
+
+    async def _set_aside(*_a: Any) -> None:
+        return None
+
+    monkeypatch.setattr(queue_tag, "unopenable_log_text", _log_text)
+    monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _alert)
+    if backend == "sqlite":
+        store, dest, healthy, opened, _ = await _two_bad_rows(tmp_path, monkeypatch)
+        mark_failed = store.mark_failed
+
+        async def _mark_failed(row_id: str, *a: Any, **kw: Any) -> Any:
+            marked.append(row_id)
+            return await mark_failed(row_id, *a, **kw)
+
+        try:
+            monkeypatch.setattr(store, "dead_letter_now", _write)
+            monkeypatch.setattr(store, "record_audit", _record_audit)
+            monkeypatch.setattr(store, "_set_aside_claimed", _set_aside)
+            monkeypatch.setattr(store, "mark_failed", _mark_failed)
+            items = await store.claim_ready(10, now=10.0, destination_name=dest)
+            assert [i.message_id for i in items] == [healthy]
+        finally:
+            await store.close()
+        bad = opened
+    else:
+        rows = [{**r, "stage": "outbound"} for r in _rows(["p0", "p1", "h0"])]
+        stub = _server_stub(backend, rows, {"p0", "p1"}, open_error=QueueTagError("t"))
+        stub.dead_letter_now = _write
+        stub.record_audit = _record_audit
+        stub._set_aside_claimed = _set_aside
+        assert [i.id for i in await _server_claim(backend, stub)] == ["h0"]
+        bad, marked = ["p0", "p1"], stub.marked
+    assert audited == [row_id[:12] for row_id in bad]
+    assert alerted == bad
+    assert marked == (bad if fallback else bad[:1])
+
+
+@pytest.mark.parametrize(
+    ("contained", "kind", "status"),
+    [
+        (True, TypeError, "inflight"),
+        (True, ValueError, "inflight"),
+        (True, OSError, "pending"),  # a failed read, still set aside
+        (True, sqlite3.OperationalError, "pending"),  # as above
+        (True, sqlite3.DatabaseError, "inflight"),  # its base type is not one
+        (True, CipherError, "dead"),  # the cipher's verdict, still dead-lettered
+        (False, ValueError, "dead"),  # no earlier error, so dead-lettered as before
+    ],
+    ids=[
+        "TypeError",
+        "ValueError",
+        "OSError-set-aside",
+        "OperationalError-set-aside",
+        "DatabaseError",
+        "CipherError-dead",
+        "ValueError-no-earlier-error",
+    ],
+)
+async def test_sqlite_an_open_error_after_a_contained_error_leaves_the_row_inflight(
+    contained: bool,
+    kind: type[Exception],
+    status: str,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """SQLite dead-letters a row whose open raises any error it does not set aside. Before BACKLOG
+    #5723, a claim raised at an earlier row's engine error, so a later row stayed ``inflight``, and
+    one whose error was a one-off was delivered after recovery. It still is, unless its error is a
+    cipher verdict (``CipherError``): that row is dead-lettered, as in a claim with no earlier
+    error."""
+    store, dest, healthy, _ = await _two_row_store(tmp_path, "open-error")
+    try:
+        await store.enqueue_message(channel_id="IB", raw="MSH|c", deliveries=[(dest, "C")], now=3.0)
+        opener = store._outbox_item_from_row
+        write = store.dead_letter_now
+        opened: list[str] = []
+
+        async def _open(row: Any) -> Any:
+            row_id = str(row["id"])
+            if row["message_id"] == healthy or opened.count(row_id):
+                return await opener(row)
+            opened.append(row_id)
+            raise QueueTagError("t") if len(opened) == 1 else kind("SYNTH")
+
+        async def _write(row_id: str, *a: Any, **kw: Any) -> bool:
+            if contained and row_id == opened[0]:
+                raise TypeError("SYNTH")
+            return await write(row_id, *a, **kw)
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+        monkeypatch.setattr(store, "dead_letter_now", _write)
+        caplog.set_level(logging.ERROR)
+        items = await store.claim_ready(10, now=10.0, destination_name=dest)
+        assert [i.message_id for i in items] == [healthy]
+        first, later = opened
+        statuses = await _statuses(store)
+        assert [statuses[first], statuses[later]] == ["dead", status]
+        logged = [r.getMessage() for r in caplog.records]
+        named = [m for m in logged if later in m and kind.__name__ in m and "_open" in m]
+        assert len(named) == (status == "inflight"), logged
+        assert not any("SYNTH" in m for m in logged), logged
+
+        await store.reset_stale_inflight()
+        again = [i.id for i in await store.claim_ready(10, now=4e9, destination_name=dest)]
+        assert (later in again) is (status != "dead")
+    finally:
+        await store.close()
+
+
+async def _plain_refusals(
+    backend: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, Callable[[], Awaitable[list[Any]]], list[str]]:
+    """A claim of two rows whose opens raise a plain ``CipherError``, then a healthy row. Returns
+    the store or stub, the claim, and the refused rows' ids as the claim opens them."""
+    refused: list[str] = []
+    if backend != "sqlite":
+        rows = _rows(["p0", "p1", "h0"])
+        refused += ["p0", "p1"]
+        stub = _server_stub(backend, rows, {"p0", "p1"}, open_error=CipherError("SYNTH"))
+        return stub, lambda: _server_claim(backend, stub), refused
+    store, dest, healthy, _ = await _two_row_store(tmp_path, "plain")
+    await store.enqueue_message(channel_id="IB", raw="MSH|c", deliveries=[(dest, "C")], now=3.0)
+    opener = store._outbox_item_from_row
+
+    async def _open(row: Any) -> Any:
+        if row["message_id"] == healthy:
+            return await opener(row)
+        refused.append(str(row["id"]))
+        raise CipherError("SYNTH")
+
+    monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+    return store, lambda: store.claim_ready(10, now=10.0, destination_name=dest), refused
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres", "sqlserver"])
+@pytest.mark.parametrize("faulted", [None, 0, 1])
+@pytest.mark.parametrize("fault", [OSError, TypeError, asyncio.CancelledError])
+async def test_a_plain_refusal_is_audited_before_this_claim_newly_dead_letters_it(
+    backend: str,
+    faulted: int | None,
+    fault: type[BaseException],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The owner was told that each poison row is dead-lettered with an audit row. The first
+    refused row reaches the fallback write, and the second follows a contained error. Each is
+    audited before that write and is not written when its audit write raises. The audit row holds
+    only ids and the stage, and no alert is raised."""
+    store, claim, refused = await _plain_refusals(backend, tmp_path, monkeypatch)
+    steps: list[tuple[str, int]] = []
+    audits: list[dict[str, Any]] = []
+
+    def step(name: str, row_id: str) -> int:
+        n = [r[:12] for r in refused].index(row_id[:12])
+        steps.append((name, n))
+        return n
+
+    async def _write(row_id: str, *_a: Any, **_kw: Any) -> bool:
+        if step("write", row_id) == 0:
+            raise TypeError("SYNTH")
+        return True
+
+    async def _mark_failed(row_id: str, *_a: Any, **_kw: Any) -> Any:
+        step("fallback", row_id)
+        return SimpleNamespace(dead=1)
+
+    async def _record_audit(action: str, **kw: Any) -> None:
+        audits.append({"action": action, **kw})
+        if step("audit", json.loads(kw["detail"])["queue_row"]) == faulted:
+            raise fault("SYNTH")
+
+    async def _set_aside(*_a: Any) -> None:
+        steps.append(("set aside", -1))
+
+    def _alert(*_a: Any, **_kw: Any) -> None:
+        steps.append(("alert", -1))
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _alert)
+    try:
+        with monkeypatch.context() as patch:
+            for name, fake in (
+                ("dead_letter_now", _write),
+                ("mark_failed", _mark_failed),
+                ("record_audit", _record_audit),
+                ("_set_aside_claimed", _set_aside),
+            ):
+                patch.setattr(store, name, fake, raising=False)
+            if faulted is not None and fault is asyncio.CancelledError:
+                with pytest.raises(asyncio.CancelledError):
+                    await claim()
+            else:
+                assert len(await claim()) == 1
+    finally:
+        if backend == "sqlite":
+            await store.close()
+    first = [("write", 0), ("audit", 0)]
+    second = [("audit", 1)]
+    if faulted != 0:
+        first.append(("fallback", 0))
+    if faulted != 1:
+        second.append(("write", 1))
+    cancelled = faulted == 0 and fault is asyncio.CancelledError
+    assert steps == (first if cancelled else first + second)
+    assert audits == [
+        {
+            "action": QUEUE_UNOPENABLE_ACTION,
+            "actor": "system",
+            "channel_id": "IB",
+            "detail": json.dumps({"queue_row": row_id[:12], "stage": "outbound"}),
+        }
+        for row_id in refused[: 1 if cancelled else 2]
+    ]
+    assert not any("SYNTH" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "postgres", "sqlserver"])
+async def test_a_plain_refusal_main_already_dead_letters_gets_no_new_audit_row(
+    backend: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The normal path is unchanged: with no contained error, a plain refusal is dead-lettered
+    with no audit row."""
+    store, claim, refused = await _plain_refusals(backend, tmp_path, monkeypatch)
+    written: list[str] = []
+    audited: list[str] = []
+
+    async def _write(row_id: str, *_a: Any, **_kw: Any) -> bool:
+        written.append(row_id)
+        return True
+
+    async def _record_audit(action: str, **_kw: Any) -> None:
+        audited.append(action)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "dead_letter_now", _write)
+            patch.setattr(store, "record_audit", _record_audit)
+            assert len(await claim()) == 1
+    finally:
+        if backend == "sqlite":
+            await store.close()
+    assert written == refused and len(written) == 2
+    assert audited == []

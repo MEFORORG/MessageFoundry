@@ -499,15 +499,15 @@ class _UnmarkedPolicy:
         self._tag_failure_hook = hook
 
     def report_tag_failure(self, table: str, reason: str) -> None:
-        """Fire the tag-failure hook. Anything it raises is swallowed, so an alert never changes
-        what the caller already did with the row (BACKLOG #2593)."""
+        """Fire the tag-failure hook. Any ``Exception`` it raises is swallowed, so it never changes
+        what the caller does with the row, before or after this call (BACKLOG #2593)."""
         hook = self._tag_failure_hook
         if hook is None:
             return
         try:
             hook(table, reason)
         except Exception:  # noqa: BLE001 — an alert failure must never change the caller's outcome
-            _log.debug("cipher tag-failure hook raised; the dead-letter itself still stands")
+            _log.debug("tag-failure hook raised; it may not have alerted, and the caller goes on")
 
     def _init_unmarked_policy(self, allow_unmarked: bool) -> None:
         self._allow_unmarked = allow_unmarked

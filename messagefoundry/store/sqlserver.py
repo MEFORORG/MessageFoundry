@@ -193,6 +193,7 @@ from messagefoundry.store.queue_tag import (
     TRANSIENT_OPEN_BACKOFF_SECONDS,
     UNOPENABLE_NOT_WRITTEN_OUTCOME,
     UNOPENABLE_WRITE_FAILED_OUTCOME,
+    DeadLetterBug,
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
@@ -206,6 +207,8 @@ from messagefoundry.store.queue_tag import (
     queue_payload_aad,
     queue_row_aad,
     release_unreturned,
+    report_after_log_error,
+    report_before_dead_letter,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
@@ -11920,8 +11923,8 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised. A row whose open or its settling raises an engine error or
-        another ``CipherError`` is settled alone, as the base protocol says (BACKLOG #5723)."""
+        containment), not raised. An engine error or a ``CipherError`` that escapes a row's open
+        or that handling is contained to its row, as the base protocol says (BACKLOG #5723)."""
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
@@ -11969,14 +11972,13 @@ class SqlServerStore(ServerCipherWalk):
             for row in rows:
                 d = dict(zip(columns, row))  # noqa: B905
                 open_error = failed = None
-                reported = False
+                write_bug = DeadLetterBug(report_first=unsettled is not None)
                 try:
                     try:
                         payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
                     except CipherError as exc:
                         open_error = exc
-                        if await self._dead_letter_unopenable(d, stage, exc) is not None:
-                            reported = True  # any tag-failure report owed here has run
+                        if await self._dead_letter_unopenable(d, stage, exc, write_bug) is not None:
                             await self._set_aside_claimed([d], now)
                         continue
                     items.append(
@@ -11996,14 +11998,15 @@ class SqlServerStore(ServerCipherWalk):
                 if failed is not None:
                     # BACKLOG #5723: one row's failed handling must not throw away the rows already
                     # opened, nor leave the rest of the batch inflight. The SQLite twin is the same,
-                    # settled outside the handler too.
+                    # run outside the handler too.
                     await settle_unsettled_claim(
                         self,
                         self._cipher,
                         {**d, "stage": stage},
                         failed,
                         open_error=open_error,
-                        reported=reported,
+                        write_bug=write_bug.hit,
+                        reported=write_bug.reported,
                         dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry(), now),
                     )
                     if unsettled is None:
@@ -12036,7 +12039,11 @@ class SqlServerStore(ServerCipherWalk):
         return open_queue_cell(self._cipher, {**d, "stage": stage, "body_ref": None})
 
     async def _dead_letter_unopenable(
-        self, d: dict[str, Any], stage: str, exc: CipherError
+        self,
+        d: dict[str, Any],
+        stage: str,
+        exc: CipherError,
+        write_bug: DeadLetterBug | None = None,
     ) -> QueueOpenFault | None:
         """Dead-letter a claimed row whose payload could not be opened. A row that failed its queue
         tag is also audited and alerted (BACKLOG #2593), a corrupt cell included, whose audit row
@@ -12045,24 +12052,44 @@ class SqlServerStore(ServerCipherWalk):
         A key service that gave no verdict (:func:`is_transient_open_failure`) says nothing about
         the row, so it is returned instead, with nothing written (BACKLOG #5735), and so is the
         error of a dead-letter write that fails, after a tag failure is still reported. An error in
-        the engine's own code (:data:`PROGRAMMING_ERRORS`) propagates. The SQLite twin says what
-        the caller does with it."""
+        the engine's own code (:data:`PROGRAMMING_ERRORS`) propagates, and one the dead-letter
+        write itself raised first sets ``write_bug``. The SQLite twin says what the caller does
+        with it, and what ``write_bug`` changes when it asks for the report first."""
         if is_transient_open_failure(exc):
             return queue_open_fault(exc)
         row = {**d, "stage": stage}
+        owed = True
+        if write_bug is not None and write_bug.report_first:
+            # An earlier row's error was contained, so this row is reported first (#5723).
+            if not await report_before_dead_letter(self, self._cipher, row, exc):
+                return None  # left inflight, to be recovered
+            write_bug.reported = True
+            owed = False
         try:
             wrote = await self.dead_letter_now(d["id"], f"undecryptable payload: {exc}")
         except PROGRAMMING_ERRORS:
+            if write_bug is not None:
+                write_bug.hit = True
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            log_unopenable_write_failed(log, d["id"], exc, failed)
-            if isinstance(exc, QueueTagError):
+            try:
+                log_unopenable_write_failed(log, d["id"], exc, failed)
+            except Exception:  # the row may be DEAD, so its report is not skipped
+                if owed:
+                    await report_after_log_error(self, self._cipher, row, exc, wrote=None)
+                raise
+            if owed and isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
                     self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
                 )
             return queue_open_fault(failed)
-        log_unopenable(log, d["id"], exc, wrote=wrote)
-        if isinstance(exc, QueueTagError):
+        try:
+            log_unopenable(log, d["id"], exc, wrote=wrote)
+        except Exception:  # nothing re-claims a DEAD row, so its report is not skipped
+            if owed:
+                await report_after_log_error(self, self._cipher, row, exc, wrote=wrote)
+            raise
+        if owed and isinstance(exc, QueueTagError):
             # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
             # written either way and its detail holds no outcome; only the WARNING and the alert
             # say what this call's write did.

@@ -127,7 +127,9 @@ rate-limited (BACKLOG #5884). Every value the audit detail's `cause` takes, and 
 defined once, in `QUEUE_TAG_CAUSES` in `store/queue_tag.py`. **A known gap:** at least a queue
 payload whose marker such a cipher cannot read, including a damaged v4 salt and a prior key not
 supplied, is dead-lettered with the cipher's own error. It gets no `integrity.queue_tag_failed`
-audit row and no alert. A failure on which Transit gave no verdict about the row is
+audit row and no alert. `claim_ready` can write a `store.queue_payload_unopenable` audit row for
+such a row, with no new alert, before some dead-letter writes; `audit_unopenable_row` in
+`store/queue_tag.py` says which (BACKLOG #5723). A failure on which Transit gave no verdict about the row is
 no tag failure, and the claim does not dead-letter the row (BACKLOG #5765, #5735). Which failures
 are verdicts is stated once, in `_key_service_gave_no_verdict` in `store/queue_tag.py`. Only a row the pooled dispatcher claims through `claim_fifo_heads` takes the ADR 0070
 infra-fault path, so a fault that lasts there stops the lane with a `connection_stopped` alert

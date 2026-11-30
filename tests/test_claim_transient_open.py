@@ -820,14 +820,15 @@ async def test_the_unopenable_warning_follows_the_write(
 
 def test_the_unwritten_outcomes_never_say_dead_lettered() -> None:
     """Lane B review F4: the wiring runner promises that a search for ``dead-lettered`` finds only
-    rows written. The two outcomes a queue-tag report carries when this call did not write the row,
-    or its write raised, keep that promise; the default, used only when the row was written, is the
-    control."""
+    rows written. The outcomes a queue-tag report carries when this call did not write the row, its
+    write raised, or the report comes before the write keep that promise; the default, used only
+    when the row was written, is the control."""
     from messagefoundry.store import queue_tag  # noqa: PLC0415
 
     for outcome in (
         queue_tag.UNOPENABLE_NOT_WRITTEN_OUTCOME,
         queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME,
+        queue_tag.UNOPENABLE_REPORTED_FIRST_OUTCOME,
     ):
         assert "dead-lettered" not in outcome, outcome
     default = inspect.signature(queue_tag.report_queue_tag_failure).parameters["outcome"].default

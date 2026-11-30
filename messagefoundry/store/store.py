@@ -194,6 +194,7 @@ from messagefoundry.store.queue_tag import (
     TRANSIENT_OPEN_BACKOFF_SECONDS,
     UNOPENABLE_NOT_WRITTEN_OUTCOME,
     UNOPENABLE_WRITE_FAILED_OUTCOME,
+    DeadLetterBug,
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
@@ -207,6 +208,8 @@ from messagefoundry.store.queue_tag import (
     queue_payload_aad,
     queue_row_aad,
     release_unreturned,
+    report_after_log_error,
+    report_before_dead_letter,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
@@ -16114,8 +16117,9 @@ class MessageStore:
         ``channel_id`` / ``destination_name`` scope the claim so a per-lane worker only takes its own
         rows; omitting both claims across all lanes at the stage (tests / single-dispatcher). This is
         the UNORDERED claim — it skips a backing-off row to drain others; :meth:`claim_next_fifo` is
-        the strict-order variant. A row whose open or its settling raises an engine error or a
-        ``CipherError`` is settled alone, as the base protocol says (BACKLOG #5723)."""
+        the strict-order variant. An engine error or a ``CipherError`` that escapes the handling
+        of a row's failed open is contained to its row, as the base protocol says (BACKLOG
+        #5723)."""
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         params: list[object] = [stage, OutboxStatus.PENDING.value, now]
@@ -16155,24 +16159,31 @@ class MessageStore:
         try:
             for row in rows:
                 open_error = failed = None
-                reported = False
+                write_bug = DeadLetterBug(report_first=unsettled is not None)
                 try:
                     try:
                         items.append(await self._outbox_item_from_row(row))
                     except Exception as exc:
-                        open_error = exc
-                        # STANDALONE: this runs post-claim-commit; force an immediate inline commit
-                        # so it never tries to join a group batch (Hazard A — a claim's dead-letter
-                        # must not group).
-                        if await self._dead_letter_unopenable(row, exc) is not None:
-                            reported = True  # any tag-failure report owed here has run
-                            await self._set_aside_claimed([row], now)
+                        if unsettled is not None and not isinstance(
+                            exc, (CipherError, sqlite3.OperationalError, OSError)
+                        ):
+                            # Before BACKLOG #5723 the claim had raised at an earlier row, so this
+                            # one stayed inflight. Its error is not the cipher's verdict on it, so
+                            # it still does: settle_unsettled_claim only logs it.
+                            failed = exc
+                        else:
+                            open_error = exc
+                            # STANDALONE: this runs post-claim-commit; force an immediate inline
+                            # commit so it never tries to join a group batch (Hazard A — a claim's
+                            # dead-letter must not group).
+                            if await self._dead_letter_unopenable(row, exc, write_bug) is not None:
+                                await self._set_aside_claimed([row], now)
                 except CLAIM_ROW_SETTLED_ERRORS as caught:
                     failed = caught
                 if failed is not None:
                     # BACKLOG #5723: one row's failed handling must not throw away the rows already
-                    # opened, nor leave the rest of the batch inflight. Standalone too (Hazard A).
-                    # Settled outside the handler, so an error the settling raises does not carry
+                    # opened, nor leave the rest of the batch inflight. Its write is standalone too
+                    # (Hazard A). Run outside the handler, so an error raised here does not carry
                     # this one on its __context__.
                     await settle_unsettled_claim(
                         self,
@@ -16180,7 +16191,8 @@ class MessageStore:
                         row,
                         failed,
                         open_error=open_error,
-                        reported=reported,
+                        write_bug=write_bug.hit,
+                        reported=write_bug.reported,
                         dead_letter=lambda rid, err: self.mark_failed(
                             rid, err, no_retry(), now, _standalone=True
                         ),
@@ -16249,7 +16261,7 @@ class MessageStore:
         return await self._adecrypt(br["body"], aad=cell_aad("shared_body", "body", opened))
 
     async def _dead_letter_unopenable(
-        self, row: aiosqlite.Row, exc: Exception
+        self, row: aiosqlite.Row, exc: Exception, write_bug: DeadLetterBug | None = None
     ) -> QueueOpenFault | None:
         """Dead-letter a claimed row whose payload could not be opened, standalone (Hazard A: this
         runs after the claim committed, so it must never join a group batch). A row that failed its
@@ -16261,26 +16273,52 @@ class MessageStore:
         (BACKLOG #5735): a key service that gave no verdict (:func:`is_transient_open_failure`) or
         a failed read of the store. So is the error of a dead-letter write that fails, after a tag
         failure is still reported; an error in the engine's own code (:data:`PROGRAMMING_ERRORS`)
-        propagates. The caller keeps the row from being delivered past: ``claim_fifo_heads`` hands
-        it to the dispatcher's T17 path, and the other claims set it aside
-        (:meth:`_set_aside_claimed`)."""
+        propagates, and one the dead-letter write itself raised first sets ``write_bug``, which only
+        ``claim_ready`` passes (BACKLOG #5723). The caller keeps a row whose fault is returned from
+        being delivered past: ``claim_fifo_heads`` hands it to the dispatcher's T17 path, and the
+        other claims set it aside (:meth:`_set_aside_claimed`).
+
+        When ``write_bug`` asks for the report first, the refusal is reported before the
+        dead-letter write (:func:`report_before_dead_letter`): a tag failure with its audit row and
+        alert, any other with an audit row. If that report's audit write raises, the dead-letter write
+        is not tried and ``None`` is returned, so ``claim_ready`` does not set the row aside: it
+        stays ``inflight`` until it is recovered."""
         if is_transient_open_failure(exc) or isinstance(exc, (sqlite3.OperationalError, OSError)):
             return queue_open_fault(exc)
+        owed = True
+        if write_bug is not None and write_bug.report_first:
+            # An earlier row's error was contained, so this row is reported first (#5723).
+            if not await report_before_dead_letter(self, self._cipher, row, exc):
+                return None  # left inflight, to be recovered
+            write_bug.reported = True
+            owed = False
         try:
             wrote = await self.dead_letter_now(
                 row["id"], f"undecryptable payload: {exc}", _standalone=True
             )
         except PROGRAMMING_ERRORS:
+            if write_bug is not None:
+                write_bug.hit = True
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            log_unopenable_write_failed(log, row["id"], exc, failed)
-            if isinstance(exc, QueueTagError):
+            try:
+                log_unopenable_write_failed(log, row["id"], exc, failed)
+            except Exception:  # the row may be DEAD, so its report is not skipped
+                if owed:
+                    await report_after_log_error(self, self._cipher, row, exc, wrote=None)
+                raise
+            if owed and isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
                     self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
                 )
             return queue_open_fault(failed)
-        log_unopenable(log, row["id"], exc, wrote=wrote)
-        if isinstance(exc, QueueTagError):
+        try:
+            log_unopenable(log, row["id"], exc, wrote=wrote)
+        except Exception:  # nothing re-claims a DEAD row, so its report is not skipped
+            if owed:
+                await report_after_log_error(self, self._cipher, row, exc, wrote=wrote)
+            raise
+        if owed and isinstance(exc, QueueTagError):
             # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
             # written either way and its detail holds no outcome; only the WARNING and the alert
             # say what this call's write did.
@@ -16466,11 +16504,10 @@ class MessageStore:
         stalls the lane and never reorders the surviving tail), as :meth:`claim_ready` does. A row
         that could not be opened for a reason that is not the row (BACKLOG #5735) ends the list
         instead, and it and every later claimed row are set aside (:meth:`_set_aside_claimed`).
-        Unlike :meth:`claim_ready`, which settles such a row alone when the error is an engine
-        error or a ``CipherError``, and raises it only when no row of its batch opened (BACKLOG
-        #5723), an error raised by that dead-letter or set-aside
-        handling propagates out of this claim. When it raises, the claimed rows it had not settled
-        are left ``inflight`` until :meth:`reset_stale_inflight`, and since this claim selects only
+        An error raised by that dead-letter or set-aside handling propagates out of this claim.
+        :meth:`claim_ready` instead contains an engine error or a ``CipherError`` there to its row,
+        and raises it only when no row of its batch opened (BACKLOG #5723). When this claim raises,
+        the claimed rows it had not settled are left ``inflight`` until :meth:`reset_stale_inflight`, and since this claim selects only
         ``pending`` rows, the next claim on the lane takes the rows after them, so the FIFO lane
         delivers past them out of order.
         """
@@ -16518,7 +16555,7 @@ class MessageStore:
         # must not blow up the whole claim — dead-letter the bad row STANDALONE and deliver the rest
         # (the surviving tail keeps its order, as in claim_ready and the single claim's H-1 path).
         # A row that is not refused for its own content stops the list and is set aside (#5735). An
-        # error in that handling propagates here; claim_ready settles that row alone (#5723).
+        # error in that handling propagates here; claim_ready contains some to the row (#5723).
         items: list[OutboxItem] = []
         ordered = list(claimed_rows)
         for i, row in enumerate(ordered):
