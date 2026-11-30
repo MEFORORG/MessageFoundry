@@ -46,6 +46,7 @@ from typing import overload
 
 from messagefoundry.controlchars import scrub_control_chars
 from messagefoundry.logging_setup import (
+    _SHIPPED_READING_MAX_PASSES,
     AUDIT_LOGGER_NAME,
     _credential_passes,
     _log_finished_audit_line,
@@ -235,6 +236,9 @@ _HIDDEN_ORDER = ("actor", "detail", "channel_id", "client", "action")
 _ACTION_SHAPE = re.compile(r"[A-Za-z][A-Za-z_.]{0,127}")
 #: Whether this process has logged a fault while finishing a tee line; see :func:`emit_audit_tee`.
 _FINISH_FAULT_LOGGED = False
+#: Whether this process has logged a field hidden to hold a line to its ceiling; see
+#: :func:`_finished_line`.
+_CEILING_HID_LOGGED = False
 
 
 def _read(text: str, stand_in: str) -> str:
@@ -526,16 +530,21 @@ def _shipped_field(value: str | None) -> str | None:
     return _FIELD_REDACTED if len(value) > _FIELD_CAP else _settled_field(value)
 
 
-def _shipped_detail(tee_detail: str | None, note: str, hidden: Callable[[], str]) -> str | None:
+def _shipped_detail(
+    tee_detail: str | None, note: str, old_detail: str, hidden: Callable[[], str]
+) -> str | None:
     """``detail`` as the tee ships it, before :func:`_held_to_ceiling` reads it, read as one opaque
-    string: never parsed. ``""`` ships as ``""`` and ``None`` as ``None`` (S01-91), since the audit
+    string: never decoded or re-encoded. ``""`` ships as ``""`` and ``None`` as ``None`` (S01-91), since the audit
     chain's MAC tells the two apart. Otherwise the head
     :func:`~messagefoundry.redaction.safe_text_bound` gives, bounded as
     :func:`~messagefoundry.redaction.safe_text` bounds it, knowing ``note``, the bound note,
     follows, with each PRIVATE KEY block's body masked first where the masked reading differs only
     at the mask, as the handlers' PHI pass masks it
     (:func:`~messagefoundry.secretscrub.mask_private_key_blocks_then`), since that pass rewrites a
-    block's markers and no pass after it could find the block; then :func:`_settled_field`'s, hidden whole as ``hidden`` returns."""
+    block's markers and no pass after it could find the block; then :func:`_settled_field`'s,
+    hidden whole as ``hidden`` returns. Where ``old_detail``, the detail the pre-#5649 line
+    carried, parses as JSON and the result does not, as where a credential pass took a quote inside
+    it, it ships as ``hidden`` returns too."""
     if tee_detail is None:
         return None
     if not tee_detail:
@@ -544,7 +553,10 @@ def _shipped_detail(tee_detail: str | None, note: str, hidden: Callable[[], str]
     bounded = mask_private_key_blocks_then(
         head, lambda text: safe_text(text, follows=note), _credential_passes
     )
-    return _settled_field(bounded + note, hidden)
+    settled = _settled_field(bounded + note, hidden)
+    if _parses(old_detail) and not _parses(settled):
+        return hidden()
+    return settled
 
 
 def _shown(fields: dict[str, str | None]) -> tuple[Counter[str], Counter[str]]:
@@ -572,11 +584,16 @@ def _held_to_ceiling(
     ``record`` with each text field empty. A frame word the ceiling lost, such as an anchor a span
     took with it, is not counted as one a field may show.
 
+    The ceiling is read on each sink until a further pass changes it no more, up to
+    :data:`~messagefoundry.logging_setup._SHIPPED_READING_MAX_PASSES` passes, so a logger with more
+    handlers than ``configure_logging`` installs is covered as far as that.
+
     Where the fields together show more, each field that alone shows more ships hidden whole, as
-    :data:`_FIELD_REDACTED`, or ``detail`` as ``hidden_detail`` returns; where they still do, the
-    other fields are hidden one at a time in :data:`_HIDDEN_ORDER`, the ones a client chooses
-    first and the engine's ``action`` last, until they fit; and where even that shows more, every
-    field ships as :data:`_FIELD_REDACTED`.
+    :data:`_FIELD_REDACTED`, or ``detail`` as ``hidden_detail`` returns; where they still do, each
+    field that holds a word still shown too often is hidden in :data:`_HIDDEN_ORDER`, the ones a
+    client chooses first, then a hidden ``detail`` without its bound note, then the engine's
+    ``action``, until they fit; and where even that shows more, every field ships as
+    :data:`_FIELD_REDACTED`.
     ``None`` stays ``None``. Words are runs of letters and digits, so punctuation the ceiling hid
     can still show."""
     frame = _line_words(
@@ -587,36 +604,44 @@ def _held_to_ceiling(
     )
     allowed = [
         tuple(reading - base for reading, base in zip(_line_words(r), frame, strict=True))
-        for r in sink_readings(ceiling)
+        for r in sink_readings(ceiling, sinks=_SHIPPED_READING_MAX_PASSES)
     ]
 
     @cache
     def words_of(value: str) -> tuple[Counter[str], Counter[str]]:
         return _shown({"": value})
 
-    def fits(candidate: dict[str, str | None]) -> bool:
+    def excess(candidate: dict[str, str | None]) -> set[str]:
+        """The words ``candidate`` shows more often than some sink's ceiling allows."""
         shown: tuple[Counter[str], Counter[str]] = (Counter(), Counter())
         for value in candidate.values():
             if value is not None:
                 for total, words in zip(shown, words_of(value), strict=True):
                     total.update(words)
-        return all(
-            words <= limit for bar in allowed for words, limit in zip(shown, bar, strict=True)
-        )
+        return {
+            word
+            for bar in allowed
+            for words, limit in zip(shown, bar, strict=True)
+            for word in words - limit
+        }
 
-    if fits(fields):
+    if not excess(fields):
         return fields
 
     def hidden(k: str) -> str:
         return hidden_detail() if k == "detail" else _FIELD_REDACTED
 
-    candidate = {k: v if v is None or fits({k: v}) else hidden(k) for k, v in fields.items()}
-    for k in _HIDDEN_ORDER:
-        if fits(candidate):
+    candidate = {k: v if v is None or not excess({k: v}) else hidden(k) for k, v in fields.items()}
+    steps = [(k, hidden(k)) for k in _HIDDEN_ORDER if k != "action"]
+    steps += [("detail", _FIELD_REDACTED), ("action", _FIELD_REDACTED)]
+    for k, form in steps:
+        over = excess(candidate)
+        if not over:
             return candidate
-        if candidate.get(k) is not None:
-            candidate[k] = hidden(k)
-    return candidate if fits(candidate) else _hidden_whole(fields)
+        value = candidate.get(k)
+        if value is not None and value != form and over & set().union(*words_of(value)):
+            candidate[k] = form
+    return candidate if not excess(candidate) else _hidden_whole(fields)
 
 
 def _finished_line(
@@ -638,8 +663,19 @@ def _finished_line(
     ceiling = _line_before_5649(record, texts, tee_detail, note, old_detail, hidden_detail)
 
     fields = {k: _shipped_field(v) for k, v in texts.items()}
-    fields["detail"] = _shipped_detail(tee_detail, note, hidden_detail)
+    fields["detail"] = _shipped_detail(tee_detail, note, old_detail, hidden_detail)
     held = _held_to_ceiling(record, fields, ceiling, hidden_detail)
+    if held != fields:
+        # Once per process and never naming the row or the field, as the tee's failure log does
+        # (#1131): an operator learns that some records ship with attribution hidden.
+        global _CEILING_HID_LOGGED
+        if not _CEILING_HID_LOGGED:
+            _CEILING_HID_LOGGED = True
+            log.warning(
+                "an off-box audit record shipped with a field hidden, to show no word the line "
+                "before BACKLOG #5649 hid; the audit_log row keeps it, and further such records "
+                "in this process are not logged"
+            )
     return json.dumps({**record, **held}, ensure_ascii=False)
 
 
@@ -759,8 +795,8 @@ def emit_audit_tee(
     once, with plain ``json.dumps``, and logged through
     :func:`~messagefoundry.logging_setup._log_finished_audit_line`, which escapes the log alphabet
     in escapes valid inside a JSON string and which the handlers' message rewrites skip. So every
-    sink receives the same line, and it parses. ``detail`` is one opaque string: never parsed or
-    re-encoded. :func:`_shipped_field` and :func:`_shipped_detail` say how each field is read,
+    sink receives the same line, and it parses. The shipped ``detail`` is one opaque string, never
+    decoded or re-encoded; the ceiling below still parses it, as the pre-#5649 code did. :func:`_shipped_field` and :func:`_shipped_detail` say how each field is read,
     with its fixed cap: :data:`_FIELD_CAP` for the four short fields, and ``safe_text``'s bound for
     ``detail``, whose PRIVATE KEY block bodies are masked before the PHI pass rewrites the markers.
 
@@ -782,6 +818,12 @@ def emit_audit_tee(
       ship that way, at least with more than :data:`_READING_CONTROLS_MAX` controls, more than
       :data:`_FIELD_CAP` characters, or text the ceiling hid. A name that takes a quote on
       the pre-#5649 line can also hide the fields after it there, and those then ship as ``[redacted]``.
+    * The frame, ``event``, ``ts`` and the anchors, is not held to the ceiling, so it ships where
+      the pre-#5649 line lost it to a span. That is the fix, and it widens the keyless guess-testing
+      residual above to records whose ``row_hash`` that line lost, at least for the fields that
+      then ship as ``[redacted]``.
+    * The ceiling is read through a fixed number of handler passes, at most
+      :data:`~messagefoundry.logging_setup._SHIPPED_READING_MAX_PASSES`.
     * The skip of the handlers' rewrites is not a security boundary;
       :func:`~messagefoundry.logging_setup._log_finished_audit_line` says what can still reach it.
 
@@ -830,19 +872,19 @@ def emit_audit_tee(
         "detail": old_detail if tee_detail else None,
     }
     try:
-        line = _finished_line(record, texts, tee_detail, note, old_detail)
-    except Exception as exc:  # noqa: BLE001 - fail closed; the record must still ship
-        global _FINISH_FAULT_LOGGED
-        line = json.dumps(_fault_record(record, tee_detail), ensure_ascii=False)
-        if not _FINISH_FAULT_LOGGED:
-            _FINISH_FAULT_LOGGED = True
-            log.warning(
-                "the audit tee could not finish a line (%s); the record ships with its anchors "
-                "and action and every other text field hidden, and further such faults in this "
-                "process are not logged",
-                type(exc).__name__,
-            )
-    try:
+        try:
+            line = _finished_line(record, texts, tee_detail, note, old_detail)
+        except Exception as exc:  # noqa: BLE001 - fail closed; the record must still ship
+            global _FINISH_FAULT_LOGGED
+            line = json.dumps(_fault_record(record, tee_detail), ensure_ascii=False)
+            if not _FINISH_FAULT_LOGGED:
+                _FINISH_FAULT_LOGGED = True
+                log.warning(
+                    "the audit tee could not finish a line (%s); the record ships with its "
+                    "anchors and action and every other text field hidden, and further such "
+                    "faults in this process are not logged",
+                    type(exc).__name__,
+                )
         # Inside the guard: a sink that cannot be built must not fail the caller's audit write either.
         ensure_logger_sink(audit_logger)
         _log_finished_audit_line(audit_logger, line)

@@ -2117,3 +2117,83 @@ def test_a_word_two_fields_share_hides_the_typed_name_not_the_attribution(monkey
         parsed = json.loads(line)
         assert parsed["actor"] == "[redacted]", line
         assert (parsed["action"], parsed["client"]) == ("auth.login_failed", "198.51.100.4"), line
+
+
+def test_the_field_cap_and_the_control_cap_are_held_at_their_bounds(monkeypatch) -> None:
+    """A short field at the cap is read; one past it ships hidden. A field with the most controls
+    the readings take is read; one more ships hidden. Synthetic values."""
+    at_cap, past_cap = "a" * audit_tee._FIELD_CAP, "a" * (audit_tee._FIELD_CAP + 1)
+    controls = audit_tee._READING_CONTROLS_MAX
+    read = "x" + "\x01x" * controls
+    unread = "x" + "\x01x" * (controls + 1)
+    lines = _raw_tee_lines(
+        [{"actor": at_cap}, {"actor": past_cap}, {"actor": read}, {"actor": unread}],
+        monkeypatch,
+        scrub=True,
+    )
+    actors = [json.loads(line)["actor"] for line in lines]
+    assert actors == [at_cap, "[redacted]", read, "[redacted]"]
+
+
+def test_a_fault_hides_an_action_that_is_not_engine_shaped(monkeypatch) -> None:
+    """On a fault the action ships only where it has the shape of an engine action name, and an
+    empty detail ships as the normal path ships it. Synthetic values."""
+
+    def boom(*_a: object, **_k: object) -> str:
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(audit_tee, "_finished_line", boom)
+    monkeypatch.setattr(audit_tee, "_FINISH_FAULT_LOGGED", True)
+    lines = _raw_tee_lines(
+        [{"action": "auth.login_failed"}, {"action": "DOE JANE 1980"}, {"detail": ""}],
+        monkeypatch,
+        scrub=True,
+    )
+    parsed = [json.loads(line) for line in lines]
+    assert [p["action"] for p in parsed] == ["auth.login_failed", "[redacted]", "auth.login_failed"]
+    assert parsed[2]["detail"] == ""
+
+
+def test_a_fault_in_the_fault_path_never_raises_into_the_write(monkeypatch) -> None:
+    """Code review round-3e9a51c7: the fault fallback sat outside the best-effort guard."""
+
+    def boom(*_a: object, **_k: object) -> dict:
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(audit_tee, "_finished_line", boom)
+    monkeypatch.setattr(audit_tee, "_fault_record", boom)
+    monkeypatch.setattr(audit_tee, "_TEE_FAILURE_LOGGED", True)
+    assert _raw_tee_lines([{"actor": "alice"}], monkeypatch, scrub=True) == []
+
+
+def test_sink_readings_stop_early_only_where_a_pass_changes_nothing() -> None:
+    """The early stop gives what every pass would, since the filters keep no state."""
+    from messagefoundry.logging_setup import _shipped_filters, sink_readings
+
+    for text in ("alice", '{"actor": "x%7Cy%7Cz\x7f"}', '{"a": "password=", "b": "c"}'):
+        filters = _shipped_filters()
+        record = logging.LogRecord("t", logging.WARNING, __file__, 0, "%s", (text,), None)
+        full = []
+        for _ in range(5):
+            for log_filter in filters:
+                log_filter.filter(record)
+            full.append(record.getMessage())
+        assert sink_readings(text, sinks=5) == full, text
+
+
+def test_a_json_detail_the_passes_would_break_ships_hidden_whole(monkeypatch) -> None:
+    """Code review round-3e9a51c7: a credential pass took a quote inside a JSON detail, which then
+    shipped unparseable with a key gone. It keeps the parse floor. Synthetic values."""
+    detail = json.dumps({"user": "password=", "n": 1})
+    (line,) = _raw_tee_lines([{"detail": detail}], monkeypatch, scrub=True)
+    shipped = json.loads(line)["detail"]
+    assert json.loads(shipped) == "[redacted]", shipped
+
+
+def test_a_long_detail_after_a_segment_shaped_name_keeps_the_action(monkeypatch) -> None:
+    """Code review round-3e9a51c7: a hidden detail's bound note could never fit a ceiling that had
+    lost it, so every field was hidden, the action included. Synthetic values."""
+    (line,) = _raw_tee_lines(
+        [{"actor": "PID|1||X", "detail": "word " * 14000}], monkeypatch, scrub=True
+    )
+    assert json.loads(line)["action"] == "auth.login_failed", line
