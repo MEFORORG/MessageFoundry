@@ -24,6 +24,7 @@ prose is a regression in every log line the engine writes. Every value is synthe
 
 from __future__ import annotations
 
+import gc
 import random
 import re
 import time
@@ -36,6 +37,7 @@ import pytest
 from messagefoundry import redaction
 from messagefoundry.redaction import redact, safe_text
 from messagefoundry.support.redact import redact_log_line
+from tests._cpu_clock import interleaved_thread_cpu
 
 #: Synthetic stand-ins. None is name-shaped to ``_NAME_RUN`` (no two adjacent capitalized tokens),
 #: none is date-shaped and none carries two HL7 delimiters, so no HL7-era pass can reach any of them.
@@ -427,12 +429,60 @@ def test_each_pass_grows_linearly_in_its_input(shape: tuple[str, str]) -> None:
     assert t_large / t_small < 24, f"{t_large / t_small:.1f}x for 8x the input on {shape!r}"
 
 
+#: A window of ordinary log text, the yardstick the window arm below measures hostile structure by.
+_ORDINARY_LINE = "delivered 3 rows to IB_ACME_ADT in 41ms\n"
+_ORDINARY_WINDOW = (_ORDINARY_LINE * (redaction._REDACT_WINDOW // len(_ORDINARY_LINE) + 1))[
+    : redaction._REDACT_WINDOW
+]
+#: Ordinary windows per call of the yardstick arm, so one call costs about what the costliest
+#: hostile windows do and their calls interleave; a cheap shape's arm still runs on alone.
+_ORDINARY_PER_CALL = 8
+#: The most one hostile window may cost, as a multiple of one ordinary window.
+_WINDOW_RATIO_CEILING = 40
+#: The most one hostile window may cost, in CPU seconds. The ratio cannot see a slowdown the ordinary
+#: path shares; this sees one that lifts a hostile window past it. The readings filed on BACKLOG
+#: #4899 put ``json-deep`` at 0.51 s to 0.59 s of WALL time on hosted runners, and CPU time is at
+#: most wall time; the author's box read 0.1 s to 0.22 s of CPU time.
+_WINDOW_CEILING_CPU_SECONDS = 1.0
+
+
+def _ordinary_windows() -> None:
+    for _ in range(_ORDINARY_PER_CALL):
+        redact(_ORDINARY_WINDOW)
+
+
 @pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
 def test_a_full_window_of_hostile_structure_stays_affordable(shape: tuple[str, str]) -> None:
-    """One window (the most any clamped caller hands the redactor) of the worst shape must stay well
-    under a second on the event loop. Measured at about a tenth of this budget when written."""
+    """One window (the most any clamped caller hands the redactor) of the worst shape must cost under
+    ``_WINDOW_RATIO_CEILING`` times a window of ordinary log text, in thread CPU time, and under
+    ``_WINDOW_CEILING_CPU_SECONDS``.
+
+    It was an absolute 0.5 s of wall time, which hosted runners crossed on changes that did not touch
+    the redactor (BACKLOG #4899). CPU time does not count the time the thread waits preempted, and
+    the ratio cancels most of a runner's speed; how far it cancels on a hosted runner is unmeasured.
+    On the author's box ``json-deep``, the worst shape, read 16x to 25x, idle and beside CPU burners,
+    and a quadratic key search about 540x. The yardstick is the redactor's own ordinary path: a
+    speedup there raises every ratio, and a slowdown there lowers every one, which only the ceiling
+    then bounds. ``test_each_pass_grows_linearly_in_its_input`` is the growth arm."""
     text = _hostile(shape, redaction._REDACT_WINDOW)
-    assert _best_of(lambda: redact(text)) < 0.5
+    # An untimed first call of each arm, so a cold cache is not charged to the few hostile calls. It
+    # is held to the ceiling, so a ruinous window fails here rather than four times over.
+    _ordinary_windows()
+    start = time.thread_time()
+    redact(text)
+    first = time.thread_time() - start
+    assert first < _WINDOW_CEILING_CPU_SECONDS, f"first call {first:.4f} CPU s on {shape!r}"
+    # Collected now, and left running, so a collection is unlikely to land in one hostile call while
+    # the collections the redactor itself causes are still charged to it.
+    gc.collect()
+    per = interleaved_thread_cpu(
+        {"ordinary": _ordinary_windows, "hostile": lambda: redact(text)}, min_calls=3
+    )
+    hostile, ordinary = per["hostile"], per["ordinary"] / _ORDINARY_PER_CALL
+    ratio = hostile / ordinary
+    reading = f"hostile {hostile:.4f} CPU s, ordinary {ordinary:.4f} CPU s, on {shape!r}"
+    assert ratio < _WINDOW_RATIO_CEILING, f"{ratio:.1f}x an ordinary window: {reading}"
+    assert hostile < _WINDOW_CEILING_CPU_SECONDS, reading
 
 
 def _alternation(pattern: re.Pattern[str]) -> set[str]:
