@@ -7,8 +7,9 @@ deploying site that copied or imported it without passing ``ingest_time`` would 
 EVN-2 and TXA-4 from a live clock, and an at-least-once re-run would have re-derived a different
 message (CLAUDE.md section 2: transforms must be pure). ``ingest_time`` is now a required keyword, and
 a ``None`` leaves the timestamp fields empty rather than reading the clock or raising. ``None`` is what a
-Handler sees at least on a SQL Server store's batched claim, so raising there would have dead-lettered
-every PDF that store delivers. Synthetic bytes only.
+Handler sees at least on a SQL Server store with ``claim_mode = "per_lane"`` and ``fifo_claim_batch`` above
+1 (its batched claim does not project ``created_at``), so raising would have dead-lettered every PDF on such
+a deploying site, which origin/main delivers. Synthetic bytes only.
 """
 
 from __future__ import annotations
@@ -68,7 +69,10 @@ def test_a_none_ingest_time_leaves_the_timestamps_empty_without_the_clock(
     for field in ("MSH-7", "EVN-2", "TXA-4"):
         assert not mdm.field(field), field
     # Still a whole message, and re-run-stable: a rebuild from the same inputs is byte-identical.
+    # Positive controls: an absent segment would also read as an empty field.
     assert mdm.field("MSH-9") == "MDM^T02"
+    assert mdm.field("EVN-1") == "T02"
+    assert mdm.field("TXA-3") == "AP^application/pdf"
     assert helper.build_mdm_from_pdf(_PDF, ingest_time=None).encode() == mdm.encode()
 
 
