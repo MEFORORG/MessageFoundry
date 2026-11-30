@@ -62,14 +62,16 @@ $ErrorActionPreference = 'Stop'
 function Deny {
     param([string]$Reason)
     # The text each caller passes assumes a real walk. This gives the remedy for a false deny. It
-    # leaves out text something would run, since a correct deny can look like data too:
-    # `bash<<'EOF'\nfind /proc\nEOF` is denied (`bash <<'EOF'`, with the space, is not), but that
-    # walk moved to a script file would be allowed. It names PowerShell because that tool's denies
+    # leaves out a walk that anything would run, not only a shell, since a correct deny can look
+    # like data too: `bash<<'EOF'\nfind /proc\nEOF` is denied (`bash <<'EOF'`, with the space, is
+    # not), and so is `xargs -L1 env<<'EOF'\nfind /proc\nEOF`, but either walk moved to a file can be
+    # run by a command this guard allows. It names no shell, because the PowerShell tool's denies
     # end with it too, and the two shells can read one text differently.
-    $Reason += ' If bash would only read this as data (a heredoc body, quoted text or a comment), ' +
-               'and no shell (PowerShell included), substitution or later command would run it, ' +
-               'this deny is false: put the text in a file with the Write tool and pass the file ' +
-               '(`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment.'
+    $Reason += ' If nothing would run this walk, now or later, because it is only data (for ' +
+               'example in a heredoc body, quoted text or a comment), this deny is false: either ' +
+               'put the text in a file with the Write tool and pass the file only in a way that ' +
+               'still runs no walk (`git commit -F <file>`, `gh pr comment --body-file <file>`), ' +
+               'or remove the comment.'
     $payload = [pscustomobject]@{
         hookSpecificOutput = [pscustomobject]@{
             hookEventName            = 'PreToolUse'

@@ -1286,16 +1286,33 @@ HEREDOC_BASH_LINES_FALSE_DENY = [
 ]
 
 _DATA_REMEDY = (
-    " If bash would only read this as data (a heredoc body, quoted text or a comment), and no shell"
-    " (PowerShell included), substitution or later command would run it, this deny is false: put"
-    " the text in a file with the Write tool and pass the file (`git commit -F <file>`,"
-    " `gh pr comment --body-file <file>`), or remove the comment."
+    " If nothing would run this walk, now or later, because it is only data (for example in a"
+    " heredoc body, quoted text or a comment), this deny is false: either put the text in a file"
+    " with the Write tool and pass the file only in a way that still runs no walk"
+    " (`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment."
 )
 
 
 @pytest.mark.parametrize("command", HEREDOC_BASH_LINES_FALSE_DENY)
 def test_a_false_deny_of_the_lines_bash_runs_view_ends_with_the_remedy(command: str) -> None:
     reason = assert_denied(run_guard(bash(command)))
+    assert reason.endswith(_DATA_REMEDY), reason
+
+
+# The four places the guard denies, a PowerShell deny, and a body that xargs would run.
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        ("find /proc", "Bash"),
+        ("find // -name x", "Bash"),
+        ("grep -r pattern /proc", "Bash"),
+        ("grep -r foo //", "Bash"),
+        ("find /proc", "PowerShell"),
+        ("xargs -L1 env<<'EOF'\nfind /proc\nEOF", "Bash"),
+    ],
+)
+def test_every_kind_of_deny_ends_with_the_remedy(command: str, tool: str) -> None:
+    reason = assert_denied(run_guard(bash(command, tool=tool)))
     assert reason.endswith(_DATA_REMEDY), reason
 
 
