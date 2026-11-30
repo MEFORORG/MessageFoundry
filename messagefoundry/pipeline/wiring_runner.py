@@ -13282,12 +13282,15 @@ class RegistryRunner:
             # Publish the live graph's run-scoped views (code sets / reference snapshots /
             # active environment) so a call-time code_set(...)/reference(...)/
             # current_environment() inside the Router resolves (the loader only had them
-            # active during import). Views are read from self.registry/self.store live, so a
-            # reload's swapped tables apply to the next routed row; run_contexts restores
-            # cleanly after each run (no leak). The set of providers is the run_context
-            # registry (router phase) — features add one provider there, never edit this call.
+            # active during import). The code sets and the Router both come from `registry`, the
+            # graph this row was read against, so the Router never runs under one graph's tables
+            # and another's code (BACKLOG #6471); a reload's swapped tables apply to the next
+            # routed row, and _ingress_row_restarts re-runs this one when the graph changed under
+            # it. run_contexts restores cleanly after each run (no leak). The set of providers is
+            # the run_context registry (router phase) — features add one provider there, never
+            # edit this call.
             router_rc = RunContext(
-                code_sets=self.registry.code_sets,
+                code_sets=registry.code_sets,
                 reference_view=self.store.reference_view(),
                 active_environment=self._active_environment,
                 ingest_time=item.created_at,
@@ -13307,7 +13310,7 @@ class RegistryRunner:
                 names = await self._off_loop_sandboxed(
                     name,
                     route_only,
-                    self.registry,
+                    registry,
                     ic,
                     item.payload,
                     run_context=router_rc,
@@ -14439,18 +14442,23 @@ class RegistryRunner:
         the dedicated route executor (ADR 0071 B5). Builds the router-phase RunContext ON THE LOOP (its
         views read the live store/registry, mirroring :meth:`_process_ingress_item`), then runs the CPU
         + handoff off-loop and returns the :class:`_FusedRouteResult`. Wired into the dispatch path in
-        PR3 (gated on ``_fusion_active`` in :meth:`_process_ingress_item`)."""
+        PR3 (gated on ``_fusion_active`` in :meth:`_process_ingress_item`). ``ic`` must be read from
+        the live graph with no await since, as :meth:`_process_ingress_item` does."""
         assert self._fuse_route_executor is not None, "fusion inactive: no route executor"
         loop = asyncio.get_running_loop()
+        # No await from here to the dispatch, so this is the graph the Router runs under, its code
+        # sets included (BACKLOG #6471, the route half of #5708's transform fix).
+        registry = self.registry
         rc = RunContext(
-            code_sets=self.registry.code_sets,
+            code_sets=registry.code_sets,
             reference_view=self.store.reference_view(),
             active_environment=self._active_environment,
             ingest_time=item.created_at,
             message_id=item.message_id,  # #162: key the unmapped-capture drain per message
         )
         return await loop.run_in_executor(
-            self._fuse_route_executor, self._run_fused_route, name, ic, item, rc, now
+            self._fuse_route_executor,
+            functools.partial(self._run_fused_route, name, ic, item, rc, now, registry=registry),
         )
 
     def _run_fused_route(
@@ -14460,15 +14468,22 @@ class RegistryRunner:
         item: OutboxItem,
         rc: RunContext,
         now: float | None,
+        *,
+        registry: Registry,
     ) -> _FusedRouteResult:
         """The synchronous route-fusion body (runs on ``_fuse_route_executor``). Re-establishes
         run_contexts itself (run_in_executor does not copy contextvars), runs ``route_only`` (CONTENT
         boundary — a raise here is ``route_exc``), then acquires a fresh ``routed`` sync connection and
         runs ``route_handoff_sync`` in its own committed txn (INFRA boundary — a raise here is
-        ``handoff_exc``). Never both."""
+        ``handoff_exc``). Never both.
+
+        ``registry`` is the graph ``rc``'s code sets came from, read on the loop with no await before
+        this dispatch (BACKLOG #6471). It is required, never defaulted to the live ``self.registry``:
+        a reload can swap that while this body waits for an executor thread, and the Router would
+        then run one graph's code under the other's code sets."""
         try:
             with run_contexts(rc, phase="router"):
-                names = route_only(self.registry, ic, item.payload)
+                names = route_only(registry, ic, item.payload)
         # CONTENT: route_only raise → PR3 re-raises inside internal_error try. SystemExit too: a
         # Router's sys.exit() is a content fault here, not an engine stop (UserCodeCalledSysExit, #3134).
         except (Exception, SystemExit) as exc:
