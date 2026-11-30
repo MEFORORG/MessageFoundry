@@ -78,10 +78,12 @@ _C0_ESCAPES = ["\x07", "\x1b", "\x01", "\x1a"]
 
 
 _C0_ESCAPE_REFUSAL = "declares a C0 control character as its escape or truncation"
-#: The remedy the C0 escape refusal states, and the tee's run line repeats.
-_C0_ESCAPE_REMEDY = (
-    "Declare an escape and truncation character in MSH-2 that is not a control character, "
-    "then retry."
+#: The refusal of a letter or a digit declared as an encoding character.
+_LETTER_DIGIT_REFUSAL = "declares a letter or a digit as an encoding character"
+#: The remedy every header refusal states, and the tee's run line repeats.
+_HEADER_REMEDY = (
+    "This message cannot be anonymized as sent. Correct it at its source and capture it again; "
+    "do not edit, split or re-declare the message to get past this refusal."
 )
 
 
@@ -96,7 +98,7 @@ def test_a_message_that_declares_a_c0_escape_character_is_refused(
     ruled field holds the byte: MSH-2 itself, and every field no rule maps, would still carry it."""
     with pytest.raises(anon.AnonError, match=_C0_ESCAPE_REFUSAL) as caught:
         anon.anonymize(_pid(cx4.format(e=escape), f"^~{escape}&"), salt=_SALT)
-    assert _C0_ESCAPE_REMEDY in str(caught.value)
+    assert str(caught.value).endswith(f" {_HEADER_REMEDY}")
     assert _NEEDLE not in str(caught.value)
     assert _MARK not in str(caught.value)
 
@@ -226,8 +228,9 @@ def test_a_hex_escape_under_a_hex_digit_escape_character_is_refused(
     anon: ModuleType, refused: type[Exception], escape: str
 ) -> None:
     """The escape character closes the hex body even when it is itself a hex digit, as the
-    engine's parser reads it: under escape ``A``, ``AX7A`` is the body ``X7``, a BEL."""
-    with pytest.raises(refused, match="PID-3 would hold an escape sequence that decodes"):
+    engine's parser reads it: under escape ``A``, ``AX7A`` is the body ``X7``, a BEL. A hex digit
+    is a letter or a digit, so such a message is now refused whole, before any rule runs."""
+    with pytest.raises(anon.AnonError, match=_LETTER_DIGIT_REFUSAL):
         anon.anonymize(_pid(f"HOSP{escape}X7{escape}Z", f"^~{escape}&"), salt=_SALT)
 
 
@@ -272,10 +275,15 @@ def test_a_hex_escape_closed_past_a_subcomponent_separator_is_refused(
     anon: ModuleType, refused: type[Exception], encoding: str, value: str
 ) -> None:
     """The engine's component read decodes a component whole, so an escape whose closing escape
-    character sits past a subcomponent separator still decodes to a C0 byte there."""
+    character sits past a subcomponent separator still decodes to a C0 byte there. Under a letter
+    subcomponent separator the message is now refused whole, before any rule runs."""
     message = _pid(value, encoding)
     # The engine's own component read is the instrument: the row is a real C0 path.
     assert _has_c0(Message.parse(message).field("PID-3.4"))
+    if encoding[3].isalnum():
+        with pytest.raises(anon.AnonError, match=_LETTER_DIGIT_REFUSAL):
+            anon.anonymize(message, salt=_SALT)
+        return
     with pytest.raises(refused, match="PID-3 would hold an escape sequence that decodes"):
         anon.anonymize(message, salt=_SALT)
 
@@ -357,29 +365,17 @@ def test_no_hex_escape_the_site_code_pass_rewrites_decodes_to_a_c0_byte(
     """The site-code pass rewrites a site code's digits after the rule checks ran. Under a ``A``
     subcomponent separator, ``\\XA971234A\\`` is a component the engine decodes whole to no C0
     byte, while its middle subcomponent is the site code ``971234``; rewritten, the hex body can
-    decode to one, by the salt. Across many salts, every output's PID-3.4 decodes to no C0 byte,
-    and at least one salt is refused for it."""
+    decode to one, by the salt. A letter subcomponent separator is now refused whole, before any
+    rule or the site-code pass runs, so under every salt the message is refused."""
     message = _pid("\\XA971234A\\", "^~\\A")
     assert not _has_c0(Message.parse(message).field("PID-3.4"))
-    refused = 0
     with _site_prefix(monkeypatch, "97"):
         for n in range(40):
-            try:
-                out = anon.anonymize(message, salt=f"{_SALT}-{n:02d}")
-            except anon.AnonError as exc:
-                assert "site-code pass" in str(exc)
-                refused += 1
-                continue
-            assert not _has_c0(Message.parse(out).field("PID-3.4"))
-    assert refused
+            with pytest.raises(anon.AnonError, match=_LETTER_DIGIT_REFUSAL):
+                anon.anonymize(message, salt=f"{_SALT}-{n:02d}")
 
 
 _FIRST_LINE_REFUSAL = "first line names other delimiters than its MSH"
-#: The remedy both delimiter refusals state, and the tee's run line repeats.
-_HEADER_REMEDY = (
-    "Anonymize each message on its own, under its own header line; do not delete or edit a "
-    "header line to get past this refusal."
-)
 
 
 @pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
@@ -395,8 +391,7 @@ def test_a_first_line_naming_another_escape_character_is_refused(
     assert _has_c0(Message.parse(message).field("OBX-5.1"))
     with pytest.raises(anon.AnonError, match=_FIRST_LINE_REFUSAL) as caught:
         anon.anonymize(message, salt=_SALT)
-    assert _HEADER_REMEDY in str(caught.value)
-    assert "split" not in str(caught.value).lower()
+    assert str(caught.value).endswith(f" {_HEADER_REMEDY}")
     assert _MARK not in str(caught.value)
 
 
@@ -430,8 +425,7 @@ def test_a_later_header_line_naming_other_delimiters_is_refused(
     message = f"{_pid('HOSP')}\r{later}\rPID|1||{_NEEDLE}36^^^H^MR"
     with pytest.raises(anon.AnonError, match=_LATER_HEADER_REFUSAL) as caught:
         anon.anonymize(message, salt=_SALT)
-    assert _HEADER_REMEDY in str(caught.value)
-    assert "split" not in str(caught.value).lower()
+    assert str(caught.value).endswith(f" {_HEADER_REMEDY}")
     assert _NEEDLE not in str(caught.value)
     assert _MARK not in str(caught.value)
 
@@ -465,15 +459,16 @@ def test_a_free_text_line_break_before_a_header_id_is_refused(
 ) -> None:
     """A single message can meet the later-header refusal: a line break in a free-text value
     becomes a segment break, so text after it that starts with ``MSH|``, ``BHS|`` or ``FHS|``
-    reads as a header line naming other delimiters. Before vault BACKLOG #5540 both adapters
-    emitted it; the refusal is accepted as fail-closed."""
+    reads as a header line naming other delimiters, here letters where its encoding characters
+    belong. Before vault BACKLOG #5540 both adapters emitted it; the refusal is accepted as
+    fail-closed."""
     message = (
         f"{_header()}\rPID|1||{_NEEDLE}34^^^H^MR\r"
         f"OBX|1|TX|X^Y||Culture shows\n{header}|group A isolated|seen|||||F|{_MARK}"
     )
-    with pytest.raises(anon.AnonError, match=_LATER_HEADER_REFUSAL) as caught:
+    with pytest.raises(anon.AnonError, match=_LETTER_DIGIT_REFUSAL) as caught:
         anon.anonymize(message, salt=_SALT)
-    assert _HEADER_REMEDY in str(caught.value)
+    assert str(caught.value).endswith(f" {_HEADER_REMEDY}")
     assert _MARK not in str(caught.value)
 
 
@@ -482,9 +477,9 @@ def test_the_tee_run_line_gives_a_header_refusal_its_own_remedy(
 ) -> None:
     """``python -m tee anonymize-captures`` prints no refusal's own text, so its run line is where
     the remedy has to be. A message refused for a first line or a later header line naming other
-    encoding characters is told to anonymize each message under its own header line, and one
-    refused for a C0 escape character to declare one that is not a control character. Neither is
-    told to extend the rule map or add a keep, which would not help."""
+    encoding characters, or for a C0 escape character, is counted as a header refusal and told
+    that it cannot be anonymized as sent, never to extend the rule map or add a keep, which would
+    not help."""
     monkeypatch.setattr("tee.__main__._configure_logging", lambda level: None)
     path = str(tmp_path / "hdr.db")
     raws = [
@@ -512,11 +507,52 @@ def test_the_tee_run_line_gives_a_header_refusal_its_own_remedy(
     out = tmp_path / "ds.jsonl"
     assert tee_main(["anonymize-captures", "--db", path, "--out", str(out)]) == 1
     (error,) = [line for line in capsys.readouterr().err.splitlines() if line.startswith("error:")]
-    assert "2 of them had a header line that names other delimiters" in error
-    assert _HEADER_REMEDY in error
-    assert "1 of them declared a C0 control character as the escape" in error
-    assert _C0_ESCAPE_REMEDY in error
+    assert f"{len(raws)} of them were refused for a header line" in error
+    assert error.endswith(f" {_HEADER_REMEDY}")
     assert "xtend the rule map or add a keep" not in error
     assert "For the others:" not in error
     assert _NEEDLE not in error and _MARK not in error
     assert not out.exists()
+
+
+_LATER_PID = f"PID|1||{_NEEDLE}36^^^H^MR"
+
+
+@pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
+@pytest.mark.parametrize(
+    ("message", "value", "states_remedy"),
+    [
+        (
+            "MSH|123-45-6789|APP|FAC|RCV|RFAC|20260101||ADT^A01|M1|P|2.5.1\r"
+            f"PID|1||{_NEEDLE}34^^^H^MR",
+            "123-45-6789",
+            True,
+        ),
+        (f"MSH|Doe John seen|seen|||||F|{_MARK}", "Doe John", True),
+        (f"{_pid('HOSP')}\rMSH|^~\x07&|John Smith|FAC\r{_LATER_PID}", "John Smith", True),
+        (f"{_pid('HOSP')}\rMSH#^~\\&#John Smith#FAC\r{_LATER_PID}", "John Smith", False),
+    ],
+    ids=["split-off-number", "split-off-free-text", "later-c0-escape", "later-field-separator"],
+)
+def test_a_header_whose_encoding_characters_hold_a_value_is_refused(
+    anon: ModuleType, message: str, value: str, states_remedy: bool
+) -> None:
+    """A message whose header line could carry a value no check reads is refused on both
+    adapters, naming no value: a first MSH with a number or free text where its encoding
+    characters belong, which a split of a refused batch would leave, a later MSH declaring a C0
+    escape character, and a later MSH naming another field separator (vault BACKLOG #5540). The
+    first three state the header remedy; the last is refused as a line no rule can reach."""
+    with pytest.raises(anon.AnonError) as caught:
+        anon.anonymize_checked(message, salt=_SALT)
+    assert value not in str(caught.value)
+    assert _MARK not in str(caught.value)
+    assert str(caught.value).endswith(f" {_HEADER_REMEDY}") is states_remedy
+
+
+@pytest.mark.parametrize("encoding", ["^~\\&", "^~\\&#", " ~\\&", "#~!@"])
+def test_a_header_whose_encoding_characters_are_punctuation_or_space_is_emitted(
+    encoding: str,
+) -> None:
+    """Control: a first MSH whose encoding characters are punctuation or a space, the v2.7
+    truncation character included, is still emitted, alike on both adapters."""
+    assert _MARK in _same_on_both(f"{_pid('HOSP', encoding)}")

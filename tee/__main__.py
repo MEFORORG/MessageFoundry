@@ -50,12 +50,7 @@ from pathlib import Path
 
 from tee import __version__, mefor_api, mllp
 from tee.anon import anonymize_checked
-from tee.anon.hl7 import (
-    CONTROL_ESCAPE_REMEDY,
-    HEADER_LINE_REMEDY,
-    ControlEscapeRefused,
-    HeaderDelimitersRefused,
-)
+from tee.anon.hl7 import HEADER_REMEDY, HeaderRefused
 from tee.anon.keying import Keyer
 from tee.anon.leak import (
     MALFORMED_LINE_ADVICE,
@@ -900,11 +895,12 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
     # Messages refused because no site-code surrogate could avoid a declared separator digit. A
     # keep does not help: the site-code pass reads a kept field too.
     site_code_refused = 0
-    # Messages refused because a header line names other delimiters than the first MSH, and
-    # because an MSH-2 declares a C0 escape or truncation character (BACKLOG #5540). Neither a
-    # rule nor a keep helps: the header line is the cause.
-    delimiter_refused = 0
-    escape_refused = 0
+    # Messages refused for a header line (HeaderRefused, BACKLOG #5540): one naming other
+    # delimiters than the first MSH, or an MSH-2 declaring a C0 escape or truncation character,
+    # or a letter or a digit as an encoding character. Neither a rule nor a keep helps. A header
+    # line naming another field separator is refused earlier, as a line no rule can reach, and
+    # is not counted here.
+    header_refused = 0
 
     def _tally(report: LeakReport) -> None:
         nonlocal residue_reports, residue_mixed
@@ -937,10 +933,8 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
                 separator_paths[exc.path] = None
             elif isinstance(exc, SiteCodeSeparatorRefused):
                 site_code_refused += 1
-            elif isinstance(exc, HeaderDelimitersRefused):
-                delimiter_refused += 1
-            elif isinstance(exc, ControlEscapeRefused):
-                escape_refused += 1
+            elif isinstance(exc, HeaderRefused):
+                header_refused += 1
             continue
         except Exception:  # fail closed on ANY anonymizer error — never surface/emit the body
             failed += 1  # it is a count, not a leak (LeakError, or anything else)
@@ -970,7 +964,6 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
         _ANON_LOG.info("%s", coverage.summary())
     else:
         print(coverage.summary(), file=sys.stderr)
-    header_refused = delimiter_refused + escape_refused
     if failed:
         before_check = (
             f"{coverage.refused} of them were refused before the leak-check, as the coverage "
@@ -1027,22 +1020,12 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
         if header_refused:
             # Neither a rule nor a keep helps here: the header line is the cause.
             steps = [
-                *(
-                    [
-                        f"{delimiter_refused} of them had a header line that names other "
-                        f"delimiters than the first MSH. {HEADER_LINE_REMEDY}"
-                    ]
-                    if delimiter_refused
-                    else []
-                ),
-                *(
-                    [
-                        f"{escape_refused} of them declared a C0 control character as the escape "
-                        f"or truncation character in MSH-2. {CONTROL_ESCAPE_REMEDY}"
-                    ]
-                    if escape_refused
-                    else []
-                ),
+                f"{header_refused} of them were refused for a header line: one naming other "
+                "delimiters than the first MSH, or an MSH-2 declaring a C0 escape or truncation "
+                "character, or a letter or a digit as an encoding character. A header line naming "
+                "another field separator is not counted here but with the lines no rule can "
+                "reach, and this remedy, not that advice, applies to it. "
+                f"{HEADER_REMEDY}",
                 *(["For the others:", *steps] if header_refused < failed else []),
             ]
         print(

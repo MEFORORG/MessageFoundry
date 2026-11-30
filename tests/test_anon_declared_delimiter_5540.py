@@ -160,12 +160,14 @@ def test_a_custom_encoding_no_surrogate_writes_agrees_on_both_sides() -> None:
 def test_a_digit_delimiter_refuses_under_every_salt(
     anon: ModuleType, fields: dict[int, str]
 ) -> None:
-    """Under a digit escape character, what a phone or date-of-birth surrogate COULD write is
-    judged, not the digits one salt drew, so the refusal does not depend on the secret salt."""
+    """Under a digit escape character the refusal does not depend on the secret salt: such a
+    message is now refused whole, before any surrogate is written, because a digit is declared as
+    an encoding character (BACKLOG #5540)."""
     message = _message("^~5&", "PID", fields)
-    path = "PID-7" if 7 in fields else "PID-13"
     for n in range(8):
-        with pytest.raises(anon.AnonError, match=f"{path} would hold the escape character"):
+        with pytest.raises(
+            anon.AnonError, match="declares a letter or a digit as an encoding character"
+        ):
             anon.anonymize(message, salt=f"{_SALT}-{n}")
 
 

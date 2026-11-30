@@ -52,29 +52,21 @@ from .surrogates import (
 )
 
 
-class HeaderDelimitersRefused(AnonError):
-    """The first line, or a later MSH, BHS or FHS line, names other delimiters than the first
-    MSH (vault BACKLOG #5540). Body-free. Neither a rule nor a keep helps, and deleting or editing
-    the header line would defeat the refusal: its text states :data:`HEADER_LINE_REMEDY`."""
+class HeaderRefused(AnonError):
+    """A header line's delimiters cannot be trusted, so the message is refused whole (vault
+    BACKLOG #5540). Body-free. Raised when the first line, or a later MSH, BHS or FHS line, names
+    other delimiters than the first MSH, or when the MSH-2 of an MSH, BHS or FHS line declares a
+    C0 control character as its escape or truncation character, or a letter or a digit as an
+    encoding character. Neither a
+    rule nor a keep helps. Its text states :data:`HEADER_REMEDY`. No edit to the message is known
+    to be safe: splitting it, editing a header line or re-declaring a delimiter could each emit a
+    value this refusal blocks."""
 
 
-#: The remedy a :class:`HeaderDelimitersRefused` states.
-HEADER_LINE_REMEDY = (
-    "Anonymize each message on its own, under its own header line; do not delete or edit a "
-    "header line to get past this refusal."
-)
-
-
-class ControlEscapeRefused(AnonError):
-    """An MSH, BHS or FHS line's MSH-2 declares a C0 control character as its escape or truncation
-    character (vault BACKLOG #5540). Body-free. Neither a rule nor a keep helps: its text states
-    :data:`CONTROL_ESCAPE_REMEDY`."""
-
-
-#: The remedy a :class:`ControlEscapeRefused` states.
-CONTROL_ESCAPE_REMEDY = (
-    "Declare an escape and truncation character in MSH-2 that is not a control character, "
-    "then retry."
+#: The remedy a :class:`HeaderRefused` states.
+HEADER_REMEDY = (
+    "This message cannot be anonymized as sent. Correct it at its source and capture it again; "
+    "do not edit, split or re-declare the message to get past this refusal."
 )
 
 
@@ -107,6 +99,7 @@ def anonymize_message(
         raise AnonError("message has no parseable MSH / encoding characters — refusing to emit")
     seps, _field_sep = parsed
     _refuse_c0_escape_character(text)
+    _refuse_unsafe_encoding_characters(text)
     # None when the caller asked for no record, so the date check is not run for nothing.
     found: list[str] | None = [] if blanked is not None else None
     try:
@@ -122,9 +115,9 @@ def anonymize_message(
             seps.escape,
             seps.subcomponent,
         ):
-            raise HeaderDelimitersRefused(
+            raise HeaderRefused(
                 "message's first line names other delimiters than its MSH; refusing to emit. "
-                + HEADER_LINE_REMEDY
+                + HEADER_REMEDY
             )
         _refuse_later_header_delimiters(text, seps)
         for rule in rules:
@@ -192,13 +185,13 @@ def _refuse_later_header_delimiters(text: str, seps: Seps) -> None:
     for line in text.strip().split("\r")[1:]:
         named = _named_delimiters(line)
         if named is not None and named != expected:
-            raise HeaderDelimitersRefused(_LATER_HEADER_REFUSAL)
+            raise HeaderRefused(_LATER_HEADER_REFUSAL)
 
 
 #: Names the cause and the remedy, and never the message body.
 _LATER_HEADER_REFUSAL = (
     "message has an MSH, BHS or FHS line after the first that names other delimiters than its "
-    "first MSH — refusing to emit. " + HEADER_LINE_REMEDY
+    "first MSH — refusing to emit. " + HEADER_REMEDY
 )
 
 
@@ -214,9 +207,29 @@ def _refuse_c0_escape_character(text: str) -> None:
             continue
         encoding = line[4:].split(line[3], 1)[0]
         if any(char < " " for char in encoding[2:3] + encoding[4:]):
-            raise ControlEscapeRefused(
+            raise HeaderRefused(
                 "message MSH-2 declares a C0 control character as its escape or truncation "
-                "character — refusing to emit. " + CONTROL_ESCAPE_REMEDY
+                "character — refusing to emit. " + HEADER_REMEDY
+            )
+
+
+def _refuse_unsafe_encoding_characters(text: str) -> None:
+    """Refuse, body-free, a message any of whose ``MSH``, ``BHS`` or ``FHS`` lines declares a
+    letter or a digit as one of its four encoding characters, the first four characters of MSH-2.
+    The anonymizer reads the first MSH's encoding characters as the message's delimiters, and the
+    leak-check does not read them, so a value written there, such as ``MSH|123-45-6789|``, would
+    be emitted as captured (vault BACKLOG #5540). What follows them in MSH-2 is left to the
+    leak-check, which reads it. A space or a control character there is left as before: it holds
+    no value, and a control escape character is refused by :func:`_refuse_c0_escape_character`.
+    The same check is in ``tee/anon/hl7.py``."""
+    for line in text.split("\r"):
+        if line[:3].upper() not in HEADER_SEGMENTS or len(line) < 5:
+            continue
+        encoding = line[4:].split(line[3], 1)[0][:4]
+        if any(char.isalnum() for char in encoding):
+            raise HeaderRefused(
+                "message MSH-2 declares a letter or a digit as an encoding character — refusing "
+                "to emit. " + HEADER_REMEDY
             )
 
 

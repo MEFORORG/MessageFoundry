@@ -307,13 +307,13 @@ def test_a_keep_on_msh_2_is_allowed_and_the_field_is_still_scanned(
 def test_a_later_msh_with_the_number_where_msh_2_belongs_is_refused_twice(
     checked: Callable[..., str],
 ) -> None:
-    """With the dashed number where MSH-2's encoding characters belong, the line names other
-    delimiters than the first MSH, so the anonymizer refuses it first (vault BACKLOG #5540).
-    The leak-check, run on the text the keep would emit, still catches the number too."""
+    """With the dashed number where MSH-2's encoding characters belong, the line declares digits
+    as encoding characters, so the anonymizer refuses it first (vault BACKLOG #5540). The
+    leak-check, run directly on the captured text, still catches the number too."""
     rules = _with("MSH-2", SurrogateKind.KEEP)
     leaky = "\r".join((_HEADER, _PID, f"MSH|{_SSN}|APP2"))
     with pytest.raises(
-        (AnonError, TeeAnonError), match="names other delimiters than its first MSH"
+        (AnonError, TeeAnonError), match="declares a letter or a digit as an encoding character"
     ):
         checked(leaky, salt=_SALT, rules=rules)
     # The keep rewrites nothing on that line, so the text it would emit holds it as captured.
