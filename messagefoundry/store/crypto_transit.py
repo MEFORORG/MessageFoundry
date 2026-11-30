@@ -52,6 +52,7 @@ import base64
 import contextlib
 import logging
 import queue
+import re
 import threading
 import time
 import weakref
@@ -92,6 +93,7 @@ from messagefoundry.store.keyprovider_vault import (
     TRANSIT_KEY_TYPES_DATA,
     TRANSIT_MOUNT,
     _build_client,
+    _client_build_refusal,
     _recorded_refusal,
     _vault_ca_kwargs,
     checked_transit_key_name,
@@ -1664,7 +1666,20 @@ def build_transit_cipher(
     # key", turning a configuration refusal into what reads as a connectivity failure. Fail-closed is
     # unchanged either way: both paths propagate and the cipher provider refuses to come up.
     # lazy hvac import; fails closed naming the [vault] extra
-    client = build_client()
+    #
+    # Its own try, as `VaultKeyProvider.active_key` has (BACKLOG #4881). At least the TLS suite
+    # assertion and the outbound length bound refuse with a bare ValueError, and an OSError or
+    # re.error can come out of the build too; each left as itself, not as this module's
+    # KeyProviderError. A KeyProviderError from the build is not caught. Only this startup build
+    # converts: a thread's later build keeps its own handling (`TransitCipher._thread_client`).
+    refusal: str | None = None
+    try:
+        client = build_client()
+    except (ValueError, OSError, re.error) as exc:
+        refusal = _client_build_refusal(exc, cell=f"[store].cipher_provider={PROVIDER_NAME!r}")
+    if refusal is not None:
+        # Raised outside the handler, so a codec error's bytes do not ride along as context.
+        raise KeyProviderError(refusal)
     try:
         # Startup connectivity + key-existence + key-TYPE check: read the key metadata (no crypto, no
         # secrets). This turns a mis-provisioned Vault into a refuse-to-start rather than a first-write

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
@@ -42,6 +43,7 @@ from messagefoundry.config.tls_policy import (
     vault_hop_refusal_text,
 )
 from messagefoundry.engine_secrets import SecretsDirectoryError, secret_setting
+from messagefoundry.redaction import codec_safe_str, safe_exc
 
 if TYPE_CHECKING:
     from messagefoundry.config.settings import SecretsSettings
@@ -238,6 +240,21 @@ def _build_client(
     return client
 
 
+def _client_build_refusal(exc: BaseException) -> str:
+    """How :meth:`VaultSecretProvider.resolve` words a client build that failed (BACKLOG #4881),
+    rendered as the store twin's ``_client_build_refusal`` renders it: a hop refusal keeps its text
+    only when it is the hop's marked one, any other ``ValueError`` keeps its text through
+    ``codec_safe_str``, and an ``OSError`` or ``re.error`` is rendered by ``safe_exc``, redacted
+    and bounded."""
+    if isinstance(exc, InsecureHopRefused):
+        text = vault_hop_refusal_text(exc, _VAULT_KV_CONNECTOR)
+    elif isinstance(exc, ValueError):
+        text = codec_safe_str(exc)
+    else:
+        text = safe_exc(exc)
+    return f"[secrets].provider={_EXTRA!r}: the Vault client could not be built: {text}"
+
+
 def _kv_mount() -> str:
     """The KV v2 mount every read goes to: ``MEFOR_SECRETS_VAULT_KV_MOUNT``, else ``secret``."""
     return os.environ.get(_ENV_KV_MOUNT) or "secret"
@@ -292,13 +309,25 @@ class VaultSecretProvider:
         # from Vault KV" — turning a configuration refusal into what reads as a connectivity failure,
         # the same mistake ADR 0180 records for the LDAPS site. Fail-closed is unchanged either way:
         # both paths propagate and the subsystem refuses to come up.
-        client = _build_client(
-            addr,
-            token,
-            revocation_attested=self._settings.vault_revocation_attested,
-            posture=self._posture,
-            revocation_reason=self._settings.vault_revocation_attested_reason,
-        )
+        #
+        # Its own try, as the store's `VaultKeyProvider.active_key` has (BACKLOG #4881). At least
+        # the TLS suite assertion refuses with a bare ValueError, and an OSError or re.error can
+        # come out of the build too; each left as itself, not as this provider's fail-closed type.
+        # A SecretProviderError from the build is not caught.
+        refusal: str | None = None
+        try:
+            client = _build_client(
+                addr,
+                token,
+                revocation_attested=self._settings.vault_revocation_attested,
+                posture=self._posture,
+                revocation_reason=self._settings.vault_revocation_attested_reason,
+            )
+        except (ValueError, OSError, re.error) as exc:
+            refusal = _client_build_refusal(exc)
+        if refusal is not None:
+            # Raised outside the handler, so a codec error's bytes do not ride along as context.
+            raise SecretProviderError(refusal)
         try:
             # read_secret_version returns {'data': {'data': {<field>: <value>, ...}, 'metadata': {...}}}.
             response: Any = client.secrets.kv.v2.read_secret_version(path=path, mount_point=mount)

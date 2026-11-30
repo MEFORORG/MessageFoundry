@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #4881 -- the Transit cipher's startup client build and the Vault secret provider's
+client build convert a ``ValueError``, ``OSError`` or ``re.error`` into their own fail-closed
+type, as ``VaultKeyProvider.active_key`` does (BACKLOG #3471).
+
+Before, each called ``_build_client`` outside any conversion, so such an error left raw and a
+command with an arm for the provider's type and none for those would have reached the dispatch
+floor on a deploying site. Hosts and tokens here are synthetic.
+"""
+
+from __future__ import annotations
+
+import re
+import traceback
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+from messagefoundry.config.secretprovider import SecretProviderError
+from messagefoundry.config.settings import SecretsSettings, StoreSettings
+from messagefoundry.config.tls_policy import InsecureHopRefused
+from messagefoundry.store.keyprovider import KeyProviderError
+
+_HOST = "vault-host.synthetic.test"
+
+_ERRORS = [
+    ValueError("synthetic TLS suite refusal"),
+    OSError("synthetic CA load failure"),
+    re.error("synthetic pattern error"),
+]
+_IDS = ["ValueError", "OSError", "re.error"]
+
+
+def _raising(error: BaseException) -> Callable[..., Any]:
+    def _raise(*args: object, **kwargs: object) -> Any:
+        raise error
+
+    return _raise
+
+
+def _decode_error() -> UnicodeDecodeError:
+    try:
+        b"synthetic\xd7".decode("ascii")
+    except UnicodeDecodeError as exc:
+        return exc
+    raise AssertionError("the synthetic bytes decoded as ASCII")
+
+
+def _whole(exc: BaseException) -> str:
+    return str(exc) + "".join(traceback.format_exception(exc))
+
+
+@pytest.fixture
+def transit_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What `build_transit_cipher` reads before it builds its first client."""
+    monkeypatch.setenv("MEFOR_STORE_TRANSIT_KEY", "synthetic-data-key")
+    monkeypatch.delenv("MEFOR_STORE_TRANSIT_AUDIT_KEY", raising=False)
+    monkeypatch.delenv("MEFOR_STORE_VAULT_CA_FILE", raising=False)
+    monkeypatch.setenv("MEFOR_STORE_VAULT_ADDR", f"https://{_HOST}:8200")
+    monkeypatch.setenv("MEFOR_STORE_VAULT_TOKEN", "s.synthetic-token")
+
+
+@pytest.fixture
+def secrets_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What `VaultSecretProvider.resolve` reads before it builds its client."""
+    monkeypatch.delenv("MEFOR_SECRETS_DIRECTORY", raising=False)
+    monkeypatch.delenv("MEFOR_SECRETS_VAULT_CA_FILE", raising=False)
+    monkeypatch.setenv("MEFOR_SECRETS_VAULT_ADDR", f"https://{_HOST}:8200")
+    monkeypatch.setenv("MEFOR_SECRETS_VAULT_TOKEN", "s.synthetic-token")
+
+
+def _build_cipher() -> object:
+    from messagefoundry.store import crypto_transit
+
+    return crypto_transit.build_transit_cipher(StoreSettings())
+
+
+def _resolve() -> str:
+    from messagefoundry.config import secretprovider_vault
+
+    return secretprovider_vault.VaultSecretProvider(SecretsSettings()).resolve("mefor/ad#password")
+
+
+# --- the Transit cipher's startup build --------------------------------------------------------
+
+
+@pytest.mark.parametrize("error", _ERRORS, ids=_IDS)
+def test_a_transit_client_that_cannot_be_built_is_a_key_provider_error(
+    error: Exception, transit_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from messagefoundry.store import crypto_transit
+
+    monkeypatch.setattr(crypto_transit, "_build_client", _raising(error))
+    with pytest.raises(KeyProviderError) as caught:
+        _build_cipher()
+    text = str(caught.value)
+    assert text.startswith("[store].cipher_provider='vault_transit'"), text
+    assert "the Vault client could not be built" in text and str(error) in text, text
+    assert "could not reach" not in text, "a configuration refusal read as a connectivity failure"
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+def test_a_transit_build_hop_refusal_or_long_library_error_keeps_no_raw_text(
+    transit_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from messagefoundry.store import crypto_transit
+
+    hop = InsecureHopRefused(f"synthetic hop to {_HOST}: refused")
+    monkeypatch.setattr(crypto_transit, "_build_client", _raising(hop))
+    with pytest.raises(KeyProviderError) as caught:
+        _build_cipher()
+    assert _HOST not in str(caught.value) and "InsecureHopRefused" in str(caught.value)
+
+    monkeypatch.setattr(crypto_transit, "_build_client", _raising(OSError("x" * 500)))
+    with pytest.raises(KeyProviderError) as caught:
+        _build_cipher()
+    assert "OSError" in str(caught.value) and "x" * 500 not in str(caught.value)
+
+
+def test_a_codec_error_from_the_transit_build_names_no_byte(
+    transit_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from messagefoundry.store import crypto_transit
+
+    monkeypatch.setattr(crypto_transit, "_build_client", _raising(_decode_error()))
+    with pytest.raises(KeyProviderError) as caught:
+        _build_cipher()
+    assert "\\xd7" not in _whole(caught.value) and "0xd7" not in _whole(caught.value)
+
+
+def test_a_key_provider_error_from_the_transit_build_passes_through(
+    transit_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: the build's own fail-closed type is not wrapped a second time."""
+    from messagefoundry.store import crypto_transit
+
+    own = KeyProviderError("synthetic: the build's own refusal")
+    monkeypatch.setattr(crypto_transit, "_build_client", _raising(own))
+    with pytest.raises(KeyProviderError) as caught:
+        _build_cipher()
+    assert caught.value is own
+
+
+# --- the Vault secret provider -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("error", _ERRORS, ids=_IDS)
+def test_a_secrets_client_that_cannot_be_built_is_a_secret_provider_error(
+    error: Exception, secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from messagefoundry.config import secretprovider_vault
+
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    text = str(caught.value)
+    assert text.startswith("[secrets].provider='vault'"), text
+    assert "the Vault client could not be built" in text and str(error) in text, text
+    assert "could not read secret" not in text, "a configuration refusal read as a KV failure"
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+def test_a_secrets_build_hop_refusal_or_long_library_error_keeps_no_raw_text(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from messagefoundry.config import secretprovider_vault
+
+    hop = InsecureHopRefused(f"synthetic hop to {_HOST}: refused")
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(hop))
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    assert _HOST not in str(caught.value) and "InsecureHopRefused" in str(caught.value)
+
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(OSError("x" * 500)))
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    assert "OSError" in str(caught.value) and "x" * 500 not in str(caught.value)
+
+
+def test_a_codec_error_from_the_secrets_build_names_no_byte(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from messagefoundry.config import secretprovider_vault
+
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(_decode_error()))
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    assert "\\xd7" not in _whole(caught.value) and "0xd7" not in _whole(caught.value)
+
+
+def test_a_secret_provider_error_from_the_build_passes_through(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: the build's own fail-closed type is not wrapped a second time."""
+    from messagefoundry.config import secretprovider_vault
+
+    own = SecretProviderError("synthetic: the build's own refusal")
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(own))
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    assert caught.value is own
