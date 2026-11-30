@@ -3714,7 +3714,8 @@ with no page.
     `audit_write_failed` pages keyed `directory-sign-in:auth.ad_roles_resynced`, and the sign-in
     fails. An error there that is not a store refusal, such as a defect, also fails the sign-in,
     even when its row then lands on its own, and so does an error from writing the roles again.
-    In each of these cases the engine first tries to revoke the account's other sessions and sends
+    That last error pages `audit_write_failed` under the same key too, whether or not anything was
+    written. In each of these cases the engine first tries to revoke the account's other sessions and sends
     the notice. The sign-in route raises `administrator_granted`, keyed `user:<username>`, with
     `granted_by` set to `<directory>` and `via` naming the route: `directory_sign_in_negotiate`
     for `POST /auth/negotiate`, `directory_sign_in_sso` for `GET /ui/sso`, and
@@ -6441,7 +6442,8 @@ residuals, at least a holder of the active audit key and a writer who lowers the
 to a genuine revocation of the same account. On a keyless audit chain no repeat is quiet.
 Any other revocation that ends nothing and changes no role, such as a scope, role, undetermined or
 unkeyed one, is quiet too. Two reconcilers that both read the audit chain before either writes its
-row both report. Two that both read the old roles do not, because the role write is a
+row both report. Each reads it before its own revoke of a disabled or absent account, so that
+window spans the revoke. Two that both read the old roles do not, because the role write is a
 compare-and-set on the roles it read (vault BACKLOG #3085): only the first counts the change, and
 the second, ending no session, is quiet. The exception is a write that raises and is applied
 again: when the retry finds the roles moved, it reads them back, and finding them as it would
