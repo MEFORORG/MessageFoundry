@@ -76,23 +76,25 @@
     Run elevated on a disposable Windows host, as the windows-service-smoke CI job does. It
     installs and uninstalls the service and creates -DataDir from scratch.
 
-    IT REFUSES TO TOUCH WHAT IT DID NOT MAKE (BACKLOG #7216). Before it creates, changes or deletes
-    anything, it refuses, and names the cause and the remedy, when a service named -ServiceName is
-    already registered, or when -DataDir or the settings folder beside it ("<DataDir>-settings")
-    already exists. It deletes neither directory at any point, and its cleanup uninstalls only a
-    service this run registered. An earlier version deleted -DataDir first and uninstalled any
-    service of that name at the end, so on a host that already ran MessageFoundry under the default
-    name it would have removed that service and the directory passed to it.
+    IT REFUSES TO TAKE OVER A SERVICE OR A DATA DIRECTORY IT DID NOT MAKE (BACKLOG #7216). Before
+    it creates, changes or deletes anything there, it refuses, and names the cause and the remedy,
+    when a service named -ServiceName is still registered after a short wait (one pending deletion
+    can take a few seconds to clear), or when -DataDir or any of its "-settings", "-secrets" and
+    "-custody" siblings already exists. It deletes none of those directories, and its cleanup
+    uninstalls the service only when this run registered it. It still empties and rewrites its own
+    work folders under %TEMP% (at least "w0-store-access-<Order>" and "w0-store-access-config"),
+    whatever -DataDir is, so do not run two arms side by side on one host.
 
 .PARAMETER Order
     ProvisionFirst, StartFirst or StartFirstEndToEnd.
 
 .PARAMETER DataDir
-    A data directory for this run alone. It must not exist yet: the script creates it, refuses to
-    run when it is already there, and leaves it behind afterwards so its logs can be read. Delete it
-    yourself before the next run with the same path. The installer also makes a "<DataDir>-secrets"
-    folder beside it, names it to the service as MEFOR_SECRETS_DIRECTORY, and this run keeps that
-    name in the service's environment (BACKLOG #8198 item 12).
+    A data directory for this run alone. Neither it nor its "-settings", "-secrets" and "-custody"
+    siblings may exist yet. The run creates -DataDir and "-settings", the installer makes
+    "-secrets" (and "-custody" under host key custody), and all of them are left behind afterwards
+    so the logs can be read. Delete each of them yourself before the next run with the same path.
+    The run keeps the installer's MEFOR_SECRETS_DIRECTORY in the service's environment (BACKLOG
+    #8198 item 12).
 
 .PARAMETER ServiceName
     The service this run registers and removes. No service of that name may be registered when the
@@ -132,6 +134,9 @@ $CertPath = Join-Path $DataDir "api-generated-cert.pem"
 # The service's settings file sits in a folder of its own beside the data directory (see the install
 # step), which -LockConfigDir locks.
 $SettingsDir = "$($DataDir.TrimEnd('\'))-settings"
+# The folders the installer makes beside the data directory by default: the secrets directory, and
+# the custody directory under host key custody. Both must be new, as the data directory must.
+$DataSiblings = @($SettingsDir, "$($DataDir.TrimEnd('\'))-secrets", "$($DataDir.TrimEnd('\'))-custody")
 # Set just before the installer runs. The cleanup uninstalls the service only when it is set, so it
 # never removes a registration this run did not make (BACKLOG #7216).
 $UninstallAtEnd = $false
@@ -434,29 +439,46 @@ function Test-Resecured {
     }
 }
 
+function Test-ServiceRegistered {
+    <#
+      Whether a service named exactly $ServiceName is registered, in the SCM or in the registry.
+      Get-Service -Name also matches a display name, so the name is compared (BACKLOG #5402). The
+      registry is read too, since a registration marked for deletion can linger there.
+    #>
+    param([Parameter(Mandatory)][string]$ServiceName)
+    if (@(Get-Service -Name $ServiceName -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -eq $ServiceName }).Count -gt 0) { return $true }
+    return (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName")
+}
+
 function Get-PreexistingRefusal {
     <#
       The refusal text when this run would act on something it did not make, or "" when it would
       not (BACKLOG #7216). A registered service named $ServiceName would be reconfigured by the
-      installer and uninstalled by the cleanup; an existing $DataDir or $SettingsDir would be
-      written into and have its access list replaced. The service is looked for in the SCM and in
-      the registry, since a registration marked for deletion can linger in either.
+      installer and uninstalled by the cleanup; an existing $DataDir or sibling ($Siblings) would be
+      written into and have its access list replaced, or be refused by the installer part way. A
+      registration is waited on for up to $GraceSeconds first, because an uninstall that just ran
+      (an earlier arm's cleanup, say) can leave it pending deletion for a few seconds.
     #>
     param([Parameter(Mandatory)][string]$ServiceName, [Parameter(Mandatory)][string]$DataDir,
-        [Parameter(Mandatory)][string]$SettingsDir)
+        [Parameter(Mandatory)][string[]]$Siblings, [int]$GraceSeconds = 30)
     $problems = @()
-    if ((Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) -or
-        (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName")) {
-        $problems += ("a service named '$ServiceName' is already registered, and this run would " +
-            "reconfigure it and then uninstall it. Pass a -ServiceName no service uses, or, if it is " +
-            "left over from an earlier run of this script, remove it first with " +
-            "uninstall-service.ps1 -ServiceName '$ServiceName'")
+    $deadline = (Get-Date).AddSeconds($GraceSeconds)
+    while ((Test-ServiceRegistered $ServiceName) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (Test-ServiceRegistered $ServiceName) {
+        $problems += ("a service named '$ServiceName' is still registered after $GraceSeconds s, and " +
+            "this run would reconfigure it and then uninstall it. Pass a -ServiceName no service uses. " +
+            "If it is left over from an earlier run of this script, remove it with " +
+            "uninstall-service.ps1 -ServiceName '$ServiceName'; if that reports it is marked for " +
+            "deletion, or finds nothing while HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName " +
+            "remains, close services.msc and anything else holding it open, or restart, and run again")
     }
-    foreach ($dir in @($DataDir, $SettingsDir)) {
+    foreach ($dir in @(@($DataDir) + @($Siblings))) {
         if (Test-Path -LiteralPath $dir) {
-            $problems += ("'$dir' already exists, and this run would write into it and replace its " +
-                "access list. Pass a -DataDir whose directory and '-settings' sibling do not exist, " +
-                "or delete '$dir' yourself once you have checked it holds nothing you need")
+            $problems += ("'$dir' already exists, and this run or its installer would write into it, " +
+                "replace its access list or refuse it part way. Pass a -DataDir that neither exists " +
+                "nor has a '-settings', '-secrets' or '-custody' sibling, or delete '$dir' yourself " +
+                "once you have checked it holds nothing you need")
         }
     }
     if ($problems.Count -eq 0) { return "" }
@@ -467,8 +489,8 @@ function Join-ServiceEnvironment {
     <#
       The service's NSSM environment list $Existing with every NAME=value entry of $Set laid over it
       (BACKLOG #8198 item 12). An existing entry whose name $Set also sets is dropped; every other
-      entry is kept, in order, so what the installer named (at least MEFOR_SECRETS_DIRECTORY and
-      MEFOR_CUSTODY_DIRECTORY) survives. Windows variable names ignore case, so the match does too.
+      entry is kept, in order, so what the installer named survives: at least MEFOR_SECRETS_DIRECTORY,
+      and MEFOR_CUSTODY_DIRECTORY where the installer names one (under host key custody only). Windows variable names ignore case, so the match does too.
     #>
     param([AllowNull()][string[]]$Existing, [Parameter(Mandatory)][string[]]$Set)
     $names = @($Set | ForEach-Object {
@@ -833,8 +855,12 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "measure-store-access.ps1 installs a service and must run elevated."
 }
 # Before anything is created, changed or deleted (BACKLOG #7216).
-$preexisting = Get-PreexistingRefusal -ServiceName $ServiceName -DataDir $DataDir -SettingsDir $SettingsDir
-if ($preexisting) { throw $preexisting }
+$preexisting = Get-PreexistingRefusal -ServiceName $ServiceName -DataDir $DataDir -Siblings $DataSiblings
+if ($preexisting) {
+    # Annotated as well as thrown, so a refused arm is as visible in the run summary as a red one.
+    Write-Host "::error title=ADR 0183 Wave 0 ($Order)::$(Format-Annotation $preexisting)"
+    throw $preexisting
+}
 if (-not $AppExe) { $AppExe = (Get-Command messagefoundry).Source }
 # $AppExe stays as passed for gen-key and the installer. protect-key gets the file Start-Process ran:
 # a bare name from PATH, never $PWD (measured on 5.1 and 7.6, as & does for gen-key), and a path
@@ -1038,8 +1064,14 @@ try {
     # service ran from the checkout.
     $installArgs = @{}
     if ($PSBoundParameters.ContainsKey('AppExe')) { $installArgs['AppExe'] = $AppExe }
-    # The preflight found no service of this name, so any registration from here on is this run's,
-    # including one a failed install leaves half made.
+    # Checked again here, since the steps above take a while: a service registered meanwhile is
+    # not this run's, so the run stops and the cleanup leaves it. Past this check, a registration
+    # is taken as this run's, including one a failed install leaves half made. The window between
+    # this check and the installer's own registration is not closed.
+    if (Test-ServiceRegistered $ServiceName) {
+        throw ("a service named '$ServiceName' was registered after this run's preflight, so this " +
+            "run leaves it as it is. Pass a -ServiceName no service uses.")
+    }
     $UninstallAtEnd = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
         -NssmDir $NssmDir -Config $ConfigDir -ServiceConfig $ServiceConfig -ProjectRoot $RepoRoot `
@@ -1077,9 +1109,9 @@ try {
     $syslogCa = (& python (Join-Path $PSScriptRoot "..\ci\make_syslog_ca_crl.py") (Join-Path $DataDir "syslog-ca")).Trim()
     if (-not (Test-Path -LiteralPath $syslogCa)) { throw "make_syslog_ca_crl.py produced no CA+CRL bundle" }
     # BACKLOG #8198 item 12: laid over the list the installer wrote, never in place of it. `nssm set
-    # AppEnvironmentExtra` replaces the whole list, which dropped the MEFOR_SECRETS_DIRECTORY and
-    # MEFOR_CUSTODY_DIRECTORY the installer named, so the engine here started without the secrets
-    # directory a deploying site's service would read. The merged list goes straight to the registry
+    # AppEnvironmentExtra` replaces the whole list, which dropped the MEFOR_SECRETS_DIRECTORY the
+    # installer named, so the engine here started without the secrets directory a deploying site's
+    # service would read. The merged list goes straight to the registry
     # value NSSM reads, as the installer writes it, and is read back.
     $armEnvironment = @(
         "MEFOR_STORE_ENCRYPTION_KEY_FILE=$StoreKeyFile",
@@ -1300,11 +1332,11 @@ try {
     Show-LogTail
 } finally {
     try {
-        if ($UninstallAtEnd -and (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
+        if ($UninstallAtEnd -and (Test-ServiceRegistered $ServiceName)) {
             & (Join-Path $PSScriptRoot "uninstall-service.ps1") -ServiceName $ServiceName -DataDir $DataDir
         }
     } catch {
-        Write-Host "::warning title=ADR 0183 Wave 0 ($Order)::$(Format-Annotation "uninstall after the arm failed, so the next arm may find this registration: $($_.Exception.Message)")"
+        Write-Host "::warning title=ADR 0183 Wave 0 ($Order)::$(Format-Annotation "uninstall after the arm failed, so the next arm with this -ServiceName will refuse to run while the registration stays: $($_.Exception.Message)")"
     }
     Remove-Item -LiteralPath $Probe -Force -ErrorAction SilentlyContinue
 }

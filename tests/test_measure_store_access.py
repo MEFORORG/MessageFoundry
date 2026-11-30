@@ -37,6 +37,8 @@ import shutil
 import socket
 import sys
 import threading
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -102,11 +104,15 @@ foreach ($name in @({funcs})) {{
 # --- BACKLOG #7216 -------------------------------------------------------------------------------
 
 
+_SIBLINGS = ("settings", "secrets", "custody")
+
+
 def _preflight(host: str, tmp_path: Path, service: str, data_dir: Path) -> str:
-    settings = Path(f"{data_dir}-settings")
-    script = _lift(["Get-PreexistingRefusal"]) + (
+    siblings = json.dumps([f"{data_dir}-{s}" for s in _SIBLINGS])
+    script = _lift(["Test-ServiceRegistered", "Get-PreexistingRefusal"]) + (
         f"""
-$r = Get-PreexistingRefusal -ServiceName {_psq(service)} -DataDir {_psq(str(data_dir))} -SettingsDir {_psq(str(settings))}
+$siblings = [string[]](ConvertFrom-Json -InputObject {_psq(siblings)})
+$r = Get-PreexistingRefusal -ServiceName {_psq(service)} -DataDir {_psq(str(data_dir))} -Siblings $siblings -GraceSeconds 0
 ConvertTo-Json -Compress -InputObject @{{ refusal = "$r" }}
 """
     )
@@ -123,19 +129,27 @@ def test_a_registered_service_is_refused_by_name(tmp_path: Path, host: str) -> N
     # EventLog is registered on every Windows host; nothing here changes it.
     refusal = _preflight(host, tmp_path, "EventLog", tmp_path / "absent-data")
     assert "refuses to run and changed nothing" in refusal
-    assert "a service named 'EventLog' is already registered" in refusal
+    assert "a service named 'EventLog' is still registered" in refusal
     # The remedy is named.
     assert "Pass a -ServiceName no service uses" in refusal
 
 
 @_windows_only
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])
-@pytest.mark.parametrize("which", ["data", "settings"])
+def test_a_display_name_is_not_taken_for_a_service_name(tmp_path: Path, host: str) -> None:
+    """``Get-Service -Name`` also matches a display name; "Windows Event Log" is EventLog's."""
+    refusal = _preflight(host, tmp_path, "Windows Event Log", tmp_path / "absent-data")
+    assert refusal == ""
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize("which", ["data", *_SIBLINGS])
 def test_an_existing_directory_is_refused_and_left_alone(
     tmp_path: Path, host: str, which: str
 ) -> None:
     data_dir = tmp_path / "data"
-    target = data_dir if which == "data" else Path(f"{data_dir}-settings")
+    target = data_dir if which == "data" else Path(f"{data_dir}-{which}")
     target.mkdir()
     keep = target / "keep.txt"
     keep.write_text("not this run's", encoding="ascii")
@@ -154,13 +168,23 @@ def test_a_clean_host_passes_the_preflight(tmp_path: Path, host: str) -> None:
 def test_the_preflight_runs_before_anything_is_created_or_deleted() -> None:
     src = _source()
     call = src.index("$preexisting = Get-PreexistingRefusal")
-    assert "if ($preexisting) { throw $preexisting }" in src[call : call + 300]
-    # Every create, delete and install in the setup comes after the preflight.
-    for act in ("Remove-Item", "New-Item", "Set-Content", "install-service.ps1", "gen-key"):
-        first = src.find(act, src.index("# --- setup"))
-        assert first > call, f"{act} runs before the preflight"
-    assert "Remove-Item -LiteralPath $DataDir" not in src
-    assert "Remove-Item -LiteralPath $SettingsDir" not in src
+    assert "throw $preexisting" in src[call : call + 400]
+    # Nothing in the setup before the preflight creates, writes, deletes or installs.
+    before = src[src.index("# --- setup") : call]
+    for act in (
+        "Remove-Item",
+        "New-Item",
+        "Set-Content",
+        "WriteAllText",
+        "Delete(",
+        "Move-Item",
+        "install-service.ps1",
+        "gen-key",
+        "icacls",
+    ):
+        assert act not in before, f"{act} runs before the preflight"
+    # The data directory and its siblings are never deleted, in any spelling.
+    assert not re.search(r"(Remove-Item|Delete\()[^\n]*\$(DataDir|SettingsDir|DataSiblings)\b", src)
 
 
 def test_the_cleanup_uninstalls_only_a_service_this_run_registered() -> None:
@@ -171,6 +195,8 @@ def test_the_cleanup_uninstalls_only_a_service_this_run_registered() -> None:
     assert set_at < install
     assert set_at > src.index("$preexisting = Get-PreexistingRefusal")
     assert src.count("$UninstallAtEnd = $true") == 1
+    # Re-checked right before the flag, since the preflight ran a while earlier.
+    assert "if (Test-ServiceRegistered $ServiceName)" in src[set_at - 700 : set_at]
     finally_block = src[src.rindex("} finally {") :]
     uninstall = finally_block.index("uninstall-service.ps1")
     guard = finally_block.rindex("if (", 0, uninstall)
@@ -342,8 +368,11 @@ def test_the_probe_ignores_a_configured_proxy(
     dead = f"http://127.0.0.1:{_dead_port()}"
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.setenv(name, dead)
-    for name in ("NO_PROXY", "no_proxy"):
+    for name in ("NO_PROXY", "no_proxy", "REQUEST_METHOD"):
         monkeypatch.delenv(name, raising=False)
+    # Control: urllib's default opener does use that proxy here, so the case below is not vacuous.
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen(loopback + "/direct", timeout=10)
     assert probe._call("GET", loopback + "/direct", None) == (200, "direct")
 
 
