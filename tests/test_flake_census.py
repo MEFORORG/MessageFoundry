@@ -155,7 +155,26 @@ def test_a_quiet_runs_bare_stats_line_closes_the_summary() -> None:
 
 def test_a_quoted_crash_line_is_not_a_crash() -> None:
     quoted = "    \"worker 'gw3' crashed while running 'tests/test_w.py::test_crash[a]'\","
-    assert mod.parse_failed_ids(_raw(quoted)) == []
+    indented = "    worker 'gw1' crashed while running 'tests/test_q.py::test_quoted'"
+    assert mod.parse_failed_ids(_raw(quoted, indented)) == []
+
+
+def test_a_collection_error_is_read_as_its_file() -> None:
+    log = _log("ERROR tests/test_x.py - ImportError: x", "ERROR tests/test_y.py")
+    assert mod.parse_failed_ids(log) == ["tests/test_x.py", "tests/test_y.py"]
+    assert mod.group_key("tests/test_x.py") == ("tests/test_x.py", "")
+    assert mod.touches(frozenset({"tests/test_x.py"}), "tests/test_x.py")
+
+
+@pytest.mark.parametrize("stats", ["2 warnings, 1 error in 3.01s", "no tests ran in 0.20s"])
+def test_any_stats_line_closes_the_summary(stats: str) -> None:
+    log = _raw(
+        "=== short test summary info ===",
+        "ERROR tests/test_a.py - ImportError",
+        stats,
+        "FAILED tests/test_later.py::t - printed by a later step",
+    )
+    assert mod.parse_failed_ids(log) == ["tests/test_a.py"]
 
 
 def test_group_key_strips_the_parameter_suffix() -> None:
@@ -197,11 +216,31 @@ def test_a_row_with_no_test_id_is_never_untouched() -> None:
     assert (row.failures, row.untouched, row.candidate) == (2, 0, False)
 
 
-def test_a_failed_pytest_step_naming_no_test_is_warned() -> None:
+def test_a_killed_pytest_step_is_noted_not_called_parser_drift() -> None:
     source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: _raw("killed")}, {})
     census = mod.run_census(source, "x", frozenset())
-    assert census.counts.pytest_unparsed == 1
-    assert "1 failed pytest step(s) had a readable log naming no test" in mod.render(census, 10)
+    assert (census.counts.pytest_unparsed, census.counts.pytest_unreported) == (0, 1)
+    text = mod.render(census, 10)
+    assert "1 pytest step(s) ended without a summary" in text
+    assert "moved past the parser" not in text
+
+
+def test_a_reported_failure_the_parser_cannot_read_is_parser_drift() -> None:
+    log = _raw("=== short test summary info ===", "FAILED: tests/test_x.py::t (a new format)")
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: log}, {})
+    census = mod.run_census(source, "x", frozenset())
+    assert (census.counts.pytest_unparsed, census.counts.pytest_unreported) == (1, 0)
+    assert "moved past the parser" in mod.render(census, 10)
+
+
+def test_a_red_run_with_no_readable_log_makes_the_census_incomplete(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: None}, {})
+    assert mod.main(["--since", "1d"], source=source) == 3
+    out = capsys.readouterr().out
+    assert "INCOMPLETE: 1 red run(s) had no readable job log" in out
+    assert "WARNING: 1 job log(s) could not be read" in out
 
 
 def test_a_red_run_with_only_the_rollup_failed_is_still_a_row() -> None:
@@ -373,14 +412,41 @@ def test_the_quarantine_is_read_as_the_tests_own_reader_reads_it() -> None:
 
 
 def test_the_stdlib_fallback_reads_the_documented_format() -> None:
-    text = "﻿# comment\n\ntests/test_a.py::test_x  reason #1\r\n  tests/test_b.py::K::m  #2\n"
+    text = "\ufeff# comment\n\ntests/test_a.py::test_x  reason #1\r\n  tests/test_b.py::K::m  #2\n"
     assert mod.fallback_quarantine_ids(text) == {"tests/test_a.py::test_x", "tests/test_b.py::K::m"}
 
 
-def test_a_bad_since_is_a_usage_error() -> None:
+@pytest.mark.parametrize("argv", [["--since", "7D"], ["--since", "100000000d"], ["--limit", "-1"]])
+def test_a_bad_argument_is_a_usage_error(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exited:
-        mod.main(["--since", "7D"], source=FakeSource([], {}, {}, {}))
+        mod.main(argv, source=FakeSource([], {}, {}, {}))
     assert exited.value.code == 2
+
+
+def test_the_advisory_and_fail_fast_premises_hold_in_ci_yml() -> None:
+    """``_ADVISORY_JOBS`` and the "every matrix is fail-fast: false" premise are ci.yml facts.
+
+    If a job gains job-level ``continue-on-error``, or a matrix turns fail-fast on, the census
+    would blame an advisory job or read a sibling stopped by fail-fast as a hang. This goes red
+    first.
+    """
+    import yaml
+
+    workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+    jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+    advisory = {
+        str(job.get("name", key)).split(" (", 1)[0].strip().lower()
+        for key, job in jobs.items()
+        if job.get("continue-on-error") is True
+    }
+    assert advisory == set(mod._ADVISORY_JOBS)
+    fail_fast = {
+        key: job["strategy"].get("fail-fast")
+        for key, job in jobs.items()
+        if isinstance(job.get("strategy"), dict) and "matrix" in job["strategy"]
+    }
+    assert fail_fast, "no matrix job found: the reader is not reading ci.yml"
+    assert set(fail_fast.values()) == {False}, fail_fast
 
 
 # --- the live source, with gh replaced --------------------------------------------------------
@@ -412,8 +478,9 @@ def test_an_unread_change_is_counted_and_warned() -> None:
 
 
 def test_runs_are_paged_deduplicated_by_id_and_stop_at_the_total() -> None:
-    first = [{"id": n} for n in range(100)]
-    second = [{"id": 99}, {"id": 100}]  # the list moved by one between pages
+    first = [{"id": n, "status": "in_progress"} for n in range(100)]
+    # The list moved by one between pages, and run 99 completed meanwhile.
+    second = [{"id": 99, "status": "completed"}, {"id": 100, "status": "completed"}]
 
     class Paged(FakeGh):
         def _call(self, path: str, *, raw: bool = False) -> object:
@@ -424,6 +491,7 @@ def test_runs_are_paged_deduplicated_by_id_and_stop_at_the_total() -> None:
     gh = Paged({})
     runs, total = gh.runs("push", "2026-11-27T00:00:00Z")
     assert (len(runs), total, len(gh.calls)) == (101, 101, 2)
+    assert {r["id"]: r["status"] for r in runs}[99] == "completed"  # the newer copy is kept
     assert "event=push&branch=main" in gh.calls[0]
 
 
