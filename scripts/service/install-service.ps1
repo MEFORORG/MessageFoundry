@@ -806,6 +806,56 @@ function Set-SecureDataDirAcl {
     }
 }
 
+function Set-SecureLogDirAcl {
+    <#
+      Take the well-known broad principals' explicit grants off the log directory $Path and off the
+      files already directly in it, then read each back (BACKLOG #6309). Best-effort, as
+      Set-SecureDataDirAcl is: a failure or a residue warns, and never aborts the install.
+
+      WHY THE DATA DIRECTORY'S LOCKDOWN DOES NOT COVER THESE. It changes the data directory's own
+      list, which the logs directory and its files inherit from, but an EXPLICIT entry on either
+      survives, as one on the data directory did before BACKLOG #1699. A reinstall over logs an
+      earlier install, or an operator, left with such an entry would keep a PHI sink readable.
+
+      WHAT IT DOES NOT TOUCH. Only grants are removed, never a deny. On a file, CREATOR OWNER and
+      OWNER RIGHTS are left: CREATOR OWNER means nothing on a file, and removing an OWNER RIGHTS entry
+      that narrows the owner would hand the owner back its implicit WRITE_DAC; the read-back names
+      one instead. Not a `/T` walk: icacls follows a junction there, so only the files directly in
+      $Path are changed, a link among them is named and left, and a folder inside it is not entered.
+      At least whatever the read-back names is left for the operator.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [string]$Account)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+    $problems = @()
+    $broad = Get-WellKnownBroadSids
+    & icacls $Path /remove:g @broad | Out-Null
+    if ($LASTEXITCODE -ne 0) { $problems += "the broad entries on '$Path' could not be removed (icacls exit $LASTEXITCODE)" }
+    $residue = @(Get-BroadAclResidue -Path $Path -Account $Account)
+    if ($residue) { $problems += "'$Path' still grants access to: $($residue -join ', ')" }
+    $fileBroad = @($broad | Where-Object { $_ -notin @("*S-1-3-0", "*S-1-3-4") })
+    $files = @()
+    try { $files = @(Get-ChildItem -LiteralPath $Path -Force -File -ErrorAction Stop) } catch {
+        $problems += "the files in '$Path' could not be listed ($($_.Exception.Message))"
+    }
+    foreach ($file in $files) {
+        $item = $file.FullName
+        if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            $problems += "'$item' is a link, so it was not changed"
+            continue
+        }
+        & icacls $item /L /remove:g @fileBroad | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            $problems += "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
+        }
+        $left = @(Get-BroadAclResidue -Path $item -Account $Account)
+        if ($left) { $problems += "'$item' still grants access to: $($left -join ', ')" }
+    }
+    if ($problems) {
+        Write-Warning ("The engine's log directory is not locked down: $($problems -join '; '). The " +
+            "logs can contain operational/PHI detail (docs/PHI.md); remove those grants by hand.")
+    }
+}
+
 function Set-DataDirOwner {
     <#
       Make BUILTIN\Administrators the OWNER of the data directory (ADR 0183 Wave 0b). The engine gives
@@ -856,11 +906,18 @@ function Get-BroadAclResidue {
     $found = @()
     # -LiteralPath: with -Path a name holding '[' or ']' is a wildcard pattern, which can match
     # nothing and return no list at all, and an empty result here reads as a clean one.
+    #
+    # A LIST THAT CANNOT BE READ IS RETURNED AS A RESIDUE, NEVER AS NOTHING (BACKLOG #6309). Every
+    # caller reads an empty result as "the lockdown worked", so a throw or a $null from Get-Acl has
+    # to come back non-empty: whoever can reach the directory was not established. The data
+    # directory's lockdown used to report a PHI sink as locked down on exactly that empty result.
     $acl = $Acl
     if ($null -eq $acl) {
-        try { $acl = Get-Acl -LiteralPath $Path } catch {
-            Write-Warning "Could not read the ACL of '$Path' ($($_.Exception.Message))."
-            return @()
+        try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch {
+            return @("(unknown: the access list of '$Path' could not be read, $($_.Exception.Message))")
+        }
+        if ($null -eq $acl) {
+            return @("(unknown: the access list of '$Path' could not be read, Get-Acl returned nothing)")
         }
     }
     foreach ($rule in $acl.Access) {
@@ -900,6 +957,35 @@ function Get-ReparsePointAncestor {
             return "'$dir' above it is a junction, a link or a mounted volume"
         }
         $dir = Split-Path -Parent $dir
+    }
+    return ""
+}
+
+function Get-DataDirPathProblem {
+    <#
+      Why $DataDir and its log directory $LogDir cannot be locked down where they are, or "" when
+      they can (BACKLOG #6309): a folder above $DataDir, or either directory itself, is a junction, a
+      link or a mounted volume, or cannot be read. One that does not exist yet is fine; it is made.
+
+      WHY THE DATA DIRECTORY IS READ FOR THIS TOO. It holds the store and the engine's captured logs,
+      a PHI sink, and icacls follows a junction to its target. Under a junctioned folder the
+      lockdown would restrict, or fail to restrict, wherever the junction points, and whoever
+      controls the junction would choose where the PHI goes. The secrets and custody directories
+      were already read this way; the data directory was not.
+    #>
+    param([Parameter(Mandatory)][string]$DataDir, [Parameter(Mandatory)][string]$LogDir)
+    $above = Get-ReparsePointAncestor -Path $DataDir
+    if ($above) { return $above }
+    foreach ($own in @($DataDir, $LogDir)) {
+        $item = $null
+        $absent = $false
+        try { $item = Get-Item -LiteralPath $own -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { $absent = $true }
+        catch { }
+        if (-not $item -and -not $absent) { return "'$own' could not be read" }
+        if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            return "'$own' is a junction, a link or a mounted volume"
+        }
     }
     return ""
 }
@@ -1077,11 +1163,12 @@ function Set-SecretsDirAcl {
     # targeted; a listed one that survives /remove:g is refused by the read-back, and an object
     # entry is neither.
     foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account)) {
+        if ($holder.StartsWith("(")) { continue }  # an unread list names no one to remove
         $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
         & icacls $Path /remove:g $spelled | Out-Null
     }
-    # The read-back is the verdict. Get-BroadAclResidue returns nothing when it cannot read the
-    # list, so the list is read here first, and an unread one is a problem.
+    # The read-back is the verdict. The list is read here first, so an unread one is named as such;
+    # Get-BroadAclResidue also returns one as a residue (BACKLOG #6309).
     try {
         $acl = Get-Acl -LiteralPath $Path
         $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -1310,6 +1397,7 @@ function Set-CustodyDirAcl {
     $broad = Get-WellKnownBroadSids
     & icacls $Path /remove:g @broad | Out-Null
     foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account)) {
+        if ($holder.StartsWith("(")) { continue }  # an unread list names no one to remove
         $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
         & icacls $Path /remove:g $spelled | Out-Null
     }
@@ -3067,6 +3155,13 @@ foreach ($stored in @($PythonExe, $AppDirectory, $DataDir, $NssmDir, $SecretsDir
 # volume root, a junction or a file, holding no folder, and not being, holding or inside a folder
 # the service or Windows uses for anything else. Get-LockPathProblem is the -LockConfigDir rule.
 $LogDir = Join-Path $DataDir "logs"
+# Before anything acts on the service or the disk (BACKLOG #6309); Get-DataDirPathProblem says why.
+$dataDirProblem = Get-DataDirPathProblem -DataDir $DataDir -LogDir $LogDir
+if ($dataDirProblem) {
+    throw ("-DataDir '$DataDir' cannot be the data directory: $dataDirProblem. Its lockdown would " +
+        "follow the link and restrict, or fail to restrict, wherever it points. Pass -DataDir with " +
+        "a plain folder whose parents are plain folders too.")
+}
 $SecretsHolds = @($DataDir, $LogDir, (Split-Path -Parent $DbPath), $Config, $NssmDir, $AppDirectory,
     $RepoRoot, (Join-Path $ValuesAnchor "environments"), $(if ($ServiceConfig) { Split-Path -Parent $ServiceConfig }))
 # Inside any of those too: the data directory's backup would copy the plain files, and a folder
@@ -3669,6 +3764,8 @@ if ($ServiceExisted) {
 # Harden the PHI sink (review H-13): NSSM writes the engine's stdout/stderr under $LogDir, so lock the
 # data dir (logs inherit) down to SYSTEM/Administrators/(service account) - not world-readable.
 Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount
+# The log directory and the files already in it carry their own explicit entries (BACKLOG #6309).
+Set-SecureLogDirAcl -Path $LogDir -Account $ServiceAccount
 # The owner too, not only the DACL: the engine's store rule reads it (ADR 0183 Wave 0b).
 Set-DataDirOwner -Path $DataDir
 # The secrets directory (vault BACKLOG #2595 slice C, ADR 0214): the protected channel for every

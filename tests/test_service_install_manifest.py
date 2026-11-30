@@ -4509,3 +4509,156 @@ def test_the_uninstaller_hands_the_unproven_state_to_the_notice() -> None:
     text = _UNINSTALL.read_text(encoding="utf-8")
     assert "\n$script:LogonRightUnproven = $false" in text.replace("\r\n", "\n")
     assert "-LogonRightUnproven:$script:LogonRightUnproven `" in text
+
+
+# --- BACKLOG #6309: an unread list is a residue, the data path is read for links, logs locked -----
+
+
+@_windows_only
+def test_an_access_list_that_cannot_be_read_is_never_a_clean_residue(tmp_path: Path) -> None:
+    """Get-BroadAclResidue returned an empty array when Get-Acl threw, and every caller reads empty
+    as "locked down". A throw and a $null from Get-Acl must each come back as a residue. The control:
+    a folder only SYSTEM, Administrators and this account can reach reads clean."""
+    assert _SCRIPT is not None
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    # pytest's temp folders inherit an OWNER RIGHTS entry, so the control folder drops inheritance.
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  & icacls {_psq(str(clean))} /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${{me}}:(OI)(CI)F" | Out-Null
+  $res = @{{}}
+  $res['clean'] = @(Get-BroadAclResidue -Path {_psq(str(clean))} -Account $me)
+  $res['missing'] = @(Get-BroadAclResidue -Path {_psq(str(tmp_path / "no-such-dir"))} -Account $me)
+  function Get-Acl {{ param($LiteralPath, $Path, $ErrorAction) $null }}
+  $res['null'] = @(Get-BroadAclResidue -Path {_psq(str(clean))} -Account $me)
+  $res | ConvertTo-Json -Compress
+"""
+    got = json.loads(
+        _ok(_extract(_SCRIPT, ["Get-BroadAclResidue"], body), tmp_path).strip().splitlines()[-1]
+    )
+
+    def items(key: str) -> list[str]:
+        value = got.get(key)
+        if value is None:
+            return []
+        return [value] if isinstance(value, str) else [str(v) for v in value]
+
+    assert items("clean") == [], f"CONTROL FAILED: a folder only we can reach is not clean: {got}"
+    for key in ("missing", "null"):
+        found = items(key)
+        assert found, f"an access list that could not be read ({key}) came back clean"
+        assert "could not be read" in found[0], found
+
+
+@_windows_only
+def test_the_data_directory_refuses_a_link_above_or_at_it(tmp_path: Path) -> None:
+    """Get-DataDirPathProblem refuses a junction above -DataDir, at -DataDir and at its log
+    directory, and passes a plain path, and one that does not exist yet (the controls)."""
+    assert _SCRIPT is not None
+    real = tmp_path / "real"
+    (real / "MF" / "logs").mkdir(parents=True)
+    (real / "elsewhere").mkdir()
+    plain = tmp_path / "plain" / "MF"
+    (plain / "logs").mkdir(parents=True)
+    body = rf"""
+  $root = {_psq(str(tmp_path))}
+  New-Item -ItemType Junction -Path (Join-Path $root 'jparent') -Target {_psq(str(real))} | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $root 'jdata') | Out-Null
+  New-Item -ItemType Junction -Path (Join-Path $root 'jdata\MF') -Target {_psq(str(real / "elsewhere"))} | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $root 'jlogs\MF') -Force | Out-Null
+  New-Item -ItemType Junction -Path (Join-Path $root 'jlogs\MF\logs') -Target {_psq(str(real / "elsewhere"))} | Out-Null
+  $res = @{{}}
+  foreach ($case in @(
+      @{{ key = 'plain'; dir = {_psq(str(plain))} }},
+      @{{ key = 'new'; dir = (Join-Path $root 'not-yet\MF') }},
+      @{{ key = 'parent'; dir = (Join-Path $root 'jparent\MF') }},
+      @{{ key = 'self'; dir = (Join-Path $root 'jdata\MF') }},
+      @{{ key = 'logs'; dir = (Join-Path $root 'jlogs\MF') }})) {{
+    $res[$case.key] = Get-DataDirPathProblem -DataDir $case.dir -LogDir (Join-Path $case.dir 'logs')
+  }}
+  $res | ConvertTo-Json -Compress
+"""
+    got = json.loads(
+        _ok(
+            _extract(_SCRIPT, ["Get-DataDirPathProblem", "Get-ReparsePointAncestor"], body),
+            tmp_path,
+        )
+        .strip()
+        .splitlines()[-1]
+    )
+    assert got["plain"] == "" and got["new"] == "", f"CONTROL FAILED: a plain path refused: {got}"
+    for key, needle in (("parent", "jparent"), ("self", "jdata"), ("logs", "logs")):
+        assert "junction" in got[key] and needle in got[key], f"{key}: {got}"
+
+
+@_windows_only
+def test_the_log_directory_and_its_files_lose_their_explicit_broad_grants(tmp_path: Path) -> None:
+    """Set-SecureLogDirAcl takes an explicit Users grant off the logs directory and off a file
+    already in it, and names an OWNER RIGHTS entry on a file, which it leaves. The control reads each
+    grant on before the lockdown, so its absence afterwards means something."""
+    assert _SCRIPT is not None
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    old = logs / "service-old.log"
+    old.write_text("synthetic\n", encoding="utf-8")
+    owner = logs / "service-owner.log"
+    owner.write_text("synthetic\n", encoding="utf-8")
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $logs = {_psq(str(logs))}; $old = {_psq(str(old))}; $owner = {_psq(str(owner))}
+  # pytest's temp folders inherit an OWNER RIGHTS entry; the data directory's lockdown, which runs
+  # first in the installer, leaves the logs directory none to inherit.
+  & icacls $logs /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${{me}}:(OI)(CI)F" | Out-Null
+  & icacls $logs /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+  & icacls $old /grant '*S-1-5-32-545:R' | Out-Null
+  & icacls $owner /grant '*S-1-3-4:R' | Out-Null
+  function Sids($p) {{ @((Get-Acl -LiteralPath $p).Access | Where-Object {{ -not $_.IsInherited }} |
+    ForEach-Object {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }}) }}
+  $res = @{{ beforeDir = Sids $logs; beforeOld = Sids $old; beforeOwner = Sids $owner }}
+  $warn = @(& {{ Set-SecureLogDirAcl -Path $logs -Account $me }} 3>&1 |
+    Where-Object {{ $_ -is [System.Management.Automation.WarningRecord] }} | ForEach-Object {{ "$_" }})
+  $res['afterDir'] = Sids $logs; $res['afterOld'] = Sids $old; $res['afterOwner'] = Sids $owner
+  $res['warn'] = $warn -join ' | '
+  $res | ConvertTo-Json -Compress
+"""
+    got = json.loads(
+        _ok(
+            _extract(
+                _SCRIPT,
+                ["Set-SecureLogDirAcl", "Get-WellKnownBroadSids", "Get-BroadAclResidue"],
+                body,
+            ),
+            tmp_path,
+        )
+        .strip()
+        .splitlines()[-1]
+    )
+
+    def sids(key: str) -> list[str]:
+        value = got.get(key)
+        if value is None:
+            return []
+        return [value] if isinstance(value, str) else [str(v) for v in value]
+
+    users = "S-1-5-32-545"
+    assert users in sids("beforeDir") and users in sids("beforeOld"), f"CONTROL FAILED: {got}"
+    assert "S-1-3-4" in sids("beforeOwner"), f"CONTROL FAILED: {got}"
+    assert users not in sids("afterDir"), f"Users kept its grant on the logs directory: {got}"
+    assert users not in sids("afterOld"), f"Users kept its grant on a log file: {got}"
+    assert "S-1-3-4" in sids("afterOwner"), "an OWNER RIGHTS entry on a file was removed"
+    assert "service-owner.log" in got["warn"] and "OWNER RIGHTS" in got["warn"], got["warn"]
+    assert "service-old.log" not in got["warn"], f"a cleaned file was still named: {got['warn']}"
+
+
+def test_the_data_path_is_judged_before_anything_and_the_logs_are_locked_after_the_data_dir() -> (
+    None
+):
+    """Read from the script's text: the data path check runs before the data directory is made, and
+    the log lockdown runs after the data directory's (BACKLOG #6309)."""
+    text = _script_text()
+    check = text.index("$dataDirProblem = Get-DataDirPathProblem -DataDir $DataDir -LogDir $LogDir")
+    made = text.index("New-Item -ItemType Directory -Force -Path $DataDir")
+    assert check < made, "the data path is judged after the data directory is made"
+    data_lock = text.index("\nSet-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount")
+    log_lock = text.index("\nSet-SecureLogDirAcl -Path $LogDir -Account $ServiceAccount")
+    assert data_lock < log_lock, "the log directory is locked before the data directory"

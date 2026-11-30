@@ -1363,6 +1363,14 @@ icacls "C:\ProgramData\MessageFoundry\logs" /inheritance:r `
   /grant "Administrators:(OI)(CI)F" "NT SERVICE\MessageFoundry:(OI)(CI)M"
 ```
 
+The install script locks the data directory, and the log directory inherits from it. It also
+removes the well-known broad groups' explicit grants from the log directory and from the files
+directly in it, and warns, naming each one, when that directory or such a file still grants access
+to anyone but SYSTEM, Administrators and the service account; at least an OWNER RIGHTS entry on a
+file is left for you, and a folder inside the log directory is not entered (BACKLOG #6309). It
+refuses, before it changes anything, a `-DataDir` that is a junction, a link or a mounted volume,
+that sits below one, or whose `logs` folder is one, since its lockdown would follow the link.
+
 ### Who owns which log file, and what happens when one cannot be written
 
 Two things can write log files here, and **each file has exactly one owner** — two rotators renaming
