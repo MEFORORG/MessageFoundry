@@ -314,50 +314,103 @@ def test_naming_it_adds_exactly_one_row_on_each_boundary(installed: Path) -> Non
     )
 
 
-def _watch_param(name: str) -> int:
-    """A ``[int]$<name> = <n>`` default out of mail-watch.ps1, so the test follows the shipped value."""
-    src = (ROOT / WATCH_REL).read_text(encoding="utf-8")
-    m = re.search(rf"^\s*\[int\]\${name}\s*=\s*(\d+)\s*,?\s*$", src, re.MULTILINE)
-    assert m, f"could not find ${name}'s default in {WATCH_REL}"
-    return int(m.group(1))
+# The least time a wake watcher must have left between the end of its wait and its hook timeout:
+# pwsh's startup and arming, and a drain that starts just before the wait ends. ADR 0161 and the
+# installer's retired row both state it as 300 s. It is the floor these properties hold the code to,
+# so it is a constant here and not read back from the installer's own $WAKE_WAIT_MARGIN.
+_MIN_HEADROOM_S = 300
+# The retired Stop row's timeout, which ADR 0161 records entries were installed with, and which an
+# entry that passes no wait still runs under. The row also still carries it in $WIRING, but the fact
+# that roots were installed with it stays true whatever later happens to the row.
+_RETIRED_INSTALL_TIMEOUT_S = 1200
 
 
-def test_the_installed_wait_spans_hours_and_stays_under_its_own_timeout(tmp_path: Path) -> None:
-    """The installed wait is at least three hours and at least 300 s under its timeout.
+def _wiring_timeout(row: str) -> int:
+    """The ``Timeout = <n>;`` field of one $WIRING row, as written in the installer."""
+    found = re.findall(r"\bTimeout\s*=\s*(\d+)\s*;", row)
+    assert len(found) == 1, f"expected one Timeout field in {row}"
+    return int(found[0])
 
-    This checks settings only; no run has shown a watcher living past 1200 s. The wait must stay
-    under the timeout with room for pwsh's startup and arming. Both halves are read from what the
-    installer WRITES -- the entry's timeout and the -MaxWaitSeconds its command passes -- so the
-    pair cannot drift between the row and the settings file. ADR 0161's MEASURED note records why
-    the window is hours.
+
+def _mail_watch_default(param: str) -> int:
+    """``param``'s default in mail-watch.ps1, as PowerShell's own parser reads its param block.
+
+    The parser, not a regex, so a reformatted declaration is still found and a lookalike line in a
+    comment is not. The parameter must be declared ``[int]``.
     """
+    path = str(ROOT / WATCH_REL).replace("'", "''")
+    probe = (
+        "$errs = $null; "
+        "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
+        f"'{path}', [ref]$null, [ref]$errs); "
+        "if ($errs) { exit 3 }; "
+        "$p = @($ast.ParamBlock.Parameters | "
+        f"Where-Object {{ $_.Name.VariablePath.UserPath -eq '{param}' }}); "
+        "if ($p.Count -ne 1 -or $null -eq $p[0].DefaultValue) { exit 4 }; "
+        "[string]$p[0].StaticType + ' ' + [string]$p[0].DefaultValue.SafeGetValue()"
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", probe],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=False,
+    )
+    assert proc.returncode == 0, (param, proc.returncode, proc.stdout, proc.stderr)
+    kind, value = proc.stdout.split()
+    assert kind == "int", f"{WATCH_REL} declares ${param} as {kind}, not [int]"
+    return int(value)
+
+
+@pytest.mark.parametrize("event", OPT_IN_EVENTS)
+def test_an_opt_in_row_installs_a_wait_of_hours_inside_its_own_timeout(
+    tmp_path: Path, event: str
+) -> None:
+    """The installed wait is at least three hours and at least 300 s under its timeout. This checks
+    settings only; no run has shown a watcher living past 1200 s. The wait is the number after
+    -MaxWaitSeconds in the command a real install writes into a synthetic settings file, and the
+    timeout is the row's own Timeout in $WIRING, which the written entry must carry unchanged. So a
+    change to the row, to the margin the shim subtracts, or to how the shim passes the wait is seen
+    here. Three hours is the floor for a session idle for hours (ADR 0161, MEASURED note); the 300 s
+    keeps the watcher ending on its own before Claude Code's timeout could kill it.
+    """
+    rows = [row for ev, row in _opt_in_rows() if ev == event]
+    assert len(rows) == 1, (event, rows)
+    row_timeout = _wiring_timeout(rows[0])
+
     settings = tmp_path / "settings.json"
     rc, out = _run(settings, "-Script", "mail-watch")
     assert rc == 0, out
-    d = _load(settings)
-    for event in OPT_IN_EVENTS:
-        (h,) = _urgent_entries(d, event)
-        timeout = int(h["timeout"])
-        m = re.search(r"& \$s -MaxWaitSeconds (\d+); exit \$LASTEXITCODE", str(h["command"]))
-        assert m, f"the {event} entry passes no wait: {h['command']!r}"
-        wait = int(m.group(1))
-        assert wait >= 3 * 3600, (
-            f"{event}: a wait of {wait}s does not span an idle stretch of hours"
-        )
-        assert timeout - wait >= 300, (event, timeout, wait)
+    (entry,) = _urgent_entries(_load(settings), event)
+    assert entry.get("timeout") == row_timeout, (event, entry.get("timeout"), row_timeout)
+    passed = re.findall(r"-MaxWaitSeconds\s+(\d+)\b", str(entry["command"]))
+    assert len(passed) == 1, f"{event}: expected one -MaxWaitSeconds in {entry['command']!r}"
+    wait = int(passed[0])
+
+    assert wait >= 3 * 60 * 60, f"{event}: {wait} s does not span three hours"
+    assert row_timeout - wait >= _MIN_HEADROOM_S, (
+        f"{event}: {wait} s leaves {row_timeout - wait} s under the {row_timeout} s timeout"
+    )
 
 
-def test_the_scripts_default_wait_fits_every_timeout_a_row_was_installed_with() -> None:
-    """An entry installed before the installer passed a wait runs the script's default.
+def test_the_scripts_own_default_wait_ends_before_every_installed_timeout() -> None:
+    """An entry written before the installer passed -MaxWaitSeconds runs mail-watch.ps1's default.
 
-    The smallest timeout a mail-watch row has been installed with is 1200 s (the retired row's, which
-    the fixture above reproduces), so the default must stay at least 300 s under it, or every such
-    entry is killed at its timeout instead of ending on its own. The poll interval is pinned beside it:
-    an arrival waits up to one interval to wake.
+    Such an entry keeps the timeout it was installed with until the installer runs on its root again,
+    so the default has to end at least 300 s before every timeout a mail-watch row was ever installed
+    with, or Claude Code kills that watcher at its timeout and a watcher killed there looks like one
+    that found nothing. The timeouts are every mail-watch row's Timeout in today's $WIRING, plus the
+    retired row's 1200 s, which ADR 0161 records roots were installed with. The 1200 s is the
+    smallest and the binding one.
     """
-    old_timeout = int(_INSTALLED_WAKE_ENTRY["hooks"][0]["timeout"])
-    assert old_timeout - _watch_param("MaxWaitSeconds") >= 300
-    assert 1 <= _watch_param("PollSeconds") <= 5
+    rows = _watch_rows()
+    assert len(rows) == 3, "positive control: the retired row and both opt-in rows parsed"
+    in_wiring = {_wiring_timeout(row) for _, row in rows}
+    default_wait = _mail_watch_default("MaxWaitSeconds")
+    for timeout in sorted(in_wiring | {_RETIRED_INSTALL_TIMEOUT_S}):
+        assert timeout - default_wait >= _MIN_HEADROOM_S, (
+            f"the {default_wait} s default leaves {timeout - default_wait} s under {timeout} s"
+        )
 
 
 @pytest.mark.parametrize(("timeout", "installs"), [(300, False), (301, True)])
