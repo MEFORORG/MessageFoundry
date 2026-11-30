@@ -2811,8 +2811,9 @@ not ASCII, and each field of a line the cut-shape check reads, is also read fold
 compatibility form with each Unicode dash (category Pd), the minus sign and at least the
 look-alikes `_HYPHEN_LOOKALIKES` in `leak.py` names written `-`, so a dashed SSN or phone written
 with a fullwidth hyphen or an en dash is found, and so is one a field separator read that way
-cuts (BACKLOG #5654). A dash look-alike outside that set is read as written, so a shape written
-with one passes. The MRN-typed check reads every
+cuts (BACKLOG #5654). A dash the check does not read as `-` lets the shape pass, at least a
+look-alike outside that set, a soft hyphen, which the invisible-character pass drops, and a dash
+written as a multi-byte hex escape such as `\XE28093\`. The MRN-typed check reads every
 component, its first subcomponent and each subcomponent of components 5, 7 and 13, as written,
 decoded, and with invisible characters removed, each trimmed, also folded to Unicode
 compatibility form, and never split; `tests/test_anon_b224_5654.py` is the specification

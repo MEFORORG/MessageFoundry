@@ -1,4 +1,4 @@
-- **The default anonymization rules map 37 more person fields of PID, NK1, GT1, EVN, PD1, IN1 and
+- **The default anonymization rules map 37 more fields of PID, NK1, GT1, EVN, PD1, IN1 and
   IN2.** Before, plain `anonymize` passed them through as captured: among them the Medicare card,
   Medicaid case and military id numbers, the insured's phones and contact names, the mother's
   maiden name in `IN2-40`, the duplicate patient id in `PD1-10`, the job codes `NK1-11` and

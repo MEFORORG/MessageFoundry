@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""The default rules map the person fields of EVN, PD1, IN1 and IN2, the job codes NK1-11 and
+"""The default rules map fields of EVN, PD1, IN1 and IN2, the job codes NK1-11 and
 GT1-50 and the v2.7 telecoms PID-40 and NK1-40/41, that BACKLOG #5533's third pass left unmapped.
 
 After the third pass (``tests/test_anon_5533_third_pass.py``) the rules comment named NK1-11 and

@@ -167,7 +167,7 @@ class FieldRule:
 # NK1-12/26/38, MRG-2/5/6 and PV1-5/37/50/52. A third pass mapped the dates PID-33, NK1-8/9,
 # GT1-13/14/31/32 and PV1-25/30/35, and the job titles NK1-10 and GT1-49. A fourth pass mapped
 # the job codes NK1-11 and GT1-50, whose third component is free text, the v2.7 telecoms PID-40
-# and NK1-40/41, and the person fields of EVN, PD1, IN1 and IN2: EVN-5, PD1-10/14,
+# and NK1-40/41, and fields of EVN, PD1, IN1 and IN2: EVN-5, PD1-10/14,
 # IN1-9/14/28/30/52 and IN2-1/6/7/8/9/10/12/13/22/23/26/40/46/47/49/50/52/53/58/61/63/64/69/70.
 # Its ids take FREETEXT, not ID or MRN: those kinds keep CX.3 to CX.6, CX.9 and CX.10 as the
 # sender wrote them, and before this pass require_full_coverage refused any value in the field.
