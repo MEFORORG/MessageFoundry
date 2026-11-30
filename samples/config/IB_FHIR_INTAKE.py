@@ -43,7 +43,7 @@ def route(msg):
     # JSON but is malformed lets FhirPeek.parse raise below → ERROR/dead-letter (count-and-log).
     # A non-HL7 body is decoded verbatim, so a file saved with a UTF-8 BOM keeps U+FEFF, which
     # str.lstrip() leaves in place. Strip it first, as FhirPeek and FhirResource do.
-    if not msg.raw.lstrip("﻿").lstrip().startswith("{"):
+    if not msg.raw.lstrip("\N{ZERO WIDTH NO-BREAK SPACE}").lstrip().startswith("{"):
         return []
     peek = FhirPeek.parse(msg.raw)  # cheap shallow read, no [fhir] extra
     if peek.resource_type in ("Patient", "Observation"):
