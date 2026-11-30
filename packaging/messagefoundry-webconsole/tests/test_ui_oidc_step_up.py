@@ -1100,8 +1100,38 @@ async def test_the_refusal_page_says_whether_its_retry_continues(
             assert refused.status_code == 403
             assert continuation_issued(session, _UNLOCK) is not lapsed
         assert ("nothing will run" in refused.text) is lapsed
-        assert ("has expired" in refused.text) is lapsed
+        assert ("is no longer open" in refused.text) is lapsed
         assert "not started by an action" not in refused.text
+
+
+@pytest.mark.parametrize("issued_again", [True, False], ids=["issued-again", "spent"])
+async def test_an_auto_retry_refusal_page_says_whether_its_retry_runs_the_action(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, issued_again: bool
+) -> None:
+    """Vault BACKLOG #8161 item 34, an auto-retry target. The start leg spent the issue it staged,
+    but a gate may issue the action again meanwhile, and the retry's start then takes that issue
+    and runs the action. RED when: the page says nothing will run while the retry would run it.
+    CONTROL: with the issue spent, the page says the request is no longer open."""
+    service = await _service(engine, _FakeLdap())
+    async with _client(engine, service) as c:
+        await _federated_sign_in(service, c, monkeypatch)
+        issue_continuation(c, _NEXT)
+        start = await _start_step_up(c)
+        if issued_again:
+            issue_continuation(c, _NEXT)  # another click on the action, refused by its gate
+        state = dict(parse_qsl(urlsplit(idp_url(start)).query))["state"]
+        session = c.cookies.get("mf_session")
+        c.cookies.delete("mf_session")
+        refused = await c.get(
+            "/ui/oidc/callback",
+            params={"error": "access_denied", "state": state},
+            headers=_CROSS_SITE_NAV,
+            follow_redirects=False,
+        )
+        assert refused.status_code == 403, refused.text
+        assert session is not None and continuation_issued(session, _NEXT) is issued_again
+        assert ("nothing will run" in refused.text) is not issued_again
+        assert ("is no longer open" in refused.text) is not issued_again
 
 
 async def test_the_refusal_page_reads_an_issue_another_reauth_gave_back(

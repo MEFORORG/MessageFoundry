@@ -1015,8 +1015,9 @@ def _points_at_configuration(operation: str, code: int | None) -> bool:
 
     A code in :data:`_CONFIGURATION_CODES` does on any operation. invalidCredentials (49) does on
     the service-account bind alone (vault BACKLOG #8161 item 1): the DN and password it refused
-    are ``[auth].ad_bind_dn`` and its password, which recur on every attempt until an operator
-    fixes them. Read as unavailable, a wrong service password would stop the reconciler's
+    are ``[auth].ad_bind_dn`` and its password, which usually recur on every attempt until an
+    operator fixes them. A locked-out service account answers 49 too and can clear by itself; it
+    still reads as misconfigured, and its alert is resolved by hand. Read as unavailable, a wrong service password would stop the reconciler's
     revocation and page only once the outage lasted. A user bind's 49 is that user's password,
     and never reaches here: ``authenticate``, which the step-up re-bind calls, reads it as a
     refused password.

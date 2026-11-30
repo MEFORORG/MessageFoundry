@@ -748,6 +748,7 @@ def test_a_held_flow_claim_counts_as_continuing_and_follows_a_rotation(
     monkeypatch.setattr(_auth, "_ISSUED_CONTINUATIONS", _auth._IssuedContinuations())
     monkeypatch.setattr(_auth, "_FLOW_CLAIMS", type(_auth._FLOW_CLAIMS)())
     monkeypatch.setattr(_auth, "_FLOW_CLAIM_IDS", {})
+    monkeypatch.setattr(_auth, "_FLOW_SESSIONS", type(_auth._FLOW_SESSIONS)())
     page = "/ui/unlock/page"
     action = _auth.UiWriteAction(
         re.compile(re.escape(page)),
@@ -781,6 +782,7 @@ def test_a_flow_claim_in_its_own_callback_does_not_count_as_continuing(
     monkeypatch.setattr(_auth, "_ISSUED_CONTINUATIONS", _auth._IssuedContinuations())
     monkeypatch.setattr(_auth, "_FLOW_CLAIMS", type(_auth._FLOW_CLAIMS)())
     monkeypatch.setattr(_auth, "_FLOW_CLAIM_IDS", {})
+    monkeypatch.setattr(_auth, "_FLOW_SESSIONS", type(_auth._FLOW_SESSIONS)())
     page = "/ui/unlock/page"
     action = _auth.UiWriteAction(
         re.compile(re.escape(page)),
@@ -923,6 +925,7 @@ def test_a_flow_return_in_progress_keeps_its_issue_from_other_reauths(
     monkeypatch.setattr(_auth, "_ISSUED_CONTINUATIONS", _auth._IssuedContinuations())
     monkeypatch.setattr(_auth, "_FLOW_CLAIMS", type(_auth._FLOW_CLAIMS)())
     monkeypatch.setattr(_auth, "_FLOW_CLAIM_IDS", {})
+    monkeypatch.setattr(_auth, "_FLOW_SESSIONS", type(_auth._FLOW_SESSIONS)())
     page = "/ui/connections/purge-confirm"
     action = _auth.lookup_ui_action(page)
     assert action is not None and action.binds_unlock_grant
@@ -948,6 +951,7 @@ def test_a_lapsed_held_issue_mints_nothing_even_unpruned(monkeypatch: pytest.Mon
     monkeypatch.setattr(_auth, "_ISSUED_CONTINUATIONS", _auth._IssuedContinuations())
     monkeypatch.setattr(_auth, "_FLOW_CLAIMS", type(_auth._FLOW_CLAIMS)())
     monkeypatch.setattr(_auth, "_FLOW_CLAIM_IDS", {})
+    monkeypatch.setattr(_auth, "_FLOW_SESSIONS", type(_auth._FLOW_SESSIONS)())
     page = "/ui/connections/purge-confirm"
     action = _auth.lookup_ui_action(page)
     assert action is not None and action.binds_unlock_grant

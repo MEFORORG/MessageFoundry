@@ -88,6 +88,7 @@ from .._auth import (
     login_redirect_response,
     lookup_ui_action,
     must_change_target,
+    note_flow_session,
     oidc_flow_cookie_name,
     reauth_landing,
     session_token,
@@ -189,8 +190,9 @@ def _step_up_refusal(
     retry this page offers continues to it only while the issue has not lapsed. Once it has, the
     put-back drops it and the retry continues to nothing, and this page says so: it asks
     :func:`flow_retry_continues` rather than whether the target is an unlock page (vault BACKLOG
-    #8161 item 34). An unlock target that will not continue was issued to the session, so the page
-    says its request expired rather than that the session never started it.
+    #8161 item 34). A registered target was staged only because it was issued to the session, so
+    when it will not continue the page says its request is no longer open, rather than that the
+    session never started it.
     """
     next_ = _step_up_target(return_to)
     continues = flow_retry_continues(flow_id, claim, next_)
@@ -201,7 +203,7 @@ def _step_up_refusal(
         continues=continues,
         error=error,
         status_code=status_code,
-        expired=not continues and is_unlock_action(next_),
+        expired=not continues and lookup_ui_action(next_) is not None,
     )
 
 
@@ -579,6 +581,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # callback puts it back when the flow ends refused, so the retry the refusal page offers
         # continues only while the issue has not lapsed, and drops it on a success, so one issue
         # mints at most one grant.
+        note_flow_session(flow_id, token)
         if action.unlock:
             hold_claim_for_flow(flow_id, claim)
         return _idp_hop(request, auth, flow_id, authorization_url, session=True)

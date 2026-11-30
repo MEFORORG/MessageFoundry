@@ -70,6 +70,7 @@ __all__ = [
     "continuation_issued",
     "flow_retry_continues",
     "hold_claim_for_flow",
+    "note_flow_session",
     "settle_flow_claim",
     "take_flow_claim",
     "effective_https",
@@ -1290,7 +1291,9 @@ class _IssuedContinuations:
 
     def issued(self, token: str | None, next_path: str) -> bool:
         """Whether a live entry exists for this session and ``next_path``. Does not consume it."""
-        return bool(token) and self.issued_to(hash_token(token or ""), next_path)
+        if not token:
+            return False
+        return self.issued_to(hash_token(token), next_path)
 
     def issued_to(self, session_hash: str, next_path: str) -> bool:
         """:meth:`issued`, for a session known by its hash, such as a federated callback's, which
@@ -1479,14 +1482,14 @@ def flow_retry_continues(flow_id: str, claim: ContinuationClaim | None, next_pat
     returned for the flow, or ``None`` before it ran; either names the session, which the callback
     cannot read from its cookie; failing both, :data:`_FLOW_SESSIONS` does, as after another
     re-auth took the flow's issue. With no session to ask, the answer is no, so the page errs toward
-    saying nothing will run. A window-only unlock page always continues, and a target that is not
-    an unlock page never does: an auto-retry action's issue was spent by the start leg. Whether a
-    target is an unlock page is :func:`is_unlock_action`'s answer, as on the callback's success
-    branch."""
-    if not is_unlock_action(next_path):
-        return False
+    saying nothing will run. A window-only unlock page always continues. An auto-retry action
+    continues as a bound unlock page does, only while the session holds a live issue for it: the
+    start leg spent the one it staged, but a gate may have issued it again since, and the retry's
+    start takes that one and runs the action."""
     action = lookup_ui_action(next_path)
-    if action is None or not action.continues_only_when_issued:
+    if action is None:
+        return False
+    if not action.continues_only_when_issued:
         return True
     session_hash = claim._session_hash if claim is not None else None
     if session_hash is None:
@@ -1519,8 +1522,20 @@ def hold_claim_for_flow(flow_id: str, claim: ContinuationClaim) -> None:
     _FLOW_CLAIM_IDS.setdefault(claim._session_hash, {})[claim._next_path] = flow_id
     while len(_FLOW_CLAIMS) > _REAUTH_CONTINUATION_SESSIONS_MAX:
         _drop_flow_claim(next(iter(_FLOW_CLAIMS)))
+    _note_flow_session_hash(flow_id, claim._session_hash)
+
+
+def note_flow_session(flow_id: str, token: str | None) -> None:
+    """Remember which session staged the federated step-up flow ``flow_id``, for the page a
+    refused return of it renders (:func:`flow_retry_continues`). Call it for every staged flow,
+    whatever its target; with no token it remembers nothing."""
+    if token:
+        _note_flow_session_hash(flow_id, hash_token(token))
+
+
+def _note_flow_session_hash(flow_id: str, session_hash: str) -> None:
     _FLOW_SESSIONS.pop(flow_id, None)
-    _FLOW_SESSIONS[flow_id] = claim._session_hash
+    _FLOW_SESSIONS[flow_id] = session_hash
     while len(_FLOW_SESSIONS) > _REAUTH_CONTINUATION_SESSIONS_MAX:
         _FLOW_SESSIONS.popitem(last=False)
 

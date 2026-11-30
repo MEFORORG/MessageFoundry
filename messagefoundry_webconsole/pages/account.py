@@ -339,16 +339,17 @@ def _reauth_purpose(label: str, *, continues: bool, expired: bool = False) -> Ma
     It names the action, so the operator typing the password can check it. When ``continues`` is
     False the action will NOT run after the confirmation -- the console did not issue it to this
     session -- and the page says so, rather than letting the operator believe it ran. ``expired``
-    says the console did issue it and the issue is gone, as after a refused federated return
-    (vault BACKLOG #8161 item 34), so the page does not say the session never started it."""
+    says the console did issue it and the issue is gone, lapsed or taken, as after a refused
+    federated return (vault BACKLOG #8161 item 34), so the page does not say the session never
+    started it."""
     named = el("p", "Confirm it's you to: ", el("strong", label), class_="muted")
     if continues:
         return named
     warning = el(
         "p",
         (
-            "The request this confirmation was for has expired, so nothing will run after you"
-            " confirm. You will return to the console and can open the page again."
+            "The request this confirmation was for is no longer open, so nothing will run after"
+            " you confirm. You will return to the console and can start it again."
             if expired
             else "This confirmation was not started by an action in this session, so nothing will"
             " run after you confirm. You will return to the console and can start the action"

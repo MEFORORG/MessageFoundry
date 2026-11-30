@@ -893,20 +893,21 @@ def test_a_consumed_flows_age_stops_at_its_consumption() -> None:
     assert cache.age(got) == 0.5
 
 
-def test_staging_a_consumed_flow_again_clears_its_consume_stamp() -> None:
-    """RED when: ``FlowCache.put`` keeps the ``redeemed_at`` of a flow consumed earlier (vault
-    BACKLOG #8161 item 42), so the staged copy's age ends before it starts and reads negative."""
+def test_a_consumed_flow_is_never_staged_again() -> None:
+    """RED when: ``FlowCache.put`` stages a flow consumed earlier, keeping its ``redeemed_at``
+    (vault BACKLOG #8161 item 42), so the staged copy's age ends before it starts. A flow is
+    single-use, so the cache refuses it and stages nothing. CONTROL: a fresh flow still stages."""
     clock = [0.0]
     cache = oidc.FlowCache(clock=lambda: clock[0])
     flow_id, flow = oidc.start_flow(cache, return_to="/ui", client_ip="10.0.0.1")
     clock[0] = 0.5
     got, consumed = cache.pop_if_state_matches(flow_id, flow.state)
     assert consumed and got is not None and got.redeemed_at == 0.5
-    clock[0] = 10.0
-    staged = cache.put(flow_id, got)
-    assert staged.redeemed_at is None and staged.started == 10.0
-    clock[0] = 12.0
-    assert cache.age(staged) == 2.0
+    with pytest.raises(ValueError, match="consumed"):
+        cache.put(flow_id, got)
+    assert cache.peek(flow_id) is None
+    staged = cache.put(flow_id, replace(got, redeemed_at=None))
+    assert staged.started == 0.5 and cache.peek(flow_id) is not None
 
 
 def test_a_flow_is_consumed_only_by_its_own_state() -> None:

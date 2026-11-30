@@ -236,12 +236,14 @@ class FlowCache:
         """Stage ``flow`` under ``sha256(flow_id)``, enforcing the global and per-IP caps, and return
         the staged copy, stamped with the instant it was staged and a deadline of that instant
         plus this cache's TTL. Both read this cache's clock, and any deadline ``flow`` carried is
-        replaced, so no caller can set one on another clock. Any ``redeemed_at`` it carried is
-        cleared, so :meth:`age` of the staged copy runs from this staging, not from an earlier
-        consume (vault BACKLOG #8161 item 42).
+        replaced, so no caller can set one on another clock. A flow already consumed, one that
+        carries ``redeemed_at``, is refused with :class:`ValueError`: a flow is single-use, and
+        staged again its age would end at the earlier consume (vault BACKLOG #8161 item 42).
 
         A cap of ``0`` or below refuses every flow, an empty cache included: ``0`` does not mean
         unlimited."""
+        if flow.redeemed_at is not None:
+            raise ValueError("a consumed OIDC flow is never staged again")
         now = self._clock()
         self._prune(now)
         if len(self._entries) >= self._global_cap:
@@ -255,7 +257,7 @@ class FlowCache:
                 f"OIDC login refused: too many pending flows from {flow.client_ip} "
                 f"({self._per_ip_cap})."
             )
-        staged = replace(flow, started=now, deadline=now + self._ttl, redeemed_at=None)
+        staged = replace(flow, started=now, deadline=now + self._ttl)
         self._entries[self._key(flow_id)] = staged
         return staged
 
