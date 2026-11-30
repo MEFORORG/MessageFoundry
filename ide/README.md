@@ -236,19 +236,21 @@ and uses your user value or the default instead, until you trust the workspace (
   trusted window), also judges a value spelled outside the folder, which earlier releases passed
   unchecked. It refuses at least these:
   - a value that starts with a device prefix such as `\\?\`, `\??\` or `\\.\`, at least
-    `\\?\C:\Windows`, before it reads the value's folders. Spell the path with its drive letter
-    or share instead;
+    `\\?\C:\Windows`, before the placement below reads anything. Spell the path with its drive
+    letter or share instead;
   - a value spelled outside the folder with a server, share, folder or file name on it that ends in
-    a dot or a space or holds a colon, or a folder or file name on it that is a device name, at
-    least `C:/Windows.`, `C:/a:b/c` and `C:/Windows/nul`, before it reads the value's folders.
-    Remove the trailing dot, space or colon, or rename the folder or file;
+    a dot or a space or holds a colon, or a folder or file name on it that is a device name, with
+    or without an extension, at least `C:/Windows.`, `C:/a:b/c`, `C:/Windows/nul` and
+    `C:/tools/con.d/cfg.toml`, before the placement below reads anything. Remove the trailing dot,
+    space or colon, or rename the folder or file;
   - a value spelled outside the folder whose place cannot be read, at least for a dangling link on
     it, a folder on it that cannot be read for a reason other than its absence, or a workspace
     folder that cannot be read. Make those folders readable, or name a path whose folders can be
     read;
   - a value spelled outside the folder that reaches it by another spelling, when the same path
-    spelled from the folder is refused by the list above. A junction onto the folder from outside
-    it and the `X$` admin share of the folder's drive on localhost were measured to be placed, with
+    spelled from the folder, with any `..` in the value already collapsed, is refused by the list
+    above. A `..` in such a value is not refused. A junction onto the folder from outside it and
+    the `X$` admin share of the folder's drive on localhost were measured to be placed, with
     standalone Node v24.20.0, not the editor's runtime. Fix it as for that list.
 
   The refusal names the setting and lists the causes and remedies. To place a value that passes the
