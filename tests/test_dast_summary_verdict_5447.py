@@ -28,6 +28,7 @@ from tests.test_dast_policy_shape_5443 import _receipt as _auth_receipt
 from tests.test_dast_policy_shape_5443 import _stub_sweep as _stub_auth_sweep
 
 _CNM = "COULD NOT MEASURE (fail closed)"
+_UNWRITTEN = f"{_CNM}: the receipt could not be written (judged PASS)"
 
 
 def test_control_auth_sweep_summary_says_pass_when_the_receipt_is_written(
@@ -53,7 +54,7 @@ def test_auth_sweep_summary_does_not_say_pass_when_the_receipt_fails(
     assert code == 2
     text = summary.read_text(encoding="utf-8")
     assert "\n- PASS\n" not in text, text
-    assert f"\n- {_CNM}\n" in text, text
+    assert f"\n- {_UNWRITTEN}\n" in text, text
 
 
 def _stub_ingress(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -88,7 +89,7 @@ def test_ingress_sweep_summary_does_not_say_pass_when_the_receipt_fails(
     unwritable = tmp_path / "receipt-dir"
     unwritable.mkdir()
     assert ingress_sweep.main(["--summary", str(summary), "--receipt", str(unwritable)]) == 2
-    assert summary.read_text(encoding="utf-8") == f"## verdict: {_CNM}\n"
+    assert summary.read_text(encoding="utf-8") == f"## verdict: {_UNWRITTEN}\n"
 
 
 def _boom(**_: object) -> str:
@@ -122,3 +123,45 @@ def test_ingress_sweep_reporting_crash_after_the_receipt_rewrites_its_verdict(
     assert ingress_sweep.main(["--summary", str(summary), "--receipt", str(receipt)]) == 2
     assert json.loads(receipt.read_text(encoding="utf-8"))["verdict"] == _CNM
     assert not summary.exists()
+
+
+def test_auth_sweep_judging_crash_still_shows_could_not_measure_in_the_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = _auth_policy()
+    _stub_auth_sweep(monkeypatch, _auth_receipt(policy))
+
+    def broken(*_: object) -> tuple[int, list[str]]:
+        raise KeyError("synthetic")
+
+    monkeypatch.setattr(auth_sweep, "evaluate", broken)
+    summary = tmp_path / "summary.md"
+    assert _auth_main(tmp_path, policy, "--summary", str(summary)) == 2
+    assert f"\n- {_CNM}\n" in summary.read_text(encoding="utf-8")
+
+
+def test_a_canary_with_an_unwritten_receipt_keeps_its_findings_as_notices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The receipt write moved ahead of reporting; its failure exits 2 with its own error, and the
+    canary's expected findings stay notices, as they were when they were printed before the write."""
+    policy = _auth_policy()
+    receipt = _auth_receipt(policy)
+    receipt.update(canary="bfla", bfla_violations=19, write_bfla_violations=52)
+    receipt["findings"] = [
+        {
+            "pass_name": "bfla",
+            "method": "GET",
+            "path": "/synthetic",
+            "observed_status": 200,
+            "expected": "403",
+        }
+    ]
+    _stub_auth_sweep(monkeypatch, receipt)
+    unwritable = tmp_path / "receipt-dir"
+    unwritable.mkdir()
+    args = ("--canary", "bfla", "--receipt", str(unwritable))
+    assert _auth_main(tmp_path, policy, *args) == 2
+    err = capsys.readouterr().err
+    assert "::notice::dast_auth_sweep:" in err, err
+    assert f"::error::dast_auth_sweep: could not write {unwritable}" in err, err

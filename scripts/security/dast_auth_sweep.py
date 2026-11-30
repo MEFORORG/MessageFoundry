@@ -1175,56 +1175,88 @@ def main(argv: list[str] | None = None) -> int:
     try:
         code, errors = _judge(receipt, policy)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see above
-        _refuse("judging the sweep failed", exc)
+        _refuse(_PREFIX, "judging the sweep failed", exc)
         # The measured counts are still evidence: the receipt is written, marked as such.
         receipt["verdict"] = _COULD_NOT_MEASURE
         code = 2
         judged = False
-    annotation_code = code
+    judged_code = code
 
     # The receipt is written before anything is reported, so a receipt that cannot be written is the
     # verdict the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
-    if args.receipt is not None and not _write_receipt(args.receipt, receipt):
+    receipt_written = args.receipt is None or _write_receipt(args.receipt, receipt)
+    if not receipt_written:
         code = 2
 
     try:
-        # The judged code, so a receipt that could not be written does not turn a detecting canary's
-        # expected findings into errors; the write failure is its own error above.
-        level = annotation_level(canary=args.canary, code=annotation_code)
+        # The judged code, as before the receipt write moved ahead of reporting: a receipt that could
+        # not be written does not turn a detecting canary's expected findings into errors; the write
+        # failure is its own error above.
+        level = annotation_level(canary=args.canary, code=judged_code)
         for error in errors:
             print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
-        verdict = receipt["verdict"] if code == annotation_code else _COULD_NOT_MEASURE
+        verdict = receipt["verdict"]
+        if not receipt_written:
+            verdict = _unwritten_receipt_verdict(verdict)
         # Last, so nothing that can still raise follows a summary carrying the verdict.
         _emit(receipt_lines(receipt, policy, verdict) if judged else [verdict], args.summary)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see above
-        _refuse("reporting the sweep failed", exc)
-        # The receipt was written with the judged verdict; it must not say PASS beside exit 2.
-        if args.receipt is not None and receipt["verdict"] != _COULD_NOT_MEASURE:
-            receipt["verdict"] = _COULD_NOT_MEASURE
-            _write_receipt(args.receipt, receipt)
+        _refuse(_PREFIX, "reporting the sweep failed", exc)
+        if args.receipt is not None and receipt_written:
+            _mark_receipt_unmeasured(args.receipt, receipt, _PREFIX, ensure_ascii=False)
         return 2
     return code
 
 
-def _refuse(what: str, exc: Exception) -> None:
+def _unwritten_receipt_verdict(verdict: str) -> str:
+    """The verdict to report for a run judged ``verdict`` whose receipt could not be written: that
+    run exits 2, so it reads could-not-measure, naming what was judged (BACKLOG #5447)."""
+    return f"{_COULD_NOT_MEASURE}: the receipt could not be written (judged {verdict})"
+
+
+def _refuse(prefix: str, what: str, exc: Exception) -> None:
     # Escaped as a workflow-command value, so a message with a newline stays one annotation.
     why = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     print(
-        f"::error::{_PREFIX}: {what} ({type(exc).__name__}: {why}). "
+        f"::error::{prefix}: {what} ({type(exc).__name__}: {why}). "
         "Refusing to report a result (fail closed).",
         file=sys.stderr,
     )
 
 
-def _write_receipt(path: Path, receipt: dict[str, Any]) -> bool:
+def _write_receipt(
+    path: Path, receipt: dict[str, Any], prefix: str = _PREFIX, *, ensure_ascii: bool = False
+) -> bool:
     """Write ``receipt`` to ``path``; ``False``, with an error printed, when it could not be."""
     try:
-        path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        text = json.dumps(receipt, indent=2, ensure_ascii=ensure_ascii) + "\n"
+        path.write_text(text, encoding="utf-8")
     # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
     except (OSError, ValueError, TypeError) as exc:
-        print(f"::error::{_PREFIX}: could not write {path}: {exc}", file=sys.stderr)
+        print(f"::error::{prefix}: could not write {path}: {exc}", file=sys.stderr)
         return False
     return True
+
+
+def _mark_receipt_unmeasured(
+    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
+) -> None:
+    """Rewrite a receipt already written with its judged verdict as could-not-measure, for a run
+    that then failed while reporting and exits 2. If it cannot be rewritten it is removed, so no
+    receipt on disk says PASS beside exit 2 (BACKLOG #5447)."""
+    if receipt.get("verdict") == _COULD_NOT_MEASURE:
+        return
+    receipt["verdict"] = _COULD_NOT_MEASURE
+    if _write_receipt(path, receipt, prefix, ensure_ascii=ensure_ascii):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(
+            f"::error::{prefix}: {path} still carries the judged verdict and could not be "
+            f"removed: {exc}; discard it, this run could not measure",
+            file=sys.stderr,
+        )
 
 
 def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
