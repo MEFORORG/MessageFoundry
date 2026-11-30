@@ -16,10 +16,12 @@ Each arm drives a real call site against the faked ``aioodbc`` of
 
 from __future__ import annotations
 
+import ast
 import sys
 import types
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -29,6 +31,7 @@ from messagefoundry.config.settings import EgressSettings
 from messagefoundry.transports import database
 from messagefoundry.transports.base import DeliveryError, NegativeAckError
 from messagefoundry.transports.database import DatabaseDestination
+from messagefoundry.transports.db_endpoint import GENERIC_DRIVER_FAMILIES
 from tests._fake_dbapi_driver import DriverError
 from tests._odbc_cancel_fakes import RawConn, RawCursor, never
 from tests.test_backlog2394_database_gate import (
@@ -370,6 +373,7 @@ async def test_a_driver_refusing_the_timeout_attribute_stops_the_lane(
     with pytest.raises(NegativeAckError) as caught:
         await _destination().send('{"a": 1}')
     assert caught.value.config_fault and "statement_timeout" in str(caught.value)
+    assert "driver refused statement_timeout [HYC00]" in str(caught.value)
     assert rig.pools[0].free == [rig.conn] and "execute:start" not in rig.log
 
 
@@ -435,6 +439,48 @@ def test_an_unset_statement_timeout_takes_the_driver_familys_default(
     known to take the setter defaults to 0. A value the operator sets is applied whatever the
     driver."""
     assert database._statement_timeout(settings, "t") == expected
+
+
+def _default_family_guard() -> types.CodeType:
+    """The connector's own module-level guard on ``_TIMEOUT_DEFAULT_FAMILIES``, compiled from its
+    shipped source, so a test runs that text without importing a second copy of the module."""
+    path = Path(database.__file__)
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    guards: list[ast.stmt] = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.If)
+        and "_TIMEOUT_DEFAULT_FAMILIES" in ast.unparse(node.test)
+        and any(isinstance(inner, ast.Raise) for inner in node.body)
+    ]
+    assert len(guards) == 1, f"expected one guard on the default-family table, found {len(guards)}"
+    return compile(ast.Module(body=guards, type_ignores=[]), str(path), "exec")
+
+
+def test_the_import_guard_refuses_a_default_family_off_the_allowlist() -> None:
+    """BACKLOG #8381 item 6 (engine PR 2990 finding 3): ``_TIMEOUT_DEFAULT_FAMILIES`` had no
+    import-time check against ``GENERIC_DRIVER_FAMILIES``, so a family renamed on the allowlist
+    and not here would silently default its unset ``statement_timeout`` to 0. The guard, run on
+    the table as shipped, is the control: it passes. Red on origin/main: no guard exists."""
+    guard = _default_family_guard()
+    known = GENERIC_DRIVER_FAMILIES
+    exec(
+        guard,
+        {
+            "_TIMEOUT_DEFAULT_FAMILIES": database._TIMEOUT_DEFAULT_FAMILIES,
+            "GENERIC_DRIVER_FAMILIES": known,
+        },
+    )
+    with pytest.raises(
+        RuntimeError, match="names a family GENERIC_DRIVER_FAMILIES does not: msodbc_x"
+    ):
+        exec(
+            guard,
+            {
+                "_TIMEOUT_DEFAULT_FAMILIES": frozenset({"msodbc_x"}),
+                "GENERIC_DRIVER_FAMILIES": known,
+            },
+        )
 
 
 class _TimeoutSetterFails(RawConn):
@@ -564,6 +610,82 @@ async def test_a_timeout_read_that_is_no_driver_error_propagates_unchanged(
     cause = caught.value.__cause__
     assert isinstance(cause, RuntimeError) and str(cause) == "a bug in the binding"
     assert rig.pools[0].free == [rig.conn] and not rig.conn.closed
+
+
+class _TimeoutWriteFails(RawConn):
+    """A connection whose ``timeout`` write fails with the class's ``failure()``."""
+
+    @staticmethod
+    def failure() -> Exception:
+        return TypeError("a bug in the binding")
+
+    @property
+    def timeout(self) -> int:
+        return 0
+
+    @timeout.setter
+    def timeout(self, value: int) -> None:
+        if value:  # the fake's own __init__ writes 0
+            raise self.failure()
+
+
+class _TimeoutWriteStateShapedBug(_TimeoutWriteFails):
+    """No driver's class, with a first argument that reads as a static SQLSTATE."""
+
+    @staticmethod
+    def failure() -> Exception:
+        return KeyError("HYC00")
+
+
+class _TimeoutWriteDriverNoState(_TimeoutWriteFails):
+    """A driver's class carrying no SQLSTATE, as a pyodbc error on a closed handle may."""
+
+    @staticmethod
+    def failure() -> Exception:
+        return _DriverError("the stand-in driver failed")
+
+
+@pytest.mark.parametrize(
+    ("raw_type", "cause"),
+    [(_TimeoutWriteFails, TypeError), (_TimeoutWriteStateShapedBug, KeyError)],
+)
+async def test_a_timeout_write_that_is_no_driver_error_is_not_blamed_on_the_driver(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig, raw_type: type[RawConn], cause: type[Exception]
+) -> None:
+    """BACKLOG #8381 item 5 (engine PR 2990 finding 2): the setter arm read any failure that was
+    not transient as the driver refusing the value, so a bug in the binding told the operator to
+    set ``statement_timeout = 0``. It is now told apart by class, with ``_raised_by_a_driver``,
+    so a bug shaped as a static SQLSTATE is not a driver's either. One shaped as a transient
+    state is still retried, by its shape, before this test is reached. It is
+    still refused as a ``config_fault``, as strict as before, its remedy names the binding, and
+    the connection, which ran nothing, goes back open. Red on origin/main: the text blamed the
+    driver."""
+    _aioodbc_serving(monkeypatch, rig, raw_type=raw_type, blocks=never)
+    with pytest.raises(NegativeAckError) as caught:
+        await _destination().send('{"a": 1}')
+    text = str(caught.value)
+    assert caught.value.permanent and caught.value.config_fault
+    assert "driver refused" not in text and "statement_timeout = 0" not in text
+    assert f"{cause.__name__}, an error whose class is not a database driver's" in text
+    assert caught.value.remedy == database._TIMEOUT_WRITE_REMEDY
+    assert isinstance(caught.value.__cause__, cause)
+    assert rig.pools[0].free == [rig.conn] and not rig.conn.closed
+    assert "execute:start" not in rig.log
+
+
+async def test_a_timeout_write_a_driver_failed_with_no_state_is_still_its_refusal(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """BACKLOG #8381 item 5, the other side: a driver's error with no SQLSTATE is still read as
+    the driver refusing the value, with no remedy, so the class test is pinned from both sides."""
+    _aioodbc_serving(monkeypatch, rig, raw_type=_TimeoutWriteDriverNoState, blocks=never)
+    with pytest.raises(NegativeAckError) as caught:
+        await _destination().send('{"a": 1}')
+    assert caught.value.config_fault and caught.value.remedy is None
+    assert str(caught.value) == (
+        "database driver refused statement_timeout (_DriverError); set statement_timeout = 0 on "
+        "this connection if it cannot take one"
+    )
 
 
 async def test_a_driver_with_no_timeout_does_not_warn_when_no_limit_was_asked(

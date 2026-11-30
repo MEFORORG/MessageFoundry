@@ -5011,8 +5011,10 @@ Facts that are easy to get wrong, stated plainly first:
   or reload waits for an in-flight statement. It is not known to bound a `COMMIT`, a call on the connection
   rather than a statement. A driver that refuses the value when a borrow sets it fails that
   borrow as a configuration fault that names `statement_timeout`, whatever the driver, so a
-  value set explicitly is never dropped silently. A send then stops its lane; a poll reports the
-  failure and polls again next interval; a `db_lookup` raises into its Handler. A transient driver
+  value set explicitly is never dropped silently. A write that fails with an error whose class
+  is not a driver's is refused the same way, but its text names the error's type, not the
+  driver, and a stopped send lane names the ODBC binding as what to fix. A send then stops its
+  lane; a poll reports the failure and polls again next interval; a `db_lookup` raises into its Handler. A transient driver
   state from that write is the connection's failure instead: the borrow fails transiently and
   the connection is discarded. The transient states are every state the connector retries:
   SQLSTATE class `08`, class `40`, `HYT00` and `HYT01`. A driver that takes it on the

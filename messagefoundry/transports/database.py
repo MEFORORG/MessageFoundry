@@ -3273,6 +3273,12 @@ _MAX_STATEMENT_TIMEOUT = 2**31 - 1
 #: attribute (``HYC00``), and ``mysql``, for which nothing here shows either way. A family is
 #: added only with evidence that its driver takes the setter.
 _TIMEOUT_DEFAULT_FAMILIES = frozenset({"msodbc"})
+if not _TIMEOUT_DEFAULT_FAMILIES.issubset(GENERIC_DRIVER_FAMILIES):
+    # A renamed family would silently turn its unset statement_timeout default to 0 (BACKLOG #8381).
+    raise RuntimeError(
+        "_TIMEOUT_DEFAULT_FAMILIES names a family GENERIC_DRIVER_FAMILIES does not: "
+        + ", ".join(sorted(_TIMEOUT_DEFAULT_FAMILIES - set(GENERIC_DRIVER_FAMILIES)))
+    )
 
 
 def _statement_timeout(s: Mapping[str, Any], label: str) -> int:
@@ -4111,13 +4117,18 @@ async def _apply_statement_timeout(pool: Any, conn: Any, *, timeout: float) -> N
     **A driver that refuses the value fails the borrow closed.** The connection goes back to
     ``pool`` first, since a refused write leaves the handle usable and no statement ran on it, and
     a ``config_fault`` naming the setting is raised,
-    so the lane stops rather than running with a bound the operator believes is set.
+    so the lane stops rather than running with a bound the operator believes is set. A failure
+    of the write in no transient state whose class is not a driver's
+    (:func:`_raised_by_a_driver`) is raised the same way, but its own text does not blame the
+    driver.
 
     **A transient driver state from the setter, class 08 or ``HYT00`` among them, is the
     connection's failure, not a refusal.** It is classified as a connect failure is
     (:func:`_classify_db_error`), and the connection is discarded, not lent again. A read of the
-    current value that raises, as pyodbc does on a closed handle, discards the connection and
-    retries too, so the pool slot is never left held.
+    current value that raises a driver's error, as pyodbc does on a closed handle, discards the
+    connection and retries too, so the pool slot is never left held; one whose class is no
+    driver's returns the connection and leaves the borrow unchanged. CORRECTED 2026-11-29
+    (BACKLOG #8381 item 4): this said every read that raises discards the connection.
 
     A connection with no driver handle to write to is left to the call gate, which refuses it,
     and a driver connection with no ``timeout`` at all, not pyodbc's shape, is used as is, with
@@ -4130,8 +4141,11 @@ async def _apply_statement_timeout(pool: Any, conn: Any, *, timeout: float) -> N
         current = getattr(raw, "timeout", None)
     except Exception as exc:  # noqa: BLE001 - a driver's own error class too; re-raised classified
         if not _raised_by_a_driver(exc):
-            # A bug is not misread as a transport failure: the connection goes back, since no
-            # call ran on it, and the exception propagates unchanged, as _cursor_refused's does.
+            # The connection goes back, since no call ran on it, and the exception leaves this
+            # borrow unchanged. _connect then classifies it as any connect-time failure, by the
+            # shape of its first argument: with no SQLSTATE there, a transient connect failure
+            # (BACKLOG #5713), with the bug as its cause. CORRECTED 2026-11-29 (BACKLOG #8381
+            # item 4): this said a bug was not misread as a transport failure.
             await _return_to_pool(pool, conn)
             raise
         await _discard_to_pool(pool, conn)
@@ -4177,6 +4191,20 @@ async def _apply_statement_timeout(pool: Any, conn: Any, *, timeout: float) -> N
             state, str(failure), connecting=True, shown=_shown_state(state, failure)
         ) from failure
     await _return_to_pool(pool, conn)
+    if not _raised_by_a_driver(failure):
+        # Its class is no driver's, so it is not blamed on the driver, nor answered with "set
+        # statement_timeout = 0", which would drop the bound over a fault the driver may never
+        # have raised. It is still refused, as a config_fault as before, so no statement runs
+        # without the bound (BACKLOG #8381).
+        raise NegativeAckError(
+            f"DATABASE statement_timeout write failed with {type(failure).__name__}, an error "
+            "whose class is not a database driver's; refused so no statement runs without its "
+            "bound",
+            code="db",
+            permanent=True,
+            config_fault=True,
+            remedy=_TIMEOUT_WRITE_REMEDY,
+        ) from failure
     shown = _shown_state(state, failure)
     raise NegativeAckError(
         "database driver refused statement_timeout"
@@ -4186,6 +4214,14 @@ async def _apply_statement_timeout(pool: Any, conn: Any, *, timeout: float) -> N
         permanent=True,
         config_fault=True,
     ) from failure
+
+
+#: Where to fix a ``statement_timeout`` write that failed with an error no driver's class raised
+#: (BACKLOG #8381): the stop log and alert name it in place of the connection's configuration.
+_TIMEOUT_WRITE_REMEDY = (
+    "the engine's ODBC binding (pyodbc), which failed the statement_timeout write, or, where the "
+    "driver cannot take a query timeout, this connection's statement_timeout"
+)
 
 
 def _transient_driver_error(exc: BaseException) -> bool:
