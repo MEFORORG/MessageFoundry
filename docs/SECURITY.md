@@ -4421,12 +4421,15 @@ the first attempt is refused and the retry does not land either, or because the 
 a cancellation or a raise the helper does not answer False, so no second attempt runs; the
 `auth.session_rotated` audit write raises, after the rotation and before `enable_totp`; or a
 cancellation lands during the session-cap run that follows the rotation, also before `enable_totp`.
-After the rotation has handed the confirm its token, a raised `Exception` or a cancellation, for
-example from `enable_totp` itself or from the `auth.mfa_enrolled` audit write after `enable_totp`
-turned TOTP on, first asks the store to end the rotated session, and asks again when that first ask
-does not land, unless a cancellation lands during it (BACKLOG #8156). The session stays live when no
-ask lands. Ending it changes nothing about TOTP: after the `auth.mfa_enrolled` raise, TOTP stays on
-with recovery codes nobody saw, and so it does wherever `enable_totp` committed before it raised.
+Outside the refused confirm's own revoke, which the first case above covers, a raised `Exception` or a
+cancellation after the rotation has handed the confirm its token, for example from `enable_totp`
+itself or from the `auth.mfa_enrolled` audit write after `enable_totp` turned TOTP on, first asks the
+store to end the rotated session, and asks again when that first ask does not land, unless a
+cancellation lands during it (BACKLOG #8156). Except on a cancellation, it then writes
+`auth.session_rotation_failed` with reason `raised`, softly, and `revokes_landed`. The session stays
+live when no ask lands. Ending it changes nothing about TOTP: after the `auth.mfa_enrolled` raise,
+TOTP stays on with recovery codes nobody saw, and so it does wherever `enable_totp` committed before
+it raised.
 While the session lives, it counts as a full session under `[auth].max_sessions_per_user`.
 Its token is not handed back in any case. The compare is on the stored ciphertext, so at least a
 store-key rotation that re-encrypts the column inside the window refuses too. That refusal reads as

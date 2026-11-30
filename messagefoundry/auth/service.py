@@ -13454,7 +13454,8 @@ class AuthService:
         row value there (CLAUDE.md section 9), so the WARNING names the cause's class and the
         session's 12-character ref only, with no message and no traceback; the traceback goes at
         DEBUG. Its wording says the ceremony did not complete, which holds for every such caller,
-        :meth:`verify_mfa`'s success writes after its rotation included (BACKLOG #5782), and names
+        :meth:`verify_mfa`'s success writes after its rotation included (BACKLOG #5782), as is
+        :meth:`confirm_mfa_enrollment`'s raise after its rotation (BACKLOG #8156), and names
         no window, since the rotation's own revoke happens after the window closed and a ceremony
         may have none."""
         refused: list[str] = []
@@ -18702,7 +18703,8 @@ class AuthService:
         # ``auth.mfa_enrolled`` row raising after the enable committed. The first leaves MFA off
         # unless the enable committed before it raised (item 16); the second leaves TOTP on with
         # recovery codes nobody saw (#1902, item 14). The guard does not change either; it only ends
-        # the session. A cancel that lands during a refused first ask skips the second, as
+        # the session and, except on a cancel, writes ``auth.session_rotation_failed`` with reason
+        # ``raised``. A cancel that lands during a refused first ask skips the second, as
         # _revoke_rotated_shielded says. The refused confirm's own exit is not guarded: it ends the
         # session itself, as THE RETRY says. Not BaseException, for the reason _stamp_to_rotation
         # gives. A raise inside ``_elevated`` after its rotation, at least its
@@ -18844,7 +18846,22 @@ class AuthService:
             await self._mark_login_address_known(identity.user_id, client, enrolment=user)
         except (Exception, asyncio.CancelledError) as exc:
             if guarded:
-                await self._revoke_rotated_shielded(rotated, exc)
+                landed = await self._revoke_rotated_shielded(rotated, exc)
+                if not isinstance(exc, asyncio.CancelledError):
+                    # Recorded softly, as verify_mfa records its own post-rotation revoke, so the
+                    # log is not the only trace of a session nobody holds. Not on a cancel, which
+                    # this does not hold up any longer than the shielded revoke.
+                    await self._audit_rotation_failed(
+                        ceremony="mfa_enroll_confirm",
+                        actor=identity.username,
+                        client=client,
+                        failure={
+                            "reason": "raised",
+                            "error": type(exc).__name__,
+                            "revokes_landed": landed,
+                            "after_rotation": True,
+                        },
+                    )
             raise
         return elevation
 
@@ -19459,10 +19476,11 @@ class AuthService:
     async def _revoke_rotated_shielded(
         self, rotated_hash: str, cause: BaseException | None
     ) -> bool:
-        """Revoke a session :meth:`verify_mfa` rotated and will not hand back (BACKLOG #5782),
-        through :meth:`_revoke_stamped_shielded`, once more if the first revoke did not land, as
-        ``confirm_mfa_enrollment`` retries its own (BACKLOG #3025), unless a cancel lands during a
-        refused first attempt. ``True`` when one landed. A cancel that lands during either attempt
+        """Revoke a session :meth:`verify_mfa` rotated and will not hand back (BACKLOG #5782), or
+        one :meth:`confirm_mfa_enrollment` rotated and then raised before it handed it back
+        (BACKLOG #8156), through :meth:`_revoke_stamped_shielded`, once more if the first revoke
+        did not land, as ``confirm_mfa_enrollment``'s refused enable retries its own (BACKLOG
+        #3025), unless a cancel lands during a refused first attempt. ``True`` when one landed. A cancel that lands during either attempt
         is re-raised after that attempt, as :meth:`_revoke_stamped_shielded` re-raises one."""
         why = cause if cause is not None else _AccountChangedAfterProof()
         if await self._revoke_stamped_shielded(rotated_hash, why):

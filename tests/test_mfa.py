@@ -2967,6 +2967,19 @@ async def test_an_enable_that_raises_ends_the_rotated_session(
             "the rotated session was left live after the enable raised"
         )
         assert (await service.mfa_status(identity)).enabled is False
+        rows = await store.list_audit(action="auth.session_rotation_failed", limit=10)
+        if isinstance(fault, asyncio.CancelledError):
+            assert rows == [], "a row was written while a cancellation propagated"
+        else:
+            assert [json.loads(str(r["detail"])) for r in rows] == [
+                {
+                    "ceremony": "mfa_enroll_confirm",
+                    "reason": "raised",
+                    "error": "RuntimeError",
+                    "revokes_landed": True,
+                    "after_rotation": True,
+                }
+            ]
     finally:
         await store.close()
 
@@ -2997,6 +3010,8 @@ async def test_an_enrolled_row_that_raises_ends_the_rotated_session(
             "the rotated session was left live after the enrolled row raised"
         )
         assert (await service.mfa_status(identity)).enabled is True
+        rows = await store.list_audit(action="auth.session_rotation_failed", limit=10)
+        assert len(rows) == 1 and json.loads(str(rows[0]["detail"]))["reason"] == "raised"
     finally:
         await store.close()
 
