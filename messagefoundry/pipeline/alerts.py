@@ -377,7 +377,11 @@ class AlertSink(Protocol):
         retrying, look at the dependency" signal apart from a halted lane. ``name`` is the stage-lane
         label; ``detail`` is a PHI-free reason (stage + streak). Emitted by the ``StageDispatcher``.
         Under ``retry_forever`` it also fires for a serializer HOLDING its lane while the re-pend of
-        its claimed rows keeps failing (BACKLOG #1611), which the ADR 0070 streak cannot reach."""
+        its claimed rows keeps failing (BACKLOG #1611), which the ADR 0070 streak cannot reach. The
+        runner's in-flight watch also raises it, under the stand-in name ``store:inflight-watch``,
+        once per outage when its store reads have failed past the shortest age it pages a strand
+        on (BACKLOG #4770): during such an outage no strand can page, and this page needs no store.
+        No connection name holds a colon, so that name never names a connection."""
         ...
 
     def message_stall(self, name: str, *, oldest_age_seconds: float) -> None:
