@@ -119,63 +119,35 @@ def test_apiclient_refuses_a_compressed_chunked_reply_that_says_content_length_0
     assert stream.closed
 
 
-class _Sequence(httpx.BaseTransport):
-    """Answers each request with the next transport in ``steps``."""
-
-    def __init__(self, *steps: _Transport) -> None:
-        self._steps = list(steps)
-
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        return self._steps.pop(0).handle_request(request)
-
-
-@pytest.mark.parametrize("encoding", ["gzip", None])
-def test_apiclient_prompts_for_mfa_on_a_403_a_proxy_compressed(
-    monkeypatch: pytest.MonkeyPatch, encoding: str | None
+@pytest.mark.parametrize(
+    "elevation",
+    [{"X-MFA-Required": "totp"}, {"X-Step-Up-Required": "1"}, {"X-Step-Up-Via": "idp"}, {}],
+)
+def test_apiclient_refuses_an_encoded_403_before_any_prompt(
+    monkeypatch: pytest.MonkeyPatch, elevation: dict[str, str]
 ) -> None:
-    """Finding 2: an encoded MFA 403 keeps its headers, so the prompt still runs, and its body is
-    still never read. ``None`` is the control: the uncompressed 403 prompts the same way."""
+    """An encoded 403 is refused unread even when it asks for MFA or step-up, and no handler runs:
+    the verify or reauth reply would cross the same proxy and be refused after the engine had spent
+    the code and rotated the session. Refusing first spends nothing."""
     monkeypatch.setattr(client_module, "MAX_RESPONSE_BYTES", _CEILING)
-    refused = _CountingStream(_BOMB if encoding else b'{"detail": "mfa"}')
-    ok = _CountingStream(json.dumps({"status": "ok", "version": "x"}).encode())
-    client = EngineClient("http://127.0.0.1:8765")
-    client._http.close()
-    client._http = httpx.Client(
-        base_url="http://127.0.0.1:8765",
-        transport=_Sequence(
-            _Transport(refused, encoding, status=403, extra={"X-MFA-Required": "totp"}),
-            _Transport(ok, None),
-        ),
-    )
-    prompts: list[bool] = []
+    stream = _CountingStream(_BOMB)
+    client = _engine_client(_Transport(stream, "gzip", status=403, extra=elevation))
+    prompts: list[str] = []
 
     def _prompt() -> bool:
-        prompts.append(True)
+        prompts.append("prompted")
         return True
 
     client.set_mfa_handler(_prompt)
-    try:
-        assert client.health().status == "ok"
-    finally:
-        client.close()
-    assert prompts == [True]
-    assert refused.yielded == (0 if encoding else 1)
-    assert refused.closed
-
-
-def test_apiclient_still_refuses_an_encoded_403_that_asks_for_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The elevation pass-through is narrow: a plain encoded 403 is refused as before."""
-    monkeypatch.setattr(client_module, "MAX_RESPONSE_BYTES", _CEILING)
-    stream = _CountingStream(_BOMB)
-    client = _engine_client(_Transport(stream, "gzip", status=403))
+    client.set_step_up_handler(_prompt)
     try:
         with pytest.raises(ApiError, match="content-encoded"):
             client.health()
     finally:
         client.close()
+    assert prompts == []
     assert stream.yielded == 0
+    assert stream.closed
 
 
 @pytest.mark.parametrize("encoding", [None, "identity"])
@@ -233,6 +205,7 @@ def test_the_two_encoded_body_tests_agree(
 
 def test_tray_probe_discards_a_compressed_reply_unread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
+    monkeypatch.setattr(probe_module, "_encoded_reply_counts", {}, raising=False)
     stream = _CountingStream(_BOMB)
     transport = _Transport(stream, "gzip")
     with httpx.Client(base_url="http://127.0.0.1:8765", transport=transport) as c:
@@ -245,24 +218,26 @@ def test_tray_probe_discards_a_compressed_reply_unread(monkeypatch: pytest.Monke
 def test_tray_probe_discards_a_compressed_chunked_reply_that_says_content_length_0(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The review's bypass on the tray copy, and finding 3: the discard is logged, by cause and
-    path, with nothing of the reply in the record."""
+    """The review's bypass on the tray copy. The discard is also logged, by cause and path with
+    nothing of the reply in the record, backed off so a repeating poll keeps the cause in the log."""
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
     # raising=False, so on a tree without the log the inflation assertion is what fails.
-    monkeypatch.setattr(probe_module, "_encoded_reply_warned", False, raising=False)
+    monkeypatch.setattr(probe_module, "_encoded_reply_counts", {}, raising=False)
     stream = _CountingStream(_BOMB)
     transport = _Transport(stream, "gzip", extra=_ZERO_BUT_CHUNKED)
     with (
         caplog.at_level(logging.DEBUG, logger="messagefoundry.tray.probe"),
         httpx.Client(base_url="http://127.0.0.1:8765", transport=transport) as c,
     ):
-        assert probe_health(c) is HealthProbe.FOREIGN
-        assert probe_health(c) is HealthProbe.FOREIGN
+        for _ in range(4):
+            assert probe_health(c) is HealthProbe.FOREIGN
     assert stream.yielded == 0, "the compressed chunked body was pulled and inflated"
     assert stream.closed
     records = [r for r in caplog.records if "content-encoded" in r.getMessage()]
-    # One warning, then DEBUG, so a repeating poll does not rotate the log.
-    assert [r.levelno for r in records] == [logging.WARNING, logging.DEBUG]
+    # The 1st, 2nd and 4th discard, at WARNING: the 3rd is held back.
+    assert [r.levelno for r in records] == [logging.WARNING] * 3
+    counts = [r.getMessage().split("reply unread ")[1].split(";")[0] for r in records]
+    assert counts == ["(1 so far)", "(2 so far)", "(4 so far)"]
     assert "GET /health" in records[0].getMessage()
     assert "gzip" not in records[0].getMessage()
 

@@ -60,6 +60,7 @@ from pathlib import Path
 
 import httpx
 
+from messagefoundry.log_backoff import is_emission
 from messagefoundry.tls_sigalgs import narrow_signature_algorithms
 from messagefoundry.tray.config import is_tls_url
 from messagefoundry.tray.state import HealthProbe, UiProbe
@@ -189,24 +190,27 @@ def _has_encoded_body(response: httpx.Response) -> bool:
     return any(c.strip().lower() not in ("", "identity") for c in codings)
 
 
-#: Whether this process has already warned about an encoded reply. The poller probes every few
-#: seconds, so a warning per probe would rotate the earlier records out of the small ``tray.log``;
-#: the first goes at WARNING and the rest at DEBUG. Unlocked: a race costs one extra warning.
-_encoded_reply_warned = False
+#: Encoded replies discarded so far, per probe path. The poller probes every few seconds, so a
+#: warning per probe would rotate the earlier records out of the small ``tray.log``; it warns on the
+#: 1st, 2nd, 4th, 8th ... discard instead (:func:`~messagefoundry.log_backoff.is_emission`), with
+#: the count, so the cause stays in the log however long it lasts. Unlocked: the poller is the one
+#: caller, and a race would cost at most one record.
+_encoded_reply_counts: dict[str, int] = {}
 
 
 def _log_encoded_reply(path: str) -> None:
     """Log one line naming why a probe reply was discarded (BACKLOG #1577). ``path`` is the probe's
     own fixed path; the reply's headers and body are the responder's text and are not logged."""
-    global _encoded_reply_warned
-    level = logging.DEBUG if _encoded_reply_warned else logging.WARNING
-    _encoded_reply_warned = True
-    log.log(
-        level,
-        "tray probe GET %s: discarded a content-encoded reply unread; the engine compresses "
-        "nothing, so look for a proxy in front of it that ignores Accept-Encoding: identity",
-        path,
-    )
+    count = _encoded_reply_counts.get(path, 0) + 1
+    _encoded_reply_counts[path] = count
+    if is_emission(count):
+        log.warning(
+            "tray probe GET %s: discarded a content-encoded reply unread (%d so far); the engine "
+            "compresses nothing, so look for a proxy in front of it that ignores "
+            "Accept-Encoding: identity",
+            path,
+            count,
+        )
 
 
 def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
