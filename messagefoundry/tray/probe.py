@@ -167,6 +167,13 @@ def _safe_json(body: bytes | None) -> object:
         return None
 
 
+def _is_identity_encoded(headers: httpx.Headers) -> bool:
+    """Whether a reply's body is not content-encoded: no ``Content-Encoding``, or only ``identity``
+    (BACKLOG #1577). A copy of ``apiclient``'s, kept here for ADR 0113's layering."""
+    codings = [c.strip().lower() for c in ",".join(headers.get_list("content-encoding")).split(",")]
+    return all(c in ("", "identity") for c in codings)
+
+
 def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     """``GET path`` and return its status plus at most :data:`MAX_PROBE_RESPONSE_BYTES` of body.
 
@@ -175,6 +182,10 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     ceiling plus one chunk, not whatever answered the port. Over the ceiling, the body comes back
     ``None``; the STATUS is still returned, because it arrived before any of the body did and both
     classifiers are keyed on it.
+
+    The probe asks for ``Accept-Encoding: identity`` and discards, unread, a reply that carries any
+    other ``Content-Encoding``, so nothing is decompressed and the ceiling counts the bytes that
+    land in memory (BACKLOG #1577).
 
     Nothing raises for being too large. A tray probe reports a state, and an oversized reply has a
     correct state to report on both paths (``FOREIGN`` for ``/health``, the status's own verdict for
@@ -189,9 +200,14 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     ``303``; a followed redirect would turn it into the ``200`` login page and destroy the only
     signal :func:`classify_ui` reads.
     """
-    request = client.build_request("GET", path)
+    # BACKLOG #1577: no compressed reply. `iter_bytes` would undo an encoding a network chunk at a
+    # time, so one small compressed chunk could inflate past the ceiling before the total saw it.
+    request = client.build_request("GET", path, headers={"Accept-Encoding": "identity"})
     response = client.send(request, stream=True, follow_redirects=False)
     try:
+        if not _is_identity_encoded(response.headers):
+            # Discarded unread, as an oversized body is: the engine compresses nothing.
+            return response.status_code, None
         chunks: list[bytes] = []
         total = 0
         for chunk in response.iter_bytes():

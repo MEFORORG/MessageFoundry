@@ -242,6 +242,13 @@ class StepUpRequired(ApiError):
         self.action = action
 
 
+def _is_identity_encoded(headers: httpx.Headers) -> bool:
+    """Whether a reply's body is not content-encoded: no ``Content-Encoding``, or only ``identity``
+    (BACKLOG #1577). ``tray/probe.py`` keeps its own copy, for the layering reason the bounds give."""
+    codings = [c.strip().lower() for c in ",".join(headers.get_list("content-encoding")).split(",")]
+    return all(c in ("", "identity") for c in codings)
+
+
 def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     """Drain ``streaming`` into memory under ``limit`` bytes and return an in-memory replacement.
 
@@ -251,10 +258,12 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     than whatever the responder decided to send. Nothing is silently truncated -- a body at or under
     the bound comes back whole, and a body past it raises :class:`ApiError`.
 
-    **The bound counts DECODED bytes**, because ``iter_bytes`` is where a ``Content-Encoding`` is
-    undone. That is the number that matters: it is what would land in the caller's memory. It does
-    leave a compressed responder able to amplify a single network chunk, which is a smaller and
-    different surface from the unbounded read this closes, and is not addressed here.
+    **No reply is decompressed, so the bound counts bytes off the wire and bytes in memory alike**
+    (BACKLOG #1577). ``_request`` asks for ``Accept-Encoding: identity``, and a reply that carries any
+    other ``Content-Encoding`` is refused here before its body is read: ``iter_bytes`` would undo
+    that encoding a network chunk at a time, so one small compressed chunk could inflate past the
+    ceiling before the running total saw it. The engine's API compresses nothing, so the refusal
+    costs it no reply. With no encoding, ``iter_bytes`` passes the wire bytes through unchanged.
 
     **Why a replacement object rather than the original.** httpx has no public way to hand a
     streaming response a body you read yourself, and reaching into ``_content`` would pin this client
@@ -267,6 +276,13 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     pool under the console's repeating background poll, which fails as a hang rather than as an error.
     """
     try:
+        if not _is_identity_encoded(streaming.headers):
+            # The header's value is not echoed: it is the responder's text, not ours.
+            raise ApiError(
+                "engine reply is content-encoded; this client asks for identity and refuses an "
+                "encoded body, whose decoded size it could not bound",
+                status=streaming.status_code,
+            )
         chunks: list[bytes] = []
         total = 0
         for chunk in streaming.iter_bytes():
@@ -1160,6 +1176,8 @@ class EngineClient:
             # ``request()`` does internally — the auth and follow-redirects client defaults are
             # unchanged.
             request = transport.build_request(method, path, headers=headers, **kw)  # type: ignore[arg-type]
+            # BACKLOG #1577: no compressed reply, so `_buffer_bounded`'s ceiling bounds memory.
+            request.headers["Accept-Encoding"] = "identity"
             resolved_url = str(request.url)
             if len(resolved_url) > MAX_REQUEST_URL_LEN:
                 raise ApiError(
