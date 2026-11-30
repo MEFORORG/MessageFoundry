@@ -364,7 +364,9 @@ async def test_an_abandoned_read_that_fails_is_logged_through_the_redactor(
     from messagefoundry.pipeline import update_check
 
     monkeypatch.setattr(update_check, "_STOP_WAIT_SECONDS", 0.05)
-    read = _HungRead(OSError(5, "I/O error"))
+    # The error's own text must reach the log only through safe_exc.
+    monkeypatch.setattr(update_check, "safe_exc", lambda exc: "REDACTED-BY-SAFE-EXC")
+    read = _HungRead(OSError(5, "I/O error", "UNREDACTED-PATH"))
     runner = UpdateCheckRunner(
         UpdateCheckSettings(check_interval_seconds=3600.0),
         current_version="0.2.9",
@@ -378,6 +380,8 @@ async def test_an_abandoned_read_that_fails_is_logged_through_the_redactor(
         await asyncio.wait_for(
             _until(lambda: "abandoned metadata read failed" in caplog.text), timeout=5
         )
+    assert "REDACTED-BY-SAFE-EXC" in caplog.text
+    assert "UNREDACTED-PATH" not in caplog.text
     assert "never retrieved" not in caplog.text
 
 
@@ -406,6 +410,36 @@ async def test_a_cancelled_stop_passes_the_cancel_on(
     finally:
         read.release.set()
         await runner.stop()
+
+
+async def test_stop_from_a_task_holding_a_caught_cancel_runs_to_the_end() -> None:
+    """Engine.stop catches a cancel from retention's stop and goes on (BACKLOG #6526), so its
+    cancelling() count stays up. This stop() must still end its loop and return normally, rather than
+    read that held cancel as its own and cut the rest of Engine.stop short."""
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=lambda: "0.3.0",
+    )
+    runner.start()
+    await asyncio.wait_for(_until(lambda: runner.latest is not None), timeout=5)
+    reached_the_end: list[bool] = []
+    entered = asyncio.Event()
+
+    async def engine_stop() -> None:
+        try:
+            entered.set()
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            pass  # held, as Engine.stop holds retention's cancel
+        await runner.stop()
+        reached_the_end.append(True)
+
+    stopping = asyncio.create_task(engine_stop())
+    await entered.wait()
+    stopping.cancel()
+    await asyncio.wait_for(stopping, timeout=5)
+    assert reached_the_end == [True]
 
 
 async def test_stop_returns_while_a_read_is_hung(

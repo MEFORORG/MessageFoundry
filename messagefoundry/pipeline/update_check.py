@@ -204,6 +204,10 @@ class UpdateCheckRunner:
         worker, which the interpreter joins at exit, so a read that never returns holds the process's
         exit, not this stop."""
         self._stop.set()
+        # A caller may already hold a cancel it caught on purpose (Engine.stop does, for retention's
+        # stop, BACKLOG #6526), so only a cancel that arrives during this stop is passed on.
+        current = asyncio.current_task()
+        held = current.cancelling() if current is not None else 0
         task, self._task = self._task, None
         work, self._work = self._work, None
         # Taken now, so a start() during the wait below makes a fresh pool rather than queue behind
@@ -217,8 +221,7 @@ class UpdateCheckRunner:
                 except asyncio.CancelledError:
                     # The loop's own cancel ends here; a cancel of this stop() is the caller's,
                     # so it goes on to the caller rather than be absorbed.
-                    current = asyncio.current_task()
-                    if current is not None and current.cancelling():
+                    if current is not None and current.cancelling() > held:
                         raise
             if work is not None and not work.done():
                 await asyncio.wait({work}, timeout=_STOP_WAIT_SECONDS)
