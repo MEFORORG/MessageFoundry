@@ -306,6 +306,37 @@ def test_the_value_is_masked_in_place() -> None:
     assert redact("bad x|y|z;token= Zq9Hunter") == "bad [redacted] Xx0Xxxxxx"
 
 
+#: A credential value glued to a closing quote or bracket (BACKLOG #4723, engine PR 2600 finding 7):
+#: each printed on every log route before that fix.
+_QUOTE_OR_BRACKET = {
+    "json-string": f'{{"msg":"bad x|y|z;password: {_VALUE}"}}',
+    "repr-in-a-tuple": f"('bad x|y|z;token= {_VALUE}',)",
+    "quote-then-slash": f"<a b='x|y|z;secret: {_VALUE}'/>",
+    "paren": f"retry (x|y|z;password: {_VALUE}) later",
+    "square": f"[x|y|z;password: {_VALUE}]",
+    "brace": f"{{x|y|z;pwd= {_VALUE}}} ok",
+    "angle": f"<x|y|z;password: {_VALUE}> ok",
+}
+
+
+@pytest.mark.parametrize("text", list(_QUOTE_OR_BRACKET.values()), ids=list(_QUOTE_OR_BRACKET))
+def test_a_value_glued_to_a_closing_quote_or_bracket_is_masked(text: str) -> None:
+    assert not _paths_keeping(text, _VALUE)
+    on = _log_paths(text)
+    with _rule_off():
+        off = _log_paths(text)
+    assert all(_is_masked(on[path], off[path]) for path in on), text
+
+
+def test_the_credential_value_pattern_reads_the_quote_followers() -> None:
+    """A quote ends a credential value only where a character the PHI arm allows after its closing
+    quote follows it, so the two cannot drift apart."""
+    source = redaction._GLUED_CREDENTIAL_VALUE.pattern
+    assert source.endswith("])")
+    spelled = source.split("[\"'][", 1)[1][: -len("])")]
+    assert set(spelled.replace("\\", "")) == set(redaction._QUOTE_FOLLOWERS)
+
+
 #: ``(text, control)``: label shapes past ``label: value``, at least these. A ``pytest.param`` with
 #: the residual mark is a shape the rule leaves as it was.
 _OTHER_SHAPES = [
@@ -433,11 +464,22 @@ _REFUSED_VALUES = {
         _VALUE,
         f"x %2Cpassword: {_VALUE}",
     ),
-    # Found by code review round 2: the closing quote of a repr or a JSON string after the value.
-    "a-quote-after-the-value": (
-        f'{{"msg":"bad x|y|z;password: {_VALUE}"}}',
+    # A closing quote is masked only where one of `_QUOTE_FOLLOWERS` follows it (BACKLOG #4723):
+    # at the text's end, before whitespace, `:` or `=`, a caller's text could make the word a label.
+    "a-quote-at-the-text-end": (
+        f'x|y|z;password: {_VALUE}"',
         _VALUE,
-        f'{{"msg":"bad x ;password: {_VALUE}"}}',
+        f'x ;password: {_VALUE}"',
+    ),
+    "a-quote-then-a-space": (
+        f"x|y|z;password: {_VALUE}' retry",
+        _VALUE,
+        f"x ;password: {_VALUE}' retry",
+    ),
+    "an-opening-bracket-after-the-value": (
+        f"x|y|z;password: {_VALUE}(q",
+        _VALUE,
+        f"x ;password: {_VALUE}(q",
     ),
     "a-label-longer-than-the-window": (
         f"bad x|y|z;{'a' * 45}_password: {_VALUE} ok",

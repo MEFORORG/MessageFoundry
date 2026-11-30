@@ -2425,13 +2425,19 @@ _STRUCTURED_ROUNDS = 8
 # value, is masked in place under every rule above (:data:`_GLUED_CREDENTIAL_LABEL`), and only where
 # the PHI arms decline the token. The label is not kept: a design that kept it was withdrawn under
 # batch 255, since a kept label took a later label as its value. The mask keeps the secret's length
-# and its letter, case and digit layout, which the plain answer printed whole. One rule is narrower
+# and its letter, case and digit layout, which the plain answer printed whole. That disclosure is
+# kept on purpose (BACKLOG #4723 finding 1): a name run, a date arm and a limit's cut read those, so
+# a mask that hid them would change another pass's reading. Scrubbing credentials in this module
+# before the field runs (finding 3) is not done: the credential filters live in modules this
+# stdlib-only module cannot import, and this arm stands in for them. One rule is narrower
 # for it, at the answer's end; :func:`_maskable_rest` says why. Only the LABEL arm of
 # :data:`_CREDENTIAL_AHEAD` is read here, from ``\b`` alone, so at least these glued to a run print
 # as before: a bare ``bearer`` scheme, the query keys ``code=``, ``state=`` and ``session_state=``,
 # a label right after a ``%XX`` escape, and a label longer than :data:`_GLUED_LABEL_SPAN`. A
-# credential value followed by anything but a space or the text's end, such as the closing quote
-# of a repr or a JSON string, prints as before too.
+# credential value may end at a closing bracket, or at a closing quote that the PHI arm's followers
+# follow, as in a repr or a JSON string (:data:`_GLUED_CREDENTIAL_VALUE`, BACKLOG #4723). Followed by
+# anything else, such as a quote at the text's end or before whitespace, an opening bracket, a
+# comma or a period, it prints as before.
 #
 # Where any of that fails, the token is scrubbed as in the plain answer. Residuals, at least these: a
 # whole word read with no boundary before it that ends a value right before its terminator, kept as
@@ -2500,6 +2506,11 @@ _GLUED_VALUE_MAX = 256
 _GLUED_VALUE_REST = re.compile(r" [A-Za-z0-9 ]*+")
 #: An unquoted value: spaces, one word, then a space or the end of the text.
 _GLUED_BARE_VALUE = re.compile(r" ++[A-Za-z0-9]{1,64}+(?= |\Z)")
+#: A credential's value: the same word, which may also end at a closing bracket, or at a quote that
+#: one of :data:`_QUOTE_FOLLOWERS` follows, as the closing quote of a repr or a JSON string does
+#: (BACKLOG #4723). Never a quote that ``:``, ``=``, whitespace or the text's end follows, which
+#: could make the word a label: ``userPwd"=x`` is one to the credential filters.
+_GLUED_CREDENTIAL_VALUE = re.compile(r""" ++[A-Za-z0-9]{1,64}+(?= |\Z|[)\]}>]|["'][,;}\])>/<])""")
 #: What may follow a quoted value's closing quote. Never ``:``, ``=`` or whitespace, which could make
 #: the word before the quote a label.
 _QUOTE_FOLLOWERS = frozenset(",;}])>/<")
@@ -2628,8 +2639,8 @@ def _glued_value(
     is ``text`` with this module's trailing bound note and its joiner set aside
     (:func:`_without_trailing_note`). The end-tag arm reads only ``body``. The unquoted PHI arm and
     the credential arm find where their value ends on ``body``, so a value right before a note
-    joined by a line break is still found (:data:`_GLUED_BARE_VALUE` needs a space or the text's
-    end after it). A defect found in the #5925 review: with both read on ``text``, such a value
+    joined by a line break is still found (:data:`_GLUED_BARE_VALUE` and
+    :data:`_GLUED_CREDENTIAL_VALUE` never take a line break after it). A defect found in the #5925 review: with both read on ``text``, such a value
     printed whole behind a clamp. A value that ends exactly where ``body`` ends, with a note's
     joiner of either kind right after it, is then judged on ``body`` with ``noted`` set
     (:func:`_maskable_rest`), so a PHI value holding a digit, or a credential value opening with
@@ -2667,7 +2678,7 @@ def _glued_value(
         return tag_rest
     if not _ends_in_credential_label(token):
         return None
-    bare = _GLUED_BARE_VALUE.match(body, end)
+    bare = _GLUED_CREDENTIAL_VALUE.match(body, end)
     if bare is None:
         return None
     on_body = noted and bare.end() == len(body)
