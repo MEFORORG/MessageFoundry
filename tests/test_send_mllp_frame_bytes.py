@@ -17,16 +17,23 @@ The ACK the script prints is the peer's text, so the last tests show it printed 
 a control character, ESC among them, and every non-ASCII code point as a visible escape rather than
 passed to the terminal, an ordinary ACK unchanged, and the reply read under the frame cap and one
 overall deadline.
+
+The last tests show that deadline also covering the send draining and the close, for a peer that
+stops reading, and every other failure, an unreadable file, a refused connection, a passed deadline
+or a peer that closes early, ending as one line on stderr and exit status 1, never a traceback and
+never 0 (BACKLOG #7169). Each test whose peer stalls bounds the sender itself, so a regression
+fails rather than hanging the suite.
 """
 
 from __future__ import annotations
 
 import ast
+import asyncio
 import importlib.util
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from types import ModuleType
 
@@ -288,7 +295,9 @@ _GAVE_UP_WITHIN = 8 * _TIMEOUT
 _TRICKLE_SECONDS = 2 * _GAVE_UP_WITHIN
 
 
-def test_a_trickled_ack_hits_one_overall_deadline(listener: socket.socket, tmp_path: Path) -> None:
+def test_a_trickled_ack_hits_one_overall_deadline(
+    listener: socket.socket, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     # Each byte arrives inside --timeout, so only a deadline for the whole reply ends the wait.
     path = tmp_path / "clean.hl7"
     path.write_bytes(_CLEAN.encode("utf-8"))
@@ -319,11 +328,246 @@ def test_a_trickled_ack_hits_one_overall_deadline(listener: socket.socket, tmp_p
     module = _load()  # outside the timed window: loading the script is not the deadline
     started = time.monotonic()
     try:
-        with pytest.raises(TimeoutError):
-            module.main([str(path), "--port", _port(listener), "--timeout", str(_TIMEOUT)])
+        status = module.main([str(path), "--port", _port(listener), "--timeout", str(_TIMEOUT)])
     finally:
         done.set()
     elapsed = time.monotonic() - started
     # The deadline follows --timeout from both sides. The 0.1 s allows for timer granularity.
     assert _TIMEOUT - 0.1 <= elapsed < _GAVE_UP_WITHIN, elapsed
     thread.join(5)
+    assert status == 1
+    _assert_one_line_naming(capsys, "timed out")
+
+
+def _assert_one_line_naming(capsys: pytest.CaptureFixture[str], kind: str) -> str:
+    """A failure is one line on stderr naming its kind, with nothing on stdout and no traceback.
+
+    Returns that line."""
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("send_mllp: ") and err.endswith("\n"), err
+    assert err.count("\n") == 1, err
+    assert kind in err, err
+    assert "Traceback" not in err
+    return err
+
+
+def _main_within(module: ModuleType, argv: list[str], bound: float) -> int:
+    """``module.main(argv)`` on a daemon thread, failing the test if it has not returned by ``bound``.
+
+    The bound is the test's own, so a sender that hangs fails here instead of hanging the suite. It
+    is a thread join rather than an ``asyncio.timeout`` around the script's coroutine because the
+    hang under test includes the ``finally`` of that coroutine: once a timeout's one cancellation
+    is spent on ``drain``, an unbounded ``wait_closed`` there would wait on regardless."""
+    statuses: list[int] = []
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            statuses.append(module.main(argv))
+        except BaseException as exc:  # surfaced below, not lost to the threading excepthook
+            raised.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(bound)
+    assert not thread.is_alive(), f"the sender was still waiting after {bound} s"
+    assert raised == [], raised
+    return statuses[0]
+
+
+#: Filler bytes past what a loopback connection buffers for a peer that never reads, so the write
+#: cannot drain. Plain text, no frame byte, so the file is one the frame rule accepts.
+_LARGE_FILLER = 8 * 1024 * 1024
+
+
+def test_a_peer_that_never_reads_cannot_hold_the_send_or_the_close(
+    listener: socket.socket, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The peer accepts and then reads nothing, so the write never drains and the close cannot
+    # flush. Both waits must end by --timeout's deadline, and the failure is one line, exit 1.
+    path = tmp_path / "large.hl7"
+    path.write_bytes(_CLEAN.encode("utf-8") + b"NTE|1||" + b"x" * _LARGE_FILLER + b"\r")
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    release = threading.Event()
+
+    def serve() -> None:
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            return
+        with conn:
+            release.wait(2 * _GAVE_UP_WITHIN)  # hold the connection open, unread
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    module = _load()
+    argv = [str(path), "--port", _port(listener), "--timeout", str(_TIMEOUT)]
+    started = time.monotonic()
+    try:
+        status = _main_within(module, argv, _GAVE_UP_WITHIN)
+    finally:
+        release.set()
+    elapsed = time.monotonic() - started
+    thread.join(5)
+
+    assert _TIMEOUT - 0.1 <= elapsed < _GAVE_UP_WITHIN, elapsed
+    assert status == 1
+    _assert_one_line_naming(capsys, "timed out")
+
+
+def _stall(monkeypatch: pytest.MonkeyPatch, *, drain: bool) -> list[str]:
+    """Make ``StreamWriter.wait_closed``, and with ``drain`` also ``StreamWriter.drain``, never end.
+
+    That is what a peer whose receive window stays shut does to a large write, and to the close
+    that must flush it. A real peer shows it on Linux, as the test above does there, but a Windows
+    loopback accepts even a large write whole, so this shows both waits on every platform. The
+    connection is still the real one to the test's loopback listener. Returns the names of the
+    stalled waits as the sender enters them, so a test can show the stall was reached."""
+    entered: list[str] = []
+
+    def forever(name: str) -> Callable[[asyncio.StreamWriter], Coroutine[None, None, None]]:
+        async def wait(self: asyncio.StreamWriter) -> None:
+            entered.append(name)
+            await asyncio.Event().wait()
+
+        return wait
+
+    monkeypatch.setattr(asyncio.StreamWriter, "wait_closed", forever("wait_closed"))
+    if drain:
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", forever("drain"))
+    return entered
+
+
+#: The ACK the loopback peers answer a clean frame with.
+_ACK = frame(build_ack(_CLEAN, timestamp="1"))
+
+
+def _serve_once(
+    listener: socket.socket, reply: bytes, release: threading.Event | None = None
+) -> None:
+    """Read one frame, send ``reply``, then hold the connection until ``release`` when given."""
+    try:
+        conn, _ = listener.accept()
+    except OSError:
+        return
+    with conn:
+        conn.settimeout(5)
+        received = b""
+        while not received.endswith(bytes([EB, CR])):
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            received += chunk
+        conn.sendall(reply)
+        if release is not None:
+            release.wait(2 * _GAVE_UP_WITHIN)
+
+
+def test_a_drain_that_never_completes_ends_at_the_deadline(
+    listener: socket.socket,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The drain and the close both stall. The drain ran before the reply deadline started and the
+    # close had no deadline, so either alone would hold the sender.
+    path = tmp_path / "clean.hl7"
+    path.write_bytes(_CLEAN.encode("utf-8"))
+    release = threading.Event()
+    thread = threading.Thread(target=_serve_once, args=(listener, _ACK, release), daemon=True)
+    thread.start()
+    module = _load()
+    entered = _stall(monkeypatch, drain=True)
+    argv = [str(path), "--port", _port(listener), "--timeout", str(_TIMEOUT)]
+    started = time.monotonic()
+    try:
+        status = _main_within(module, argv, _GAVE_UP_WITHIN)
+    finally:
+        release.set()
+    elapsed = time.monotonic() - started
+    thread.join(5)
+
+    assert entered == ["drain", "wait_closed"]
+    assert _TIMEOUT - 0.1 <= elapsed < _GAVE_UP_WITHIN, elapsed
+    assert status == 1
+    _assert_one_line_naming(capsys, "timed out")
+
+
+def test_a_close_that_never_completes_does_not_hold_a_received_ack(
+    listener: socket.socket,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The ACK arrives, then the close never finishes: the sender drops the connection at the
+    # deadline and still reports the ACK it holds.
+    path = tmp_path / "clean.hl7"
+    path.write_bytes(_CLEAN.encode("utf-8"))
+    release = threading.Event()
+    thread = threading.Thread(target=_serve_once, args=(listener, _ACK, release), daemon=True)
+    thread.start()
+    module = _load()
+    entered = _stall(monkeypatch, drain=False)
+    argv = [str(path), "--port", _port(listener), "--timeout", str(_TIMEOUT)]
+    try:
+        status = _main_within(module, argv, _GAVE_UP_WITHIN)
+    finally:
+        release.set()
+    thread.join(5)
+
+    assert entered == ["wait_closed"]
+    assert status == 0
+    captured = capsys.readouterr()
+    assert "--- ACK ---" in captured.out and "MSA|AA|CTRL1" in captured.out
+    assert captured.err == ""
+
+
+def _closed_port() -> str:
+    """A loopback port nothing listens on: bound, read, then released."""
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        return str(probe.getsockname()[1])
+
+
+def test_a_refused_connection_exits_non_zero_with_one_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # scripts/ci/windows_smoke_mllp.ps1 fails its step on this exit, so it must stay non-zero.
+    path = tmp_path / "clean.hl7"
+    path.write_bytes(_CLEAN.encode("utf-8"))
+
+    status = _main_within(_load(), [str(path), "--port", _closed_port(), "--timeout", "10"], 30)
+
+    assert status == 1
+    _assert_one_line_naming(capsys, "connection failed")
+
+
+def test_a_missing_file_exits_non_zero_with_one_line_and_never_dials(
+    listener: socket.socket, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "absent.hl7"
+
+    status = _load().main([str(missing), "--port", _port(listener), "--timeout", "1"])
+
+    assert status == 1
+    listener.setblocking(False)
+    with pytest.raises(BlockingIOError):  # no connection is waiting: the script never dialled
+        listener.accept()
+    _assert_one_line_naming(capsys, "cannot read")
+
+
+def test_a_peer_that_closes_before_an_ack_exits_non_zero_with_one_line(
+    listener: socket.socket, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "clean.hl7"
+    path.write_bytes(_CLEAN.encode("utf-8"))
+
+    partial = bytes([SB]) + b"MSH|PARTIAL"  # part of a reply, then the close
+    thread = threading.Thread(target=_serve_once, args=(listener, partial), daemon=True)
+    thread.start()
+    status = _main_within(_load(), [str(path), "--port", _port(listener), "--timeout", "5"], 30)
+    thread.join(5)
+
+    assert status == 1
+    err = _assert_one_line_naming(capsys, "closed")
+    assert "PARTIAL" not in err  # the reply's content is never quoted
