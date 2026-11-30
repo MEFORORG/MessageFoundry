@@ -1378,7 +1378,16 @@ _BROAD = {
     "S-1-5-32-546": "Guests",
 }
 
-_ACL_FNS = ["Set-SecureDataDirAcl", "Get-WellKnownBroadSids", "Get-BroadAclResidue"]
+_ACL_FNS = [
+    "Set-SecureDataDirAcl",
+    "Get-WellKnownBroadSids",
+    "Get-BroadAclResidue",
+    "Get-DaclEntry",
+    "Remove-OtherAllowEntry",
+    "Get-DataDirLinkProblem",
+    "Get-ReparsePointAncestor",
+    "Reset-LogTreeAcl",
+]
 
 _windows_only = pytest.mark.skipif(
     not sys.platform.startswith("win"), reason="icacls / Windows DACLs"
@@ -1578,6 +1587,209 @@ def test_residue_outside_the_well_known_set_is_reported_not_hidden(tmp_path: Pat
     )
 
 
+# --- BACKLOG #6309 and vault BACKLOG #8387 items 1 and 26 -------------------------------------------
+# An object entry is not in Get-Acl's .Access, so the readings below plant one with SDDL on a folder
+# the test owns, which needs no elevation, and read what the lockdowns make of it.
+
+_GUID = "bf967aba-0de6-11d0-a285-00aa003049e2"
+_ADD_SDDL = r"""
+  function Add-Sddl([string]$P, [string]$Aces) {
+    $a = Get-Acl -LiteralPath $P
+    $a.SetSecurityDescriptorSddlForm(($a.Sddl -replace '(D:[A-Z]*)', ('$1' + $Aces)))
+    Set-Acl -LiteralPath $P -AclObject $a
+  }
+"""
+
+
+def _give_back(*paths: Path) -> None:
+    """Put each locked folder back in reach so pytest can delete it."""
+    me = subprocess.run(["whoami"], capture_output=True, text=True).stdout.strip()
+    for p in paths:
+        subprocess.run(
+            ["icacls", str(p), "/inheritance:e", "/grant", f"{me}:(OI)(CI)F"], capture_output=True
+        )
+
+
+@_windows_only
+def test_an_unread_access_list_is_residue_not_a_clean_result(tmp_path: Path) -> None:
+    """BACKLOG #6309: Get-BroadAclResidue warned and returned nothing when Get-Acl threw, and
+    nothing when it returned nothing, and every caller read that as locked down. Both are now a
+    residue. The control: the same function reads a real, clean, bracketed folder as clean."""
+    assert _SCRIPT is not None
+    clean = tmp_path / "data[1]"
+    clean.mkdir()
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $res = @{{}}
+  $res['clean'] = @(Get-BroadAclResidue -Path {_psq(str(clean))} -Account $me) -join ' | '
+  function Get-Acl {{ param($LiteralPath, $ErrorAction) throw 'Attempted to perform an unauthorized operation.' }}
+  $res['threw'] = @(Get-BroadAclResidue -Path 'C:\x' -Account $me) -join ' | '
+  function Get-Acl {{ param($LiteralPath, $ErrorAction) }}
+  $res['nothing'] = @(Get-BroadAclResidue -Path 'C:\x' -Account $me) -join ' | '
+  $res | ConvertTo-Json -Compress
+"""
+    got = json.loads(
+        _ok(_extract(_SCRIPT, ["Get-BroadAclResidue", "Get-DaclEntry"], body), tmp_path)
+        .strip()
+        .splitlines()[-1]
+    )
+    assert "could not be read" in got["threw"], got
+    assert "returned as nothing" in got["nothing"], got
+    # The control: a real, bracketed folder is READ, so what comes back names principals, never
+    # the access list. Which principals depends on how pytest made the temp folder.
+    assert "access list" not in got["clean"], f"CONTROL FAILED: a real folder went unread: {got}"
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_secrets_lockdown_refuses_an_object_entry_and_a_deny_that_takes_away_read(
+    tmp_path: Path, host: str
+) -> None:
+    """vault BACKLOG #8387 items 1 and 26. Planted before the lockdown: an object entry granting
+    Users full control, which .Access does not list; an ALL APPLICATION PACKAGES read, which a
+    removal by name left standing; a deny of GENERIC_WRITE for Backup Operators, which maps on a
+    file to a deny that takes SYNCHRONIZE and READ_CONTROL; and a deny of delete-child for Print
+    Operators, which takes away no read. The lockdown must remove the application-package grant,
+    refuse the object entry and the first deny, and say nothing of the second."""
+    assert _SCRIPT is not None
+    secrets = tmp_path / f"sd-{uuid.uuid4().hex[:8]}" / "secrets"
+    secrets.mkdir(parents=True)
+    body = (
+        _ADD_SDDL
+        + rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $dir = {_psq(str(secrets))}
+  Add-Sddl $dir '(OA;;FA;{_GUID};;BU)(A;OICI;FR;;;S-1-15-2-1)(D;;GW;;;S-1-5-32-551)(D;;0x40;;;S-1-5-32-550)'
+  $before = (Get-Acl -LiteralPath $dir).Sddl
+  $refusal = ''
+  try {{ Set-SecretsDirAcl -Path $dir -Account $me }} catch {{ $refusal = $_.Exception.Message }}
+  [pscustomobject]@{{ before = $before; after = (Get-Acl -LiteralPath $dir).Sddl; refusal = $refusal }} |
+    ConvertTo-Json -Compress
+"""
+    )
+    names = [
+        "Set-SecretsDirAcl",
+        "Get-WellKnownBroadSids",
+        "Get-BroadAclResidue",
+        "Get-DaclEntry",
+        "Remove-OtherAllowEntry",
+        "Get-ReparsePointAncestor",
+    ]
+    try:
+        got = json.loads(
+            _ok(_extract(_SCRIPT, names, body), tmp_path, host).strip().splitlines()[-1]
+        )
+    finally:
+        _give_back(secrets)
+    assert f"(OA;;FA;{_GUID};;BU)" in got["before"] and ";;;AC)" in got["before"], (
+        f"CONTROL FAILED: the entries were not planted: {got['before']}"
+    )
+    refusal = got["refusal"]
+    assert "Users (AccessAllowedObject entry)" in refusal, refusal
+    assert "deny entry takes away read" in refusal and "Backup Operators" in refusal, refusal
+    assert "Print Operators" not in refusal, (
+        f"a deny that takes away no read was refused: {refusal}"
+    )
+    assert ";;;AC)" not in got["after"], (
+        f"the ALL APPLICATION PACKAGES grant was not removed by SID: {got['after']}"
+    )
+    assert "APPLICATION PACKAGE" not in refusal, refusal
+
+
+def _data_dir_run(tmp_path: Path, prepare: str, act: str, host: str = "pwsh") -> dict:
+    """Run ``prepare`` then ``act`` against Set-SecureDataDirAcl's helpers, giving the tree back."""
+    assert _SCRIPT is not None
+    root = tmp_path / f"dd-{uuid.uuid4().hex[:8]}"
+    data = root / "MessageFoundry"
+    logs = data / "logs"
+    logs.mkdir(parents=True)
+    body = (
+        _ADD_SDDL
+        + rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $root = {_psq(str(root))}; $data = {_psq(str(data))}; $logs = {_psq(str(logs))}
+  $extra = @{{}}
+{prepare}
+  $warnings = @(); $refusal = ''
+  try {{
+    $emitted = & {{ {act} }} 3>&1
+    foreach ($o in @($emitted)) {{
+      if ($o -is [System.Management.Automation.WarningRecord]) {{ $warnings += "$o" }} }}
+  }} catch {{ $refusal = $_.Exception.Message }}
+  $sids = {{ param($p) @((Get-Acl -LiteralPath $p).Access | ForEach-Object {{
+    try {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }}
+    catch {{ "$($_.IdentityReference)" }} }}) }}
+  $out = @{{ warnings = @($warnings); refusal = $refusal; logs = @(& $sids $logs); extra = $extra }}
+  if (Test-Path -LiteralPath (Join-Path $logs 'service.out.log')) {{
+    $out['file'] = @(& $sids (Join-Path $logs 'service.out.log')) }}
+  $out | ConvertTo-Json -Depth 4 -Compress
+"""
+    )
+    try:
+        return dict(
+            json.loads(
+                _ok(_extract(_SCRIPT, _ACL_FNS, body), tmp_path, host).strip().splitlines()[-1]
+            )
+        )
+    finally:
+        _give_back(root, data, logs)
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_log_directory_and_its_files_lose_their_own_broad_grants(
+    tmp_path: Path, host: str
+) -> None:
+    """BACKLOG #6309. The lockdown changed the data directory's own list only, so an explicit
+    Users grant on the log directory or on a log file survived it. Each now goes, a hard-linked
+    log file is left alone and named, and nothing else is warned about."""
+    got = _data_dir_run(
+        tmp_path,
+        prepare=r"""
+  [IO.File]::WriteAllText((Join-Path $logs 'service.out.log'), 'x')
+  [IO.File]::WriteAllText((Join-Path $logs 'linked.log'), 'x')
+  New-Item -ItemType HardLink -Path (Join-Path $root 'other-name.log') -Target (Join-Path $logs 'linked.log') | Out-Null
+  & icacls $logs /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+  & icacls (Join-Path $logs 'service.out.log') /grant '*S-1-5-32-545:R' | Out-Null
+  $planted = @((Get-Acl -LiteralPath $logs).Access | Where-Object { -not $_.IsInherited }).Count
+  if ($planted -lt 1) { throw 'CONTROL FAILED: no explicit entry was planted on the log directory' }
+""",
+        act="Set-SecureDataDirAcl -Path $data -Account $me",
+        host=host,
+    )
+    assert got["refusal"] == "", got
+    assert "S-1-5-32-545" not in got["logs"], f"Users still reaches the log directory: {got}"
+    assert "S-1-5-32-545" not in got["file"], f"Users still reads a log file: {got}"
+    linked = [w for w in got["warnings"] if "linked.log" in w]
+    assert linked and "hard link" in linked[0], f"the hard-linked log was not named: {got}"
+    others = [w for w in got["warnings"] if "linked.log" not in w]
+    assert others == [], f"a clean log tree was warned about: {others}"
+
+
+@_windows_only
+def test_a_data_directory_under_a_junction_is_refused_before_anything_changes(
+    tmp_path: Path,
+) -> None:
+    """BACKLOG #6309. icacls follows a junction, so the lockdown would lock whatever a junctioned
+    data directory points at. The lockdown re-reads the path and refuses one that is a junction,
+    and Get-DataDirLinkProblem names a folder above that is one."""
+    got = _data_dir_run(
+        tmp_path,
+        prepare=r"""
+  $target = Join-Path $root 'elsewhere'
+  New-Item -ItemType Directory -Path $target | Out-Null
+  $jdata = Join-Path $root 'jdata'
+  New-Item -ItemType Junction -Path $jdata -Target $target | Out-Null
+  $extra['above'] = Get-DataDirLinkProblem -Path (Join-Path $jdata 'MessageFoundry')
+  $extra['plain'] = Get-DataDirLinkProblem -Path $data
+""",
+        act="Set-SecureDataDirAcl -Path $jdata -Account $me",
+    )
+    assert "junction" in got["refusal"] and "was not locked down" in got["refusal"], got
+    assert "jdata" in got["extra"]["above"] and "junction" in got["extra"]["above"], got
+    assert got["extra"]["plain"] == "", f"CONTROL FAILED: a plain data directory was refused: {got}"
+
+
 # --- the -LockConfigDir lockdown is READ BACK too (BACKLOG #5562) ----------------------------------
 # Set-SecureConfigAcl had the shape Set-SecureDataDirAcl had before #1699: `/inheritance:r /grant:r`
 # on the directory alone. An EXPLICIT broad ACE on the directory survived it, and so did every child
@@ -1592,6 +1804,7 @@ _CONFIG_ACL_FNS = [
     "Set-SecureConfigAcl",
     "Get-WellKnownBroadSids",
     "Get-BroadAclResidue",
+    "Get-DaclEntry",
     "Get-ReparsePointAncestor",
     "Reset-ConfigTreeAcl",
 ]
@@ -3993,6 +4206,8 @@ def test_the_secrets_directory_lockdown_passes_the_engines_own_check(tmp_path: P
                         "Set-SecretsDirAcl",
                         "Get-WellKnownBroadSids",
                         "Get-BroadAclResidue",
+                        "Get-DaclEntry",
+                        "Remove-OtherAllowEntry",
                         "Get-ReparsePointAncestor",
                     ],
                     lock,
@@ -4345,6 +4560,8 @@ def test_the_secrets_directory_refuses_residue_and_held_files(tmp_path: Path) ->
                         "Set-SecretsDirAcl",
                         "Get-WellKnownBroadSids",
                         "Get-BroadAclResidue",
+                        "Get-DaclEntry",
+                        "Remove-OtherAllowEntry",
                         "Get-ReparsePointAncestor",
                         "Get-SecretsDirHeldProblem",
                     ],
@@ -4509,3 +4726,153 @@ def test_the_uninstaller_hands_the_unproven_state_to_the_notice() -> None:
     text = _UNINSTALL.read_text(encoding="utf-8")
     assert "\n$script:LogonRightUnproven = $false" in text.replace("\r\n", "\n")
     assert "-LogonRightUnproven:$script:LogonRightUnproven `" in text
+
+
+# --- BACKLOG #6310 and #8198 item 26: a service's three environment lists ---------------------------
+# Built under HKCU, as _sharer_hits builds its services key. The values are synthetic stand-ins;
+# the assertions check that no part of one is printed.
+
+_ENV_FUNCTIONS = [
+    "Get-StaleServiceEnvironment",
+    "Get-RegisteredEnvironmentValue",
+    *_SHARER_FUNCTIONS,
+]
+
+_ENV_SETUP = r"""
+  function New-Svc([string]$Name, $Scm, $App, $Extra, [switch]$NoParams) {
+    $k = New-Item -Path (Join-Path $root $Name) -Force
+    if ($null -ne $Scm) { Set-ItemProperty -LiteralPath $k.PSPath -Name Environment -Type MultiString -Value $Scm }
+    if ($NoParams) { return }
+    $p = New-Item -Path (Join-Path $k.PSPath 'Parameters') -Force
+    if ($null -ne $App) { Set-ItemProperty -LiteralPath $p.PSPath -Name AppEnvironment -Type MultiString -Value $App }
+    if ($null -ne $Extra) { Set-ItemProperty -LiteralPath $p.PSPath -Name AppEnvironmentExtra -Type MultiString -Value $Extra }
+  }
+"""
+
+
+def _env_run(tmp_path: Path, body: str, host: str = "pwsh") -> dict[str, Any]:
+    assert _SCRIPT is not None
+    root = f"HKCU:\\Software\\MeforTest-{uuid.uuid4().hex[:8]}"
+    script = (
+        f"  $root = {_psq(root)}\n  $res = @{{}}\n  try {{\n"
+        + _ENV_SETUP
+        + body
+        + "\n    $res | ConvertTo-Json -Depth 4 -Compress\n"
+        + "  } finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }\n"
+    )
+    out = _ok(_extract(_SCRIPT, _ENV_FUNCTIONS, script), tmp_path, host)
+    got: dict[str, Any] = json.loads(out.strip().splitlines()[-1])
+    return got
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_a_rerun_names_stale_environment_entries_by_name_only(tmp_path: Path, host: str) -> None:
+    """BACKLOG #6310. Every entry the installer did not write, in any of the three lists, is named,
+    by the text before its first '=' and only when that is a variable name. No part of a value is
+    printed, not the text before an '=' inside one, and a string with no '=' is counted. The
+    installer's own two entries in AppEnvironmentExtra are not stale, and a service with nothing
+    else, or no service, reads clean."""
+    got = _env_run(
+        tmp_path,
+        r"""
+    New-Svc 'Stale' @('MEFOR_VALUE_SCM=synthetic-scm-value') `
+      @('MEFOR_STORE_KEY=synthetic-key=tail-part', 'continued-value-text') `
+      @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets', 'MEFOR_ALLOW_X=synthetic-extra', '=C:=C:\x')
+    New-Svc 'Clean' $null $null @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets', 'mefor_custody_directory=C:\PD\c')
+    New-Svc 'Bare' $null $null $null -NoParams
+    $res['stale'] = @(Get-StaleServiceEnvironment -ServiceName 'Stale' -ServicesKey $root)
+    $res['clean'] = @(Get-StaleServiceEnvironment -ServiceName 'Clean' -ServicesKey $root)
+    $res['bare'] = @(Get-StaleServiceEnvironment -ServiceName 'Bare' -ServicesKey $root)
+    $res['absent'] = @(Get-StaleServiceEnvironment -ServiceName 'Absent' -ServicesKey $root)
+""",
+        host,
+    )
+    stale = " | ".join(got["stale"])
+    assert len(got["stale"]) == 3, f"one line per list holding a stale entry: {got['stale']}"
+    for name in ("MEFOR_VALUE_SCM", "MEFOR_STORE_KEY", "MEFOR_ALLOW_X"):
+        assert name in stale, f"{name} is not named: {stale}"
+    for secret in ("synthetic", "tail-part", "continued", "C:\\PD"):
+        assert secret not in stale, f"part of a value was printed ({secret!r}): {stale}"
+    assert "1 string(s) not shown" in stale, f"a string with no name was not counted: {stale}"
+    assert "MEFOR_SECRETS_DIRECTORY" not in stale, f"the installer's own entry is stale: {stale}"
+    assert got["clean"] == [] and got["bare"] == [] and got["absent"] == [], (
+        f"CONTROL FAILED: a service with nothing stale was named: {got}"
+    )
+
+
+@_windows_only
+def test_an_unreadable_parameters_key_is_not_clean(tmp_path: Path) -> None:
+    """BACKLOG #6310: a Parameters key the installer cannot read is refused, not read as a service
+    with no NSSM environment. A deny of read on the key stands in for a key an elevated prompt
+    cannot open; the same service with the deny gone reads clean (the control)."""
+    got = _env_run(
+        tmp_path,
+        r"""
+    New-Svc 'Locked' $null $null @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets')
+    $sub = ($root -replace '^HKCU:\\', '') + '\Locked\Parameters'
+    $rights = [System.Security.AccessControl.RegistryRights]
+    $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub,
+      [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+      ($rights::ChangePermissions -bor $rights::ReadPermissions))
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $rule = New-Object System.Security.AccessControl.RegistryAccessRule($me, 'ReadKey', 'Deny')
+    $acl = $rk.GetAccessControl(); $acl.AddAccessRule($rule); $rk.SetAccessControl($acl)
+    try { $res['locked'] = @(Get-StaleServiceEnvironment -ServiceName 'Locked' -ServicesKey $root) -join ' | ' }
+    catch { $res['locked'] = "THREW: $($_.Exception.Message)" }
+    $acl = $rk.GetAccessControl(); [void]$acl.RemoveAccessRule($rule); $rk.SetAccessControl($acl)
+    $rk.Close()
+    $res['unlocked'] = @(Get-StaleServiceEnvironment -ServiceName 'Locked' -ServicesKey $root) -join ' | '
+""",
+    )
+    assert got["locked"].startswith("THREW:") and "could not be read" in got["locked"], got
+    assert got["unlocked"] == "", f"CONTROL FAILED: {got}"
+
+
+@_windows_only
+def test_the_installers_reads_follow_the_lists_as_the_service_does(tmp_path: Path) -> None:
+    """BACKLOG #6310: with -KeepServiceEnvironment the kept entries stay in force, so the
+    installer reads a variable as NSSM builds the service's environment. AppEnvironmentExtra wins;
+    else a non-empty AppEnvironment replaces the environment, the SCM's list included; else the
+    SCM's Environment value counts."""
+    got = _env_run(
+        tmp_path,
+        r"""
+    New-Svc 'All' @('MEFOR_STORE_KEY_PROVIDER=scm') @('MEFOR_STORE_KEY_PROVIDER=app') @('MEFOR_STORE_KEY_PROVIDER=host')
+    New-Svc 'AppOnly' @('MEFOR_STORE_KEY_PROVIDER=scm') @('MEFOR_STORE_KEY_PROVIDER=app') $null
+    New-Svc 'AppHides' @('MEFOR_STORE_KEY_PROVIDER=scm') @('OTHER=1') $null
+    New-Svc 'ScmOnly' @('MEFOR_STORE_KEY_PROVIDER=host') $null $null
+    New-Svc 'None' $null $null @('MEFOR_X=1')
+    foreach ($s in @('All', 'AppOnly', 'AppHides', 'ScmOnly', 'None')) {
+      $v = Get-RegisteredEnvironmentValue -ServiceName $s -Name 'MEFOR_STORE_KEY_PROVIDER' -ServicesKey $root
+      $res[$s] = if ($null -eq $v) { '<none>' } else { $v }
+    }
+""",
+    )
+    assert got == {
+        "All": "host",
+        "AppOnly": "app",
+        "AppHides": "<none>",
+        "ScmOnly": "host",
+        "None": "<none>",
+    }, got
+
+
+@_windows_only
+def test_a_sibling_naming_the_directory_in_any_list_is_a_sharer(tmp_path: Path) -> None:
+    """BACKLOG #8198 item 26: Get-OtherServiceNamingPath read only AppEnvironmentExtra, so a sibling
+    naming the secrets directory through NSSM's AppEnvironment or the SCM's Environment was not
+    seen. Each list counts now; a sibling naming another directory in every list does not."""
+    got = _env_run(
+        tmp_path,
+        r"""
+    New-Svc 'ViaScm' @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets') $null $null -NoParams
+    New-Svc 'ViaApp' $null @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets\inner') $null
+    New-Svc 'ViaExtra' $null $null @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets')
+    New-Svc 'Elsewhere' @('MEFOR_SECRETS_DIRECTORY=C:\PD\other') @('MEFOR_SECRETS_DIRECTORY=C:\PD\other') `
+      @('MEFOR_SECRETS_DIRECTORY=C:\PD\other')
+    $res['hits'] = @(Get-OtherServiceNamingPath -ServiceName 'Mine' -Name 'MEFOR_SECRETS_DIRECTORY' `
+      -Path 'C:\PD\MF-secrets' -ServicesKey $root | Sort-Object)
+""",
+    )
+    assert got["hits"] == ["ViaApp", "ViaExtra", "ViaScm"], got

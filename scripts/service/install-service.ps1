@@ -135,6 +135,14 @@ param(
     # OFF because it writes HKLM keys by IMAGE NAME (which affects every process of that name on the
     # box, not just this service) - an explicit operator decision, not a side effect of installing.
     [switch]$SuppressCrashDumps,
+    # Keep the entries an earlier install, or an operator, left in the existing service's
+    # environment lists (BACKLOG #6310). Without it a rerun over a service whose NSSM
+    # AppEnvironment, AppEnvironmentExtra or SCM Environment holds anything this installer did not
+    # write refuses, naming each entry by name, before anything acts. With it the install goes on,
+    # warns with the same names, and the entries stay in force: the installer's own reads, such as
+    # MEFOR_STORE_KEY_PROVIDER, read them as the service will. docs/SERVICE.md 'Reinstalling over
+    # a service that has environment entries' has the remedy.
+    [switch]$KeepServiceEnvironment,
     [ValidateSet("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")]
     [string]$LogLevel = "INFO",
     # Active environment NAME (ADR 0017): selects environments/<name>.toml + the instance's PHI
@@ -842,7 +850,10 @@ function Get-WellKnownBroadSids {
         "*S-1-3-0",       # CREATOR OWNER
         "*S-1-3-4",       # OWNER RIGHTS
         "*S-1-5-32-546",  # Guests
-        "*S-1-5-7"        # ANONYMOUS LOGON
+        "*S-1-5-7",       # ANONYMOUS LOGON
+        # By SID, since icacls refuses the name Get-Acl prints for these (vault BACKLOG #8387).
+        "*S-1-15-2-1",    # ALL APPLICATION PACKAGES
+        "*S-1-15-2-2"     # ALL RESTRICTED APPLICATION PACKAGES
     )
 }
 
@@ -875,6 +886,13 @@ function Set-SecureDataDirAcl {
       to a silent exposure.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account)
+    # READ AGAIN HERE, RIGHT BEFORE ACTING, AND REFUSED (BACKLOG #6309). icacls follows a junction to
+    # its target, so a data directory that is, or sits under, a junction, a link or a mounted volume
+    # would lock whatever it points at and leave the PHI logs wherever they really are. The
+    # preflight refuses that too; this catches a path that became one since. A throw, unlike the
+    # rest of this function: nothing here changes anything until the path is the folder it names.
+    $linked = Get-DataDirLinkProblem -Path $Path
+    if ($linked) { throw "The data directory '$Path' was not locked down: $linked. Check what is at that path, and re-run the installer." }
     # *S-1-5-18 = NT AUTHORITY\SYSTEM, *S-1-5-32-544 = BUILTIN\Administrators. (OI)(CI)F is inherited
     # by the files/dirs beneath $Path (the logs, db, and bin).
     $grants = @("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
@@ -913,6 +931,104 @@ function Set-SecureDataDirAcl {
             "under it can contain operational/PHI detail (docs/PHI.md); remove those grants by hand " +
             "or point -DataDir at a directory only SYSTEM and Administrators can reach.")
     }
+    # The log directory and the files in it carry their own entries, which the lockdown above does
+    # not reach (BACKLOG #6309).
+    foreach ($problem in @(Reset-LogTreeAcl -Path (Join-Path $Path "logs") -Account $Account)) {
+        Write-Warning ("$problem. The engine's logs can contain operational/PHI detail " +
+            "(docs/PHI.md); fix it by hand.")
+    }
+}
+
+function Get-DataDirLinkProblem {
+    <#
+      Why $Path cannot be locked as the data directory because it is, or sits under, a junction, a
+      link or a mounted volume, or "" when it is neither (BACKLOG #6309). A path that does not exist
+      yet is judged by the folders above it. A folder above that cannot be read is named too, as
+      Get-ReparsePointAncestor says.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $item = $null
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { }
+    catch { return "'$Path' could not be read, so it cannot be shown not to be a link" }
+    if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        return "'$Path' is a junction, a link or a mounted volume"
+    }
+    return Get-ReparsePointAncestor -Path $Path
+}
+
+function Reset-LogTreeAcl {
+    <#
+      Take the broad grants and a stranger's ownership off the log directory $Path and everything
+      in it, then read each item back. Returns one string per problem, nothing when the tree is
+      clean (BACKLOG #6309). A log directory that does not exist yet returns nothing.
+
+      WHY: Set-SecureDataDirAcl changes the data directory's own list. A file or folder below it
+      keeps the entries of its own, so a grant someone put on an earlier log file, or on the log
+      directory, survived the lockdown and kept a PHI sink readable.
+
+      For each item: an owner other than SYSTEM, Administrators or $Account is replaced by
+      Administrators, since an owner can rewrite the list; the well-known broad principals and
+      every other plain Allow entry of its own are removed by SID; and the list is read back with
+      Get-BroadAclResidue, which names what is left, an entry that is not plain included. A deny
+      entry is left as it is. Nothing is reset to what it inherits, since that would take away a
+      deny.
+
+      NO icacls /T, WHICH FOLLOWS A JUNCTION OUT OF THE TREE (measured, Reset-ConfigTreeAcl). The
+      walk is done here, and each change is made with /L. An item the listing shows as a junction,
+      a link or a mounted folder, a file reparse point whose link type cannot be read, and a file
+      with a hard link, whose other names share its list, are left alone and named.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [string]$Account)
+    $root = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $root) { return }
+    $accountSid = $null
+    if ($Account) {
+        try { $accountSid = ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value }
+        catch { }
+    }
+    $owners = @("S-1-5-18", "S-1-5-32-544") + @($accountSid | Where-Object { $_ })
+    $broad = Get-WellKnownBroadSids
+    $problems = @()
+    $pending = New-Object System.Collections.Generic.Queue[object]
+    $pending.Enqueue($root)
+    while ($pending.Count -gt 0) {
+        $entry = $pending.Dequeue()
+        $item = $entry.FullName
+        if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            $problems += "'$item' is a junction, a link or a reparse point, so it was not changed"
+            continue
+        }
+        $linkType = ""
+        try { $linkType = "$($entry.LinkType)" } catch { }
+        if (-not $entry.PSIsContainer -and $linkType -eq "HardLink") {
+            $problems += "'$item' has a hard link, so its entries, which every name of it shares, were not changed"
+            continue
+        }
+        $owner = $null
+        try { $owner = (Get-Acl -LiteralPath $item -ErrorAction Stop).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { }
+        if ($owners -notcontains $owner) {
+            & icacls $item /L /setowner "*S-1-5-32-544" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                $problems += "Administrators could not be made the owner of '$item' (icacls exit $LASTEXITCODE)"
+            }
+        }
+        & icacls $item /L /remove:g @broad | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            $problems += "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
+        }
+        Remove-OtherAllowEntry -Path $item -Account $Account
+        $residue = @(Get-BroadAclResidue -Path $item -Account $Account)
+        if ($residue) { $problems += "'$item' still grants access to: $($residue -join ', ')" }
+        if ($entry.PSIsContainer) {
+            try {
+                foreach ($child in @(Get-ChildItem -LiteralPath $item -Force -ErrorAction Stop)) { $pending.Enqueue($child) }
+            } catch {
+                $problems += "the contents of '$item' could not be listed ($($_.Exception.Message))"
+            }
+        }
+    }
+    return $problems
 }
 
 function Set-DataDirOwner {
@@ -948,6 +1064,18 @@ function Get-BroadAclResidue {
 
       An unresolvable identity is reported rather than skipped: a SID nobody can translate is still
       a grant, and dropping it here would turn a residue into a clean result.
+
+      READ FROM THE RAW DESCRIPTOR (vault BACKLOG #8387 item 1). Get-Acl's .Access does not list an
+      object entry, and the Lander's review round-c58d144325 measured one granting Users full
+      control let a Users member list, read and write a directory this used to report as clean. Get-DaclEntry reads every entry. An allow that is
+      not plain, object, conditional (callback) and compound ones and a kind it does not know, is
+      returned whoever it names, the service account and the two admin ones included: nothing
+      here can judge it, so it is never read as clean. Deny entries are not read here.
+
+      AN UNREAD LIST IS A RESIDUE, NOT A CLEAN RESULT (BACKLOG #6309). When the list cannot be read,
+      or reads as nothing, the one string returned says so, so every caller that refuses or warns
+      on a residue refuses or warns on that too. It used to warn and return nothing, which every
+      caller read as "locked down".
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account,
         # A list the caller has already read, so a tree walk reads each one once.
@@ -967,22 +1095,50 @@ function Get-BroadAclResidue {
     # nothing and return no list at all, and an empty result here reads as a clean one.
     $acl = $Acl
     if ($null -eq $acl) {
-        try { $acl = Get-Acl -LiteralPath $Path } catch {
-            Write-Warning "Could not read the ACL of '$Path' ($($_.Exception.Message))."
-            return @()
+        try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch {
+            return @("its access list, which could not be read ($($_.Exception.Message))")
         }
+        if ($null -eq $acl) { return @("its access list, which Get-Acl returned as nothing") }
     }
-    foreach ($rule in $acl.Access) {
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
-        $name = "$($rule.IdentityReference)"
-        $sid = $name
-        try {
-            $sid = $rule.IdentityReference.Translate(
-                [Security.Principal.SecurityIdentifier]).Value
-        } catch { }
-        if (($allowed -notcontains $sid) -and ($allowed -notcontains $name)) { $found += $name }
+    $entries = @()
+    try { $entries = @(Get-DaclEntry -Acl $acl) } catch {
+        return @("its access list, whose security descriptor could not be read ($($_.Exception.Message))")
+    }
+    foreach ($entry in $entries) {
+        if (-not $entry.Allow) { continue }
+        if ($entry.Plain -and (($allowed -contains $entry.Sid) -or ($allowed -contains $entry.Name))) { continue }
+        $found += if ($entry.Plain) { $entry.Name } else { "$($entry.Name) ($($entry.Type) entry)" }
     }
     return ($found | Select-Object -Unique)
+}
+
+function Remove-OtherAllowEntry {
+    <#
+      Remove from $Path, by SID, every plain Allow entry of its own (not inherited) for anyone but
+      SYSTEM, Administrators and $Account. Returns nothing; the caller's read-back is the verdict.
+
+      BY SID, AS *SID (vault BACKLOG #8387 item 1). The name Get-Acl prints for an APPLICATION
+      PACKAGE AUTHORITY principal is one icacls refuses (exit 1332, measured by the Lander's review
+      round-c58d144325), so a removal by name left those entries standing. A SID needs no name.
+
+      GRANTS ONLY. /remove:g leaves every deny entry where it is: taking one away would let in
+      whoever it shut out. Object, conditional and compound entries are not plain, are not removed
+      here, and Get-BroadAclResidue names them for the caller to refuse. /L, so a link that reached
+      this is changed itself and never followed.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [string]$Account)
+    $keep = @("S-1-5-18", "S-1-5-32-544")
+    if ($Account) {
+        try {
+            $keep += ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value
+        } catch { }
+    }
+    $entries = @()
+    try { $entries = @(Get-DaclEntry -Acl (Get-Acl -LiteralPath $Path -ErrorAction Stop)) } catch { return }
+    $sids = @($entries | Where-Object {
+            $_.Plain -and $_.Allow -and -not $_.Inherited -and $_.Sid -and ($keep -notcontains $_.Sid) } |
+        ForEach-Object { $_.Sid } | Select-Object -Unique)
+    foreach ($sid in $sids) { & icacls $Path /L /remove:g "*$sid" | Out-Null }
 }
 
 function Get-ReparsePointAncestor {
@@ -1045,22 +1201,35 @@ function Get-OtherServiceNamingPath {
     $found = @()
     foreach ($svc in @(Get-ChildItem -LiteralPath $ServicesKey -ErrorAction Stop)) {
         if ($svc.PSChildName -eq $ServiceName) { continue }
+        # ALL THREE LISTS (BACKLOG #8198 item 26): NSSM's AppEnvironmentExtra and AppEnvironment,
+        # and the SCM's Environment on the service's own key, as messagefoundry/serviceenv.py reads
+        # them. A sibling naming the directory in any of them counts, whichever would win, since
+        # which one wins can change with an edit to another.
+        $lists = @(, $svc.GetValue('Environment', $null))
         $params = Get-Item -LiteralPath (Join-Path $svc.PSPath "Parameters") -ErrorAction SilentlyContinue
-        if (-not $params) { continue }
-        $named = Get-EnvironmentListValue -List $params.GetValue('AppEnvironmentExtra', $null) -Name $Name
-        # Trimmed because the engine strips the value before reading it, so a leading space still
-        # names a directory. The engine refuses a relative value, so only an absolute one names one.
-        if ($named) { $named = ConvertTo-EngineStripped $named }
-        if (-not $named -or ($named -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) { continue }
-        # The same directory, or one inside the other: the lockdown of either reaches the other.
-        # A value .NET cannot read here, such as a path over 260 characters on Windows PowerShell
-        # 5.1, may still name a directory that overlaps, so it counts as one rather than a miss.
-        $theirs = ConvertTo-NormalPath $named
-        if (-not $theirs) { $found += $svc.PSChildName; continue }
-        $theirs = $theirs.TrimEnd('\') + '\'
-        if ($theirs.StartsWith($want, [StringComparison]::OrdinalIgnoreCase) -or
-                $want.StartsWith($theirs, [StringComparison]::OrdinalIgnoreCase)) {
-            $found += $svc.PSChildName
+        if ($params) {
+            $lists += , $params.GetValue('AppEnvironmentExtra', $null)
+            $lists += , $params.GetValue('AppEnvironment', $null)
+        }
+        foreach ($list in $lists) {
+            $named = Get-EnvironmentListValue -List $list -Name $Name
+            # Trimmed because the engine strips the value before reading it, so a leading space
+            # still names a directory. The engine refuses a relative value, so only an absolute one
+            # names one.
+            if ($named) { $named = ConvertTo-EngineStripped $named }
+            if (-not $named -or ($named -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) { continue }
+            # The same directory, or one inside the other: the lockdown of either reaches the
+            # other. A value .NET cannot read here, such as a path over 260 characters on Windows
+            # PowerShell 5.1, may still name a directory that overlaps, so it counts as one rather
+            # than a miss.
+            $theirs = ConvertTo-NormalPath $named
+            if (-not $theirs) { $found += $svc.PSChildName; break }
+            $theirs = $theirs.TrimEnd('\') + '\'
+            if ($theirs.StartsWith($want, [StringComparison]::OrdinalIgnoreCase) -or
+                    $want.StartsWith($theirs, [StringComparison]::OrdinalIgnoreCase)) {
+                $found += $svc.PSChildName
+                break
+            }
         }
     }
     return $found
@@ -1143,6 +1312,11 @@ function Set-SecretsDirAcl {
       read-back below refuses them; an object entry is not listed, so it is neither removed nor
       refused):
       none is offered one, and anyone may have made the folder first under ProgramData.
+      (CORRECTED 2026-11-30, vault BACKLOG #8387 item 1: the list is now read from the raw
+      descriptor, Remove-OtherAllowEntry removes every plain Allow entry for another account by
+      SID, APPLICATION PACKAGE AUTHORITY ones included, and the read-back refuses every object,
+      conditional and compound Allow entry, whoever it names. An object entry is listed and
+      refused. A deny entry still stays, and the read-back refuses one that takes away read.)
 
       THROWS WHEN THE RESULT IS NOT RESTRICTED. Each step runs whatever the one before it did, so one
       failure does not leave a broad entry standing; then the owner and the list are read back, and
@@ -1182,22 +1356,35 @@ function Set-SecretsDirAcl {
     $broad = Get-WellKnownBroadSids
     & icacls $Path /remove:g @broad | Out-Null
     # No other account is offered a grant here (docs/CONFIGURATION.md), and a folder made under
-    # ProgramData may have been made by any local user first. So every other Allow entry is
-    # targeted; a listed one that survives /remove:g is refused by the read-back, and an object
-    # entry is neither.
-    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account)) {
-        $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
-        & icacls $Path /remove:g $spelled | Out-Null
-    }
-    # The read-back is the verdict. Get-BroadAclResidue returns nothing when it cannot read the
-    # list, so the list is read here first, and an unread one is a problem.
+    # ProgramData may have been made by any local user first. So every other plain Allow entry is
+    # removed by SID; one that survives, and every entry that is not plain, is refused by the
+    # read-back (CORRECTED 2026-11-30, vault BACKLOG #8387 item 1: an object entry was neither).
+    Remove-OtherAllowEntry -Path $Path -Account $Account
+    # The read-back is the verdict. The list is read here first, and an unread one is a problem.
     try {
         $acl = Get-Acl -LiteralPath $Path
         $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
         if ($owner -ne "S-1-5-32-544" -and $owner -ne "S-1-5-18") { $problems += "its owner is still $owner" }
         if (-not $acl.AreAccessRulesProtected) { $problems += "it still inherits entries from the folder above" }
-        $residue = @(Get-BroadAclResidue -Path $Path -Account $Account)
+        $residue = @(Get-BroadAclResidue -Path $Path -Account $Account -Acl $acl)
         if ($residue) { $problems += "it still grants access to: $($residue -join ', ')" }
+        # A DENY THAT TAKES AWAY READ (vault BACKLOG #8387 item 26). /remove:g leaves every deny,
+        # and the service reads each file in here at start, so a deny for the account, or for a
+        # group it is in, would leave it unable to read its secrets on a deploying site. Which
+        # groups it is in is not read here, so any deny of any kind, whoever it names, that
+        # reaches the directory or the files in it and takes away any right a read needs is
+        # refused. The mask holds the generic bits too, since a deny of GENERIC_WRITE maps on a
+        # file to a deny that includes SYNCHRONIZE and READ_CONTROL, which every read open asks
+        # for: GENERIC_ALL, GENERIC_EXECUTE, GENERIC_WRITE and GENERIC_READ.
+        $readNeeds = [int64](0x1 -bor 0x8 -bor 0x80 -bor 0x20000 -bor 0x100000) +
+            [int64]0x10000000 + [int64]0x20000000 + [int64]0x40000000 + [int64]2147483648
+        $denies = @(Get-DaclEntry -Acl $acl | Where-Object { $_.Deny -and ($_.Mask -band $readNeeds) })
+        if ($denies) {
+            $problems += ("a deny entry takes away read for: " +
+                "$(@($denies | ForEach-Object { if ($_.Plain) { $_.Name } else { "$($_.Name) ($($_.Type) entry)" } } | Select-Object -Unique) -join ', ')" +
+                ", so the service could not read its secrets if it is that principal or in it. " +
+                "The installer removes no deny entry; remove it by hand")
+        }
         # The account's own read, read back by SID: a spelling of the account that does not
         # translate would have made its grant look like residue, and the loop above removed it.
         $accountSid = $null
@@ -1375,6 +1562,11 @@ function Set-CustodyDirAcl {
       removal; at least conditional entries and APPLICATION PACKAGE AUTHORITY entries survive it,
       an object entry is not listed, and the read-back judges only what is listed. The owner goes
       first, for the reason Set-SecretsDirAcl gives. Throws when the result is not that.
+      (CORRECTED 2026-11-30, vault BACKLOG #8387 item 1: every plain allow entry for another
+      account is removed by SID, APPLICATION PACKAGE AUTHORITY ones included, and the read-back
+      reads the raw descriptor and refuses every object, conditional and compound allow entry,
+      the service account's own included. A conditional or object entry still survives the
+      removal, and is refused.)
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Account)
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
@@ -1418,10 +1610,8 @@ function Set-CustodyDirAcl {
     }
     $broad = Get-WellKnownBroadSids
     & icacls $Path /remove:g @broad | Out-Null
-    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account)) {
-        $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
-        & icacls $Path /remove:g $spelled | Out-Null
-    }
+    # By SID, so an APPLICATION PACKAGE AUTHORITY entry goes too (vault BACKLOG #8387 item 1).
+    Remove-OtherAllowEntry -Path $Path -Account $Account
     try {
         $acl = Get-Acl -LiteralPath $Path
         $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -1479,15 +1669,84 @@ function Get-EnvironmentListValue {
 
 function Get-RegisteredEnvironmentValue {
     <#
-      The value of $Name in the service's NSSM environment (AppEnvironmentExtra), or $null when the
-      service, the list or the entry is missing. The last entry wins, as it does when NSSM builds the
-      environment.
+      The value of $Name the service's process would see from its three environment lists, or
+      $null when none sets it (BACKLOG #6310). As NSSM builds the environment: NSSM's
+      AppEnvironmentExtra wins; else, when NSSM's AppEnvironment holds anything, it replaces the
+      environment, so only its own entry counts; else the SCM's Environment value on the service's
+      key. Within a list the last entry wins. The machine's environment is not read.
+
+      ALL THREE, NOT AppEnvironmentExtra ALONE. A rerun normally refuses a list holding anything
+      the installer did not write (Get-StaleServiceEnvironment); with -KeepServiceEnvironment the
+      kept entries stay in force, so the installer's own reads, at least of the key provider and
+      the secrets and custody directories, read what the service will.
     #>
-    param([Parameter(Mandatory)][string]$ServiceName, [Parameter(Mandatory)][string]$Name)
-    $key = Get-Item -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName\Parameters" `
-        -ErrorAction SilentlyContinue
-    if (-not $key) { return $null }
-    return Get-EnvironmentListValue -List $key.GetValue('AppEnvironmentExtra', $null) -Name $Name
+    param([Parameter(Mandatory)][string]$ServiceName, [Parameter(Mandatory)][string]$Name,
+        [string]$ServicesKey = "HKLM:\SYSTEM\CurrentControlSet\Services")
+    $svc = Get-Item -LiteralPath (Join-Path $ServicesKey $ServiceName) -ErrorAction SilentlyContinue
+    if (-not $svc) { return $null }
+    $params = Get-Item -LiteralPath (Join-Path $svc.PSPath "Parameters") -ErrorAction SilentlyContinue
+    if ($params) {
+        $extra = Get-EnvironmentListValue -List $params.GetValue('AppEnvironmentExtra', $null) -Name $Name
+        if ($null -ne $extra) { return $extra }
+        $replacing = @($params.GetValue('AppEnvironment', $null) | Where-Object { $_ })
+        if ($replacing.Count -gt 0) { return Get-EnvironmentListValue -List $replacing -Name $Name }
+    }
+    return Get-EnvironmentListValue -List $svc.GetValue('Environment', $null) -Name $Name
+}
+
+function Get-StaleServiceEnvironment {
+    <#
+      What the existing service $ServiceName's three environment lists hold that this installer
+      did not write, one line per list, or nothing when there is none (BACKLOG #6310). The lists
+      are NSSM's AppEnvironment and AppEnvironmentExtra under its Parameters key and the SCM's
+      Environment value on its own key, the three messagefoundry/serviceenv.py reads. In
+      AppEnvironmentExtra the two entries this installer writes, MEFOR_SECRETS_DIRECTORY and
+      MEFOR_CUSTODY_DIRECTORY, are its own; every other entry, and every entry in the other two
+      lists, is stale. Throws when a list cannot be read: an unread list is not a clean one.
+
+      NAMES ONLY, NEVER A VALUE. A line names an entry by the text before its FIRST '=', and only
+      when that text is a variable name (a letter or '_', then letters, digits and '_'), so no
+      part of a value is printed, not even the text before an '=' inside one. Any other string,
+      such as one with no '=', which may be part of a value written across strings, is counted
+      and not shown.
+
+      WHY A RERUN REFUSES THEM. Writing Application and AppParameters leaves these lists alone,
+      so a reinstall meant to reset the service's posture would keep a stale MEFOR_ override, or
+      a secret, and report the install clean.
+    #>
+    param([Parameter(Mandatory)][string]$ServiceName,
+        [string]$ServicesKey = "HKLM:\SYSTEM\CurrentControlSet\Services")
+    $svc = $null
+    try { $svc = Get-Item -LiteralPath (Join-Path $ServicesKey $ServiceName) -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    catch { throw "the service's key could not be read ($($_.Exception.Message)), so its environment could not be checked" }
+    $params = $null
+    try { $params = Get-Item -LiteralPath (Join-Path $svc.PSPath "Parameters") -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { }
+    catch { throw "its Parameters key could not be read ($($_.Exception.Message)), so its NSSM environment could not be checked" }
+    $owned = @("MEFOR_SECRETS_DIRECTORY", "MEFOR_CUSTODY_DIRECTORY")
+    $lists = [ordered]@{ "SCM Environment" = $svc.GetValue('Environment', $null) }
+    if ($params) {
+        $lists["NSSM AppEnvironment"] = $params.GetValue('AppEnvironment', $null)
+        $lists["NSSM AppEnvironmentExtra"] = $params.GetValue('AppEnvironmentExtra', $null)
+    }
+    foreach ($source in $lists.Keys) {
+        $names = @()
+        $unshown = 0
+        foreach ($string in @($lists[$source])) {
+            if (-not $string) { continue }
+            $at = "$string".IndexOf('=')
+            $name = if ($at -gt 0) { "$string".Substring(0, $at) } else { "" }
+            if ($name -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*\z') { $unshown++; continue }
+            if ($source -eq "NSSM AppEnvironmentExtra" -and ($owned -contains $name)) { continue }
+            $names += $name
+        }
+        if ($names.Count -eq 0 -and $unshown -eq 0) { continue }
+        $parts = @()
+        if ($names.Count) { $parts += ($names | Select-Object -Unique) -join ', ' }
+        if ($unshown) { $parts += "$unshown string(s) not shown, since one may be part of a value" }
+        "$source`: $($parts -join '; ')"
+    }
 }
 
 function Get-SettingsKeyProvider {
@@ -3068,6 +3327,28 @@ if (-not $ServiceConfig) {
 # Derived from the ALREADY-absolute $DataDir, so the default is absolute without a second pass.
 if (-not $DbPath) { $DbPath = Join-Path $DataDir "messagefoundry.db" }
 else { $DbPath = Resolve-AbsolutePath $DbPath }
+# --- a rerun's stale environment entries (BACKLOG #6310) ---------------------------------------------
+# Before anything acts, and before the reads below of what the service's environment names. A list
+# that cannot be read refuses too. With -KeepServiceEnvironment the entries stay, and those reads
+# take them as the service will (Get-RegisteredEnvironmentValue).
+try { $StaleEnvironment = @(Get-StaleServiceEnvironment -ServiceName $ServiceName) }
+catch {
+    throw ("'$ServiceName' already exists, and $($_.Exception.Message). Re-run elevated, or remove " +
+        "the service with .\uninstall-service.ps1 first.")
+}
+if ($StaleEnvironment.Count -gt 0) {
+    $staleText = ("'$ServiceName' already exists, and its environment holds entries this installer " +
+        "did not write: $($StaleEnvironment -join ' | '). A reinstall leaves them in force, so a " +
+        "stale MEFOR_ override or a secret there would outlive it.")
+    if (-not $KeepServiceEnvironment) {
+        throw ("$staleText Remove each one named, keeping MEFOR_SECRETS_DIRECTORY and " +
+            "MEFOR_CUSTODY_DIRECTORY in AppEnvironmentExtra, as docs/SERVICE.md 'Reinstalling over a " +
+            "service that has environment entries' shows, and re-run; or pass " +
+            "-KeepServiceEnvironment to keep them. Nothing was changed.")
+    }
+    Write-Warning "$staleText They are kept, as -KeepServiceEnvironment asked."
+}
+
 # The secrets directory (vault BACKLOG #2595 slice C, ADR 0214). A rerun without -SecretsDir keeps
 # the one an earlier install named, so files already moved there are not left behind. The default
 # sits beside the data directory, not in it: its files are plain, and ADR 0214 keeps them out of
@@ -3199,6 +3480,15 @@ if ($secretsProblem) {
         "a folder of its own, such as the default '<DataDir>-secrets'.")
 }
 
+# The data directory holds the PHI logs, and its lockdown would follow a junction to whatever it
+# points at (BACKLOG #6309). Refused here, before anything acts, and read again right before the
+# folder is made and right before it is locked.
+$dataDirLinked = Get-DataDirLinkProblem -Path $DataDir
+if ($dataDirLinked) {
+    throw ("-DataDir '$DataDir' cannot be the data directory: $dataDirLinked. Point it at a plain " +
+        "folder, such as the default C:\ProgramData\MessageFoundry.")
+}
+
 # Before the lock check below, which would report a missing -Config only as a folder it cannot read.
 if (-not (Test-Path -LiteralPath $Config -PathType Container)) { throw "Config directory not found at: $Config" }
 
@@ -3229,9 +3519,9 @@ if ($ServiceConfig -and -not (Test-Path -LiteralPath $ServiceConfig -PathType Le
 }
 
 # --- key custody: [store].key_provider = 'host' (vault BACKLOG #3411, S3 slice B3c) --------------------
-# On a rerun, a MEFOR_STORE_KEY_PROVIDER in the service's NSSM environment (AppEnvironmentExtra)
-# wins over the settings file, as an environment variable does at start. No other environment is
-# read here, the machine's included. The answer decides the account refusal below, made before
+# On a rerun, a MEFOR_STORE_KEY_PROVIDER in the service's environment lists, read as the service
+# would read them (Get-RegisteredEnvironmentValue, BACKLOG #6310), wins over the settings file, as
+# an environment variable does at start. The machine's environment is not read here. The answer decides the account refusal below, made before
 # anything acts, and whether the custody directory is made and named and -CustodyDir accepted.
 # Get-SettingsKeyProvider says what it reads, and that the engine's refusals do not rest on it.
 $RegisteredKeyProvider = Get-RegisteredEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_STORE_KEY_PROVIDER"
@@ -3343,6 +3633,8 @@ if ($installProblem) {
 # install that built its root resolved it above, before the build.
 if (-not $BuildsInstall) { $NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir }
 
+$dataDirLinked = Get-DataDirLinkProblem -Path $DataDir
+if ($dataDirLinked) { throw "-DataDir '$DataDir' cannot be the data directory: $dataDirLinked. Nothing was registered." }
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 New-Item -ItemType Directory -Force -Path $LogDir  | Out-Null
 # Before the service is registered, so a -SecretsDir that cannot be made stops the install before
@@ -3736,6 +4028,14 @@ if ($ServiceExisted) {
 #
 # Harden the PHI sink (review H-13): NSSM writes the engine's stdout/stderr under $LogDir, so lock the
 # data dir (logs inherit) down to SYSTEM/Administrators/(service account) - not world-readable.
+# Read again right before the lockdown, which would follow a junction (BACKLOG #6309). The service is
+# registered by now, so it is disabled first, as the other refusals after registration are.
+$dataDirLinked = Get-DataDirLinkProblem -Path $DataDir
+if ($dataDirLinked) {
+    throw ("The data directory '$DataDir' was not locked down: $dataDirLinked. " +
+        "$(Disable-RefusedService -ServiceName $ServiceName -Consequence 'it cannot write its logs through a link') " +
+        "Check what is at that path, and re-run the installer.")
+}
 Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount
 # The owner too, not only the DACL: the engine's store rule reads it (ADR 0183 Wave 0b).
 Set-DataDirOwner -Path $DataDir

@@ -91,8 +91,9 @@ param(
     # Install the files and the registration but leave the service stopped.
     [switch]$NoStart,
     # Install even though the folder check came back with something: a principal outside SYSTEM,
-    # Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write to -InstallDir, it
-    # is OWNED by one, or its permissions could not be read at all. Whoever can write there can
+    # Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write to -InstallDir, or
+    # to a file in it this install overwrites or writes (BACKLOG #6308), one of them is OWNED by
+    # such a principal, or its permissions could not be read at all. Whoever can write there can
     # replace a binary that runs as SYSTEM, so all three are refused by default.
     [switch]$AllowBroadAcl
 )

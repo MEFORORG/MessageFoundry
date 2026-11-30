@@ -294,6 +294,13 @@ APPLICATION PACKAGE AUTHORITY principal (the script passes its name, which icacl
 survive that removal and are refused. An object Allow entry is not in that list, so it is neither
 removed nor refused. The read-back does not check a surviving Deny entry, so one that names
 the service account, or a group it belongs to, can leave the service unable to read its secrets.
+*(CORRECTED 2026-11-30, vault BACKLOG #8387 items 1 and 26: the script now reads the list from
+the directory's raw security descriptor, which holds object entries too, and removes every other
+account's plain Allow entry by SID, so an APPLICATION PACKAGE AUTHORITY one goes. An object,
+conditional or compound Allow entry, whoever it names, survives the removal and is refused. A
+Deny entry still survives, since removing one would let in whoever it shut out, and the
+read-back refuses one, whoever it names, that takes away any right a read needs, the generic
+read, write, execute and all bits included.)*
 So when the install script reads
 `[store].key_provider = 'host'` it also makes a **custody directory** of its own for those two
 files, `-CustodyDir`, else the one the service already names, else `<DataDir>-custody`, and names
@@ -312,7 +319,11 @@ then reads the list back, and refuses, disabling the service, at least when its 
 Administrators nor SYSTEM, still inherits, still has a listed allow entry for another account or a
 listed deny entry that applies to the directory itself, or gives the service account more or less
 than that grant. At least a surviving inherit-only deny entry, and every object entry, are not
-refused. When the script does not read that provider, it refuses
+refused. *(CORRECTED 2026-11-30, vault BACKLOG #8387 item 1: every other account's plain allow
+entry is now removed by SID, so an APPLICATION PACKAGE AUTHORITY one goes, and the read-back
+reads the raw security descriptor and refuses every object, conditional and compound allow
+entry, the service account's own included, so an object entry is listed. At least an object deny
+entry, and a surviving inherit-only deny entry, are still not refused.)* When the script does not read that provider, it refuses
 `-CustodyDir`.
 
 **The engine.** When `MEFOR_CUSTODY_DIRECTORY` is set, the host provider reads and writes the two
@@ -492,6 +503,42 @@ definition drifted — the install script is idempotent (it stops and reconfigur
 .\scripts\service\install-service.ps1 -Environment prod -Config D:\hl7\config -ServiceConfig D:\hl7\messagefoundry.toml   # elevated; re-points the exe + AppParameters
 Start-Service MessageFoundry
 ```
+
+### Reinstalling over a service that has environment entries
+
+Rewriting the service's program and arguments leaves its three environment lists as they are:
+NSSM's `AppEnvironment` and `AppEnvironmentExtra` under the service's `Parameters` key, and the
+Service Control Manager's `Environment` value on the service's own key. So a reinstall meant to
+reset the service would keep a stale `MEFOR_` override, or a secret, in force (BACKLOG #6310).
+The install script therefore **refuses**, before anything acts, when the service already exists
+and any of those lists holds an entry it did not write, and it refuses when it cannot read one.
+The entries it writes are `MEFOR_SECRETS_DIRECTORY` and `MEFOR_CUSTODY_DIRECTORY` in
+`AppEnvironmentExtra`. The refusal names each other entry by its name only, the text before its
+first `=` when that is a variable name, and counts any other string without showing it, so no
+part of a value reaches the console.
+
+Remove each named entry, keeping the installer's two, and re-run. For example, elevated, to drop
+`MEFOR_EXAMPLE` from `AppEnvironmentExtra`:
+
+```powershell
+$key = "HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry\Parameters"
+$kept = @((Get-Item -LiteralPath $key).GetValue('AppEnvironmentExtra') |
+    Where-Object { -not $_.StartsWith('MEFOR_EXAMPLE=', [StringComparison]::OrdinalIgnoreCase) })
+Set-ItemProperty -LiteralPath $key -Name AppEnvironmentExtra -Type MultiString -Value $kept
+```
+
+Do not clear the whole of `AppEnvironmentExtra` with `nssm reset`: the rerun reads the secrets
+directory the service names from it. Without that entry it falls back to `-SecretsDir` or the
+default directory, and it refuses a directory that already exists and that the service does not
+name, as the default is after an earlier install made it.
+
+To keep the entries instead, pass **`-KeepServiceEnvironment`**. The install goes on with a
+warning naming them, and they stay in force. The script then reads its own inputs from those
+lists as the service would: `AppEnvironmentExtra` wins, else a non-empty `AppEnvironment`
+replaces the environment, else the SCM's `Environment` value counts. That covers at least
+`MEFOR_STORE_KEY_PROVIDER`, `MEFOR_SECRETS_DIRECTORY` and `MEFOR_CUSTODY_DIRECTORY`. The engine
+applies its own refusals to those lists at every start whatever the script did (see [Protect the
+store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)).
 
 > **WARNING: Upgrading from ≤ 0.2.5 → ≥ 0.2.6: tighten the config-dir ACLs first.** The config-directory
 > permission guard (SEC-003 / ADR 0036) did **not** exist in 0.2.5. From 0.2.6 on, `serve` refuses to
@@ -1362,6 +1409,17 @@ files would otherwise inherit a broadly-readable `ProgramData` ACL (ASVS 16.4.2)
 icacls "C:\ProgramData\MessageFoundry\logs" /inheritance:r `
   /grant "Administrators:(OI)(CI)F" "NT SERVICE\MessageFoundry:(OI)(CI)M"
 ```
+
+The install script does part of this itself (BACKLOG #6309). It refuses a `-DataDir` that is, or
+sits under, a junction, a link or a mounted volume, before anything acts, again just before it
+makes the folder, and again just before it locks it, since icacls follows a junction to its
+target. After the data directory's own lockdown it walks the `logs` folder and every file in it
+without `icacls /T`, which follows a junction: an owner other than SYSTEM, Administrators or the
+service account becomes Administrators, the broad principals and every other account's own
+grant are removed by SID, and each item is read back. It leaves a deny entry where it is, and
+leaves alone, and names in a warning, a link, a junction, a reparse point and a hard-linked
+file, whose other names share its access list. Whatever it could not remove is a warning, as the
+data directory's lockdown is: remove it by hand.
 
 ### Who owns which log file, and what happens when one cannot be written
 
