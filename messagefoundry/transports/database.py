@@ -3067,9 +3067,11 @@ def _safe_db_error(
     its text a driver's (vault BACKLOG #8153, item 21). ``driver`` is
     :func:`_raised_by_a_driver`'s answer for ``exc`` where the caller already holds it.
     Otherwise, an error whose state :func:`_shown_state`
-    does not name renders as ``<type> [message withheld]``: at least an error that is no known
-    driver's own, a class whose driver test raises, and an asyncpg error whose state was read from
-    its message; and anything else with no SQLSTATE keeps the ``safe_exc``
+    does not name renders as a driver error with no SQLSTATE does when it is a driver's
+    (:func:`_withheld`), at least an asyncpg or psycopg error whose state was read from its
+    message and a class whose driver test raises, so the line does not show that the withheld
+    message read like a SQLSTATE (vault BACKLOG #8353, item 4). One that is no driver's renders as
+    ``<type> [message withheld]``; and anything else with no SQLSTATE keeps the ``safe_exc``
     rendering, which is the more useful text for a bug or an unreachable host. That is a bound,
     not a guarantee:
     an error a driver raises as a builtin type with any other arguments, or wraps in another
@@ -3094,7 +3096,7 @@ def _safe_db_error(
             return _withheld(exc) if driver else safe_exc(exc)
         shown = _shown_state(state, exc)
         if shown is None:  # its arguments may carry a value: name no state
-            return f"{type(exc).__name__} [message withheld]"
+            return _withheld(exc) if driver else f"{type(exc).__name__} [message withheld]"
         code = _driver_code(str(exc))
     except Exception as failure:  # noqa: BLE001 - see docstring
         return (
@@ -6079,8 +6081,13 @@ def _lookup_connect_failure(connection: str, exc: Exception) -> str:
 
 def _credential_free_detail(exc: BaseException) -> str:
     """A driver error's SQLSTATE and native number, or its type alone: never its text, which can
-    carry DSN attributes (the rule :func:`_lookup_connect_failure` states)."""
-    return _safe_db_error(exc) if _log_sqlstate(exc) else type(exc).__name__
+    carry DSN attributes (the rule :func:`_lookup_connect_failure` states). An error whose state
+    :func:`_shown_state` does not name gets its type alone too, as one with no state does, so the
+    text does not show that its message read like a SQLSTATE (vault BACKLOG #8353, item 4)."""
+    state = _log_sqlstate(exc)
+    if state is None or _shown_state(state, exc) is None:
+        return type(exc).__name__
+    return _safe_db_error(exc)
 
 
 #: Row ceiling for one ``db_lookup`` call when its ``DatabaseLookup`` sets no ``max_rows``

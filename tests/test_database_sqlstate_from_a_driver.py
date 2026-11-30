@@ -175,7 +175,7 @@ def test_an_error_whose_driver_test_raises_is_classified_by_shape() -> None:
     assert database._connection_lost(exc)
     assert database._shown_state("08S01", exc) is None
     named = _Unclassable(_VALUE, "dup (900123) (SQLExecDirectW)")
-    assert database._safe_db_error(named) == "_Unclassable [message withheld]"
+    assert database._safe_db_error(named) == "_Unclassable [driver message withheld]"
     assert _VALUE not in database._poll_log_line(named, under=False)
     assert _VALUE not in database._credential_free_detail(named)
 
@@ -477,7 +477,7 @@ def test_the_traceback_line_never_reads_a_message_as_a_sqlstate(make: type[Excep
     assert database._log_sqlstate(exc) == _VALUE  # classified by shape, as on 2c4ced1906e
     assert database._sqlstate(exc) == _VALUE
     assert database._shown_state(_VALUE, exc) is None
-    assert database._safe_db_error(exc) == f"{make.__name__} [message withheld]"
+    assert database._safe_db_error(exc) == f"{make.__name__} [driver message withheld]"
 
 
 def test_an_asyncpg_sqlstate_attribute_is_still_read() -> None:
@@ -849,7 +849,7 @@ def test_a_message_in_args_is_never_printed_as_a_sqlstate(
     assert driver_sqlstate_of(exc) is None
     assert _VALUE not in safe_traceback((type(exc), exc, None))
     assert database._shown_state(_VALUE, exc) is None
-    assert _VALUE not in database._safe_db_error(exc)
+    assert database._safe_db_error(exc) == "_MessageInArgs [driver message withheld]"
     assert database._log_sqlstate(exc) == _VALUE  # classified by shape, as asyncpg's is
 
 
@@ -864,3 +864,29 @@ def test_a_psycopg_sqlstate_attribute_is_still_read(monkeypatch: pytest.MonkeyPa
     assert driver_sqlstate_of(exc) == "23505"
     assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
     assert database._safe_db_error(exc) == "_MessageInArgs [23505]"
+
+
+# --- vault BACKLOG #8353 item 4 (#1661's harm): a withheld message does not show its shape -----
+
+
+@pytest.mark.parametrize("make", _ASYNCPG_SHAPES)
+def test_a_withheld_driver_message_does_not_show_it_read_like_a_sqlstate(
+    make: type[Exception],
+) -> None:
+    """Red on main: ``_safe_db_error`` printed ``[message withheld]`` for a driver message of five
+    letters or digits, such as ``MRN42``, and ``[driver message withheld]`` for any other, so the
+    line told a reader which shape the withheld message had. ``_credential_free_detail`` printed
+    the type alone for one and a bracketed label for the other. Both now print one line for
+    both."""
+    shaped = _raised(make(_VALUE))
+    other = _raised(make(f"duplicate key ({_VALUE}0)"))
+    assert database._safe_db_error(shaped) == database._safe_db_error(other)
+    assert database._safe_db_error(shaped) == f"{make.__name__} [driver message withheld]"
+    assert database._credential_free_detail(shaped) == database._credential_free_detail(other)
+    assert database._credential_free_detail(shaped) == make.__name__
+
+
+def test_a_named_sqlstate_still_reaches_the_credential_free_detail() -> None:
+    """Control: a driver error whose SQLSTATE is named keeps it in the detail."""
+    exc = _raised(DriverError("08001", f"login failed ({_VALUE})"))
+    assert database._credential_free_detail(exc) == "DriverError [08001]"
