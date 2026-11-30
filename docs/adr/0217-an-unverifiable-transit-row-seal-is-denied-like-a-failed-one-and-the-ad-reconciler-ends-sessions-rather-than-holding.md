@@ -330,9 +330,10 @@ cancelled, whether or not a clear was due; (b) the clear itself raises, at least
 Outage refusing the audit-chain MAC of the rows the clear appends (`CipherError`). In both it drops
 any purpose grant minted for the rotated token, never hands that token back, and asks the store to
 revoke the rotated session through a shielded, best-effort revoke that ends nothing else. The
-federated step-up, `complete_oidc_step_up`, does the same when its hard row raises or is cancelled
-(BACKLOG #8289 item 66). CORRECTED 2026-11-29: this read "also raises and withholds its token when
-its hard row raises, but it neither drops its grant nor revokes its rotated session".
+federated step-up, `complete_oidc_step_up`, also raises and withholds its token when its hard row
+raises or is cancelled. Before BACKLOG #8289 item 66 it neither dropped its grant nor revoked its
+rotated session; since that item it drops the grant in every case, and asks for the revoke only
+outside an Outage (the BACKLOG #8289 paragraph below).
 
 The user is signed out because the rotation already retired the caller's old token, not because
 of the revoke. If the revoke fails, the rotated session stays live, but no caller holds its token.
@@ -355,54 +356,59 @@ that the Outage row's "end nothing" governs. In case (a) or (b), dropping the re
 session, since the sign-out comes from the rotation, and keeping the session in case (b) would need
 a design that clears the lockout before the stamp, as main did; the window's revoke rests at least
 on decisions d20261109T165402853-83b348 and d20261109T165406730-2505f2, the Owner's open reversal
-point above, and on Q4, d20261110T004920629-fb8ff6. Outside an Outage, as PR 3100 merged it, a
-store fault that refuses writes reached the window at the stamp write of a re-auth due a clear, and
-the window asked the store to revoke the session, best effort, though the route answered at least
-401 or 500; since BACKLOG #8289 the stamp follows the rotation and is outside the window (next
-paragraph but one). CORRECTED 2026-11-29: this sentence was in the present tense. Under a fault
+point above, and on Q4, d20261110T004920629-fb8ff6. Outside an Outage, a store fault that refuses
+writes reaches the window at the stamp write of a re-auth due a clear, and the window asks the store
+to revoke the session, best effort, though the route answers at least 401 or 500. Under a fault
 where that first write commits and then raises, and every later write, the revoke included, is
-refused, this PR can leave the original token live, stamped and unrotated, where main leaves it
+refused, PR 3100 can leave the original token live, stamped and unrotated, where main leaves it
 unstamped because main's first write is the clear; main can reach the same state for a fault that
 begins one write later (d20261120T042802906-777260), and here the lockout counters stay uncleared.
-The owner accepted this residual (see *Owner rulings*). Vault BACKLOG #8289 is the follow-up row:
-change the re-auth writes so that a fault where the stamp commits and then raises, and every later
-write, the revoke included, is refused, leaves no worse a state than main. The ruling's record, not
-the owner's answer, names re-ordering the writes or adding a revoke that does not depend on later
-writes. CORRECTED 2026-11-29 (vault BACKLOG #8289 items 1, 2, 4 and 8): this read "The owner
-accepted this residual on 2026-11-20, in the batch 616 Manager's chat (recorded on PR 3100, comment
-7041132815). A follow-up row, to be filed by the Lander under ledger ruling R2, is to change the
-re-auth writes so that a fault where the stamp commits and then raises leaves no worse a state than
-main; the ruling names re-ordering the writes or adding a revoke that does not depend on later
-writes."
-
-**BACKLOG #8289 re-orders the writes (2026-11-29).** `reauth` now rotates the session first and
-then writes its step-up stamp to the ROTATED hash, so the residual above no longer holds: under that
-fault the caller's old token is already retired, and the rotated token is never handed back. A
-refusal at the stamp, or at the read of the rotated session that follows it, asks the store to end
-the rotated session, best effort. A store refusal or an Outage there answers `session_lost` and
-writes `auth.session_rotation_failed` with `after_rotation` set. A row failing its seal at the stamp
-or at that read is ended and reported by the stamp's and the loader's own seal handling and answers
-`session_lost`, with no such row. At least a cancel, an Unverifiable answer and a code defect are
-re-raised after the revoke. When that revoke is refused too, the rotated session stays live with no
-holder, and its stamp may have landed. The stamp's time is the proof's, so the window counts from
-the proof. The stamp window is still armed on the old hash, with nothing stamped, from the proof's
-return to the rotation, so a refusal before the rotation, at least from the factor-binding check,
-still revokes the old hash. The read after the stamp is there because
-the stamp is rowcount-blind: a revoke of the rotated session landing before it would otherwise read
-as stamped and reach the clear. A revoke landing after that read is not seen. A re-auth due a clear
-is still signed out where cases (a) and (b) say; the order change does not move that sign-out. The
-federated step-up keeps its stamp before its rotation. The Lander's
+The owner accepted this residual (see *Owner rulings*). Vault
+BACKLOG #8289 is the follow-up row: change the re-auth writes so that a fault where the stamp
+commits and then raises, and every later write, the revoke included, is refused, leaves no worse a
+state than main. The ruling's record, not the owner's answer, names re-ordering the writes or
+adding a revoke that does not depend on later writes. CORRECTED 2026-11-29 (vault BACKLOG #8289
+items 1, 2, 4 and 8): this read "The owner accepted this residual on 2026-11-20, in the batch 616
+Manager's chat (recorded on PR 3100, comment 7041132815). A follow-up row, to be filed by the Lander
+under ledger ruling R2, is to change the re-auth writes so that a fault where the stamp commits and
+then raises leaves no worse a state than main; the ruling names re-ordering the writes or adding a
+revoke that does not depend on later writes." That row's step 1, the re-order, is not built: the
+re-auth still stamps the old hash before it rotates, so this residual still holds, exactly as the
+owner accepted it. The Lander's
 earlier acceptance d20261120T032446206-33a44d was withdrawn before that ruling
 (d20261120T045030279-68e180). The 2026-11-19 /driver question quoted above covered only a re-auth
 due a clear during an Outage. On a re-auth with no clear due, the revoke in case (a) during an
-Outage is this PR's own behaviour and an exception to the Outage row's "end nothing" for that path
+Outage is PR 3100's own behaviour and an exception to the Outage row's "end nothing" for that path
 only, accepted by the Lander as strictly safer under the owner's standing instruction of 2026-10-22,
 record d20261120T015953943-d015e0 (independent review d20261120T035330577-6e0dc7). The row's text,
 apart from its label's pointer to this amendment, is unchanged.
 
-Before this PR, the clear ran before the rotation, so an Outage at the clear kept the original
+Before PR 3100, the clear ran before the rotation, so an Outage at the clear kept the original
 session. A hard `auth.reauth` row refused after the rotation left the rotated session live, with
 any purpose grant.
+
+**BACKLOG #8289 item 66, the federated step-up's hard row (added 2026-11-30).** When the hard
+`auth.reauth` row of `complete_oidc_step_up` raises or is cancelled after the rotation, the step-up
+raises and never hands back the rotated token, so the user must sign in again. In every case it
+drops any purpose grant minted for that token: the drop ends no session, and the grant belongs to a
+token nobody holds. What happens to the rotated session depends on the raise:
+
+- A Vault Transit Outage keeps the result from before this item: the rotated session is left live
+  with no holder, and a WARNING says so. The raise reads as an Outage when it, or an exception on
+  its `__cause__` or `__context__` chain, is a `CipherError` or a `TransitSealUnavailableError`.
+  Every `CipherError` counts, so a wrong guess keeps that result. The chain is walked, through a
+  bounded walk that cannot loop, because PostgreSQL and SQL Server append the row inside a
+  transaction, where a rollback or release that fails after the `CipherError` replaces it.
+- A cancel takes the same arm, because it can land while the row's MAC call waits on an Outage.
+- Any other raise asks the store to end the rotated session, through the shielded, best-effort
+  revoke of cases (a) and (b), whether or not the row committed, which is not checked. A WARNING
+  says whether that revoke landed.
+
+Ending the rotated session outside an Outage is not an exception to the Outage row's "end nothing",
+which governs only the Outage answer; the password re-auth already ends its rotated session when
+its hard row raises or is cancelled, case (a). That reading, and keeping item 66 on these terms, is
+a Manager's class B decision after an adversarial review, not the owner's, and it rests on no
+earlier decision. Item 66 does not change the password re-auth.
 
 **The seal input is a fixed-length digest.** The sealer sends Transit not the row's encoding but its
 SHA-256: `seal = Transit hmac(SHA-256(label || store id || seal_bytes(kind, fields)))`, each part

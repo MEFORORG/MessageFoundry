@@ -4117,9 +4117,8 @@ conditional write does the account row's seal work, a Vault transit call under a
 before it takes the write lock; the audit-chain MAC of each row it appends is still computed under
 that lock. It then re-reads the row under the lock and writes only if the row is the one that seal
 work read, so another process cannot commit in between; a changed row redoes the seal work. The compare reads the account
-row only: a revoke of the rotated session itself, after the read that follows the step-up stamp and
-before the clear, is not seen (BACKLOG #8289 moved the stamp and that read after the rotation).
-CORRECTED 2026-11-29: this read "after the rotation and before the clear". At least these outcomes follow, and **only on a re-auth whose clear is due**; a re-auth with
+row only: a revoke of the rotated session itself, after the rotation and before the clear, is not
+seen. At least these outcomes follow, and **only on a re-auth whose clear is due**; a re-auth with
 nothing to clear makes no such check:
 
 - A changed lockout column clears nothing, and the re-auth keeps its rotated session.
@@ -4142,18 +4141,24 @@ nothing to clear makes no such check:
 
 **A password re-auth that holds a rotated token asks the store, best effort, to revoke that session
 when its hard `auth.reauth` row write raises or is cancelled, or when its clear raises (BACKLOG
-#5900, PR 3100), and when its step-up stamp is refused (BACKLOG #8289).** It never hands back the
-rotated token. The user is signed out because the rotation already retired the old token, not
-because of the revoke. The re-auth rotates before it stamps, and writes the stamp to the rotated
-session, so a stamp fault finds the caller's old token already retired. The federated step-up asks
-for the same revoke when its hard row raises or is cancelled. Which revoke outcomes are recorded
-where, which exceptions are raised and which answered, and the Lander's delegated decision that
-accepts this sign-out during a Vault transit Outage, are stated once, in the 2026-11-19 amendment to
-the Outage row of
-[ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md)
-and the BACKLOG #8289 paragraph after it. CORRECTED 2026-11-29 (vault BACKLOG #8289 items 12 and
-66): this paragraph named no stamp refusal and pointed to "the federated step-up's gap", which
-BACKLOG #8289 closed.
+#5900, PR 3100).** In both cases it raises and never hands back the rotated token. The user is
+signed out because the rotation already retired the old token, not because of the revoke, and must
+sign in again. Which revoke outcomes are recorded where, and the Lander's delegated decision that
+accepts this sign-out during a Vault transit Outage, are stated once, in the 2026-11-19 amendment
+to the Outage row of
+[ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md).
+That decision covers the password re-auth only.
+
+**The federated step-up drops the grant it minted when its hard `auth.reauth` row write raises or
+is cancelled, and, outside a Vault transit Outage, also asks the store to end the rotated session
+(BACKLOG #8289 item 66).** Either way it raises and never hands back the rotated token, so the user
+must sign in again. A raise that is a `CipherError` or a `TransitSealUnavailableError`, or carries
+one on its `__cause__` or `__context__` chain, reads as an Outage, and so does a cancel: the rotated
+session is then left live with no holder, as it was before this item, because an Outage ends
+nothing (ADR 0217). Any other raise ends it, whether or not the row committed, which is not
+checked. ADR 0217's BACKLOG #8289 paragraph states the cases and the Manager decision behind them.
+The password re-auth still stamps the old hash before it rotates; BACKLOG #8289's step 1, which
+would reverse that order, is not built.
 
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP
@@ -6110,9 +6115,7 @@ token claim**. There is no new `auth_provider` value: a federated login resolves
     scope that paragraph also tests, `reason=directory_scope_narrowed` or
     `reason=directory_scope_map_unsealed` (vault BACKLOG #3081 item 4).
 
-  It then elevates as the password leg does, though in another order: `reauth_at` is stamped
-  before the rotation here and after it on the password leg (BACKLOG #8289; CORRECTED 2026-11-29,
-  this read "through the same path as the password leg"), the session
+  It then elevates through the same path as the password leg: `reauth_at` is stamped, the session
   is rotated (ASVS 7.2.4) and keeps its `mfa_verified_at`, and a single-use action grant is minted
   for the action the operator started from, when that action takes one and the session is not
   refused it (a pending session on an account with a factor, for a factor-binding action; any pending
