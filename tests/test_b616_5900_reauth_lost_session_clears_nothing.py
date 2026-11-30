@@ -392,14 +392,16 @@ async def test_an_account_changed_between_proof_and_clear_is_denied(
     store = await MessageStore.open(":memory:")
     try:
         service, notifier, identity, token = await _setup(store)
-        real_elevated: Callable[..., Awaitable[Any]] = service._elevated
+        real_clear: Callable[..., Awaitable[Any]] = store.record_login_success
 
-        async def change_after_rotation(*args: Any, **kwargs: Any) -> Any:
-            out = await real_elevated(*args, **kwargs)
+        async def change_before_clear(*args: Any, **kwargs: Any) -> Any:
+            # At the clear itself, after the rotation and its stamp (BACKLOG #8289 moved the stamp
+            # after the rotation, so a change injected at the rotation now meets the stamp's
+            # read of the rotated session first).
             await change(store)
-            return out
+            return await real_clear(*args, **kwargs)
 
-        monkeypatch.setattr(service, "_elevated", change_after_rotation)
+        monkeypatch.setattr(store, "record_login_success", change_before_clear)
         out = await service.reauth(identity, GOOD, token=token)
         assert out.session_lost and not out.ok and out.token is None
         assert await store.list_sessions("u-bob") == [], "the rotated session was left live"
@@ -1278,7 +1280,7 @@ async def test_a_cancel_after_the_reauth_row_committed_is_not_logged_as_a_refusa
 
 @pytest.mark.parametrize(
     ("lose", "verdict"),
-    [(_revoke_before_stamp, None), (_stamp_fails_its_seal, None), (_rotation_fails, False)],
+    [(_revoke_before_stamp, False), (_stamp_fails_its_seal, False), (_rotation_fails, False)],
     ids=["revoke_before_stamp", "stamp_fails_its_seal", "rotation_fails"],
 )
 async def test_a_lost_reauth_row_names_the_proof_and_the_loss_apart(
@@ -1290,10 +1292,12 @@ async def test_a_lost_reauth_row_names_the_proof_and_the_loss_apart(
     outcome into ``ok`` instead would make this row read exactly as the control's below, so the
     audit trail would lose that someone holding the session proved the account's password.
 
-    ``grant_refused`` is null where the session was gone before the factor-binding check. Before the
-    fix the revoke and seal arms wrote it true: the check ran on that session and failed closed, so
-    the row named a factor refusal on an account that holds no factor. The rotation arm lost its
-    session only after the check ran on a live one, so it keeps the check's own answer."""
+    ``grant_refused`` is null where the session was gone before the factor-binding check. Before
+    BACKLOG #5900's fix the revoke and seal arms wrote it true: the check ran on that session and
+    failed closed, so the row named a factor refusal on an account that holds no factor. Since
+    BACKLOG #8289 the stamp comes after the rotation, so every arm here loses its session only after
+    the check ran on a live one, and keeps the check's own answer. The null case is
+    ``tests/test_transit_stamp_window.py``'s refusal before the rotation."""
     store = await MessageStore.open(":memory:")
     try:
         service, _, identity, token = await _setup(store)
@@ -1325,5 +1329,152 @@ async def test_control_a_reauth_on_a_session_already_gone_reads_ok_false() -> No
         assert detail["session_revoked"] is False
         # A failed proof runs no check and writes false, not null (see the row's comment).
         assert detail["grant_refused"] is False
+    finally:
+        await store.close()
+
+
+# --- BACKLOG #8289: a stamp that commits and then raises, with every later write refused -----------
+
+
+class _WritesRefused(OSError):
+    """A connection lost at the socket: a store refusal ``_rotation_store_errors`` names."""
+
+
+def _stamp_commits_then_every_write_refused(store: MessageStore) -> list[str]:
+    """The step-up stamp's write commits and then raises, and every store write after it is
+    refused: the revoke, the lockout clear, the rotation and every audit row. Returns the writes
+    refused."""
+    refused: list[str] = []
+    armed: list[bool] = []
+    real_stamp = store.mark_session_reauthed
+
+    async def stamp(token_hash: str, **kwargs: Any) -> Any:
+        await real_stamp(token_hash, **kwargs)
+        armed.append(True)
+        raise _WritesRefused("synthetic: the stamp committed, then the connection was lost")
+
+    def refuse(name: str) -> Any:
+        real = getattr(store, name)
+
+        async def write(*args: Any, **kwargs: Any) -> Any:
+            if armed:
+                refused.append(name)
+                raise _WritesRefused(f"synthetic: {name} refused")
+            return await real(*args, **kwargs)
+
+        return write
+
+    store.mark_session_reauthed = stamp  # type: ignore[method-assign]
+    for name in ("revoke_session", "record_login_success", "record_audit", "rotate_session"):
+        setattr(store, name, refuse(name))
+    return refused
+
+
+@pytest.mark.parametrize("purpose", [None, STEP_UP_ACTION_MFA_ENROLL], ids=["window", "grant"])
+async def test_a_stamp_that_commits_then_raises_leaves_no_live_stamped_unrotated_token(
+    purpose: str | None,
+) -> None:
+    """BACKLOG #8289 step 1. Engine PR 3100 stamped the OLD hash before the rotation, so under this
+    fault the window's revoke was refused and the caller's token stayed live, stamped and
+    unrotated: a fresh step-up window on the token the caller already held. Now the rotation comes
+    first and the stamp lands on the rotated hash, so the old token no longer authenticates, and
+    the rotated token is never handed back."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, notifier, identity, token = await _setup(store)
+        # The local sign-in seeded a window; lapse it, so a window after the fault is the stamp's.
+        # The store here is keyless, so the session's seal is empty and this write stands.
+        await store._db.execute(
+            "UPDATE sessions SET reauth_at=NULL WHERE token_hash=?", (hash_token(token),)
+        )
+        await store._db.commit()
+        assert not await service.has_recent_step_up(token)  # control: no window before the re-auth
+        refused = _stamp_commits_then_every_write_refused(store)
+        out = await service.reauth(identity, GOOD, token=token, purpose=purpose)
+        assert out.session_lost and not out.ok and out.token is None
+        assert "revoke_session" in refused, refused  # the revoke was attempted, and refused
+        assert await service.identity_for_token(token) is None, (
+            "the caller's token is still live, stamped and unrotated after a stamp fault"
+        )
+        assert not await service.has_recent_step_up(token)
+        user = await store.get_user("u-bob")
+        assert user is not None and user.failed_attempts == SUSPICIOUS_LOGIN_FAILURE_THRESHOLD
+        assert not [e for e in notifier.events if e.event_type == LOGIN_AFTER_FAILURES]
+    finally:
+        await store.close()
+
+
+async def test_a_stamp_refused_after_the_rotation_ends_the_rotated_session() -> None:
+    """BACKLOG #8289: a stamp refused after the rotation, with the store otherwise working, asks
+    the store to end the rotated session and answers session_lost with a refused-rotation row that
+    says ``after_rotation``; no session of the account is left live."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _, identity, token = await _setup(store)
+
+        async def refused(*_args: Any, **_kwargs: Any) -> Any:
+            raise _WritesRefused("synthetic: the stamp was refused")
+
+        store.mark_session_reauthed = refused  # type: ignore[method-assign]
+        out = await service.reauth(identity, GOOD, token=token)
+        assert out.session_lost and out.token is None
+        assert await service.identity_for_token(token) is None
+        assert await store.list_sessions("u-bob", now=0.0) == []
+        rows = await store.list_audit(action="auth.session_rotation_failed")
+        assert [json.loads(str(r["detail"])) for r in rows] == [
+            {
+                "ceremony": "reauth",
+                "reason": "store_error",
+                "revokes_landed": True,
+                "after_rotation": True,
+            }
+        ]
+    finally:
+        await store.close()
+
+
+async def test_a_code_defect_at_the_stamp_ends_the_rotated_session_and_raises() -> None:
+    """BACKLOG #8289: an exception the stamp window would not answer still asks the store to end
+    the rotated session, then propagates, and writes no refused-rotation row."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _, identity, token = await _setup(store)
+
+        async def defect(*_args: Any, **_kwargs: Any) -> Any:
+            raise KeyError("synthetic code defect")
+
+        store.mark_session_reauthed = defect  # type: ignore[method-assign]
+        with pytest.raises(KeyError):
+            await service.reauth(identity, GOOD, token=token)
+        assert await service.identity_for_token(token) is None
+        assert await store.list_sessions("u-bob", now=0.0) == []
+        assert await store.list_audit(action="auth.session_rotation_failed") == []
+    finally:
+        await store.close()
+
+
+async def test_a_revoke_before_the_rotated_stamp_is_read_back_and_clears_nothing() -> None:
+    """BACKLOG #8289: the stamp is rowcount-blind, so a revoke of the ROTATED session that lands
+    before it would read as stamped. The read after the stamp catches it, so the re-auth answers
+    session_lost and clears nothing, as BACKLOG #5900 requires of a session lost under the
+    ceremony."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, notifier, identity, token = await _setup(store)
+        real = store.mark_session_reauthed
+        stamped: list[str] = []
+
+        async def revoked_then_stamp(token_hash: str, **kwargs: Any) -> Any:
+            stamped.append(token_hash)
+            await store.revoke_session(token_hash)
+            return await real(token_hash, **kwargs)
+
+        store.mark_session_reauthed = revoked_then_stamp  # type: ignore[method-assign]
+        out = await service.reauth(identity, GOOD, token=token)
+        assert out.session_lost and out.token is None
+        assert stamped and stamped[0] != hash_token(token)  # the ROTATED hash was stamped
+        user = await store.get_user("u-bob")
+        assert user is not None and user.failed_attempts == SUSPICIOUS_LOGIN_FAILURE_THRESHOLD
+        assert not [e for e in notifier.events if e.event_type == LOGIN_AFTER_FAILURES]
     finally:
         await store.close()

@@ -8425,12 +8425,38 @@ class AuthService:
             "session_revoked": False,
             **self._step_up_address_fields(flow, client),
         }
-        await self._write_reauth_row(
-            lost=window.lost or window.rotation_lost,
-            actor=user.username,
-            detail=_json(detail),
-            client=client,
-        )
+        try:
+            await self._write_reauth_row(
+                lost=window.lost or window.rotation_lost,
+                actor=user.username,
+                detail=_json(detail),
+                client=client,
+            )
+        except (Exception, asyncio.CancelledError) as row_exc:
+            # BACKLOG #8289 item 66: as in reauth, a raise or a cancel from the hard row never
+            # hands the rotated token back, so its grant is dropped and the store is asked to end
+            # the rotated session rather than leave it live with no holder.
+            if elevation.token is not None:
+                if purpose is not None:
+                    self._action_step_up_grants.pop((hash_token(elevation.token), purpose), None)
+                if isinstance(row_exc, asyncio.CancelledError):
+                    row_write = "auth.reauth row write was cancelled"
+                else:
+                    row_write = f"auth.reauth row write raised {type(row_exc).__name__}"
+                row_ended: list[bool] = []
+                try:
+                    await self._end_reauth_rotated_session_shielded(
+                        elevation.token, user.username, row_write, row_ended
+                    )
+                finally:
+                    _log.warning(
+                        "a federated step-up for %s whose %s %s the session it rotated; whether "
+                        "that row committed was not checked",
+                        scrub_log_argument(user.username),
+                        row_write,
+                        "ended" if row_ended and row_ended[0] else "could not end",
+                    )
+            raise
         return OidcStepUp(elevation=elevation, return_to=return_to)
 
     async def _write_reauth_row(
@@ -13704,8 +13730,10 @@ class AuthService:
         **The single place the five elevation sites rotate.** The ordering invariant that makes
         rotation safe (see :meth:`_rotate_session_token`) is subtle and silent when broken, so it is
         enforced by having exactly one caller of the primitive rather than nine route handlers each
-        getting it right. Every store stamp for the elevation must ALREADY be written against the
-        old hash when this runs; anything purpose-bound is minted after, against the new hash.
+        getting it right. Every store stamp the elevation writes against the old hash must ALREADY
+        be written when this runs, since one written after it lands on no row; :meth:`reauth`
+        instead stamps the NEW hash after it (BACKLOG #8289). Anything purpose-bound is minted
+        after, against the new hash.
 
         A ``None`` rotate means the session was revoked or expired underneath a ceremony that
         otherwise succeeded, so this fails CLOSED -- ``ok=False`` with no token, flagged
@@ -16810,7 +16838,10 @@ class AuthService:
 
         Returns an :class:`Elevation`: on success the session is re-keyed (ASVS 7.2.4) and the NEW
         token is in ``Elevation.token``. The three steps below are ORDER-CRITICAL -- see the inline
-        notes and :meth:`_rotate_session_token`.
+        notes and :meth:`_rotate_session_token`. The rotation comes before the step-up stamp,
+        which is written to the rotated hash, so a stamp refused after the rotation, whether or not
+        its write committed, asks the store to end the rotated session, never hands its token
+        back, and finds the old token already retired (BACKLOG #8289).
 
         **A failure counts toward the account lockout on BOTH providers, and each session may fail
         at most ``lockout_threshold`` re-proofs before it is revoked (BACKLOG #1138).** See
@@ -16938,19 +16969,18 @@ class AuthService:
 
         try:
             if ok:
-                # (1) Every stamp for this elevation, against the OLD hash. The rotation carries
-                # these columns forward; a stamp issued after it would silently write nothing.
-                # Re-anchor the session to the address it re-verified from, so a forced step-up
-                # triggered by a roamed/new client IP (WP-L3-13) clears once the caller re-proves
-                # from there. The stamp-to-rotation window (_stamp_to_rotation): a refusal in it,
-                # at least the factor-binding check, revokes the stamped hash and answers
-                # session_lost.
+                # (1) Rotate FIRST, then stamp the ROTATED hash (BACKLOG #8289). The stamp used to
+                # come first, against the old hash, so a stamp write that committed and then
+                # raised, with every later write refused (the revoke included), left the caller's
+                # old token live, stamped and unrotated. Now a fault at the stamp finds the old
+                # token already retired, and the rotated token is never handed back.
+                # The window (_stamp_to_rotation) is armed on the OLD hash before anything runs,
+                # with nothing stamped, so an exception before the rotation, at least the
+                # factor-binding check, still revokes the old hash and answers session_lost.
                 async with self._stamp_to_rotation(
                     ceremony="reauth", actor=identity.username, client=client
                 ) as window:
-                    async with self._sealed_stamp(hash_token(token)) as stamp:
-                        await self._store.mark_session_reauthed(hash_token(token), client=client)
-                    self._restart_new_ip_dedupe(hash_token(token))
+                    window.stamped = hash_token(token)
                     # `_factor_binding_is_blocked` resolves the session BY THE OLD TOKEN and fails
                     # closed when it cannot find it, so it is decided here, BEFORE the rotation
                     # retires that token -- asking after would refuse every such grant on a session
@@ -16959,16 +16989,13 @@ class AuthService:
                     # The check reads the session only for an action in that set, and fails
                     # closed on one it cannot load, so its true there would name a factor refusal
                     # that never ran (BACKLOG #5900). So a session already gone, at least revoked
-                    # under the ceremony or ended by its stamp's failed seal, is not checked:
-                    # refused, so nothing is minted, and the row's grant_refused reads null. A
-                    # revoke landing between this read and the check's own is not seen.
+                    # under the ceremony, is not checked: refused, so nothing is minted, and the
+                    # row's grant_refused reads null. A revoke landing between this read and the
+                    # check's own is not seen.
                     if (
                         purpose is None
                         or purpose not in self._PENDING_REFUSED_ACTIONS
-                        or (
-                            not stamp.refused
-                            and await self._load_session(hash_token(token)) is not None
-                        )
+                        or await self._load_session(hash_token(token)) is not None
                     ):
                         grant_refused = (
                             purpose is not None
@@ -16977,7 +17004,7 @@ class AuthService:
                         grant_checked = True
                     else:
                         grant_refused = True
-                    # (2) Rotate. Past this line `token` no longer authenticates.
+                    # Rotate. Past this line `token` no longer authenticates.
                     elevation = await self._elevated(
                         token, ceremony="reauth", actor=identity.username, client=client
                     )
@@ -16989,6 +17016,56 @@ class AuthService:
                         grant_refused = None
                 # Decision d20261110T004916856-814db8, Q1: lost at the rotation is written softly.
                 lost = lost or window.rotation_lost
+                if elevation.token is not None:
+                    # (2) The step-up stamp, against the ROTATED hash (BACKLOG #8289). It
+                    # re-anchors the session to the address it re-verified from, so a forced
+                    # step-up triggered by a roamed/new client IP (WP-L3-13) clears once the
+                    # caller re-proves from there. A refusal asks the store to end the rotated
+                    # session, whose token is never handed back.
+                    rotated_token = elevation.token
+                    rotated_hash = hash_token(rotated_token)
+                    try:
+                        async with self._sealed_stamp(rotated_hash) as stamp:
+                            await self._store.mark_session_reauthed(rotated_hash, client=client)
+                        # The stamp is rowcount-blind, so a revoke that landed before it reads as
+                        # stamped. Before this order the rotation caught such a revoke, so the row
+                        # is read again here: a session gone clears nothing and is granted
+                        # nothing (BACKLOG #5900). A revoke after this read is not seen.
+                        stamped = not stamp.refused
+                        held = await self._load_session(rotated_hash) if stamped else None
+                    except (Exception, asyncio.CancelledError) as stamp_exc:
+                        lost = True
+                        elevation = Elevation(session_lost=True)
+                        stamp_ended: list[bool] = []
+                        await self._end_reauth_rotated_session_shielded(
+                            rotated_token,
+                            identity.username,
+                            f"step-up stamp or its read raised ({type(stamp_exc).__name__})",
+                            stamp_ended,
+                        )
+                        # As the stamp window answers a refusal before the rotation: a store
+                        # refusal or an Outage answers session_lost, anything else re-raises.
+                        if not isinstance(stamp_exc, _rotation_store_errors()):
+                            raise
+                        await self._audit_rotation_failed(
+                            ceremony="reauth",
+                            actor=identity.username,
+                            client=client,
+                            failure={
+                                "reason": _rotation_failure_reason(stamp_exc),
+                                "revokes_landed": bool(stamp_ended and stamp_ended[0]),
+                                "after_rotation": True,
+                            },
+                        )
+                    else:
+                        if stamped:
+                            self._restart_new_ip_dedupe(rotated_hash)
+                        if held is None or held.user_id != identity.user_id:
+                            # A failed seal at the stamp, which _sealed_stamp ended (BACKLOG
+                            # #2592), or a session gone or moved before the read. Nothing below
+                            # may record a success for it.
+                            lost = True
+                            elevation = Elevation(session_lost=True)
                 # (2b) The lockout clear, only once the rotation succeeded (BACKLOG #5900): a
                 # correct password on a session lost at its stamp or rotation clears nothing and is
                 # not flagged. A compare-and-set in the store that carries this re-auth's row, and
