@@ -2295,8 +2295,9 @@ else would need its own authorization rule stated here.
    console if it does not (vault BACKLOG #8161 item 34; vault BACKLOG #3241,
    added items 7 and 9; [ADR 0065](adr/0065-web-ops-dashboard.md) change of 2026-11-05). Auto-retry actions and action-bound unlock pages each have their own per-session
    cap of issues, so one kind cannot evict the other (added item 8). `GET /ui/reauth` toward an
-   action-bound unlock page this session was not issued shows a link to the page, not a password
-   form, so a bookmarked or typed link costs one re-auth rather than two: following the link is a
+   action-bound unlock page a re-auth there would not continue to, at least one this session was
+   not issued, one whose issue lapsed, or one whose issue a federated return in its callback
+   holds (vault BACKLOG #8161 item 36), shows a link to the page, not a password form, so a bookmarked or typed link costs one re-auth rather than two: following the link is a
    same-origin navigation, whose refusal issues the page (added item 2). The link reaches only a
    registered unlock page, which still asks for the re-auth and its confirm.
 2. **The `/ui` write path charges the per-actor admin-write floor in `require_ui` itself**, because

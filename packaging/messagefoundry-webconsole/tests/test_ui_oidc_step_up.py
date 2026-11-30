@@ -1082,6 +1082,11 @@ class _HeldReturns:
 
         monkeypatch.setattr(service, "_redeem_step_up_flow", held)
 
+    async def wait_entered(self, turn: int) -> None:
+        """Fail with a cause, not the suite's timeout, when return ``turn`` never reaches the
+        redeem."""
+        await asyncio.wait_for(self.entered[turn].wait(), timeout=10)
+
 
 async def _idp_return(c: httpx.AsyncClient, state: str) -> httpx.Response:
     """A cancel at the IdP returning with ``state``. The session cookie must already be gone, as a
@@ -1317,10 +1322,10 @@ async def test_an_overlapping_return_makes_no_claim_its_retry_breaks(
         hold = _HeldReturns(service, monkeypatch, count=2)
         c.cookies.delete("mf_session")
         a = asyncio.create_task(_idp_return(c, "forged-8161-h1-a"))
-        await hold.entered[0].wait()
+        await hold.wait_entered(0)
         b_state = _state_of(start) if second == "refused" else "forged-8161-h1-b"
         b = asyncio.create_task(_idp_return(c, b_state))
-        await hold.entered[1].wait()
+        await hold.wait_entered(1)
         hold.release[0].set()
         page = await a
         hold.release[1].set()
@@ -1352,7 +1357,7 @@ async def test_a_refused_start_beside_a_return_in_flight_makes_no_claim(
         hold = _HeldReturns(service, monkeypatch)
         c.cookies.delete("mf_session")
         in_flight = asyncio.create_task(_idp_return(c, "forged-8161-h1"))
-        await hold.entered[0].wait()
+        await hold.wait_entered(0)
         c.cookies.set("mf_session", session)
         with monkeypatch.context() as spent:
             spent.setattr(oidc_routes, "allow_reauth_attempt", lambda *_a: False)
@@ -1364,6 +1369,25 @@ async def test_a_refused_start_beside_a_return_in_flight_makes_no_claim(
         assert 'action="/ui/reauth/oidc"' in page.text
         assert _MAY_NOT_CONTINUE in page.text
         _assert_no_refusal_claim(page.text)
+
+
+async def test_a_refused_return_toward_the_landing_page_warns_of_no_action(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start toward the purge confirmation with no issue stages its flow toward the console's
+    landing page, which names no action. Refused at the IdP, its page names the landing, so a
+    warning about "this action" would contradict the label it sits under. RED at a604827da62,
+    which gave every refused return the action warning; the start head 7274ac4 kept the plain
+    wording here."""
+    service = await _service(engine, _FakeLdap())
+    async with _client(engine, service) as c:
+        await _federated_sign_in(service, c, monkeypatch)
+        start = await _start_unlock_step_up(c)  # no issue: the flow is staged toward the landing
+        c.cookies.delete("mf_session")
+        page = await _idp_return(c, _state_of(start))
+        assert page.status_code == 403, page.text
+        assert _UNLOCK not in page.text  # the page is the landing's, not the purge confirmation's
+        assert _MAY_NOT_CONTINUE not in page.text
 
 
 @pytest.mark.parametrize("how", ["wrong-state", "rate-limited"])
@@ -1460,7 +1484,7 @@ async def test_the_reauth_page_mid_callback_links_to_the_page_with_no_false_reas
             if outcome == "cancellation"
             else _callback(c, idp_url(start))
         )
-        await hold.entered[0].wait()
+        await hold.wait_entered(0)
         c.cookies.set("mf_session", session)
         mid = await c.get("/ui/reauth", params={"next": _UNLOCK}, follow_redirects=False)
         c.cookies.delete("mf_session")

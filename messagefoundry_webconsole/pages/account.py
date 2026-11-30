@@ -337,15 +337,16 @@ def _reauth_purpose(label: str, *, continues: bool, refused_return: bool = False
     """What a step-up page says it is confirming (vault BACKLOG #2764).
 
     It names the action, so the operator typing the password can check it. When ``continues`` is
-    False the action will NOT run after the confirmation -- the console did not issue it to this
-    session -- and the page says so, rather than letting the operator believe it ran.
+    False the page warns that the action will not run after the confirmation, rather than letting
+    the operator believe it ran.
 
-    ``refused_return`` marks the page a refused federated step-up renders, at its start or at its
-    IdP return (vault BACKLOG #8161 item 34). There ``continues`` False is a reading the page cannot
-    keep: a return of a flow holding the issue may still be in its callback and give the issue
-    back, or a gate may issue the action again, and the retry then continues. So that page says neither where the request came
-    from, nor whether it is still open, nor that nothing will run: only that the console may not
-    continue, and to start the action again from the console if it does not."""
+    ``refused_return`` marks the page a refused federated step-up renders toward an action, at its
+    start or at its IdP return (vault BACKLOG #8161 item 34). There ``continues`` False is a
+    reading the page cannot keep: a return of a flow holding the issue may still be in its callback
+    and give the issue back, or a gate may issue the action again, and the retry then continues.
+    So that page says neither where the request came from, nor whether it is still open, nor that
+    nothing will run: only that the console may not continue, and to start the action again from
+    the console if it does not."""
     named = el("p", "Confirm it's you to: ", el("strong", label), class_="muted")
     if continues:
         return named
@@ -625,9 +626,10 @@ def reauth_nothing_ran(label: str, landing: str) -> Markup:
 
 def reauth_open_first(next_path: str, label: str) -> Markup:
     """``GET /ui/reauth`` toward an action-bound unlock page a re-auth here would not continue to
-    (vault BACKLOG #3241, added item 2): a link to the page instead of a password form. That is a
-    page this session was not issued, or one whose issue a federated return in its callback holds
-    (vault BACKLOG #8161 item 36), so the page states no reason.
+    (vault BACKLOG #3241, added item 2): a link to the page instead of a password form. That is at
+    least a page this session was not issued, one whose issue lapsed, or one whose issue a
+    federated return in its callback holds (vault BACKLOG #8161 item 36), so the page states no
+    reason.
 
     A typed, bookmarked or emailed link to such a page arrives with ``Sec-Fetch-Site: none``, which
     issues nothing (owner ruling 2026-10-13, #3241 R3), so a password typed here would mint no

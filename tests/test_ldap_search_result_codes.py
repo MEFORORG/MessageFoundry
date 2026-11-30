@@ -531,10 +531,10 @@ def _refuse_by_turns(
             return False
 
         def search(self, **kwargs: Any) -> bool:
-            super().search(**kwargs)
+            answered = super().search(**kwargs)
             code = _turn("search", search_codes) if _user_search(kwargs) else 0
             if not code:
-                return True
+                return bool(answered)  # the base double's own answer, as the old helper left it
             self.result = _result(code)
             dropped: list[Any] = []
             self.entries = dropped
