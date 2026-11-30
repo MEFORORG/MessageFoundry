@@ -108,10 +108,12 @@ _CASES = [
         True,
         "swept beside a packaging pyproject by the gate",
     ),
-    # Negatives for the same two alternatives: a lost `^` admits the first, a lost `\.` the second,
-    # and a `[^/]+` widened to `.*` the third.
-    (["sub/uv.toml"], False, "no gate sweeps a uv.toml outside the root and packaging/<name>/"),
+    # Negatives for the same two lines: on each, a lost `^` admits the first row, a lost `\.` the
+    # second; a `[^/]+` widened to `.*` admits the last.
+    (["sub/uv.toml"], False, "CI's default sweep reads no uv.toml outside root and packaging/<n>/"),
     (["uvXtoml"], False, "not a path: matches only if `uv\\.toml` loses its escape"),
+    (["a/packaging/x/uv.toml"], False, "matches only if the packaging line loses its `^`"),
+    (["packaging/x/uvXtoml"], False, "matches only if the packaging line's `\\.` loses its escape"),
     (["packaging/x/y/uv.toml"], False, "only a uv.toml directly beside a packaging pyproject"),
     (
         ["packaging/messagefoundry-webconsole/README.md"],
