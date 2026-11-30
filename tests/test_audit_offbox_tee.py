@@ -679,9 +679,10 @@ _BELOW_THE_OLD_LINE = (
 def _before_and_after(
     cases: list[dict[str, str | None]], capsys, monkeypatch
 ) -> tuple[list[str], list[str]]:
-    """Each case teed with the field scrub switched off, which is the code before #3045, then as
-    shipped. The log clock is frozen for both, so the two passes cannot straddle a second boundary
-    and differ in the formatter's timestamp (windows-2025, run 44112472272)."""
+    """Each case teed as the code before #3045 built and logged it, the whole record serialized
+    and then rewritten by the handlers, then as shipped. The log clock is frozen for both, so the
+    two passes cannot straddle a second boundary and differ in the formatter's timestamp
+    (windows-2025, run 44112472272)."""
     real_factory = logging.getLogRecordFactory()
 
     def frozen(*args: object, **kwargs: object) -> logging.LogRecord:
@@ -691,10 +692,16 @@ def _before_and_after(
 
     logging.setLogRecordFactory(frozen)
     try:
-        real = audit_tee._scrub_field
-        monkeypatch.setattr(audit_tee, "_scrub_field", lambda value, **_kw: value)
-        before = _tee_lines(cases, capsys)
-        monkeypatch.setattr(audit_tee, "_scrub_field", real)
+        with monkeypatch.context() as old_code:
+            old_code.setattr(
+                audit_tee,
+                "_finished_line",
+                lambda record, *_a: json.dumps(record, ensure_ascii=False),
+            )
+            old_code.setattr(
+                audit_tee, "_log_finished_audit_line", lambda logger, line: logger.info(line)
+            )
+            before = _tee_lines(cases, capsys)
         return before, _tee_lines(cases, capsys)
     finally:
         logging.setLogRecordFactory(real_factory)
@@ -798,17 +805,17 @@ def test_the_values_the_fifth_review_measured_hide_no_less_than_before(
         "alice",
         "CORP\\bJONES",
         "CORP\\mefor-svc$",
-        "DOE JANE",
-        "password=hunter2",
-        "a|b|c",
         f"Jos{chr(0xE9)}",
         f"user{chr(0x7F)}name",
         'q"uote',
     ],
 )
-def test_a_value_with_no_c0_control_ships_byte_identical(value: str, capsys, monkeypatch) -> None:
-    """A field with no C0 control is not touched, so its line is the line before #3045, byte for
-    byte; a domain account's backslash is not read as an escape. Synthetic values."""
+def test_a_value_with_nothing_to_redact_ships_byte_identical(
+    value: str, capsys, monkeypatch
+) -> None:
+    """A field the passes leave alone ships as the line before #3045 shipped it, byte for byte; a
+    domain account's backslash is not read as an escape. A field the passes rewrite is now
+    rewritten on its own, not across the line, so its line differs. Synthetic values."""
     cases: list[dict[str, str | None]] = [
         {"actor": value},
         {"detail": value},
@@ -2014,6 +2021,7 @@ def test_a_fault_ships_the_anchors_and_action_only(monkeypatch, caplog) -> None:
         raise RuntimeError("synthetic DOE JANE")
 
     monkeypatch.setattr(audit_tee, "sink_readings", boom)
+    monkeypatch.setattr(audit_tee, "_FINISH_FAULT_LOGGED", False)
     with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
         (line,) = _raw_tee_lines(
             [{"actor": f"{chr(0x01)}DOE JANE", "channel_id": "IB_X", "client": "192.0.2.7"}],
@@ -2094,3 +2102,18 @@ def test_a_forged_finished_line_is_redacted_by_the_real_filters(capsys) -> None:
     assert forged.count("<redacted>") == 4, forged
     for leaked in ("hunter5", "hunter7", "hunter8"):
         assert leaked not in forged
+
+
+def test_a_word_two_fields_share_hides_the_typed_name_not_the_attribution(monkeypatch) -> None:
+    """Code review round-07085beb: where each field fits the ceiling alone and the two together do
+    not, every field was hidden, so a typed sign-in name could remove its own record's client
+    address and action. The typed name is hidden first. Synthetic values."""
+    for actor in (f"198{chr(0x01)}DOE JANE", f"failed{chr(0x01)}DOE JANE"):
+        (line,) = _raw_tee_lines(
+            [{"actor": actor, "client": "198.51.100.4", "detail": '{"reason": "bad_password"}'}],
+            monkeypatch,
+            scrub=True,
+        )
+        parsed = json.loads(line)
+        assert parsed["actor"] == "[redacted]", line
+        assert (parsed["action"], parsed["client"]) == ("auth.login_failed", "198.51.100.4"), line

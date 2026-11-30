@@ -1191,9 +1191,10 @@ _CAMEL_PLAIN_KEY_VALUE, _CAMEL_KEY_VALUE_CLASSES = _narrowed_value(
 #   own two readings of that line, not a reading of the line the chain would have written without
 #   the tails, and its long-base64 sweep can join the chain's "x" runs, so the line comes out
 #   shorter;
-# * the audit tee, whose field scrub reads without the tails and the key-block mask
-#   (``logging_setup.scrub_log_text``), so its fields are the reading before them, while the chain
-#   reads its encoded line with them as it reads any other line.
+# * the audit tee's C0 readings and its ceiling, the line the code before BACKLOG #5649 built,
+#   which read without the tails and the key-block mask (``logging_setup.scrub_log_text``). The
+#   fields the tee ships are read through the chain itself, with them
+#   (``logging_setup.settled_message_reading``), and the handlers do not re-read that line.
 #
 # RESIDUALS, at least: a bytes literal whose value holds ":" or "=", or a "\" escape such as
 # ``\x8f``, prints as before, and so does a quoted scheme token whose padding follows a label word,
@@ -3027,10 +3028,11 @@ _BATCH_20010_DSN_READINGS: contextvars.ContextVar[bool] = contextvars.ContextVar
 def dsn_readings_as_before_batch_20010() -> Iterator[None]:
     """Within it, every scrub here reads the DSN passes as before batch 20010 (BACKLOG #5386):
     without the two readings that batch added to :data:`_WIDE_DSN_PASSWORD`, as
-    ``new_dsn_readings`` False reads them. For the audit tee's field scrub and line choice
-    (``store/audit_tee.py``), which compare readings of a value with its C0 controls written, read
-    as spaces, removed and JSON-escaped, and withhold a field, or ship the line from before the
-    field scrub, where those readings disagree. Without the switch, the two widened readings
+    ``new_dsn_readings`` False reads them. For the audit tee's C0 readings and the ceiling it
+    holds its fields to (``store/audit_tee.py``), which compare readings of a value with its C0
+    controls written, read as spaces, removed and JSON-escaped, and hide a field where those
+    readings disagree. Before BACKLOG #5649 the tee could instead ship the line from before the
+    field scrub. Without the switch, the two widened readings
     (``more_at`` and ``host_lead``) make the audit tee ship values ``origin/main``
     (``b72b32490c8``) hides, on its shipped line and every handler sink: ``Kv5Sec7``, on each tee
     actor in ``_TEE_ACTORS_THE_SWITCH_HIDES``, one through each of the two readings

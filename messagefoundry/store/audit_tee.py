@@ -228,6 +228,9 @@ _FIELD_CAP = 1024
 _READING_CONTROLS_MAX = 4
 #: The record's text fields, which the tee scrubs one by one before it serializes the record.
 _TEXT_FIELDS = ("action", "actor", "channel_id", "client", "detail")
+#: The order :func:`_held_to_ceiling` hides fields in when each fits alone and they do not fit
+#: together: the typed sign-in name first, attribution and the engine's own action last.
+_HIDDEN_ORDER = ("actor", "detail", "channel_id", "client", "action")
 #: An action a fault still ships: the shape of the engine's own action names.
 _ACTION_SHAPE = re.compile(r"[A-Za-z][A-Za-z_.]{0,127}")
 #: Whether this process has logged a fault while finishing a tee line; see :func:`emit_audit_tee`.
@@ -363,7 +366,7 @@ def _scrub_field(value: str | None, *, detail: bool = False) -> str | None:
     With ``detail``, a value that parses as JSON and holds no raw control has each JSON escape
     that spells a C0 control decoded first and encoded again after, and the whole field is then
     the JSON string ``"[redacted]"``, as it is where the result no longer parses. It is
-    origin/main's field scrub, kept to compute the ceiling :func:`_line_before_5649` gives; what
+    the pre-#5649 field scrub (``f65514f8273``), kept to compute the ceiling :func:`_line_before_5649` gives; what
     ships is :func:`_shipped_field`'s (BACKLOG #5649). A fault raises."""
     if value is None:
         return None
@@ -420,7 +423,7 @@ def _tee_line(
     after: dict[str, object],
     whole_detail: Callable[[], str] = lambda: _FIELD_REDACTED,
 ) -> str:
-    """The line origin/main's code logged for a record whose fields the C0 scrub turned from
+    """The line the pre-#5649 code (``f65514f8273``) logged for a record whose fields the C0 scrub turned from
     ``before`` into ``after`` (BACKLOG #3045), kept as the ceiling :func:`_line_before_5649` gives
     (BACKLOG #5649). ``before`` is the record as the code before #3045 built it, the old line. A
     scrubbed candidate is chosen only if its reading parses as JSON on each sink where the old
@@ -459,11 +462,11 @@ def _line_before_5649(
     old_detail: str,
     hidden_detail: Callable[[], str],
 ) -> str:
-    """The line origin/main (``f65514f8273``) logged for this record, before any handler read it:
+    """The line the pre-#5649 code (``f65514f8273``) logged for this record, before any handler read it:
     each field through :func:`_scrub_field`, then :func:`_tee_line`'s choice. The tee no longer
     ships it. It is the CEILING :func:`_held_to_ceiling` holds the shipped fields to, read on each
     modelled sink, so no field shows a word that line left hidden there (BACKLOG #5649). Where
-    origin/main's code logged a fault and shipped the old line, this raises, and the record ships
+    the pre-#5649 code logged a fault and shipped the old line, this raises, and the record ships
     as :func:`_fault_record` builds it."""
     scrubbed: dict[str, object] = {k: _scrub_field(v) for k, v in texts.items()}
     if tee_detail:
@@ -483,7 +486,7 @@ def _a_reading_hides_more(text: str) -> bool:
     A reading writes each control the patterns do not read as whitespace (:data:`_NONSPACE_C0`)
     as a space or removes it, one way or the other for each, and keeps every other C0 control or
     writes them all as spaces. Every combination is read, so text that needs one control as a
-    space and another as nothing is seen; origin/main's two readings, every control one way, are
+    space and another as nothing is seen; the pre-#5649 code's two readings, every control one way, are
     two of them. A text holding more than :data:`_READING_CONTROLS_MAX` such controls counts as
     hiding more, unread."""
     if not _RAW_C0.search(text):
@@ -562,16 +565,18 @@ def _held_to_ceiling(
     ceiling: str,
     hidden_detail: Callable[[], str],
 ) -> dict[str, str | None]:
-    """``fields``, each a text field as it would ship, held to ``ceiling``, the line origin/main
-    logged (:func:`_line_before_5649`), so the finished line shows no word, counted, of any field
+    """``fields``, each a text field as it would ship, held to ``ceiling``, the line the pre-#5649
+    code logged (:func:`_line_before_5649`), so the finished line shows no word, counted, of any field
     that the ceiling, read on any modelled sink (:func:`~messagefoundry.logging_setup.sink_readings`),
     did not show beyond the words of the record's frame: its keys, anchors and the rest of
     ``record`` with each text field empty. A frame word the ceiling lost, such as an anchor a span
     took with it, is not counted as one a field may show.
 
     Where the fields together show more, each field that alone shows more ships hidden whole, as
-    :data:`_FIELD_REDACTED`, or ``detail`` as ``hidden_detail`` returns; where they still do, every
-    field does; and where even that shows more, every field ships as :data:`_FIELD_REDACTED`.
+    :data:`_FIELD_REDACTED`, or ``detail`` as ``hidden_detail`` returns; where they still do, the
+    other fields are hidden one at a time in :data:`_HIDDEN_ORDER`, the ones a client chooses
+    first and the engine's ``action`` last, until they fit; and where even that shows more, every
+    field ships as :data:`_FIELD_REDACTED`.
     ``None`` stays ``None``. Words are runs of letters and digits, so punctuation the ceiling hid
     can still show."""
     frame = _line_words(
@@ -605,12 +610,13 @@ def _held_to_ceiling(
     def hidden(k: str) -> str:
         return hidden_detail() if k == "detail" else _FIELD_REDACTED
 
-    each = {k: v if v is None or fits({k: v}) else hidden(k) for k, v in fields.items()}
-    every = {k: None if v is None else hidden(k) for k, v in fields.items()}
-    for candidate in (each, every):
+    candidate = {k: v if v is None or fits({k: v}) else hidden(k) for k, v in fields.items()}
+    for k in _HIDDEN_ORDER:
         if fits(candidate):
             return candidate
-    return _hidden_whole(fields)
+        if candidate.get(k) is not None:
+            candidate[k] = hidden(k)
+    return candidate if fits(candidate) else _hidden_whole(fields)
 
 
 def _finished_line(
@@ -621,12 +627,12 @@ def _finished_line(
     old_detail: str,
 ) -> str:
     """The line the tee logs (BACKLOG #5649): each text field scrubbed on its own
-    (:func:`_shipped_field`, :func:`_shipped_detail`), held to origin/main's line
+    (:func:`_shipped_field`, :func:`_shipped_detail`), held to the pre-#5649 line
     (:func:`_held_to_ceiling`), and then the record serialized once, by plain ``json.dumps``."""
 
     @cache
     def hidden_detail() -> str:
-        # As origin/main hid a detail whole: with its bound note, and its JSON-ness where it parsed.
+        # As the pre-#5649 code hid a detail whole: with its bound note, and its JSON-ness where it parsed.
         return _bounded_detail(_FIELD_REDACTED, note, old_detail)
 
     ceiling = _line_before_5649(record, texts, tee_detail, note, old_detail, hidden_detail)
@@ -648,6 +654,8 @@ def _fault_record(record: dict[str, object], tee_detail: str | None) -> dict[str
     other text field, and an action of any other shape, as :data:`_FIELD_REDACTED`. ``None``
     stays ``None``."""
     hidden = _hidden_whole({**{k: record[k] for k in _TEXT_FIELDS}, "detail": tee_detail})
+    if tee_detail == "":
+        hidden["detail"] = ""  # nothing to hide, and "" is not None to the chain's MAC (S01-91)
     action = record["action"]
     if isinstance(action, str) and _ACTION_SHAPE.fullmatch(action):
         hidden["action"] = action
@@ -760,9 +768,9 @@ def emit_audit_tee(
     ``[redacted]`` where some reading of its controls, each as a space or as nothing
     (:func:`_a_reading_hides_more`), lets the passes hide a letter or digit the field shows.
 
-    **No field shows a word origin/main's line hid (BACKLOG #5649).** Reading a field alone can
+    **No field shows a word the pre-#5649 line hid (BACKLOG #5649).** Reading a field alone can
     miss what the passes caught across the serialized line, its escapes, or a later sink's second
-    pass. So the shipped fields are held to the line origin/main's code logged
+    pass. So the shipped fields are held to the line the pre-#5649 code (``f65514f8273``) logged
     (:func:`_line_before_5649`), read on each modelled sink, and a field that would show a word,
     counted, that the ceiling hid there ships as ``[redacted]`` (:func:`_held_to_ceiling`). What
     this leaves, at least:
@@ -773,7 +781,7 @@ def emit_audit_tee(
     * A field can ship whole as ``[redacted]``, so a client can make its own typed sign-in name
       ship that way, at least with more than :data:`_READING_CONTROLS_MAX` controls, more than
       :data:`_FIELD_CAP` characters, or text the ceiling hid. A name that takes a quote on
-      origin/main can also hide the fields after it there, and those then ship as ``[redacted]``.
+      the pre-#5649 line can also hide the fields after it there, and those then ship as ``[redacted]``.
     * The skip of the handlers' rewrites is not a security boundary;
       :func:`~messagefoundry.logging_setup._log_finished_audit_line` says what can still reach it.
 
@@ -808,7 +816,7 @@ def emit_audit_tee(
         "channel_id": channel_id,
         "client": client,
     }
-    # The record as origin/main's code first built it, the frame of the line that ships.
+    # The record as the pre-#5649 code first built it, the frame of the line that ships.
     record: dict[str, object] = {
         "event": "audit",
         "ts": ts,

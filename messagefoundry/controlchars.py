@@ -204,12 +204,12 @@ def _log_escape(code: int) -> str:
     CR and LF are ``\\r`` and ``\\n``. A lone surrogate is ``\\\\udc80``, a doubled backslash and
     the hex (see below). Every other code point is :func:`json_unicode_escape`: ``\\u007f``,
     ``\\u0085``, ``\\u2028``, and a surrogate pair past U+FFFF. So a document from ``json.dumps``
-    without ``indent``, such as the off-box audit record, still parses after the scrub. So the
-    audit tee need not escape early (vault BACKLOG #3012). On the first handler, the redaction
-    filters run before its scrub. They see a character unescaped unless something escaped it
-    before logging, as ``json.dumps`` does to the C0 controls in the audit record. A later
-    handler re-runs them over text the first scrub escaped. ``emit_audit_tee`` says what is
-    left.
+    without ``indent``, such as the off-box audit record, still parses after the scrub (vault
+    BACKLOG #3012). On a handler, the redaction filters run before its scrub, and a later handler
+    re-runs them over text the first scrub escaped. The audit tee's line is the exception: the
+    tee scrubs each field through those filters before it serializes the record and applies this
+    escape itself, and the handlers' message rewrites skip that line (BACKLOG #5649);
+    ``emit_audit_tee`` says what is left.
     Python's ``ascii`` spelling, used until then, wrote ``\\x7f`` and ``\\U000e0001``, which JSON
     does not define.
 

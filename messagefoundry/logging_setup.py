@@ -592,14 +592,20 @@ def sink_readings(text: str, *, sinks: int = SHIPPED_HANDLER_COUNT) -> list[str]
     """the Nth item is what N passes of the installed filters leave, since each handler runs the
     whole chain over the one shared record, as :func:`_settled_reading` models. For a
     caller that must hold a line to a bar on every sink, not just the first, as the audit tee
-    does (BACKLOG #3045, #5649)."""
+    does (BACKLOG #3045, #5649). The filters keep no state, so once a pass changes nothing, every
+    later sink reads the same, and those passes are not run."""
     filters = _shipped_filters()
     record = logging.LogRecord(__name__, logging.WARNING, __file__, 0, "%s", (text,), None)
-    readings = []
-    for _ in range(sinks):
+    readings: list[str] = []
+    previous = text
+    while len(readings) < sinks:
         for log_filter in filters:
             log_filter.filter(record)
-        readings.append(record.getMessage())
+        out = record.getMessage()
+        if out == previous:
+            return readings + [out] * (sinks - len(readings))
+        readings.append(out)
+        previous = out
     return readings
 
 
