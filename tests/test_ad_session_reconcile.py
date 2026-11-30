@@ -24,7 +24,8 @@ import logging
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
@@ -7974,6 +7975,44 @@ async def test_the_rowless_revoke_retry_shares_one_deferred_seal_report_scope(
             "the two revoke attempts did not share one deferred report scope"
         )
         assert _REVOKE_CARRY.get() is None, "the scope outlived the revoke"
+    finally:
+        await store.close()
+
+
+async def test_a_report_failure_after_a_returned_revoke_still_tells_the_user_then_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vault BACKLOG #8221 item 3. The revoke ends the session and commits its row, then the
+    ``deferred_revoke_reports`` scope's report fails as the scope ends. The sessions stay ended,
+    the row stands once, and the failure is held like any other held error: the account's
+    ``ACCOUNT_DISABLED`` notice still goes, and then the failure is raised. RED on ``main``, where
+    the failure raised out of the revoke and the revocation sent no notice, since it changed no
+    role."""
+    store, _, service, tokens = await _scoped_service(_GRP_A)
+    try:
+        notifier = _CapturingNotifier()
+        service._security_notifier = notifier
+        user = await store.get_user_by_username("jdoe")
+        assert user is not None
+
+        @asynccontextmanager
+        async def report_fails() -> AsyncIterator[None]:
+            yield
+            raise RuntimeError("synthetic: the deferred revoke report failed")
+
+        monkeypatch.setattr(service_module, "deferred_revoke_reports", report_fails)
+        revocation = reconcile.SessionRevocation(
+            user.id, user.username, reason="directory_disabled"
+        )
+        with pytest.raises(RuntimeError, match="deferred revoke report failed"):
+            await service._apply_reconcile_revocation(
+                revocation, watermark=await service._audit_watermark(), maps_held=True
+            )
+        assert await service.identity_for_token(tokens["jdoe"]) is None
+        assert [r["sessions"] for r in _revoked_rows(await store.list_audit())] == [1]
+        assert [e.event_type for e in notifier.sent] == [ACCOUNT_DISABLED], (
+            "the user was not told of a revoke that ended their session"
+        )
     finally:
         await store.close()
 

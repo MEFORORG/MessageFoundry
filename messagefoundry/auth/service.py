@@ -12548,7 +12548,9 @@ class AuthService:
         to the row (ADR 0217 (b)). The retry without the row is a second revoke, or more, so they
         all run in one :func:`~messagefoundry.store.store.deferred_revoke_reports` scope, and a
         seal refusal the committing attempt met is reported once, by it (decision
-        d20261110T063908944-857965, item 4).
+        d20261110T063908944-857965, item 4). When that scope's report fails after the revoke
+        returned, the failure comes back as ``held`` (vault BACKLOG #8221 item 3): the caller
+        still sends the account's notice, then raises it.
 
         The retry without the row goes through :meth:`_revoke_after_commit` (vault BACKLOG #3023),
         so a store refusal of it is run again within that method's attempts and budget, counting
@@ -12622,15 +12624,26 @@ class AuthService:
             alone = row(count)
             await self._audit(AD_SESSION_REVOKED_ACTION, actor=alone.actor, detail=alone.detail)
 
-        async with deferred_revoke_reports():
-            return await self._write_with_row(
-                revoke,
-                write_row,
-                action=AD_SESSION_REVOKED_ACTION,
-                actor=revocation.username,
-                where="directory reconcile",
-                on_refused=self._note_refused_reconciler_row,
-            )
+        ended: _RowWrite[int] | None = None
+        try:
+            async with deferred_revoke_reports():
+                ended = await self._write_with_row(
+                    revoke,
+                    write_row,
+                    action=AD_SESSION_REVOKED_ACTION,
+                    actor=revocation.username,
+                    where="directory reconcile",
+                    on_refused=self._note_refused_reconciler_row,
+                )
+        except Exception as exc:  # noqa: BLE001 -- held below once the revoke returned
+            if ended is None:
+                raise
+            # Vault BACKLOG #8221 item 3. The revoke returned, so the sessions it ended stay
+            # ended; only the scope's report of the failed attempts failed, logged at ERROR where
+            # it ran. Held like any other held error, so the caller still tells the user and
+            # raises it after, rather than taking the revoke for one that raised.
+            return replace(ended, held=_hold(ended.held, exc))
+        return ended
 
     async def _write_reconciled_roles(
         self,
