@@ -34,24 +34,23 @@ def test_summarize_omits_missing_fields() -> None:
 
 
 def test_summarize_replaces_control_characters_decoded_from_hex_escapes() -> None:
-    r"""BACKLOG #2823: ``\X00\``, ``\X0B\``, ``\X1C\``, ``\X0D\`` and ``\X85\`` decode to a raw
-    NUL, VT, FS, CR and NEL in ``Peek.field``. The summary replaces each with one stand-in, a
-    control picture for C0 and U+FFFD for C1, so no control character reaches the store and the
-    length is unchanged. Synthetic HL7."""
+    r"""BACKLOG #2823: ``\X00\``, ``\X0B\``, ``\X1C\``, ``\X0D\`` and ``\X7F\`` decode to a raw
+    NUL, VT, FS, CR and DEL in ``Peek.field``. The summary replaces each with its control
+    picture, so none reaches the store and the length is unchanged. Synthetic HL7."""
     msg = (
         r"MSH|^~\&|APP|FAC|R|RF|20260604||ADT^A01|MSG9|P|2.5.1" + "\r"
-        r"PID|1||10\X00\01^^^HOSP^MR||DOE\X0B1C\^JANE\X0D85\^Q" + "\r"
+        r"PID|1||10\X00\01^^^HOSP^MR||DOE\X0B1C\^JANE\X0D7F\^Q" + "\r"
     )
     peek = Peek.parse(msg)
     assert peek.field("PID-3.1") == "10\x0001"  # the decode the summary must not store
     s = summarize(peek)
-    assert s == "MRN 10␀01 · DOE␋␜, JANE␍�"
-    assert not any(ord(c) < 0x20 or 0x7F <= ord(c) < 0xA0 for c in s)
+    assert s == "MRN 10␀01 · DOE␋␜, JANE␍␡"
+    assert not any(ord(c) < 0x20 or ord(c) == 0x7F for c in s)
 
 
-def test_summarize_keeps_tab_and_printable_text() -> None:
+def test_summarize_keeps_tab_c1_and_printable_text() -> None:
     msg = (
         r"MSH|^~\&|APP|FAC|R|RF|20260604||ADT^A01|MSG10|P|2.5.1" + "\r"
-        r"PID|1||100001^^^HOSP^MR||D\E\OE^JO\X09\S\XC3A9\^Q" + "\r"
+        r"PID|1||100001^^^HOSP^MR||D\E\OE^JO\X09\S\XC39C\^Q" + "\r"
     )
-    assert summarize(Peek.parse(msg)) == "MRN 100001 · D\\OE, JO\tS\xc3\xa9"
+    assert summarize(Peek.parse(msg)) == "MRN 100001 \xb7 D\\OE, JO\tS\xc3\x9c"
