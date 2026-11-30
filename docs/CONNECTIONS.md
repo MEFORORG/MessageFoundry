@@ -2414,6 +2414,21 @@ spelling the walk does not read is `path_insecure` instead, as above: it warns a
 `enforce` it refuses whatever the pin. A file
 the check cannot read at all is refused in either mode, and so is a pin that does not match.
 
+On POSIX, where the anchor check has read the file but its walk of the path then finds a name
+missing (vault BACKLOG #6063), for example because the file was removed between the two, a name that would sit in a sticky folder, such as `/tmp`, that the group or
+others can both write to and search is audited as `path_insecure`, since another account could
+create it. That warns at `warn`, and refuses at `enforce` even with a matching pin. The remedy is
+to keep the file, and the target of any link to it, in a folder only root and the engine's
+account can change, such as `/etc/messagefoundry/`, and to point the setting at the file there.
+In a container whose root is an overlay mount, also read the overlay note in `docker/README.md`.
+A missing name is not graded that way at least where the rest of the path, link targets
+included, ends in `.` or `..` or a trailing `/`, or, in a folder others can write to, climbs
+above that name with `..` before any other name, or where the walk passed a `proc` mount or one whose type it could not read, as on a
+host with no `/proc/self/mountinfo`. A path that goes on past a file, by so much as a trailing
+`/` or `/.`, names no file. Where the walk meets one, it never passes as clean: it is at least
+`path_indeterminate`, which warns at `warn` and refuses at `enforce` unless a matching pin lets
+it through as above. The remedy is to end the path, or that link's target, at the file.
+
 An `SSLKEY` file, and an `SSLCERT` file when no `SSLKEY` is set, takes the key-wrap check
 (BACKLOG #1352, #3090) when the connection is built, with `sslpassword` as its passphrase. A key
 with a weak wrap is refused, and so is an encrypted key with no `sslpassword`. A legacy

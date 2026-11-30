@@ -17,7 +17,8 @@ while a directory granting delete-child to an untrusted principal refuses.
 The verdict is tri-state, like the file arm's:
 
 * ``True`` -- every object in the chain was read, and only trusted principals can replace anything.
-* ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain.
+* ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain,
+  or, on POSIX, create a part of it that is missing (:func:`posix_path_verdict`).
 * ``None`` -- nothing was found insecure, but something could not be read or described.
 
 A definite ``False`` anywhere beats ``None``: the walk evaluates every object it reached, even
@@ -99,7 +100,7 @@ class PathVerdict:
 
     ``regular_file`` is the physical path of the regular file the POSIX walk reached, with links
     and ``..`` resolved as the kernel resolves them, or ``None`` where it reached none or the path
-    goes on past it."""
+    goes on past it by a name other than ``.``."""
 
     ok: bool | None
     findings: tuple[ChainFinding, ...] = ()
@@ -1125,6 +1126,58 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
     return [finding for finding in found if finding is not None]
 
 
+_PAST_A_FILE = (
+    "the path continues past a file, so it names no file; correct the path, or the target of the "
+    "link that leads here, so that it ends at the anchor file"
+)
+
+
+def _creatable_names_a_file(rest: list[str], *, entry_may_be_a_link: bool) -> bool:
+    """Whether an account that creates a missing entry can make ``rest``, the names left after it,
+    name a file it controls. Nothing left: yes, the entry is the file. A last ``.`` or ``..``, a
+    trailing slash included: no, the path can only name a directory. Otherwise yes where the entry
+    itself may be a link, and where a real name comes before any ``..``: that name is inside a
+    folder the account made, where it may be the account's own link, so any later ``..`` lands
+    where the account chose. A ``..`` before any real name climbs out of the entry, which is left
+    unsettled: where links in the folder are not followed for other accounts, as
+    ``fs.protected_symlinks`` provides in a sticky world-writable folder on many distributions,
+    the entry can only be a directory, and the climb leaves what the account made."""
+    if not rest:
+        return True
+    if rest[-1] in (".", ".."):
+        return False
+    if entry_may_be_a_link:
+        return True
+    return next(name for name in rest if name != ".") != ".."
+
+
+def _missing_entry_finding(
+    child: str, folder: str, mode: int, rest: list[str], missing: OSError | None
+) -> ChainFinding | None:
+    """The definite finding for ``child``, missing from the sticky ``folder`` of ``mode``, with
+    ``rest`` left to walk, or ``None``. Any account that can both write to and search the folder
+    can create the entry and own it. The finding names the entry, never the shared folder, and
+    carries no owner or write flag, since there is nothing yet to chown or chmod. A failed read
+    other than "no such entry" may hide an entry that exists, so it stays unsettled, as does a
+    folder no one class may both write and search, and a ``rest`` that what is created cannot
+    make name a file (:func:`_creatable_names_a_file`)."""
+    group_creates = (mode & 0o030) == 0o030
+    others_create = (mode & 0o003) == 0o003
+    if not (group_creates or others_create) or not isinstance(missing, FileNotFoundError):
+        return None
+    # Others' links in a sticky world-writable folder may not be followed, so only where the
+    # folder is not world-writable is the entry sure to be able to be a link.
+    if not _creatable_names_a_file(rest, entry_may_be_a_link=not mode & 0o002):
+        return None
+    return ChainFinding(
+        child,
+        DIRECTORY if rest else FILE,
+        True,
+        f"it does not exist, and others who can write to {folder!r} can create it; keep the "
+        "anchor, and the target of any link to it, in a folder they cannot write to",
+    )
+
+
 def _components(path: str) -> list[str]:
     """The names in a POSIX ``path`` or link target, in order. A trailing slash is kept as a
     trailing ``.``, since the kernel reads ``file/`` as it reads ``file/.``, as a directory."""
@@ -1150,11 +1203,18 @@ def posix_path_verdict(
 
     Each object must be owned by root or by the engine; when the engine runs as root, only root.
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
-    in the chain is owned by a trusted uid. Where ``lstat`` finds no such entry, and others may
-    write to and search the folder, that is a definite finding, since they can create it; any
-    other failed read stays unsettled. The anchor must be a regular file with no group or other
-    write bit, and the path must end there. A link's own mode means nothing, and its owner counts
-    only through the sticky rule.
+    in the chain is owned by a trusted uid. Where ``lstat`` finds no such entry, and the group, or
+    others, may both write to and search the folder, that is a definite finding, since they can
+    create it. It stays unsettled where the rest of the path may not name a file that what is
+    created there controls (:func:`_creatable_names_a_file`), and where the walk passed a ``proc``
+    mount, whose links the kernel follows to the open object whatever their text says, or a mount
+    whose type it could not read. Any other failed read stays unsettled.
+
+    The anchor must be a regular file with no group or other write bit, and the path must end
+    there. A path that goes on past a file, by a ``.`` or a trailing slash included, names no file
+    and is unsettled. Where a name other than ``.`` follows the file, its type and mode are not
+    judged, since neither can make the path name a file; its owner still is. A link's own mode
+    means nothing, and its owner counts only through the sticky rule.
 
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
@@ -1165,12 +1225,18 @@ def posix_path_verdict(
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
     findings: list[ChainFinding] = []
     fs_seen: set[str] = set()
+    # Set once the walk reaches a proc mount, or one whose type it cannot read and so may be proc:
+    # the kernel follows a proc link to the open object, whatever its text names.
+    magic_links = False
 
     def visit(obj: str, st: PosixStat, kind: str) -> None:
+        nonlocal magic_links
         owned = _posix_owner_finding(obj, st, kind, trusted)
         if owned is not None:
             findings.append(owned)
         mounted = fstype_fn(obj)
+        if mounted is None or mounted[1] == "proc":
+            magic_links = True
         if mounted is None:
             if "?" not in fs_seen:
                 fs_seen.add("?")
@@ -1232,23 +1298,16 @@ def posix_path_verdict(
         elif cur_st.mode & 0o022:
             # A sticky folder others can write to.
             if child_st is None:
-                # Any account that can write to and search the folder can create the missing
-                # entry and own it. The finding names the entry, never the shared folder, and
-                # carries no owner or write flag, since there is nothing yet to chown or chmod.
-                # A failed read other than "no such entry" may hide an entry that exists, so it
-                # stays unsettled, as does a folder no one else may search.
-                group_creates = (cur_st.mode & 0o030) == 0o030
-                others_create = (cur_st.mode & 0o003) == 0o003
-                creatable = group_creates or others_create
-                if creatable and isinstance(missing, FileNotFoundError):
-                    findings.append(
-                        ChainFinding(
-                            child,
-                            DIRECTORY if todo else FILE,
-                            True,
-                            f"it does not exist, and others who can write to {cur!r} can create it",
-                        )
-                    )
+                # Not after a proc mount, or one whose type could not be read: the kernel follows
+                # a link such as /proc/self/fd/9 to the open file, and never reads its text, which
+                # may name a deleted file, as a path.
+                created = (
+                    None
+                    if magic_links
+                    else _missing_entry_finding(child, cur, cur_st.mode, todo, missing)
+                )
+                if created is not None:
+                    findings.append(created)
             elif child_st.uid not in trusted and stat.S_ISLNK(child_st.mode):
                 # The entry's owner decides who can replace it, so the finding names the entry,
                 # never the shared folder: the fix belongs on the entry. A folder or file entry
@@ -1292,22 +1351,26 @@ def posix_path_verdict(
             cur, cur_st = child, child_st
             continue
         visit(child, child_st, FILE)
-        # Independent tests, so an unsettled finding never hides a definite one. Any name left,
-        # a "." too, continues past the file: the kernel refuses "file/." as it does "file/x",
-        # so the path names no anchor and reaches no regular file.
+        # Any name left, a "." too, continues past the file: the kernel refuses "file/." as it
+        # does "file/x", so the path names no anchor.
         if todo:
-            findings.append(ChainFinding(child, FILE, False, "the path continues past a file"))
-        if not stat.S_ISREG(child_st.mode):
-            findings.append(ChainFinding(child, FILE, True, "it is not a regular file"))
-        else:
-            if not todo:
+            findings.append(ChainFinding(child, FILE, False, _PAST_A_FILE))
+        # Past a name other than ".", this file's type and mode cannot make the path name a file,
+        # so they are no way to replace the anchor, and a chmod of it would settle nothing: they
+        # are not judged. An account that could swap it for a folder gets its own finding, on the
+        # file's owner or on a folder or link above it. At the end of the path, or past "." alone,
+        # they are judged, and the fix text may offer this file's own chmod.
+        if all(c == "." for c in todo):
+            if not stat.S_ISREG(child_st.mode):
+                findings.append(ChainFinding(child, FILE, True, "it is not a regular file"))
+            else:
                 regular = child
-            if child_st.mode & 0o022:
-                findings.append(
-                    ChainFinding(
-                        child, FILE, True, "group or others can write to it", writable=True
+                if child_st.mode & 0o022:
+                    findings.append(
+                        ChainFinding(
+                            child, FILE, True, "group or others can write to it", writable=True
+                        )
                     )
-                )
         break
     else:
         # The components ran out on a directory: the anchor is not a file.

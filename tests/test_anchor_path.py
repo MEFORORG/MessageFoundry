@@ -1000,6 +1000,7 @@ def _posix(
     euid: int = 10001,
     fstype: dict[str, str] | None = None,
     errors: dict[str, OSError] | None = None,
+    unread_types: bool = False,
 ) -> ap.PathVerdict:
     full = {**_ETC, **table}
     all_links = {**_ETC_LINKS, **(links or {})}
@@ -1021,7 +1022,7 @@ def _posix(
         euid=euid,
         lstat_fn=lstat_fn,
         readlink_fn=readlink_fn,
-        fstype_fn=lambda p: ap.mount_of(p, mounts),
+        fstype_fn=lambda p: None if unread_types else ap.mount_of(p, mounts),
     )
 
 
@@ -1652,8 +1653,27 @@ _SRV_LINK = {"/srv": (0, D755), "/srv/l.pem": (0, LNK)}
     ("anchor", "table", "links", "named", "kind"),
     [
         ("/tmp/ca.pem", {}, {}, "/tmp/ca.pem", FILE),
-        ("/tmp/ca.pem/", {}, {}, "/tmp/ca.pem", ap.DIRECTORY),
         ("/tmp/gone/ca.pem", {}, {}, "/tmp/gone", ap.DIRECTORY),
+        # The rest stays inside what the account creates, so it can put a file there.
+        ("/tmp/gone/./ca.pem", {}, {}, "/tmp/gone", ap.DIRECTORY),
+        ("/tmp/gone/x/../ca.pem", {}, {}, "/tmp/gone", ap.DIRECTORY),
+        # "x" may be the account's own link, so the climbs after it land where it chose.
+        ("/tmp/gone/x/../../y", {}, {}, "/tmp/gone", ap.DIRECTORY),
+        # Not world-writable, so "gone" itself may be a link a group member made.
+        (
+            "/srv/g/gone/../ca.pem",
+            {"/srv": (0, D755), "/srv/g": (0, stat.S_IFDIR | 0o1770)},
+            {},
+            "/srv/g/gone",
+            ap.DIRECTORY,
+        ),
+        (
+            "/srv/o/ca.pem",
+            {"/srv": (0, D755), "/srv/o": (0, stat.S_IFDIR | 0o1703)},
+            {},
+            "/srv/o/ca.pem",
+            FILE,
+        ),
         (
             "/srv/g/ca.pem",
             {"/srv": (0, D755), "/srv/g": (0, stat.S_IFDIR | 0o1770)},
@@ -1663,21 +1683,33 @@ _SRV_LINK = {"/srv": (0, D755), "/srv/l.pem": (0, LNK)}
         ),
         ("/srv/l.pem", _SRV_LINK, {"/srv/l.pem": "/tmp/ca.pem"}, "/tmp/ca.pem", FILE),
     ],
-    ids=["file", "file-trailing-slash", "folder", "group-only-sticky", "dangling-link"],
+    ids=[
+        "file",
+        "folder",
+        "folder-dot-name",
+        "folder-name-dotdot-name",
+        "folder-name-climbs-out",
+        "group-only-entry-climbs-out",
+        "others-only-sticky",
+        "group-only-sticky",
+        "dangling-link",
+    ],
 )
+@pytest.mark.parametrize("euid", [0, 10001], ids=["root", "service"])
 def test_posix_missing_entry_in_a_sticky_writable_folder_refuses(
     anchor: str,
     table: dict[str, tuple[int, int]],
     links: dict[str, str],
     named: str,
     kind: str,
+    euid: int,
 ) -> None:
     """BACKLOG #6063 (S12-13): any account that can write to and search the sticky folder can
     create the missing entry and own it, so the path is replaceable, a definite finding naming
     the entry, never the shared folder. The unread entry is still reported after it, which
     restricted_file's walk relies on. Red at origin/main 84da2a4b932, which answered
     indeterminate."""
-    v = _posix(anchor, table, links=links, euid=10001)
+    v = _posix(anchor, table, links=links, euid=euid)
     assert v.ok is False
     assert [(f.path, f.kind, f.insecure) for f in v.findings] == [
         (named, kind, True),
@@ -1687,12 +1719,104 @@ def test_posix_missing_entry_in_a_sticky_writable_folder_refuses(
     assert v.regular_file is None
 
 
-def test_a_missing_entry_in_a_sticky_folder_gets_no_command() -> None:
-    """#6063: the new finding names the entry and offers no chown or chmod, since the entry does
-    not exist and the shared folder must not lose its write bits."""
-    v = _posix("/tmp/ca.pem", {}, euid=10001)
+@pytest.mark.parametrize(
+    ("anchor", "named"),
+    [
+        ("/tmp/ca.pem/", "/tmp/ca.pem"),
+        ("/tmp/ca.pem/.", "/tmp/ca.pem"),
+        ("/tmp/gone/..", "/tmp/gone"),
+        ("/tmp/gone/x/..", "/tmp/gone"),
+        ("/tmp/gone/x/.", "/tmp/gone"),
+        ("/srv/l.pem", "/tmp/ca.pem"),
+        ("/tmp/gone/../ca.pem", "/tmp/gone"),
+        ("/tmp/gone/../../etc/ca.pem", "/tmp/gone"),
+    ],
+    ids=[
+        "slash",
+        "dot",
+        "dotdot",
+        "name-dotdot",
+        "name-dot",
+        "link-target-slash",
+        "climbs-out",
+        "climbs-out-twice",
+    ],
+)
+def test_posix_a_missing_entry_that_can_only_be_a_folder_stays_indeterminate(
+    anchor: str, named: str
+) -> None:
+    """#6063: a path whose last name is "." or "..", a trailing slash included, can only name a
+    directory. A ".." before any real name climbs out of the missing entry, which in a sticky
+    world-writable folder may only be a directory. Both stay indeterminate, as at origin/main
+    84da2a4b932. Red at a85056b15a6, which refused them."""
+    v = _posix(anchor, _SRV_LINK, links={"/srv/l.pem": "/tmp/ca.pem/"})
+    assert v.ok is None
+    assert [(f.path, f.kind, f.insecure) for f in v.findings] == [(named, ap.PATH, False)]
+
+
+def test_posix_a_proc_link_to_a_deleted_file_stays_indeterminate() -> None:
+    """#6063: the kernel follows /proc/<pid>/fd/9 to the open file and never reads its text as a
+    path, so a missing name in that text is no way to replace the anchor. It stays indeterminate,
+    as at origin/main 84da2a4b932. Red at a85056b15a6, which refused it. The kernel's behaviour is
+    from its documentation, not measured here."""
+    table = {
+        "/proc": (0, stat.S_IFDIR | 0o555),
+        "/proc/9": (10001, stat.S_IFDIR | 0o555),
+        "/proc/9/fd": (10001, stat.S_IFDIR | 0o500),
+        "/proc/9/fd/9": (10001, LNK),
+    }
+    links = {"/proc/9/fd/9": "/tmp/ca.pem (deleted)"}
+    v = _posix("/proc/9/fd/9", table, links=links, euid=10001, fstype={"/proc": "proc"})
+    assert v.ok is None
+    assert [(f.path, f.insecure) for f in v.findings] == [
+        ("/proc", False),
+        ("/tmp/ca.pem (deleted)", False),
+    ]
+    # With no mount type read, the walk cannot tell a proc mount, so it does not grade one either.
+    unread = _posix("/proc/9/fd/9", table, links=links, euid=10001, unread_types=True)
+    assert unread.ok is None and not any(f.insecure for f in unread.findings)
+
+
+@_posix_only
+def test_posix_a_real_proc_link_to_a_deleted_file_in_tmp_is_not_replaceable() -> None:
+    """#6063, on a real host: a file opened directly under the sticky /tmp and then unlinked is
+    read back through its /proc/self/fd link, whose text names the deleted file. The walk must
+    not call it replaceable. It also measures the kernel claim the trailing-slash rule rests on:
+    ``file/`` and ``file/.`` do not open."""
+    import tempfile
+
+    if not os.path.isdir("/proc/self/fd") or not os.stat("/tmp").st_mode & stat.S_ISVTX:
+        pytest.skip("needs /proc and a sticky /tmp")
+    fd, name = tempfile.mkstemp(dir="/tmp", suffix=".pem")
+    try:
+        for tail in ("/", "/."):
+            with pytest.raises(NotADirectoryError):
+                os.stat(name + tail)
+        os.unlink(name)
+        assert os.readlink(f"/proc/self/fd/{fd}").endswith(" (deleted)")
+        v = ap.anchor_path_verdict(f"/proc/self/fd/{fd}")
+        assert not any(f.insecure for f in v.findings), v.findings
+        # The walk did reach the deleted name, so the rule was exercised, not skipped.
+        unread = [f.path for f in v.findings if f.kind == ap.PATH]
+        assert unread == [name + " (deleted)"], v.findings
+    finally:
+        os.close(fd)
+        if os.path.lexists(name):
+            os.unlink(name)
+
+
+@pytest.mark.parametrize("fstype", [{}, {"/": "overlay"}], ids=["ext4", "overlay"])
+def test_a_missing_entry_in_a_sticky_folder_gets_its_remedy_and_no_command(
+    fstype: dict[str, str],
+) -> None:
+    """#6063: the new finding names the entry and carries its own remedy, so the refusal has one
+    under an untrusted mount too, whose fix names no folder. It offers no chown or chmod, since
+    the entry does not exist and the shared folder must not lose its write bits. The overlay case
+    is red at a85056b15a6, whose refusal said only to fix the path first."""
+    v = _posix("/tmp/ca.pem", {}, euid=10001, fstype=fstype)
     text = _path_text(v, "/tmp/ca.pem")
     assert "file '/tmp/ca.pem': it does not exist" in text
+    assert "keep the anchor, and the target of any link to it, in a folder they cannot" in text
     assert "chown" not in text and "chmod" not in text
 
 
@@ -1703,12 +1827,16 @@ def test_a_missing_entry_in_a_sticky_folder_gets_no_command() -> None:
         ("/tmp/ca.pem", {}, PermissionError(13, "denied")),
         ("/srv/s/ca.pem", {"/srv": (0, D755), "/srv/s": (0, stat.S_IFDIR | 0o1755)}, None),
         ("/srv/s/ca.pem", {"/srv": (0, D755), "/srv/s": (0, stat.S_IFDIR | 0o1722)}, None),
+        ("/srv/s/ca.pem", {"/srv": (0, D755), "/srv/s": (0, stat.S_IFDIR | 0o1712)}, None),
+        ("/srv/s/ca.pem", {"/srv": (0, D755), "/srv/s": (0, stat.S_IFDIR | 0o1721)}, None),
     ],
     ids=[
         "missing-in-root-755-folder",
         "unreadable-in-sticky-folder",
         "sticky-not-writable",
         "sticky-writable-not-searchable",
+        "others-write-group-searches",
+        "group-writes-others-search",
     ],
 )
 def test_posix_unreadable_entry_outside_the_sticky_rule_stays_indeterminate(
@@ -1722,7 +1850,7 @@ def test_posix_unreadable_entry_outside_the_sticky_rule_stays_indeterminate(
     assert [(f.path, f.insecure) for f in v.findings] == [(anchor, False)]
 
 
-@pytest.mark.parametrize(
+_UNSAFE_FILES = pytest.mark.parametrize(
     ("mode", "reason"),
     [
         (stat.S_IFREG | 0o664, "group or others can write to it"),
@@ -1730,19 +1858,104 @@ def test_posix_unreadable_entry_outside_the_sticky_rule_stays_indeterminate(
     ],
     ids=["group-writable-file", "fifo"],
 )
-def test_posix_a_path_past_a_file_keeps_the_files_definite_finding(mode: int, reason: str) -> None:
-    """BACKLOG #6063 (S12-14): the path going on past the file is unsettled, but the file's own
-    definite finding is still reported, so the verdict is insecure. Red at origin/main
-    84da2a4b932, whose elif chain dropped it and answered indeterminate."""
-    table = {"/srv": (0, D755), "/srv/a.pem": (0, mode)}
-    v = _posix("/srv/a.pem/x", table)
+
+
+def _enforced(anchor: str, verdict: ap.PathVerdict) -> str:
+    """The refusal text ``_enforce_verdict`` raises at enforce for ``verdict``, with no pin."""
+    spec = AnchorSpec("t", "[x]", anchor, None)
+    found = ta.AnchorVerdict(_FINGERPRINT, True, None, verdict.ok, verdict)
+    with pytest.raises(TrustAnchorError) as refused:
+        ta._enforce_verdict(spec, found, enforcing=True)
+    return str(refused.value)
+
+
+@pytest.mark.parametrize("tail", ["/x", "/./x", "/..", "/x/."])
+@_UNSAFE_FILES
+def test_posix_the_type_and_mode_of_a_file_the_path_passes_are_not_judged(
+    mode: int, reason: str, tail: str
+) -> None:
+    """BACKLOG #6063 (S12-14), reviewed as not a bug: the kernel refuses a path that goes on past
+    a file by a name other than ".", whatever the file's type or mode, so neither is a way to
+    replace the anchor. The verdict is origin/main's indeterminate, and the refusal names the real
+    cause and its remedy, never a chmod of a file that is not the anchor, nor a claim that the
+    anchor can be replaced. Red at a85056b15a6, which refused it as replaceable."""
+    anchor = "/srv/a.pem" + tail
+    v = _posix(anchor, {"/srv": (0, D755), "/srv/a.pem": (0, mode)})
+    assert v.ok is None
+    assert [(f.reason, f.insecure) for f in v.findings] == [(ap._PAST_A_FILE, False)]
+    assert v.regular_file is None
+    text = _enforced(anchor, v)
+    assert f"file '/srv/a.pem': {ap._PAST_A_FILE}" in text
+    assert "can be replaced" not in text and "chmod" not in text and reason not in text
+
+
+@pytest.mark.parametrize("tail", ["/", "/.", "/./."])
+@_UNSAFE_FILES
+def test_posix_a_dot_after_a_file_keeps_its_definite_finding(
+    mode: int, reason: str, tail: str
+) -> None:
+    """Control for #6063: past "." alone, the file's type and mode count as they did at
+    origin/main 84da2a4b932, so the new indeterminate finding never loosens a verdict. Its verdict
+    is the same at a85056b15a6, so a red there is the new reason text alone."""
+    v = _posix("/srv/a.pem" + tail, {"/srv": (0, D755), "/srv/a.pem": (0, mode)})
     assert v.ok is False
     assert [(f.reason, f.insecure) for f in v.findings] == [
-        ("the path continues past a file", False),
+        (ap._PAST_A_FILE, False),
         (reason, True),
     ]
-    # The path names no regular file, so no fix is scoped to the file it passes.
-    assert v.regular_file is None
+
+
+def test_posix_another_accounts_file_the_path_passes_still_refuses() -> None:
+    """Control for #6063: an owner who could swap the file for a folder is still a definite
+    finding past a file, as at origin/main 84da2a4b932."""
+    v = _posix("/tmp/a.pem/x", {"/tmp/a.pem": (1001, F644)})
+    assert v.ok is False
+    assert [(f.path, f.owner) for f in v.findings if f.insecure] == [("/tmp/a.pem", True)]
+
+
+@pytest.mark.parametrize(
+    ("tail", "chmod"), [("/x", False), ("/.", True)], ids=["past-a-name", "past-a-dot"]
+)
+def test_the_fix_past_a_file_under_an_untrusted_mount(tail: str, chmod: bool) -> None:
+    """#6063: under an overlay '/', a path past a file by a name gets the mount's fix and the real
+    cause, and no chmod of the file it passes. Past "." alone, the group-writable file keeps the
+    chmod origin/main 84da2a4b932 offered for it. Red at a85056b15a6 for both: it refused the
+    first as replaceable, and dropped the second one's chmod."""
+    anchor = "/srv/a.pem" + tail
+    table = {**_MOUNT_TABLE, "/srv/a.pem": (0, F664)}
+    v = _posix(anchor, table, fstype={"/": "overlay"})
+    text = _enforced(anchor, v)
+    assert ("  chmod go-w /srv/a.pem" in text) is chmod
+    if not chmod:
+        assert f"file '/srv/a.pem': {ap._PAST_A_FILE}" in text
+        assert "can be replaced" not in text
+
+
+def test_verify_reads_a_path_past_a_file_as_unsettled() -> None:
+    """#6063: ``messagefoundry verify``'s IdP TLS row words a path past a file as unsettled, not
+    as replaceable. Red at a85056b15a6."""
+    from messagefoundry.verify import federation
+
+    v = _posix("/srv/a.pem/x", {"/srv": (0, D755), "/srv/a.pem": (0, F664)})
+    assert federation._path_words(v.ok, v) == "could not be settled"
+
+
+async def test_the_audit_row_past_a_file_names_the_real_cause(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6063: the preflight's audit row for a path past a file is ``path_indeterminate`` and names
+    the real cause, with no ``path_insecure`` row. Red at a85056b15a6, which wrote
+    ``path_insecure`` naming only the file's mode."""
+    v = _posix("/srv/a.pem/x", {"/srv": (0, D755), "/srv/a.pem": (0, F664)})
+    monkeypatch.setattr(ta, "dacl_is_owner_only", lambda _p: True)
+    monkeypatch.setattr(ta, "anchor_path_verdict", lambda _p: v)
+    spec = AnchorSpec("ad", "[auth].ad_tls_ca_cert_file", str(_pem(tmp_path)), None)
+    with pytest.raises(TrustAnchorError, match="could not settle"):
+        await ta.run_anchor_preflight([spec], store, enforcing=True)
+    rows = await _events(store)
+    assert not [r for r in rows if r["event"] == "path_insecure"]
+    row = next(r for r in rows if r["event"] == "path_indeterminate")
+    assert row["components"] == [{"path": "/srv/a.pem", "kind": FILE, "reason": ap._PAST_A_FILE}]
 
 
 @pytest.mark.parametrize(
@@ -1763,10 +1976,9 @@ def test_posix_a_dot_after_a_file_is_not_a_clean_path(anchor: str, links: dict[s
     84da2a4b932, which skipped a trailing "." and answered secure."""
     v = _posix(anchor, _SRV_LINK, links=links)
     assert v.ok is None
-    assert [(f.reason, f.insecure) for f in v.findings] == [
-        ("the path continues past a file", False)
-    ]
-    assert v.regular_file is None
+    assert [(f.reason, f.insecure) for f in v.findings] == [(ap._PAST_A_FILE, False)]
+    # Past "." alone the file reached is still named, so its own fix can be offered.
+    assert v.regular_file is not None
 
 
 _CA = "/etc/ssl/certs/ca-certificates.crt"
