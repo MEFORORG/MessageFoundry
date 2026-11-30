@@ -1,14 +1,13 @@
 # PROD environment values — resolved by env("key") in the message graph (see docs/CONFIGURATION.md).
-# Same keys as dev.toml, different values. Secrets come from MEFOR_VALUE_<KEY>, never here.
+# Same keys as dev.toml, different values. Secrets never go here; docs/CONFIGURATION.md says where.
 #
 # Swapping this file in for dev.toml does not by itself promote the samples/config graph. The hosts
-# here are off loopback, where dev.toml's are 127.0.0.1, so each hop must meet at least the settings
-# that admit it, such as the [egress] allowlist, and the hop posture that [security].enforcement
-# sets, "enforce" by default. Under "enforce" the build check that `messagefoundry check --env prod`
-# runs refuses a plain hop off loopback once the allowlist admits it: at least OB_ACME_ADT's MLLP,
-# which has no TLS. To cross under "enforce", such a hop needs at least verifying TLS that also meets
-# the revocation gate, or an audited cleartext_accepted declaration. docs/CONNECTIONS.md says what
-# each needs, in the note that opens its "Settings" section and in "Declaring a cleartext hop".
+# here are off loopback, where dev.toml's are 127.0.0.1, so each hop must also meet the hop posture
+# that [security].enforcement sets, "enforce" by default. Under "enforce" the build check of
+# `messagefoundry check --env prod`, run with this file's repository as its project root, refuses a
+# plain hop off loopback once the [egress] allowlist admits it: at least OB_ACME_ADT's MLLP, which
+# has no TLS. docs/CONNECTIONS.md says what lets such a hop cross, in the note that opens its
+# "Settings" section and in "Declaring a cleartext hop".
 #
 # Active environment is selected by [ai].environment / `serve --env prod`.
 

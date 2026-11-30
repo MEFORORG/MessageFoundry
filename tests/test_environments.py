@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from messagefoundry.checks import run_checks
 from messagefoundry.config.ai_policy import SecurityEnforcement
 from messagefoundry.config.environments import (
     environment_values_from_bytes,
@@ -599,15 +600,6 @@ def _build_outbound(
     )
 
 
-def _causes(exc: BaseException) -> list[BaseException]:
-    chain: list[BaseException] = []
-    cause: BaseException | None = exc
-    while cause is not None:
-        chain.append(cause)
-        cause = cause.__cause__
-    return chain
-
-
 def test_prod_values_alone_do_not_promote_the_sample_graph_under_the_default_posture() -> None:
     """BACKLOG #6837: prod.toml's header said swapping it in for dev.toml was the only change
     between environments. Under the default ``[security].enforcement`` the same OB_ACME_ADT that
@@ -623,16 +615,46 @@ def test_prod_values_alone_do_not_promote_the_sample_graph_under_the_default_pos
     _build_outbound(acme, "dev", enforcement=default)  # loopback: builds
     with pytest.raises(WiringError, match=r"OB_ACME_ADT") as caught:
         _build_outbound(acme, "prod", enforcement=default)
-    assert any(isinstance(c, InsecureHopRefused) for c in _causes(caught.value))
+    assert isinstance(caught.value.__cause__, InsecureHopRefused)
     # The refusal is the hop posture's, not the values': the same build under warn crosses.
     _build_outbound(acme, "prod", enforcement=SecurityEnforcement.WARN)
 
     prod_toml = _REPO_ROOT / "environments" / "prod.toml"
     header = prod_toml.read_text(encoding="utf-8").split("\n\n", 1)[0]
     assert "only thing that changes" not in header.lower()
-    assert "is identical" not in header.lower()
     assert "[security].enforcement" in header
     assert "OB_ACME_ADT" in header
+
+
+def test_check_command_refuses_the_prod_sample_hop_under_the_default_posture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #6837, through the command the header names: ``messagefoundry check --env prod`` on
+    samples/config, rooted at this repository, fails its build check at OB_ACME_ADT under
+    ``enforce``, and does not under ``warn``. The service settings are synthetic; they open the
+    egress allowlist, which on stock settings refuses first in both environments."""
+
+    def build_check(enforcement: str) -> str:
+        service = tmp_path / f"{enforcement}.toml"
+        service.write_text(
+            f'[security]\nenforcement = "{enforcement}"\nblock_unlisted_outbound = false\n',
+            encoding="utf-8",
+        )
+        report = run_checks(
+            _REPO_ROOT / "samples" / "config",
+            run_lint=False,
+            service_config=service,
+            suppress_service_toml_search=True,
+            project_root=_REPO_ROOT,
+            env="prod",
+        )
+        (leg,) = [r for r in report.results if r.name == "build-check"]
+        assert not leg.skipped
+        return "" if leg.ok else leg.detail
+
+    monkeypatch.chdir(tmp_path)  # a messagefoundry.toml in the working directory must not count
+    assert "OB_ACME_ADT" in build_check("enforce")
+    assert "OB_ACME_ADT" not in build_check("warn")
 
 
 # --- BACKLOG #5322: the value file stays under its base directory ---------------------------------
