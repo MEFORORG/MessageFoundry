@@ -1413,7 +1413,7 @@ def test_batch_census_counts_by_state_and_skips_empty() -> None:
     got = cm.batch_census(cm.xlsx_sheet_rows(_xlsx(_QUEUE), "Batch queue"))
     assert got["batches"] == {"IN PROGRESS": 1, "DONE": 1, "FREE": 1}
     assert (sum(got["rows_closed"].values()), sum(got["rows"].values())) == (5, 8)
-    assert got["unread"] == ["10"]
+    assert got["unsynced"] == ["10"]
 
 
 def test_batch_progress_metric(tmp_path: Path) -> None:
@@ -1511,7 +1511,7 @@ _CUT_ROWS = [
     ["Batch", "Row", "Priority", "Value", "Status"],
     ["20001", "5502", "P1", "", "SHIPPED (vault 3091); engine PR 3353"],
     ["20001", "5605", "P1", "", "Built in PR 3467, proposed SHIPPED"],
-    ["20001", "1619", "P1", "", "closed in vault PR 3091"],
+    ["20001", "1619", "P1", "", "CLOSED in vault PR 3091"],
     ["20002", "4063", "P2", "", "Not started"],
     ["20002", "4064", "P2", "", "Not started (PARTIAL in the ledger)"],
     ["20003", "4100", "P3", "", "In progress -- Manager 440d5903"],
@@ -1555,24 +1555,81 @@ def test_a_batch_on_neither_source_is_named_partial(tmp_path: Path) -> None:
     queue = [*_CUT_QUEUE, ["20004", "FREE", "1", "", ""]]
     m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": _CUT_ROWS}))
     assert m.detail["rows_total"] == 6
-    assert "1 batches carry no" in m.detail["partial_error"]
-    assert "20004" in m.detail["partial_error"]
+    assert (
+        "1 batches carry no 'closed / rows' count and no row on the 'Rows' tab: 20004"
+        in (m.detail["partial_error"])
+    )
+
+
+def test_a_fully_synced_queue_needs_no_rows_tab(tmp_path: Path) -> None:
+    queue = [list(r) for r in _CUT_QUEUE]
+    for r, count in zip(queue[1:], ("1 / 3", "0 / 2", "0/1"), strict=True):
+        r[3] = count
+    m = _progress(tmp_path, _book({"Batch queue": queue}))
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (1, 6)
+    assert m.detail["batches_by_source"] == {"ledger_sync": 3, "rows_tab": 0}
+    assert "partial_error" not in m.detail
+
+
+def test_a_missing_sync_column_falls_back_and_says_so(tmp_path: Path) -> None:
+    queue = [[c for i, c in enumerate(r) if i != 3] for r in _CUT_QUEUE]
+    m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": _CUT_ROWS}))
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (2, 6)
+    assert "has no 'Ledger closed / rows' column" in m.detail["partial_error"]
+
+
+def test_a_malformed_sync_cell_is_reported_not_replaced(tmp_path: Path) -> None:
+    queue = [list(r) for r in _CUT_QUEUE]
+    queue[2][3] = "#REF!"
+    m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": _CUT_ROWS}))
+    assert m.detail["rows_total"] == 4  # batch 20002's two rows are not taken from the Rows tab
+    assert m.detail["batches_by_source"] == {"ledger_sync": 0, "rows_tab": 2}
+    assert "1 batches hold a 'Ledger closed / rows' cell that is no" in m.detail["partial_error"]
+    assert "20002" in m.detail["partial_error"]
+
+
+def test_a_repeated_batch_counts_once_and_an_orphan_row_is_named(tmp_path: Path) -> None:
+    queue = [*_CUT_QUEUE, ["20001", "PR OPEN", "3", "", ""]]
+    rows = [*_CUT_ROWS, ["2001", "9999", "P1", "", "SHIPPED, PR 1"]]
+    m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": rows}))
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (2, 6)
+    assert m.detail["batches_total"] == 3
+    assert "lists these batches more than once, counted once: 20001" in m.detail["partial_error"]
+    assert (
+        "1 batches on the 'Rows' tab are not on the 'Batch queue' tab"
+        in (m.detail["partial_error"])
+    )
 
 
 def test_no_rows_anywhere_says_why(tmp_path: Path) -> None:
-    with pytest.raises(cm.CollectError, match="hold no ledger rows.*no 'Rows' tab"):
+    with pytest.raises(cm.CollectError, match="hold no ledger rows.*could not be read.*no 'Rows'"):
         _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE}))
-    with pytest.raises(cm.CollectError, match="no longer has the columns \\['Status'\\]"):
+    with pytest.raises(cm.CollectError, match=r"no longer has the columns \['Status'\]"):
         _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": [["Batch", "Row"]]}))
 
 
 def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
     got = cm.rows_tab_census(_CUT_ROWS)
     assert got == {"20001": (2, 3), "20002": (0, 2), "20003": (0, 1)}
-    for status in ("DECLINED by owner", "superseded by #12", "Shipped"):
-        assert cm.rows_tab_census([["Batch", "Status"], ["1", status]]) == {"1": (1, 1)}
-    for status in ("SHIPPEDX", "not CLOSED", "", "PARTIAL"):
-        assert cm.rows_tab_census([["Batch", "Status"], ["1", status]]) == {"1": (0, 1)}
+
+    def one(status: str, row: str = "5") -> Any:
+        return cm.rows_tab_census([["Batch", "Row", "Status"], ["1", row, status]])
+
+    for status in ("DECLINED by owner", " SUPERSEDED by #12", "SHIPPED", "CLOSED in PR 3454"):
+        assert one(status) == {"1": (1, 1)}, status
+    for status in (
+        "Shipped",
+        "Closed PR 3400 unmerged",
+        "SHIPPED?",
+        "SHIPPED-pending review",
+        "SHIPPEDX",
+        "not CLOSED",
+        "Built in PR 3467, proposed SHIPPED",
+        "",
+        "PARTIAL",
+    ):
+        assert one(status) == {"1": (0, 1)}, status
+    assert one("SHIPPED", row="") == {}  # a line with no Row number is no ledger row
 
 
 @pytest.mark.parametrize(

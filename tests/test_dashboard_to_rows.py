@@ -499,8 +499,26 @@ def test_batch_facts_name_the_cut_states_and_the_rows_tab_source() -> None:
     assert rows["batch_progress.batches_taken"]["value"] == 3
     assert rows["batch_progress.batches_other"]["value"] == 0
     note = rows["batch_progress"]["note"]
-    assert "for 6 batches it left blank, as the Rows tab's Status records them" in note
+    assert "as the Rows tab's Status records them; the workbook holds no ledger sync count" in note
     assert "it is no ledger sync" in note
+    assert "begins with SHIPPED, CLOSED, DECLINED, SUPERSEDED" in note
+
+
+def test_the_batch_note_names_each_source_it_used() -> None:
+    def note(sources: dict[str, int] | None) -> str:
+        detail: dict[str, Any] = {"batches_by_state": {"FREE": 1}}
+        if sources is not None:
+            detail["batches_by_source"] = sources
+        snap = tr.Snapshot({"metrics": [{"id": "batch_progress", "detail": detail}]})
+        return str(tr.batch_note(snap))
+
+    synced = note({"ledger_sync": 4, "rows_tab": 0})
+    assert "as the workbook's own last ledger sync recorded them." in synced
+    assert "by hand" not in synced
+    assert "as the workbook's own last ledger sync recorded them" in note(None)
+    mixed = note({"ledger_sync": 4, "rows_tab": 2})
+    assert "recorded them for 4 of the batches, and as the Rows tab's Status" in mixed
+    assert "for 2." in mixed
 
 
 def test_series_rows_carry_the_ledger_history() -> None:

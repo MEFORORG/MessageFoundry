@@ -231,19 +231,28 @@ def forecast_note(snap: Snapshot) -> str:
 def batch_note(snap: Snapshot) -> str:
     d = snap.detail("batch_progress")
     saved = central(d.get("runbook_saved"))
-    from_rows = _whole(_dict(d.get("batches_by_source")).get("rows_tab"))
-    how = (
-        "as the workbook's own last ledger sync recorded them"
+    sources = _dict(d.get("batches_by_source"))
+    from_sync = _whole(sources.get("ledger_sync"))
+    from_rows = _whole(sources.get("rows_tab"))
+    tab = cm.RUNBOOK_ROWS_SHEET
+    if not from_rows:
+        how = "as the workbook's own last ledger sync recorded them"
+    elif not from_sync:
+        how = f"as the {tab} tab's Status records them; the workbook holds no ledger sync count"
+    else:
+        how = (
+            f"as the workbook's own last ledger sync recorded them for {from_sync} of the "
+            f"batches, and as the {tab} tab's Status records them for {from_rows}"
+        )
+    caveat = (
+        ""
         if not from_rows
-        else f"as the workbook's own last ledger sync recorded them, or, for {from_rows} batches "
-        f"it left blank, as the {cm.RUNBOOK_ROWS_SHEET} tab's Status records them. The seats "
-        "write that Status by hand; it is no ledger sync. A row counts closed only when its "
-        "Status begins with SHIPPED, closed, declined or superseded, so a row closed but "
-        "recorded in other words counts open"
+        else " The seats write that Status by hand; it is no ledger sync. A row counts closed "
+        f"only when its Status begins with {', '.join(cm.RUNBOOK_CLOSED_WORDS)}, so a row "
+        "closed but recorded in other words counts open."
     )
-    return f"Ledger rows closed across the runbook's batches, {how}" + (
-        f"; workbook saved {saved}." if saved else "."
-    )
+    stamp = f"; workbook saved {saved}." if saved else "."
+    return f"Ledger rows closed across the runbook's batches, {how}{stamp}{caveat}"
 
 
 def forecast_line(snap: Snapshot) -> str | None:
@@ -328,6 +337,8 @@ BATCH_STATES = (
     "MERGED",
     "DONE",
 )
+#: A state whose capitalized form would mangle an acronym.
+_STATE_LABELS = {"PR OPEN": "PR open"}
 
 
 def _whole(value: Any) -> int | None:
@@ -446,8 +457,7 @@ def facts(weeks: int) -> list[Fact]:
             (
                 "batch_progress",
                 f"batches_{s.lower().replace(' ', '_')}",
-                # "PR open", not "Pr open": the acronym keeps its case.
-                s.capitalize().replace("Pr ", "PR "),
+                _STATE_LABELS.get(s, s.capitalize()),
                 _batches(s),
             )
             for s in BATCH_STATES
