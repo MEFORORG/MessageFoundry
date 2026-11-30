@@ -3461,8 +3461,9 @@ def _unwinding_a_cancel() -> bool:
 
     **What this does not see, at least.** A borrow made inside an ``except CancelledError`` handler
     reads that handler's cancellation as its own. A cancellation a call site turns into an ordinary
-    exception before its ``finally``, as ``asyncio.timeout`` does, reads as that exception; no call
-    site in this module or ``pipeline/reference_sync.py`` does either."""
+    exception before its ``finally``, as ``asyncio.timeout`` does, reads as that exception. The one
+    known case in this module or ``pipeline/reference_sync.py`` is an ``Exception`` raised by
+    :func:`_cancel_running_statement`, which replaces the cancellation the sync was unwinding."""
     exc = sys.exc_info()[1]
     return exc is not None and not isinstance(exc, Exception)
 
@@ -4502,8 +4503,11 @@ def _cancel_running_statement(conn: Any, cur: Any) -> bool:
     Never waits for the cancel. It can raise: a ``BaseException`` that is not an ``Exception``,
     from starting the cancel's thread, is raised again, and an ``Exception`` such as a
     ``MemoryError`` outside that start, in the reads before it or in its failure log, is not
-    caught. So a caller runs its cleanup in a ``finally``. ``False`` does not mean nothing is
-    running, nor that no cancel runs
+    caught. So a caller runs its cleanup in a ``finally``, which discards the connection but, after
+    such an ``Exception``, does not keep the caller's wall-clock bound: :func:`_close_and_release`
+    then waits for the abandoned call, with no bound of its own, and the sync records no cap for
+    it unless an outside cancel ends that wait first.
+    ``False`` does not mean nothing is running, nor that no cancel runs
     (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`).
 
     pyodbc 5.3.0's ``Cursor.cancel`` calls ``SQLCancel`` and is made to be called from another

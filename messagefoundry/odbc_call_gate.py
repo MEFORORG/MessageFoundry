@@ -313,14 +313,16 @@ class CallGate:
         the thread raised. In the second case the thread may still have started and may still run
         the cancel, so ``False`` does not mean that no cancel runs, nor whether a call is running
         now. A start that raises is logged by its error's class; an ``Exception`` is answered
-        ``False``, and any other ``BaseException`` is raised again. This caller never takes
-        ``_state`` again after the read, so an interrupt it raises again cannot leave it waiting
-        on that lock.
+        ``False``, and any other ``BaseException`` is raised again. This method never takes
+        ``_state`` again after the read, so an interrupt it raises again cannot leave this method
+        waiting on that lock.
 
         **Not covered, at least:** a thread that dies before it sets the flag ``Thread.start()``
         waits on leaves ``start()`` waiting for good, and this caller with it; asyncio's own
         executor starts its threads the same way. An interrupt that lands while the read above
-        takes ``_state`` can leave that lock held, as in any ``with lock`` block. And a failure in
+        takes ``_state`` can leave that lock held, as in any ``with lock`` block; a caller whose
+        cleanup then takes it, as the reference sync's does on the event loop to hand over its
+        close, waits for good, and the interrupt never gets out. And a failure in
         the claimed thread's own bookkeeping, a ``MemoryError`` in ``_end_cancel`` included, is not
         handled."""
         with self._state:

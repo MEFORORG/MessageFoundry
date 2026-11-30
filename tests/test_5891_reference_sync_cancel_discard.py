@@ -782,8 +782,8 @@ def test_an_interrupt_from_a_failed_start_never_hangs_the_caller(
         assert not calling.is_alive(), "the caller hung after the failed start"
         assert outcome and isinstance(outcome[0], KeyboardInterrupt), outcome
         assert failed_at, "the start was never reached"
-        again = [t for t in spy.takers[failed_at[0] :] if t == me[0]]
-        assert not again, "the caller took _state again after the failed start"
+        # Exactly once, its read: zero would mean the spy saw nothing, two a retake.
+        assert spy.takers.count(me[0]) == 1, "the caller did not take _state exactly once"
         running.leave.set()
         running.worker.join(WAIT)
         assert not running.worker.is_alive(), "the call waited on a cancel that never started"
