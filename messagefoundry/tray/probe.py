@@ -153,11 +153,14 @@ def classify_ui(status_code: int | None) -> UiProbe:
 def _safe_json(body: bytes | None) -> object:
     """Parse ``body`` as JSON, or return ``None`` when it is absent or not JSON.
 
-    ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES` and was discarded unread.
-    ``None`` out is what :func:`classify_health` already reads as "not our ``/health``", so an
-    oversized reply classifies :data:`~messagefoundry.tray.state.HealthProbe.FOREIGN` with no extra
-    branch -- which is the correct answer, not a fallback: the engine's ``/health`` is a few hundred
-    bytes, so whatever sent a megabyte is some other server.
+    ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES`, or content-encoded
+    (BACKLOG #1577), and was discarded unread. ``None`` out is what :func:`classify_health` already
+    reads as "not our ``/health``", so such a reply classifies
+    :data:`~messagefoundry.tray.state.HealthProbe.FOREIGN` with no extra branch. For an oversized
+    reply that is the correct answer, not a fallback: the engine's ``/health`` is a few hundred
+    bytes, so whatever sent a megabyte is some other server. An encoded reply is FOREIGN because
+    the engine compresses nothing; a real engine behind a proxy that ignores ``Accept-Encoding:
+    identity`` would also read FOREIGN, and nothing is logged for it.
     """
     if body is None:
         return None
@@ -170,10 +173,11 @@ def _safe_json(body: bytes | None) -> object:
 def _has_encoded_body(response: httpx.Response) -> bool:
     """Whether ``response`` may carry a content-encoded body (BACKLOG #1577): a ``Content-Encoding``
     other than ``identity``, on a reply that can have a body at all. A copy of ``apiclient``'s
-    ``_has_encoded_body``, kept here for ADR 0113's layering; a test pins the two together."""
+    ``_has_encoded_body``, kept so the tray does not import that module and its pydantic models;
+    a test pins the two together."""
     if response.request.method == "HEAD" or response.status_code < 200:
         return False
-    if response.status_code in (204, 304):
+    if response.status_code in (204, 304) or response.headers.get("content-length") == "0":
         return False
     codings = response.headers.get_list("content-encoding", split_commas=True)
     return any(c.strip().lower() not in ("", "identity") for c in codings)

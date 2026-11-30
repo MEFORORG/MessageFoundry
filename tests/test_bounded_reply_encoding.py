@@ -114,14 +114,19 @@ def test_apiclient_still_reads_an_identity_reply(
         ("GET", 304, "gzip", False),
         ("GET", 101, "gzip", False),
         ("HEAD", 200, "gzip", False),
+        ("GET", 200, "gzip; empty", False),
     ],
 )
 def test_the_two_encoded_body_tests_agree(
     method: str, status: int, encoding: str | None, expected: bool
 ) -> None:
-    """``tray/probe.py`` keeps its own copy of the apiclient's test for ADR 0113's layering; this
-    pins the two together, and pins the bodiless statuses neither refuses."""
-    headers = {} if encoding is None else {"content-encoding": encoding}
+    """``tray/probe.py`` keeps its own copy of the apiclient's test; this pins the two together,
+    and pins the bodiless replies neither refuses. ``"gzip; empty"`` is gzip on Content-Length 0."""
+    headers: dict[str, str] = {}
+    if encoding == "gzip; empty":
+        headers = {"content-encoding": "gzip", "content-length": "0"}
+    elif encoding is not None:
+        headers = {"content-encoding": encoding}
     reply = httpx.Response(
         status, headers=headers, request=httpx.Request(method, "http://127.0.0.1:8765/x")
     )

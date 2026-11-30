@@ -244,12 +244,13 @@ class StepUpRequired(ApiError):
 
 def _has_encoded_body(response: httpx.Response) -> bool:
     """Whether ``response`` may carry a content-encoded body (BACKLOG #1577): a ``Content-Encoding``
-    other than ``identity``, on a reply that can have a body at all. A ``HEAD`` reply and a 1xx,
-    204 or 304 status have none, so a coding named on one inflates nothing. ``tray/probe.py``
-    keeps its own copy, for the layering reason the bounds give; a test pins the two together."""
+    other than ``identity``, on a reply that can have a body at all. A ``HEAD`` reply, a 1xx, 204
+    or 304 status and a ``Content-Length: 0`` reply have none, so a coding named on one inflates
+    nothing, as ``transports/bounded_read`` also judges. ``tray/probe.py`` keeps its own copy, so
+    the tray does not import this module and its pydantic models; a test pins the two together."""
     if response.request.method == "HEAD" or response.status_code < 200:
         return False
-    if response.status_code in (204, 304):
+    if response.status_code in (204, 304) or response.headers.get("content-length") == "0":
         return False
     codings = response.headers.get_list("content-encoding", split_commas=True)
     return any(c.strip().lower() not in ("", "identity") for c in codings)
@@ -286,7 +287,8 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
             # The header's value is not echoed: it is the responder's text, not ours.
             raise ApiError(
                 "engine reply is content-encoded; this client asks for identity and refuses an "
-                "encoded body, whose decoded size it could not bound",
+                "encoded body, whose decoded size it could not bound. The engine compresses "
+                "nothing, so look for a proxy in front of it that ignores Accept-Encoding: identity",
                 status=streaming.status_code,
             )
         chunks: list[bytes] = []
