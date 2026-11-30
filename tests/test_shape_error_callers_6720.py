@@ -110,7 +110,14 @@ async def _revoke_raising(exc: Exception) -> tuple[int, list[Any]]:
         store.revoke_user_sessions = refusing  # type: ignore[method-assign]
         with pytest.raises(type(exc)):
             await service.set_roles("u1", ["operator"], actor="admin")
-        return calls[0], list(await store.list_audit(limit=200))
+        rows = list(await store.list_audit(limit=200))
+        # Vault BACKLOG #8221 item 21: the role change's row commits in the role write's own
+        # transaction (BACKLOG #2221), so a post-commit revoke that raises leaves it in place.
+        assert [r["action"] for r in rows].count("user.roles_changed") == 1, (
+            "the role change's in-transaction row did not survive the raising revoke"
+        )
+        assert await store.get_user_role_ids("u1") == ["operator"]
+        return calls[0], rows
     finally:
         await store.close()
 

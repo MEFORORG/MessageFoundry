@@ -73,7 +73,7 @@ from messagefoundry.auth.tokens import hash_token
 from messagefoundry.config.settings import AuthSettings
 from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink
-from messagefoundry.store.base import StoreAcquireTimeout
+from messagefoundry.store.base import StoreAcquireTimeout, is_store_shape_error
 from messagefoundry.store.crypto import CipherError, generate_key, make_cipher
 from messagefoundry.store.row_seal import (
     RowSealError,
@@ -6627,6 +6627,79 @@ async def test_a_revocation_row_refused_twice_still_ends_the_sessions_and_pages(
         await store.close()
 
 
+def _shape_error() -> sqlite3.OperationalError:
+    """A real SQLite store-shape error: the generic ``SQLITE_ERROR`` code with a missing-table
+    message, which ``is_store_shape_error`` counts."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(sqlite3.OperationalError) as info:
+            conn.execute("SELECT 1 FROM no_such_audit_table")
+    finally:
+        conn.close()
+    exc = info.value
+    assert is_store_shape_error(exc), str(exc)  # control: it is a shape error
+    return exc
+
+
+def test_a_store_shape_error_is_a_refusal_not_a_held_write_error() -> None:
+    """Vault BACKLOG #8221 items 22 and 24. ``_is_held_write_error`` sorts a store-shape error as a
+    store refusal, though ``_is_revoke_defect`` sorts it as a defect. The direction is ruled: the
+    narrow fix that consulted ``is_store_shape_error`` here was reverted because, on a store whose
+    engine role lacks INSERT on ``audit_log``, it would end the reconcile pass at its first
+    revocation. RED if ``or is_store_shape_error(exc)`` is added to ``_is_held_write_error``. The
+    controls: a defect and an unnamed class are held, a plain refusal is not, and the same shape
+    error is a revoke defect."""
+    exc = _shape_error()
+    assert service_module._is_revoke_defect(exc)  # control: the other classifier differs
+    assert not service_module._is_held_write_error(exc), (
+        "a store-shape error is held, so a refused audit row would end the reconcile pass"
+    )
+    assert service_module._is_held_write_error(sqlite3.ProgrammingError("synthetic"))
+    assert service_module._is_held_write_error(TypeError("synthetic"))
+    assert not service_module._is_held_write_error(sqlite3.OperationalError("synthetic: disk I/O"))
+
+
+async def test_a_revocation_row_refused_with_a_shape_error_still_revokes_every_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vault BACKLOG #8221 item 22, closing step 3. Every ``auth.ad_session_revoked`` append raises
+    a store-shape error, as a store whose engine role cannot insert into ``audit_log`` would. The
+    pass still revokes both planned accounts, tells each user, and returns its plan with the lost
+    rows, so the lifespan task still raises each revocation's alert and the ``audit_write_failed``
+    page. RED if ``_is_held_write_error`` counts a shape error as held: the pass then raises at
+    its first revocation, and the second account keeps its session."""
+    store = await MessageStore.open(":memory:")
+    try:
+        ldap = _FakeLdap({"jdoe": _principal("jdoe"), "asmith": _principal("asmith")})
+        settings = _ad_settings(ad_session_recheck_strikes=1)
+        service = AuthService(store, settings, ldap=ldap)  # type: ignore[arg-type]
+        notifier = _CapturingNotifier()
+        service._security_notifier = notifier
+        await service.initialize()
+        tokens = [await _signed_in_ad_user(service, store, n) for n in ("jdoe", "asmith")]
+        notifier.sent.clear()
+        real = store._append_audit_row
+        refused: list[str] = []
+
+        async def shape_refused(name: str, **kwargs: Any) -> Any:
+            if name == "auth.ad_session_revoked":
+                refused.append(kwargs["actor"])
+                raise _shape_error()
+            return await real(name, **kwargs)
+
+        monkeypatch.setattr(store, "_append_audit_row", shape_refused)
+        ldap.present.clear()
+        plan = await service.reconcile_directory_sessions()
+        assert sorted(refused) == ["asmith", "asmith", "jdoe", "jdoe"]
+        for token in tokens:
+            assert token is not None and await service.identity_for_token(token) is None
+        assert sorted(e.username for e in notifier.sent) == ["asmith", "jdoe"]
+        assert sorted(r.username for r in plan.revocations) == ["asmith", "jdoe"]
+        assert plan.audit_refused == ("auth.ad_session_revoked",) * 2
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize("defect", [NotImplementedError, RecursionError, sqlite3.ProgrammingError])
 async def test_a_defect_in_a_revocation_audit_write_is_still_raised(
     monkeypatch: pytest.MonkeyPatch, defect: type[Exception]
@@ -7974,6 +8047,41 @@ async def test_the_rowless_revoke_retry_shares_one_deferred_seal_report_scope(
             "the two revoke attempts did not share one deferred report scope"
         )
         assert _REVOKE_CARRY.get() is None, "the scope outlived the revoke"
+    finally:
+        await store.close()
+
+
+async def test_a_shape_error_from_the_reconciler_revoke_is_raised_after_one_rowless_try(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vault BACKLOG #8221 item 20: ``_revoke_with_row``, the reconciler's revoke, against a store
+    whose revoke raises a store-shape error every time. The try with the row is sorted as a
+    refusal, so it is applied again without the row; that retry goes through
+    ``_revoke_after_commit``, which reads the same error as a defect and raises it at once,
+    unretried, with no ``auth.sessions_revoke_failed`` row. The page is noted for the pass, and
+    the error is raised. This pins the behaviour on ``main``."""
+    store, _, service, _ = await _scoped_service(_GRP_A)
+    try:
+        user = await _signed_out(store, "jdoe")
+        calls = [0]
+
+        async def shape_refused(user_id: str, **kwargs: Any) -> RevokeResult:
+            calls[0] += 1
+            raise _shape_error()
+
+        monkeypatch.setattr(store, "revoke_user_sessions", shape_refused)
+        service._reconcile_refused_rows = []
+        revocation = reconcile.SessionRevocation(
+            user.id, user.username, reason="directory_disabled"
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            await service._revoke_with_row(
+                revocation, maps_held=True, not_attempted=0, committed="nothing"
+            )
+        assert calls[0] == 2, "the shape error was not tried once with the row and once without"
+        assert service._reconcile_refused_rows == ["auth.ad_session_revoked"]
+        rows = await store.list_audit()
+        assert not any(r["action"] == SESSIONS_REVOKE_FAILED_ACTION for r in rows)
     finally:
         await store.close()
 
