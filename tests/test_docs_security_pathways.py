@@ -576,8 +576,9 @@ def _directory_branches_only_add_refusals(tree: ast.AST) -> list[str]:
     but its answer is held in a local, so the count cannot tell a branch that adds a refusal from
     one that skips a check. So every read of that local must be the bare test of an ``if`` with no
     ``else``. Each such branch must ask the lock, the lapse and ``totp_enabled`` itself, as the
-    local path does, never as a bare statement that throws the lock's or the lapse's answer away,
-    must not reach the lockout feed, and may leave early only by a ``return``,
+    local path does, never throwing the lock's or the lapse's answer away (a bare statement, a
+    local never read, or an ``if`` on one that cannot return), must not reach the lockout feed,
+    and may leave early only by a ``return``,
     with at most one ``break``, as its last statement. This reads the shape only; what each check
     answers is pinned in ``tests/test_mfa_directory_recheck.py``, and at least a ``return`` that
     hands back a success inside such a branch would pass it."""
@@ -629,6 +630,33 @@ def _directory_branches_only_add_refusals(tree: ast.AST) -> list[str]:
                 and call.func.attr in ("_mfa_lock_refused", "_mfa_lapsed")
             ):
                 problems.append(f"{where} discards the answer of {call.func.attr}")
+        # An answer kept in a local must be read, and an `if` asking a check or such a local must
+        # be able to return, so deleting the refusal that acts on an answer reds too (review
+        # round-6f9e54f017).
+        held = {
+            target.id
+            for stmt in ast.walk(inner)
+            if isinstance(stmt, ast.Assign)
+            and any(
+                isinstance(n, ast.Attribute) and n.attr in ("_mfa_lock_refused", "_mfa_lapsed")
+                for n in ast.walk(stmt.value)
+            )
+            for target in stmt.targets
+            if isinstance(target, ast.Name)
+        }
+        read = {
+            n.id for n in ast.walk(inner) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+        }
+        for unread in sorted(held - read):
+            problems.append(f"{where} discards the answer held in {unread}")
+        for test_if in (n for n in ast.walk(inner) if isinstance(n, ast.If)):
+            asks_check = any(
+                (isinstance(n, ast.Attribute) and n.attr in ("_mfa_lock_refused", "_mfa_lapsed"))
+                or (isinstance(n, ast.Name) and n.id in held)
+                for n in ast.walk(test_if.test)
+            )
+            if asks_check and not any(isinstance(n, ast.Return) for n in test_if.body):
+                problems.append(f"{where} asks a check at line {test_if.lineno} and never refuses")
         if "_register_failure" in attrs:
             problems.append(f"{where} reaches the lockout feed")
         jumps = [n for n in ast.walk(inner) if isinstance(n, ast.Break | ast.Continue)]
@@ -697,6 +725,22 @@ def test_the_directory_branch_guard_tells_an_exemption_from_an_added_refusal() -
                 await self._mfa_lock_refused(u)
                 if u.totp_enabled and await self._mfa_lapsed(u):
                     return r
+            """,
+        "discards the answer held in locked": """
+            directory = _is_directory_account(u)
+            if directory:
+                locked = await self._mfa_lock_refused(u)
+                if u.totp_enabled and await self._mfa_lapsed(u):
+                    return r
+            """,
+        "and never refuses": """
+            directory = _is_directory_account(u)
+            if directory:
+                locked = await self._mfa_lock_refused(u)
+                if u.totp_enabled and await self._mfa_lapsed(u):
+                    return r
+                if locked:
+                    pass
             """,
     }
     for reason, body in exempting.items():

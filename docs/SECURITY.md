@@ -4081,16 +4081,16 @@ spent: the code leg has consumed the TOTP step or the single-use recovery code, 
 On the passkey leg the challenge is spent, and the sign count has moved, because the passkey did
 sign that challenge, except where the compare-and-set missed.
 **The passkey leg's clear is a compare-and-set on the row the re-read returned (the first half of
-BACKLOG #8289 item 28).** Changed 2026-11-29; before, the clear was unconditional. A failure or a
-lock committed between the re-read and the clear, at least during the factor stamp, is not
-cleared. This assertion still completes: the success row is written and the session rotates, and
-a second-step lock kept this way refuses later attempts. A sign-in lock set before the re-read is
-in the row it returned, so the clear still ends it, as before; a second-step lock there refuses
-the assertion at the re-read. Every other answer from the write, at least an
-account gone or changed in a column the write compares other than the lockout columns (the
-password re-auth paragraph below names them), ends the stamped session before any rotation, best
-effort, is recorded as `auth.session_rotation_failed` with the write's answer, and the caller signs
-in again.
+BACKLOG #8289 item 28).** A failure or a lock committed between the re-read and the clear, at
+least during the factor stamp, is not cleared. This assertion still completes: the success row is
+written and the session rotates, and a second-step lock kept this way refuses later attempts. A
+sign-in lock set before the re-read is in the row it returned, so the clear still ends it, as
+before; a second-step lock there refuses the assertion at the re-read. Every other answer from the
+write, at least an account gone or changed in a column the write compares other than the lockout
+columns (the password re-auth paragraph below names them), writes no success row. The session
+still rotates, so the token that was stamped is retired by the re-key, and the rotated session is
+then revoked, best effort, and never handed back; it is recorded as `auth.session_rotation_failed`
+with the write's answer and `after_rotation` set, and the caller signs in again.
 Unlike the code leg, the clear and the `auth.webauthn_verified` row still come before the
 rotation, so a session lost at the rotation leaves both on record. The re-read does not check the
 session's expiry; the rotation that follows refuses an expired session, but only after the
@@ -7851,9 +7851,10 @@ TOTP or recovery code (`verify_mfa`) or a good passkey assertion (`finish_webaut
 because the sign-in lock refuses neither leg. Each success makes that write only while the row
 still holds what its re-read saw before the stamp, so a lock or failure committed since is kept:
 the code leg's from `_mfa_verified_after_rotation` (BACKLOG #5782), the passkey leg's since
-BACKLOG #8289 item 28. Nothing reaches the
-successful-login write under a live second-step lock, which refuses every sign-in and both of those
-legs. A good password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
+BACKLOG #8289 item 28. A live second-step lock refuses every sign-in and both of those legs
+before their proof; one committed after a leg's re-read is kept by that compare, and that leg's
+success still completes, so the successful-login write clears no live second-step lock. A good
+password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
 decided only with neither lock live and written only while the row still holds what the proof
 read, so a lock set after the proof is kept (BACKLOG #5900, under
 [Step-up re-verification](#step-up-re-verification-on-sensitive-operations-wp-l3-16-asvs-753)).

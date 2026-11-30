@@ -1127,11 +1127,12 @@ async def test_a_lock_committed_during_the_passkey_factor_write_survives_the_suc
 async def test_an_account_disabled_during_the_passkey_factor_write_ends_the_session(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """An account changed between the holder re-read and the clear is no full authentication: the
-    stamped session is ended before any rotation, nothing is cleared, no success row is written,
-    and the ceremony answers ``session_lost`` with the refusal recorded as a refused rotation. RED
-    when: the clear is unconditional, as on main, and the counters are cleared for a disabled
-    account."""
+    """An account changed between the holder re-read and the clear is no full authentication:
+    nothing is cleared and no success row is written. The session still rotates, so the stamped
+    pre-factor token is retired whatever the revoke does, then the ROTATED session is ended, as
+    the code leg ends its own, and the ceremony answers ``session_lost`` with the refusal
+    recorded as a refused rotation. RED when: the clear is unconditional, as on main, and the
+    counters are cleared for a disabled account."""
     import logging
 
     caplog.set_level(logging.WARNING, logger="messagefoundry.auth.service")
@@ -1139,6 +1140,7 @@ async def test_an_account_disabled_during_the_passkey_factor_write_ends_the_sess
     try:
         soft, token, user_id = await _passkey_session(service)
         await store.record_login_failure(user_id, failed_attempts=2, locked_until=None)
+        rotated = _capture_rotations(monkeypatch, service)
 
         async def disabled_elsewhere() -> None:
             await store.set_user_disabled(user_id, disabled=True)
@@ -1146,9 +1148,16 @@ async def test_an_account_disabled_during_the_passkey_factor_write_ends_the_sess
         _during_the_factor_write(monkeypatch, store, disabled_elsewhere)
         ok, after = await _assert_passkey(service, token, soft)
         assert not ok and after == token  # no rotated token came back
-        await _assert_lost(
-            store, service, token, ceremony="webauthn_assert", reason="account_changed"
-        )
+        await _rotated_revoked(store, service, token, rotated)
+        rows = await store.list_audit(action="auth.session_rotation_failed")
+        assert [json.loads(str(r["detail"])) for r in rows] == [
+            {
+                "ceremony": "webauthn_assert",
+                "reason": "account_changed",
+                "revokes_landed": True,
+                "after_rotation": True,
+            }
+        ]
         assert await store.list_audit(action="auth.webauthn_verified") == []
         user = await store.get_user(user_id)
         assert user is not None and user.failed_attempts == 2
@@ -1164,11 +1173,13 @@ async def test_a_refused_revoke_on_the_passkey_account_change_is_tried_again_and
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The passkey leg's revoke on a changed account is tried once more, as the code leg's is, and
-    the row records that neither landed; the ceremony still answers ``session_lost``. RED when:
-    one attempt only, or the refusal reads as landed."""
+    the row records that neither landed; the ceremony still answers ``session_lost``, and the
+    pre-factor token, rotated away first, no longer authenticates. RED when: one attempt only,
+    the refusal reads as landed, or the stamped token is left live (review round-6f9e54f017)."""
     store, service = await _service()
     try:
         soft, token, user_id = await _passkey_session(service)
+        rotated = _capture_rotations(monkeypatch, service)
         attempts: list[str] = []
 
         async def refused(token_hash: str, **_kwargs: Any) -> None:
@@ -1182,10 +1193,16 @@ async def test_a_refused_revoke_on_the_passkey_account_change_is_tried_again_and
         _during_the_factor_write(monkeypatch, store, disabled_elsewhere)
         ok, after = await _assert_passkey(service, token, soft)
         assert not ok and after == token
-        assert attempts == [hash_token(token)] * 2
+        assert len(rotated) == 1 and attempts == [hash_token(rotated[0])] * 2
+        assert await store.get_session(hash_token(token)) is None  # re-keyed away
         rows = await store.list_audit(action="auth.session_rotation_failed")
         assert [json.loads(str(r["detail"])) for r in rows] == [
-            {"ceremony": "webauthn_assert", "reason": "account_changed", "revokes_landed": False}
+            {
+                "ceremony": "webauthn_assert",
+                "reason": "account_changed",
+                "revokes_landed": False,
+                "after_rotation": True,
+            }
         ]
         assert await store.list_audit(action="auth.webauthn_verified") == []
     finally:

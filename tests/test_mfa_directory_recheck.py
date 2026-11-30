@@ -776,7 +776,7 @@ async def test_a_directory_account_renamed_after_the_role_test_is_refused_as_a_l
     assert checks == 0, "the code was checked, so its TOTP step was spent"
     rows = await store.list_audit(action="auth.mfa_failed")
     assert [(r["actor"], json.loads(r["detail"])) for r in rows] == [
-        ("jdoe-renamed", {"reason": "session_lost"})
+        ("jdoe-renamed", {"reason": "session_lost", "session_ended": True})
     ]
     assert await store.list_audit(action="auth.mfa_verified") == []
     user = await store.get_user(e.user_id)
@@ -825,7 +825,12 @@ async def test_a_lock_and_a_key_move_during_the_lookup_answer_locked(
     rows = [(r["actor"], r["detail"]) for r in await store.list_audit(action="auth.mfa_failed")]
     if lands == "rename":
         assert answer.session_lost is True and answer.locked is False
-        assert rows == [("jdoe-renamed", json.dumps({"reason": "session_lost"}, sort_keys=True))]
+        assert rows == [
+            (
+                "jdoe-renamed",
+                json.dumps({"reason": "session_lost", "session_ended": True}, sort_keys=True),
+            )
+        ]
     else:
         assert answer.locked is True and answer.session_lost is False
         assert rows == [("jdoe-renamed", LOCKED_REFUSAL_DETAIL)]
@@ -924,7 +929,9 @@ async def test_a_key_move_with_a_lapse_ends_the_session(
     else:
         assert expired == []
         assert not await _live_session(store, e.token), "the key move left the session live"
-        assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
+        assert await _audited_mfa_failures(store) == [
+            {"reason": "session_lost", "session_ended": True}
+        ]
 
 
 @pytest.mark.parametrize("revoke", ["lands", "refused"])
@@ -935,10 +942,11 @@ async def test_a_key_move_refused_as_a_lost_session_ends_the_session(
     revoke: str,
 ) -> None:
     """BACKLOG #8242 item 1. A key move after the directory check's role test answers
-    ``session_lost``, which the route answers with a 401 so the browser drops the cookie. The
-    server session is ended with it, so the token no longer authenticates. RED when: the session
-    is left live, as on main. ``refused`` is the store refusing that revoke: still ``session_lost``
-    with its row, the refusal logged by class, never raised."""
+    ``session_lost``, which tells the caller to sign in again. The server session is ended with
+    it, so the token no longer authenticates, and the row records ``session_ended``. RED when:
+    the session is left live, as on main. ``refused`` is the store refusing that revoke: tried
+    twice, still ``session_lost``, the row recording ``session_ended`` false, each refusal logged
+    by class, never raised."""
     e = await _enrolled_directory_session(store, monkeypatch)
     real_roles_lost = e.service._directory_roles_lost
 
@@ -960,7 +968,9 @@ async def test_a_key_move_refused_as_a_lost_session_ends_the_session(
         answer = await e.service.verify_mfa(e.token, totp.totp(e.secret, now=_T1))
 
     assert answer.ok is False and answer.session_lost is True and answer.locked is False
-    assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
+    assert await _audited_mfa_failures(store) == [
+        {"reason": "session_lost", "session_ended": revoke == "lands"}
+    ]
     assert await store.list_audit(action="auth.mfa_verified") == []
     moved = [r for r in caplog.records if "moved account key" in r.getMessage()]
     if revoke == "lands":
@@ -969,7 +979,7 @@ async def test_a_key_move_refused_as_a_lost_session_ends_the_session(
         assert moved == []
     else:
         assert await _live_session(store, e.token)
-        assert len(moved) == 1 and "OSError" in moved[0].getMessage()
+        assert len(moved) == 2 and all("OSError" in m.getMessage() for m in moved)
         assert hash_token(e.token) not in moved[0].getMessage()
 
 

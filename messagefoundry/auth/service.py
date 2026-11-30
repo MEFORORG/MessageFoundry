@@ -451,8 +451,8 @@ class _RotationStoreError(Exception):
 class _AccountChangedAfterProof(Exception):
     """The revoke cause :meth:`AuthService._revoke_rotated_shielded` logs when ``verify_mfa``'s
     post-rotation clear found the account gone or changed since its re-read (BACKLOG #5782), and
-    the one ``finish_webauthn_assertion`` passes for its own clear's (BACKLOG #8289 item 28). It is
-    never raised: the revoke takes a cause and logs its class, so this names that event there."""
+    when ``finish_webauthn_assertion``'s clear did (BACKLOG #8289 item 28). It is never raised: the
+    revoke takes a cause and logs its class, so this names that event there."""
 
 
 def _warn_if_corpus_unreadable(path: str | None) -> None:
@@ -19015,9 +19015,13 @@ class AuthService:
                         # row the dropped re-read gave when such a move raced its read. The caller
                         # is told to sign in again, so the session is ended first (BACKLOG #8242
                         # item 1): left live, its token would still authenticate.
-                        await self._end_key_moved_session(token)
+                        ended = await self._end_key_moved_session(token)
                         await self._audit_session_lost(
-                            "auth.mfa_failed", actor=user.username, client=client, phase=None
+                            "auth.mfa_failed",
+                            actor=user.username,
+                            client=client,
+                            phase=None,
+                            session_ended=ended,
                         )
                         return Elevation(session_lost=True)
                     if not user.totp_enabled:
@@ -19425,9 +19429,9 @@ class AuthService:
         self, rotated_hash: str, cause: BaseException | None
     ) -> bool:
         """Revoke a session :meth:`verify_mfa` rotated and will not hand back (BACKLOG #5782), or
-        the stamped session :meth:`finish_webauthn_assertion` ends when its clear finds the account
-        changed (BACKLOG #8289 item 28), through :meth:`_revoke_stamped_shielded`, once more if the
-        first revoke did not land, as
+        one :meth:`finish_webauthn_assertion` rotated after its clear found the account changed
+        (BACKLOG #8289 item 28), through :meth:`_revoke_stamped_shielded`, once more if the first
+        revoke did not land, as
         ``confirm_mfa_enrollment`` retries its own (BACKLOG #3025), unless a cancel lands during a
         refused first attempt. ``True`` when one landed. A cancel that lands during either attempt
         is re-raised after that attempt, as :meth:`_revoke_stamped_shielded` re-raises one."""
@@ -19641,40 +19645,60 @@ class AuthService:
         return True
 
     async def _audit_session_lost(
-        self, event: str, *, actor: str, client: str | None, phase: str | None
+        self,
+        event: str,
+        *,
+        actor: str,
+        client: str | None,
+        phase: str | None,
+        session_ended: bool | None = None,
     ) -> None:
         """The ``session_lost`` row a factor leg writes when its session or account went: ``event``
         with ``reason=session_lost``, and ``phase`` when given. The one spelling
         :meth:`_factor_holder_current`, :meth:`_refuse_lost_enrolment_session` and
         :meth:`verify_mfa`'s in-queue re-read share (BACKLOG #3780), so the rows each writes for
-        the same outcome cannot drift apart."""
-        lost = {"reason": "session_lost"}
+        the same outcome cannot drift apart. ``session_ended``, when given, records whether the
+        leg's own revoke of a session still live landed (BACKLOG #8242 item 1)."""
+        lost: dict[str, object] = {"reason": "session_lost"}
         if phase is not None:
             lost["phase"] = phase
+        if session_ended is not None:
+            lost["session_ended"] = session_ended
         await self._audit(event, actor=actor, detail=_json(lost), client=client)
 
-    async def _end_key_moved_session(self, token: str) -> None:
+    async def _end_key_moved_session(self, token: str) -> bool:
         """End the session :meth:`verify_mfa` refuses as ``session_lost`` because the account's
         lookup keys moved after the directory check's role test read them (BACKLOG #8242 item 1).
-        Best effort: a revoke the store refuses, with the set :meth:`_end_lapsed_reproof_session`
-        catches (at least the closed connection's bare ``ValueError`` among them), is logged by
-        the error's class and the session's short ref, never a hash or a message, and the answer
-        is still ``session_lost``; that session then stays live until it lapses or is revoked. A
-        defect (``AUDIT_WRITE_DEFECTS``) and any other exception propagate."""
+        ``True`` when a revoke landed. Run to completion through a cancel, which is re-raised
+        after it (:func:`_write_through_cancellation`), and tried once more if refused. Best
+        effort: a refusal in the set :meth:`_end_lapsed_reproof_session` catches (at least the
+        closed connection's bare ``ValueError`` among them) is logged by the error's class and the
+        session's short ref, never a hash or a message; when both are refused the answer is still
+        ``session_lost`` and that session stays live until it lapses or is revoked. A defect
+        (``AUDIT_WRITE_DEFECTS``) and any other exception propagate."""
         token_hash = hash_token(token)
-        try:
-            await self._store.revoke_session(token_hash)
-        except (*store_call_errors(), *store_connect_errors()) as exc:
-            if isinstance(exc, AUDIT_WRITE_DEFECTS):
-                raise
-            _log.warning(
-                "auth: a session refused for a moved account key could not be revoked, on %s"
-                " (session %s)",
-                type(exc).__name__,
-                token_hash[:_SESSION_REF_LEN],
-            )
-            return
-        self._forget_reproof_counts((token_hash,))
+        landed: list[bool] = []
+
+        async def revoke() -> None:
+            for _attempt in range(2):
+                try:
+                    await self._store.revoke_session(token_hash)
+                except (*store_call_errors(), *store_connect_errors()) as exc:
+                    if isinstance(exc, AUDIT_WRITE_DEFECTS):
+                        raise
+                    _log.warning(
+                        "auth: a session refused for a moved account key could not be revoked,"
+                        " on %s (session %s)",
+                        type(exc).__name__,
+                        token_hash[:_SESSION_REF_LEN],
+                    )
+                    continue
+                self._forget_reproof_counts((token_hash,))
+                landed.append(True)
+                return
+
+        await _write_through_cancellation([revoke], what="a moved-key session's revoke")
+        return bool(landed)
 
     async def _directory_vouches_for_factor(
         self,
@@ -21315,6 +21339,8 @@ class AuthService:
             return Elevation(session_lost=True)
         # The stamp-to-rotation window, as in verify_mfa (_stamp_to_rotation).
         elevation = Elevation(session_lost=True)
+        # The clear's answer; still None when the window answered a refusal before the clear ran.
+        cleared: LoginSuccessAnswer | None = None
         async with self._stamp_to_rotation(
             ceremony="webauthn_assert", actor=user.username, client=client
         ) as window:
@@ -21343,10 +21369,9 @@ class AuthService:
             # #1638 the password step no longer clears it, so without this line a passkey-only account's
             # password failures would shed only by waiting the lockout window out.
             #
-            # Sited before ``_elevated`` rotates the session. This write targets the USER row, not
-            # the session, so the order is not forced. ``verify_mfa`` moved its own clear and row
-            # after the rotation (BACKLOG #5782); this leg has not followed, so a session lost at
-            # the rotation here still leaves a success on record.
+            # Sited before ``_elevated`` rotates the session. ``verify_mfa`` moved its own clear and
+            # row after the rotation (BACKLOG #5782); this leg has not followed, so a session lost
+            # at the rotation here still leaves a success on record.
             #
             # A compare-and-set against ``user``, the holder re-read just before the factor write,
             # as verify_mfa's clear is (BACKLOG #8289 items 17 and 28). A failure or a lock another
@@ -21354,8 +21379,9 @@ class AuthService:
             # cleared, and the success row is still written and the session rotated, since the
             # assertion was proved; a second-step lock kept this way refuses later attempts, not
             # this one. Any other answer, at least an account gone or changed since that read, is
-            # no full authentication, so the stamped session is ended, best effort, the refusal
-            # recorded as a refused rotation, and the ceremony answers ``session_lost``.
+            # no full authentication: no success row is written, the session still rotates, so
+            # the stamped pre-factor token is retired whatever a revoke does, and the ROTATED
+            # session is then ended below, as verify_mfa ends its own.
             cleared = await self._store.record_login_success(
                 user.id, now=now, expected=full_authentication_snapshot(user), audits=()
             )
@@ -21365,22 +21391,26 @@ class AuthService:
                     "its re-read, so it cleared nothing",
                     user.id,
                 )
-            elif cleared != "written":
-                # Tried once more if refused, as the code leg's revoke for the same answer is.
-                revoked = await self._revoke_rotated_shielded(hash_token(token), None)
-                await self._audit_rotation_failed(
-                    ceremony="webauthn_assert",
-                    actor=user.username,
-                    client=client,
-                    failure={"reason": cleared, "revokes_landed": revoked},
+            if cleared in ("written", "lockout_changed"):
+                await self._window_audit(
+                    window, "auth.webauthn_verified", actor=user.username, client=client
                 )
-                return Elevation(session_lost=True)
-            await self._window_audit(
-                window, "auth.webauthn_verified", actor=user.username, client=client
-            )
             elevation = await self._elevated(
                 token, ceremony="webauthn_assert", actor=user.username, client=client
             )
+        if cleared is not None and cleared not in ("written", "lockout_changed"):
+            if elevation.token is None:  # lost at the rotation, which answered and recorded it
+                return elevation
+            # Outside the window, which closed at the rotation. Tried once more if refused, as
+            # the code leg's revoke for the same answer is; the rotated token is never handed back.
+            revoked = await self._revoke_rotated_shielded(hash_token(elevation.token), None)
+            await self._audit_rotation_failed(
+                ceremony="webauthn_assert",
+                actor=user.username,
+                client=client,
+                failure={"reason": cleared, "revokes_landed": revoked, "after_rotation": True},
+            )
+            return Elevation(session_lost=True)
         if elevation.ok:
             # vault BACKLOG #2145, as in verify_mfa.
             await self._mark_login_address_known(user.id, client)
