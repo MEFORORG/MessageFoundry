@@ -20793,10 +20793,12 @@ class MessageStore:
     async def add_cipher_invocations(self, key_id: str, count: int) -> int:
         """Atomically add ``count`` invocations to ``key_id``'s persisted total; return the new total.
 
-        The single accounting primitive: a reserve (before spending), a close-time settlement (which may
-        pass a NEGATIVE count to refund an unspent reserve), and the DR backup codec's post-run aggregate
-        all funnel through it. Atomic, so N processes sharing this one store aggregate onto the same row
-        (see :mod:`messagefoundry.store.gcm_bound`)."""
+        The public accounting primitive, for a caller outside any gcm_bound pass, such as the DR backup
+        codec's post-run aggregate. A reserve and a close-time settlement (which may pass a NEGATIVE
+        count to refund an unspent reserve) run inside a pass, so they charge through
+        :meth:`_add_cipher_invocations_locked` under the LOCK ORDER above, never through this. Atomic,
+        so N processes sharing this one store aggregate onto the same row (see
+        :mod:`messagefoundry.store.gcm_bound`)."""
         async with _writer_guard(self._db, self._lock):
             return await self._add_cipher_invocations_locked(key_id, count)
 
@@ -20806,7 +20808,7 @@ class MessageStore:
         The rotation / at-rest-migration bursts hold the write lock across their whole batch loop and
         must still charge the bound per batch (otherwise a kill mid-burst permanently under-counts every
         value already re-encrypted). ``self._lock`` is a plain non-reentrant ``asyncio.Lock``, so they
-        charge through this variant; every other caller goes through the public method.
+        charge through this variant, as does every gcm_bound pass (the LOCK ORDER above).
 
         The row is keyed on :func:`cipher_meta_key`. A row written before scheme tags, keyed on the
         bare ``key_id``, is folded into it here, so its count carries over (BACKLOG #3421)."""
@@ -21003,7 +21005,9 @@ class MessageStore:
         """Reserve ``count`` encrypts ahead in the persisted bound before a burst spends them (ASVS
         11.3.4), in the store's LOCK ORDER: the writer lock, then the pass lock. A reservation on
         SQLite commits the one writer connection, so it runs in a writer transaction of its own,
-        before the burst's own write. It skips both locks when the reserve already covers the burst."""
+        before the burst's own write. It skips both locks when the reserve already covers the burst.
+        As in :meth:`checkpoint_cipher_invocations`, a failed add's rollback that outruns its timeout
+        leaves the transaction open, and the guard then raises :class:`UncommittedWriteError`."""
         if reserve_ahead_is_idle(self._cipher, count):
             return
         async with _writer_guard(self._db, self._lock):

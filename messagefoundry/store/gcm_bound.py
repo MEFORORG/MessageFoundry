@@ -185,13 +185,16 @@ def idle_checkpoint_total(cipher: Cipher | None, *, settle: bool = False) -> int
 def reserve_ahead_is_idle(cipher: Cipher | None, count: int) -> bool:
     """True when :func:`reserve_invocations_ahead` for ``count`` would add nothing.
 
-    The lock-free twin of :func:`idle_checkpoint_total` for a reservation, with the same test the
-    reservation makes under its lock, so a backend can skip its locks when the reserve already
-    covers the burst."""
+    The lock-free twin of :func:`idle_checkpoint_total` for a reservation, so a backend can skip its
+    locks when the reserve already covers the burst. Like it, only a hydrated cipher qualifies. A
+    pass still running on this loop is never skipped past, since it may be about to change the
+    reserve, a settlement's refund above all; the burst waits for it instead."""
     bound = bounded_cipher(cipher)
     if bound is None or count <= 0:
         return True
-    return bound.invocation_bound_enabled and not bound.invocation_reserve_shortfall(ahead=count)
+    if not bound.invocation_bound_hydrated or _pass_lock(bound).locked():
+        return False
+    return not bound.invocation_reserve_shortfall(ahead=count)
 
 
 async def _add_then_grant(

@@ -5,13 +5,13 @@ bound's pass lock takes the writer lock first (the LOCK ORDER comment in ``store
 
 ``put_attachment`` used to hand ``reserve_invocations_ahead`` the public
 ``add_cipher_invocations``: the pass lock first, then the writer lock inside the add. A checkpoint
-takes them the other way round. With a third writer holding the writer lock while both queue, the
-checkpoint gets the writer lock first and waits on the pass lock the attachment put holds, and the
-put waits on the writer lock: both wedge for good, and every later writer on the store queues
-behind them.
+takes them the other way round. When the checkpoint holds the writer lock and waits on the pass
+lock the put holds, and the put waits on the writer lock, both wedge for good, and every later
+writer on the store queues behind them. No third writer is needed for that; the test uses one only
+to order the two deterministically.
 
-The test bounds its wait, so a deadlock fails it rather than hanging the run, and then cancels
-every task it left, so the store can still close.
+The test bounds its wait, so a deadlock fails it rather than hanging the run, and then cancels the
+tasks it started, the add task a wedged pass spawned included, so the store can still close.
 """
 
 from __future__ import annotations
@@ -55,29 +55,23 @@ def _writer_waiters(store: MessageStore) -> int:
     return len(getattr(store._lock, "_waiters", None) or ())
 
 
-async def _until(predicate: Callable[[], bool], what: str) -> None:
+async def _until(predicate: Callable[[], bool], what: str, *watched: asyncio.Task[object]) -> None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _WAIT
     while not predicate():
+        for task in watched:
+            if task.done():
+                task.result()  # a task that failed early raises its own error here
         if loop.time() > deadline:
             pytest.fail(f"timed out waiting until {what}")
         await asyncio.sleep(0.01)
-
-
-async def _cancel_the_rest() -> None:
-    """Cancel every task but this one, the add task a wedged pass spawned included, and wait."""
-    me = asyncio.current_task()
-    rest = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
-    for task in rest:
-        task.cancel()
-    if rest:
-        await asyncio.wait(rest, timeout=_WAIT)
 
 
 async def test_an_attachment_put_and_a_checkpoint_never_deadlock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store, cipher = await _open(tmp_path, monkeypatch)
+    before = asyncio.all_tasks()
     try:
         _spend_reserve(cipher)
         # A third writer holds the writer lock, so both paths queue behind it: the checkpoint ahead.
@@ -85,31 +79,39 @@ async def test_an_attachment_put_and_a_checkpoint_never_deadlock(
         released = False
         try:
             ahead = asyncio.create_task(store.checkpoint_cipher_invocations())
-            await _until(lambda: _writer_waiters(store) >= 1, "the checkpoint queues on the writer")
-            put = asyncio.create_task(store.put_attachment(["synthetic chunk"], "text/plain"))
+            await _until(lambda: _writer_waiters(store) >= 1, "the checkpoint queues", ahead)
+            # Five chunks: more than the refilled reserve covers, so the put still has to add after
+            # the checkpoint's refill, and its own add runs under the writer lock too.
+            put = asyncio.create_task(store.put_attachment(["synthetic chunk"] * 5, "text/plain"))
             # The put hashes and probes off the loop, then reserves: either way it ends up queued on
             # the writer lock, behind the checkpoint (directly, or through the add of its pass).
-            await _until(lambda: _writer_waiters(store) >= 2, "the put queues on the writer")
+            await _until(lambda: _writer_waiters(store) >= 2, "the put queues", ahead, put)
             store._lock.release()
             released = True
-            done, pending = await asyncio.wait({ahead, put}, timeout=_WAIT)
+            _, pending = await asyncio.wait({ahead, put}, timeout=_WAIT)
             if pending:
-                await _cancel_the_rest()
                 pytest.fail(
                     "a checkpoint and put_attachment deadlocked on the writer and pass locks"
                 )
-            for task in done:
-                task.result()
+            ahead.result()
+            put.result()
         finally:
             if not released:
                 store._lock.release()
+            # Only what this test started: the suite shares one event loop across tests.
+            mine = [t for t in asyncio.all_tasks() - before if not t.done()]
+            for task in mine:
+                task.cancel()
+            if mine:
+                await asyncio.wait(mine, timeout=_WAIT)
     finally:
         await store.close()
 
 
 def test_no_sqlite_path_hands_a_pass_the_lock_taking_add() -> None:
-    """The LOCK ORDER rule, pinned at its source: a gcm_bound pass on SQLite never gets the public
-    ``add_cipher_invocations``, which takes the writer lock under the pass lock."""
+    """The LOCK ORDER rule, pinned at its source: nothing in the SQLite store reaches the public
+    ``add_cipher_invocations``, which takes the writer lock, so no gcm_bound pass can be handed it,
+    by name, alias or closure. Its outside callers, such as the DR backup codec, run in no pass."""
     src = inspect.getsource(MessageStore)
-    assert "self.add_cipher_invocations," not in src
-    assert "self.add_cipher_invocations)" not in src
+    assert "_add_cipher_invocations_unwinding" in src, "the source read is blind"
+    assert "self.add_cipher_invocations" not in src
