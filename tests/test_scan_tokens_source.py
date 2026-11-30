@@ -1288,7 +1288,7 @@ def test_an_estate_shaped_file_NAME_is_flagged_by_the_path_alone(
 
     The binary case is the sharp one, and it is why the check sits before the read: a DICOM or PDF
     sample named with a site code is exactly as much of a leak as the .py beside it, and the content
-    scanner drops binaries unread.
+    scanner's readings of a binary see only its uncompressed text.
     """
     mod = _load(None, monkeypatch)
     assert mod.TOKENS_PRESENT is False, "precondition: structural-only"

@@ -22,6 +22,7 @@ import errno
 import gc
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -183,13 +184,15 @@ def test_scan_file_site_code_skips_noisy_file_types(sf, tmp_path: Path) -> None:
         assert sf.scan_file(p) == [], name
 
 
-def test_scan_file_skips_binary(sf, tmp_path: Path) -> None:
-    # NUL in the head => treated as binary, not scanned. The ACME token (which the fixture WOULD flag as
-    # text) and the address are ignored. The address is a TEST-NET (allowed) literal, so this source line
-    # is clean even under the real scanner.
+def test_scan_file_reads_binary(sf, tmp_path: Path) -> None:
+    # NUL in the head used to mean binary, not scanned, so the ACME token passed (BACKLOG #5583). Binary
+    # bytes are now read as text too. The address is a TEST-NET (allowed) literal, so this source line
+    # is clean even under the real scanner, and the clean blob is the control.
     p = tmp_path / "blob.bin"
-    p.write_bytes(b"\x00\x01\x02 ACME 203.0.113.9")
+    p.write_bytes(b"\x00\x01\x02 plain 203.0.113.9")
     assert sf.scan_file(p) == []
+    p.write_bytes(b"\x00\x01\x02 ACME 203.0.113.9")
+    assert any("customer name (ACME)" in h for h in sf.scan_file(p))
 
 
 def test_scan_file_clean_text_has_no_hits(sf, tmp_path: Path) -> None:
@@ -217,15 +220,15 @@ def test_a_file_under_docs_security_is_flagged_by_its_path_alone(sf, tmp_path: P
 
 
 def test_the_path_detector_fires_on_a_binary_file_too(sf, tmp_path: Path) -> None:
-    """The interaction with ``test_scan_file_skips_binary``, which is why the check runs BEFORE the read.
+    """Why the check runs BEFORE the read.
 
-    A PDF or a diagram under docs/security/ is exactly as much of a leak as the markdown beside it, and
-    the content scanner drops binaries unread. Ordering the location rule after that read would have
-    made every non-text file in the corpus invisible -- the widest possible hole in a leak gate.
+    A PDF or a diagram under docs/security/ is exactly as much of a leak as the markdown beside it,
+    and the content scanner dropped binaries unread. Ordering the location rule after that read would
+    have made every non-text file in the corpus invisible -- the widest possible hole in a leak gate.
     """
     p = tmp_path / "diagram.pdf"
     p.write_bytes(b"\x00\x01\x02 not text at all")
-    assert sf.scan_file(p) == []  # binary in an ordinary location is still skipped
+    assert sf.scan_file(p) == []  # binary with no token in an ordinary location is clean
     assert len(sf.scan_file(p, "docs/security/diagram.pdf")) == 1
 
 
@@ -429,7 +432,8 @@ def test_the_run_reports_how_many_files_it_examined(
     err = capsys.readouterr().err
     assert (
         "scan_forbidden: examined 1 file(s) across 1 named path(s); 0 more were binary, not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned."
+        " files, unreadable or under a forbidden path, so none counts as scanned; a binary file's text"
+        " was still searched."
     ) in err.splitlines(), err
 
 
@@ -2674,7 +2678,8 @@ def test_an_unlistable_directory_fails_the_walk_as_an_instrument(
     # The summary counts the directory it could not list, rather than saying none was unreadable.
     assert (
         "scan_forbidden: examined 1 file(s) across 1 named path(s); 1 more were binary, not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned."
+        " files, unreadable or under a forbidden path, so none counts as scanned; a binary file's text"
+        " was still searched."
     ) in err.splitlines(), err
 
 
@@ -2688,7 +2693,8 @@ def test_a_missing_path_root_is_not_counted_as_a_file_set_aside(
     assert "nope/:0: does not exist, so its files were not scanned (fail closed)" in err, err
     assert (
         "scan_forbidden: examined 0 file(s) across 1 named path(s); 0 more were binary, not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned."
+        " files, unreadable or under a forbidden path, so none counts as scanned; a binary file's text"
+        " was still searched."
     ) in err.splitlines(), err
 
 
@@ -2734,21 +2740,6 @@ def test_an_unreadable_file_is_a_hit_not_a_clean_file(
     hits = sf.scan_file(p, "locked.md")
     assert hits and "unreadable" in hits[0] and "not scanned" in hits[0], hits
     assert str(tmp_path) not in hits[0], "the hit must not echo the absolute path"
-
-
-def test_a_binary_file_does_not_count_as_scanned(
-    sf_main, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """BACKLOG #5583. A run whose files were all binary examined nothing, and must say so."""
-    root = tmp_path / "bin"
-    root.mkdir()
-    (root / "blob.bin").write_bytes(b"\x00\x01\x02 ACME 203.0.113.9")
-    assert sf_main.main(["--path", str(root)]) == 2
-    capsys.readouterr()
-    (root / "ok.md").write_text("fine\n", encoding="utf-8")
-    assert sf_main.main(["--path", str(root)]) == 0
-    err = capsys.readouterr().err
-    assert "examined 1 file(s)" in err and "1 more were binary" in err, err
 
 
 @pytest.mark.parametrize(
@@ -3499,7 +3490,9 @@ def test_two_readings_with_different_values_on_one_line_stay_two(
     p = tmp_path / "two.txt"
     p.write_text("x\n", encoding="utf-8")
     first = ".".join(("8", "8", "8", "8"))
-    monkeypatch.setattr(sf, "_read_text", lambda _path: [f"x\n{first}\n", f"x\n{second}\n"])
+    monkeypatch.setattr(
+        sf, "_read_text", lambda _path: ([f"x\n{first}\n", f"x\n{second}\n"], False, False, None)
+    )
     assert sf.scan_file(p, "two.txt") == ["two.txt:2: routable IP address"] * count
 
 
@@ -3697,11 +3690,13 @@ def test_a_repository_config_fsmonitor_command_is_not_run(
     assert not marker.exists()
 
 
-def test_the_walk_prunes_skip_dirs_by_name_when_git_is_not_on_path(
+def test_the_walk_fails_the_run_when_git_is_not_on_path(
     sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Where git cannot say what is tracked inside a work tree, the walk skips build and environment
-    directories by name, as it did before it asked git, rather than reading every one of them."""
+    directories by name, as it did before it asked git, rather than reading every one of them, and
+    the run fails as unreadable rather than passing the tracked files it skipped (BACKLOG #5585
+    step 4)."""
     root = _git_tree(
         tmp_path / "tree", {"ok.md": "fine\n"}, {"node_modules/leak.md": "contact ACME\n"}
     )
@@ -3714,8 +3709,10 @@ def test_the_walk_prunes_skip_dirs_by_name_when_git_is_not_on_path(
         pass
     else:
         pytest.skip("git is still found with an empty PATH here")
-    assert sf_main.main(["--path", str(root)]) == 0
-    assert "by name" in capsys.readouterr().err
+    assert sf_main.main(["--path", str(root)]) == 2
+    err = capsys.readouterr().err
+    assert "git could not list the tracked files (FileNotFoundError)" in err, err
+    assert "leak.md" not in err, "node_modules is still pruned by name, not read whole"
 
 
 def test_the_tracked_scan_lists_the_index_a_hook_names(
@@ -3796,3 +3793,748 @@ def test_a_walked_directory_replaced_by_a_file_is_passed_over(
 
     monkeypatch.setattr(os, "scandir", refuse)
     assert sf_main.main(["--path", str(root)]) == 0
+
+
+def _nul_files(word: str) -> dict[str, bytes]:
+    cjk, wide = "\u4e2d\u6587", "x\n".encode("utf-16-le") * 1100
+    return {
+        "utf8-with-a-nul": f"header\x00\ncontact {word} here\n".encode(),
+        "bomless-utf16-mostly-cjk": (cjk * 40 + f" {word} " + cjk * 40).encode("utf-16-le"),
+        "bomless-utf16-be-mostly-cjk": (cjk * 40 + f" {word} " + cjk * 40).encode("utf-16-be"),
+        "utf16-tail-past-the-head": b"x" * 5000 + f"\ncontact {word}\n".encode("utf-16-le"),
+        "binary-around-text": f"\x00\x01\x02 {word} 203.0.113.9".encode(),
+        "utf16-head-then-utf8-tail": wide + f"\ncontact {word}\n".encode(),
+        "utf16-bom-head-then-utf8-tail": codecs.BOM_UTF16_LE
+        + wide
+        + f"\ncontact {word}\n".encode(),
+        "utf16-head-then-shifted-utf16-tail": (
+            wide + b"\x01" + f"contact {word}\n".encode("utf-16-le")
+        ),
+        "bomless-utf32": f"contact {word} here\n".encode("utf-32-le") * 5,
+    }
+
+
+#: Files the head test used to call binary, each holding the synthetic token: UTF-8 text with a NUL
+#: in its head, UTF-16 text without a mark whose characters are mostly above U+00FF (so the shape
+#: test does not take it as wide text), a UTF-16 tail past a UTF-8 head and the reverse, a shifted
+#: UTF-16 tail, BOM-less UTF-32, and a blob of binary bytes around ASCII text (BACKLOG #5583).
+_NUL_FILES = _nul_files("ACME")
+
+
+@pytest.mark.parametrize("name", sorted(_NUL_FILES))
+def test_a_file_with_a_nul_is_still_scanned_for_tokens(sf, tmp_path: Path, name: str) -> None:
+    """BACKLOG #5583. A NUL in the head that was not UTF-16-shaped meant binary, and its content was
+    never read, so a token in it passed the gate; a NUL past the head left a UTF-16 tail unread."""
+    p = tmp_path / f"{name}.dat"
+    p.write_bytes(_NUL_FILES[name])
+    hits = sf.scan_file(p)
+    assert any("customer name (ACME)" in h for h in hits), hits
+
+
+@pytest.mark.parametrize("word", ["XACME", "ACMEX", "plain"])
+@pytest.mark.parametrize("name", sorted(_NUL_FILES))
+def test_a_file_with_a_nul_and_no_token_stays_clean(
+    sf, tmp_path: Path, name: str, word: str
+) -> None:
+    """The negative control for the readings above: a near miss on either side of the token, or no
+    token, in the same shapes reads clean, so no reading moves a word boundary."""
+    p = tmp_path / f"{name}.dat"
+    p.write_bytes(_nul_files(word)[name])
+    assert sf.scan_file(p) == []
+
+
+def test_an_allowlisted_line_in_utf16_text_stays_allowed(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A byte reading keeps whole lines, so a vetted line with a non-ASCII letter is still one line."""
+    line = "vetted contact ACME \u00e9 sample"
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    for name, data in {
+        "allow16.txt": codecs.BOM_UTF16_LE + f"{line}\n".encode("utf-16-le"),
+        "allow8.txt": b"x" * 5000 + f"\x00\n{line}\n".encode(),
+    }.items():
+        p = tmp_path / name
+        p.write_bytes(data)
+        assert sf.scan_file(p) == [], name
+
+
+def test_a_path_run_over_a_binary_file_with_a_token_fails(
+    sf_main, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BACKLOG #5583. A binary holding a token is a content hit, exit 1, where it used to be set aside
+    unread and the run refused only as having scanned nothing. A binary still does not count as
+    scanned, since no reading sees inside a compressed one."""
+    root = tmp_path / "bin"
+    root.mkdir()
+    (root / "blob.bin").write_bytes(_NUL_FILES["binary-around-text"])
+    assert sf_main.main(["--path", str(root)]) == 1
+    err = capsys.readouterr().err
+    assert "blob.bin:0: customer name (ACME)" in err, err
+    assert "examined 0 file(s)" in err and "1 more were binary" in err, err
+    # The control: binary bytes with no token still read as zero files scanned, and refuse.
+    (root / "blob.bin").write_bytes(b"\x00\x01\x02\xff\xfe\x00 plain bytes")
+    assert sf_main.main(["--path", str(root)]) == 2
+    capsys.readouterr()
+    (root / "ok.md").write_text("fine\n", encoding="utf-8")
+    assert sf_main.main(["--path", str(root)]) == 0
+    err = capsys.readouterr().err
+    assert "examined 1 file(s)" in err and "1 more were binary" in err, err
+
+
+def test_a_binary_hit_carries_no_context_and_a_byte_reading_no_phantom_line(
+    sf, tmp_path: Path
+) -> None:
+    """BACKLOG #5583. A local message store is binary, and --show-context must not echo its lines.
+    A finding a text reading made is not reported again from a byte reading's line numbers."""
+    p = tmp_path / "store.db"
+    p.write_bytes(b"SQLite format 3\x00\x01MSH|^~\\&|contact ACME|x\n")
+    hits = sf.scan_file(p, show_context=True)
+    assert hits and all("MSH" not in h and "contact" not in h for h in hits), hits
+    one_line = tmp_path / "cjk.txt"
+    one_line.write_bytes(("\u4e0a" * 60 + " ACME " + "\u4e2d" * 60).encode("utf-16-le"))
+    # Its one line holds the token in no text reading, so the byte reading's hit names no line.
+    assert sf.scan_file(one_line) == [f"{one_line.as_posix()}:0: customer name (ACME)"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError(errno.ENOENT, "git not found"),
+        subprocess.CalledProcessError(128, ["git", "ls-files"]),
+    ],
+    ids=["git-not-on-path", "git-fails"],
+)
+def test_a_walk_inside_a_work_tree_git_cannot_list_fails_the_run(
+    sf_main,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: Exception,
+) -> None:
+    """BACKLOG #5585 step 4. Where git could not list the tracked files inside a work tree, the walk
+    pruned build and environment directories by name, tracked files included, and the run exited 0
+    with only a stderr line, so a tracked file under ``build/`` went unscanned and the gate passed.
+    The run now fails as an instrument that could not see, naming the cause and the remedy."""
+    root = _git_tree(tmp_path / "tree", {"ok.md": "fine\n", "build/note.md": "fine\n"}, {})
+
+    def refuse(*_args: object, **_kwargs: object) -> list[str]:
+        raise failure
+
+    monkeypatch.setattr(sf_main, "_ls_files", refuse)
+    assert sf_main.main(["--path", str(root)]) == 2
+    err = capsys.readouterr().err
+    assert f"{root.as_posix()}/:0: git could not list the tracked files" in err.replace("\\", "/")
+    assert type(failure).__name__ in err, err
+    assert "put git on PATH" in err, err
+    # A content hit outranks the instrument failure, as an unreadable file's does.
+    (root / "leak.md").write_text("contact ACME\n", encoding="utf-8")
+    assert sf_main.main(["--path", str(root)]) == 1
+    # The control: a root with no build or environment directory was read whole, so it passes.
+    (root / "leak.md").unlink()
+    (root / "build" / "note.md").unlink()
+    (root / "build").rmdir()
+    capsys.readouterr()
+    assert sf_main.main(["--path", str(root)]) == 0
+    assert "git could not list" not in capsys.readouterr().err
+
+
+def _line_counter(sf, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """How many lines each ``_line_hits`` call was handed, so a test can see how much was searched."""
+    calls: list[int] = []
+    real = sf._line_hits
+
+    def counted(text: str, *args: Any, **kwargs: Any) -> Any:
+        calls.append(len(text.splitlines()))
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(sf, "_line_hits", counted)
+    return calls
+
+
+def test_a_large_binary_is_searched_through_a_prefilter_not_line_by_line(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5583. Every byte reading of a NUL file was split into lines and each line run past
+    every detector, so a 30 MB random binary took minutes. Only the runs a detector can match in
+    now reach the line-by-line pass. The token still in it is the control that it was searched."""
+    rng = random.Random(5583)
+    blob = bytearray(rng.randbytes(1 << 20))
+    blob[500_000:500_012] = b"\x00 ACME here "
+    p = tmp_path / "noise.bin"
+    p.write_bytes(bytes(blob))
+    calls = _line_counter(sf, monkeypatch)
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+    assert sum(calls) < 200, sum(calls)
+
+
+def test_a_token_across_a_chunk_boundary_is_still_found(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A byte reading decodes a chunk at a time, so a run open at a chunk's end is carried into the
+    next one rather than cut, in every reading, and a run past the carry limit is searched as it
+    stands with an overlap kept."""
+    monkeypatch.setattr(sf, "_CHUNK_BYTES", 64)
+    for name, data in {
+        "utf8.bin": b"\x00\x01" + b"x " * 30 + b"contact ACME here\n",
+        # The leading bytes keep the head from reading as UTF-16 text, so only a byte reading,
+        # shifted, sees the odd-aligned text.
+        "utf16.bin": b"\x00\x01\x02"
+        + b"\xfe\xfd" * 30
+        + ("y " * 20 + "contact ACME here").encode("utf-16-le"),
+        "utf32.bin": b"\x00\x01\x02\x03" + ("contact ACME here " * 3).encode("utf-32-le"),
+    }.items():
+        p = tmp_path / name
+        p.write_bytes(data)
+        assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"], name
+    monkeypatch.setattr(sf, "_RUN_CARRY_MAX", 40)
+    monkeypatch.setattr(sf, "_RUN_OVERLAP", 20)
+    p = tmp_path / "long.bin"
+    p.write_bytes(b"\x00\x01" + b"z" * 150 + b" ACME " + b"z" * 150)
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+
+
+def test_a_nul_file_over_the_bound_is_refused_with_its_cause_and_remedy(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BACKLOG #5583. A file with a NUL past the bound is not searched, and fails the run as an
+    instrument that could not see, never as a pass. A file under it is still searched."""
+    root = tmp_path / "big"
+    root.mkdir()
+    (root / "blob.bin").write_bytes(b"\x00\x01" + b"plain " * 40)
+    (root / "wide.txt").write_bytes(codecs.BOM_UTF16_LE + ("plain\n" * 40).encode("utf-16-le"))
+    (root / "ok.md").write_text("fine\n", encoding="utf-8")
+    monkeypatch.setattr(sf_main, "_BYTE_READING_LIMIT", 100)
+    assert sf_main.main(["--path", str(root)]) == 2
+    err = capsys.readouterr().err
+    for name in ("blob.bin", "wide.txt"):
+        assert f"{name}:0: too large to search (" in err, err
+    assert "keep a file that size out of the paths scanned" in err, err
+    monkeypatch.setattr(sf_main, "_BYTE_READING_LIMIT", 1 << 20)
+    assert sf_main.main(["--path", str(root)]) == 0
+
+
+def test_a_memory_error_while_searching_is_an_instrument_failure(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A MemoryError from a pass over a file's text, not only from its read, is reported as an
+    unread file, exit 2, rather than a traceback whose exit 1 reads as a content hit."""
+    p = tmp_path / "big.txt"
+    p.write_text("fine\n", encoding="utf-8")
+
+    def exhausted(*_args: object, **_kwargs: object) -> list[tuple[int, str, str]]:
+        raise MemoryError
+
+    monkeypatch.setattr(sf, "_line_hits", exhausted)
+    hits, state = sf._scan_file(p, "big.txt")
+    assert state == "unreadable"
+    assert hits == [
+        "big.txt:0: unreadable (too large to read), so its content was not scanned (fail closed)"
+    ]
+
+
+def _utf16_allowlisted(line: str) -> dict[str, bytes]:
+    return {
+        "le-above-latin1": codecs.BOM_UTF16_LE
+        + f"head\n{line} {chr(0x20AC)}\n".encode("utf-16-le"),
+        "le-no-final-newline": codecs.BOM_UTF16_LE + f"head\n{line}".encode("utf-16-le"),
+        "be-final-lf": codecs.BOM_UTF16_BE + f"head\n{line}\n".encode("utf-16-be"),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_utf16_allowlisted("x")))
+def test_an_allowlisted_line_in_real_utf16_text_is_not_reported_from_a_byte_reading(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """BACKLOG #5583. A byte reading of real UTF-16 text, in the other byte order shifted, rebuilds
+    its lines only in part: a character above U+00FF, a last line with no newline, or a big-endian
+    last LF each change the line, so the vetted line came back as a line-0 hit no allowlist entry
+    could reach. What a text reading found on an allowlisted line is not reported again."""
+    line = "vetted contact ACME sample"
+    data = _utf16_allowlisted(line)[case]
+    p = tmp_path / f"{case}.txt"
+    p.write_bytes(data)
+    # The control: unvetted, the line is a hit at its own line number, not at line 0.
+    assert sf.scan_file(p) == [f"{p.as_posix()}:2: customer name (ACME)"]
+    full = f"{line} {chr(0x20AC)}" if case == "le-above-latin1" else line
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(full))])
+    assert sf.scan_file(p) == []
+
+
+@pytest.mark.parametrize("nul_at", ["head", "tail"])
+def test_an_allowlisted_first_line_behind_a_utf8_mark_is_excused_only_in_text(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nul_at: str
+) -> None:
+    """BACKLOG #5583. With a NUL past the head, the text reading kept U+FEFF on line 1 while the
+    byte reading dropped it, so a vetted first line was a hit from one of them; it is now excused. A
+    NUL in the head makes the file binary, which has no text reading, so its token is still a hit
+    whatever the allowlist holds."""
+    line = "vetted contact ACME sample"
+    body = f"{line}\n".encode() + (b"x\x00\n" if nul_at == "head" else b"x\n" * 3000 + b"\x00\n")
+    p = tmp_path / "marked.txt"
+    p.write_bytes(codecs.BOM_UTF8 + body)
+    assert sf.scan_file(p)
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    expected = [f"{p.as_posix()}:0: customer name (ACME)"] if nul_at == "head" else []
+    assert sf.scan_file(p) == expected
+
+
+def _pe_with_a_version() -> bytes:
+    """A PE-shaped blob holding a version resource the way a DLL does: UTF-16LE, four parts."""
+    version = ".".join(("1", "0", "0", "0"))
+    return (
+        b"MZ\x90\x00\x03\x00\x00\x00"
+        + b"\x00" * 64
+        + "FileVersion".encode("utf-16-le")
+        + b"\x00\x00"
+        + version.encode("utf-16-le")
+        + b"\x00" * 16
+    )
+
+
+def test_the_scanner_source_carries_no_literal_byte_order_mark() -> None:
+    """A literal U+FEFF in the source is invisible in review and mangled in transit; the module
+    builds the one it needs with ``chr``."""
+    assert b"\xef\xbb\xbf" not in _SCANNER_PATH.read_bytes()
+
+
+def test_a_root_that_cannot_be_resolved_is_not_blamed_on_git(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The walk's git-failure hit used to catch an OSError from resolving the root too, and named
+    git as the cause, and main named a failure to resolve it before git ran a failure to list the
+    tracked files. Both are now the root's own unreadable hit."""
+    root = _git_tree(tmp_path / "tree", {"ok.md": "fine\n", "build/note.md": "fine\n"}, {})
+    real = os.path.realpath
+
+    def refuse(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == str(root):
+            raise PermissionError(errno.EACCES, "denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", refuse)
+    assert sf_main.main(["--path", str(root)]) == 2
+    err = capsys.readouterr().err
+    assert "unreadable (EACCES), so its files were not scanned (fail closed)" in err, err
+    assert "git could not list" not in err and "cannot list the tracked files" not in err, err
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"^ACME",
+        r"ACME$",
+        r"(?<!\S)ACME(?!\S)",
+        r"(?<![^ ])ACME",
+        r"\AACME",
+        r"ACME\Z",
+        r"(?-m:^)ACME",
+        r"ACME\s*+$",
+        r"(?>ACME\s*)$",
+    ],
+)
+def test_the_prefilter_keeps_every_run_a_detector_matches_in(
+    sf, monkeypatch: pytest.MonkeyPatch, pattern: str
+) -> None:
+    """A probe that searches runs joined by line breaks must keep every run the detector matches in
+    alone, so its edges are where the line's are; a pattern whose edges differ there is searched a
+    run at a time (``_edge_safe``)."""
+    monkeypatch.setattr(sf, "FORBIDDEN", [(re.compile(pattern), "customer name (ACME)")])
+    runs = ["ACME", "x ACME", "ACME y", "zz ACME zz", "plain words", "ACMEX", " ACME"]
+    runs += ["a much longer leading run ACME", "short run"]
+    expected = {r for r in runs if re.search(pattern, r)}
+    width, probes = sf._probes()
+    assert probes is not None and width >= 1
+    assert expected <= set(sf._probed(runs, probes)), pattern
+    # Only the two whose edges are the same joined are searched joined.
+    mine = next(p for p in probes if p.pattern.pattern == pattern)
+    assert mine.joined == (pattern in (r"^ACME", r"ACME$")), pattern
+
+
+def test_every_detector_the_line_pass_runs_is_probed(sf) -> None:
+    """The prefilter keeps only the runs a probe matches in, so a detector ``_line_hits`` runs that
+    ``_probes`` does not list would never be looked for in a byte reading. The two patterns that
+    only narrow a hit or reshape a line are not detectors, and ``_IPV4`` is not run on a byte
+    reading at all (BACKLOG #5583), so it is not probed either."""
+    used = set(re.findall(r"\b(?:FORBIDDEN|_[A-Z][A-Z0-9_]+)\b", inspect.getsource(sf._line_hits)))
+    probed = inspect.getsource(sf._probes)
+    checked = []
+    for name in sorted(used - {"_ALLOWED_IP", "_IDENT_SEP", "_IPV4"}):
+        value = getattr(sf, name, None)
+        patterns = value if isinstance(value, (list, tuple)) else [value]
+        if any(isinstance(p, (re.Pattern, tuple)) for p in patterns):
+            checked.append(name)
+            assert re.search(rf"\b{name}\b", probed), name
+    assert "_IPV4" in used and "FORBIDDEN" in checked, checked
+    probes = sf._probes()[1]
+    assert probes is not None
+    assert sf._IPV4.pattern not in {p.pattern.pattern for p in probes}
+    # The exemption above holds only while a byte reading runs no IP detector at all.
+    line = f"host {_routable_ip()}"
+    assert sf._line_hits(line, "x.bin", Path("x.bin"), False)
+    assert sf._line_hits(line, "x.bin", Path("x.bin"), False, byte_reading=True) == []
+
+
+def test_a_utf32_run_that_starts_in_a_skipped_chunk_is_still_whole(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A UTF-32 chunk too short of a run to decode is skipped, but its tail is kept, so a run that
+    starts in its last units and ends in the next chunk is read whole."""
+    monkeypatch.setattr(sf, "_CHUNK_BYTES", 64)
+    assert sf._probes()[0] >= 3, "the tail below must be shorter than a run"
+    filler = b"\xff\xff\xff\xff"
+    head = b"\x00\x01\x02\x03" + filler * 13 + " A".encode("utf-32-le")
+    assert len(head) == 64
+    p = tmp_path / "split32.bin"
+    p.write_bytes(head + "CME ".encode("utf-32-le") + filler * 12)
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+
+
+def test_an_allowlisted_line_does_not_excuse_its_token_elsewhere_in_the_bytes(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An allowlisted line excuses a byte reading's finding only in a run that is part of that line,
+    so a UTF-16 tail behind a UTF-8 head that names the same token is still a hit."""
+    line = "vetted contact ACME sample"
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    p = tmp_path / "mixed.txt"
+    p.write_bytes(
+        f"{line}\n".encode() + b"x" * 5000 + b"\x00\n" + "leaked ACME here\n".encode("utf-16-le")
+    )
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+    # The control: without the tail the vetted line is all there is, and the file is clean.
+    p.write_bytes(f"{line}\n".encode() + b"x" * 5000 + b"\x00\n")
+    assert sf.scan_file(p) == []
+
+
+def test_a_long_run_at_a_chunk_end_is_found_in_one_pass(sf, tmp_path: Path) -> None:
+    """The run still open at a chunk's end was found with a search that restarted at every
+    character of it, so a long line just before the chunk end cost its length squared."""
+    p = tmp_path / "long-line.dat"
+    p.write_bytes(
+        b"\x00\n" + b"y" * (sf._CHUNK_BYTES - 60_010) + b"\n" + b"z" * 59_990 + b" ACME \nend\n"
+    )
+    started = time.perf_counter()
+    # The positive control: the token at the long run's end is still found.
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+    assert time.perf_counter() - started < 30
+
+
+def test_a_dash_a_detector_binds_with_is_kept_in_a_wide_reading(sf, tmp_path: Path) -> None:
+    """A wide reading's runs end at a character it does not keep, and an em dash is one the record
+    detector binds an identifier to its verdict with, so it is kept and the pair stays one run."""
+    pair = ".".join(("1", "2", "3")) + f" {chr(0x2014)} " + "pass"
+    p = tmp_path / "record.dat"
+    p.write_bytes(b"x" * 5000 + b"\x00\n" + f"{pair}\n".encode("utf-16-le"))
+    assert sf.scan_file(p) == [
+        f"{p.as_posix()}:0: security-record content (requirement id beside a verdict)"
+    ]
+
+
+def test_every_character_a_structural_detector_names_is_kept_by_a_wide_reading(sf) -> None:
+    """A character a detector needs that a wide reading drops splits what the detector would have
+    matched into two runs, so no detector can see it in UTF-16 or UTF-32 bytes."""
+    keep = re.compile(f"[{sf._WIDE_RUN}]")
+    named: list[int] = []
+
+    def walk(seq: Any) -> None:
+        for op, arg in seq:
+            if op == sf._sre_constants.LITERAL:
+                named.append(arg)
+            elif op == sf._sre_constants.IN:
+                for item, value in arg:
+                    if item == sf._sre_constants.LITERAL:
+                        named.append(value)
+            for child in sf._children(op, arg) or ():
+                walk(child)
+
+    for pat in (sf._IPV4, sf._HOME_PATH, sf._ARTIFACT_URL, sf._ESTATE_ID_SHAPE, *sf._RECORD_PAIR):
+        walk(sf._sre_parser.parse(pat.pattern, pat.flags))
+    for slug in sf._WORKTREE_SLUG_DETECTORS:
+        walk(sf._sre_parser.parse(slug.pattern, slug.flags))
+    assert 0x2014 in named, "the positive control: the record detector names an em dash"
+    assert [hex(c) for c in named if c > 0x7E and not keep.match(chr(c))] == []
+
+
+def test_a_utf8_mark_does_not_stop_an_allowlisted_first_line_without_a_nul(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mark is dropped whether or not a NUL is elsewhere in the file, so one entry excuses the
+    first line in both, rather than only in the file that happens to hold a NUL."""
+    line = "vetted contact ACME sample"
+    p = tmp_path / "marked.txt"
+    p.write_bytes(codecs.BOM_UTF8 + f"{line}\nfine\n".encode())
+    assert sf.scan_file(p) == [f"{p.as_posix()}:1: customer name (ACME)"]
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    assert sf.scan_file(p) == []
+
+
+def test_the_probes_are_worked_out_once_per_set_of_detectors(
+    sf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tree of binaries asks for the probes once a file; they depend only on the detectors."""
+    first = sf._probes()
+    assert sf._probes() is first
+    monkeypatch.setattr(sf, "FORBIDDEN", [*sf.FORBIDDEN, (re.compile(r"\bZORP\b"), "x (ZORP)")])
+    assert sf._probes() is not first
+
+
+def test_a_nul_file_is_read_in_one_pass_whatever_its_readings(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The byte readings share one pass over the file, where each reading used to open and read it
+    again."""
+    p = tmp_path / "blob.bin"
+    p.write_bytes(b"\x00\x01\x02 contact ACME 203.0.113.9 " * 50_000)
+    opened: list[str] = []
+    real = Path.open
+
+    def counted(self: Path, *args: Any, **kwargs: Any) -> Any:
+        opened.append(self.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+    assert opened == ["blob.bin", "blob.bin"], opened
+
+
+def test_a_wide_run_holds_no_line_separator(sf, tmp_path: Path) -> None:
+    """U+2028 and U+2029 split a line for ``_line_hits``, so a wide run holding one would put every
+    run after it on the wrong line; the wide readings end a run there, as the UTF-8 one does."""
+    p = tmp_path / "sep.bin"
+    p.write_bytes(b"\x00\x01\x02\xfe\xfd" * 20 + f"zz{chr(0x2028)} ACME zz".encode("utf-16-le"))
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+
+
+def test_a_text_hit_outranks_a_byte_pass_that_could_not_read(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A confirmed text hit is kept when the byte pass then fails to open the file, so the run
+    exits 1 for the leak, as a content hit outranks an unreadable file everywhere else."""
+    p = tmp_path / "wide.txt"
+    p.write_bytes(codecs.BOM_UTF16_LE + "fine\nleak ACME here\n".encode("utf-16-le"))
+
+    def locked(*_args: object, **_kwargs: object) -> Iterator[tuple[object, list[str]]]:
+        raise PermissionError(errno.EACCES, "locked")
+
+    monkeypatch.setattr(sf_main, "_byte_reading_runs", locked)
+    hits, state = sf_main._scan_file(p, "wide.txt")
+    assert state == "unreadable"
+    assert hits == [
+        "wide.txt:2: customer name (ACME)",
+        "wide.txt:0: unreadable (EACCES), so its bytes were not scanned (fail closed)",
+    ]
+    assert sf_main.main(["--path", str(p)]) == 1
+    assert "wide.txt:2: customer name (ACME)" in capsys.readouterr().err
+
+
+def test_a_file_named_on_the_command_line_whose_real_path_fails_is_its_own_hit(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A file operand whose real path cannot be resolved is an unreadable file, exit 2, rather than
+    a run that names a failure to list the tracked files."""
+    p = tmp_path / "one.md"
+    p.write_text("fine\n", encoding="utf-8")
+    real = os.path.realpath
+
+    def refuse(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == str(p):
+            raise PermissionError(errno.EACCES, "denied")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", refuse)
+    assert sf_main.main(["--path", str(p)]) == 2
+    err = capsys.readouterr().err
+    assert "one.md:0: unreadable (EACCES)" in err and "cannot list the tracked files" not in err
+
+
+def test_a_version_number_in_a_binary_is_not_a_routable_ip(sf, tmp_path: Path) -> None:
+    """BACKLOG #5583, the owner's option A ruling. A DLL's four-part version resource in UTF-16LE
+    read as a routable IP address from a byte reading, at line 0, so every DLL blocked the run. A
+    byte reading now looks for no IP address. A name token beside it is the control that the file
+    was searched."""
+    dll = tmp_path / "native.dll"
+    dll.write_bytes(_pe_with_a_version())
+    assert sf.scan_file(dll) == []
+    dll.write_bytes(_pe_with_a_version() + "contact ACME".encode("utf-16-le"))
+    assert sf.scan_file(dll) == [f"{dll.as_posix()}:0: customer name (ACME)"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le"])
+def test_a_name_token_in_a_binary_fails_whatever_the_allowlist_holds(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str
+) -> None:
+    """BACKLOG #5583, the owner's option A ruling. A customer name or an estate token found in a
+    binary's bytes always fails: no allowlist entry excuses a byte reading's hit, not even one that
+    matches every line, and no entry names a whole file any more."""
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "ok.md").write_text("fine\n", encoding="utf-8")
+    blob = root / "blob.bin"
+    estate = _SYNTH_ESTATE[0]
+    monkeypatch.setattr(sf_main, "_ESTATE_FILE_RES", ((estate, re.compile(estate, re.I)),))
+    monkeypatch.setattr(sf_main, "ALLOWLIST", [re.compile(".*"), re.compile("ACME")])
+    for token in ("contact ACME here", f"see x{estate}x here"):
+        blob.write_bytes(b"\x00\x01\x02\x03" + token.encode(encoding) + b"\x00" * 8)
+        assert sf_main.main(["--path", str(root)]) == 1, token
+    # The control: the same allowlist excuses the token in a text file.
+    blob.unlink()
+    (root / "note.md").write_text("contact ACME here\n", encoding="utf-8")
+    assert sf_main.main(["--path", str(root)]) == 0
+
+
+def test_an_ip_in_a_text_file_with_a_nul_is_still_a_hit(sf, tmp_path: Path) -> None:
+    """Only a byte reading skips the IP detector: a text reading, of a text file with a NUL past its
+    head included, still looks for every pattern."""
+    ip = _routable_ip()
+    plain = tmp_path / "plain.md"
+    plain.write_text(f"host {ip}\n", encoding="utf-8")
+    assert sf.scan_file(plain) == [f"{plain.as_posix()}:1: routable IP address"]
+    nul = tmp_path / "nul.txt"
+    nul.write_bytes(f"host {ip}\n".encode() + b"x\n" * 3000 + b"\x00\n")
+    assert sf.scan_file(nul) == [f"{nul.as_posix()}:1: routable IP address"]
+    wide = tmp_path / "wide.txt"
+    wide.write_bytes(codecs.BOM_UTF16_LE + f"host {ip}\n".encode("utf-16-le"))
+    assert sf.scan_file(wide) == [f"{wide.as_posix()}:1: routable IP address"]
+
+
+@pytest.mark.parametrize("odd", ["\ufeff", "\x01", "\udcff"])
+def test_an_allowlisted_utf8_line_in_a_nul_file_is_not_reported_from_a_byte_reading(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, odd: str
+) -> None:
+    """A UTF-8 text file with a NUL past its head got a UTF-8 byte reading, whose runs end at a
+    byte-order mark, a control or an invalid byte, so the part of an allowlisted line that held one
+    came back as a line-0 hit. That reading is the text reading again, and is no longer searched."""
+    raw = "vetted contact ACME" + odd + " sample"
+    encoded = raw.encode("utf-8", errors="surrogateescape")
+    p = tmp_path / "note.txt"
+    p.write_bytes(encoded + b"\n" + b"x\n" * 3000 + b"\x00\n")
+    # The control: unvetted, the line is a hit at its own line number, not at line 0.
+    assert sf.scan_file(p) == [f"{p.as_posix()}:1: customer name (ACME)"]
+    decoded = encoded.decode("utf-8", errors="replace")
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(decoded))])
+    assert sf.scan_file(p) == []
+
+
+def test_an_allowlisted_line_in_utf16_behind_a_utf32_mark_is_not_reported_again(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A UTF-32 mark the bytes disagree with also earns a UTF-16 text reading; its byte reading is
+    that text reading again, so an allowlisted line in it is not reported at line 0."""
+    line = "vetted contact ACME sample"
+    p = tmp_path / "marked32.txt"
+    p.write_bytes(codecs.BOM_UTF32_LE + f"junk\n{line}\n".encode("utf-16-le"))
+    assert sf.scan_file(p)
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    assert sf.scan_file(p) == []
+
+
+def test_a_byte_hit_is_kept_when_the_byte_pass_then_fails(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A hit a byte reading found was dropped when the pass then raised OSError, so the run exited
+    2 for an unreadable file rather than 1 for the leak it had already seen."""
+    p = tmp_path / "blob.bin"
+    p.write_bytes(b"\x00\x01\x02 contact ACME here \x00")
+    real = sf_main._byte_reading_runs
+
+    def failing(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        yield from real(*args, **kwargs)
+        raise PermissionError(errno.EACCES, "locked")
+
+    monkeypatch.setattr(sf_main, "_byte_reading_runs", failing)
+    hits, state = sf_main._scan_file(p, "blob.bin")
+    assert state == "unreadable"
+    assert hits == [
+        "blob.bin:0: customer name (ACME)",
+        "blob.bin:0: unreadable (EACCES), so its bytes were not scanned (fail closed)",
+    ]
+    assert sf_main.main(["--path", str(p)]) == 1
+    assert "blob.bin:0: customer name (ACME)" in capsys.readouterr().err
+
+
+def test_the_bound_is_checked_on_the_handle_the_byte_readings_read(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The size was checked on one open and the bytes read from another, so a file that grew past
+    the bound between them was read whole. The bound is checked on the handle the readings read."""
+    monkeypatch.setattr(sf, "_BYTE_READING_LIMIT", 4096)
+    p = tmp_path / "grows.bin"
+    p.write_bytes(b"\x00\x01" + b"plain " * 100)
+    real = sf._read_text
+
+    def then_grow(path: Path) -> Any:
+        out = real(path)
+        with path.open("ab") as f:
+            f.write(b"plain " * 2000)
+        return out
+
+    # The control: under the bound, the same file is searched and passes.
+    assert sf._scan_file(p, "grows.bin") == ([], "unread")
+    monkeypatch.setattr(sf, "_read_text", then_grow)
+    hits, state = sf._scan_file(p, "grows.bin")
+    assert state == "unreadable"
+    assert len(hits) == 1 and hits[0].startswith("grows.bin:0: too large to search ("), hits
+
+
+def test_a_file_that_grows_while_it_is_read_is_refused_past_the_bound(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The size at open is not the last word: the bytes read from the handle are counted too, so
+    a file appended to while the byte readings read it is refused once they pass the bound."""
+    monkeypatch.setattr(sf, "_BYTE_READING_LIMIT", 4096)
+    monkeypatch.setattr(sf, "_CHUNK_BYTES", 64)
+    p = tmp_path / "grows.bin"
+    p.write_bytes(b"\x00\x01" + b"plain " * 100)
+    assert sf._scan_file(p, "grows.bin") == ([], "unread")
+    real = sf._Reading.feed
+    grown: list[bool] = []
+
+    def feed_then_grow(self: Any, chunk: bytes, last: bytes) -> Any:
+        if not grown:
+            grown.append(True)
+            with p.open("ab") as f:
+                f.write(b"plain " * 2000)
+        return real(self, chunk, last)
+
+    monkeypatch.setattr(sf._Reading, "feed", feed_then_grow)
+    hits, state = sf._scan_file(p, "grows.bin")
+    assert grown and state == "unreadable"
+    assert len(hits) == 1 and hits[0].startswith("grows.bin:0: too large to search ("), hits
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        codecs.BOM_UTF16_LE + ("plain\n" * 4000).encode("utf-16-le"),
+        ("plain\n" * 4000).encode("utf-16-le"),
+        b"plain\n" * 1000 + b"\x00" + b"plain\n" * 3000,
+    ],
+    ids=["utf16-marked", "utf16-unmarked", "utf8-nul-past-head"],
+)
+def test_a_large_utf16_text_file_is_refused_without_being_read_whole(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    """A UTF-16 text file was read whole before its size was asked, so one too large to hold raised
+    MemoryError, an unread file rather than the size refusal that names its cause and remedy. The
+    read now stops one byte past the bound, for UTF-8 text with a NUL past its head too. The
+    stand-in file raises MemoryError on an unbounded read, as a file too large to hold would."""
+    monkeypatch.setattr(sf, "_BYTE_READING_LIMIT", 8192)
+    p = tmp_path / "wide.txt"
+    p.write_bytes(body)
+
+    class _Bounded(io.BufferedReader):
+        def read(self, size: int | None = -1, /) -> bytes:
+            if size is None or size < 0:
+                raise MemoryError
+            return super().read(size)
+
+    class _Huge(type(p)):  # type: ignore[misc]
+        def open(self, *args: Any, **kwargs: Any) -> Any:
+            return _Bounded(io.FileIO(os.fspath(self), "rb"))
+
+    hits, state = sf._scan_file(_Huge(p), "wide.txt")
+    assert state == "unreadable"
+    assert len(hits) == 1 and hits[0].startswith("wide.txt:0: too large to search ("), hits
+    # The control: under the bound the same file is read as text and passes.
+    monkeypatch.setattr(sf, "_BYTE_READING_LIMIT", 1 << 20)
+    assert sf._scan_file(p, "wide.txt") == ([], "read")
