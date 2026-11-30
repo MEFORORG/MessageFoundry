@@ -251,7 +251,7 @@ class _StopSteps:
     Each step runs inside :meth:`step`. A cancel is noted and raised at the end of the stop. Every
     ordinary error is logged, with its step's name and traceback, when it is held, before the next
     step starts: a later step can run long, and a process killed during it would otherwise take a
-    held error with it (BACKLOG #8190, the Lander's hold H1). The first error is also held and
+    held error with it (BACKLOG #8190). The first error is also held and
     raised at the end of the stop, unless something else is raised in its place, and
     :meth:`replaced` notes that case. So a held error raised at the end has been logged too. A
     SystemExit or KeyboardInterrupt is not held here; :meth:`Engine.stop` says where it ends the
@@ -270,7 +270,7 @@ class _StopSteps:
             self.cancelled = True
         except Exception as exc:  # noqa: BLE001 - the later steps and the store's close still run
             # Logged now, not at the end, since the next step may outlast a supervisor's kill
-            # window. The record goes through the same handler filters as every engine record.
+            # window.
             if self.failure is None:
                 self.failure, self._failed_step = exc, name
                 why = "; it is held and raised at the end of the stop, unless another is raised"
@@ -4636,7 +4636,9 @@ class Engine:
         again, and the store's close runs; a SystemExit or KeyboardInterrupt there skips the steps
         still left, but not the close. Once the store has closed, a SystemExit or KeyboardInterrupt
         is raised first, then a cancel, then the first error. :class:`_StopSteps` says when an
-        error a held step raised is logged, one the stop raises at the end included.
+        error a held step raised is logged, one the stop raises at the end included. An error
+        the stop does not raise is logged too, at least the graph's own error when a held cancel
+        is raised in its place, and a SystemExit or KeyboardInterrupt the store's close replaces.
 
         Last, once the store's close has run or raised, this engine's lease on the Transit pools
         is released, once (BACKLOG #3929). A stop that ends before it reaches the close keeps the

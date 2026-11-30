@@ -747,6 +747,15 @@ class _GraphHeld:
         await self.release.wait()
 
 
+async def _settle(observer: asyncio.Future[None]) -> None:
+    """End an observer the stop never reached: a stop that raised early must report its own
+    failure, not wait out the observer's timeout and hide it behind a TimeoutError. The
+    assertion on what the observer saw then fails instead."""
+    if not observer.done():
+        observer.cancel()
+    await asyncio.gather(observer, return_exceptions=True)
+
+
 def _logged_with_traceback(caplog: pytest.LogCaptureFixture) -> list[str]:
     """The steps whose held error the engine has logged so far, with a traceback, in order."""
     named = []
@@ -827,7 +836,7 @@ async def test_a_held_error_is_logged_before_the_graph_stop_ends(
                     await eng.stop()
             finally:
                 graph.release.set()
-                await observer
+                await _settle(observer)
     assert seen == [logged], "not logged while the graph's stop ran"
     before = [key for key in ("backup", "cert", "update") if key in steps]
     assert ran[: len(before) + 1] == [*before, "registry"]
@@ -870,7 +879,7 @@ async def test_a_held_error_is_logged_before_the_next_slow_step_ends(
                     await eng.stop()
             finally:
                 crl.release.set()
-                await observer
+                await _settle(observer)
     assert seen == [["backup runner"]], "not logged while the CRL stop ran"
     assert ran == ["backup", "crl", "store close"]
 
