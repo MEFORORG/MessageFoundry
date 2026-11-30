@@ -24,8 +24,7 @@ import logging
 import sqlite3
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
@@ -7980,62 +7979,33 @@ async def test_the_rowless_revoke_retry_shares_one_deferred_seal_report_scope(
         await store.close()
 
 
-async def test_a_report_failure_after_a_returned_revoke_still_tells_the_user_then_raises(
+@pytest.mark.parametrize(
+    ("reason", "signed_in", "told"),
+    [("directory_disabled", True, [ACCOUNT_DISABLED]), ("roles_changed", False, [])],
+    ids=["reported", "quiet"],
+)
+async def test_a_failed_report_after_a_retried_revoke_is_held_until_the_user_is_told(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reason: str,
+    signed_in: bool,
+    told: list[str],
 ) -> None:
-    """Vault BACKLOG #8221 item 3. The revoke ends the session and commits its row, then the
-    ``deferred_revoke_reports`` scope's report fails as the scope ends. The sessions stay ended,
-    the row stands once, and the failure is held like any other held error: the account's
-    ``ACCOUNT_DISABLED`` notice still goes, and then the failure is raised. RED on ``main``, where
-    the failure raised out of the revoke and the revocation sent no notice, since it changed no
-    role."""
+    """Vault BACKLOG #8221 item 3. The revoke with the row is refused, the rowless retry returns,
+    and the ``deferred_revoke_reports`` scope's flush then hands back a failure, as it does when
+    the report of a held attempt fails; the flush is replaced, so no real report runs. The
+    failure is held: logged at ERROR naming the account, then raised after the caller's own
+    steps. A reported revocation ends the session, writes its row once and tells the user first,
+    with the retry's count; a quiet one, which ended nothing and changed no role, still sends no
+    notice. RED on ``main`` for the reported case, which sent none."""
     store, _, service, tokens = await _scoped_service(_GRP_A)
     try:
         notifier = _CapturingNotifier()
         service._security_notifier = notifier
         user = await store.get_user_by_username("jdoe")
         assert user is not None
-
-        @asynccontextmanager
-        async def report_fails() -> AsyncIterator[None]:
-            yield
-            raise RuntimeError("synthetic: the deferred revoke report failed")
-
-        monkeypatch.setattr(service_module, "deferred_revoke_reports", report_fails)
-        revocation = reconcile.SessionRevocation(
-            user.id, user.username, reason="directory_disabled"
-        )
-        with pytest.raises(RuntimeError, match="deferred revoke report failed"):
-            await service._apply_reconcile_revocation(
-                revocation, watermark=await service._audit_watermark(), maps_held=True
-            )
-        assert await service.identity_for_token(tokens["jdoe"]) is None
-        assert [r["sessions"] for r in _revoked_rows(await store.list_audit())] == [1]
-        assert [e.event_type for e in notifier.sent] == [ACCOUNT_DISABLED], (
-            "the user was not told of a revoke that ended their session"
-        )
-    finally:
-        await store.close()
-
-
-@pytest.mark.parametrize(
-    ("reason", "told"),
-    [("directory_disabled", [ACCOUNT_DISABLED]), ("roles_changed", [])],
-    ids=["reported", "quiet"],
-)
-async def test_a_failed_report_after_a_retried_revoke_is_held_through_the_real_scope(
-    monkeypatch: pytest.MonkeyPatch, reason: str, told: list[str]
-) -> None:
-    """Vault BACKLOG #8221 item 3, through the real ``deferred_revoke_reports`` scope. The revoke
-    with the row is refused, the rowless retry returns, and the scope's report of the failed
-    attempt then fails. The failure is raised after the caller's own steps: a reported
-    revocation tells the user first; a quiet one, which ended nothing and changed no role, still
-    sends no notice. RED on ``main`` for the reported case, which sent none."""
-    store, _, service, _ = await _scoped_service(_GRP_A)
-    try:
-        notifier = _CapturingNotifier()
-        service._security_notifier = notifier
-        user = await _signed_out(store, "jdoe")
+        if not signed_in:
+            await _signed_out(store, "jdoe")
         real = store.revoke_user_sessions
         calls = [0]
 
@@ -8052,12 +8022,21 @@ async def test_a_failed_report_after_a_retried_revoke_is_held_through_the_real_s
         monkeypatch.setattr(store, "revoke_user_sessions", first_refused)
         monkeypatch.setattr(_RevokeCarry, "flush", flush_fails)
         revocation = reconcile.SessionRevocation(user.id, user.username, reason=reason)
-        with pytest.raises(RuntimeError, match="held attempt's report failed"):
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(RuntimeError, match="held attempt's report failed"),
+        ):
             await service._apply_reconcile_revocation(
                 revocation, watermark=await service._audit_watermark(), maps_held=True
             )
         assert calls[0] == 2, "the rowless retry did not run"
+        assert _logged_at_error(caplog, "report", "jdoe"), "the held failure was not logged"
+        assert await service.identity_for_token(tokens["jdoe"]) is None
+        ended = 1 if signed_in else 0
+        assert [r["sessions"] for r in _revoked_rows(await store.list_audit())] == [ended]
         assert [e.event_type for e in notifier.sent] == told
+        if told:
+            assert notifier.sent[0].detail["sessions_revoked"] == ended
     finally:
         await store.close()
 

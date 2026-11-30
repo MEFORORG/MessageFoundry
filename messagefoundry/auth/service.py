@@ -308,9 +308,7 @@ class _RowWrite[T]:
     result: T  #: what the write returned, from the try that ran last
     written: bool  #: the row landed, in the write's transaction or on its own
     retried: bool  #: the write was applied again without its row
-    #: raise once the caller's own steps have run; on the reconciler's revoke, also the failure
-    #: of its report scope once the revoke returned (:meth:`AuthService._revoke_with_row`)
-    held: Exception | None
+    held: Exception | None  #: raise once the caller's own steps have run
     refused: Exception | None  #: the store refused the row on its own too, and it paged
 
 
@@ -12641,6 +12639,13 @@ class AuthService:
         except Exception as exc:  # noqa: BLE001 -- the docstring says why it is held
             if outcome is None:
                 raise
+            _log.error(
+                "directory reconcile: the report of the revoke for %s raised %s after the revoke "
+                "returned; it is raised once the user is told",
+                scrub_log_argument(revocation.username),
+                type(exc).__name__,
+                exc_info=exc,
+            )
             return replace(outcome, held=_hold(outcome.held, exc))
         return outcome
 
@@ -12994,9 +12999,9 @@ class AuthService:
                 detail={"reason": revocation.reason, "source": "directory", **notice_evidence},
             )
         if pending is not None:
-            # A held error of the role write or the revoke, or the revoke's report failure
-            # (vault BACKLOG #8221 item 3), raised only once the change was reported, the
-            # sessions ended and the user told (BACKLOG #3018 step 4).
+            # A held error of the role write or the revoke (:meth:`_revoke_with_row` says what
+            # it holds), raised only once the change was reported, the sessions ended and the
+            # user told (BACKLOG #3018 step 4).
             raise pending
         return "reported"
 
