@@ -153,6 +153,9 @@ def _pr_shaped(pr: object) -> bool:
         and isinstance(pr.get("state"), str)
         and pr.get("state") in _PR_STATES
         # A timestamp that does not parse, or has no offset, would drop the PR or crash the run.
+        # Every PR has an open date, so a null one is unread too: an OPEN KEV PR without one was
+        # dropped from the exposure ages, which then read 0 (BACKLOG #5447).
+        and isinstance(pr.get("createdAt"), str)
         and all(_timestamp_or_null(pr.get(f)) for f in ("createdAt", "mergedAt"))
         and isinstance(labels, list)
         and all(isinstance(lbl, dict) and isinstance(lbl.get("name", ""), str) for lbl in labels)
@@ -442,19 +445,12 @@ def compute(
     )
 
     # 3. KEV-exposure-age — oldest OPEN security PR whose CVE is on KEV (0 if none open).
-    kev_open = [p for p in sec_open if _cves_in(p) & kev]
-    kev_opened = [_parse_dt(p.get("createdAt")) for p in kev_open]
-    # An open KEV PR with no open date is exposure of unknown age, not none (BACKLOG #5447).
-    undated = [
-        f"#{p.get('number', '?')}" for p, c in zip(kev_open, kev_opened, strict=True) if not c
+    kev_ages = [
+        (now - c).total_seconds() / 86400
+        for p in sec_open
+        if _cves_in(p) & kev and (c := _parse_dt(p.get("createdAt")))
     ]
-    if undated:
-        why = f"gh gave open KEV PR(s) {', '.join(undated)} no createdAt"
-        failed.append(f"{why}; re-run once gh reports it")
-        m["kev_exposure_max_age_days"] = f"n/a: {why}"
-    else:
-        kev_ages = [(now - c).total_seconds() / 86400 for c in kev_opened if c]
-        m["kev_exposure_max_age_days"] = f"{max(kev_ages):.1f}" if kev_ages else "0"
+    m["kev_exposure_max_age_days"] = f"{max(kev_ages):.1f}" if kev_ages else "0"
 
     # 4. EPSS coverage — share of seen CVEs scored + count at the >=0.7 imminent bar.
     if seen_cves:

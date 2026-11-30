@@ -195,9 +195,9 @@ def load_policy(path: Path) -> dict[str, Any]:
             except PolicyError as exc:
                 raise PolicyError(f"the policy at {path} has a bad {key!r} entry: {exc}") from exc
     # Every number below is read with int() by evaluate() and receipt_lines(). Both now run inside
-    # main's catch-all around _report, which turns a raise into exit 2; before that handler, a null or
-    # a string here crashed the run to exit 1 -- the FINDINGS code, which the CI canary loop reads as
-    # a detection (BACKLOG #5443). Checked here, the run refuses before the sweep and names the field.
+    # main's catch-alls around judging and reporting, which turn a raise into exit 2; before them, a
+    # null or a string here crashed the run to exit 1 -- the FINDINGS code, which the CI canary loop
+    # reads as a detection (BACKLOG #5443). Checked here, the run refuses before the sweep and names the field.
     for key in ("floors", "canary_floors"):
         section = parsed[key]
         if not isinstance(section, dict):
@@ -1167,62 +1167,69 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    lines: list[str] | None = None
+    # The same reason as the sweep's catch-all above (BACKLOG #5443) holds for both handlers below:
+    # load_policy checks the policy's shape, but whatever still raises while judging or reporting the
+    # receipt must exit 2, not CPython's 1, which the canary loop would read as a detection.
     errors: list[str] = []
+    judged = True
     try:
-        code, errors, lines = _judge(receipt, policy)
-    except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see below
-        # The same reason as the sweep's catch-all above (BACKLOG #5443): load_policy checks the
-        # policy's shape, but whatever still raises while judging or reporting the receipt must exit 2,
-        # not CPython's 1, which the canary loop would read as a detection.
-        # Escaped as a workflow-command value, so a message with a newline stays one annotation.
-        why = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(
-            f"::error::{_PREFIX}: judging or reporting the sweep failed "
-            f"({type(exc).__name__}: {why}). Refusing to report a result (fail closed).",
-            file=sys.stderr,
-        )
+        code, errors = _judge(receipt, policy)
+    except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see above
+        _refuse("judging the sweep failed", exc)
         # The measured counts are still evidence: the receipt is written, marked as such.
         receipt["verdict"] = _COULD_NOT_MEASURE
         code = 2
+        judged = False
+    annotation_code = code
 
-    # The receipt is written before the summary, so a receipt that cannot be written is the verdict
-    # the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
-    if args.receipt is not None:
-        try:
-            args.receipt.write_text(
-                json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-            )
-        # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
-        except (OSError, ValueError, TypeError) as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            code = 2
-            if lines is not None:
-                lines[-1] = _COULD_NOT_MEASURE
+    # The receipt is written before anything is reported, so a receipt that cannot be written is the
+    # verdict the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
+    if args.receipt is not None and not _write_receipt(args.receipt, receipt):
+        code = 2
 
-    if lines is None:
-        return code
     try:
-        level = annotation_level(canary=args.canary, code=code)
+        # The judged code, so a receipt that could not be written does not turn a detecting canary's
+        # expected findings into errors; the write failure is its own error above.
+        level = annotation_level(canary=args.canary, code=annotation_code)
         for error in errors:
             print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
+        verdict = receipt["verdict"] if code == annotation_code else _COULD_NOT_MEASURE
         # Last, so nothing that can still raise follows a summary carrying the verdict.
-        _emit(lines, args.summary)
-    except Exception as exc:  # noqa: BLE001 - the same reason as the judging catch-all above
-        print(
-            f"::error::{_PREFIX}: reporting the sweep failed ({type(exc).__name__}). "
-            "Refusing to report a result (fail closed).",
-            file=sys.stderr,
-        )
+        _emit(receipt_lines(receipt, policy, verdict) if judged else [verdict], args.summary)
+    except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see above
+        _refuse("reporting the sweep failed", exc)
+        # The receipt was written with the judged verdict; it must not say PASS beside exit 2.
+        if args.receipt is not None and receipt["verdict"] != _COULD_NOT_MEASURE:
+            receipt["verdict"] = _COULD_NOT_MEASURE
+            _write_receipt(args.receipt, receipt)
         return 2
     return code
 
 
-def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str], list[str]]:
-    """Judge ``receipt`` and record the verdict and floors in it; return the exit code, the errors
-    to annotate and the receipt lines, whose last is the verdict. Nothing is emitted here, so
-    ``main`` can write the receipt first. ``main`` runs it under one handler, so nothing here can
-    exit 1 by raising."""
+def _refuse(what: str, exc: Exception) -> None:
+    # Escaped as a workflow-command value, so a message with a newline stays one annotation.
+    why = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(
+        f"::error::{_PREFIX}: {what} ({type(exc).__name__}: {why}). "
+        "Refusing to report a result (fail closed).",
+        file=sys.stderr,
+    )
+
+
+def _write_receipt(path: Path, receipt: dict[str, Any]) -> bool:
+    """Write ``receipt`` to ``path``; ``False``, with an error printed, when it could not be."""
+    try:
+        path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"::error::{_PREFIX}: could not write {path}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
+    """Judge ``receipt`` and record the verdict and floors in it; return the exit code and the
+    errors to annotate. Nothing is reported here, so ``main`` can write the receipt first."""
     code, errors = evaluate(receipt, policy)
     verdict = {0: "PASS", 1: "FINDINGS", 2: _COULD_NOT_MEASURE}[code]
     receipt["verdict"] = verdict
@@ -1244,7 +1251,7 @@ def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[s
         "observed": receipt["unreached_unexplained"],
     }
 
-    return code, errors, receipt_lines(receipt, policy, verdict)
+    return code, errors
 
 
 if __name__ == "__main__":

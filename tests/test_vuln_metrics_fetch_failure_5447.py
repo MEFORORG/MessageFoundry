@@ -706,37 +706,43 @@ def test_control_a_read_adopter_pin_exits_clean(
     assert row["adopter_patch_lag_days"] == "6.0", row
 
 
-def _with_first_pr(monkeypatch: pytest.MonkeyPatch, mod, **fields: Any) -> None:
+@pytest.mark.parametrize("drop_key", [False, True], ids=["null", "absent"])
+def test_an_open_kev_pr_with_no_created_at_is_not_zero_exposure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, drop_key: bool
+) -> None:
+    """Added closing step 1: an OPEN security PR whose CVE is on KEV is exposure of unknown age when
+    gh gives it no ``createdAt``. It was dropped from the ages, the metric read 0 and the run exited
+    0. Every PR has an open date, so the list is an unread source: n/a and exit 2."""
+    mod = _load()
+    _stub(monkeypatch, mod)
+
     def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         prs = _prs()
-        prs[0].update(fields)
+        if drop_key:
+            del prs[0]["createdAt"]
+        else:
+            prs[0]["createdAt"] = None
         return subprocess.CompletedProcess(argv, 0, json.dumps(prs), "")
 
     monkeypatch.setattr(mod.subprocess, "run", run)
-
-
-def test_an_open_kev_pr_with_no_created_at_is_not_zero_exposure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Added closing step 1: an OPEN security PR whose CVE is on KEV is exposure of unknown age when
-    gh gives it no ``createdAt``. It was dropped from the ages and the metric read 0, exit 0."""
-    mod = _load()
-    _stub(monkeypatch, mod)
-    _with_first_pr(monkeypatch, mod, createdAt=None)
     code, row = _main(mod, tmp_path)
     assert code == 2, row
     assert row["kev_exposure_max_age_days"].startswith("n/a"), row
-    assert "#1" in row["kev_exposure_max_age_days"], row
-    assert row["dependabot_prs_window"] == "2", "one undated PR must not blank the PR metrics"
 
 
-def test_control_an_undated_open_pr_off_kev_changes_nothing(
+def test_a_merged_pr_with_no_created_at_is_an_unread_source(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Control: an undated OPEN PR whose CVE is not on KEV feeds no KEV age, so the run is clean."""
+    """The same gap on a merged PR: dropped from the fix latencies, it read as none in the window."""
     mod = _load()
     _stub(monkeypatch, mod)
-    _with_first_pr(monkeypatch, mod, createdAt=None, title=f"Bump libx for {_CVE_OTHER}")
+
+    def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        prs = _prs()
+        prs[1]["createdAt"] = None
+        return subprocess.CompletedProcess(argv, 0, json.dumps(prs), "")
+
+    monkeypatch.setattr(mod.subprocess, "run", run)
     code, row = _main(mod, tmp_path)
-    assert code == 0, row
-    assert row["kev_exposure_max_age_days"] == "0", row
+    assert code == 2, row
+    assert row["dep_mttr_days"].startswith("n/a: the Dependabot PR list"), row

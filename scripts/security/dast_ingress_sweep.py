@@ -81,7 +81,11 @@ from messagefoundry.parsing.x12.interchange import X12FrameReader  # noqa: E402
 from messagefoundry.store import MessageStatus  # noqa: E402
 from messagefoundry.transports.framing import STX_ETX_CODEC, FrameDecoder, FrameError  # noqa: E402
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT  # noqa: E402
-from scripts.security.dast_auth_sweep import _run, annotation_level  # noqa: E402
+from scripts.security.dast_auth_sweep import (  # noqa: E402
+    _COULD_NOT_MEASURE,
+    _run,
+    annotation_level,
+)
 from scripts.security.dast_ingress_target import (  # noqa: E402
     CANARY_DETECTOR,
     PLANES,
@@ -1254,9 +1258,6 @@ def receipt_lines(receipt: dict[str, Any], verdict: str) -> list[str]:
     return lines
 
 
-_COULD_NOT_MEASURE = "COULD NOT MEASURE (fail closed)"
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Hostile-input pass over the live ingress listeners."
@@ -1310,26 +1311,53 @@ def main(argv: list[str] | None = None) -> int:
             f"::error::{_PREFIX}: cannot evaluate the run: {exc!r} (fail closed)", file=sys.stderr
         )
         return 2
-    # The receipt is written before the summary, so a receipt that cannot be written is the verdict
-    # the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
-    if args.receipt is not None:
-        try:
-            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        except OSError as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            code = 2
+    judged = code
+    # The receipt is written before anything is reported, so a receipt that cannot be written is the
+    # verdict the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
+    if args.receipt is not None and not _write_receipt(args.receipt, receipt):
+        code = 2
+    try:
+        if code != judged:
             lines = receipt_lines(receipt, _COULD_NOT_MEASURE)
-    print("\n".join(lines))
-    if args.summary is not None:
-        try:
-            with args.summary.open("a", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-        except OSError as exc:
-            print(f"::warning::{_PREFIX}: could not write the step summary: {exc}", file=sys.stderr)
-    level = annotation_level(canary=args.canary, code=code)
-    for message in messages:
-        print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
+        print("\n".join(lines))
+        # The judged code, so a receipt that could not be written does not turn a detecting canary's
+        # expected findings into errors; the write failure is its own error above.
+        level = annotation_level(canary=args.canary, code=judged)
+        for message in messages:
+            print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
+        # Last, so nothing that can still raise follows a summary carrying the verdict.
+        if args.summary is not None:
+            try:
+                with args.summary.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+            except OSError as exc:
+                print(
+                    f"::warning::{_PREFIX}: could not write the step summary: {exc}",
+                    file=sys.stderr,
+                )
+    except Exception as exc:  # noqa: BLE001 - every could-not-measure path must be 2, never 1
+        print(
+            f"::error::{_PREFIX}: reporting the run failed ({type(exc).__name__}: {exc!r}) "
+            "(fail closed)",
+            file=sys.stderr,
+        )
+        # The receipt was written with the judged verdict; it must not say PASS beside exit 2.
+        if args.receipt is not None and receipt["verdict"] != _COULD_NOT_MEASURE:
+            receipt["verdict"] = _COULD_NOT_MEASURE
+            _write_receipt(args.receipt, receipt)
+        return 2
     return code
+
+
+def _write_receipt(path: Path, receipt: dict[str, Any]) -> bool:
+    """Write ``receipt`` to ``path``; ``False``, with an error printed, when it could not be."""
+    try:
+        path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"::error::{_PREFIX}: could not write {path}: {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 if __name__ == "__main__":
