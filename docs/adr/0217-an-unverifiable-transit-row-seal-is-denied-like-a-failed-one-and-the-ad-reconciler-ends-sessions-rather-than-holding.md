@@ -355,9 +355,11 @@ that the Outage row's "end nothing" governs. In case (a) or (b), dropping the re
 session, since the sign-out comes from the rotation, and keeping the session in case (b) would need
 a design that clears the lockout before the stamp, as main did; the window's revoke rests at least
 on decisions d20261109T165402853-83b348 and d20261109T165406730-2505f2, the Owner's open reversal
-point above, and on Q4, d20261110T004920629-fb8ff6. Outside an Outage, a store fault that refuses
-writes reaches the window at the stamp write of a re-auth due a clear, and the window asks the store
-to revoke the session, best effort, though the route answers at least 401 or 500. Under a fault
+point above, and on Q4, d20261110T004920629-fb8ff6. Outside an Outage, as PR 3100 merged it, a
+store fault that refuses writes reached the window at the stamp write of a re-auth due a clear, and
+the window asked the store to revoke the session, best effort, though the route answered at least
+401 or 500; since BACKLOG #8289 the stamp follows the rotation and is outside the window (next
+paragraph but one). CORRECTED 2026-11-29: this sentence was in the present tense. Under a fault
 where that first write commits and then raises, and every later write, the revoke included, is
 refused, this PR can leave the original token live, stamped and unrotated, where main leaves it
 unstamped because main's first write is the clear; main can reach the same state for a fault that
@@ -378,11 +380,14 @@ then writes its step-up stamp to the ROTATED hash, so the residual above no long
 fault the caller's old token is already retired, and the rotated token is never handed back. A
 refusal at the stamp, or at the read of the rotated session that follows it, asks the store to end
 the rotated session, best effort. A store refusal or an Outage there answers `session_lost` and
-writes `auth.session_rotation_failed` with `after_rotation` set; any other exception is re-raised
-after the revoke. When that revoke is refused too, the rotated session stays live with no holder,
-and its stamp may have landed. The stamp window is still armed on the old hash, with nothing
-stamped, from the start of the ceremony to the rotation, so a refusal before the rotation, at least
-the factor-binding check's, still revokes the old hash. The read after the stamp is there because
+writes `auth.session_rotation_failed` with `after_rotation` set. A row failing its seal at the stamp
+or at that read is ended and reported by the stamp's and the loader's own seal handling and answers
+`session_lost`, with no such row. At least a cancel, an Unverifiable answer and a code defect are
+re-raised after the revoke. When that revoke is refused too, the rotated session stays live with no
+holder, and its stamp may have landed. The stamp's time is the proof's, so the window counts from
+the proof. The stamp window is still armed on the old hash, with nothing stamped, from the proof's
+return to the rotation, so a refusal before the rotation, at least from the factor-binding check,
+still revokes the old hash. The read after the stamp is there because
 the stamp is rowcount-blind: a revoke of the rotated session landing before it would otherwise read
 as stamped and reach the clear. A revoke landing after that read is not seen. A re-auth due a clear
 is still signed out where cases (a) and (b) say; the order change does not move that sign-out. The

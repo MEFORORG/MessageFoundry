@@ -6110,7 +6110,9 @@ token claim**. There is no new `auth_provider` value: a federated login resolves
     scope that paragraph also tests, `reason=directory_scope_narrowed` or
     `reason=directory_scope_map_unsealed` (vault BACKLOG #3081 item 4).
 
-  It then elevates through the same path as the password leg: `reauth_at` is stamped, the session
+  It then elevates as the password leg does, though in another order: `reauth_at` is stamped
+  before the rotation here and after it on the password leg (BACKLOG #8289; CORRECTED 2026-11-29,
+  this read "through the same path as the password leg"), the session
   is rotated (ASVS 7.2.4) and keeps its `mfa_verified_at`, and a single-use action grant is minted
   for the action the operator started from, when that action takes one and the session is not
   refused it (a pending session on an account with a factor, for a factor-binding action; any pending

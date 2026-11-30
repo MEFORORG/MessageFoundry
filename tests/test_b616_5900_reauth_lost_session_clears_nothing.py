@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -1476,5 +1477,83 @@ async def test_a_revoke_before_the_rotated_stamp_is_read_back_and_clears_nothing
         user = await store.get_user("u-bob")
         assert user is not None and user.failed_attempts == SUSPICIOUS_LOGIN_FAILURE_THRESHOLD
         assert not [e for e in notifier.events if e.event_type == LOGIN_AFTER_FAILURES]
+    finally:
+        await store.close()
+
+
+async def test_an_outage_at_the_rotated_stamp_is_answered_as_transit_unavailable() -> None:
+    """BACKLOG #8289: a Transit Outage at the stamp after the rotation is answered, as the stamp
+    window answers one before it, with the reason the rotation names it by."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _, identity, token = await _setup(store)
+
+        async def outage(*_args: Any, **_kwargs: Any) -> Any:
+            raise TransitSealUnavailableError()
+
+        store.mark_session_reauthed = outage  # type: ignore[method-assign]
+        out = await service.reauth(identity, GOOD, token=token)
+        assert out.session_lost and out.token is None
+        assert await store.list_sessions("u-bob", now=0.0) == []
+        rows = await store.list_audit(action="auth.session_rotation_failed")
+        assert [json.loads(str(r["detail"]))["reason"] for r in rows] == ["transit_unavailable"]
+    finally:
+        await store.close()
+
+
+async def test_a_cancel_at_the_rotated_stamp_ends_the_rotated_session_and_propagates() -> None:
+    """BACKLOG #8289: the task is cancelled while the stamp after the rotation waits. The revoke of
+    the rotated session is shielded and lands, and the cancel propagates."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _, identity, token = await _setup(store)
+        entered = asyncio.Event()
+
+        async def hang(*_args: Any, **_kwargs: Any) -> Any:
+            entered.set()
+            await asyncio.Event().wait()
+
+        store.mark_session_reauthed = hang  # type: ignore[method-assign]
+        task = asyncio.ensure_future(service.reauth(identity, GOOD, token=token))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await service.identity_for_token(token) is None
+        assert await store.list_sessions("u-bob", now=0.0) == []
+    finally:
+        await store.close()
+
+
+async def test_the_rotated_stamp_carries_the_proofs_time() -> None:
+    """BACKLOG #8289: the stamp now follows the rotation, which can wait on the account's re-proof
+    lock, so it is written with the time the proof returned. Otherwise the step-up window would
+    count from the rotation's end and outlast ``step_up_max_age_seconds`` from the proof."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _, identity, token = await _setup(store)
+        real_stamp = store.mark_session_reauthed
+        stamped_at: list[float | None] = []
+
+        async def stamp(token_hash: str, **kwargs: Any) -> Any:
+            stamped_at.append(kwargs.get("now"))
+            return await real_stamp(token_hash, **kwargs)
+
+        store.mark_session_reauthed = stamp  # type: ignore[method-assign]
+        real_elevated: Callable[..., Awaitable[Any]] = service._elevated
+        rotation_began: list[float] = []
+
+        async def slow_rotation(*args: Any, **kwargs: Any) -> Any:
+            rotation_began.append(time.time())
+            await asyncio.sleep(0.2)  # stands for a wait on the account's re-proof lock
+            return await real_elevated(*args, **kwargs)
+
+        service._elevated = slow_rotation  # type: ignore[method-assign]
+        out = await service.reauth(identity, GOOD, token=token)
+        assert out.ok and out.token is not None
+        assert len(stamped_at) == 1 and stamped_at[0] is not None
+        assert stamped_at[0] <= rotation_began[0], "the stamp took the rotation's time"
+        session = await store.get_session(hash_token(out.token))
+        assert session is not None and session.reauth_at == stamped_at[0]
     finally:
         await store.close()

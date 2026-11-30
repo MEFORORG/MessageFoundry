@@ -4383,6 +4383,8 @@ class _StampWindow:
     under the Owner's standing instruction of 2026-10-22, ADR 0217, widening "Revoke both"). See
     :meth:`AuthService._stamp_to_rotation`. ``stamped`` is the hash the first stamp writes to,
     set before that write runs (decision d20261110T004920629-fb8ff6, Q4), which arms the window;
+    :meth:`AuthService.reauth` sets it to its old hash by hand, with nothing stamped, since it
+    stamps the rotated hash after the rotation (BACKLOG #8289);
     ``closed`` is set once the rotation begins, which owns its
     own refusals; ``lost`` says the window caught a refusal and answered for the ceremony.
     ``audit_refused`` is the ``CipherError`` the window's own success audit row raised
@@ -13796,9 +13798,10 @@ class AuthService:
         check's own reads take :func:`_rotation_store_errors`, so a Transit Outage there revokes the
         old hash too (owner ruling 2026-11-08 on ADR 0217, "Revoke both"). This is the site the
         ruling binds on the elevation path: the lapse check loads the session before the rotation
-        does. It is NOT the only Transit call after the ceremony's stamp: at least ``verify_mfa``,
-        the passkey assertion and ``reauth`` make sealed reads or writes between their stamp and
-        this method. Those are :meth:`_stamp_to_rotation`'s (ADR 0217, decided by the Manager under
+        does. It is NOT the only Transit call after the ceremony's stamp: at least ``verify_mfa``
+        and the passkey assertion make sealed reads or writes between their stamp and this method,
+        and ``reauth`` makes them between its proof and this method, with nothing stamped yet
+        (BACKLOG #8289). Those are :meth:`_stamp_to_rotation`'s (ADR 0217, decided by the Manager under
         the Owner's standing instruction of 2026-10-22). This method closes that window once the
         lapse check has passed, so a refusal from the re-key on is this method's, and an exception
         from the lapse check that this method's handlers do not take still reaches the window,
@@ -13853,7 +13856,8 @@ class AuthService:
             failure = {"reason": refused.reason, "revokes_landed": refused.old_revoked}
         except _rotation_store_errors() as exc:
             # The lapse check's own reads, refused by the store or by a Transit Outage: the
-            # ceremony's stamp is already on this hash ("Revoke both", 2026-11-08).
+            # ceremony's stamp is already on this hash ("Revoke both", 2026-11-08), except on
+            # reauth's, which stamps the rotated hash after (BACKLOG #8289).
             revoked = await self._revoke_unrotated(token_hash, None, exc)
             failure = {"reason": _rotation_failure_reason(exc), "revokes_landed": revoked}
         if rotated is None:
@@ -16978,9 +16982,14 @@ class AuthService:
                 # raised, with every later write refused (the revoke included), left the caller's
                 # old token live, stamped and unrotated. Now a fault at the stamp finds the old
                 # token already retired, and the rotated token is never handed back.
-                # The window (_stamp_to_rotation) is armed on the OLD hash before anything runs,
-                # with nothing stamped, so an exception before the rotation, at least the
-                # factor-binding check, still revokes the old hash and answers session_lost.
+                # The window (_stamp_to_rotation) is armed on the OLD hash once the proof has
+                # returned, with nothing stamped, so an exception before the rotation, at least
+                # from the factor-binding check, still revokes the old hash, as it did when the
+                # stamp came first; the window says which exceptions it answers as session_lost.
+                # The step-up window counts from the proof, not from the stamp: the rotation can
+                # wait on the account's re-proof lock, and stamping its finish time would stretch
+                # the window past step_up_max_age_seconds (BACKLOG #8289).
+                proved_at = time.time()
                 async with self._stamp_to_rotation(
                     ceremony="reauth", actor=identity.username, client=client
                 ) as window:
@@ -17030,7 +17039,9 @@ class AuthService:
                     rotated_hash = hash_token(rotated_token)
                     try:
                         async with self._sealed_stamp(rotated_hash) as stamp:
-                            await self._store.mark_session_reauthed(rotated_hash, client=client)
+                            await self._store.mark_session_reauthed(
+                                rotated_hash, now=proved_at, client=client
+                            )
                         # The stamp is rowcount-blind, so a revoke that landed before it reads as
                         # stamped. Before this order the rotation caught such a revoke, so the row
                         # is read again here: a session gone clears nothing and is granted
@@ -17077,9 +17088,16 @@ class AuthService:
                         if held is None or held.user_id != identity.user_id:
                             # A failed seal at the stamp, which _sealed_stamp ended (BACKLOG
                             # #2592), or a session gone or moved before the read. Nothing below
-                            # may record a success for it.
+                            # may record a success for it, and a row that moved is ended.
                             lost = True
                             elevation = Elevation(session_lost=True)
+                            if held is not None:
+                                await self._end_reauth_rotated_session_shielded(
+                                    rotated_token,
+                                    identity.username,
+                                    "rotated session moved to another account",
+                                    [],
+                                )
                 # (2b) The lockout clear, only once the rotation succeeded (BACKLOG #5900): a
                 # correct password on a session lost at its stamp or rotation clears nothing and is
                 # not flagged. A compare-and-set in the store that carries this re-auth's row, and
