@@ -150,17 +150,21 @@ class _SweepCursor:
             self._current = [(len(self._plain_headerless()),)]
         elif sql.startswith("SELECT DISTINCT attachment_id FROM attachment_chunk"):
             self._current = [(ref,) for ref in self._plain_headerless()]
+        elif sql.startswith("SELECT id FROM attachment WHERE refcount<=0"):
+            self._current = [(ref,) for ref in sorted(self.headers & self._zero)]
         elif sql.startswith("DELETE FROM attachment "):
-            gone, self.headers = self.headers & self._zero, self.headers - self._zero
-            if "OUTPUT deleted.id" in sql:
-                self._current = [(ref,) for ref in sorted(gone)]
+            ref = params[0][0]
+            if ref in self.headers & self._zero:
+                self.headers.discard(ref)
+                if "OUTPUT deleted.id" in sql:
+                    self._current = [(ref,)]
         elif sql.startswith("DELETE FROM attachment_chunk"):
             if "WITH (HOLDLOCK)" in sql:
                 ((ref, _),) = params
                 locked = self.headers | self._racing
                 targets = [] if ref in locked else [ref]
             else:
-                targets = self._plain_headerless()
+                targets = [params[0][0]]
             deleted = [(ref,) for ref in targets for _ in range(self.chunks.pop(ref, 0))]
             if "OUTPUT deleted.attachment_id" in sql:
                 self._current = deleted
@@ -216,8 +220,8 @@ async def test_the_sweep_counts_what_it_deleted_under_nocount() -> None:
     cur = _SweepCursor(zero=[zero], orphans=[orphan])
     store, commits = _sweeper(cur)
     assert await store.sweep_orphan_attachments() == 2
-    # The header DELETE, then each of the two reclaimed groups, then the closing read commit.
-    assert commits == [1, 1, 1, 0]
+    # Read commits close each candidate read; one write commit per attachment reclaimed.
+    assert commits == [0, 1, 0, 1]
 
 
 async def test_the_sweep_reports_nothing_when_nothing_went() -> None:
@@ -227,22 +231,29 @@ async def test_the_sweep_reports_nothing_when_nothing_went() -> None:
     assert commits == [0, 0]
 
 
-async def test_the_sweep_commits_each_step_before_the_next_probe() -> None:
+async def test_the_sweep_commits_each_reclaim_before_the_next_one() -> None:
     """Red before this fix (BACKLOG #5696, the hold on PR 3461): the sweep committed once at its
     end, so every probe's key-range lock and every deleted header's lock was held for the whole
-    sweep, and a sibling shard's put into a probed gap or incref of the next header waited that
-    long. Now the header DELETE and each group commit before the next probe runs; the live
-    measurement is in ``tests/test_sqlserver_store.py`` (RANGELOCK-5696)."""
-    cur = _SweepCursor(zero=["b" * 64], orphans=["c" * 64, "d" * 64], racing=("e" * 64,))
+    sweep, and a sibling engine shard's put into a probed gap or incref of the next header waited
+    that long. Now each refcount-0 attachment (header and chunks together) and each header-less
+    group commits before the next statement that takes a lock; the live measurement is in
+    ``tests/test_sqlserver_store.py`` (RANGELOCK-5696)."""
+    zero = ["b" * 64, "b" * 63 + "c"]
+    cur = _SweepCursor(zero=zero, orphans=["c" * 64, "d" * 64], racing=("e" * 64,))
     store, _ = _sweeper(cur)
-    assert await store.sweep_orphan_attachments() == 3
+    assert await store.sweep_orphan_attachments() == 4
     seq = [sql for sql in cur.executed if sql.startswith(("DELETE", "<commit"))]
+    assert seq.pop(0) == "<commit-read>"  # the refcount-0 candidate read, released at once
+    assert seq[0].startswith("DELETE FROM attachment OUTPUT deleted.id WHERE id=?")
+    # Each refcount-0 attachment: its header DELETE, its chunk DELETE, then a commit.
+    chunk_delete = "DELETE FROM attachment_chunk WHERE attachment_id=?"
+    assert seq[:6] == [seq[0], chunk_delete, "<commit>", seq[0], chunk_delete, "<commit>"]
     probes = [i for i, sql in enumerate(seq) if "WITH (HOLDLOCK)" in sql]
-    assert len(probes) == 4  # b's chunks, c, d, and the racing put's group, which it keeps
-    assert seq[0].startswith("DELETE FROM attachment ")
+    assert len(probes) == 3  # c, d, and the racing put's group, which it keeps
     for at in probes:
         assert seq[at - 1].startswith("<commit"), seq
         assert seq[at + 1].startswith("<commit"), seq
+    assert cur.chunks == {"e" * 64: 2}
 
 
 async def test_the_sweep_keeps_the_chunks_of_a_put_committing_under_it() -> None:
@@ -270,7 +281,10 @@ async def test_the_sweep_probes_one_header_at_a_time_with_a_locking_read() -> No
         "attachment_chunk",
         "attachment_chunk",
     ]
-    assert all("FROM attachment WITH (HOLDLOCK) WHERE id=?)" in sql for sql in deletes[1:])
+    # The refcount-0 attachment's chunks go by its own id, under its held header key; only the
+    # header-less group is probed.
+    assert deletes[1] == "DELETE FROM attachment_chunk WHERE attachment_id=?"
+    assert "FROM attachment WITH (HOLDLOCK) WHERE id=?)" in deletes[2]
 
 
 async def test_a_failed_sweep_rolls_back_through_the_discarding_rollback_after_the_cursor() -> None:
@@ -307,5 +321,6 @@ async def test_a_failed_sweep_rolls_back_through_the_discarding_rollback_after_t
     with pytest.raises(_Deadlocked):
         await store.sweep_orphan_attachments()
     assert events == ["cursor closed", "rollback_or_discard"]
-    # The header DELETE committed before the first probe failed; that reclaim is kept.
-    assert commits == [1]
+    # The refcount-0 attachment, header and chunks, committed before the probe failed and is kept
+    # whole; only the failed group's transaction is rolled back.
+    assert commits == [0, 1, 0]

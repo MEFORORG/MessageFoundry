@@ -13886,49 +13886,67 @@ class SqlServerStore(ServerCipherWalk):
         ``older_than`` limits the refcount-0 class to attachments created before it (see
         :meth:`~messagefoundry.store.base.Store.sweep_orphan_attachments`)."""
         aged = "" if older_than is None else " AND created_at<?"
-        # No params argument at all on the unaged sweep, as before this parameter.
-        aged_args: tuple[tuple[float], ...] = () if older_than is None else ((older_than,),)
+        aged_params: tuple[float, ...] = () if older_than is None else (older_than,)
+        # No params argument at all on the unaged candidate read, as before this parameter.
+        aged_args: tuple[tuple[float, ...], ...] = (aged_params,) if aged_params else ()
+        headers: set[str] = set()
+        groups: set[str] = set()
         async with self._acquire() as conn:
             try:
                 async with self._cursor(conn) as cur:
-                    # Reclaim refcount-0 headers first; their chunks are then header-less and go
-                    # below. One statement per class, so an incref landing between them finds no
-                    # header and fails loud, rather than keeping a live header whose chunks are gone
-                    # (BACKLOG #5615). OUTPUT, not rowcount, reports what went (see _exec_terminal
-                    # on SET NOCOUNT ON): there rowcount is -1 and the sweep reported nothing
-                    # reclaimed (BACKLOG #5696, S05-46).
+                    # Every reclaim below commits on its own, so no lock outlives one attachment
+                    # (BACKLOG #5696). One commit at the end held every lock the sweep took until
+                    # it finished, and a probe of a missing key range-locks the next key and the
+                    # gap before it too: a sibling engine shard's put into such a gap, or incref
+                    # of such a header, waited for the whole sweep and could pass
+                    # command_timeout. Each transaction is one whole reclaim, so a failure keeps
+                    # only complete ones, and a re-run finds the rest. A plain read names each
+                    # class's candidates and is committed at once, which releases its snapshot.
+                    #
+                    # Refcount-0 attachments first, each in one transaction: its header, then its
+                    # chunks, in content-address order as the decrefs take header locks (BACKLOG
+                    # #5099). The header DELETE re-checks refcount on the latest committed row
+                    # and holds that key, so an incref landing during it waits, then finds no
+                    # header and fails loud rather than keeping a live header whose chunks are
+                    # gone (BACKLOG #5615). A put of the same content dedups on the header until
+                    # the commit, and after it finds neither header nor chunks. OUTPUT, not
+                    # rowcount, reports what went (see _exec_terminal on SET NOCOUNT ON): there
+                    # rowcount is -1 and the sweep reported nothing reclaimed (S05-46).
                     await cur.execute(
-                        f"DELETE FROM attachment OUTPUT deleted.id WHERE refcount<=0{aged}",
-                        *aged_args,
+                        f"SELECT id FROM attachment WHERE refcount<=0{aged}", *aged_args
                     )
-                    headers = {str(r[0]) for r in await cur.fetchall()}
-                    # Each step commits on its own, so no lock outlives it (BACKLOG #5696). A
-                    # probe of a missing key also range-locks the next key and the gap before it,
-                    # and one commit at the end held every such lock, and every deleted header's,
-                    # for the whole sweep: a sibling engine shard's put into a gap, or incref of a
-                    # header, waited that long and could pass command_timeout. Each step is a
-                    # complete reclaim on its own, so a failure later keeps the earlier ones and
-                    # a re-run finds the rest. An incref of a header deleted here still finds no
-                    # header and fails loud (BACKLOG #5615).
-                    await (self._commit(conn) if headers else self._commit_read(conn))
-                    # Reclaim every header-less chunk group: those of the headers just deleted, and
-                    # any left by an incomplete write. A plain read names the candidates; it sees
-                    # this transaction's own deletes. Each is then deleted with a locking probe of
-                    # its own header. Under RCSI a plain subquery reads a statement snapshot,
-                    # while a DELETE's scan of attachment_chunk reads the latest committed rows, so
-                    # one statement over every group deleted the chunks of a put that committed
-                    # during it, under a header the snapshot could not see: a stored document that
-                    # reads back empty (BACKLOG #5696). HOLDLOCK on one key waits on a put's
-                    # uncommitted header and holds off its insert until this group commits. A
-                    # sibling ingress that holds a header's lock can still deadlock with a probe;
-                    # SQL Server then rolls one of the two back, and either failure is raised to
-                    # its caller.
+                    zero = sorted(str(r[0]) for r in await cur.fetchall())
+                    await self._commit_read(conn)
+                    for ref in zero:
+                        await cur.execute(
+                            "DELETE FROM attachment OUTPUT deleted.id"
+                            f" WHERE id=? AND refcount<=0{aged}",
+                            (ref, *aged_params),
+                        )
+                        if not await cur.fetchall():
+                            await self._commit_read(conn)  # increffed since the read: kept
+                            continue
+                        await cur.execute(
+                            "DELETE FROM attachment_chunk WHERE attachment_id=?", (ref,)
+                        )
+                        await self._commit(conn)
+                        headers.add(ref)
+                    # Then every header-less chunk group: one left by an incomplete write. Each
+                    # is deleted with a locking probe of its own header, and committed. Under
+                    # RCSI a plain subquery reads a statement snapshot, while a DELETE's scan of
+                    # attachment_chunk reads the latest committed rows, so one statement over
+                    # every group deleted the chunks of a put that committed during it, under a
+                    # header the snapshot could not see: a stored document that reads back empty
+                    # (BACKLOG #5696). HOLDLOCK on one key waits on a put's uncommitted header
+                    # and holds off its insert until this group commits. A sibling ingress that
+                    # holds a header's lock can still deadlock with a probe; SQL Server then
+                    # rolls one of the two back, and either failure is raised to its caller.
                     await cur.execute(
                         "SELECT DISTINCT attachment_id FROM attachment_chunk"
                         " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
                     )
                     candidates = sorted(str(r[0]) for r in await cur.fetchall())
-                    groups: set[str] = set()
+                    await self._commit_read(conn)
                     for ref in candidates:
                         await cur.execute(
                             "DELETE FROM attachment_chunk OUTPUT deleted.attachment_id"
@@ -13937,18 +13955,16 @@ class SqlServerStore(ServerCipherWalk):
                             (ref, ref),
                         )
                         if await cur.fetchall():
-                            groups.add(ref)
                             await self._commit(conn)
+                            groups.add(ref)
                         else:
                             await self._commit_read(conn)
-                # Ends the candidate read's transaction when there was no group to probe.
-                await self._commit_read(conn)
             except Exception:
-                # The transaction may hold a probe's HOLDLOCK locks. After the cursor closes, as
+                # The open transaction may hold one reclaim's locks. After the cursor closes, as
                 # put_attachment does, so a discarded connection cannot race its close.
                 await self._rollback_or_discard(conn)
                 raise
-        # A group reclaimed that is not among the headers deleted above is an incomplete write.
+        # A group reclaimed that is not among the refcount-0 attachments above is an incomplete write.
         incomplete = len(groups - headers)
         reclaimed = len(headers) + incomplete
         if reclaimed:
