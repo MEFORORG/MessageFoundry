@@ -332,6 +332,8 @@ def test_the_credential_value_pattern_reads_the_quote_followers() -> None:
     """A quote ends a credential value only where a character the PHI arm allows after its closing
     quote follows it, so the two cannot drift apart."""
     source = redaction._GLUED_CREDENTIAL_VALUE.pattern
+    # The same value word as the PHI arm's unquoted value, which may end where that one may.
+    assert source.startswith(redaction._GLUED_BARE_VALUE.pattern.removesuffix(")") + "|")
     assert source.endswith("])")
     spelled = source.split("[\"'][", 1)[1][: -len("])")]
     assert set(spelled.replace("\\", "")) == set(redaction._QUOTE_FOLLOWERS)

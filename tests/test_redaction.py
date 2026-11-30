@@ -1882,7 +1882,7 @@ def test_a_date_shaped_digest_label_survives_the_redactor(name: str) -> None:
     label = safe_name(name)
     assert re.fullmatch(r"\[name:[0-9a-f]{12}\.hl7\]", label)
     assert redact(label) == label
-    assert safe_name(name) == label  # stable
+    assert label == f"[name:{digest[1:13]}.hl7]"  # the next window, the same on every call
     assert safe_name(name) != safe_name("drop-1.hl7")
     out = safe_exc(OSError(f"[Errno 2] No such file: '/drops/{name}'"), file_name=name)
     assert label in out and name not in out
@@ -1926,6 +1926,14 @@ def test_a_path_ending_in_a_separator_names_its_last_component(sep: str) -> None
     out = safe_exc(exc, file_name=first)
     assert "MRN123456789" not in out
     assert safe_name(first) in out and "Errno 21" in out
+
+
+def test_a_posix_name_holding_a_backslash_and_ending_in_a_slash_is_swapped_whole() -> None:
+    """BACKLOG #6130, found by the simplify pass: the part after the last ``/`` was empty for a
+    path ending in one, so only the part after the backslash was swapped and ``Zq`` printed."""
+    name = "drops/Zq\\Vandt/"
+    out = safe_exc(OSError(f"[Errno 21] Is a directory: '{name}'"), file_name=name)
+    assert "Zq" not in out and "Vandt" not in out
 
 
 def test_safe_name_is_exported() -> None:

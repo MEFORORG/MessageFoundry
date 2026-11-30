@@ -1889,7 +1889,14 @@ def _ends_in_unbounded_word(rest: str) -> bool:
     """Whether ``rest``'s last word ends in a whole word some pass reads with no boundary before it
     (:data:`_UNBOUNDED_WORDS`), compared lower-cased."""
     last: str = _GLUED_WORD.findall(rest)[-1]
-    return last.lower().endswith(_UNBOUNDED_WORDS)
+    return bool(_unbounded_word_ending(last))
+
+
+def _unbounded_word_ending(text: str) -> str:
+    """The whole word some pass reads with no boundary before it (:data:`_UNBOUNDED_WORDS`,
+    compared lower-cased) that ``text`` ends in, lower-cased, or ``""`` where it ends in none."""
+    lower = text.lower()
+    return next((word for word in _UNBOUNDED_WORDS if lower.endswith(word)), "")
 
 
 def _ends_in_camel_head(rest: str) -> bool:
@@ -2704,13 +2711,10 @@ def _glued_mask(text: str, stop: int, rest: str) -> str:
     ``ZqMSH`` masks to ``XxMSH``. Punctuation completes no mere head (:func:`_maskable_rest`),
     so ``Zqjohn`` there masks whole. Before a space, a line break or the text's end, every letter
     and digit is masked, as before: those rules refuse a word ending in a head there instead."""
-    mask = rest.translate(_SHAPE)
     follower = text[stop : stop + 1]
-    if not follower or follower.isspace():
-        return mask
-    lower = rest.lower()
-    kept = next((word for word in _UNBOUNDED_WORDS if lower.endswith(word)), "")
-    return mask[: len(mask) - len(kept)] + rest[len(rest) - len(kept) :]
+    glued = bool(follower) and not follower.isspace()
+    cut = len(rest) - (len(_unbounded_word_ending(rest)) if glued else 0)
+    return rest[:cut].translate(_SHAPE) + rest[cut:]
 
 
 def _glued_end_tag_rest(
@@ -2848,7 +2852,12 @@ def _maskable_rest(
     value that ends the answer do not apply, and nor do those for a value glued to what follows
     where only whitespace stands between the value and the notes (BACKLOG #5925). Before this, a
     value right at the note was judged as ending the text, and one holding a digit printed whole
-    behind a clamp."""
+    behind a clamp.
+
+    A rest glued to punctuation may end in a whole word read with no boundary before it (BACKLOG
+    #4722), so a caller with such a follower masks it with :func:`_glued_mask`, never by
+    translating it whole. :func:`_end_tag_rest` translates whole, which is safe only because it
+    calls this where whitespace alone follows."""
     rest = text[end:stop]
     words = _rest_words(rest, camel=False)
     if words is None:
@@ -3211,17 +3220,19 @@ def safe_name(name: str) -> str:
     **The label must survive :func:`redact`, or the correlation it gives is lost (BACKLOG #7091).**
     About one digest in 14,000 opens with twelve decimal digits starting ``19`` or ``20``, which
     :data:`_DATE_RUN`'s eight-to-fourteen-digit arm reads as a date, so ``[name:193065794130.hl7]``
-    reached the log as ``[name:[redacted].hl7]``. Such a name takes the twelve characters from the
-    digest's second one instead. That window opens ``9`` or ``0``, which no date arm over a bare
-    digit run opens with, so the second label always survives. The rule is the same for every call,
-    so the label stays stable; the pattern is unchanged, so nothing masks less."""
+    reached the log as ``[name:[redacted].hl7]``. Such a name takes the first later twelve-character
+    window of the digest that no date pattern reads. Today that is always the next one, which opens
+    ``9`` or ``0``, and no date arm over a bare digit run opens with either. The rule is the same for
+    every call, so the label stays stable; the pattern is unchanged, so nothing masks less."""
     base = _basename(name)
     digest = hashlib.sha256(base.encode("utf-8", "surrogatepass")).hexdigest()
     suffix = _safe_suffixes(base)
-    label = f"[name:{digest[:_NAME_DIGEST_CHARS]}{suffix}]"
-    if _DATE_RUN.search(label) is None:
-        return label
-    return f"[name:{digest[1 : _NAME_DIGEST_CHARS + 1]}{suffix}]"
+    labels = (
+        f"[name:{digest[start : start + _NAME_DIGEST_CHARS]}{suffix}]"
+        for start in range(len(digest) - _NAME_DIGEST_CHARS + 1)
+    )
+    first = f"[name:{digest[:_NAME_DIGEST_CHARS]}{suffix}]"
+    return next((label for label in labels if _DATE_RUN.search(label) is None), first)
 
 
 def safe_exc(
@@ -3286,8 +3297,9 @@ def safe_exc(
         return f"{name}: {_HOLDER_TEXT}"
     raw = str(exc) if engine is None else engine
     # A backslash is an ordinary character in a POSIX or SFTP name, so the part after the last `/`
-    # is swapped too, which keeps such a name ending in a backslash whole.
-    tail = file_name.rsplit("/", 1)[-1] if file_name else ""
+    # is swapped too, which keeps such a name ending in a backslash whole. Trailing `/` go first,
+    # as in `_basename` (BACKLOG #6130), or `drops/Zq\Vandt/` would leave that part empty.
+    tail = file_name.rstrip("/").rsplit("/", 1)[-1] if file_name else ""
     if file_name and (base := _basename(file_name) or tail):
         label = safe_name(file_name)
         # An OSError quotes its path with repr(), so a name holding a control, a non-printable or a
