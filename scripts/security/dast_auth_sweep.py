@@ -83,7 +83,7 @@ import sys
 from collections.abc import Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import httpx
 
@@ -980,7 +980,11 @@ def evaluate(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list
     return 0, []
 
 
-def annotation_level(*, canary: str | None, code: int) -> str:
+AnnotationLevel = Literal["error", "warning", "notice"]
+"""The workflow-command names GitHub turns into annotations; any other name prints as plain log."""
+
+
+def annotation_level(*, canary: str | None, code: int) -> AnnotationLevel:
     """The GitHub annotation level for this run's reported lines — ``"notice"`` or ``"error"``.
 
     A DETECTING canary produces hundreds of findings BY DESIGN; they are that step's expected outcome,
@@ -1087,6 +1091,22 @@ def receipt_lines(receipt: dict[str, Any], policy: dict[str, Any], verdict: str)
     ]
 
 
+def workflow_value(text: str) -> str:
+    """``text`` escaped as a GitHub workflow-command value, the way the Actions toolkit escapes one.
+
+    A workflow command ends at the first line break, so an unescaped exception or policy-sourced
+    string with one would cut the annotation short and print the rest as raw stderr lines, and a
+    line of it that starts ``::`` would be read as a new workflow command (BACKLOG #5443, S28-81).
+    ``%`` goes first, so a literal ``%0A`` in the text is not decoded as a line feed.
+    """
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def annotate(level: AnnotationLevel, message: str) -> None:
+    """Print ``message`` to stderr as ONE ``::<level>::`` workflow command, its value escaped."""
+    print(f"::{level}::{workflow_value(message)}", file=sys.stderr)
+
+
 def _emit(lines: list[str], summary: Path | None) -> None:
     for line in lines:
         print(f"{_PREFIX}: {line}")
@@ -1101,10 +1121,10 @@ def _emit(lines: list[str], summary: Path | None) -> None:
     except OSError as exc:
         # A summary we cannot write is a reporting problem, not a measurement one: say so loudly and
         # let the exit code continue to reflect the SCAN.
-        print(f"::warning::could not append the step summary at {summary}: {exc}", file=sys.stderr)
+        annotate("warning", f"{_PREFIX}: could not append the step summary at {summary}: {exc}")
 
 
-def _run(coro: Coroutine[Any, Any, dict[str, Any]]) -> dict[str, Any]:
+def run_coroutine(coro: Coroutine[Any, Any, dict[str, Any]]) -> dict[str, Any]:
     """Drive the sweep to completion from either a sync or an async caller.
 
     ``asyncio.run()`` cannot nest, and the pytest suite shares ONE session-scoped event loop — so a
@@ -1135,20 +1155,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         policy = load_policy(args.policy)
     except PolicyError as exc:
-        print(f"::error::{_PREFIX}: {exc} (fail closed)", file=sys.stderr)
+        annotate("error", f"{_PREFIX}: {exc} (fail closed)")
         return 2
 
     try:
-        receipt = _run(run_sweep(policy, canary=args.canary))
+        receipt = run_coroutine(run_sweep(policy, canary=args.canary))
     except DastTargetUnusable as exc:
-        print(
-            f"::error::{_PREFIX}: the scan target is unusable -- {exc} Refusing to report a result "
+        annotate(
+            "error",
+            f"{_PREFIX}: the scan target is unusable -- {exc} Refusing to report a result "
             "(fail closed).",
-            file=sys.stderr,
         )
         return 2
     except PolicyError as exc:
-        print(f"::error::{_PREFIX}: {exc} (fail closed)", file=sys.stderr)
+        annotate("error", f"{_PREFIX}: {exc} (fail closed)")
         return 2
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see below
         # EVERY could-not-measure path must be 2, including the ones nobody enumerated. Without this
@@ -1157,10 +1177,10 @@ def main(argv: list[str] | None = None) -> int:
         # a run that never talked to the app would be indistinguishable from one that measured and
         # found defects. Worse, the CI canary loop reads exit 1 as "the canary detected the injected
         # defect", so a crashed canary would certify a detection that never happened.
-        print(
-            f"::error::{_PREFIX}: the sweep failed to run to completion "
+        annotate(
+            "error",
+            f"{_PREFIX}: the sweep failed to run to completion "
             f"({type(exc).__name__}: {exc}). Refusing to report a result (fail closed).",
-            file=sys.stderr,
         )
         return 2
 
@@ -1170,12 +1190,10 @@ def main(argv: list[str] | None = None) -> int:
         # The same reason as the sweep's catch-all above (BACKLOG #5443): load_policy checks the
         # policy's shape, but whatever still raises while judging or reporting the receipt must exit 2,
         # not CPython's 1, which the canary loop would read as a detection.
-        # Escaped as a workflow-command value, so a message with a newline stays one annotation.
-        why = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(
-            f"::error::{_PREFIX}: judging or reporting the sweep failed "
-            f"({type(exc).__name__}: {why}). Refusing to report a result (fail closed).",
-            file=sys.stderr,
+        annotate(
+            "error",
+            f"{_PREFIX}: judging or reporting the sweep failed "
+            f"({type(exc).__name__}: {exc}). Refusing to report a result (fail closed).",
         )
         # The measured counts are still evidence: the receipt is written, marked as such.
         receipt["verdict"] = "COULD NOT MEASURE (fail closed)"
@@ -1188,7 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
         except (OSError, ValueError, TypeError) as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
+            annotate("error", f"{_PREFIX}: could not write {args.receipt}: {exc}")
             return 2
 
     return code
@@ -1225,7 +1243,7 @@ def _report(
 
     level = annotation_level(canary=canary, code=code)
     for error in errors:
-        print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
+        annotate(level, f"{_PREFIX}: {error}")
     return code
 
 
