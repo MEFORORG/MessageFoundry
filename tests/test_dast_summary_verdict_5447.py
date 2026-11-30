@@ -20,6 +20,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
@@ -222,7 +223,8 @@ def test_only_a_pass_or_findings_judgment_is_named(verdict: str, expected: str) 
 
 
 # Every failure point after judging, driven for both sweeps. Each run is judged PASS, so the
-# invariant is that a run exiting 2 leaves no receipt file carrying "PASS".
+# invariant is that a run exiting 2 leaves no receipt of THIS run carrying "PASS" at an uploaded
+# name. An earlier run's receipt that cannot be removed is the one exception, named for discarding.
 
 _REAL_WRITE_TEXT = Path.write_text
 _REAL_OPEN = Path.open
@@ -366,23 +368,76 @@ def test_a_receipt_path_with_no_name_exits_2(
     assert _UNWRITTEN in summary.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("sweep", ["auth", "ingress"])
+def test_a_directory_at_the_receipt_path_is_not_named_for_discarding(
+    sweep: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A directory is no earlier receipt: the sweep neither removes it nor says to discard it."""
+    blocked = tmp_path / "receipt-dir"
+    blocked.mkdir()
+    assert _run_sweep(sweep, tmp_path, monkeypatch, "--receipt", str(blocked)) == 2
+    err = capsys.readouterr().err
+    assert "discard" not in err, err
+    assert blocked.is_dir()
+
+
+_UPLOAD_KEY = re.compile(r"^\s*[\w-]+:")
+
+
+def _upload_globs(text: str) -> list[str]:
+    """The entries of every ``path: |`` block in a workflow, comment lines skipped."""
+    globs: list[str] = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() != "path: |":
+            continue
+        for entry in lines[i + 1 :]:
+            if not entry.strip() or _UPLOAD_KEY.match(entry):
+                break
+            if not entry.strip().startswith("#"):
+                globs.append(entry.strip())
+    return globs
+
+
+_RECEIPT_NAMES = (
+    "dast-auth-receipt.json",
+    "canary-bfla.json",
+    "dast-ingress-receipt.json",
+    "ingress-canary-x.json",
+)
+
+
+def _uploaded_staging_files(globs: list[str]) -> list[str]:
+    return [
+        staged
+        for name in _RECEIPT_NAMES
+        for staged in (f"{name}.partial", f"{name}.judged.partial")
+        if any(fnmatch.fnmatch(staged, g) for g in globs)
+    ]
+
+
 def test_dast_yml_uploads_no_staging_file() -> None:
     """A staging file left by a failed removal can hold this run's PASS; the upload globs must not
     match it. Every globbed receipt name ends in .json, and the staging names end in .partial."""
     workflow = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "dast.yml"
-    globs: list[str] = []
-    lines = workflow.read_text(encoding="utf-8").splitlines()
-    for i, line in enumerate(lines):
-        if line.strip() == "path: |":
-            j = i + 1
-            while j < len(lines) and lines[j].strip() and ":" not in lines[j]:
-                globs.append(lines[j].strip())
-                j += 1
-    assert any("receipt" in g for g in globs), globs  # positive control: the receipts are read
-    for name in ("dast-auth-receipt.json", "canary-bfla.json", "dast-ingress-receipt.json"):
+    globs = _upload_globs(workflow.read_text(encoding="utf-8"))
+    for name in _RECEIPT_NAMES:  # positive control: every receipt is still uploaded
         assert any(fnmatch.fnmatch(name, g) for g in globs), (name, globs)
-        for staged in (f"{name}.partial", f"{name}.judged.partial"):
-            assert not any(fnmatch.fnmatch(staged, g) for g in globs), (staged, globs)
+    assert not any(g.startswith("#") for g in globs), globs
+    assert _uploaded_staging_files(globs) == [], globs
+
+
+def test_control_a_widened_glob_would_upload_a_staging_file() -> None:
+    """Negative control: the check above fires on a glob that matches the staging names."""
+    widened = (
+        "      path: |\n        dast-auth-receipt.json\n        ingress-canary-*\n      if: x\n"
+    )
+    globs = _upload_globs(widened)
+    assert globs == ["dast-auth-receipt.json", "ingress-canary-*"], globs
+    assert _uploaded_staging_files(globs) == [
+        "ingress-canary-x.json.partial",
+        "ingress-canary-x.json.judged.partial",
+    ]
 
 
 @pytest.mark.parametrize("sweep", ["auth", "ingress"])
@@ -412,7 +467,10 @@ def test_a_failed_judged_write_is_reported_before_the_summary(
     args = ("--summary", str(summary), "--receipt", str(receipt))
     assert _run_sweep(sweep, tmp_path, monkeypatch, *args) == 2
     assert json.loads(receipt.read_text(encoding="utf-8"))["verdict"] == _CNM
-    assert _UNWRITTEN in summary.read_text(encoding="utf-8")
+    text = summary.read_text(encoding="utf-8")
+    assert _UNWRITTEN not in text, text  # the receipt WAS written; it reads could-not-measure
+    unrecorded = "the receipt reads could-not-measure; the judged verdict was not recorded"
+    assert f"{_CNM}: {unrecorded} (judged PASS)" in text, text
     assert not (tmp_path / f"{receipt.name}.judged.partial").exists()
 
 

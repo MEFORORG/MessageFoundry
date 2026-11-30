@@ -1318,14 +1318,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     judged = code
     # The two-step receipt write; the comment above _dump in dast_auth_sweep.py says why.
-    receipt_written, staged = True, None
+    problem, staged = None, None
     if args.receipt is not None:
-        receipt_written, staged = _stage_receipt(args.receipt, receipt, _PREFIX, ensure_ascii=True)
-    if not receipt_written:
+        problem, staged = _stage_receipt(args.receipt, receipt, _PREFIX, ensure_ascii=True)
+    if problem is not None:
         code = 2
     try:
-        if not receipt_written:
-            lines = receipt_lines(receipt, _unwritten_receipt_verdict(verdict))
+        if problem is not None:
+            lines = receipt_lines(receipt, _unwritten_receipt_verdict(verdict, problem))
         # The judged code, as before the receipt write moved ahead of reporting: a receipt that could
         # not be written does not turn a detecting canary's expected findings into errors; the write
         # failure is its own error above.

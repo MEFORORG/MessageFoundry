@@ -3105,7 +3105,7 @@ def _pattern_tokens(
                 # ``/* createHmac() is keyed */ createHmac('sha512', key)`` still adds a marked
                 # bare ``mac:createHmac``. Leaving out every bare match on such a line would also
                 # drop a second, real call the lexer blanked by a misread, which only this scan
-                # finds (the hold's wider wording; BACKLOG #5578).
+                # finds (BACKLOG #5578).
                 if not (alg or ref) and _confirmed_with_value(pattern, match.start(), lexed):
                     continue
             if ref:
