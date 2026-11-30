@@ -219,7 +219,14 @@ def test_the_optional_list_is_exactly_what_stays_optional(cls: type[Any]) -> Non
 #: The account and approval writes whose ``audits`` sequence is required with no default (BACKLOG
 #: #5070), so a caller states what commits with the write, ``()`` included, rather than leave it out.
 AUDITS_REQUIRED = frozenset(
-    {"create_user", "set_user_username", "update_user_profile", "reject_seal_failed_approval"}
+    {
+        "create_user",
+        "set_user_username",
+        "update_user_profile",
+        "reject_seal_failed_approval",
+        # BACKLOG #8289 item 31: the re-auth's lockout clear carries its rows in the reset.
+        "record_login_success",
+    }
 )
 
 
