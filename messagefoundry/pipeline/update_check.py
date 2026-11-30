@@ -59,6 +59,10 @@ class PinnedVersionUnreadable(Exception):
     BACKLOG #6836). The message names the cause through ``safe_exc`` and carries no file content."""
 
 
+class _ReadCancelledAtStop(Exception):
+    """A read :meth:`UpdateCheckRunner.stop` cancelled while it was still queued, so it never ran."""
+
+
 @dataclass(frozen=True)
 class UpdateCheckResult:
     """The outcome of one no-network version diff (#30). Carries only version strings (no PHI)."""
@@ -126,8 +130,7 @@ def installed_pinned_version() -> str | None:
     for a METADATA file that is not UTF-8, ``UnicodeDecodeError``, a ``ValueError``. An error of any
     other kind still propagates; the supervised loop logs it. ``importlib.metadata`` also reads an
     import-path directory it cannot list as one holding no distribution, so such a failure returns
-    ``None``; :meth:`UpdateCheckRunner.run_once` keeps a previous pinned version over that ``None``.
-    The ``Version`` is read with ``.get`` rather than through ``metadata.version``, which for a
+    ``None`` rather than raising, and the runner then records ``pinned_version=None``. The ``Version`` is read with ``.get`` rather than through ``metadata.version``, which for a
     METADATA file with no ``Version`` returns ``None`` with a DeprecationWarning that it will become
     a ``KeyError``, and raises that warning where warnings are errors."""
     cause: str | None = None
@@ -162,7 +165,8 @@ class UpdateCheckRunner:
     """Periodically runs the no-network version diff and raises an ``update_available`` alert when the
     running build is older than the installed/pinned one. Construct with the ``[update_check]`` settings;
     call :meth:`start`/:meth:`stop` for the supervised loop, or await :meth:`run_once` for a single
-    pass (tests); :meth:`stop` also shuts down the pool a lone :meth:`run_once` made. :attr:`latest` exposes the most recent result for the ``/status`` field."""
+    pass (tests); :meth:`stop` also shuts down the pool a lone :meth:`run_once` made.
+    :attr:`latest` exposes the most recent result for the ``/status`` field."""
 
     def __init__(
         self,
@@ -188,8 +192,8 @@ class UpdateCheckRunner:
         # blocked on a stalled share holds none of the default executor's workers, which the rest of
         # the engine shares. Made on first use and shut down by stop().
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
-        # The running read, so stop() can wait a bounded time for it.
-        self._work: asyncio.Future[str | None] | None = None
+        # The reads not yet ended, so stop() can wait a bounded time for them.
+        self._works: set[asyncio.Future[str | None]] = set()
 
     @property
     def enabled(self) -> bool:
@@ -225,35 +229,38 @@ class UpdateCheckRunner:
     async def stop(self) -> None:
         """Signal the loop, await its exit, then wait for a running read to end (idempotent).
 
-        A read still running in the runner's thread is waited for up to :data:`_STOP_WAIT_SECONDS`
-        (vault BACKLOG #6836). A read blocked on a stalled file system outlasts that wait: stop logs
-        it and returns; the loop's pass is cancelled, so it applies nothing from that read. That
-        thread is a pool worker, which the interpreter joins at exit, so a read that never returns
-        holds the process's exit, not this stop."""
+        The pool is shut down first, which cancels a read still queued in it; a read already
+        running in the runner's thread is then waited for up to :data:`_STOP_WAIT_SECONDS` (vault
+        BACKLOG #6836). A read blocked on a stalled file system outlasts that wait: stop logs it and
+        returns; the loop's pass is cancelled, so it applies nothing from that read, though a direct
+        :meth:`run_once` caller's pass still applies its own read when it ends. That thread is a
+        pool worker, which the interpreter joins at exit, so a read that never returns holds the
+        process's exit, not this stop. A :meth:`run_once` after the last stop makes a pool that
+        only another stop shuts down."""
         self._stop.set()
         task, self._task = self._task, None
-        work, self._work = self._work, None
+        works, self._works = self._works, set()
         # Taken now, so a start() during the wait below makes a fresh pool rather than queue behind
-        # this one, and a cancelled stop still shuts it down.
+        # this one.
         executor, self._executor = self._executor, None
-        try:
-            if task is not None:
-                task.cancel()
-                try:  # noqa: SIM105
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            if work is not None and not work.done():
-                await asyncio.wait({work}, timeout=_STOP_WAIT_SECONDS)
-                if not work.done():
-                    log.warning(
-                        "update check still reading the installed version metadata %gs after "
-                        "stop; stop returns without it",
-                        _STOP_WAIT_SECONDS,
-                    )
-        finally:
-            if executor is not None:
-                executor.shutdown(wait=False, cancel_futures=True)
+        if executor is not None:
+            # Before the wait, so the wait covers only a read that is running, never a queued one.
+            executor.shutdown(wait=False, cancel_futures=True)
+        if task is not None:
+            task.cancel()
+            try:  # noqa: SIM105
+                await task
+            except asyncio.CancelledError:
+                pass
+        running = {work for work in works if not work.done()}
+        if running:
+            await asyncio.wait(running, timeout=_STOP_WAIT_SECONDS)
+            if not all(work.done() for work in running):
+                log.warning(
+                    "update check still reading the installed version metadata %gs after "
+                    "stop; stop returns without it",
+                    _STOP_WAIT_SECONDS,
+                )
 
     async def _run(self) -> None:
         # One isolated pass at once, then one per interval; an error in a pass is logged and the loop
@@ -281,15 +288,19 @@ class UpdateCheckRunner:
         build is older. The one pass the supervised loop and every caller await: the metadata read runs
         in the runner's own thread, never on the event loop, and the diff and alert run back on the
         loop (vault BACKLOG #6836). A read that raises :class:`PinnedVersionUnreadable` is logged and
-        keeps the previous result, and so is a read that finds no distribution after an earlier
-        pass read a version, since an import-path directory that cannot be listed reads as no
-        distribution; so a transient failure does not clear a known update. With no previous
-        result a failed read records ``pinned_version=None``. A kept result is not marked as kept
-        on ``/status``, and raises no alert again. Side effects beyond the (best-effort) alert and
-        the stored result: the first call makes the runner's one-thread pool, which :meth:`stop`
-        shuts down. Never raises on a sink error."""
+        keeps the previous result, so a transient read failure does not clear a known update; with
+        no previous result it records ``pinned_version=None``. A kept result is not marked as kept
+        on ``/status``, and raises no alert again. A read that :meth:`stop` cancelled before it ran
+        stores nothing and returns the previous result, or with none an unstored
+        ``pinned_version=None`` result. Side effects beyond the (best-effort) alert and the stored
+        result: the first call makes the runner's one-thread pool, which :meth:`stop` shuts down.
+        Never raises on a sink error."""
         try:
             pinned = await self._read_pinned()
+        except _ReadCancelledAtStop:
+            return self._latest or UpdateCheckResult(
+                current_version=self._current_version, pinned_version=None, update_available=False
+            )
         except PinnedVersionUnreadable as exc:
             previous = self._latest
             if previous is not None:
@@ -297,38 +308,30 @@ class UpdateCheckRunner:
                 return previous
             log.warning("update check: %s", exc)
             pinned = None
-        previous = self._latest
-        if pinned is None and previous is not None and previous.pinned_version is not None:
-            log.warning(
-                "update check: the installed distribution was not found after an earlier pass "
-                "read its version; keeping the previous result"
-            )
-            return previous
         return self._apply(pinned)
 
     async def _read_pinned(self) -> str | None:
         """Read the pinned version in the runner's own thread, as CertExpiryRunner reads its files.
 
         A cancel while the thread runs leaves the read to end on its own; :meth:`stop` waits a
-        bounded time for it, and its failure, which nothing else reads, is logged. A read still
-        queued when :meth:`stop` shuts the pool down never runs, and reads as unreadable rather
-        than as a cancel of a caller nobody cancelled."""
+        bounded time for it, and its failure, which nothing else reads, is logged if the loop is
+        still running when it ends. A read still queued when :meth:`stop` shuts the pool down never
+        runs, and raises :class:`_ReadCancelledAtStop` rather than a ``CancelledError`` into a
+        caller nobody cancelled."""
         loop = asyncio.get_running_loop()
         # As asyncio.to_thread does, so the thread logs under the pass's context.
         context = contextvars.copy_context()
         work = loop.run_in_executor(self._pool(), context.run, self._pinned_source)
-        self._work = work
+        self._works.add(work)
+        # A read that ended needs no waiting for, so it is not kept until the next stop.
+        work.add_done_callback(self._works.discard)
         try:
             await asyncio.wait({work})
         except asyncio.CancelledError:
             work.add_done_callback(_log_abandoned_failure)
             raise
-        finally:
-            # A read that ended needs no waiting for, so it is not kept until the next.
-            if work.done() and self._work is work:
-                self._work = None
         if work.cancelled():
-            raise PinnedVersionUnreadable("the read was cancelled when the update check stopped")
+            raise _ReadCancelledAtStop
         return work.result()
 
     def _pool(self) -> concurrent.futures.ThreadPoolExecutor:

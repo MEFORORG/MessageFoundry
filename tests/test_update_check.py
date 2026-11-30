@@ -441,9 +441,9 @@ async def test_stop_returns_within_its_bound_while_a_read_is_hung(
     try:
         await until(entered.is_set, "the read started")
         executor = runner._executor
-        work = runner._work
         assert executor is not None  # the runner's own pool, not the default executor
-        assert work is not None
+        assert len(runner._works) == 1
+        (work,) = runner._works
         loop = asyncio.get_running_loop()
         started = loop.time()
         with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
@@ -492,31 +492,11 @@ async def test_stop_waits_for_a_read_that_ends_within_its_bound() -> None:
         await runner.stop()
 
 
-async def test_no_distribution_after_a_read_version_keeps_the_previous_result(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """importlib.metadata reads an import-path directory it cannot list as one holding no
-    distribution, so a None after an earlier pass read a version must not clear a known update."""
-    versions: list[str | None] = ["0.3.0", None]
-    runner = UpdateCheckRunner(
-        UpdateCheckSettings(), current_version="0.2.9", pinned_source=lambda: versions.pop(0)
-    )
-    try:
-        first = await runner.run_once()
-        assert first.update_available is True
-        with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
-            second = await runner.run_once()
-        assert second == first and runner.latest == first
-        assert "was not found after an earlier pass" in caplog.text
-    finally:
-        await runner.stop()
-
-
-async def test_a_read_still_queued_at_stop_is_unreadable_not_a_cancel(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_a_read_still_queued_at_stop_is_not_a_cancel_and_stores_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A caller whose read is queued behind a hung one when stop() shuts the pool down was not
-    cancelled, so it must not get CancelledError."""
+    cancelled, so it must not get CancelledError, and a read that never ran stores no result."""
     monkeypatch.setattr(update_check_mod, "_STOP_WAIT_SECONDS", 0.1)
     entered = threading.Event()
     release = threading.Event()
@@ -532,9 +512,14 @@ async def test_a_read_still_queued_at_stop_is_unreadable_not_a_cancel(
         await until(entered.is_set, "the first read started")
         queued = asyncio.create_task(runner.run_once())
         await asyncio.sleep(0)
-        await runner.stop()
+        assert len(runner._works) == 2
+        with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
+            await runner.stop()
         result = await asyncio.wait_for(queued, 10.0)
         assert result.pinned_version is None and result.update_available is False
+        assert runner.latest is None
+        # Only the running read is waited for and named; the queued one was cancelled first.
+        assert caplog.text.count("still reading the installed version metadata") == 1
     finally:
         release.set()
         await asyncio.wait_for(holder, 10.0)
