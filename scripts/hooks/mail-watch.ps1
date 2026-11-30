@@ -486,9 +486,9 @@ try {
                 # Stop drain shows it.
                 $wakeFile = Join-Path $boxDir "$WAKE_OUT_PREFIX$([guid]::NewGuid().ToString('N'))$WAKE_OUT_SUFFIX"
                 $out = $null
-                # A child cannot start in a deleted folder, and the block above the loop lets the starting
-                # folder be deleted. The drain then starts in the folder the box is keyed on instead.
-                if (-not (Test-Path -LiteralPath (Get-Location).ProviderPath)) { Set-Location -LiteralPath $boxPath }
+                # The block above the loop lets the starting folder be deleted, and a file can then take
+                # its name. The drain then starts in the folder the box is keyed on instead.
+                if (-not (Test-Path -LiteralPath (Get-Location).ProviderPath -PathType Container)) { Set-Location -LiteralPath $boxPath }
                 # The drain refuses a payload cwd that is gone, and with no pin it then reads no box. So
                 # it is handed the box folder, which arming resolved that cwd to, with the other fields
                 # it and _hookinput.ps1 read. Where the box folder is gone too, nothing wakes, at least

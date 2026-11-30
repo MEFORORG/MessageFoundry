@@ -606,9 +606,8 @@ Two results, and the second is the one that matters:
 >    | exists and is empty, as a `Stop` drain leaves it | 0.92 to 1.14 s | 0.61 to 0.66 s | 118 to 144 MB |
 >    | never created | 0.39 to 0.61 s | 0.45 to 0.72 s | 120 to 142 MB |
 >
->    One pass of the loop body, timed in-process over 2000 passes, fell from 9.5 ms to 0.6 ms of CPU
->    for an empty inbox; for a missing one, both are about 1 ms, and the whole-process difference is
->    inside the run-to-run spread. A bare `pwsh` sleeping in a loop held 79 to 95 MB, so most of a
+>    For an inbox that was never created, the old and new ranges overlap, so the difference is inside
+>    the run-to-run spread. A bare `pwsh` sleeping in a loop held 79 to 95 MB, so most of a
 >    watcher's memory is the process, and nothing here reduces it: an idle session's watcher holds
 >    about 120 to 140 MB for up to four hours. At about 0.5 percent of one core, four idle hours cost
 >    about 75 s of CPU. **The poll interval stays 3 s:** paired runs at 5 s used MORE CPU than at

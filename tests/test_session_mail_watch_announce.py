@@ -397,10 +397,17 @@ def test_the_watcher_stops_when_the_process_that_started_it_ends(
     assert len(_inbox(repo)) == 1 and not receipts(repo)
 
 
+@pytest.mark.parametrize(
+    "by_file", [pytest.param(False, id="deleted"), pytest.param(True, id="replaced-by-file")]
+)
 def test_the_starting_folder_can_be_deleted_and_mail_still_wakes(
-    repo: Path, tmp_path: Path
+    repo: Path, tmp_path: Path, by_file: bool
 ) -> None:
-    """Windows will not delete a live process's current directory, and a wake must survive the delete."""
+    """Windows will not delete a live process's current directory, and a wake must survive the delete.
+
+    A file can take the deleted folder's name. A drain started there cannot run, so the watcher must
+    treat that name as gone too; the plain delete is the control.
+    """
     start = repo / "start"
     start.mkdir()
     proc = _start(start, "Stop", max_wait=30, cwd=repo)
@@ -408,6 +415,9 @@ def test_the_starting_folder_can_be_deleted_and_mail_still_wakes(
         _wait_armed(repo)
         start.rmdir()
         assert not start.exists()
+        if by_file:
+            start.write_text("a file took the folder's name\n", encoding="utf-8")
+            assert start.is_file()
         assert proc.poll() is None, "the watcher ended before the folder was deleted"
         seed(repo, tmp_path, [{"body": "sent after the delete"}])
     finally:
@@ -416,15 +426,19 @@ def test_the_starting_folder_can_be_deleted_and_mail_still_wakes(
     assert "sent after the delete" in err, err
 
 
+@pytest.mark.parametrize(
+    "by_file", [pytest.param(False, id="deleted"), pytest.param(True, id="replaced-by-file")]
+)
 @pytest.mark.parametrize("pinned", [pytest.param(False, id="no-pin"), pytest.param(True, id="pin")])
 def test_mail_still_wakes_once_the_folder_the_payload_names_is_deleted(
-    repo: Path, tmp_path: Path, pinned: bool
+    repo: Path, tmp_path: Path, pinned: bool, by_file: bool
 ) -> None:
     """The drain refuses a payload cwd that is gone, so the watcher names the box folder instead.
 
     On main the delete fails while the watcher holds the folder, and the alert wakes the session.
     With no pin the drain has nothing else to answer for, so only the watcher's substitute can wake
-    it. The pinned case is the control: its pin answers either way.
+    it. The pinned case is the control: its pin answers either way. A file that takes the folder's
+    name leaves both the payload's folder and the watcher's own starting folder gone.
     """
     start = repo / "start"
     start.mkdir()
@@ -435,6 +449,9 @@ def test_mail_still_wakes_once_the_folder_the_payload_names_is_deleted(
         _wait_armed(repo)
         start.rmdir()
         assert not start.exists()
+        if by_file:
+            start.write_text("a file took the folder's name\n", encoding="utf-8")
+            assert start.is_file()
         assert proc.poll() is None, "the watcher ended before the folder was deleted"
         seed(repo, tmp_path, [{"kind": "alert", "body": "sent after the payload folder went"}])
     finally:
