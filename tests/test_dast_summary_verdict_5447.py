@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #5447 added closing step 2: a DAST step summary never says PASS on a run that exits 2.
+
+Both sweeps appended the step summary with the verdict before writing the receipt, and a receipt
+that could not be written then turned the exit code into 2. The job page read PASS for a run that
+had refused to report a result. The receipt is now written first, and a failure there is the
+verdict the summary shows.
+
+No live sweep runs here: ``_run`` is stubbed to hand back a receipt, and the receipt path is a
+directory, so writing it fails the way a full or read-only disk would.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from scripts.security import dast_ingress_sweep as ingress_sweep
+from tests.test_dast_auth_sweep import _policy as _auth_policy
+from tests.test_dast_policy_shape_5443 import _main as _auth_main
+from tests.test_dast_policy_shape_5443 import _receipt as _auth_receipt
+from tests.test_dast_policy_shape_5443 import _stub_sweep as _stub_auth_sweep
+
+_CNM = "COULD NOT MEASURE (fail closed)"
+
+
+def test_control_auth_sweep_summary_says_pass_when_the_receipt_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = _auth_policy()
+    _stub_auth_sweep(monkeypatch, _auth_receipt(policy))
+    summary = tmp_path / "summary.md"
+    receipt = tmp_path / "receipt.json"
+    assert _auth_main(tmp_path, policy, "--summary", str(summary), "--receipt", str(receipt)) == 0
+    assert "\n- PASS\n" in summary.read_text(encoding="utf-8")
+
+
+def test_auth_sweep_summary_does_not_say_pass_when_the_receipt_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = _auth_policy()
+    _stub_auth_sweep(monkeypatch, _auth_receipt(policy))
+    summary = tmp_path / "summary.md"
+    unwritable = tmp_path / "receipt-dir"
+    unwritable.mkdir()
+    code = _auth_main(tmp_path, policy, "--summary", str(summary), "--receipt", str(unwritable))
+    assert code == 2
+    text = summary.read_text(encoding="utf-8")
+    assert "\n- PASS\n" not in text, text
+    assert f"\n- {_CNM}\n" in text, text
+
+
+def _stub_ingress(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run(coro: Coroutine[Any, Any, dict[str, Any]]) -> dict[str, Any]:
+        coro.close()  # never started: nothing is measured
+        return {"findings": []}
+
+    monkeypatch.setattr(ingress_sweep, "load_policy", lambda _path: {})
+    monkeypatch.setattr(ingress_sweep, "apply_profile", lambda policy, _profile: policy)
+    monkeypatch.setattr(ingress_sweep, "_run", run)
+    monkeypatch.setattr(ingress_sweep, "evaluate", lambda _receipt, _policy: (0, []))
+    monkeypatch.setattr(
+        ingress_sweep, "receipt_lines", lambda _receipt, verdict: [f"## verdict: {verdict}"]
+    )
+
+
+def test_control_ingress_sweep_summary_says_pass_when_the_receipt_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_ingress(monkeypatch)
+    summary = tmp_path / "summary.md"
+    receipt = tmp_path / "receipt.json"
+    assert ingress_sweep.main(["--summary", str(summary), "--receipt", str(receipt)]) == 0
+    assert summary.read_text(encoding="utf-8") == "## verdict: PASS\n"
+
+
+def test_ingress_sweep_summary_does_not_say_pass_when_the_receipt_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_ingress(monkeypatch)
+    summary = tmp_path / "summary.md"
+    unwritable = tmp_path / "receipt-dir"
+    unwritable.mkdir()
+    assert ingress_sweep.main(["--summary", str(summary), "--receipt", str(unwritable)]) == 2
+    assert summary.read_text(encoding="utf-8") == f"## verdict: {_CNM}\n"

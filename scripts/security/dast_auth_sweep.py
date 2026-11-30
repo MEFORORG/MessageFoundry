@@ -1121,6 +1121,9 @@ def _run(coro: Coroutine[Any, Any, dict[str, Any]]) -> dict[str, Any]:
         return pool.submit(asyncio.run, coro).result()
 
 
+_COULD_NOT_MEASURE: Final = "COULD NOT MEASURE (fail closed)"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Authenticated authorization sweep against a live loopback engine listener.",
@@ -1164,8 +1167,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    lines: list[str] | None = None
+    errors: list[str] = []
     try:
-        code = _report(receipt, policy, args.canary, args.summary)
+        code, errors, lines = _judge(receipt, policy)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see below
         # The same reason as the sweep's catch-all above (BACKLOG #5443): load_policy checks the
         # policy's shape, but whatever still raises while judging or reporting the receipt must exit 2,
@@ -1178,9 +1183,11 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         # The measured counts are still evidence: the receipt is written, marked as such.
-        receipt["verdict"] = "COULD NOT MEASURE (fail closed)"
+        receipt["verdict"] = _COULD_NOT_MEASURE
         code = 2
 
+    # The receipt is written before the summary, so a receipt that cannot be written is the verdict
+    # the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
     if args.receipt is not None:
         try:
             args.receipt.write_text(
@@ -1189,19 +1196,35 @@ def main(argv: list[str] | None = None) -> int:
         # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
         except (OSError, ValueError, TypeError) as exc:
             print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            return 2
+            code = 2
+            if lines is not None:
+                lines[-1] = _COULD_NOT_MEASURE
 
+    if lines is None:
+        return code
+    try:
+        level = annotation_level(canary=args.canary, code=code)
+        for error in errors:
+            print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
+        # Last, so nothing that can still raise follows a summary carrying the verdict.
+        _emit(lines, args.summary)
+    except Exception as exc:  # noqa: BLE001 - the same reason as the judging catch-all above
+        print(
+            f"::error::{_PREFIX}: reporting the sweep failed ({type(exc).__name__}). "
+            "Refusing to report a result (fail closed).",
+            file=sys.stderr,
+        )
+        return 2
     return code
 
 
-def _report(
-    receipt: dict[str, Any], policy: dict[str, Any], canary: str | None, summary: Path | None
-) -> int:
-    """Judge ``receipt``, record the verdict and floors in it, emit the receipt lines and the
-    annotations, and return the exit code. ``main`` runs it under one handler, so nothing here
-    can exit 1 by raising."""
+def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str], list[str]]:
+    """Judge ``receipt`` and record the verdict and floors in it; return the exit code, the errors
+    to annotate and the receipt lines, whose last is the verdict. Nothing is emitted here, so
+    ``main`` can write the receipt first. ``main`` runs it under one handler, so nothing here can
+    exit 1 by raising."""
     code, errors = evaluate(receipt, policy)
-    verdict = {0: "PASS", 1: "FINDINGS", 2: "COULD NOT MEASURE (fail closed)"}[code]
+    verdict = {0: "PASS", 1: "FINDINGS", 2: _COULD_NOT_MEASURE}[code]
     receipt["verdict"] = verdict
     receipt["floors"] = {
         name: {"floor": policy.get("floors", {}).get(name), "observed": value}
@@ -1221,12 +1244,7 @@ def _report(
         "observed": receipt["unreached_unexplained"],
     }
 
-    _emit(receipt_lines(receipt, policy, verdict), summary)
-
-    level = annotation_level(canary=canary, code=code)
-    for error in errors:
-        print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
-    return code
+    return code, errors, receipt_lines(receipt, policy, verdict)
 
 
 if __name__ == "__main__":

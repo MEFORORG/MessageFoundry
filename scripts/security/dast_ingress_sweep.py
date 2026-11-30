@@ -1254,6 +1254,9 @@ def receipt_lines(receipt: dict[str, Any], verdict: str) -> list[str]:
     return lines
 
 
+_COULD_NOT_MEASURE = "COULD NOT MEASURE (fail closed)"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Hostile-input pass over the live ingress listeners."
@@ -1297,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt["profile"] = args.profile
     try:
         code, messages = evaluate(receipt, policy)
-        verdict = {0: "PASS", 1: "FINDINGS", 2: "COULD NOT MEASURE (fail closed)"}[code]
+        verdict = {0: "PASS", 1: "FINDINGS", 2: _COULD_NOT_MEASURE}[code]
         receipt["verdict"] = verdict
         lines = receipt_lines(receipt, verdict)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1307,6 +1310,15 @@ def main(argv: list[str] | None = None) -> int:
             f"::error::{_PREFIX}: cannot evaluate the run: {exc!r} (fail closed)", file=sys.stderr
         )
         return 2
+    # The receipt is written before the summary, so a receipt that cannot be written is the verdict
+    # the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
+    if args.receipt is not None:
+        try:
+            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
+            code = 2
+            lines = receipt_lines(receipt, _COULD_NOT_MEASURE)
     print("\n".join(lines))
     if args.summary is not None:
         try:
@@ -1317,12 +1329,6 @@ def main(argv: list[str] | None = None) -> int:
     level = annotation_level(canary=args.canary, code=code)
     for message in messages:
         print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
-    if args.receipt is not None:
-        try:
-            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        except OSError as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            return 2
     return code
 
 
