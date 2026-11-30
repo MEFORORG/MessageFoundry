@@ -8208,6 +8208,51 @@ async def test_a_failed_report_after_a_role_change_still_tells_the_user_with_the
         await store.close()
 
 
+async def test_a_failed_report_after_a_held_role_write_error_raises_the_role_error_first(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vault BACKLOG #8221. The role write's own row meets a defect, which is held; the revoke's
+    retry returns and its report then fails. The user is told, with the count of ended sessions,
+    which ``main`` left off; the role write's error is the one raised, with the report's failure
+    named on it; and the report's ERROR line carries no traceback, which on ``main`` it did once
+    the role write had held an error."""
+    store, _, service, _ = await _scoped_service(_GRP_A)
+    try:
+        notifier = _CapturingNotifier()
+        service._security_notifier = notifier
+        user = await store.get_user_by_username("jdoe")
+        assert user is not None
+        target = () if await store.get_user_role_ids(user.id) else (Role.OPERATOR.value,)
+        revocation = reconcile.SessionRevocation(
+            user.id, user.username, reason="roles_changed", role_ids=target
+        )
+        defect = sqlite3.ProgrammingError("synthetic")
+        refused = _refuse_first(
+            monkeypatch, store, "auth.ad_roles_resynced", defect, via="_append_audit_row"
+        )
+        _refusing_revokes(store, 1)
+        _report_fails(monkeypatch, RuntimeError("synthetic: the held attempt's report failed"))
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(sqlite3.ProgrammingError) as caught,
+        ):
+            await service._apply_reconcile_revocation(
+                revocation, watermark=await service._audit_watermark(), maps_held=True
+            )
+        assert caught.value is defect, "the role write's held error was not the one raised"
+        assert refused == ["jdoe"], "the role write's own row was not the one refused"
+        assert "also raised, and logged where it was raised: RuntimeError" in (
+            caught.value.__notes__
+        )
+        assert [e.event_type for e in notifier.sent] == [ROLES_CHANGED]
+        assert notifier.sent[0].detail.get("sessions_revoked") == 1, "the count was not told"
+        errors = _report_errors(caplog)
+        assert [r.getMessage() for r in errors] == [_REPORT_ERROR]
+        assert errors[0].exc_info is None, "the report's traceback is at ERROR"
+    finally:
+        await store.close()
+
+
 async def test_a_failed_report_logs_its_class_and_account_at_error_and_its_traceback_at_debug(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
