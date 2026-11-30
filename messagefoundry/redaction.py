@@ -3200,10 +3200,22 @@ def safe_name(name: str) -> str:
     allowlist, not a shape (:data:`_SAFE_SUFFIXES`, which records why a length bound was not enough and
     what each entry is derived from). Two of them, so ``.hl7.gz`` survives the gzip mode intact. A
     ``patient.MRN12345`` therefore contributes nothing: its trailing segment is not a format marker,
-    whatever its length."""
+    whatever its length.
+
+    **The label must survive :func:`redact`, or the correlation it gives is lost (BACKLOG #7091).**
+    About one digest in 14,000 opens with twelve decimal digits starting ``19`` or ``20``, which
+    :data:`_DATE_RUN`'s eight-to-fourteen-digit arm reads as a date, so ``[name:193065794130.hl7]``
+    reached the log as ``[name:[redacted].hl7]``. Such a name takes the twelve characters from the
+    digest's second one instead. That window opens ``9`` or ``0``, which no date arm over a bare
+    digit run opens with, so the second label always survives. The rule is the same for every call,
+    so the label stays stable; the pattern is unchanged, so nothing masks less."""
     base = _basename(name)
     digest = hashlib.sha256(base.encode("utf-8", "surrogatepass")).hexdigest()
-    return f"[name:{digest[:_NAME_DIGEST_CHARS]}{_safe_suffixes(base)}]"
+    suffix = _safe_suffixes(base)
+    label = f"[name:{digest[:_NAME_DIGEST_CHARS]}{suffix}]"
+    if _DATE_RUN.search(label) is None:
+        return label
+    return f"[name:{digest[1 : _NAME_DIGEST_CHARS + 1]}{suffix}]"
 
 
 def safe_exc(

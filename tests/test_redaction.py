@@ -1867,6 +1867,27 @@ def test_safe_name_output_survives_the_redactor_unchanged(name: str) -> None:
     assert redact(label) == label
 
 
+#: Synthetic names whose SHA-256 opens with twelve decimal digits starting ``19`` or ``20``, found
+#: by a search over ``drop-<n>.hl7``.
+_DATE_SHAPED_DIGEST_NAMES = ("drop-10376.hl7", "drop-12582.hl7", "drop-17548.hl7")
+
+
+@pytest.mark.parametrize("name", _DATE_SHAPED_DIGEST_NAMES)
+def test_a_date_shaped_digest_label_survives_the_redactor(name: str) -> None:
+    """BACKLOG #7091: ``_DATE_RUN`` read such a digest as a date, and the label printed as
+    ``[name:[redacted].hl7]``, losing the correlation it exists to give."""
+    digest = hashlib.sha256(name.encode()).hexdigest()
+    # The control: the first twelve characters are what the date arm reads.
+    assert redact(f"[name:{digest[:12]}.hl7]") == "[name:[redacted].hl7]"
+    label = safe_name(name)
+    assert re.fullmatch(r"\[name:[0-9a-f]{12}\.hl7\]", label)
+    assert redact(label) == label
+    assert safe_name(name) == label  # stable
+    assert safe_name(name) != safe_name("drop-1.hl7")
+    out = safe_exc(OSError(f"[Errno 2] No such file: '/drops/{name}'"), file_name=name)
+    assert label in out and name not in out
+
+
 @pytest.mark.parametrize("name", IDENTIFIER_SHAPED_NAMES)
 def test_safe_exc_file_name_swaps_the_name_out_of_the_exception_message(name: str) -> None:
     """An OSError renders its path INTO its message, so routing a file source's error arm through
