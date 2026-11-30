@@ -13,15 +13,24 @@ from pathlib import Path
 
 import pytest
 
+from messagefoundry.config.ai_policy import SecurityEnforcement
 from messagefoundry.config.environments import (
     environment_values_from_bytes,
     load_environment_values,
     resolve_values_base_dir,
     values_file_path,
 )
-from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.settings import (
+    AiSettings,
+    EgressSettings,
+    SecuritySettings,
+    hop_posture_from_ai,
+)
+from messagefoundry.config.tls_policy import InsecureHopRefused
 from messagefoundry.config.wiring import (
     EnvRef,
+    OutboundConnection,
+    Registry,
     WiringError,
     display_settings,
     env,
@@ -30,7 +39,11 @@ from messagefoundry.config.wiring import (
     referenced_env_keys,
     resolve_env_settings,
 )
-from messagefoundry.pipeline.wiring_runner import RegistryRunner, _dest_config
+from messagefoundry.pipeline.wiring_runner import (
+    RegistryRunner,
+    _dest_config,
+    build_check_registry,
+)
 
 
 def _write(directory: Path, body: str) -> Path:
@@ -561,6 +574,60 @@ def test_committed_environment_files_define_the_same_keys() -> None:
     assert not missing, (
         f"environment value files disagree on keys (each must define all of {sorted(union)}): {missing}"
     )
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _build_outbound(
+    outbound: OutboundConnection, environment: str, *, enforcement: SecurityEnforcement
+) -> None:
+    """Build ``outbound`` against the committed ``environments/<environment>.toml`` under the hop
+    posture ``enforcement`` derives, through the build check ``messagefoundry check`` runs. The
+    egress allowlist is opened so the hop posture is the only gate this build can meet."""
+    registry = Registry()
+    registry.add_outbound(outbound)
+    values = load_environment_values(
+        base_dir=_REPO_ROOT, dir_name="environments", environment=environment, environ={}
+    )
+    build_check_registry(
+        registry,
+        inbound_bind_host="127.0.0.1",
+        env_values=values,
+        egress=EgressSettings(deny_by_default=False),
+        posture=hop_posture_from_ai(AiSettings(environment=environment), enforcement=enforcement),
+    )
+
+
+def _causes(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    cause: BaseException | None = exc
+    while cause is not None:
+        chain.append(cause)
+        cause = cause.__cause__
+    return chain
+
+
+def test_prod_values_alone_do_not_promote_the_sample_graph_under_the_default_posture() -> None:
+    """BACKLOG #6837: prod.toml's header said swapping it in for dev.toml was the only change
+    between environments. Under the default ``[security].enforcement`` the same OB_ACME_ADT that
+    builds with dev.toml's loopback host is refused with prod.toml's off-loopback host, so the header
+    now names the hop posture. This pins the behaviour the header describes, and the header with it."""
+    default = SecuritySettings().enforcement
+    assert default is SecurityEnforcement.ENFORCE  # the header names "enforce" as the default
+    acme = load_config(_REPO_ROOT / "samples" / "config").outbound["OB_ACME_ADT"]
+
+    _build_outbound(acme, "dev", enforcement=default)  # loopback: builds
+    with pytest.raises(WiringError, match=r"OB_ACME_ADT") as caught:
+        _build_outbound(acme, "prod", enforcement=default)
+    assert any(isinstance(c, InsecureHopRefused) for c in _causes(caught.value))
+    # The refusal is the hop posture's, not the values': the same build under warn crosses.
+    _build_outbound(acme, "prod", enforcement=SecurityEnforcement.WARN)
+
+    prod_toml = _REPO_ROOT / "environments" / "prod.toml"
+    header = prod_toml.read_text(encoding="utf-8").split("\n\n", 1)[0]
+    assert "ONLY thing that changes" not in header
+    assert "[security].enforcement" in header
 
 
 # --- BACKLOG #5322: the value file stays under its base directory ---------------------------------

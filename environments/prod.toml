@@ -1,6 +1,13 @@
 # PROD environment values — resolved by env("key") in the message graph (see docs/CONFIGURATION.md).
-# Same keys as dev.toml, different values: this is the ONLY thing that changes between environments;
-# the message graph (samples/config) is identical. Secrets come from MEFOR_VALUE_<KEY>, never here.
+# Same keys as dev.toml, different values. Secrets come from MEFOR_VALUE_<KEY>, never here.
+#
+# Swapping this file in for dev.toml does not by itself promote the samples/config graph. The hosts
+# here are off loopback, where dev.toml's are 127.0.0.1, so each hop must also meet the hop posture
+# that [security].enforcement sets, "enforce" by default. Under "enforce" the build check that
+# `messagefoundry check --env prod` runs refuses a plain hop off loopback: at least OB_ACME_ADT's
+# MLLP, which has no TLS. Off loopback, crossing needs a change to the connection, such as
+# verifying TLS that also meets the revocation gate, or an audited cleartext_accepted declaration.
+# docs/CONNECTIONS.md, "Declaring a cleartext hop", says what each needs.
 #
 # Active environment is selected by [ai].environment / `serve --env prod`.
 
