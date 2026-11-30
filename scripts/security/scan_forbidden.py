@@ -84,7 +84,6 @@ from __future__ import annotations
 import bisect
 import codecs
 import errno
-import hashlib
 import json
 import os
 import re
@@ -2130,8 +2129,7 @@ def _load_allowlist() -> list[re.Pattern[str]]:
     out: list[re.Pattern[str]] = []
     for lineno, raw in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
-        # A ``sha256:`` line names a vetted file, not a line (_load_binary_allowlist).
-        if not line or line.startswith("#") or line[: len(_BINARY_ENTRY)].lower() == _BINARY_ENTRY:
+        if not line or line.startswith("#"):
             continue
         try:
             pat = re.compile(line)
@@ -2336,48 +2334,6 @@ def _body_reach(seq: Any, cover: _Cover) -> int:
     return reach
 
 
-#: How a scan-allowlist.txt line that names a vetted file starts, in either case, and what parts
-#: its path from the reasons it excuses (_load_binary_allowlist).
-_BINARY_ENTRY = "sha256:"
-_BINARY_REASONS = " || "
-_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-
-#: A vetted file's path key (``_path_key``) to each digest vetted for it and the hit reasons that
-#: digest excuses.
-_BinaryAllowlist = dict[str, dict[str, frozenset[str]]]
-
-
-def _load_binary_allowlist() -> _BinaryAllowlist:
-    """The files scan-allowlist.txt vets whole (BACKLOG #5583). That file's header states the entry
-    and what it excuses; ``_binary_allowlisted`` and ``_LfDigest`` are how it is matched. The prefix
-    and the digest are read in either case, and a path written with backslashes or a leading ``./``
-    as the same path. A malformed line is warned about and ignored, which leaves the hits it would
-    have excused in place."""
-    f = Path(__file__).parent / "scan-allowlist.txt"
-    if not f.exists():
-        return {}
-    out: _BinaryAllowlist = {}
-    for lineno, raw in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-        line = raw.strip()
-        if line[: len(_BINARY_ENTRY)].lower() != _BINARY_ENTRY:
-            continue
-        entry, _, reasons = line[len(_BINARY_ENTRY) :].partition(_BINARY_REASONS)
-        digest, _, path = entry.strip().partition(" ")
-        digest = digest.lower()
-        path = path.strip().replace("\\", "/").removeprefix("./")
-        named = frozenset(r.strip() for r in reasons.split(";") if r.strip())
-        if not _SHA256_HEX.fullmatch(digest) or not path or not named:
-            print(
-                f"scan_forbidden: scan-allowlist.txt line {lineno}: not sha256:<64 hex digits> "
-                "<path> || <reason>[; <reason>...] -- IGNORED",
-                file=sys.stderr,
-            )
-            continue
-        vetted = out.setdefault(_path_key(path), {})
-        vetted[digest] = vetted.get(digest, frozenset()) | named
-    return out
-
-
 ALLOWLIST = _load_allowlist()
 reload_tokens()
 
@@ -2445,9 +2401,6 @@ def _path_key(rel: str) -> str:
     case-insensitive or normalizing filesystem can spell a tracked path differently from the index.
     Folding only ever counts more paths as tracked, so more is read, never less."""
     return unicodedata.normalize("NFC", rel).casefold()
-
-
-BINARY_ALLOWLIST = _load_binary_allowlist()
 
 
 def _git_tracked() -> list[str]:
@@ -2703,9 +2656,8 @@ _RUN_CARRY_MAX = 64 * 1024
 _RUN_OVERLAP = 4096
 
 #: What a byte reading searches: runs of these characters, each run a line. The UTF-8 reading keeps
-#: every printable character, so a line of real UTF-8 text is still the whole line and an allowlist
-#: entry still reaches it. A NUL, a control, a line break, a byte-order mark and U+FFFD end a
-#: run, so a vetted first line behind a UTF-8 mark is still the line its entry was written for.
+#: every printable character, so a line of real UTF-8 text is still the whole line. A NUL, a
+#: control, a line break, a byte-order mark and U+FFFD end a run.
 _UTF8_RUN = "^\\x00-\\x08\\x0a-\\x1f\\x7f-\\x9f\\u2028\\u2029\\ufeff\\ufffd"
 #: A wide reading keeps tab, printable ASCII, the Latin, Greek and Cyrillic letters, so an accented
 #: word keeps its letters, and the General Punctuation and Arrows blocks but for the two line and
@@ -2807,9 +2759,9 @@ def _probes() -> tuple[int, list[_Probe] | None]:
     """The fewest characters any content detector can match, so a run shorter than that cannot hold
     a hit and a byte reading need not search it, and a ``_Probe`` for each detector, or ``None``
     where a pattern cannot be read: every run is then searched by ``_line_hits`` itself, and the
-    width is 1, which searches every run. Every pattern ``_line_hits`` runs is listed here, and a
-    detector added there must be added here too, or a byte reading's prefilter will not look for
-    it."""
+    width is 1, which searches every run. Every pattern ``_line_hits`` runs on a byte reading is
+    listed here, so all but ``_IPV4``, and a detector added there must be added here too, or a byte
+    reading's prefilter will not look for it."""
     detectors = tuple(
         (pat, ident)
         for pat, ident in (
@@ -2819,7 +2771,6 @@ def _probes() -> tuple[int, list[_Probe] | None]:
                 for p in (
                     _SITE_CODE_FILE,
                     _SITE_CODE_PATTERN_LITERAL,
-                    _IPV4,
                     *_WORKTREE_SLUG_DETECTORS,
                     _HOME_PATH,
                     _ARTIFACT_URL,
@@ -2930,34 +2881,18 @@ class _Reading:
         return self.run.findall(self.carry + self.decoder.decode(b"", final=True))
 
 
-class _LfDigest:
-    """SHA-256 over a file's bytes with every CRLF read as LF, a chunk at a time, so a file git
-    checks out with either line ending has one digest (``_binary_allowlisted``)."""
-
-    def __init__(self) -> None:
-        self._hash = hashlib.sha256()
-        self._cr = b""
-
-    def update(self, chunk: bytes) -> None:
-        data = self._cr + chunk
-        self._cr = b"\r" if data.endswith(b"\r") else b""
-        self._hash.update(data[: len(data) - len(self._cr)].replace(b"\r\n", b"\n"))
-
-    def hexdigest(self) -> str:
-        final = self._hash.copy()
-        final.update(self._cr)
-        return final.hexdigest()
-
-
 def _byte_reading_runs(
-    path: Path, width: int, digest: _LfDigest
+    path: Path, width: int, skip: frozenset[tuple[str, bytes]] = frozenset()
 ) -> Iterator[tuple[_Reading, list[str]]]:
     """The byte readings of ``path``, each yielded a chunk at a time with its runs of ``width`` or
-    more characters (BACKLOG #5583), from one pass over the file that also feeds ``digest``. The
-    readings are every decoding a token could be written in, whatever the head says: UTF-8, UTF-16
-    in either byte order as written and shifted by a NUL put in front, so text that starts on an
-    odd byte is read too, and UTF-32 in either byte order, decoded only where a chunk could hold a
-    run (``_utf32_probe``). Each chunk is decoded by one reading at a time."""
+    more characters (BACKLOG #5583), from one pass over the file. The readings are every decoding a
+    token could be written in, whatever the head says: UTF-8, UTF-16 in either byte order as
+    written and shifted by a NUL put in front, so text that starts on an odd byte is read too, and
+    UTF-32 in either byte order, decoded only where a chunk could hold a run (``_utf32_probe``),
+    less the (codec, pad) pairs in ``skip``. Each chunk is decoded by one reading at a time.
+
+    The size bound is checked on the handle read here, at open and as it is read, so a file that
+    grew past it after it was first looked at raises ``_TooLarge`` rather than being read whole."""
     readings = [_Reading("utf-8", b"", _UTF8_RUN, width)]
     readings += [
         _Reading(codec, pad, _WIDE_RUN, width)
@@ -2965,10 +2900,16 @@ def _byte_reading_runs(
         for codec in ("utf-16-le", "utf-16-be")
     ]
     readings += [_Reading(codec, b"", _WIDE_RUN, width) for codec in ("utf-32-le", "utf-32-be")]
+    readings = [r for r in readings if (r.codec, r.pad) not in skip]
     last = b""
     with path.open("rb") as f:
+        if (size := os.fstat(f.fileno()).st_size) > _BYTE_READING_LIMIT:
+            raise _TooLarge(size)
+        read = 0
         while chunk := f.read(_CHUNK_BYTES):
-            digest.update(chunk)
+            read += len(chunk)
+            if read > _BYTE_READING_LIMIT:
+                raise _TooLarge(read)
             for reading in readings:
                 yield reading, reading.feed(reading.pad + chunk if not last else chunk, last)
             last = chunk[-4 * width :]
@@ -2976,13 +2917,13 @@ def _byte_reading_runs(
         yield reading, reading.finish()
 
 
-def _read_text(path: Path) -> tuple[list[str], bool, bool, str | None]:
+def _read_text(path: Path) -> tuple[list[str], bool, bool, frozenset[tuple[str, bytes]]]:
     """The file's readings as text, whether it holds a NUL, which earns it the byte readings
-    (``_byte_reading_runs``), whether it is binary, and the UTF-16 or UTF-32 codec a reading took it
-    as text in, if one did (``_content_hits``). Raises ``OSError`` when the file cannot be
-    read, ``_TooLarge`` when it holds a NUL and is too large to search, and ``MemoryError`` when its
-    text will not fit; ``scan_file`` reports each as a hit: an unread file is not a clean one
-    (BACKLOG #5583).
+    (``_byte_reading_runs``), whether it is binary, and the byte readings a text reading already
+    is (``_content_hits``). Raises ``OSError`` when the file cannot be read, ``_TooLarge`` when it
+    holds a NUL and is too large to search, which is found before more than the bound is read, and
+    ``MemoryError`` when its text will not fit; ``scan_file`` reports each as a hit: an unread file
+    is not a clean one (BACKLOG #5583).
 
     The readings are one, unless the bytes disagree with a byte-order mark. A NUL near the start used
     to mean binary outright, so UTF-16 and UTF-32 text, which a Windows tool writes routinely, went
@@ -3001,12 +2942,15 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, str | None]:
         bom_codec = next(((bom, codec) for bom, codec in _BOMS if head.startswith(bom)), None)
         wide = _bomless_utf16(head) if bom_codec is None else None
         if bom_codec is None and wide is None and b"\x00" in head:
-            # Binary: nothing is read whole, so its size alone decides whether it is searched.
-            size = os.fstat(f.fileno()).st_size
-            if size > _BYTE_READING_LIMIT:
-                raise _TooLarge(size)
-            return [], True, True, None
-        data = head + f.read()
+            # Binary: nothing is read whole; the byte readings check its size on their own handle.
+            return [], True, True, frozenset()
+        # Read no more than the bound, then one byte, before asking whether the file holds a NUL, so
+        # a large UTF-16 file is refused rather than read whole into memory.
+        data = head + f.read(max(0, _BYTE_READING_LIMIT + 1 - len(head)))
+        if len(data) > _BYTE_READING_LIMIT:
+            if b"\x00" in data:
+                raise _TooLarge(max(len(data), os.fstat(f.fileno()).st_size))
+            data += f.read()
     nul = b"\x00" in data
     if nul and len(data) > _BYTE_READING_LIMIT:
         raise _TooLarge(len(data))
@@ -3014,7 +2958,8 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, str | None]:
         # A UTF-8 mark is dropped, as a byte reading drops it, so a first line an allowlist entry
         # excuses is excused with or without a NUL elsewhere in the file.
         codec = wide or "utf-8-sig"
-        return [data.decode(codec, errors="replace")], nul, False, wide
+        same = _SAME_READINGS[wide] if wide else _SAME_READINGS["utf-8"]
+        return [data.decode(codec, errors="replace")], nul, False, same
     bom, codec = bom_codec
     wide_text = data.decode(codec, errors="replace")
     order = {
@@ -3022,9 +2967,9 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, str | None]:
         codecs.BOM_UTF16_BE: "utf-16-be",
         codecs.BOM_UTF32_LE: "utf-32-le",
         codecs.BOM_UTF32_BE: "utf-32-be",
-    }.get(bom)
+    }[bom]
     if _wide_shape(head[len(bom) :], codec, bom):
-        return [wide_text], nul, False, order
+        return [wide_text], nul, False, _SAME_READINGS[order]
     # The bytes disagree with the mark: a UTF-8 body behind a stray mark, or wide text mostly above
     # U+00FF (box drawing, CJK). Neither reading can be ruled out, so both are scanned: picking one
     # hid every token of the other (fail closed). A UTF-32 mark is also UTF-16 text whose first
@@ -3033,7 +2978,7 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, str | None]:
     if codec == "utf-32":
         utf16 = "utf-16-le" if bom == codecs.BOM_UTF32_LE else "utf-16-be"
         readings.append(data.decode(utf16, errors="replace"))
-    return readings, nul, False, order
+    return readings, nul, False, _SAME_READINGS[order] | _SAME_READINGS["utf-8"]
 
 
 def scan_file(path: Path, rel_posix: str | None = None, *, show_context: bool = False) -> list[str]:
@@ -3096,11 +3041,19 @@ def _name_hits(path: Path, posix: str, where: tuple[str, ...] = ()) -> tuple[lis
     return hits, False
 
 
-def _line_hits(text: str, posix: str, path: Path, show_context: bool) -> list[tuple[int, str, str]]:
+def _line_hits(
+    text: str, posix: str, path: Path, show_context: bool, *, byte_reading: bool = False
+) -> list[tuple[int, str, str]]:
     """Content hits in one reading of a file, as (line, key, hit). The key is the hit, what it matched
     (the value, or the name pattern) and its count on that line, so the same finding on the same line
-    in another reading is one hit, and two different findings of one kind stay two."""
-    ip_scan = path.suffix not in _IP_SKIP_SUFFIXES and path.name not in _IP_SKIP_NAMES
+    in another reading is one hit, and two different findings of one kind stay two. A
+    ``byte_reading``'s lines are runs of a file's bytes: no allowlist entry excuses one, and no IP
+    address is looked for in one (``_content_hits``)."""
+    ip_scan = (
+        not byte_reading
+        and path.suffix not in _IP_SKIP_SUFFIXES
+        and path.name not in _IP_SKIP_NAMES
+    )
     site_scan = path.suffix not in _SITE_SKIP_SUFFIXES and path.name not in _SITE_SKIP_NAMES
     out: list[tuple[int, str, str]] = []
     # How many times each (hit, matched) pair has been seen, so counting the nth costs one lookup.
@@ -3115,7 +3068,7 @@ def _line_hits(text: str, posix: str, path: Path, show_context: bool) -> list[tu
             counts[key] = nth + 1
             out.append((lineno, f"{key}\0{nth}", hit + extra))
 
-        if _allowlisted(line):
+        if not byte_reading and _allowlisted(line):
             continue
         ctx = f": {line.strip()[:120]}" if show_context else ""
         before = len(out)
@@ -3209,9 +3162,9 @@ def _scan_file(
     if stop:
         return hits, "unread"
     try:
-        texts, nul, binary, order = _read_text(path)
+        texts, nul, binary, same = _read_text(path)
         content, failed = _content_hits(
-            path, posix, texts, nul=nul, show_context=show_context, where=where, order=order
+            path, posix, texts, nul=nul, show_context=show_context, same=same
         )
         hits.extend(content)
         if failed is not None:
@@ -3223,12 +3176,7 @@ def _scan_file(
         hits.append(f"{posix}:0: unreadable ({why}), so its content was not scanned (fail closed)")
         return hits, "unreadable"
     except _TooLarge as exc:
-        hits.append(
-            f"{posix}:0: too large to search ({exc.size} bytes with a NUL, over the "
-            f"{_BYTE_READING_LIMIT}-byte bound), so its content was not scanned (fail closed); "
-            "keep a file that size out of the paths scanned, then scan again (GitHub refuses a "
-            "tracked one over 100 MB anyway)"
-        )
+        hits.append(_too_large(posix, exc.size))
         return hits, "unreadable"
     except MemoryError:
         # Exit 2 as an instrument, not a traceback's 1, which would read as a content hit. Raised by
@@ -3240,19 +3188,13 @@ def _scan_file(
     return hits, "unread" if binary else "read"
 
 
-def _binary_allowlisted(posix: str, where: tuple[str, ...], digest: str) -> frozenset[str]:
-    """The hit reasons a ``sha256:`` entry excuses for the file named ``posix``, located at
-    ``where``, whose bytes have ``digest`` (``_LfDigest``), or none. An entry names a path from the
-    top of a work tree; it matches that path as the scan names the file, or the end of a location a
-    ``--path`` run judges, so a file named alone on a --path command line is matched too
-    (``_load_binary_allowlist``)."""
-    keys = (_path_key(posix), *where)
-    return frozenset().union(
-        *(
-            vetted.get(digest, frozenset())
-            for path, vetted in BINARY_ALLOWLIST.items()
-            if any(k == path or k.endswith("/" + path) for k in keys)
-        )
+def _too_large(posix: str, size: int) -> str:
+    """The hit for a file with a NUL over _BYTE_READING_LIMIT: a refusal, never a pass."""
+    return (
+        f"{posix}:0: too large to search ({size} bytes with a NUL, over the "
+        f"{_BYTE_READING_LIMIT}-byte bound), so its content was not scanned (fail closed); "
+        "keep a file that size out of the paths scanned, then scan again (GitHub refuses a "
+        "tracked one over 100 MB anyway)"
     )
 
 
@@ -3262,14 +3204,16 @@ def _finding(key: str, posix: str, lineno: int) -> str:
     return key[len(f"{posix}:{lineno}: ") :].rsplit("\0", 1)[0]
 
 
-#: For a text reading in a UTF-16 or UTF-32 codec, the byte readings that decode the same bytes
-#: the same way, or, for UTF-16, rebuild them in the other byte order shifted by a byte, which
-#: copies each line's Latin-1 characters and garbles the rest (``_content_hits``).
-_SAME_READINGS = {
-    "utf-16-le": (("utf-16-le", b""), ("utf-16-be", b"\x00")),
-    "utf-16-be": (("utf-16-be", b""), ("utf-16-le", b"\x00")),
-    "utf-32-le": (("utf-32-le", b""),),
-    "utf-32-be": (("utf-32-be", b""),),
+#: For a text reading in a codec, the byte readings that decode the same bytes the same way, or,
+#: for UTF-16, rebuild them in the other byte order shifted by a byte, which copies each line's
+#: Latin-1 characters and garbles the rest (``_content_hits``). The UTF-8 byte reading splits a
+#: line at a byte-order mark, a control or an invalid byte, where the text reading keeps it whole.
+_SAME_READINGS: dict[str, frozenset[tuple[str, bytes]]] = {
+    "utf-8": frozenset({("utf-8", b"")}),
+    "utf-16-le": frozenset({("utf-16-le", b""), ("utf-16-be", b"\x00")}),
+    "utf-16-be": frozenset({("utf-16-be", b""), ("utf-16-le", b"\x00")}),
+    "utf-32-le": frozenset({("utf-32-le", b"")}),
+    "utf-32-be": frozenset({("utf-32-be", b"")}),
 }
 
 
@@ -3280,21 +3224,21 @@ def _content_hits(
     *,
     nul: bool,
     show_context: bool,
-    where: tuple[str, ...] = (),
-    order: str | None = None,
+    same: frozenset[tuple[str, bytes]] = frozenset(),
 ) -> tuple[list[str], str | None]:
     """The content hits of a file's text readings, then of its byte readings where it holds a NUL,
-    and an unreadable hit where the byte readings could not be read, which keeps the text readings'
-    hits rather than dropping them.
+    and an unreadable or too-large hit where the byte readings could not finish, which keeps every
+    hit already found rather than dropping it, so a found leak still exits 1.
 
     Each text reading is numbered on its own, so a hit names a line of that reading, never one past
     its end, and a finding two readings share on one line is reported once (BACKLOG #8244). A byte
     reading's lines are its runs, which no one can find in the file, so its hit names line 0, carries
     no context, and is dropped where a text reading reported the same finding, since the file fails
-    on that one already. An allowlist entry reaches a run that is a whole line. The byte readings
-    that are a text reading in ``order`` again (_SAME_READINGS) are not searched: they rebuild its
-    lines, or parts of them, which an entry written for the whole line cannot reach (BACKLOG #5583).
-    Text in the other byte order, shifted, inside UTF-16 text is therefore not seen."""
+    on that one already. No allowlist entry excuses a byte reading's hit, and a byte reading looks
+    for no IP address, since a four-part version number in a binary reads as one (BACKLOG
+    #5583). The byte readings in ``same``, a text reading again (_SAME_READINGS), are not searched:
+    they rebuild its lines, or parts of them, so an allowlisted line would be reported again. Text
+    in the other byte order, shifted, inside UTF-16 text is therefore not seen."""
     seen: set[str] = set()
     reported: set[str] = set()
     found: list[tuple[int, str]] = []
@@ -3308,45 +3252,30 @@ def _content_hits(
     lined = [hit for _, hit in found]
     if not nul:
         return lined, None
-    unlined: list[tuple[str, str]] = []
+    unlined: list[str] = []
     width, probes = _probes()
-    digest = _LfDigest()
-    same = _SAME_READINGS.get(order or "", ())
+    failed: str | None = None
     try:
-        for reading, runs in _byte_reading_runs(path, width, digest):
-            if (reading.codec, reading.pad) in same:
-                continue
+        for _reading, runs in _byte_reading_runs(path, width, same):
             if probes is not None:
                 runs = _probed(runs, probes)
             if not runs:
                 continue
-            for lineno, key, _hit in _line_hits("\n".join(runs), posix, path, False):
+            for lineno, key, _hit in _line_hits(
+                "\n".join(runs), posix, path, False, byte_reading=True
+            ):
                 finding = _finding(key, posix, lineno)
                 if finding not in reported:
                     reported.add(finding)
-                    reason = finding.split("\0", 1)[0]
-                    unlined.append((reason, f"{posix}:0: {reason}"))
+                    unlined.append(f"{posix}:0: {finding.split(chr(0), 1)[0]}")
     except OSError as exc:
         why = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
-        return lined, f"{posix}:0: unreadable ({why}), so its bytes were not scanned (fail closed)"
+        failed = f"{posix}:0: unreadable ({why}), so its bytes were not scanned (fail closed)"
+    except _TooLarge as exc:
+        failed = _too_large(posix, exc.size)
     except MemoryError:
-        return (
-            lined,
-            f"{posix}:0: unreadable (too large to read), so its bytes were not scanned (fail closed)",
-        )
-    # A random 3-letter run in compressed bytes, or a version number in a DLL, is no line anyone can
-    # allowlist, so a vetted file's hits are excused by reason, while its bytes are the ones vetted.
-    excused = _binary_allowlisted(posix, where, digest.hexdigest())
-    left = [(reason, hit) for reason, hit in unlined if reason not in excused]
-    if left:
-        print(
-            f"scan_forbidden: {posix}: its line-0 hits come from reading its bytes; once they are "
-            f"vetted, scripts/security/scan-allowlist.txt takes sha256:{digest.hexdigest()} "
-            f"<its path>{_BINARY_REASONS}{'; '.join(dict.fromkeys(r for r, _ in left))} "
-            "(that file's header says how)",
-            file=sys.stderr,
-        )
-    return [hit for _, hit in left] + lined, None
+        failed = f"{posix}:0: unreadable (too large to read), so its bytes were not scanned (fail closed)"
+    return unlined + lined, failed
 
 
 def scan_text(text: str, *, include_estate: bool = False) -> list[str]:
@@ -4052,10 +3981,7 @@ def main(argv: list[str]) -> int:
             "FORBIDDEN CONTENT -- commit blocked (fail closed):",
             hits,
             "A real customer/host string must be removed, not allowlisted. For a genuine false "
-            "positive, narrow the pattern or add a vetted line to scripts/security/scan-allowlist.txt. "
-            "A line-0 content hit from a file holding a NUL has no line such an entry can reach: "
-            "the allowlist's header says how to vet that file whole, with the sha256: line printed "
-            "above for it.",
+            "positive, narrow the pattern or add a vetted line to scripts/security/scan-allowlist.txt.",
         )
     return 0
 

@@ -4,15 +4,6 @@
 # NEVER allowlist real customer data -- only genuinely-innocent lines a pattern over-matches.
 # Each entry MUST be narrow enough that a real customer/host string in the same file still trips.
 # See the scanner header in scripts/security/scan_forbidden.py.
-#
-# A line starting sha256: is not a regex. "sha256:<64 hex digits> <path> || <reason>; <reason>"
-# vets one whole file, its path written from the top of the work tree. It excuses that file's line-0
-# content hits with the reasons it names, which come from reading a file that holds a NUL byte as
-# raw bytes and which no line entry can reach, such as a DLL's version number read as a routable IP
-# address. It holds only while the file's SHA-256, taken with every CRLF read as LF so either
-# checkout gives one value, is the one written: any change reports the hits again. The scan prints
-# the digest and reasons beside the file's hits. A hit with a reason the line does not name, such
-# as a token only CI's list holds, still fails. Vet each hit before adding its reason.
 
 # sys.dm_os_wait_stats soak rows in the benchmark artifacts (docs/benchmarks/results/.../storedmv_soak.txt)
 # print "<WAIT_TYPE>  <wait_time_ms> ms  <waiting_tasks_count> tasks". A task count that lands in the

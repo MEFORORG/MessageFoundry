@@ -933,13 +933,6 @@ INVENTORY: dict[str, frozenset[str]] = {
     # beyond change detection is re-derive the upstream digests from the vendored copy offline,
     # which is a comparison of two published artifacts.
     "scripts/security/build_cla_action_provenance.py": frozenset({"hashlib"}),
-    # BACKLOG #5583: SHA-256 over a file the leak scan vets whole by a `sha256:` line in
-    # scan-allowlist.txt, so the entry excuses the file only while its bytes are the ones vetted.
-    # A CHANGE DETECTOR, not a security control -- no secret, no key, no message authentication;
-    # the digest is compared with one committed in the allowlist, printed beside the file's hits so
-    # the line can be copied, and never stored.
-    # SHA-256 only because it is this tree's convention for pinning a file, as the rows above say.
-    "scripts/security/scan_forbidden.py": frozenset({"hashlib"}),
     # BACKLOG #1323 -- ELEVEN SITES THE GATE COULD NOT SEE AT ALL until the TLS-policy seam was
     # added above. Each imports messagefoundry.config.tls_policy and NONE of the six stdlib crypto
     # modules, so before the seam widened there was no token that could match them and no row was
@@ -2099,7 +2092,6 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
         {"hash:hashlib.sha1", "hash:hashlib.sha256"}
     ),
     "scripts/security/build_password_corpus.py": frozenset({"hash:hashlib.sha256"}),
-    "scripts/security/scan_forbidden.py": frozenset({"hash:hashlib.sha256"}),
     "scripts/security/dast_target.py": frozenset({"csprng:secrets.token_urlsafe"}),
     "scripts/webconsole_seam_snapshot.py": frozenset({"hash:hashlib.sha256"}),
     "tee/__main__.py": frozenset(
