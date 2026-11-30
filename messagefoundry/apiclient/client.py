@@ -245,22 +245,22 @@ class StepUpRequired(ApiError):
 def _has_encoded_body(response: httpx.Response) -> bool:
     """Whether ``response`` may carry a content-encoded body (BACKLOG #1577): a ``Content-Encoding``
     other than ``identity``, on a reply that can have a body at all. A ``HEAD`` reply, a 1xx, 204
-    or 304 status and a ``Content-Length: 0`` reply have none, so a coding named on one inflates
-    nothing, as ``transports/bounded_read`` also judges. ``tray/probe.py`` keeps its own copy, so
-    the tray does not import this module and its pydantic models; a test pins the two together.
+    or 304 status, and a reply whose ``Content-Length`` is zero with no ``Transfer-Encoding`` beside
+    it, have none, so a coding named on one inflates nothing. ``tray/probe.py`` keeps its own copy,
+    so the tray does not import this module and its pydantic models; a test pins the two together.
 
-    ``Content-Length: 0`` counts as bodiless only with no ``Transfer-Encoding`` beside it. h11 frames
-    a reply by ``Transfer-Encoding`` first, so ``Content-Length: 0`` plus ``chunked`` still carries a
-    chunked body, and one small gzip chunk there would inflate past the ceiling unseen. HEAD, 1xx,
-    204 and 304 need no such test: h11 reads no body for them whatever the headers say."""
+    The ``Transfer-Encoding`` test is load-bearing. h11 frames a reply by ``Transfer-Encoding``
+    first, so ``Content-Length: 0`` plus ``chunked`` still carries a chunked body, and one small gzip
+    chunk there would inflate past the ceiling unseen. HEAD, 1xx, 204 and 304 need no such test: h11
+    reads no body for them whatever the headers say. The length is read as h11 reads it, digits
+    parsed as a number, so ``00`` is zero too; anything else is not taken as zero."""
     if response.request.method == "HEAD" or response.status_code < 200:
         return False
     if response.status_code in (204, 304):
         return False
-    if (
-        response.headers.get("content-length") == "0"
-        and "transfer-encoding" not in response.headers
-    ):
+    length = response.headers.get("content-length", "").strip()
+    zero_length = length.isascii() and length.isdigit() and int(length) == 0
+    if zero_length and "transfer-encoding" not in response.headers:
         return False
     codings = response.headers.get_list("content-encoding", split_commas=True)
     return any(c.strip().lower() not in ("", "identity") for c in codings)

@@ -150,6 +150,29 @@ def test_apiclient_refuses_an_encoded_403_before_any_prompt(
     assert stream.closed
 
 
+def test_an_identity_mfa_403_does_prompt_through_the_same_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NEGATIVE CONTROL for the test above: through the same client wiring, an uncompressed MFA
+    403 reaches the handler, so "no prompt" there is the refusal and not a disconnected handler."""
+    monkeypatch.setattr(client_module, "MAX_RESPONSE_BYTES", _CEILING)
+    stream = _CountingStream(b'{"detail": "mfa required"}')
+    client = _engine_client(_Transport(stream, None, status=403, extra={"X-MFA-Required": "totp"}))
+    prompts: list[str] = []
+
+    def _decline() -> bool:
+        prompts.append("prompted")
+        return False
+
+    client.set_mfa_handler(_decline)
+    try:
+        with pytest.raises(ApiError, match="mfa required"):
+            client.health()
+    finally:
+        client.close()
+    assert prompts == ["prompted"]
+
+
 @pytest.mark.parametrize("encoding", [None, "identity"])
 def test_apiclient_still_reads_an_identity_reply(
     monkeypatch: pytest.MonkeyPatch, encoding: str | None
@@ -180,6 +203,7 @@ def test_apiclient_still_reads_an_identity_reply(
         ("GET", 200, "gzip; empty", False),
         ("GET", 200, "gzip; empty but chunked", True),
         ("GET", 403, "gzip; empty but chunked", True),
+        ("GET", 200, "gzip; zero spelled 00", False),
     ],
 )
 def test_the_two_encoded_body_tests_agree(
@@ -194,6 +218,8 @@ def test_the_two_encoded_body_tests_agree(
         headers = {"content-encoding": "gzip", "content-length": "0"}
     elif encoding == "gzip; empty but chunked":
         headers = {"content-encoding": "gzip", **_ZERO_BUT_CHUNKED}
+    elif encoding == "gzip; zero spelled 00":
+        headers = {"content-encoding": "gzip", "content-length": "00"}
     elif encoding is not None:
         headers = {"content-encoding": encoding}
     reply = httpx.Response(
@@ -205,7 +231,7 @@ def test_the_two_encoded_body_tests_agree(
 
 def test_tray_probe_discards_a_compressed_reply_unread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
-    monkeypatch.setattr(probe_module, "_encoded_reply_counts", {}, raising=False)
+    monkeypatch.setattr(probe_module, "_encoded_reply_run", 0, raising=False)
     stream = _CountingStream(_BOMB)
     transport = _Transport(stream, "gzip")
     with httpx.Client(base_url="http://127.0.0.1:8765", transport=transport) as c:
@@ -222,7 +248,7 @@ def test_tray_probe_discards_a_compressed_chunked_reply_that_says_content_length
     nothing of the reply in the record, backed off so a repeating poll keeps the cause in the log."""
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
     # raising=False, so on a tree without the log the inflation assertion is what fails.
-    monkeypatch.setattr(probe_module, "_encoded_reply_counts", {}, raising=False)
+    monkeypatch.setattr(probe_module, "_encoded_reply_run", 0, raising=False)
     stream = _CountingStream(_BOMB)
     transport = _Transport(stream, "gzip", extra=_ZERO_BUT_CHUNKED)
     with (
@@ -237,7 +263,20 @@ def test_tray_probe_discards_a_compressed_chunked_reply_that_says_content_length
     # The 1st, 2nd and 4th discard, at WARNING: the 3rd is held back.
     assert [r.levelno for r in records] == [logging.WARNING] * 3
     counts = [r.getMessage().split("reply unread ")[1].split(";")[0] for r in records]
-    assert counts == ["(1 so far)", "(2 so far)", "(4 so far)"]
+    assert counts == ["(1 in a row)", "(2 in a row)", "(4 in a row)"]
+    # A reply read with no coding ends the run with one line, and the next discard warns again.
+    caplog.clear()
+    plain = _Transport(_CountingStream(json.dumps(_HEALTH).encode()), None)
+    with (
+        caplog.at_level(logging.DEBUG, logger="messagefoundry.tray.probe"),
+        httpx.Client(base_url="http://127.0.0.1:8765", transport=plain) as c,
+    ):
+        assert probe_health(c) is HealthProbe.OK
+        assert probe_health(c) is HealthProbe.OK
+    assert [r.getMessage() for r in caplog.records] == [
+        "tray probe: replies read without a content coding again, after 4 discarded"
+    ]
+    assert probe_module._encoded_reply_run == 0
     assert "GET /health" in records[0].getMessage()
     assert "gzip" not in records[0].getMessage()
 
