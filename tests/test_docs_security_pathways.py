@@ -570,6 +570,120 @@ def _reads_auth_provider(func: Callable[..., Any]) -> bool:
     return _provider_reads(ast.parse(textwrap.dedent(inspect.getsource(func)))) > 0
 
 
+def _directory_branches_only_add_refusals(tree: ast.AST) -> list[str]:
+    """Why ``verify_mfa``'s provider branches might exempt a directory account, or an empty list
+    (BACKLOG #8242 item 5). :func:`_provider_reads` counts the one ``_is_directory_account`` call,
+    but its answer is held in a local, so the count cannot tell a branch that adds a refusal from
+    one that skips a check. So every read of that local must be the bare test of an ``if`` with no
+    ``else``. Each such branch must ask the lock, the lapse and ``totp_enabled`` itself, as the
+    local path does, must not reach the lockout feed, and may leave early only by a ``return``,
+    with at most one ``break``, as its last statement. This reads the shape only; what each check
+    answers is pinned in ``tests/test_mfa_directory_recheck.py``, and at least a ``return`` that
+    hands back a success inside such a branch would pass it."""
+    names = {
+        target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "_is_directory_account"
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    if len(names) != 1:
+        return [f"expected one local holding _is_directory_account's answer, found {sorted(names)}"]
+    (name,) = names
+    branches = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == name
+    ]
+    tested = {id(branch.test) for branch in branches}
+    problems = [
+        f"{name} is read at line {node.lineno} outside a bare `if {name}:` test"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and node.id == name
+        and isinstance(node.ctx, ast.Load)
+        and id(node) not in tested
+    ]
+    if not branches:
+        problems.append(f"no `if {name}:` branch found")
+    for branch in branches:
+        where = f"the `if {name}:` branch at line {branch.lineno}"
+        if branch.orelse:
+            problems.append(f"{where} has an else")
+        inner = ast.Module(body=branch.body, type_ignores=[])
+        attrs = {n.attr for n in ast.walk(inner) if isinstance(n, ast.Attribute)}
+        for asked in ("_mfa_lock_refused", "_mfa_lapsed", "totp_enabled"):
+            if asked not in attrs:
+                problems.append(f"{where} no longer asks {asked}")
+        if "_register_failure" in attrs:
+            problems.append(f"{where} reaches the lockout feed")
+        jumps = [n for n in ast.walk(inner) if isinstance(n, ast.Break | ast.Continue)]
+        if any(jump is not branch.body[-1] or isinstance(jump, ast.Continue) for jump in jumps):
+            problems.append(f"{where} leaves by a break or continue before its last statement")
+    return problems
+
+
+def test_the_directory_branch_guard_tells_an_exemption_from_an_added_refusal() -> None:
+    """BACKLOG #8242 item 5: :func:`_directory_branches_only_add_refusals` passes the shape
+    ``verify_mfa`` has, and reds the exempting shapes it is there to catch. RED when: any of the
+    exempting snippets reads as clean, or the refusing one does not."""
+
+    def problems(body: str) -> list[str]:
+        return _directory_branches_only_add_refusals(ast.parse(textwrap.dedent(body)))
+
+    refusing = """
+        directory = _is_directory_account(user)
+        for _ in range(2):
+            if directory:
+                if await self._mfa_lock_refused(user):
+                    return refused
+                if user.totp_enabled and await self._mfa_lapsed(user):
+                    return lost
+                break
+        await self._register_failure(user)
+        """
+    assert problems(refusing) == []
+    exempting = {
+        "skips the checks": """
+            directory = _is_directory_account(user)
+            for _ in range(2):
+                if directory:
+                    break
+                await self._mfa_lock_refused(user)
+            """,
+        "an early break": """
+            directory = _is_directory_account(user)
+            for _ in range(2):
+                if directory:
+                    break
+                    await self._mfa_lock_refused(user); await self._mfa_lapsed(user); user.totp_enabled
+            """,
+        "a negated test": """
+            directory = _is_directory_account(user)
+            if not directory:
+                await self._register_failure(user)
+            """,
+        "an else": """
+            directory = _is_directory_account(user)
+            if directory:
+                await self._mfa_lock_refused(user); await self._mfa_lapsed(user); user.totp_enabled
+            else:
+                pass
+            """,
+        "the feed inside": """
+            directory = _is_directory_account(user)
+            if directory:
+                await self._mfa_lock_refused(user); await self._mfa_lapsed(user); user.totp_enabled
+                await self._register_failure(user)
+            """,
+    }
+    for label, body in exempting.items():
+        assert problems(body), f"the guard missed an exempting shape: {label}"
+
+
 def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> None:
     """ASVS 6.1.3 fell to partial (BACKLOG #1133) on three self-contradictions in this section.
 
@@ -603,7 +717,9 @@ def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> N
     # read stands in for the holder re-read the helper no longer runs for it, so it adds a
     # refusal (lookup keys moved since the role test) and asks the lock before TOTP and the lapse.
     # Both only add or reorder refusals; nothing is exempted, and the lockout feed below is pinned
-    # as before.
+    # as before. The count alone cannot tell an exempting branch from a refusing one, since the
+    # answer is held in a local; _directory_branches_only_add_refusals reads the branch's shape
+    # (BACKLOG #8242 item 5).
     def _tree(func: object) -> ast.AST:
         return ast.parse(textwrap.dedent(inspect.getsource(func)))  # type: ignore[arg-type]
 
@@ -611,6 +727,10 @@ def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> N
         return [n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)]
 
     verify_tree = _tree(AuthService.verify_mfa)
+    assert _directory_branches_only_add_refusals(verify_tree) == [], (
+        "verify_mfa's directory branch may now exempt a directory account; re-derive the pathway "
+        "rows, which say its provider branches only add or reorder refusals."
+    )
     helper_tree = _tree(AuthService._directory_vouches_for_factor)
     assert (
         _provider_reads(verify_tree) == 1

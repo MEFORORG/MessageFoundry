@@ -1024,8 +1024,10 @@ async def test_a_lock_set_during_the_lookup_is_refused_as_locked_whatever_else_l
     store: MessageStore, monkeypatch: pytest.MonkeyPatch, also: str, window: str
 ) -> None:
     """BACKLOG #3780 item 2. A lock that lands during the lookup, in the probe or in the role test
-    that follows it, writes its ``auth.mfa_failed`` locked row whatever else landed in the same
-    window, as the re-read the item dropped did. With a self-service TOTP disable it answers
+    that follows it, writes its ``auth.mfa_failed`` locked row with a TOTP disable or a lapse beside
+    it in the same window, as the re-read the item dropped did; a session or account gone, or an
+    account disabled, is answered first with no lock row (BACKLOG #8242 item 3). With a
+    self-service TOTP disable it answers
     ``locked``, as main did. With a temporary credential that lapsed, main answered ``locked`` and
     left the session live, never asking about the lapse; now the lapse is asked too and ends the
     session with its ``auth.temp_password_expired`` row, a stronger end state, so both rows are

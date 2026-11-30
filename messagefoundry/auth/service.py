@@ -18934,7 +18934,7 @@ class AuthService:
         # or recovery code and charges nothing to the lockout: the caller did not guess wrong, the
         # directory could not vouch for the account. This only ADDS a refusal; a confirmed
         # directory account meets the same lock and lockout feed. A local account is not asked.
-        # BACKLOG #3780 item 2, THE ONE STATEMENT OF THIS RULE: no holder re-read follows the
+        # BACKLOG #3780 item 2, the rule the docstrings here point to: no holder re-read follows the
         # lookup here, because the in-queue re-read below is that read. Only the queue's
         # acquisition awaits between the two, and nothing is spent before the in-queue read, so it
         # still refuses, before any code is checked, a revocation, a disable or a lock the lookup
@@ -18992,7 +18992,9 @@ class AuthService:
                 if directory:
                     # The dropped re-read's order: the lock is asked first, on the row just read,
                     # and its row written, so a lock that landed during the lookup or its role test
-                    # is audited as ``locked`` whatever else landed with it. With TOTP on, the lapse
+                    # is audited as ``locked`` with a lapse, a TOTP disable or a key move beside it.
+                    # A session or account gone, or an account disabled, is answered above first,
+                    # with no lock row (BACKLOG #8242 item 3). With TOTP on, the lapse
                     # is asked next, of a locked account and of one whose keys moved too, and ends
                     # its session, as a lapse during the wait did ahead of the lock and of a rename;
                     # so a lock and a lapse together keep both rows and the ended session. With TOTP
@@ -19214,8 +19216,10 @@ class AuthService:
                 ):
                     return Elevation(session_lost=True)
                 # ORDER-CRITICAL: the session stamps below land against the OLD hash, and only then
-                # does the session rotate. Moving a stamp after the rotation writes NOTHING and
-                # reports success — every session stamp UPDATE is rowcount-blind. The group is not
+                # does the session rotate. Moving a stamp after the rotation writes NOTHING, and
+                # this leg would not see it: ``mark_session_reauthed`` reports nothing, and
+                # ``mark_session_mfa_verified`` reports only whether it applied an anchor, which
+                # this leg never passes (BACKLOG #8242 item 20). The group is not
                 # all-or-nothing: a stamp whose seal is refused ends the session (BACKLOG #2592),
                 # and a factor stamp written before a refused reauth stamp stays on the revoked row.
                 # So each refusal check must stay ahead of the rotation, and of the success writes
@@ -19760,8 +19764,9 @@ class AuthService:
 
         For a check that must land just before a factor is written, after awaits in which a
         revocation, a disable or a lock could have landed (BACKLOG #3068).
-        :meth:`_directory_vouches_for_factor` runs it after a confirmed lookup, for every caller
-        but :meth:`verify_mfa`, whose in-queue read takes its place (BACKLOG #3780 item 2). Both
+        :meth:`_directory_vouches_for_factor` runs it after a confirmed lookup unless its caller
+        passes ``reread=False``, as at least :meth:`verify_mfa` does, whose in-queue read takes its
+        place (BACKLOG #3780 item 2). Both
         second-factor legs run it right before ``mark_session_mfa_verified``. And
         :meth:`verify_mfa` runs it on a matched code whose spend failed, before it decides the
         charge. A session
