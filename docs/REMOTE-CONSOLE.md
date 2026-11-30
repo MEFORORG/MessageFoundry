@@ -107,6 +107,10 @@ checked, by its full path, not a bare `nssm` from `PATH`. The path below is the 
 Restart-Service MessageFoundry
 ```
 
+A later re-run of `install-service.ps1` over this service needs `-KeepServiceEnvironment` to
+keep this variable; without it the script refuses and names it
+([SERVICE.md](SERVICE.md#re-running-over-an-existing-service)).
+
 **That `set` replaces the service's whole list of extra variables.** Add any other variable the
 service needs to the same call. [`SERVICE.md`](SERVICE.md#start--stop--status) says how, and how to
 keep the store key out of that list.

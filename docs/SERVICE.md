@@ -194,7 +194,10 @@ Override any of them, e.g.:
     -Config D:\hl7\config -ServiceConfig D:\hl7\messagefoundry.toml -DataDir D:\MessageFoundry
 ```
 
-The install script is idempotent — re-running it reconfigures the existing service.
+The install script is idempotent — re-running it reconfigures the existing service. It refuses,
+before it changes anything, while the service carries an environment variable it did not write,
+unless you pass `-KeepServiceEnvironment`: see
+[Re-running over an existing service](#re-running-over-an-existing-service).
 
 ### Configure off-box log forwarding before the first start
 
@@ -493,7 +496,10 @@ shows. The installer refuses an editable install, so a restart never runs whatev
 checkout has.
 
 **Reinstall** instead when paths or flags change (port, config dir, data dir) or the service
-definition drifted — the install script is idempotent (it stops and reconfigures in place):
+definition drifted — the install script is idempotent (it stops and reconfigures in place). Add
+`-KeepServiceEnvironment` when the service carries variables you set yourself, such as
+`MEFOR_TLS_REVOCATION_ATTESTED`; without it the script refuses and names them
+([Re-running over an existing service](#re-running-over-an-existing-service)):
 
 ```powershell
 .\scripts\service\install-service.ps1 -Environment prod -Config D:\hl7\config -ServiceConfig D:\hl7\messagefoundry.toml   # elevated; re-points the exe + AppParameters
@@ -1391,12 +1397,15 @@ icacls "C:\ProgramData\MessageFoundry\logs" /inheritance:r `
 ```
 
 The install script locks the data directory, and the log directory inherits from it. It also
-removes the well-known broad groups' explicit grants from the log directory and from the files
-directly in it, and warns, naming each one, when that directory or such a file still grants access
-to anyone but SYSTEM, Administrators and the service account; at least an OWNER RIGHTS entry on a
-file is left for you, and a folder inside the log directory is not entered (BACKLOG #6309). It
-refuses, before it changes anything, a `-DataDir` that is a junction, a link or a mounted volume,
-that sits below one, or whose `logs` folder is one, since its lockdown would follow the link.
+makes Administrators the owner of the log directory and of the files directly in it, removes the
+well-known broad groups' explicit grants from each, and warns, naming each one, when that
+directory or such a file still grants access to anyone but SYSTEM, Administrators and the service
+account, or is owned by anyone else; at least an OWNER RIGHTS entry on a file, a link and a
+hard-linked file are left for you, and a folder inside the log directory is not entered (BACKLOG
+#6309). It refuses a `-DataDir` that is a junction, a link or a mounted volume, that sits below
+one, or whose `logs` folder is one, since its lockdown would follow the link: before it changes
+anything, again just before it makes the folders, and again just before the lockdown, when it
+also disables the service.
 
 ### Who owns which log file, and what happens when one cannot be written
 

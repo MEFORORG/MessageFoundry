@@ -440,6 +440,12 @@ if (-not $AppExe) { $AppExe = Join-Path $RepoRoot ".venv\Scripts\messagefoundry.
 else { $AppExe = Resolve-AbsolutePath $AppExe }
 if ($ServiceConfig) { $ServiceConfig = Resolve-AbsolutePath $ServiceConfig }
 
+# Refused HERE, before anything is stopped or copied, as well as in Invoke-HelperNssm: every path
+# the registration names is built from -InstallDir, and nssm expands '%' in it (BACKLOG #6308).
+if ($InstallDir.Contains('%')) {
+    throw "-InstallDir cannot contain '%': nssm would expand it at start, so the service would use another path. Got: $InstallDir"
+}
+
 $SourceExe = Join-Path $HelperSource "mefor-net-helper.exe"
 if (-not (Test-Path -LiteralPath $SourceExe)) {
     throw ("mefor-net-helper.exe not found in -HelperSource '$HelperSource'. Build it with: " +

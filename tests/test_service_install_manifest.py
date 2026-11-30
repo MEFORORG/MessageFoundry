@@ -4783,6 +4783,8 @@ def test_the_secrets_directory_removes_by_sid_and_refuses_a_read_deny(tmp_path: 
         "deny-read": "(D;OICI;FR;;;BU)",
         # FILE_WRITE_DATA and FILE_APPEND_DATA alone: FW would also deny SYNCHRONIZE, which an open needs.
         "deny-write": "(D;;0x6;;;BG)",
+        # Inherit-only and container-inherit only: no secret file takes it.
+        "deny-folders-only": "(D;CIIO;FR;;;BG)",
     }
     dirs = {key: _sddl_dir(tmp_path, key) for key in cases}
     rows = ", ".join(
@@ -4824,6 +4826,7 @@ def test_the_secrets_directory_removes_by_sid_and_refuses_a_read_deny(tmp_path: 
     assert "APPLICATION PACKAGE" not in apa["refusal"], apa
     assert "object entry" in got["object"]["refusal"], got["object"]
     assert "deny entry" in got["deny-read"]["refusal"], got["deny-read"]
+    assert "deny entry" not in got["deny-folders-only"]["refusal"], got["deny-folders-only"]
     assert "deny entry" not in got["deny-write"]["refusal"], (
         f"CONTROL FAILED: a deny that takes no read was refused: {got['deny-write']}"
     )
@@ -4848,7 +4851,8 @@ def test_a_reinstall_names_every_environment_entry_it_did_not_write(tmp_path: Pa
     $p = New-Item -Path (Join-Path $root 'Svc\Parameters') -Force
     Set-ItemProperty -LiteralPath $p.PSPath -Name AppEnvironment -Type MultiString -Value @('MEFOR_NSSM_SET=synthetic-env-value')
     Set-ItemProperty -LiteralPath $p.PSPath -Name AppEnvironmentExtra -Type MultiString -Value @(
-      'MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets', 'MEFOR_EXTRA_SET=synthetic-extra-value')
+      'MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets', 'MEFOR_EXTRA_SET=synthetic-extra-value',
+      'MEFOR_RUN_ON', '=', 'synthetic-runon-value')
     $own = New-Item -Path (Join-Path $root 'Own\Parameters') -Force
     Set-ItemProperty -LiteralPath $own.PSPath -Name AppEnvironmentExtra -Type MultiString -Value @(
       'MEFOR_SECRETS_DIRECTORY=C:\PD\a', 'mefor_custody_directory=C:\PD\b')
@@ -4877,6 +4881,8 @@ def test_a_reinstall_names_every_environment_entry_it_did_not_write(tmp_path: Pa
     assert items("own") == [] and items("missing") == [], f"CONTROL FAILED: {got}"
     assert sorted(items("stale")) == [
         "NSSM AppEnvironment: MEFOR_NSSM_SET",
+        "NSSM AppEnvironmentExtra: (an entry with no '=', not shown)",
+        "NSSM AppEnvironmentExtra: (an entry with no name, not shown)",
         "NSSM AppEnvironmentExtra: MEFOR_EXTRA_SET",
         "SCM Environment: MEFOR_SCM_SET",
     ], got

@@ -814,8 +814,9 @@ function Set-SecureDataDirAcl {
 
 function Set-SecureLogDirAcl {
     <#
-      Take the well-known broad principals' explicit grants off the log directory $Path and off the
-      files already directly in it, then read each back (BACKLOG #6309). Best-effort, as
+      Make Administrators the owner of the log directory $Path and of the files already directly in
+      it, take the well-known broad principals' explicit grants off each, then read each back
+      (BACKLOG #6309). A hard-linked file is named and left, for the reason Reset-ConfigTreeAcl gives. Best-effort, as
       Set-SecureDataDirAcl is: a failure or a residue warns, and never aborts the install.
 
       WHY THE DATA DIRECTORY'S LOCKDOWN DOES NOT COVER THESE. It changes the data directory's own
@@ -833,6 +834,21 @@ function Set-SecureLogDirAcl {
     param([Parameter(Mandatory)][string]$Path, [string]$Account)
     if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
     $problems = @()
+    # THE OWNER TOO: an owner keeps WRITE_DAC whatever the list says, so a log directory or file a
+    # user made first could be opened again by that user. Administrators is made the owner, and each
+    # owner is read back; SYSTEM, Administrators and the service account may own one.
+    $owners = @("S-1-5-18", "S-1-5-32-544")
+    if ($Account) {
+        try { $owners += ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value } catch { }
+    }
+    $ownerProblem = {
+        param([string]$Item)
+        $sid = $null
+        try { $sid = (Get-Acl -LiteralPath $Item -ErrorAction Stop).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { }
+        if ($owners -notcontains $sid) { "'$Item' is owned by $(if ($sid) { $sid } else { 'an owner that could not be read' })" }
+    }
+    & icacls $Path /setowner "*S-1-5-32-544" | Out-Null
+    $problems += @(& $ownerProblem $Path)
     $broad = Get-WellKnownBroadSids
     & icacls $Path /remove:g @broad | Out-Null
     if ($LASTEXITCODE -ne 0) { $problems += "the broad entries on '$Path' could not be removed (icacls exit $LASTEXITCODE)" }
@@ -849,6 +865,13 @@ function Set-SecureLogDirAcl {
             $problems += "'$item' is a link, so it was not changed"
             continue
         }
+        # Its other names, perhaps outside $Path, share its list, as Reset-ConfigTreeAcl says.
+        if ("$($file.LinkType)" -eq "HardLink") {
+            $problems += "'$item' has a hard link, so its entries, which every name of it shares, were not changed"
+            continue
+        }
+        & icacls $item /L /setowner "*S-1-5-32-544" | Out-Null
+        $problems += @(& $ownerProblem $item)
         & icacls $item /L /remove:g @fileBroad | Out-Null
         if ($LASTEXITCODE -ne 0) {
             $problems += "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
@@ -908,7 +931,7 @@ function Get-RawDaclEntries {
     $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0)
     if ($null -eq $sd.DiscretionaryAcl) {
         return @([pscustomobject]@{ Sid = "S-1-1-0"; Allow = $true; Kind = "null DACL"; Mask = -1
-                InheritOnly = $false; Inherited = $false })
+                InheritOnly = $false; ObjectInherit = $false; Inherited = $false })
     }
     $aceFlags = [System.Security.AccessControl.AceFlags]
     foreach ($ace in $sd.DiscretionaryAcl) {
@@ -937,6 +960,7 @@ function Get-RawDaclEntries {
         $flags = [int]$ace.AceFlags
         [pscustomobject]@{ Sid = $sid; Allow = $allow; Kind = $kind; Mask = $mask
             InheritOnly = ($flags -band [int]$aceFlags::InheritOnly) -ne 0
+            ObjectInherit = ($flags -band [int]$aceFlags::ObjectInherit) -ne 0
             Inherited = ($flags -band [int]$aceFlags::Inherited) -ne 0 }
     }
 }
@@ -1169,8 +1193,13 @@ function Get-StaleServiceEnvironment {
     foreach ($source in $sources) {
         foreach ($entry in @($source.list)) {
             if (-not $entry) { continue }
-            $name = "$entry".Split('=')[0]
-            if (-not $name.Trim()) { $name = "(an entry with no name)" }
+            # Only the text before an '=' is a name. An entry with none may be a value on its own,
+            # such as the third string of `nssm set ... MEFOR_X = s3cr3t`, so it is never printed.
+            $text = "$entry"
+            $cut = $text.IndexOf('=')
+            $name = if ($cut -lt 0) { "(an entry with no '=', not shown)" }
+                    elseif (-not $text.Substring(0, $cut).Trim()) { "(an entry with no name, not shown)" }
+                    else { $text.Substring(0, $cut) }
             if ($source.mine -and ($owned | Where-Object { Test-EnvironmentEntryNames -Entry "$entry" -Name $_ })) {
                 continue
             }
@@ -1321,12 +1350,15 @@ function Set-SecretsDirAcl {
         # deny is read before an allow, and one for a group the account is in, such as Users, binds
         # it as one for the account does; which groups it is in is not read here. So the allow-read
         # check below could pass while the service still could not read a secret. Read from the raw
-        # descriptor, object and conditional denies included, and inherit-only ones too, since the
-        # secret files inherit them. Refused, not removed: removing a deny is never a tightening.
+        # descriptor, object and conditional denies included, and an inherit-only one that files
+        # inherit (object-inherit), since the secret files take it. An inherit-only one only
+        # folders inherit reaches no secret file, so it is not refused. Refused, not removed:
+        # removing a deny is never a tightening.
         $readMask = 0x1 -bor 0x8 -bor 0x20 -bor 0x80 -bor 0x20000 -bor 0x100000 -bor 0x10000000 -bor
             0x20000000 -bor [int32]::MinValue  # read data, EAs, execute, attributes, control, sync, GA, GX, GR
         foreach ($entry in @(Get-RawDaclEntries -Acl $acl)) {
             if ($entry.Allow -or (($entry.Mask -band $readMask) -eq 0)) { continue }
+            if ($entry.InheritOnly -and -not $entry.ObjectInherit) { continue }
             $who = $entry.Sid
             try { $who = ([Security.Principal.SecurityIdentifier]$entry.Sid).Translate([Security.Principal.NTAccount]).Value } catch { }
             $problems += ("a deny entry for $who ($($entry.Kind), mask 0x$('{0:X8}' -f $entry.Mask)) takes " +
@@ -1505,7 +1537,8 @@ function Set-CustodyDirAcl {
 
       THE ACCOUNT'S GRANT IS REPLACED, unlike the secrets directory's: no route needs more, so a
       rerun takes back a wider plain grant; a conditional one survives, and the read-back refuses
-      it only when it is wider. Every allow entry for another account in the raw descriptor is
+      it. (CORRECTED 2026-11-30, vault BACKLOG #8387 item 1: this said the read-back refuses a
+      surviving conditional grant only when it is wider.) Every allow entry for another account in the raw descriptor is
       targeted for removal, by SID; at least conditional entries and object entries survive it,
       and the read-back refuses every conditional or object allow entry, the account's own
       included, and an object deny entry that applies to the directory itself. The owner goes
@@ -1547,7 +1580,8 @@ function Set-CustodyDirAcl {
         & icacls $Path /remove:d $spelled | Out-Null
     }
     # /grant:r replaces only an entry with the same inheritance flags, so every plain allow entry for
-    # the account goes first; a conditional one survives, and the read-back refuses it only when it
+    # the account goes first; a conditional one survives, and the read-back refuses it, through
+    # Get-BroadAclResidue. CORRECTED 2026-11-30 (vault BACKLOG #8387 item 1): this said only when it
     # is wider than the grant.
     & icacls $Path /remove:g $Account | Out-Null
     # No inheritance flag: the grant is on the directory, and the key files carry their own lists.
@@ -3255,10 +3289,6 @@ if (-not $ServiceConfig) {
 # Derived from the ALREADY-absolute $DataDir, so the default is absolute without a second pass.
 if (-not $DbPath) { $DbPath = Join-Path $DataDir "messagefoundry.db" }
 else { $DbPath = Resolve-AbsolutePath $DbPath }
-# The secrets directory (vault BACKLOG #2595 slice C, ADR 0214). A rerun without -SecretsDir keeps
-# the one an earlier install named, so files already moved there are not left behind. The default
-# sits beside the data directory, not in it: its files are plain, and ADR 0214 keeps them out of
-# what a data-directory backup copies.
 # A REINSTALL DOES NOT PASS SILENTLY OVER AN EARLIER ENVIRONMENT (vault BACKLOG #6310).
 # Get-StaleServiceEnvironment says why. Checked here, before anything acts on the service or the disk.
 $StaleServiceEnvironment = @(Get-StaleServiceEnvironment -ServiceName $ServiceName)
@@ -3266,7 +3296,7 @@ if ($StaleServiceEnvironment.Count -gt 0) {
     $staleNames = $StaleServiceEnvironment -join '; '
     if (-not $KeepServiceEnvironment) {
         throw ("The service '$ServiceName' already carries environment variables this installer did " +
-            "not write: $staleNames. A reinstall leaves them in place, so each would still reach the " +
+            "not write: $staleNames. A reinstall leaves them in place, where each can still reach the " +
             "engine, a MEFOR_* override or a secret included (names only are shown; a value may be " +
             "a secret). Remove each one as docs/SERVICE.md 'Re-running over an existing service' " +
             "shows and re-run, or re-run with -KeepServiceEnvironment to keep them all as they are.")
@@ -3274,6 +3304,10 @@ if ($StaleServiceEnvironment.Count -gt 0) {
     Write-Warning ("Keeping, as -KeepServiceEnvironment asks, the environment variables '$ServiceName' " +
         "already carries that this installer did not write: $staleNames. Each still reaches the engine.")
 }
+# The secrets directory (vault BACKLOG #2595 slice C, ADR 0214). A rerun without -SecretsDir keeps
+# the one an earlier install named, so files already moved there are not left behind. The default
+# sits beside the data directory, not in it: its files are plain, and ADR 0214 keeps them out of
+# what a data-directory backup copies.
 $RegisteredSecretsDir = Get-RegisteredEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_SECRETS_DIRECTORY"
 # Trimmed because the engine strips it, so a value the engine reads as absolute is not refused as relative.
 if ($RegisteredSecretsDir) { $RegisteredSecretsDir = ConvertTo-EngineStripped $RegisteredSecretsDir }
@@ -3552,6 +3586,13 @@ if ($installProblem) {
 # install that built its root resolved it above, before the build.
 if (-not $BuildsInstall) { $NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir }
 
+# Read again just before they are made: preflight ran before the build, and ProgramData lets any
+# user create a folder, so the path may have become a junction since (BACKLOG #6309).
+$dataDirProblem = Get-DataDirPathProblem -DataDir $DataDir -LogDir $LogDir
+if ($dataDirProblem) {
+    throw ("-DataDir '$DataDir' cannot be the data directory: $dataDirProblem. Nothing was made " +
+        "there. Pass -DataDir with a plain folder whose parents are plain folders too.")
+}
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 New-Item -ItemType Directory -Force -Path $LogDir  | Out-Null
 # Before the service is registered, so a -SecretsDir that cannot be made stops the install before
@@ -3945,6 +3986,13 @@ if ($ServiceExisted) {
 #
 # Harden the PHI sink (review H-13): NSSM writes the engine's stdout/stderr under $LogDir, so lock the
 # data dir (logs inherit) down to SYSTEM/Administrators/(service account) - not world-readable.
+# Read for links once more first, as the secrets lockdown reads its directory again: icacls follows
+# a junction, and the service is registered by now, so a refusal disables it (BACKLOG #6309).
+$dataDirProblem = Get-DataDirPathProblem -DataDir $DataDir -LogDir $LogDir
+if ($dataDirProblem) {
+    throw ("-DataDir '$DataDir' was not locked down: $dataDirProblem. " +
+        "$(Disable-RefusedService -ServiceName $ServiceName -Consequence 'it cannot start with a data directory others may redirect')")
+}
 Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount
 # The log directory and the files already in it carry their own explicit entries (BACKLOG #6309).
 Set-SecureLogDirAcl -Path $LogDir -Account $ServiceAccount
