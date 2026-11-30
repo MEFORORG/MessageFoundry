@@ -44,54 +44,55 @@ class _SlowKeys:
     def __init__(self, answer: object) -> None:
         self.release = threading.Event()
         self.entered = threading.Event()
+        self.left = threading.Event()
         self.threads: list[threading.Thread] = []
         self._answer = answer
 
     def __call__(self, *_a: object, **_kw: object) -> Any:
         self.threads.append(threading.current_thread())
         self.entered.set()
-        self.release.wait(_BLOCK)
+        try:
+            self.release.wait(_BLOCK)
+        finally:
+            self.left.set()
         return self._answer
 
+    def blocked(self) -> bool:
+        """Inside the provider and not yet out of it."""
+        return self.entered.is_set() and not self.left.is_set()
 
-async def _give_up_once_entered(
-    call: Any, entered: threading.Event
-) -> tuple[float, int, BaseException]:
-    """Run ``call`` beside a ticker and cancel it, as a caller's timeout would, once the resolve
-    has entered its provider: the seconds that took, the loop's ticks meanwhile, and the error the
-    cancel raised. Waiting for the entry, not a fixed timeout, keeps a thread that a slow runner
-    starts late from being cancelled before it runs."""
-    ticks = 0
 
-    async def ticker() -> None:
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    ticking = asyncio.create_task(ticker())
+async def _give_up_once_entered(call: Any, entered: threading.Event) -> tuple[float, BaseException]:
+    """Run ``call`` and cancel it, as a caller's timeout would, once the resolve has entered its
+    provider: the seconds that took, and the error the cancel raised. Waiting for the entry, not a
+    fixed timeout, keeps a thread that a slow runner starts late from being cancelled before it
+    runs."""
     start = time.monotonic()
     task = asyncio.ensure_future(call)
-    try:
-        while not entered.is_set() and time.monotonic() - start < _BLOCK:
-            await asyncio.sleep(0.01)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError) as caught:
-            await task
-        return time.monotonic() - start, ticks, caught.value
-    finally:
-        ticking.cancel()
+    while not entered.is_set() and time.monotonic() - start < _BLOCK:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    return time.monotonic() - start, caught.value
 
 
 async def _gives_up_while_the_loop_runs(call: Any, slow: _SlowKeys) -> None:
-    """The caller gives up well before ``slow`` would, the loop ticks meanwhile, and ``slow`` ran
-    in a daemon thread of its own."""
+    """The caller gives up well before ``slow`` would, the loop runs meanwhile, and ``slow`` ran
+    in a daemon thread of its own.
+
+    ``slow`` stays blocked until the release below, so its still being blocked once the give-up
+    returns proves the loop ran the wait, the cancel and the await meanwhile. A resolve held on the
+    loop has left its provider before the loop runs anything else. This replaced a count of a
+    ticker task's ticks, which read 0 on a loaded runner when the cancel landed before the
+    ticker's first tick, though the resolve was off the loop (vault BACKLOG #8639)."""
     try:
-        elapsed, ticks, _ = await _give_up_once_entered(call, slow.entered)
+        elapsed, _ = await _give_up_once_entered(call, slow.entered)
+        ran_while_blocked = slow.blocked()
     finally:
         slow.release.set()
+    assert ran_while_blocked, "the loop did not run while the key provider was blocked"
     assert elapsed < _BLOCK / 2, elapsed
-    assert ticks > 0
     assert slow.threads[0] is not threading.main_thread()
     assert slow.threads[0].daemon
 
@@ -427,7 +428,7 @@ async def test_a_key_that_lands_after_the_timeout_is_not_kept(tmp_path: Path) ->
 
     settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
     try:
-        _, _, error = await _give_up_once_entered(
+        _, error = await _give_up_once_entered(
             dr_backup._resolve_off_loop(settings, resolve), entered
         )
     finally:
