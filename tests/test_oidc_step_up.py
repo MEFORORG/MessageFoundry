@@ -46,9 +46,12 @@ from messagefoundry.auth.service import (
     STEP_UP_SUBJECT_MISMATCH,
     AuthService,
     OidcStepUpFlow,
+    _raised_in_an_outage,
 )
 from messagefoundry.auth.tokens import hash_token, mint_token
 from messagefoundry.config.settings import AuthSettings
+from messagefoundry.store.crypto import CipherError
+from messagefoundry.store.row_seal import TransitSealUnavailableError
 from messagefoundry.store.store import MessageStore
 from tests._admin_account import ADMIN_USERNAME, login_admin
 from tests._ast_sites import call_sites, find_funcs, parse_source
@@ -1779,17 +1782,106 @@ async def _map_fails(*_: object) -> bool:
 
 
 @pytest.mark.parametrize(
-    "exc",
-    [OSError("synthetic: the connection was lost"), asyncio.CancelledError()],
-    ids=["raised", "cancelled"],
+    ("exc", "committed"),
+    [
+        (OSError("synthetic: the connection was lost"), False),
+        (OSError("synthetic: the connection was lost after the commit"), True),
+    ],
+    ids=["raised", "committed-then-raised"],
 )
 async def test_a_raised_hard_row_drops_the_grant_and_ends_the_rotated_session(
-    rsa_key: rsa.RSAPrivateKey, monkeypatch: pytest.MonkeyPatch, exc: BaseException
+    rsa_key: rsa.RSAPrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException,
+    committed: bool,
 ) -> None:
     """The federated step-up rotates, mints its grant, and then writes its hard ``auth.reauth``
-    row. A raise or a cancel there propagates, so the rotated token is never handed back; the grant
+    row. A plain store error there propagates, so the rotated token is never handed back; the grant
     minted for it is dropped and the store is asked to end the rotated session, as the password
-    re-auth does, rather than leave that session live with no holder."""
+    re-auth does, rather than leave that session live with no holder. Whether the row committed is
+    not checked, so a row that committed before the raise ends the session too."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service = await _service(store, rsa_key)
+        token = await _oidc_session(service, monkeypatch, rsa_key)
+        session = await store.get_session(hash_token(token))
+        assert session is not None
+        flow_id, _url = await _begin(service, token, purpose=STEP_UP_ACTION_SESSION_TERMINATE)
+        record_audit = store.record_audit
+        refused: list[str] = []
+
+        async def refuse_reauth_row(action: str, **kwargs: Any) -> Any:
+            if action == "auth.reauth":
+                refused.append(action)
+                if committed:
+                    await record_audit(action, **kwargs)
+                raise exc
+            return await record_audit(action, **kwargs)
+
+        monkeypatch.setattr(store, "record_audit", refuse_reauth_row)
+        grant = service._grant_action_step_up
+        minted: list[str] = []
+
+        def minting(token_hash: str, action: str) -> None:
+            minted.append(action)
+            grant(token_hash, action)
+
+        monkeypatch.setattr(service, "_grant_action_step_up", minting)
+        with pytest.raises(type(exc)):
+            await _return_from_idp(service, monkeypatch, rsa_key, flow_id)
+        assert refused == ["auth.reauth"]
+        assert minted == [STEP_UP_ACTION_SESSION_TERMINATE]  # control: a grant was minted first
+        assert await service.identity_for_token(token) is None
+        assert await store.list_sessions(session.user_id, now=0.0) == [], (
+            "the rotated session was left live after its hard row raised"
+        )
+        assert service._action_step_up_grants == {}, "the rotated token's grant was kept"
+        rows = await _audit_rows(store, "auth.reauth")
+        assert len(rows) == (1 if committed else 0), rows
+    finally:
+        await store.close()
+
+
+def test_the_outage_walk_follows_both_links_and_ends_on_a_loop() -> None:
+    """The item 66 Outage test reads ``__cause__`` and ``__context__`` and stops on a chain that
+    loops, answering False when no Outage type is on it (BACKLOG #8289)."""
+    caused = RuntimeError("synthetic: wrapped")
+    caused.__cause__ = TransitSealUnavailableError()
+    assert _raised_in_an_outage(caused)
+    assert _raised_in_an_outage(_os_error_over(CipherError("synthetic")))
+    first, second = OSError("synthetic: first"), OSError("synthetic: second")
+    first.__context__, second.__context__ = second, first
+    assert not _raised_in_an_outage(first)
+    assert not _raised_in_an_outage(OSError("synthetic: plain"))
+
+
+def _os_error_over(cause: BaseException) -> OSError:
+    """A plain store error that replaced ``cause``, as a rollback or release that fails after a
+    ``CipherError`` leaves it: only on ``__context__``."""
+    error = OSError("synthetic: the rollback failed")
+    error.__context__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        CipherError("synthetic: Transit audit HMAC failed (key='audit'): unreachable"),
+        TransitSealUnavailableError(),
+        _os_error_over(CipherError("synthetic: Transit audit HMAC failed (key='audit')")),
+        asyncio.CancelledError(),
+    ],
+    ids=["cipher-error", "seal-unavailable", "oserror-over-cipher-error", "cancelled"],
+)
+async def test_an_outage_at_the_hard_row_drops_the_grant_and_ends_no_session(
+    rsa_key: rsa.RSAPrivateKey, monkeypatch: pytest.MonkeyPatch, exc: BaseException
+) -> None:
+    """A Transit Outage at the hard ``auth.reauth`` row keeps main's result: an Outage ends nothing
+    (ADR 0217). The grant minted for the rotated token is still dropped, since nobody holds that
+    token, but the rotated session is left live rather than ended, the old token stays retired, and
+    the raise propagates (BACKLOG #8289 item 66). A store error whose ``__context__`` is a
+    ``CipherError`` reads as an Outage, and so does a cancel, which can land while the row's MAC
+    call waits on one. Each error is the test's own instance; no product code is changed."""
     store = await MessageStore.open(":memory:")
     try:
         service = await _service(store, rsa_key)
@@ -1819,10 +1911,11 @@ async def test_a_raised_hard_row_drops_the_grant_and_ends_the_rotated_session(
             await _return_from_idp(service, monkeypatch, rsa_key, flow_id)
         assert refused == ["auth.reauth"]
         assert minted == [STEP_UP_ACTION_SESSION_TERMINATE]  # control: a grant was minted first
-        assert await service.identity_for_token(token) is None
-        assert await store.list_sessions(session.user_id, now=0.0) == [], (
-            "the rotated session was left live after its hard row raised"
-        )
         assert service._action_step_up_grants == {}, "the rotated token's grant was kept"
+        assert await service.identity_for_token(token) is None, "the old token still works"
+        live = await store.list_sessions(session.user_id, now=0.0)
+        assert [row.token_hash != session.token_hash for row in live] == [True], (
+            "an Outage at the hard row ended the rotated session, which main leaves live"
+        )
     finally:
         await store.close()

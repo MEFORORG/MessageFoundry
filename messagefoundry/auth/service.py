@@ -386,6 +386,33 @@ def _rotation_failure_reason(exc: BaseException) -> str:
     return "transit_unavailable" if isinstance(exc, TransitSealUnavailableError) else "store_error"
 
 
+#: The most exceptions :func:`_raised_in_an_outage` visits on one chain. Far past any real chain;
+#: it bounds a chain that loops through ``__cause__`` and ``__context__``.
+_OUTAGE_CHAIN_LIMIT: Final = 64
+
+
+def _raised_in_an_outage(exc: BaseException) -> bool:
+    """Whether the federated step-up's hard ``auth.reauth`` row read ``exc`` as a Transit Outage
+    (BACKLOG #8289 item 66): ``exc``, or an exception on its ``__cause__`` or ``__context__`` chain,
+    is a :class:`CipherError` or a :class:`TransitSealUnavailableError`. Every ``CipherError``
+    counts, so a guess that is wrong keeps the result of leaving the session live. The chain is
+    walked because PostgreSQL and SQL Server append the row inside a transaction: a rollback or
+    release that fails after the ``CipherError`` replaces it, and leaves it only as
+    ``__context__``. Each exception is visited once, and at most :data:`_OUTAGE_CHAIN_LIMIT` of
+    them, so a chain that loops cannot hang the walk."""
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending and len(seen) < _OUTAGE_CHAIN_LIMIT:
+        link = pending.pop()
+        if id(link) in seen:
+            continue
+        seen.add(id(link))
+        if isinstance(link, (CipherError, TransitSealUnavailableError)):
+            return True
+        pending.extend(e for e in (link.__cause__, link.__context__) if e is not None)
+    return False
+
+
 @cache
 def _session_write_errors() -> tuple[type[Exception], ...]:
     """What a refused session read or write raises, at least on the store backends named there
@@ -8433,9 +8460,12 @@ class AuthService:
                 client=client,
             )
         except (Exception, asyncio.CancelledError) as row_exc:
-            # BACKLOG #8289 item 66: as in reauth, a raise or a cancel from the hard row never
-            # hands the rotated token back, so its grant is dropped and the store is asked to end
-            # the rotated session rather than leave it live with no holder.
+            # BACKLOG #8289 item 66: a raise or a cancel from the hard row never hands the rotated
+            # token back, so the grant minted for it is dropped in every arm. Outside a Transit
+            # Outage the store is also asked to end the rotated session, as reauth does, rather
+            # than leave it live with no holder. An Outage ends nothing (ADR 0217), so there the
+            # session is left live, as before this item; a cancel takes that arm too, because it
+            # can land while the row's MAC call waits on an Outage.
             if elevation.token is not None:
                 if purpose is not None:
                     self._action_step_up_grants.pop((hash_token(elevation.token), purpose), None)
@@ -8443,6 +8473,15 @@ class AuthService:
                     row_write = "auth.reauth row write was cancelled"
                 else:
                     row_write = f"auth.reauth row write raised {type(row_exc).__name__}"
+                if isinstance(row_exc, asyncio.CancelledError) or _raised_in_an_outage(row_exc):
+                    _log.warning(
+                        "a federated step-up for %s whose %s left the session it rotated live "
+                        "with no holder, since a Transit Outage or a cancel ends no session; "
+                        "whether that row committed was not checked",
+                        scrub_log_argument(user.username),
+                        row_write,
+                    )
+                    raise
                 row_ended: list[bool] = []
                 try:
                     await self._end_reauth_rotated_session_shielded(
