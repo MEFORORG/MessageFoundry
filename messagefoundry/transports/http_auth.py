@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import base64
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
@@ -51,7 +52,11 @@ from messagefoundry.config.tls_policy import (
     hop_name_prefix,
 )
 from messagefoundry.controlchars import has_lone_surrogate
-from messagefoundry.transports.base import nonnegative_seconds, request_timeout_seconds
+from messagefoundry.transports.base import (
+    DeliveryError,
+    nonnegative_seconds,
+    request_timeout_seconds,
+)
 from messagefoundry.transports.bounded_read import _TCHARS
 from messagefoundry.transports.rest import (
     HttpAuthError,
@@ -181,6 +186,20 @@ class BearerTokenProvider(Protocol):
     def access_token(self) -> str: ...
 
     def invalidate(self) -> None: ...
+
+
+# Vault BACKLOG #7015: the token endpoint statuses that can mean the server refused the client
+# credentials, and the fixed hint a refusal of an encoded ``basic`` credential carries. RFC 6749
+# section 5.2 sends invalid_client as a 401 or a 400; 403 is included because a server may answer a
+# refused client with it.
+_CLIENT_REFUSED_STATUSES = frozenset({400, 401, 403})
+_BASIC_ENCODING_HINT = (
+    'auth_style "basic" percent-encodes the client id and secret (RFC 6749 section 2.3.1), and '
+    "that changed at least one of them for this connection. If the token endpoint does not "
+    "percent-decode the Basic halves, it reads the encoded form and refuses the client: set "
+    'oauth2_auth_style (auth_style) to "post" if the endpoint accepts client_secret_post. A '
+    "Basic-only endpoint that does not decode cannot be reached by this provider"
+)
 
 
 class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
@@ -320,11 +339,8 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
             **self._proxy_auth,  # ADR 0126: pre-emptive Proxy-Authorization when behind an auth proxy
         }
         if self.auth_style == "basic":
-            # Vault BACKLOG #7015: RFC 6749 section 2.3.1 encodes each half before the Basic join;
-            # with_oauth2_client_credentials records the rule. `quote(safe="")`, not `quote_plus`:
-            # a space as %20 reads back right through a form decoder and a percent decoder alike.
-            user = urllib.parse.quote(self.client_id, safe="")
-            password = urllib.parse.quote(self._client_secret, safe="")
+            # Vault BACKLOG #7015; the rule, and why not quote_plus, is on with_oauth2_client_credentials.
+            user, password = self._basic_halves()
             raw = f"{user}:{password}".encode("ascii")
             headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
         else:  # client_secret_post
@@ -332,12 +348,36 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
             form["client_secret"] = self._client_secret
         return urllib.parse.urlencode(form).encode("ascii"), headers
 
+    def _basic_halves(self) -> tuple[str, str]:
+        """The client id and secret as the ``basic`` style's header carries them (BACKLOG #7015)."""
+        return (
+            urllib.parse.quote(self.client_id, safe=""),
+            urllib.parse.quote(self._client_secret, safe=""),
+        )
+
     def _fetch_token(self) -> tuple[str, float]:
         """POST the ``client_credentials`` grant and return ``(access_token, ttl)``. PHI/secret-safe: a
         failure names only the redacted token host + HTTP status — never the secret or the response body
-        (which carries the bearer). The grant's encode and length were checked at construction."""
+        (which carries the bearer). The grant's encode and length were checked at construction.
+
+        Vault BACKLOG #7015: when the ``basic`` style's encoding changed the id or the secret, a
+        refusal at one of ``_CLIENT_REFUSED_STATUSES`` also carries ``_BASIC_ENCODING_HINT``, which
+        names the style and that fact, never either value. It sits here rather than in the shared
+        ``request_token``, which the SMART provider uses too."""
         data, headers = self._grant()
-        return self._post_token(data, headers)
+        try:
+            return self._post_token(data, headers)
+        except DeliveryError as exc:
+            cause = exc.__cause__
+            if not (
+                isinstance(cause, urllib.error.HTTPError)
+                and cause.code in _CLIENT_REFUSED_STATUSES
+                and self.auth_style == "basic"
+                and self._basic_halves() != (self.client_id, self._client_secret)
+            ):
+                raise
+            refused = exc
+        raise DeliveryError(f"{refused}. {_BASIC_ENCODING_HINT}") from refused
 
 
 def refuse_a_digest_proxy_on_the_token_hop(s: Mapping[str, Any], *, connection: str | None) -> None:
@@ -720,25 +760,32 @@ def with_oauth2_client_credentials(
     ``tests/test_oauth2_destination_binding.py`` holds both halves of this paragraph.
 
     **Why ``auth_style`` defaults to ``"basic"``** (vault BACKLOG #2206, decided 2026-10-04: the default
-    stays, and that decision changed no behaviour). Two reasons. Of the two symmetric styles, RFC 6749 section 2.3.1
-    says an authorization server MUST support HTTP Basic for a client issued a client password, and
-    that sending the credentials in the request body is NOT RECOMMENDED. So ``basic`` is the style a
-    server is required to accept. And a public-key style cannot be a default: it needs key material,
+    stays, and that decision changed no behaviour). Two reasons. Of the two symmetric styles,
+    RFC 6749 section 2.3.1 says an authorization server MUST support HTTP Basic for a client issued
+    a client password, and that sending the credentials in the request body is NOT RECOMMENDED. So
+    ``basic`` is the style a server is required to accept. And a public-key style cannot be a
+    default: it needs key material,
     which ``with_smart_backend`` requires as ``private_key`` and which no default can supply. The
     stronger option is therefore a choice you make, named in the paragraph above.
 
     **How the ``basic`` header encodes the id and secret** (vault BACKLOG #7015). The same section
     asks for each to be form-encoded before the Basic join. ``_grant`` encodes the client id and the
     secret so a form decoder reads them back: it percent-encodes every byte of their UTF-8 except
-    ASCII letters, digits and ``-._~``. That is not byte for byte the form algorithm, which writes a
-    space as ``+``; ``%20`` is used instead, because a form decoder and a plain percent decoder
-    both read it back as a space. So a ``:`` in the id cannot move the user/password split, and a
-    server that decodes each half reads back the configured values. An id and secret made only of
-    those unencoded characters are sent unchanged. A token endpoint that does not decode the halves
-    reads any other value as its encoded form, and fails the client; ``auth_style="post"`` sends
-    the two in the form body instead, where a server reads them as form data. The encoded halves,
-    not the configured ones, count against the outbound header length limit the constructor
-    checks."""
+    ASCII letters, digits and ``-._~``. That differs from the form algorithm in at least ``~``,
+    ``*`` and the space, which that algorithm writes as ``+``; ``%20`` is used instead, because a
+    form decoder and a plain percent decoder both read it back as a space. So a ``:`` in the id
+    cannot move the user/password split, and a server that decodes each half reads back the
+    configured values. An id and secret made only of those unencoded characters are sent unchanged.
+    The encoded halves, not the configured ones, count against the outbound header length limit the
+    constructor checks.
+
+    **What this does not cover.** A token endpoint that does not decode the halves reads any other
+    value as its encoded form, and refuses the client. When encoding changed either half, a refusal
+    at HTTP 400, 401 or 403 says so and names ``auth_style="post"``, which sends the two in the form
+    body, where a server reads them as form data. That is a remedy only for an endpoint that accepts
+    ``client_secret_post``. No setting sends the halves unencoded, so a Basic-only endpoint that
+    does not decode them cannot be reached by a client whose id or secret holds any other
+    character."""
     _require_http_spec(spec, "OAuth2 client-credentials")
     if enabled is True and isinstance(token_url, str) and not token_url.strip():
         raise HttpAuthError(

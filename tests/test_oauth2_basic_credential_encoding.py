@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import base64
 import string
+import urllib.error
 import urllib.parse
 import urllib.request
+from email.message import Message
 
 import pytest
 
+from messagefoundry.transports.base import DeliveryError
 from messagefoundry.transports.http_auth import OAuth2ClientCredentialsProvider
 
 _TOKEN_URL = "https://auth.example.invalid/token"
@@ -115,3 +118,65 @@ def test_the_post_style_still_reads_back_as_configured() -> None:
     assert form["client_id"] == ["tenant:client"]
     assert form["client_secret"] == ["x+y&z=w"]
     assert req.get_header("Authorization") is None
+
+
+class _RefusingOpener:
+    """A token endpoint that refuses every grant with ``status``."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+    def open(self, req: urllib.request.Request, timeout: float | None = None) -> _Reply:
+        raise urllib.error.HTTPError(req.full_url, self.status, "refused", Message(), None)
+
+
+def _refusal(client_id: str, client_secret: str, status: int, auth_style: str = "basic") -> str:
+    provider = OAuth2ClientCredentialsProvider(
+        token_url=_TOKEN_URL,
+        client_id=client_id,
+        client_secret=client_secret,
+        auth_style=auth_style,
+    )
+    provider._opener = _RefusingOpener(status)  # type: ignore[assignment]
+    with pytest.raises(DeliveryError) as caught:
+        provider.access_token()
+    assert type(caught.value) is DeliveryError  # still the retryable base, not a new kind
+    return str(caught.value)
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+@pytest.mark.parametrize(
+    ("client_id", "client_secret"),
+    [("tenant:client", "synthetic-secret"), ("synthetic-client", "x+y&z=w")],
+)
+def test_a_refused_encoded_credential_names_the_encoding_and_post(
+    client_id: str, client_secret: str, status: int
+) -> None:
+    # BACKLOG #7015: encoding changed a half, so the refusal says so and names the post style.
+    message = _refusal(client_id, client_secret, status)
+    assert f"returned HTTP {status}" in message
+    assert 'auth_style "basic" percent-encodes' in message
+    assert '"post"' in message
+    # Neither value is named, as written or encoded.
+    for value in (client_id, client_secret):
+        assert value not in message
+        assert urllib.parse.quote(value, safe="") not in message
+
+
+@pytest.mark.parametrize(
+    ("client_id", "client_secret", "status", "auth_style"),
+    [
+        # Negative control: halves the encoding left unchanged get the plain refusal.
+        ("synthetic-client", "synthetic-secret", 401, "basic"),
+        ("synthetic-client", "synthetic-secret", 400, "basic"),
+        # A status that is no client refusal, and the post style, get no hint either.
+        ("tenant:client", "x+y&z=w", 500, "basic"),
+        ("tenant:client", "x+y&z=w", 401, "post"),
+    ],
+)
+def test_no_hint_where_the_encoding_changed_nothing_or_cannot_be_the_cause(
+    client_id: str, client_secret: str, status: int, auth_style: str
+) -> None:
+    message = _refusal(client_id, client_secret, status, auth_style)
+    assert f"returned HTTP {status}" in message
+    assert "percent-encodes" not in message
