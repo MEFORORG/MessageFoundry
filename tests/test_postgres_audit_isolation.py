@@ -31,6 +31,10 @@ _SOURCE = Path(postgres.__file__)
 _APPENDERS = frozenset({"_append_audit_row", "_append_audits", "_append_operator_audit"})
 #: The module constants a pinned transaction may name; each is checked to be READ COMMITTED below.
 _PINS = frozenset({"_FINALIZE_ISOLATION", "_AUDIT_ISOLATION"})
+#: The census's floors, measured on the tree this file landed with: methods holding an audit append
+#: in a transaction the census sees, and those transactions. Raise them as appenders are added.
+_MIN_APPENDING_METHODS = 25
+_MIN_APPENDING_TRANSACTIONS = 25
 
 
 def _methods() -> dict[str, ast.AsyncFunctionDef | ast.FunctionDef]:
@@ -147,11 +151,25 @@ def test_every_transaction_that_appends_an_audit_row_requests_read_committed() -
         "cancel_queued",
         "revoke_user_sessions",
     } <= set(opened), sorted(opened)
+    # FLOOR, measured on this tree: 25 methods hold an audit append in a transaction the census
+    # sees, one transaction each. A census that finds fewer has stopped seeing appends, so the
+    # absence assertions below would pass over less than they claim.
+    assert len(opened) >= _MIN_APPENDING_METHODS, sorted(opened)
+    assert sum(len(calls) for calls in opened.values()) >= _MIN_APPENDING_TRANSACTIONS
     # A method that appends outside every transaction the census can see must be called from
     # one it can see; else its transaction comes from somewhere this census does not read.
     methods = _methods()
-    uncalled = [h for h in helpers if not any(_calls_to(n, {h}) for n in methods.values())]
-    assert not uncalled, f"appends in a transaction this census cannot see: {uncalled}"
+
+    def called(name: str) -> bool:
+        return any(next(_calls_to(n, {name}), None) is not None for n in methods.values())
+
+    # CONTROL for ``called``: it finds a call the class makes and refuses a name nobody calls, so
+    # the check below can fail. No helper is followed on this tree, so that loop runs zero times;
+    # it guards a future helper.
+    assert called("_append_audits")
+    assert not called("_no_method_has_this_name")
+    for helper in sorted(helpers):
+        assert called(helper), f"{helper} appends in a transaction this census cannot see"
     unpinned = [
         f"{name}:{call.lineno}"
         for name, calls in opened.items()
