@@ -51,7 +51,7 @@ import re
 import socket
 import ssl
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, assert_never, cast
 
 from messagefoundry.config.listener_proxies import (
@@ -188,7 +188,15 @@ class HttpRequest:
     metadata (ADR 0004 §4), never executed; the body is handed verbatim to the pipeline handler.
     """
 
-    __slots__ = ("method", "target", "headers", "body", "repeated", "forwarded_header")
+    __slots__ = (
+        "method",
+        "target",
+        "headers",
+        "body",
+        "repeated",
+        "forwarded_header",
+        "expects_continue",
+    )
 
     def __init__(
         self,
@@ -198,6 +206,7 @@ class HttpRequest:
         body: bytes,
         repeated: frozenset[str],
         forwarded_header: str = "",
+        expects_continue: bool = False,
     ) -> None:
         self.method = method
         self.target = target
@@ -212,6 +221,9 @@ class HttpRequest:
         #: them. ``headers`` keeps only the last line, and the walk in
         #: ``HttpSource._forwarded_client`` must cross line boundaries (BACKLOG #5525).
         self.forwarded_header = forwarded_header
+        #: Whether the client holds its body back for a ``100 Continue`` (BACKLOG #6476): an
+        #: ``Expect`` naming ``100-continue`` on a version above HTTP/1.0. See :func:`_expects_continue`.
+        self.expects_continue = expects_continue
 
 
 def _status_line(status: int) -> str:
@@ -267,6 +279,23 @@ _HEALTH_PROBE_METHODS = frozenset({"GET", "HEAD"})
 #: and desyncs nothing, and it is the shape a health checker actually sends. A non-zero length is
 #: refused, because those are the declared bytes this listener would never read.
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+#: The interim answer to ``Expect: 100-continue`` (RFC 9110 section 15.2.1, BACKLOG #6476). It is a
+#: bare status line: a 1xx carries no content, and :func:`build_response` writes final answers only.
+_CONTINUE = b"HTTP/1.1 100 Continue\r\n\r\n"
+
+
+def _expects_continue(version: str, expect: str | None) -> bool:
+    """Whether a request's ``Expect`` header asks for ``100 Continue`` before its body.
+
+    The expectation is matched case-insensitively among the field's comma-separated members (RFC
+    9110 section 10.1.1). An HTTP/1.0 request never gets one, since a server MUST NOT send a 1xx to
+    an HTTP/1.0 client. Any other expectation is ignored, as it was before BACKLOG #6476, rather
+    than refused ``417``, which that section allows but does not require."""
+    if expect is None or version == "HTTP/1.0":
+        return False
+    return any(m.strip(" \t").lower() == "100-continue" for m in expect.split(","))
+
 
 #: The ``error`` text of every answer to a body the receipt handler refused AFTER recording it with
 #: status ERROR. ``RegistryRunner._handle_inbound_http`` holds the guards that do this. The receipt
@@ -504,6 +533,8 @@ async def _read_head(
     # repeat hidden behind an underscore spelling is still a repeat (BACKLOG #2051).
     folded_counts: dict[str, int] = {}
     forwarded_lines: list[str] = []
+    # Every Expect line, since a field sent twice is one comma-separated list (RFC 9110 5.3).
+    expect_lines: list[str] = []
     for line in lines[1:]:
         if not line:
             continue
@@ -537,6 +568,8 @@ async def _read_head(
         headers[key] = value.strip(" \t")
         if key == _FORWARDED_FOR:
             forwarded_lines.append(headers[key])
+        elif key == "expect":
+            expect_lines.append(headers[key])
 
     # Reject AMBIGUOUS framing before any Content-Length is trusted — the HTTP request-smuggling
     # defense (RFC 7230 §3.3.3). A duplicate Content-Length / Transfer-Encoding, or the two present
@@ -616,7 +649,15 @@ async def _read_head(
         raise HttpRequestError(400, "missing Host header", kind="framing_error")
 
     repeated = frozenset(name for name, count in folded_counts.items() if count > 1)
-    return HttpRequest(method, target, headers, b"", repeated, ",".join(forwarded_lines))
+    return HttpRequest(
+        method,
+        target,
+        headers,
+        b"",
+        repeated,
+        ",".join(forwarded_lines),
+        expects_continue=_expects_continue(version, ",".join(expect_lines) or None),
+    )
 
 
 async def _read_body(
@@ -624,11 +665,17 @@ async def _read_body(
     head: HttpRequest,
     *,
     max_body_bytes: int | None,
+    before_read: Callable[[int], Awaitable[None]] | None = None,
 ) -> bytes:
     """Read the body belonging to an already-parsed ``head``, applying the body cap.
 
     Split out of :func:`_read_request` so authentication can run between the two halves (see
     :func:`_read_head`).
+
+    ``before_read`` is awaited with the declared length once that length has passed the cap, and
+    before the first body byte is read. It is the one point where a request is known to be
+    authorised and within its size, so the ``100 Continue`` answer is sent from it (BACKLOG #6476).
+    It is not called for a method that reads no body.
 
     **This function no longer decides framing, and the ordering warning that used to live here is
     gone because the thing it warned about was done deliberately** (BACKLOG #1125, ASVS 4.2.1). It
@@ -656,6 +703,8 @@ async def _read_body(
     if max_body_bytes is not None and content_length > max_body_bytes:
         # Refuse on the DECLARED size before reading a single body byte (don't buffer to find out).
         raise HttpRequestError(413, "body exceeds cap", kind="frame_oversize")
+    if before_read is not None:
+        await before_read(content_length)
     return await _read_exactly(reader, content_length)
 
 
@@ -1933,7 +1982,19 @@ class HttpSource(SourceConnector):
             """
             head = await _read_head(reader, max_header_bytes=self.max_header_bytes)
             self._authorize_head(head, peer_host)
-            head.body = await _read_body(reader, head, max_body_bytes=self.max_body_bytes)
+
+            async def _ready(length: int) -> None:
+                # BACKLOG #6476: a client holding its body back for the interim answer gets it
+                # only here, once authorised and within max_body_bytes, so a refused client never
+                # sends a body. Inside the receive_timeout budget, and its drain is bounded too, so
+                # a peer that stops reading cannot hold the slot (a TimeoutError answers 408).
+                if length and head.expects_continue:
+                    writer.write(_CONTINUE)
+                    await asyncio.wait_for(writer.drain(), _CLIENT_SHUTDOWN_GRACE)
+
+            head.body = await _read_body(
+                reader, head, max_body_bytes=self.max_body_bytes, before_read=_ready
+            )
             return head
 
         # ASVS 2.4.1 / 15.2.2. The wait happens BEFORE any request byte is read, so the excess is
