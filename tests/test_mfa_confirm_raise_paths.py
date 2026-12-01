@@ -379,9 +379,14 @@ async def test_a_refusal_row_whose_write_is_refused_is_logged_and_still_answers_
             )
         assert refused.ok is False and refused.session_lost is True
         assert await store.list_sessions(identity.user_id) == []
-        assert any(
-            r.levelno == logging.ERROR and "could not write its refusal row" in r.getMessage()
+        refusal_lines = [
+            r.getMessage()
             for r in caplog.records
-        )
+            if r.levelno == logging.ERROR and "refusal row" in r.getMessage()
+        ]
+        assert refusal_lines, "the refused row write was not logged at ERROR"
+        # The store may have saved the row, or part of it, before the error (PR 3519 third hold,
+        # item 3), so the line must not claim the row was not written.
+        assert not any("could not write" in m for m in refusal_lines), refusal_lines
     finally:
         await store.close()

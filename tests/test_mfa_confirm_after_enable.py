@@ -22,6 +22,7 @@ import pytest
 from _totp_clock import fresh_totp
 
 from messagefoundry.auth import Role
+from messagefoundry.auth import service as service_module
 from messagefoundry.auth.service import (
     STEP_UP_ACTION_MFA_CONFIRM,
     STEP_UP_ACTION_MFA_ENROLL,
@@ -425,6 +426,104 @@ async def test_the_outer_guard_keeps_the_codes_token_and_session(
         assert not any(_SECRET_TEXT in m for m in _errors(caplog))
     finally:
         await store.close()
+
+
+# --- third hold round: refused-write log lines claim no unwritten row ---------------------------
+
+#: The old claims a refused-write line may not make: the store may have saved the row, or some of
+#: its rows, before the error (PR 3519 third hold, item 3).
+_UNWRITTEN_CLAIMS = ("could not be written", "could not write", "could not record")
+
+
+async def test_a_refused_rotation_failed_row_is_not_called_unwritten(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RED when: a store refusal of the ``auth.session_rotation_failed`` write is logged as the row
+    not being written. This PR's cleanup is a new way to reach that line."""
+    store = await _store()
+    try:
+        service = _service(store)
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+
+        async def broken_enable(*args: Any, **kwargs: Any) -> bool:
+            raise RuntimeError("the store refused the enable")
+
+        monkeypatch.setattr(store, "enable_totp", broken_enable)
+        _wrap_audit(monkeypatch, service, "auth.session_rotation_failed", RuntimeError("refused"))
+        with caplog.at_level(logging.ERROR, logger=_LOGGER), pytest.raises(RuntimeError):
+            await service.confirm_mfa_enrollment(identity, fresh_totp(enroll.secret), token=token)
+        lines = [m for m in _errors(caplog) if "auth.session_rotation_failed" in m]
+        assert lines, "the refused write was not logged at ERROR"
+        assert not any(claim in m for m in lines for claim in _UNWRITTEN_CLAIMS), lines
+    finally:
+        await store.close()
+
+
+async def test_a_refused_code_spend_record_is_not_called_unrecorded(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RED when: a store refusal of the enrolment code's spend rows is logged as the rows not
+    being recorded, though some may have been saved. The enrolment-code path is reached by
+    standing in for the directory checks that owe and read a code."""
+    store = await _store()
+    try:
+        service = _service(store)
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+
+        async def owed(*args: Any, **kwargs: Any) -> bool:
+            return True
+
+        async def read_code(*args: Any, **kwargs: Any) -> str:
+            return "a-digest"
+
+        real_enable = store.enable_totp
+
+        async def enable_spending(
+            user_id: str,
+            *,
+            recovery_code_hashes: list[str],
+            expected_secret_cell: str | None,
+            code_digest: str,
+        ) -> EnrolmentCodeOutcome | None:
+            enabled = await real_enable(
+                user_id,
+                recovery_code_hashes=recovery_code_hashes,
+                expected_secret_cell=expected_secret_cell,
+            )
+            return EnrolmentCodeOutcome() if enabled else None
+
+        async def refused_record(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("the store refused the spend rows")
+
+        monkeypatch.setattr(service, "_enrolment_code_owed", owed)
+        monkeypatch.setattr(service, "_read_enrolment_code", read_code)
+        monkeypatch.setattr(store, "enable_totp_spending_enrolment_code", enable_spending)
+        monkeypatch.setattr(service, "_record_code_spent", refused_record)
+        with caplog.at_level(logging.ERROR, logger=_LOGGER):
+            confirmed = await service.confirm_mfa_enrollment(
+                identity, fresh_totp(enroll.secret), token=token
+            )
+        assert confirmed.ok
+        lines = [m for m in _errors(caplog) if "enrolment code" in m]
+        assert lines, "the refused spend rows were not logged at ERROR"
+        assert not any(claim in m for m in lines for claim in _UNWRITTEN_CLAIMS), lines
+    finally:
+        await store.close()
+
+
+def test_no_refused_write_line_in_the_service_claims_an_unwritten_row() -> None:
+    """RED when: any of the three refused-write log messages the third hold names still claims the
+    row, or the rows, were not written. The passkey finish keeps its own copy of the code-spend
+    line, which no test here drives, so the message text is read from the module source."""
+    source = Path(service_module.__file__).read_text(encoding="utf-8")
+    for old in (
+        "the auth.session_rotation_failed audit row could not be written",
+        "could not write its refusal row",
+        "could not record its rows",
+    ):
+        assert old not in source, old
 
 
 # --- guards the hold lists; these may pass first ------------------------------------------------

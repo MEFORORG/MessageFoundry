@@ -458,8 +458,10 @@ class _AfterRotationFault(RuntimeError):
     """A ``ValueError`` raised after a ceremony's rotation, re-raised as this (BACKLOG #8156).
 
     Raised only by ``AuthService._end_unreturned_rotation``, so only for a ``ValueError`` that
-    reaches that cleanup: from ``_elevated_hash``'s guard around the ``auth.session_rotated`` row
-    and the session-cap run, or from ``confirm_mfa_enrollment``'s guard around its enable. Once
+    reaches that cleanup: from the ``auth.session_rotated`` row in ``_elevated_hash``'s guard, or
+    from the enable in ``confirm_mfa_enrollment``'s guard. The session-cap run in that first guard
+    catches and logs its own exceptions, a ``ValueError`` included, and the ceremony goes on; only
+    a cancel reaches the cleanup from there, and a cancel is never converted. Once
     the confirm's enable has turned TOTP on, a ``ValueError`` from a later step never reaches the
     cleanup: the step or the outer guard logs it and the codes are returned. In the spans it
     covers, a ``ValueError`` is a fault, at least aiosqlite's own refusal of a closed connection,
@@ -14240,7 +14242,9 @@ class AuthService:
                 client=client,
             ),
             log=_log,
-            message="the auth.session_rotation_failed audit row could not be written",
+            message=(
+                "the auth.session_rotation_failed audit row write failed or could not be confirmed"
+            ),
             errors=audit_write_errors(),
             defects=AUDIT_WRITE_DEFECTS,
         )
@@ -18844,7 +18848,10 @@ class AuthService:
                         identity, session_ended, verified_cell=verified_cell, client=client
                     ),
                     log=_log,
-                    message="a refused TOTP enrolment for %s could not write its refusal row",
+                    message=(
+                        "a refused TOTP enrolment for %s: its refusal row write failed or could"
+                        " not be confirmed"
+                    ),
                     args=lambda: (scrub_log_argument(identity.username),),
                     errors=refused,
                     defects=AUDIT_WRITE_DEFECTS,
@@ -18869,11 +18876,12 @@ class AuthService:
         later step cannot skip it (BACKLOG #8156). Each later step is separate: a store refusal of
         a write is logged at ERROR by ``write_audit_soft``, and any other ``Exception`` a step lets
         escape is logged at ERROR naming the step and the error's class, never its message, and
-        the next step still runs (PR 3519 hold item 4). The address is marked only when the
-        ``auth.mfa_enrolled`` write is confirmed. A cancel propagates, and the caller's guard asks
-        the store to end the rotated session; TOTP then stays on with recovery codes nobody saw,
-        and a step the cancel prevents or stops, the ``auth.mfa_enrolled`` row included, is not
-        written."""
+        the next independent step still runs (PR 3519 hold item 4). The address mark depends on
+        the ``auth.mfa_enrolled`` write: it runs only when that write is confirmed. A cancel
+        propagates, and the caller's guard asks the store to end the rotated session; TOTP then
+        stays on with recovery codes nobody saw. A step the cancel comes before is never
+        attempted; a step it stops partway, the ``auth.mfa_enrolled`` row and the address mark
+        included, may or may not have been saved."""
         # ADR 0197 Amendment A: enrolment now comes BEFORE the first rotation, so whoever intercepts
         # an issued credential can enrol their own authenticator without rotating. The notice to a
         # must-change account says so, and says what to do.
@@ -18898,7 +18906,8 @@ class AuthService:
                 defects=AUDIT_WRITE_DEFECTS,
             )
         except Exception as exc:
-            # Broad on purpose: TOTP is on, so the steps after this must still run (#1902).
+            # Broad on purpose: TOTP is on, so the independent steps after this must still run
+            # (#1902). The address mark is not one of them: it needs this write confirmed.
             self._enrolment_step_failed(identity, "the auth.mfa_enrolled row write", exc)
         if spent is not None:
             used = spent  # narrowed, for the lambda
@@ -18906,7 +18915,10 @@ class AuthService:
                 await write_audit_soft(
                     lambda: self._record_code_spent(identity, used, "totp", client=client),
                     log=_log,
-                    message="the enrolment code spent by %s could not record its rows",
+                    message=(
+                        "the enrolment code spent by %s: the write of its rows failed or could not"
+                        " be confirmed, and some may have been saved"
+                    ),
                     args=lambda: (scrub_log_argument(identity.username),),
                     errors=(RowSealError, *audit_write_errors()),
                     defects=(),
@@ -21071,7 +21083,10 @@ class AuthService:
             await write_audit_soft(
                 lambda: self._record_code_spent(identity, used, "webauthn", client=client),
                 log=_log,
-                message="the enrolment code spent by %s could not record its rows",
+                message=(
+                    "the enrolment code spent by %s: the write of its rows failed or could not be"
+                    " confirmed, and some may have been saved"
+                ),
                 args=lambda: (scrub_log_argument(identity.username),),
                 errors=(RowSealError, *audit_write_errors()),
                 defects=(),
