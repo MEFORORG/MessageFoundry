@@ -821,13 +821,14 @@ crash-re-run — the same accepted caveat as a code-set hot-reload).
   stays active. The log line names the set and the keys by 0-based ordinal, their position among
   the keys the source yielded, never a key; an ordinal is not a file line number. A lone key with
   a trailing space is not refused. A dry run and `messagefoundry check` skip such a file-backed
-  set with the same warning, so a Handler is not previewed against a set the engine never serves.
-  A `Reference(...)` name that ends in a space or holds NUL is refused at load, on every backend,
-  and so is a rename to such a name. SQL Server compares `npi` and `npi ` as one name, so a set
-  renamed from one to the other across a reload would share the old set's stored rows there; one
-  graph declaring both is refused as twins either way. SQL Server also bounds a key at 450 UTF-16
-  code units and a set name at 256, and reports a non-binary collation on the `reference` and
-  `reference_version` key columns at open, at WARNING, repairing nothing.
+  set, with a warning naming the same set, rule and ordinals, since the next sync refuses it; an
+  engine that synced the set before keeps serving its last-good snapshot meanwhile. A
+  `Reference(...)` name that ends in a space or holds NUL or a surrogate code point is refused at
+  load, on every backend, and so is a rename to such a name. SQL Server compares `npi` and `npi `
+  as one name, so a set renamed from one to the other across a reload would share the old set's
+  stored rows there. SQL Server also bounds a key at 450 UTF-16 code units and a set name at 256,
+  and reports a non-binary collation on the `reference` and `reference_version` key columns at
+  open, at WARNING, repairing nothing.
 - **Sync.** The engine's `ReferenceSyncRunner` materializes each set once at startup (before listeners
   serve, so `reference(...)` resolves on the first message) and every `refresh_seconds`. A source
   failure is **isolated**: it's logged + alerted and the **last-good snapshot is kept** (the write
