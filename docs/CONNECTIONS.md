@@ -1024,9 +1024,12 @@ request has passed the checks made before the body is read: at least the head ru
 authentication and `max_body_bytes`. A request any of them refuses gets that refusal instead, never
 a `100`. A client that stops waiting and sends its body anyway may then see the connection reset
 rather than read the refusal. A `100` is not a promise to accept: a body within `max_body_bytes`
-can still be refused after it is read, at least over the engine's ingress ceiling. An HTTP/1.0
-request and a request with an empty body get no `100`, nor does one that arrives as the listener
-stops, and any other expectation is ignored rather than refused `417`.
+can still be refused after it is read, at least over the engine's ingress ceiling. Only a single
+`Expect` line whose whole value is `100-continue`, in any case, is answered. At least these get no
+`100` and have their body read as before: an HTTP/1.0 request, a request with an empty body, a
+request whose connection is closing or whose listener began to stop between its head and its body,
+an `Expect` sent on two lines or as a list, since a front end may read only one of them, and any
+other expectation, which is ignored rather than refused `417`.
 
 **Synchronous captured-downstream reply (`reply_from`, ADR 0154 increment B).** Naming `reply_from` makes
 the HTTP turn **block** until the named outbound's reply has been captured **and committed to the store**,
