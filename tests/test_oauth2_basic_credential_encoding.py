@@ -21,6 +21,7 @@ from email.message import Message
 
 import pytest
 
+from messagefoundry.redaction import safe_exc
 from messagefoundry.transports.base import DeliveryError
 from messagefoundry.transports.http_auth import OAuth2ClientCredentialsProvider
 
@@ -130,9 +131,15 @@ class _RefusingOpener:
         raise urllib.error.HTTPError(req.full_url, self.status, "refused", Message(), None)
 
 
-def _refusal(client_id: str, client_secret: str, status: int, auth_style: str = "basic") -> str:
+def _refused(
+    client_id: str,
+    client_secret: str,
+    status: int,
+    auth_style: str = "basic",
+    token_url: str = _TOKEN_URL,
+) -> DeliveryError:
     provider = OAuth2ClientCredentialsProvider(
-        token_url=_TOKEN_URL,
+        token_url=token_url,
         client_id=client_id,
         client_secret=client_secret,
         auth_style=auth_style,
@@ -141,7 +148,11 @@ def _refusal(client_id: str, client_secret: str, status: int, auth_style: str = 
     with pytest.raises(DeliveryError) as caught:
         provider.access_token()
     assert type(caught.value) is DeliveryError  # still the retryable base, not a new kind
-    return str(caught.value)
+    return caught.value
+
+
+def _refusal(client_id: str, client_secret: str, status: int, auth_style: str = "basic") -> str:
+    return str(_refused(client_id, client_secret, status, auth_style))
 
 
 @pytest.mark.parametrize("status", [400, 401, 403])
@@ -155,8 +166,8 @@ def test_a_refused_encoded_credential_names_the_encoding_and_post(
     # BACKLOG #7015: encoding changed a half, so the refusal says so and names the post style.
     message = _refusal(client_id, client_secret, status)
     assert f"returned HTTP {status}" in message
-    assert 'auth_style "basic" percent-encodes' in message
-    assert '"post"' in message
+    assert "basic encoding changed the id or secret" in message
+    assert 'oauth2_auth_style="post"' in message
     # Neither value is named, as written or encoded.
     for value in (client_id, client_secret):
         assert value not in message
@@ -179,4 +190,17 @@ def test_no_hint_where_the_encoding_changed_nothing_or_cannot_be_the_cause(
 ) -> None:
     message = _refusal(client_id, client_secret, status, auth_style)
     assert f"returned HTTP {status}" in message
-    assert "percent-encodes" not in message
+    assert "oauth2_auth_style" not in message
+
+
+def test_the_remedy_survives_the_stored_error_bound() -> None:
+    # The stored last_error, the connection_lost alert and the test-connection detail all go through
+    # safe_exc, which cuts at 200 characters; the remedy must land inside that, after a realistic
+    # token endpoint prefix.
+    refused = _refused(
+        "tenant:client",
+        "synthetic-secret",
+        401,
+        token_url="https://login.partner.example.invalid/oauth2/v2.0/token",
+    )
+    assert 'oauth2_auth_style="post"' in safe_exc(refused)

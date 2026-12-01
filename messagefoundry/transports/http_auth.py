@@ -191,14 +191,12 @@ class BearerTokenProvider(Protocol):
 # Vault BACKLOG #7015: the token endpoint statuses that can mean the server refused the client
 # credentials, and the fixed hint a refusal of an encoded ``basic`` credential carries. RFC 6749
 # section 5.2 sends invalid_client as a 401 or a 400; 403 is included because a server may answer a
-# refused client with it.
+# refused client with it. The remedy leads the hint and the hint is short, because safe_exc cuts a
+# stored last_error, an alert and a test result at 200 characters, after the endpoint prefix.
 _CLIENT_REFUSED_STATUSES = frozenset({400, 401, 403})
 _BASIC_ENCODING_HINT = (
-    'auth_style "basic" percent-encodes the client id and secret (RFC 6749 section 2.3.1), and '
-    "that changed at least one of them for this connection. If the token endpoint does not "
-    "percent-decode the Basic halves, it reads the encoded form and refuses the client: set "
-    'oauth2_auth_style (auth_style) to "post" if the endpoint accepts client_secret_post. A '
-    "Basic-only endpoint that does not decode cannot be reached by this provider"
+    '; try oauth2_auth_style="post" if the endpoint does not percent-decode Basic'
+    " (basic encoding changed the id or secret)"
 )
 
 
@@ -297,6 +295,13 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
         self.scope = scope or None
         self.audience = audience or None
         self.auth_style = auth_style
+        # Vault BACKLOG #7015: the Basic halves as the header carries them; the rule, and why not
+        # quote_plus, is on with_oauth2_client_credentials. Fixed here, since both values are.
+        self._basic_user = urllib.parse.quote(client_id, safe="")
+        self._basic_password = urllib.parse.quote(client_secret, safe="")
+        self._basic_encoding_changed = auth_style == "basic" and (
+            self._basic_user != client_id or self._basic_password != client_secret
+        )
         self._open_token_hop(
             scheme,
             token_url,
@@ -339,21 +344,12 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
             **self._proxy_auth,  # ADR 0126: pre-emptive Proxy-Authorization when behind an auth proxy
         }
         if self.auth_style == "basic":
-            # Vault BACKLOG #7015; the rule, and why not quote_plus, is on with_oauth2_client_credentials.
-            user, password = self._basic_halves()
-            raw = f"{user}:{password}".encode("ascii")
+            raw = f"{self._basic_user}:{self._basic_password}".encode("ascii")
             headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
         else:  # client_secret_post
             form["client_id"] = self.client_id
             form["client_secret"] = self._client_secret
         return urllib.parse.urlencode(form).encode("ascii"), headers
-
-    def _basic_halves(self) -> tuple[str, str]:
-        """The client id and secret as the ``basic`` style's header carries them (BACKLOG #7015)."""
-        return (
-            urllib.parse.quote(self.client_id, safe=""),
-            urllib.parse.quote(self._client_secret, safe=""),
-        )
 
     def _fetch_token(self) -> tuple[str, float]:
         """POST the ``client_credentials`` grant and return ``(access_token, ttl)``. PHI/secret-safe: a
@@ -370,14 +366,13 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
         except DeliveryError as exc:
             cause = exc.__cause__
             if not (
-                isinstance(cause, urllib.error.HTTPError)
+                self._basic_encoding_changed
+                and isinstance(cause, urllib.error.HTTPError)
                 and cause.code in _CLIENT_REFUSED_STATUSES
-                and self.auth_style == "basic"
-                and self._basic_halves() != (self.client_id, self._client_secret)
             ):
                 raise
             refused = exc
-        raise DeliveryError(f"{refused}. {_BASIC_ENCODING_HINT}") from refused
+        raise DeliveryError(f"{refused}{_BASIC_ENCODING_HINT}") from refused
 
 
 def refuse_a_digest_proxy_on_the_token_hop(s: Mapping[str, Any], *, connection: str | None) -> None:

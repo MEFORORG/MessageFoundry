@@ -62,7 +62,7 @@ def test_the_docstring_records_the_decision_and_names_the_stronger_option() -> N
     assert "RFC 6749 section 2.3.1" in doc
     assert "with_smart_backend" in doc
     # The record states the header's encoding as built (BACKLOG #7015), not as RFC 6749 alone asks.
-    assert "encodes the client id and the" in doc
+    assert "How the ``basic`` header encodes the id and secret" in doc
     assert "vault BACKLOG #7015" in doc
 
 
