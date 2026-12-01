@@ -1437,8 +1437,10 @@ def _header(rows: Sequence[Sequence[str]], sheet: str, need: Sequence[str]) -> d
     if missing:
         raise CollectError(f"the {sheet!r} tab no longer has the columns {missing}")
     # Refused, as scripts/hooks/runbook_take_prompt.py refuses it, rather than read the first of
-    # two. The two readers still differ elsewhere: this one skips an empty first sheet row, and
-    # reads a cell such as 7.5 as unreadable where the hook truncates it.
+    # two. The two readers still differ elsewhere, at least here: this one skips an empty first
+    # sheet row, reads a cell such as 7.5 as unreadable where the hook truncates it, and reads a
+    # batch the queue holds twice by its last State that is not EMPTY, where the hook reads its
+    # last line.
     doubled = [h for h in need if header.count(h) > 1]
     if doubled:
         raise CollectError(f"the {sheet!r} tab has more than one column headed {doubled}")
@@ -1484,7 +1486,8 @@ class Runbook:
     #: Rows tab lines with no Batch, or a Row that is no whole number, outside EMPTY batches. A
     #: Batch that is no number is kept under its text, and is then reported as off the queue.
     unreadable: list[str]
-    #: Batch numbers the queue tab holds more than once; the last line's State is read.
+    #: Batch numbers the queue tab holds more than once. The last State that is not EMPTY is
+    #: read; the batch is EMPTY only when every one of its lines is.
     repeated: list[str]
 
 
@@ -1498,9 +1501,13 @@ def runbook_batches(queue: Sequence[Sequence[str]], rows: Sequence[Sequence[str]
         batch = _cell(row, q["Batch"])
         if batch:
             key = _batch_key(batch)
+            state = _cell(row, q["State"]).upper() or "(blank)"
             if key in states:
                 repeated.add(key)
-            states[key] = _cell(row, q["State"]).upper() or "(blank)"
+                # A repeated EMPTY line never retires a batch another of its lines keeps live.
+                if state == RUNBOOK_EMPTY:
+                    continue
+            states[key] = state
     members: dict[str, set[int]] = {}
     unreadable: list[str] = []
     for row in rows[1:]:

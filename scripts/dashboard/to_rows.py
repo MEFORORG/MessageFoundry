@@ -307,8 +307,27 @@ def ledger_history(snap: Snapshot) -> list[dict[str, Any]]:
     ]
 
 
-#: The runbook's batch states, from not started to finished, as its Status board names them.
-BATCH_STATES = ("FREE", "IN PROGRESS", "QUIET", "NO BUILDER", "BUILT", "MERGED", "DONE")
+#: The runbook's batch states, from not started to finished, as its Status board names them. The
+#: /batch skill's ``read_batch.py``, which ``scripts/hooks/runbook_take_prompt.py`` and
+#: ``runbook_done_prompt.py`` tell a session to run, writes TAKEN on ``--take`` and PR OPEN on
+#: ``--done --state "PR OPEN"``; the take hook counts BUILT, MERGED and DONE as the ``--done``
+#: states that end a batch, so PR OPEN, which does not, comes before them.
+BATCH_STATES = (
+    "FREE",
+    "TAKEN",
+    "IN PROGRESS",
+    "QUIET",
+    "NO BUILDER",
+    "PR OPEN",
+    "BUILT",
+    "MERGED",
+    "DONE",
+)
+
+
+def _state_label(state: str) -> str:
+    """A state as its fact's label: ``PR OPEN`` reads ``PR open``, not ``Pr open``."""
+    return state.capitalize().replace("Pr ", "PR ", 1)
 
 
 def _whole(value: Any) -> int | None:
@@ -427,7 +446,7 @@ def facts(weeks: int) -> list[Fact]:
             (
                 "batch_progress",
                 f"batches_{s.lower().replace(' ', '_')}",
-                s.capitalize(),
+                _state_label(s),
                 _batches(s),
             )
             for s in BATCH_STATES

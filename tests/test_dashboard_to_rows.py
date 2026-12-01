@@ -480,6 +480,30 @@ def test_batch_facts_count_an_unlisted_state_as_other() -> None:
     assert rows["batch_progress.batches_other"]["value"] == 2
 
 
+@pytest.mark.parametrize(
+    ("state", "key", "label"),
+    [("TAKEN", "batches_taken", "Taken"), ("PR OPEN", "batches_pr_open", "PR open")],
+)
+def test_batch_facts_give_taken_and_pr_open_their_own_line(
+    state: str, key: str, label: str
+) -> None:
+    # Reason on the old code: the runbook hooks record TAKEN and PR OPEN, which the state list
+    # did not name, so those batches were counted under "Other state" and had no line.
+    data = {
+        "metrics": [
+            {
+                "id": "batch_progress",
+                "value": 1.0,
+                "detail": {"batches_by_state": {"FREE": 1, state: 2}},
+            }
+        ]
+    }
+    rows = {r["id"]: r for r in tr.metric_rows(tr.Snapshot(data))}
+    assert rows[f"batch_progress.{key}"]["value"] == 2
+    assert rows[f"batch_progress.{key}"]["label"] == label
+    assert rows["batch_progress.batches_other"]["value"] == 0
+
+
 def test_batch_note_names_the_ledger_it_counts_against() -> None:
     # Reason on the old code: the note credited the workbook's own ledger sync, which the re-cut
     # runbook no longer records.

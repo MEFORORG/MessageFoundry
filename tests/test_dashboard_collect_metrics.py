@@ -1794,9 +1794,46 @@ def test_batch_progress_names_a_batch_the_queue_holds_twice(tmp_path: Path) -> N
     )
     m = _progress(tmp_path, book, _LEDGER)
     assert "1 batches are on the 'Batch queue' tab more than once: 7" in m.detail["partial_error"]
-    # The last line's State is read, and the batch's rows still count.
+    # The last State that is not EMPTY is read, and the batch's rows still count.
     assert m.detail["batches_by_state"] == {"FREE": 1}
     assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (50.0, 2, 2)
+
+
+@pytest.mark.parametrize(
+    ("lines", "state"),
+    [
+        # Reason on the old code: the last line's State replaced the first, so a trailing EMPTY
+        # line retired a live batch and dropped its rows from the total.
+        (("IN PROGRESS", "EMPTY"), "IN PROGRESS"),
+        (("EMPTY", "IN PROGRESS"), "IN PROGRESS"),
+        (("FREE", "BUILT", "EMPTY"), "BUILT"),
+    ],
+)
+def test_a_repeated_batch_reads_its_last_state_that_is_not_empty(
+    lines: tuple[str, ...], state: str
+) -> None:
+    queue = [["Batch", "State"], *[["7", s] for s in lines]]
+    rows = [["Batch", "Row"], ["7", "101"], ["7", "102"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.states == {"7": state}
+    assert book.repeated == ["7"]
+    got = cm.batch_census(book, {101: "closed", 102: "open"})
+    assert got["batches"] == {state: 1}
+    assert (got["closed"], got["known"], got["listed"]) == (1, 2, 2)
+    assert got["repeated"] == ["7"]
+
+
+def test_a_repeated_batch_whose_lines_are_all_empty_is_empty() -> None:
+    queue = [["Batch", "State"], ["7", "EMPTY"], ["7", "empty"], ["8", "FREE"]]
+    rows = [["Batch", "Row"], ["7", "101"], ["7", "x"], ["8", "102"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.states == {"7": "EMPTY", "8": "FREE"}
+    assert book.repeated == ["7"]
+    # The unreadable line sits under the EMPTY batch, so it is left out with it.
+    assert book.unreadable == []
+    got = cm.batch_census(book, {101: "closed", 102: "open"})
+    assert got["batches"] == {"FREE": 1}
+    assert (got["closed"], got["known"], got["listed"]) == (0, 1, 1)
 
 
 def test_runbook_batches_names_unreadable_lines_briefly_and_in_order() -> None:
