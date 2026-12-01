@@ -533,16 +533,17 @@ def test_a_lock_violation_or_an_existing_name_on_create_is_waited_out(
 
 
 @pytest.mark.parametrize(
-    ("code", "message"),
-    [(0x70, "simulated disk full"), (0x21, "simulated lock violation, no file")],
+    ("code", "message", "attempts"),
+    [(0x70, "simulated disk full", 1), (0x21, "simulated lock violation, no file", 2)],
 )
 def test_an_io_failure_that_is_not_contention_still_stops_at_once(
-    repo: Path, code: int, message: str
+    repo: Path, code: int, message: str, attempts: int
 ) -> None:
     """The controls for the test above.
 
     A full disk (0x70) is never contention. A lock violation with no file at the lock path names no
-    holder, so waiting it out would end by blaming one that does not exist.
+    holder, so waiting it out would end by blaming one that does not exist; it gets exactly one more
+    try, in case the holder released between the create and the look.
     """
     script = (
         f". '{LOCK}'\n"
@@ -555,7 +556,28 @@ def test_an_io_failure_that_is_not_contention_still_stops_at_once(
     )
     proc = _pwsh(script)
     assert message in proc.stdout, f"{proc.stdout}{proc.stderr}"
-    assert "ATTEMPTS=1" in proc.stdout, proc.stdout
+    assert f"ATTEMPTS={attempts}" in proc.stdout, proc.stdout
+    if code == 0x21:
+        assert "no holder has it" in proc.stdout, proc.stdout
+
+
+def test_a_holder_that_releases_between_the_create_and_the_look_is_not_an_error(
+    repo: Path,
+) -> None:
+    """A 0x21 whose holder's file is gone by the time the function looks gets its one more try."""
+    script = (
+        f". '{LOCK}'\n"
+        "$realOpen = ${function:Open-CoordLockFile}\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++\n"
+        "  if ($script:attempts -eq 1) { throw [IO.IOException]::new('simulated', 0x21) }\n"
+        "  & $realOpen $Path }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}'\n"
+        "if ((Get-Content -LiteralPath $l -Raw) -match \"pid=$PID \") { Write-Output 'OWNED' }\n"
+        "Exit-CoordLock $l"
+    )
+    proc = _pwsh(script)
+    assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
 
 
 def test_a_release_whose_delete_fails_for_a_moment_still_frees_the_lock(
@@ -576,27 +598,67 @@ def test_a_release_whose_delete_fails_for_a_moment_still_frees_the_lock(
         f"Exit-CoordLock '{lock}'\n"
         "Write-Output 'RETURNED'"
     )
-    proc = subprocess.Popen(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    out, err = _release_while_held(script, lock, started)
+    assert "RETURNED" in out, f"{out}{err}"
+    assert not lock.exists(), f"the release gave up on its first failed delete: {out}{err}"
+
+
+def _release_while_held(
+    script: str, lock: Path, started: Path, replace_with: str | None = None
+) -> tuple[str, str]:
+    """Run ``script`` while ``lock`` is held open, then let go half a second after it starts.
+
+    The handle is opened before the process starts, so its first delete always meets it, and it is
+    closed well inside the release's 2 s bound. ``replace_with`` rewrites the file first, as a new
+    holder taking the freed name would.
+    """
+    held = lock.open("rb")
     try:
-        # The handle is closed half a second after the release starts, well inside its 2 s bound.
-        with lock.open("rb"):
+        proc = subprocess.Popen(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
             deadline = time.monotonic() + 90
             while not started.exists():
                 assert time.monotonic() < deadline, "the release never started"
                 time.sleep(0.02)
             time.sleep(0.5)
-        out, err = proc.communicate(timeout=60)
+            if replace_with is not None:
+                with lock.open("r+b") as writer:
+                    writer.write(replace_with.encode("utf-8"))
+                    writer.truncate()
+            held.close()
+            out, err = proc.communicate(timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=10)
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.communicate(timeout=10)
+        held.close()
+    return out, err
+
+
+def test_a_release_retry_never_deletes_a_lock_another_session_took(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Between two attempts the name can pass to a waiter, and a retry must leave that holder's file."""
+    lock = _lock_file(repo)
+    lock.write_text("pid=1 host=RELEASING at=2026-07-29T00:00:00.0000000Z", encoding="utf-8")
+    started = tmp_path / "started"
+    script = (
+        f". '{LOCK}'\n"
+        f"[IO.File]::WriteAllText('{started}', '')\n"
+        f"Exit-CoordLock '{lock}' 3>&1\n"
+        "Write-Output 'RETURNED'"
+    )
+    out, err = _release_while_held(script, lock, started, replace_with="pid=2 host=NEWHOLDER")
     assert "RETURNED" in out, f"{out}{err}"
-    assert not lock.exists(), f"the release gave up on its first failed delete: {out}{err}"
+    assert lock.exists(), f"the retry deleted the new holder's lock: {out}{err}"
+    assert "NEWHOLDER" in lock.read_text(encoding="utf-8")
+    assert "by hand" not in out, out
 
 
 def test_a_release_whose_delete_keeps_failing_says_so_and_does_not_throw(repo: Path) -> None:
@@ -629,12 +691,20 @@ def test_a_release_removes_a_read_only_lock(repo: Path) -> None:
 
 
 def test_a_release_that_cannot_clear_warns_without_waiting(repo: Path) -> None:
-    """A directory at the lock path never clears, so the release names it rather than retrying."""
+    """A directory at the lock path never clears, so the release names it rather than retrying.
+
+    Timed inside the process, so start-up is excluded: retrying would take the whole 2 s bound.
+    """
     lock = _lock_file(repo)
     lock.mkdir()
-    proc = _pwsh(f". '{LOCK}'\nExit-CoordLock '{lock}' 3>&1\nWrite-Output 'RETURNED'")
-    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
-    assert "by hand" in proc.stdout, proc.stdout
+    proc = _pwsh(
+        f". '{LOCK}'\n$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        f"Exit-CoordLock '{lock}' 3>&1\n"
+        'Write-Output "ELAPSED=$($sw.Elapsed.TotalSeconds)"'
+    )
+    assert "by hand" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    elapsed = float(proc.stdout.split("ELAPSED=")[1].split()[0])
+    assert elapsed < 1.5, f"the release waited {elapsed} s on a failure that cannot clear"
     assert lock.is_dir()
 
 

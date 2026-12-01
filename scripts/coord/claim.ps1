@@ -410,8 +410,8 @@ function Add-HistoryLine([string]$Line) {
 # only ever SUPPRESS. Downgrading to `unoccupied` requires a POSITIVE determination -- the occupancy
 # probe loaded, reported itself Available, and returned zero vetoing sessions for a worktree it lists
 # as that path: the exact spelling, or one that differs only by case and that the disk confirms is
-# the same directory (Get-OnDiskSpelling, BACKLOG #5870). Every other outcome, including the probe failing to load at all, stays `present`. A missing
-# answer must cost a refusal, never a licence.
+# the same directory (Get-OnDiskSpelling, BACKLOG #5870). Every other outcome, including the probe
+# failing to load at all, stays `present`. A missing answer must cost a refusal, never a licence.
 #
 # ONE PROBE PER HOLDER REPOSITORY (BACKLOG #5870). Get-WorktreeOccupancy places a session only inside
 # the worktrees of the repository it was asked about, and -AsWorktree can record a holder in another
@@ -454,6 +454,15 @@ function ConvertTo-ExactPathKey([string]$Path) {
 # server and share name are case-insensitive. Every comparison is ordinal, because PowerShell's -ceq
 # and -ieq compare by culture and call some distinct names equal.
 function Get-OnDiskSpelling([string]$Path) {
+    # Memoised per exact spelling, because many holders can share one listed path.
+    if ($script:OnDiskSpelling.ContainsKey($Path)) { return $script:OnDiskSpelling[$Path] }
+    $script:OnDiskSpelling[$Path] = $null
+    $spelled = Get-OnDiskSpellingUncached $Path
+    $script:OnDiskSpelling[$Path] = $spelled
+    return $spelled
+}
+
+function Get-OnDiskSpellingUncached([string]$Path) {
     if (-not $script:AnyCaseMatch) { return $null }
     try {
         $full = [System.IO.Path]::GetFullPath($Path)
@@ -496,6 +505,7 @@ catch { }
 # The disk walk is memoised per repository and holder spelling, ordinally, because -List walks every
 # claim and one worktree holds many, and a PowerShell @{} would fold two spellings into one entry.
 $script:OnDiskListed = [System.Collections.Generic.Dictionary[string, bool]]::new([System.StringComparer]::Ordinal)
+$script:OnDiskSpelling = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 
 function Test-ProbeListsHolder($Probe, [string]$RepoKey, [string]$HeldPath) {
     $heldKey = ConvertTo-ExactPathKey $HeldPath

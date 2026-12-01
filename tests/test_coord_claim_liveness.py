@@ -564,14 +564,17 @@ def test_a_listing_equal_to_the_holder_only_by_culture_is_not_the_holder(
     """THE POLARITY RULE. A name with a soft hyphen in it is another directory on disk.
 
     PowerShell's culture comparison calls the two names equal; only an ordinal one tells them apart.
+    The other directory is made, so the listing names one that exists and only the comparison can
+    keep the two apart.
     """
     peer_holding(repo_with_occupancy, tmp_path, "k")
+    (tmp_path / "peer-w\u00adt").mkdir()
     append_to_probe(
         repo_with_occupancy,
         "function Get-WorktreeOccupancy { param([string]$Repo)\n"
-        "  $p = $Repo.TrimEnd('/', '\\').Insert($Repo.TrimEnd('/', '\\').Length - 2, [string][char]0xAD)\n"
+        "  $p = $Repo.TrimEnd('/', '\\').Insert($Repo.TrimEnd('/', '\\').Length - 1, [string][char]0xAD)\n"
         "  [pscustomobject]@{ Available = $true; Sessions = @();\n"
-        "    Worktrees = @([pscustomobject]@{ Path = $p.ToUpperInvariant() }) } }",
+        "    Worktrees = @([pscustomobject]@{ Path = $p }) } }",
     )
     out = claim(repo_with_occupancy, "-List").stdout
     assert "DIRECTORY ONLY" not in out, out

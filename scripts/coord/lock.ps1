@@ -77,6 +77,7 @@ function Enter-CoordLock {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $deniedAt = $null
     $absentAt = $null
+    $emptyRetried = $false
     while ($true) {
         try {
             $fs = Open-CoordLockFile $lock
@@ -117,11 +118,26 @@ function Enter-CoordLock {
             # Windows codes only (FILE_EXISTS, SHARING_VIOLATION, LOCK_VIOLATION, ALREADY_EXISTS).
             # Elsewhere HResult carries an errno. The last two count as contention only while a file
             # is at the lock path (BACKLOG #5873): a driver can return them with no file there, and
-            # waiting that out would end by naming a holder that does not exist.
+            # waiting that out would end by naming a holder that does not exist. As with a denial, a
+            # name seen empty gets one more try first, because the holder may have released between
+            # the create and the look.
             $code = $io.HResult -band 0xFFFF
             if ($env:OS -eq 'Windows_NT') {
                 if ($code -notin 0x50, 0x20, 0x21, 0xB7) { throw }
-                if ($code -in 0x21, 0xB7 -and -not (Test-Path -LiteralPath $lock -PathType Leaf)) { throw }
+                if ($code -in 0x21, 0xB7) {
+                    if (Test-Path -LiteralPath $lock -PathType Leaf) { $emptyRetried = $false }
+                    elseif (-not $emptyRetried) {
+                        $emptyRetried = $true
+                        Start-Sleep -Milliseconds 50
+                        continue
+                    }
+                    else {
+                        throw (
+                            "Enter-CoordLock: creating the '$safe' lock at '$lock' failed with code 0x$('{0:X}' -f $code), " +
+                            "but no file is at the lock path, so no holder has it.`n" +
+                            "  $($io.Message)")
+                    }
+                }
             }
             $deniedAt = $null
             $absentAt = $null
@@ -177,13 +193,32 @@ function Enter-CoordLock {
 # so the lock is never left behind silently: -WarningAction Continue overrides a caller's preference,
 # which could otherwise silence it or turn it into a throw. Never throws: the callers are cleanup
 # paths, and a throw there would hide the error that sent them there.
+#
+# A RETRY NEVER DELETES ANOTHER SESSION'S LOCK. Between two attempts the name can be freed and taken
+# by a waiter, for example when a delete took effect but still reported an error. So the file's text,
+# which names its holder, is read before the first attempt, and a retry stops at once if the text has
+# changed. Where the text could not be read at the start, nothing can tell the two apart, and the
+# retry goes ahead as before. The check and the delete are two steps, so a holder that takes the name
+# between them is not seen: this narrows that window to the gap between two calls, and does not
+# close it.
 function Remove-CoordLockFile([string]$Path, [string]$What) {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $failure = $null
     try {
         # Resolved the way PowerShell resolves it, as Remove-Item did, not against the process cwd.
         $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+        $owned = $null
+        try { $owned = [System.IO.File]::ReadAllText($Path) } catch { Write-Verbose "lock text unreadable: $_" }
+        $retry = $false
         while ($true) {
+            # Checked right before each retry's delete, so a change during the pause is seen.
+            if ($retry -and $null -ne $owned) {
+                $now = $null
+                try { $now = [System.IO.File]::ReadAllText($Path) } catch { Write-Verbose "lock text unreadable: $_" }
+                # Another holder's file now. Ours is gone, so there is nothing to remove or report.
+                if ($null -ne $now -and -not [string]::Equals($now, $owned, [System.StringComparison]::Ordinal)) { return }
+            }
+            $retry = $true
             try {
                 # A missing file is not an error here, so a lock already gone counts as released.
                 [System.IO.File]::Delete($Path)
@@ -195,7 +230,8 @@ function Remove-CoordLockFile([string]$Path, [string]$What) {
                 $failure = $e.Message
                 $isFile = Test-Path -LiteralPath $Path -PathType Leaf
                 # Remove-Item -Force used to remove a read-only lock, so clearing the flag keeps that.
-                # Inside the time bound, so a flag that keeps coming back cannot loop for ever.
+                # Inside the time bound, so a flag that keeps coming back cannot loop for ever, and
+                # paced like the other retries.
                 if ($isFile -and $e -is [System.UnauthorizedAccessException] -and $clock.Elapsed.TotalSeconds -lt 2) {
                     $cleared = $false
                     try {
@@ -204,7 +240,10 @@ function Remove-CoordLockFile([string]$Path, [string]$What) {
                             $cleared = $true
                         }
                     } catch { Write-Verbose "could not clear the read-only flag: $_" }
-                    if ($cleared) { continue }
+                    if ($cleared) {
+                        Start-Sleep -Milliseconds 50
+                        continue
+                    }
                 }
                 # Only a file that is still there, held or denied, can clear. Anything else, such as
                 # a directory at the path, warns at once rather than after the whole wait.
