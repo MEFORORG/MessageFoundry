@@ -111,22 +111,23 @@ def _residual(runner: RegistryRunner) -> tuple[Any, _Destination]:
 async def test_n1_start_refuses_while_a_stop_keeps_failing(
     store: MessageStore, tmp_path: Path
 ) -> None:
-    """A pin of the decided N1 behaviour: the failed stop leaves the drain side running on purpose,
+    """A pin of the decided N1 behaviour: the failed stop leaves the drain side built on purpose,
     so start() refuses rather than build a second graph over it."""
     runner = _runner(_graph(tmp_path, "IB_STUCK"), store, _Alerts())
     stuck, old = _residual(runner)
+    try:
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.start()
 
-    with pytest.raises(OSError, match="port release failed"):
-        await runner.start()
-
-    assert not runner.running
-    assert stuck.stop_calls == 1
-    # The drain side was not rebuilt, nor torn down under the possibly live listener.
-    assert not old.closed and list(runner._destinations) == ["OB_OLD"]
-    assert runner._sources == {"IB_STUCK": stuck} and not runner._dispatchers
-    runner._sources.clear()
-    runner._destinations.clear()
-    await runner.stop()
+        assert not runner.running
+        assert stuck.stop_calls == 1
+        # The drain side was not rebuilt, nor torn down under the possibly live listener.
+        assert not old.closed and list(runner._destinations) == ["OB_OLD"]
+        assert runner._sources == {"IB_STUCK": stuck} and not runner._dispatchers
+    finally:
+        runner._sources.clear()
+        runner._destinations.clear()
+        await runner.stop()
 
 
 async def _hung() -> None:
@@ -141,28 +142,58 @@ async def test_n2_a_stop_that_raises_still_settles_abandoned_stops(
     abandoned = asyncio.create_task(_hung())
     runner._pending_source_stops = [abandoned]
     runner._sources["IB_STUCK"] = _StuckSource()  # type: ignore[assignment]
+    try:
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.stop()
 
-    with pytest.raises(OSError, match="port release failed"):
+        assert abandoned.cancelled() and runner._pending_source_stops == []
+    finally:
+        runner._sources.clear()
         await runner.stop()
-
-    assert abandoned.cancelled() and runner._pending_source_stops == []
-    runner._sources.clear()
-    await runner.stop()
 
 
 async def test_n2_start_settles_abandoned_stops_before_it_binds(
-    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(wiring_runner, "_PENDING_STOP_SETTLE_SECONDS", 0.05)
+    runner = _runner(_graph(tmp_path, "IB_A"), store)
+    abandoned = asyncio.create_task(_hung())
+    runner._pending_source_stops = [abandoned]
+    settled_at_bind: list[bool] = []
+
+    async def _bind(name: str) -> None:
+        settled_at_bind.append(abandoned.done())  # the bind sees the settle already done
+
+    monkeypatch.setattr(runner, "_start_inbound_unsafe", _bind)
+
+    await runner.start()
+    try:
+        assert settled_at_bind == [True]
+        assert abandoned.cancelled() and runner._pending_source_stops == []
+    finally:
+        await runner.stop()
+
+
+async def test_n2_a_cancelled_settle_hands_its_stops_back(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start() cut during its settle must not lose the abandoned stops: the next stop() settles
+    them."""
+    monkeypatch.setattr(wiring_runner, "_PENDING_STOP_SETTLE_SECONDS", 30.0)
     runner = _runner(Registry(), store)
     abandoned = asyncio.create_task(_hung())
     runner._pending_source_stops = [abandoned]
 
-    await runner.start()
-    try:
-        assert abandoned.cancelled() and runner._pending_source_stops == []
-    finally:
-        await runner.stop()
+    starting = asyncio.create_task(runner.start())
+    await asyncio.sleep(0.05)  # into the settle's wait
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+
+    assert runner._pending_source_stops == [abandoned] and not abandoned.done()
+    monkeypatch.setattr(wiring_runner, "_PENDING_STOP_SETTLE_SECONDS", 0.05)
+    await runner.stop()
+    assert abandoned.cancelled() and runner._pending_source_stops == []
 
 
 async def test_n4_a_failed_unwind_keeps_the_start_error(
@@ -183,16 +214,18 @@ async def test_n4_a_failed_unwind_keeps_the_start_error(
     monkeypatch.setattr(runner, "_start_inbound_unsafe", _bind)
     monkeypatch.setattr(runner, "_activate_statement_batching", _fatal)
 
-    with (
-        caplog.at_level(logging.ERROR, logger=wiring_runner.log.name),
-        pytest.raises(ValueError, match="fatal start error"),
-    ):
-        await runner.start()
+    try:
+        with (
+            caplog.at_level(logging.ERROR, logger=wiring_runner.log.name),
+            pytest.raises(ValueError, match="fatal start error"),
+        ):
+            await runner.start()
 
-    unwind = [r for r in caplog.records if "unwind failed" in r.getMessage()]
-    assert len(unwind) == 1
-    assert "port release failed" in unwind[0].getMessage()
-    assert unwind[0].exc_info is not None  # the stop failure keeps its traceback
-    assert not runner.running and runner._sources == {"IB_STUCK": stuck}
-    runner._sources.clear()
-    await runner.stop()
+        unwind = [r for r in caplog.records if "unwind failed" in r.getMessage()]
+        assert len(unwind) == 1
+        assert "port release failed" in unwind[0].getMessage()
+        assert unwind[0].exc_info is not None  # the stop failure keeps its traceback
+        assert not runner.running and runner._sources == {"IB_STUCK": stuck}
+    finally:
+        runner._sources.clear()
+        await runner.stop()

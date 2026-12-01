@@ -1455,8 +1455,10 @@ for clearing it under a still-live listener.)
 *Amended 2026-11-30 (vault BACKLOG #4684, findings N1, N2 and N4):* two of these are changed and
 one is kept as decided. **N1, kept as built:** `start()` still refuses while an inbound's stop
 keeps failing, because that failed stop leaves the whole graph's drain side (dispatchers, workers,
-destinations) running on purpose, its listener possibly still feeding it, and building a second
-graph over it would put two consumers on one lane, the single-consumer hazard of D7. A build that
+destinations) built on purpose, its listener possibly still feeding the store, and `start()` does
+not build a second graph over that state (D7). The drain side's loops have exited, since the
+teardown set `_stop` before the source phase, so nothing drains the graph's lanes until the stop succeeds
+or the engine is restarted. A build that
 kept the stuck source registered and started past it was tried and dropped: at least a running
 `reload()` then re-stops it and rolls back, and an operator start of it reports success without
 binding. **N2:** `stop()` settles a prior demotion's abandoned stops when its teardown raises

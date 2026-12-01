@@ -7323,14 +7323,16 @@ class RegistryRunner:
                 # enters it.
                 #
                 # Vault BACKLOG #4684 N1, kept as built (decided): a stop that keeps failing raises
-                # here, so this start refuses. That failed stop leaves the whole drain side running
-                # on purpose, its listener possibly still feeding it, and building a second graph
-                # over it would put two consumers on one lane (ADR 0157 Amendment B's note).
+                # here, so this start refuses. That failed stop leaves the drain side built on
+                # purpose (its loops have exited, since the teardown set _stop, so nothing drains
+                # meanwhile), its listener possibly still live, and this start does not
+                # build a second graph over that state (ADR 0157 Amendment B's note).
                 await self._teardown_unsafe(TeardownReason.SHUTDOWN)
             # Vault BACKLOG #4684 N2: a prior demotion's abandoned stops are joined, bounded, before
-            # this start binds, so a listener still draining its last clients has released its port.
-            # stop() settles them too; a demotion cancels them, and that is the one path that leaves
-            # them running on purpose.
+            # this start binds, so one that finishes within the bound has released its port. One
+            # cut at the bound may not have (a DICOM shutdown thread, say), and its rebind is then
+            # isolated per connection (ADR 0031). stop() settles them too; a demotion cancels them,
+            # and that is the one path that leaves them running on purpose.
             await self._settle_pending_source_stops()
             self._stop.clear()
             self._uncharged_deaths.clear()  # counted per start, as main retried such a row
@@ -7546,6 +7548,9 @@ class RegistryRunner:
                 try:
                     await self._teardown_unsafe(TeardownReason.SHUTDOWN)
                 except Exception as unwind_exc:
+                    # Its context is the start error, which log.exception above already logged in
+                    # full; this record carries the stop failure's own frames only.
+                    unwind_exc.__suppress_context__ = True
                     log.error(
                         "wiring start failed, and its unwind failed too; a listener whose stop "
                         "failed may still be live: %s",
@@ -8050,7 +8055,13 @@ class RegistryRunner:
         self._pending_source_stops = []
         if not pending:
             return
-        _done, still = await asyncio.wait(pending, timeout=_PENDING_STOP_SETTLE_SECONDS)
+        try:
+            _done, still = await asyncio.wait(pending, timeout=_PENDING_STOP_SETTLE_SECONDS)
+        except asyncio.CancelledError:
+            # A cancelled settle (a start() cut by an engine shutdown, say) hands back the stops it
+            # was joining, so the next stop() still settles them (vault BACKLOG #4684 N2).
+            self._pending_source_stops = [task for task in pending if not task.done()]
+            raise
         for task in still:
             task.cancel()
         if still:
@@ -13313,8 +13324,8 @@ class RegistryRunner:
             # active during import). The code sets and the Router both come from `registry`, the
             # graph this row was read against, so the Router never runs under one graph's tables
             # and another's code (BACKLOG #6471); a reload's swapped tables apply to the next
-            # routed row, and _ingress_row_restarts re-runs this one when the graph changed under
-            # it. run_contexts restores cleanly after each run (no leak). The set of providers is
+            # routed row, and for an inline row with one handler _ingress_row_restarts re-runs it
+            # when the graph changed under it. run_contexts restores cleanly after each run (no leak). The set of providers is
             # the run_context registry (router phase) — features add one provider there, never
             # edit this call.
             router_rc = RunContext(
