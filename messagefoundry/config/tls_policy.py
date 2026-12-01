@@ -216,11 +216,9 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     ASVS 11.6.2's first clause is about — but it is **wider than the approved list**. Measured against
     the real ``build_api_ssl_context``, at both ``tls_min_version`` 1.2 and 1.3, it also accepts
     ``ffdhe2048``, ``ffdhe3072`` and ``secp521r1``, so the residual is at least *wider than policy*.
-    The same measurement did **not** test ``secp224r1`` or ``sect571r1`` against the server: a client
-    pinned to either one could not offer it, and failed with ``NO_SUITABLE_GROUPS`` before the
-    server's group selection ran. Whether this context refuses those two curves is unmeasured, so do
-    not cite it as refusing them. This docstring used to say it does refuse them, and called the
-    residual "not weak" on that basis. Until this returns non-``None``, do not describe
+    Whether it refuses ``secp224r1`` or ``sect571r1`` is **unmeasured**, so do not cite it as
+    refusing them; `docs/PHI.md` §4 says why that method cannot reach the server for those two.
+    Until this returns non-``None``, do not describe
     the engine's key-exchange groups as "pinned" anywhere — they are **inherited**.
 
     The **return value is the point.** A security control that cannot report whether it did anything

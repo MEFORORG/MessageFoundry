@@ -1687,7 +1687,7 @@ secret key establishment, never static RSA/DH. **That floor is the enforced cont
 controls in [config/tls_policy.py](../messagefoundry/config/tls_policy.py) address the *parameters* — and
 only the second of them actually takes effect on today's interpreters:
 
-- **Approved groups are *inherited*, not pinned — corrected 2026-07-29.** Built contexts call
+- **Approved groups are *inherited*, not pinned — corrected 2026-07-29 and 2026-11-30.** Built contexts call
   `harden_kex_groups`, which pins the approved ECDHE groups `X25519:secp384r1:secp256r1` via
   `SSLContext.set_groups` — an API that lands in **Python 3.15**. This bullet previously said "≥ 3.13",
   and the practical effect of the error is that on every interpreter this project currently runs on
@@ -1695,11 +1695,13 @@ only the second of them actually takes effect on today's interpreters:
   OpenSSL's default group list. That default *is* forward-secret — the property the TLS 1.2+ floor
   above exists to guarantee — but it is **wider than the approved list**: measured against the real API
   context, it also accepts `ffdhe2048`, `ffdhe3072` and `secp521r1`, so the gap is at least *wider
-  than policy*. The same measurement did **not** test `secp224r1` or `sect571r1` against the server:
-  a client pinned to either one could not offer it and failed with `NO_SUITABLE_GROUPS` before the
-  server's group selection ran. Whether the built context refuses those two curves is unmeasured.
-  (Corrected 2026-11-30: this bullet said the context refuses them, and called the gap "not weak" on
-  that basis.) `harden_kex_groups` now **returns the
+  than policy*. That method does **not** test `secp224r1` or `sect571r1` against the server.
+  Re-measured 2026-11-30 on 3.14.7 / OpenSSL 3.5.7, a client that allows TLS 1.3 and is pinned to
+  either curve cannot offer it: it fails locally with `NO_SUITABLE_GROUPS` before any ClientHello
+  reaches the server. A client capped at TLS 1.2 does send them, so a TLS 1.2 peer can offer them.
+  Whether the built context refuses them for its group policy is unmeasured: with an EC P-256
+  server certificate, a TLS-1.2-capped client is refused for `secp384r1` too, an approved group, so
+  that refusal does not isolate the group policy. `harden_kex_groups` now **returns the
   list it actually pinned** — `None` today — and `tests/test_tls_policy.py` asserts that `None`
   unconditionally, so the first interpreter with the API turns the test red instead of letting the
   claim drift back.

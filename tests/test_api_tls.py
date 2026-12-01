@@ -3737,7 +3737,9 @@ def _verifying_client_ctx(ca: Path) -> ssl.SSLContext:
 
 #: Key-exchange groups OUTSIDE `APPROVED_KEX_GROUPS` that a client can pin via `set_ecdh_curve`.
 #: `x448` and `X25519MLKEM768` are deliberately absent — they are TLS groups but not EC curve NAMES, so
-#: `set_ecdh_curve` raises on them and this technique cannot measure them.
+#: `set_ecdh_curve` raises on them and this technique cannot measure them. It cannot measure
+#: `secp224r1` or `sect571r1` against the server either: the TLS-1.3-enabled client fails locally
+#: before sending anything (docs/PHI.md §4), so their entries are not server readings.
 _NON_APPROVED_KEX_PROBES = ("ffdhe2048", "ffdhe3072", "secp521r1", "secp224r1", "sect571r1")
 
 #: The approved groups, spelled for `set_ecdh_curve` — `prime256v1`, never `secp256r1` (see
@@ -3772,7 +3774,8 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
     ``set_ecdh_curve`` is the API that does exist, and it genuinely constrains the TLS 1.3
     ``supported_groups``: verified separately that a server pinned to ``prime256v1`` refuses a client
     pinned to ``secp384r1`` (``NO_SUITABLE_KEY_SHARE``) while the unpinned control accepts it. One group
-    per handshake is enough to enumerate what the server will take.
+    per handshake is enough to enumerate what the server will take, for the groups this client can
+    actually offer; ``secp224r1`` and ``sect571r1`` are not among them (see ``_NON_APPROVED_KEX_PROBES``).
 
     Asserted as INVARIANTS, not as an exact table: the accepted set comes from the linked OpenSSL's
     default group list and a CI leg may link a different build. What must hold is that *every* approved
@@ -3781,7 +3784,9 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
     approved list is not enforced). The measured table is printed on failure either way.
 
     Mutation: make ``_kex_group_accepted`` return True unconditionally. Red — the ``secp224r1`` and
-    ``sect571r1`` assertions fail, so a probe that cannot distinguish anything is caught.
+    ``sect571r1`` assertions fail, so a probe that always says "accepted" is caught. A probe that reads
+    a client-side local failure as a server refusal is NOT caught: ``_kex_group_accepted`` does exactly
+    that for those two curves.
     """
     ca, cert, key = _strict_ca_and_leaf(tmp_path)
     server_ctx = build_api_ssl_context(
@@ -3806,11 +3811,10 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
         f"11.6.2, update docs/PHI.md §4 and the register, then tighten this test. {table}"
     )
 
-    # These two do NOT measure the server. Measured on Python 3.14 / OpenSSL 3.5.7, a client pinned to
-    # either curve cannot offer it and fails locally with NO_SUITABLE_GROUPS before the server's group
-    # selection runs, so they pass whatever the server would do. Do not cite them as a server-side
-    # refusal of these curves; that is unmeasured. If either fails, the client did offer the curve and
-    # the server took it, which is a real finding on that OpenSSL build, not a flake.
+    # These two do NOT measure the server: the client fails locally before sending anything
+    # (docs/PHI.md §4), so they pass whatever the server would do. Never cite them as a server-side
+    # refusal. If either fails, the client did offer the curve and the server took it, which is a
+    # real finding on that OpenSSL build, not a flake.
     assert not non_approved["secp224r1"], f"a 112-bit-strength curve was accepted — {table}"
     assert not non_approved["sect571r1"], f"a binary-field curve was accepted — {table}"
 

@@ -239,17 +239,18 @@ shipping interpreter (Python 3.14.6 / OpenSSL 3.5.7):
    pinning a client to one group at a time via `set_ecdh_curve` and handshaking against the real
    `build_api_ssl_context`, at both `tls_min_version` 1.2 and 1.3: `ffdhe2048`, `ffdhe3072` and
    `secp521r1` are all **accepted**. (Corrected 2026-11-30: this parenthesis said `secp224r1` and
-   `sect571r1` are refused. That was not measured. A client pinned to either one could not offer it and
-   failed with `NO_SUITABLE_GROUPS` before the server's group selection ran, so whether the built
-   context refuses those two curves is unmeasured.)
+   `sect571r1` are refused. This method cannot show that. Re-measured 2026-11-30 on Python 3.14.7 /
+   OpenSSL 3.5.7, a TLS-1.3-enabled client pinned to either curve fails locally with
+   `NO_SUITABLE_GROUPS` before any ClientHello reaches the server, so whether the built context refuses
+   those two curves is unmeasured. [PHI.md](../PHI.md) §4 holds the current reading.)
 
 A skip was concealing a false assertion, and this ADR cited it as proof. That is worse than an untested
 claim, because it reads as evidence.
 
 **What this ADR relies on is unaffected.** The forward-secrecy property comes from the **TLS 1.2+ floor**,
-which *is* enforced, and the inherited default list is itself forward-secret — the residual is *wider than
-policy*. (Corrected 2026-11-30: this sentence also said *not weak*, which rested on the unmeasured refusal
-of `secp224r1` and `sect571r1` in item 3.) §4(a) (the `service_cert_auth` audit row) and §4(c) (the real
+which *is* enforced, and the inherited default list is itself forward-secret — the residual is at least
+*wider than policy*. (Corrected 2026-11-30: this sentence also said *not weak*, which rested on the
+unmeasured refusal of `secp224r1` and `sect571r1` in item 3.) §4(a) (the `service_cert_auth` audit row) and §4(c) (the real
 mutual-TLS handshake against the built `CERT_REQUIRED` context) were re-confirmed and stand.
 
 **Fixed alongside this amendment:** `harden_kex_groups` now **returns the group list it actually pinned**
