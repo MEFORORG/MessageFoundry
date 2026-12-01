@@ -319,6 +319,114 @@ async def test_a_failed_code_spend_record_is_logged_and_the_address_is_still_mar
         await store.close()
 
 
+# --- second hold round: what the log lines must not claim ------------------------------------
+
+
+async def test_the_dropped_notice_warning_names_no_feed_for_an_administrator_reset(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """RED when: the shared no-notifier WARNING suggests the event reaches the named user's
+    security-events feed. An administrator's password reset writes its row under the
+    administrator, so that user's feed never shows it (PR 3519 second hold, item 1)."""
+    store = await _store()
+    try:
+        service = _service(store)
+        identity, _, _ = await login_admin(service)
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            await service.admin_reset_password(identity.user_id, actor="another-admin")
+        dropped = [m for m in (r.getMessage() for r in caplog.records) if "dropped" in m]
+        assert dropped, "the dropped-notice WARNING was not logged"
+        assert not any("security-events" in m or "feed" in m for m in dropped), dropped
+    finally:
+        await store.close()
+
+
+async def test_a_failed_step_log_promises_no_later_step(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RED when: a failed step's ERROR promises which steps run next. A failed enrolled-row write
+    skips the address mark on purpose (PR 3519 second hold, item 2). The step and the class stay."""
+    store = await _store()
+    try:
+        service = _service(store)
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+        _wrap_audit(
+            monkeypatch, service, "auth.mfa_enrolled", sqlite3.ProgrammingError(_SECRET_TEXT)
+        )
+        with caplog.at_level(logging.ERROR, logger=_LOGGER):
+            confirmed = await service.confirm_mfa_enrollment(
+                identity, fresh_totp(enroll.secret), token=token
+            )
+        assert confirmed.ok
+        lines = [m for m in _errors(caplog) if "auth.mfa_enrolled" in m]
+        assert any("ProgrammingError" in m for m in lines), lines
+        assert not any("still run" in m or "steps after" in m for m in lines), lines
+    finally:
+        await store.close()
+
+
+async def test_the_cleanup_error_claims_neither_a_lost_row_nor_an_unchanged_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """RED when: the cleanup's ERROR for a failed ``auth.session_rotation_failed`` write says the
+    row was not written, when it may have been saved, or that the original error propagates
+    unchanged, when a ValueError propagates as ``_AfterRotationFault`` (second hold, item 5)."""
+    store = await _store()
+    try:
+        service = _service(store)
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+
+        async def broken_enable(*args: Any, **kwargs: Any) -> bool:
+            raise ValueError("Connection closed")
+
+        monkeypatch.setattr(store, "enable_totp", broken_enable)
+        _wrap_audit(
+            monkeypatch, service, "auth.session_rotation_failed", sqlite3.ProgrammingError("x")
+        )
+        with caplog.at_level(logging.ERROR, logger=_LOGGER), pytest.raises(RuntimeError):
+            await service.confirm_mfa_enrollment(identity, fresh_totp(enroll.secret), token=token)
+        lines = [m for m in _errors(caplog) if "auth.session_rotation_failed" in m]
+        assert lines, "the cleanup ERROR was not logged"
+        assert not any("could not be written" in m for m in lines), lines
+        assert not any("original error still propagates" in m for m in lines), lines
+    finally:
+        await store.close()
+
+
+async def test_the_outer_guard_keeps_the_codes_token_and_session(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The confirm's outer guard: an error that escapes ``_enrolment_confirmed`` after TOTP is on
+    is logged, and the codes, the token and the session survive (#1902, BACKLOG #8156)."""
+    store = await _store()
+    try:
+        service = _service(store)
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+        escaped: list[str] = []
+
+        async def escaping(*args: Any, **kwargs: Any) -> None:
+            escaped.append("escaped")
+            raise RuntimeError(_SECRET_TEXT)
+
+        monkeypatch.setattr(service, "_enrolment_confirmed", escaping)
+        with caplog.at_level(logging.ERROR, logger=_LOGGER):
+            confirmed = await service.confirm_mfa_enrollment(
+                identity, fresh_totp(enroll.secret), token=token
+            )
+        assert escaped == ["escaped"]
+        assert confirmed.ok and confirmed.token is not None
+        assert len(confirmed.recovery_codes) > 0
+        assert await service.identity_for_token(confirmed.token) is not None
+        assert (await service.mfa_status(identity)).enabled is True
+        assert any("RuntimeError" in m for m in _errors(caplog))
+        assert not any(_SECRET_TEXT in m for m in _errors(caplog))
+    finally:
+        await store.close()
+
+
 # --- guards the hold lists; these may pass first ------------------------------------------------
 
 
@@ -445,13 +553,17 @@ async def test_the_route_answers_a_valueerror_from_the_enable_with_a_generic_500
     await _add(service, "op", Role.OPERATOR)
     async with _client(engine, service, raise_app_exceptions=False) as c:
         token, secret = await _staged_confirmer(c)
+        ran: list[str] = []
 
         async def closed_enable(*args: Any, **kwargs: Any) -> bool:
+            ran.append("enable")
             raise ValueError(_SECRET_TEXT)
 
         monkeypatch.setattr(engine.store, "enable_totp", closed_enable)
         r = await c.post("/me/mfa/confirm", json={"code": fresh_totp(secret)}, headers=_auth(token))
+        assert ran == ["enable"], "the enable stub did not run, so the 500 came from elsewhere"
         assert r.status_code == 500, r.text
+        assert r.json() == {"detail": "internal error"}
         assert _SECRET_TEXT not in r.text
 
 
@@ -464,7 +576,9 @@ async def test_the_route_answers_a_valueerror_from_the_enrolled_row_with_the_cod
     await _add(service, "op", Role.OPERATOR)
     async with _client(engine, service, raise_app_exceptions=False) as c:
         token, secret = await _staged_confirmer(c)
-        _wrap_audit(monkeypatch, service, "auth.mfa_enrolled", ValueError(_SECRET_TEXT))
+        seen: list[str] = []
+        _wrap_audit(monkeypatch, service, "auth.mfa_enrolled", ValueError(_SECRET_TEXT), seen=seen)
         r = await c.post("/me/mfa/confirm", json={"code": fresh_totp(secret)}, headers=_auth(token))
+        assert "audit:auth.mfa_enrolled" in seen, "the planted error never happened"
         assert r.status_code == 200, r.text
         assert len(r.json()["recovery_codes"]) == 1

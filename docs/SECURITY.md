@@ -4422,9 +4422,11 @@ the row after both attempts, whatever either raised. It retries a raise in `audi
 ERROR. Any other exception from an attempt, at least one in `AUDIT_WRITE_DEFECTS`, and a
 cancellation, propagate once the row is written, with no second attempt after the first. The row's
 own write is soft in the same way (vault BACKLOG #3113): a raise in `audit_write_errors()` that is
-not in `AUDIT_WRITE_DEFECTS` is logged at ERROR, the row is lost, and the answer stands. Any other
-exception, at least one in `AUDIT_WRITE_DEFECTS`, and a cancellation, at least the request
-deadline's, lose the row with no ERROR line from the confirm and propagate. A propagating exception
+not in `AUDIT_WRITE_DEFECTS` is logged at ERROR, the row's write failed or could not be confirmed,
+and the answer stands. Any other exception, at least one in `AUDIT_WRITE_DEFECTS`, and a
+cancellation, at least the request deadline's, propagate with no ERROR line from the confirm, and
+the row may or may not have been saved: a write cut off partway, or one whose result is not known,
+may still have landed. A propagating exception
 replaces the `401`. At least a `RowSealError` is answered `409` by its own handler; an exception
 no handler takes reaches the API's catch-all, which answers a generic `500` and logs its class;
 and a cancellation ends the request without the confirm's answer.
@@ -4439,9 +4441,11 @@ a further cancellation, and tried once more if the first attempt did not land, u
 cancellation lands during that first attempt. Then `auth.session_rotation_failed` is written with
 `reason` `raised_after_rotation`, `revokes_landed` and `after_rotation`. No exception from that
 write reaches the caller: a store refusal is logged at ERROR by the write itself, and any other
-exception, a defect included, is logged at ERROR by class and does not replace the error or the
-cancellation that is propagating. The row is lost at least when a cancellation lands during the
-revoke or during the row's own write. That raise writes no `auth.mfa_enroll_refused` row. Its
+exception, a defect included, is logged at ERROR by class, as a write that failed or could not be
+confirmed, and does not replace the error or the cancellation that is propagating. When a
+cancellation lands during the revoke, the row is never attempted. When one lands during the row's
+own write, or that write's result is not known, the row may or may not have been saved. That raise
+writes no `auth.mfa_enroll_refused` row. Its
 other signals can include the WARNING `auth: a stamped session's ceremony did not complete`, which
 names the cause's class and says whether the revoke was refused too, and is logged only when the
 revoke ran within the store errors it takes; an ERROR `auth: a stamped session's revoke failed`
@@ -4449,9 +4453,11 @@ where the revoke itself raised outside those errors, as aiosqlite's closed conne
 the exception itself, which reaches the API's catch-all, logged by class name, only when no other
 handler takes it first. A bare `ValueError` there, at least aiosqlite's refusal of a closed
 connection, propagates as `_AfterRotationFault`, a `RuntimeError` subclass, so the route answers a
-generic `500` rather than a `400` that echoes the driver's text. That holds only where the guards
-above run; a `ValueError` after a successful enable is a store refusal of a step there, logged,
-and the confirm still returns its codes. Every other ceremony that rotates through
+generic `500` rather than a `400` that echoes the driver's text. That conversion applies only to a
+`ValueError` that reaches the cleanup. After a successful enable a `ValueError` does not: from the
+`auth.mfa_enrolled` row or the enrolment code's rows it is a store refusal of that step, logged,
+and from any other step it is caught and logged by the step or the outer guard; either way the
+confirm still returns its codes. Every other ceremony that rotates through
 `AuthService._elevated` or `_elevated_hash`, the OIDC step-up included, gets the same treatment for
 its `auth.session_rotated` row, and the factor ceremonies, which alone run the session cap, for
 the cap run too. Their own steps after the rotation returns are not covered: at least the passkey
@@ -4465,22 +4471,24 @@ one the previous paragraph describes, and is not shielded.
 land, or its first meets a cancellation or a raise the helper does not answer False; when both
 revokes after a raise are refused, or a cancellation lands during a refused first one; and in the
 rotation case just named. It is never handed back, and counts as a full session under
-`[auth].max_sessions_per_user` until at least one of these ends it: its own timers, a later
-session-cap run that ranks it out, the account's owner signing out other sessions
-(`DELETE /me/sessions`), an administrator's `DELETE /users/{user_id}/sessions`, which ends the
-account's sessions without resetting its MFA, or an administrator's
+`[auth].max_sessions_per_user` until something ends it. This list is not complete; at least these
+can: its own timers, a later session-cap run that ranks it out, the account's owner signing out
+other sessions (`DELETE /me/sessions`), an administrator's `DELETE /users/{user_id}/sessions`,
+which ends the account's sessions without resetting its MFA, and an administrator's
 `POST /users/{id}/reset-mfa`, which also revokes them.
 
 **When TOTP is on with recovery codes nobody saw.** Once the confirm has learned from
 `enable_totp` that TOTP is on, it attempts the `MFA_ENABLED` notice first, best effort, so a
 fault in a later step does not stop that attempt. Each later step is separate, and an exception
-from one does not cost the codes or stop the others: a store refusal of the `auth.mfa_enrolled`
-row or the enrolment code's rows is logged at ERROR, and any other exception a step lets escape is
-logged at ERROR naming the step and the error's class. The codes and the token are returned. An
-`auth.mfa_enrolled` write that failed or could not be confirmed marks no sign-in address known;
-on Postgres or SQL Server the row may have been saved all the same. TOTP is still left on with
+from one does not cost the codes: a store refusal of the `auth.mfa_enrolled` row or the enrolment
+code's rows is logged at ERROR, and any other exception a step lets escape is logged at ERROR
+naming the step and the error's class. The codes and the token are returned. One step depends on
+another: when the `auth.mfa_enrolled` write failed or could not be confirmed, the sign-in address
+mark does not run, so no address is marked known; on Postgres or SQL Server the row may have been
+saved all the same. The other steps still run. TOTP is still left on with
 codes nobody saw in at least these cases. A cancellation after the enable: the notice and the
-`auth.mfa_enrolled` row are missing if the cancellation prevents or stops them. And a raise or a
+`auth.mfa_enrolled` row are not attempted if the cancellation comes before them, and may or may
+not have been sent or saved if it stops them partway. And a raise or a
 cancellation that reaches the confirm after the store committed the enable, which at least the
 Postgres and SQL Server stores can do: the confirm never learns that TOTP is on, so neither the
 notice nor the `auth.mfa_enrolled` row is attempted. A missing notice or row is therefore no

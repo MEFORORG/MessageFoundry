@@ -457,12 +457,14 @@ class _AccountChangedAfterProof(Exception):
 class _AfterRotationFault(RuntimeError):
     """A ``ValueError`` raised after a ceremony's rotation, re-raised as this (BACKLOG #8156).
 
-    Raised only by ``AuthService._end_unreturned_rotation``, so only from the two guards that call
-    it: the one in ``_elevated_hash`` around the ``auth.session_rotated`` row and the session-cap
-    run, and the one in ``confirm_mfa_enrollment`` around its enable and the steps after it. In
-    those spans a ``ValueError`` is a fault, at least aiosqlite's own refusal of a closed
-    connection, and the routes answer a ``ValueError`` as a 400 that echoes its text. A ceremony's
-    own steps after its rotation outside those spans are not covered. Not a ``ValueError``, so it
+    Raised only by ``AuthService._end_unreturned_rotation``, so only for a ``ValueError`` that
+    reaches that cleanup: from ``_elevated_hash``'s guard around the ``auth.session_rotated`` row
+    and the session-cap run, or from ``confirm_mfa_enrollment``'s guard around its enable. Once
+    the confirm's enable has turned TOTP on, a ``ValueError`` from a later step never reaches the
+    cleanup: the step or the outer guard logs it and the codes are returned. In the spans it
+    covers, a ``ValueError`` is a fault, at least aiosqlite's own refusal of a closed connection,
+    and the routes answer a ``ValueError`` as a 400 that echoes its text. A ceremony's own steps
+    after its rotation outside those spans are not covered. Not a ``ValueError``, so it
     reaches the API's catch-all, which answers a generic 500 and logs this class's name. The
     revoke's WARNING names the ``ValueError``'s class, unless the revoke itself raised outside the
     store errors it takes, which is logged at ERROR instead."""
@@ -18936,7 +18938,7 @@ class AuthService:
         naming the step and the error's class, never its message, which may carry a row value
         (CLAUDE.md section 9); the traceback at DEBUG."""
         _log.error(
-            "a TOTP enrolment by %s was enabled, but %s failed (%s); the steps after it still run",
+            "a TOTP enrolment by %s was enabled, but %s failed (%s)",
             scrub_log_argument(identity.username),
             step,
             type(exc).__name__,
@@ -19585,10 +19587,11 @@ class AuthService:
 
         No ``Exception`` from the row's write reaches the caller: ``_audit_rotation_failed`` logs a
         store refusal itself, and anything else that escapes it, a defect it re-raises included,
-        is logged here at ERROR by class and does not replace ``cause`` (PR 3519 hold item 3). The
-        row is lost at least when a cancel lands during the revoke, which is re-raised after it,
-        as :meth:`_revoke_stamped_shielded` says, or during the row's own write; a new cancel
-        then replaces ``cause``."""
+        is logged here at ERROR by class, as a write that failed or could not be confirmed, and
+        does not replace ``cause`` (PR 3519 hold item 3). A cancel that lands during the revoke is
+        re-raised after it, as :meth:`_revoke_stamped_shielded` says, and the row is never
+        attempted. A cancel during the row's own write, or a write whose result is not known, may
+        or may not leave the row saved. A new cancel then replaces ``cause``."""
         revoked = await self._revoke_rotated_shielded(rotated_hash, cause)
         try:
             await self._audit_rotation_failed(
@@ -19605,8 +19608,9 @@ class AuthService:
             # Broad on purpose: the propagating error or cancel is the answer, and this row only
             # records it. The class only, as _enrolment_step_failed logs a step.
             _log.error(
-                "the auth.session_rotation_failed row for a %s ceremony could not be written (%s);"
-                " the original error still propagates",
+                "the auth.session_rotation_failed row write for a %s ceremony failed or could not"
+                " be confirmed (%s); the ceremony's own error or cancel still propagates, a"
+                " ValueError as _AfterRotationFault",
                 ceremony,
                 type(exc).__name__,
             )
@@ -23944,8 +23948,7 @@ class AuthService:
             # username can carry a line break, since an administrator chooses it freely at create.
             _log.warning(
                 "security notice %s for %s dropped: no security-event notifier is configured, so "
-                "the account was not told out of band (the /me/security-events feed shows it only "
-                "once its audit row is written)",
+                "the account was not told out of band",
                 notice_kind_log_label(event_type),
                 scrub_log_argument(username),
             )
