@@ -569,7 +569,8 @@ def http_digest_selected(s: Mapping[str, Any]) -> bool:
 
 
 def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
-    """Whether Digest is selected, after refusing what cannot stand beside it (BACKLOG #5529).
+    """Whether Digest is selected, after refusing what cannot stand beside it (BACKLOG #5529) and
+    a user or password urllib cannot answer with (vault BACKLOG #7016).
 
     The connectors call this at the top of construction, so a connection this refuses logs no
     insecure-hop crossing or warning first. A refusal later in construction, after the hop gates
@@ -580,7 +581,19 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
     credential is sent it would replace the Digest response on the wire, because urllib lets a
     request header override the one the Digest handler adds; a lone Basic half sends nothing, and
     is refused under the same rule. Also refuses, here rather than late, a SMART or OAuth2 bearer
-    provider beside Digest and a missing Digest user or password. Names settings, never a value.
+    provider beside Digest and a missing or blank Digest user or a missing password.
+
+    Also refuses (vault BACKLOG #7016) an ``http_auth_user`` or ``http_auth_password`` that is
+    not a string, a user holding anything but printable ASCII (a tab or any other control
+    included) or holding a ``"`` or ending in ``\\``, and a password holding anything but ASCII.
+    urllib writes the user into ``username="..."`` unescaped and hashes the user and the password
+    as ASCII. Among what that does: a ``"``, or a ``\\`` before the closing quote, changes the
+    response's parameters; a CR or LF reaches the ``Authorization`` value; and a non-ASCII user or
+    password fails every answer with an exception that carries the password. A ``\\`` elsewhere
+    builds and is sent unescaped, and a peer that parses the response as RFC 7616 asks reads it as
+    an escape, so a ``DOMAIN\\user`` principal fails there. Not covered here: at least a Digest
+    web proxy's ``proxy_user`` and ``proxy_password``, the realm and nonce in the peer's
+    challenge, and the user's length. Names settings, never a value.
     A signing header named ``Authorization`` is refused later, once the signer is built, by
     :func:`refuse_authorization_signer_beside_credential`."""
     if not http_digest_selected(s):
@@ -601,10 +614,27 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
             f"{prefix}a connection cannot use BOTH a bearer-token provider and HTTP Digest auth "
             "(mutually exclusive — configure exactly one)"
         )
-    if not str(s.get("http_auth_user") or "") or not str(s.get("http_auth_password") or ""):
+    user, password = s.get("http_auth_user"), s.get("http_auth_password")
+    if not user or not password or (isinstance(user, str) and not user.strip()):
         raise HttpAuthError(
-            f"{prefix}HTTP Digest auth requires 'http_auth_user' and 'http_auth_password' "
-            "(password via env())"
+            f"{prefix}HTTP Digest auth requires a non-blank 'http_auth_user' and an "
+            "'http_auth_password' (password via env())"
+        )
+    # Vault BACKLOG #7016; the docstring says why. Tests of type and class only, so nothing
+    # raised can carry a value.
+    for name, value in (("http_auth_user", user), ("http_auth_password", password)):
+        if not isinstance(value, str):
+            raise HttpAuthError(f"{prefix}{name} must be a string, not {type(value).__name__}")
+    if not (user.isascii() and user.isprintable()) or '"' in user or user.endswith("\\"):
+        raise HttpAuthError(
+            f"{prefix}http_auth_user cannot be written into an HTTP Digest response as "
+            'configured; use printable ASCII with no tab or other control, no ", and no '
+            "trailing \\"
+        )
+    if not password.isascii():
+        raise HttpAuthError(
+            f"{prefix}http_auth_password holds a character that is not ASCII, which urllib's "
+            "HTTP Digest answer cannot hash"
         )
     return True
 
@@ -833,8 +863,10 @@ def with_http_digest(
     with a bearer provider (SMART / OAuth2-CC), with a static ``bearer_token``, ``basic_user`` or
     ``basic_password``, with an ``Authorization`` entry in ``headers`` or a signing header named
     ``Authorization`` (#5529), and on REST with ``ech_egress``; refused over cleartext ``http`` to a
-    host off this machine, with no escape (vault BACKLOG #3533 item 4). Mutates ``spec`` in place
-    and returns it."""
+    host off this machine, with no escape (vault BACKLOG #3533 item 4). A user or password urllib
+    cannot write into the Digest response or hash is refused at construction; the rule is on
+    :func:`refuse_http_digest_conflicts` (vault BACKLOG #7016). Mutates ``spec`` in place and
+    returns it."""
     _require_http_spec(spec, "HTTP Digest")
     spec.settings.update(
         {"http_auth": "digest", "http_auth_user": user, "http_auth_password": password}

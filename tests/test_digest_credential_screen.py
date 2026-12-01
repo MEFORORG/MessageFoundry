@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""HTTP Digest refuses a user or password urllib cannot answer with (vault BACKLOG #7016).
+
+The rule, and why, is on ``refuse_http_digest_conflicts``. Every credential here is synthetic.
+"""
+
+from __future__ import annotations
+
+import urllib.request
+from collections.abc import Callable
+
+import pytest
+
+from messagefoundry.config.models import ConnectorType, Destination
+from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.wiring import FHIR, ConnectionSpec, Rest, Soap
+from messagefoundry.transports import build_destination
+from messagefoundry.transports.http_auth import (
+    HttpAuthError,
+    digest_handler_from_settings,
+    refuse_http_digest_conflicts,
+    with_http_digest,
+)
+
+URL = "https://api.example.invalid/ingest"
+_CHALLENGE = {"realm": "r", "nonce": "n", "qop": "auth", "algorithm": "SHA-256"}
+# Text only the new refusals carry, so the older "requires 'http_auth_user'" refusal cannot pass.
+_USER_REFUSAL = "http_auth_user cannot be written into an HTTP Digest response"
+_PASSWORD_REFUSAL = "http_auth_password holds a character that is not ASCII"
+
+
+def _settings(user: str, password: str = "synthetic-pw") -> dict[str, object]:
+    return {"http_auth": "digest", "http_auth_user": user, "http_auth_password": password}
+
+
+@pytest.mark.parametrize(
+    "user",
+    [
+        'svc", realm="other',
+        "svc\r\nX-Extra: 1",
+        "svc\nuser",
+        "ends-in\\",
+        "tab\tuser",
+        "nul\x00user",
+        "del\x7fuser",
+        "café",
+        "svc\ud800",
+    ],
+)
+def test_a_user_the_digest_header_cannot_carry_is_refused(user: str) -> None:
+    with pytest.raises(HttpAuthError) as ei:
+        refuse_http_digest_conflicts(_settings(user))
+    message = str(ei.value)
+    assert _USER_REFUSAL in message
+    assert user not in message
+
+
+@pytest.mark.parametrize("password", ["pässword", "pw\ud800"])
+def test_a_password_urllib_cannot_hash_is_refused_by_name(password: str) -> None:
+    with pytest.raises(HttpAuthError) as ei:
+        digest_handler_from_settings(_settings("svc", password), url=URL)
+    message = str(ei.value)
+    assert _PASSWORD_REFUSAL in message
+    assert password not in message
+
+
+@pytest.mark.parametrize(("user", "password"), [(b"svc", "pw"), ("svc", 1234), (["svc"], "pw")])
+def test_a_value_that_is_not_a_string_is_refused_by_type(user: object, password: object) -> None:
+    s = {"http_auth": "digest", "http_auth_user": user, "http_auth_password": password}
+    with pytest.raises(HttpAuthError, match="must be a string, not"):
+        refuse_http_digest_conflicts(s)
+
+
+def test_a_blank_user_is_refused_as_missing() -> None:
+    with pytest.raises(HttpAuthError, match="requires a non-blank 'http_auth_user'"):
+        refuse_http_digest_conflicts(_settings("   "))
+
+
+_HTTP_FACTORIES = [
+    (ConnectorType.REST, lambda: Rest(url=URL)),
+    (ConnectorType.SOAP, lambda: Soap(url=URL)),
+    (ConnectorType.FHIR, lambda: FHIR(url=URL)),
+]
+
+
+def _build(connector: ConnectorType, spec: ConnectionSpec) -> object:
+    return build_destination(
+        Destination(name="OB_DIGEST", type=connector, settings=spec.settings),
+        egress=EgressSettings(deny_by_default=False),
+    )
+
+
+@pytest.mark.parametrize(("connector", "factory"), _HTTP_FACTORIES)
+@pytest.mark.parametrize(
+    ("user", "password", "refusal"),
+    [
+        ('svc", realm="other', "synthetic-pw", _USER_REFUSAL),
+        ("svc", "pässword", _PASSWORD_REFUSAL),
+    ],
+)
+def test_each_http_destination_refuses_it_at_construction(
+    connector: ConnectorType,
+    factory: Callable[[], ConnectionSpec],
+    user: str,
+    password: str,
+    refusal: str,
+) -> None:
+    with pytest.raises(HttpAuthError, match=refusal):
+        _build(connector, with_http_digest(factory(), user=user, password=password))
+
+
+@pytest.mark.parametrize(("connector", "factory"), _HTTP_FACTORIES)
+def test_each_http_destination_still_builds_a_printable_principal(
+    connector: ConnectorType, factory: Callable[[], ConnectionSpec]
+) -> None:
+    # The negative control: the screen refuses only what it names.
+    spec = with_http_digest(factory(), user="CORP\\svc-mefor", password="synthetic-pw")
+    assert _build(connector, spec) is not None
+
+
+@pytest.mark.parametrize(
+    ("user", "password"),
+    [
+        ("svc-user@example.invalid", "pw with space"),
+        ("CORP\\svc-mefor", "synthetic-pw"),
+        (" [svc] {a|b} `x` !#$%&'*+", "ctl\x01pw\x7f"),
+        ("~", "p"),
+    ],
+)
+def test_printable_ascii_still_answers(user: str, password: str) -> None:
+    handler = digest_handler_from_settings(_settings(user, password), url=URL)
+    assert handler is not None
+    answer = handler.get_authorization(urllib.request.Request(URL), _CHALLENGE)
+    assert answer is not None and answer.startswith(f'username="{user}", realm="r"')
