@@ -512,16 +512,18 @@ def test_a_lock_violation_or_an_existing_name_on_create_is_waited_out(
     """BACKLOG #5873: ERROR_LOCK_VIOLATION (0x21) and ERROR_ALREADY_EXISTS (0xB7) are contention.
 
     Both say the name is in someone's hands, like FILE_EXISTS and SHARING_VIOLATION, so the create is
-    retried rather than the wait aborted. The stub raises the code twice and then lets the real create
-    run, so this can pass only if the function retried.
+    retried rather than the wait aborted. The stub plays a holder: twice it leaves a file at the lock
+    path and raises the code, then removes the file and lets the real create run, so this can pass only
+    if the function retried.
     """
     script = (
         f". '{LOCK}'\n"
         "$realOpen = ${function:Open-CoordLockFile}\n"
         "$script:attempts = 0\n"
         "function Open-CoordLockFile([string]$Path) { $script:attempts++\n"
-        f"  if ($script:attempts -le 2) {{ throw [IO.IOException]::new('simulated', {code}) }}\n"
-        "  & $realOpen $Path }\n"
+        "  if ($script:attempts -le 2) { [IO.File]::WriteAllText($Path, 'pid=1 host=HOLDER'); "
+        f"throw [IO.IOException]::new('simulated', {code}) }}\n"
+        "  [IO.File]::Delete($Path); & $realOpen $Path }\n"
         f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}'\n"
         "if ((Get-Content -LiteralPath $l -Raw) -match \"pid=$PID \") { Write-Output 'OWNED' }\n"
         "Exit-CoordLock $l"
@@ -530,19 +532,29 @@ def test_a_lock_violation_or_an_existing_name_on_create_is_waited_out(
     assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
 
 
-def test_an_io_failure_that_is_not_contention_still_stops_at_once(repo: Path) -> None:
-    """The control for the test above: a full disk (0x70) must not be retried as contention."""
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [(0x70, "simulated disk full"), (0x21, "simulated lock violation, no file")],
+)
+def test_an_io_failure_that_is_not_contention_still_stops_at_once(
+    repo: Path, code: int, message: str
+) -> None:
+    """The controls for the test above.
+
+    A full disk (0x70) is never contention. A lock violation with no file at the lock path names no
+    holder, so waiting it out would end by blaming one that does not exist.
+    """
     script = (
         f". '{LOCK}'\n"
         "$script:attempts = 0\n"
         "function Open-CoordLockFile([string]$Path) { $script:attempts++; "
-        "throw [IO.IOException]::new('simulated disk full', 0x70) }\n"
+        f"throw [IO.IOException]::new('{message}', {code}) }}\n"
         f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}' }}\n"
         "catch { Write-Output $_.Exception.Message }\n"
         'Write-Output "ATTEMPTS=$script:attempts"'
     )
     proc = _pwsh(script)
-    assert "simulated disk full" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert message in proc.stdout, f"{proc.stdout}{proc.stderr}"
     assert "ATTEMPTS=1" in proc.stdout, proc.stdout
 
 
@@ -564,32 +576,66 @@ def test_a_release_whose_delete_fails_for_a_moment_still_frees_the_lock(
         f"Exit-CoordLock '{lock}'\n"
         "Write-Output 'RETURNED'"
     )
-    with lock.open("rb"):
-        proc = subprocess.Popen(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        deadline = time.monotonic() + 90
-        while not started.exists():
-            assert time.monotonic() < deadline, "the release never started"
-            time.sleep(0.02)
-        time.sleep(0.3)
-    out, err = proc.communicate(timeout=60)
+    proc = subprocess.Popen(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # The handle is closed half a second after the release starts, well inside its 2 s bound.
+        with lock.open("rb"):
+            deadline = time.monotonic() + 90
+            while not started.exists():
+                assert time.monotonic() < deadline, "the release never started"
+                time.sleep(0.02)
+            time.sleep(0.5)
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
     assert "RETURNED" in out, f"{out}{err}"
     assert not lock.exists(), f"the release gave up on its first failed delete: {out}{err}"
 
 
 def test_a_release_whose_delete_keeps_failing_says_so_and_does_not_throw(repo: Path) -> None:
-    """A lock left behind must be named, never left silently, and the caller's error must survive."""
+    """A lock left behind must be named, never left silently, and the caller's error must survive.
+
+    The caller silences warnings, which must not silence this one, and a caller's Stop must not turn
+    it into a throw either.
+    """
     lock = _lock_file(repo)
     lock.write_text("pid=1 host=RELEASING at=2026-07-29T00:00:00.0000000Z", encoding="utf-8")
-    with lock.open("rb"):
-        proc = _pwsh(f". '{LOCK}'\nExit-CoordLock '{lock}' 3>&1\nWrite-Output 'RETURNED'")
+    for preference in ("SilentlyContinue", "Stop"):
+        with lock.open("rb"):
+            proc = _pwsh(
+                f". '{LOCK}'\n$WarningPreference = '{preference}'\n"
+                f"Exit-CoordLock '{lock}' 3>&1\nWrite-Output 'RETURNED'"
+            )
+        assert "RETURNED" in proc.stdout, f"{preference}: {proc.stdout}{proc.stderr}"
+        assert str(lock) in proc.stdout, f"{preference}: {proc.stdout}"
+        assert "by hand" in proc.stdout, f"{preference}: {proc.stdout}"
+
+
+def test_a_release_removes_a_read_only_lock(repo: Path) -> None:
+    """Remove-Item -Force removed a read-only lock file, and the release must still do so."""
+    lock = _lock_file(repo)
+    lock.write_text("pid=1 host=RELEASING at=2026-07-29T00:00:00.0000000Z", encoding="utf-8")
+    lock.chmod(0o444)
+    proc = _pwsh(f". '{LOCK}'\nExit-CoordLock '{lock}' 3>&1\nWrite-Output 'RETURNED'")
     assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
-    assert str(lock) in proc.stdout, proc.stdout
+    assert not lock.exists(), proc.stdout
+
+
+def test_a_release_that_cannot_clear_warns_without_waiting(repo: Path) -> None:
+    """A directory at the lock path never clears, so the release names it rather than retrying."""
+    lock = _lock_file(repo)
+    lock.mkdir()
+    proc = _pwsh(f". '{LOCK}'\nExit-CoordLock '{lock}' 3>&1\nWrite-Output 'RETURNED'")
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
     assert "by hand" in proc.stdout, proc.stdout
+    assert lock.is_dir()
 
 
 def test_a_successful_git_call_that_writes_stderr_is_not_fatal(repo: Path, shell: str) -> None:

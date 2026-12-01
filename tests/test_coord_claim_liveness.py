@@ -558,6 +558,63 @@ def test_a_live_session_in_a_holder_listed_by_another_case_reads_occupied(
     assert proc.returncode != 0, "an occupied holder must still block a take"
 
 
+def test_a_listing_equal_to_the_holder_only_by_culture_is_not_the_holder(
+    repo_with_occupancy: Path, tmp_path: Path
+) -> None:
+    """THE POLARITY RULE. A name with a soft hyphen in it is another directory on disk.
+
+    PowerShell's culture comparison calls the two names equal; only an ordinal one tells them apart.
+    """
+    peer_holding(repo_with_occupancy, tmp_path, "k")
+    append_to_probe(
+        repo_with_occupancy,
+        "function Get-WorktreeOccupancy { param([string]$Repo)\n"
+        "  $p = $Repo.TrimEnd('/', '\\').Insert($Repo.TrimEnd('/', '\\').Length - 2, [string][char]0xAD)\n"
+        "  [pscustomobject]@{ Available = $true; Sessions = @();\n"
+        "    Worktrees = @([pscustomobject]@{ Path = $p.ToUpperInvariant() }) } }",
+    )
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "DIRECTORY ONLY" not in out, out
+    assert "OCCUPANCY UNKNOWN" in out, out
+
+
+def test_a_listing_in_another_case_on_a_case_sensitive_directory_is_not_the_holder(
+    repo_with_occupancy: Path, tmp_path: Path
+) -> None:
+    """THE POLARITY RULE on a case-sensitive directory, where the two spellings are two directories.
+
+    Skipped where this host cannot mark a directory case-sensitive. Both the stale spelling and a
+    different directory under it must read `present`.
+    """
+    cs = tmp_path / "cs"
+    cs.mkdir()
+    marked = subprocess.run(
+        ["fsutil.exe", "file", "setCaseSensitiveInfo", str(cs), "enable"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if marked.returncode != 0:
+        pytest.skip("this host cannot mark a directory case-sensitive")
+    holder = cs / "peer-wt"
+    git(repo_with_occupancy, "worktree", "add", "-q", "-b", "cs-branch", str(holder))
+    assert claim(holder, "-Take", "k", "-Note", "n").returncode == 0
+    append_to_probe(
+        repo_with_occupancy,
+        "function Get-WorktreeOccupancy { param([string]$Repo)\n"
+        "  $p = (Split-Path $Repo -Parent) + '/PEER-WT'\n"
+        "  [pscustomobject]@{ Available = $true; Sessions = @();\n"
+        "    Worktrees = @([pscustomobject]@{ Path = $p }) } }",
+    )
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "DIRECTORY ONLY" not in out, out
+    assert "OCCUPANCY UNKNOWN" in out, out
+    (cs / "PEER-WT").mkdir()
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "DIRECTORY ONLY" not in out, out
+    assert "OCCUPANCY UNKNOWN" in out, out
+
+
 def test_a_drive_letter_in_another_case_is_still_the_same_path(
     repo_with_occupancy: Path, tmp_path: Path
 ) -> None:
