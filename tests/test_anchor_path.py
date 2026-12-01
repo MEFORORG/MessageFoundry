@@ -1114,14 +1114,304 @@ def test_posix_a_missing_entry_named_as_a_folder_in_a_sticky_shared_folder_is_in
     assert [(f.path, f.kind) for f in v.findings] == [("/tmp/ca.pem", PATH)]
 
 
-def test_the_refusal_for_a_missing_entry_in_a_sticky_shared_folder_offers_no_command() -> None:
-    """The trust-anchor refusal for the missing-entry finding names it under the replaceable
-    header and offers no chown or chmod, since the entry does not exist and the shared folder's
-    mode is not the fault."""
+def test_the_refusal_for_a_missing_entry_on_a_trusted_mount_gives_the_restore_fix() -> None:
+    """Lander hold on vault BACKLOG #6063, items 2 and 3: the missing-entry finding is shown apart
+    from the replaceable header, says the check did not confirm replacement, and its fix is to
+    restore a checked copy and point the setting or link at it, in a folder whose whole path is on
+    mounts the check trusts. No chown or chmod, which would suggest changing the shared folder, and
+    no pin, which a definite finding does not clear. Red under the text that put it under "can be
+    replaced through its path" and offered no restore."""
     v = _posix("/tmp/ca.pem", {})
     text = _path_text(v, "/tmp/ca.pem", pin_setting="[x].pin")
-    assert "can be replaced through its path" in text and "another account could create it" in text
-    assert "chown" not in text and "chmod" not in text and _S3 not in text, text
+    low = text.lower()
+    assert "can be replaced through its path" not in text, text
+    assert "did not confirm" in low and "/tmp/ca.pem" in text, text
+    assert "restore a copy of the ca" in low and "point the setting, or the link" in low, text
+    assert "whole path is on mounts the check trusts" in low, text
+    assert "chown" not in text and "chmod" not in text and "set [x].pin to" not in text, text
+
+
+@pytest.mark.parametrize("mode", [0o1722, 0o1757, 0o1772, 0o1703], ids=oct)
+def test_posix_a_missing_entry_under_each_shared_sticky_mode_refuses(mode: int) -> None:
+    """The path-check result alone, for the modes the hold names and a folder only others can
+    write: each refuses on the missing entry, and names the entry, not the folder. This hold
+    changes no verdict, so this passes before and after it."""
+    v = _posix("/srv/s/ca.pem", {"/srv": (0, D755), "/srv/s": (0, stat.S_IFDIR | mode)})
+    assert v.ok is False
+    assert [f.path for f in v.findings if f.insecure] == ["/srv/s/ca.pem"]
+
+
+@pytest.mark.parametrize("mode", [0o1722, 0o1757, 0o1772, 0o1703], ids=oct)
+def test_the_missing_entry_finding_says_what_the_check_saw_not_that_anyone_can_create_it(
+    mode: int,
+) -> None:
+    """Lander hold item 2: in a 1722 folder, or on a read-only mount, nobody may be able to create
+    the entry, so the finding states what the check saw, a missing entry and a write bit, and that
+    it did not confirm replacement. It is marked unconfirmed. Red under "another account could
+    create it"."""
+    v = _posix("/srv/s/ca.pem", {"/srv": (0, D755), "/srv/s": (0, stat.S_IFDIR | mode)})
+    (finding,) = [f for f in v.findings if f.insecure]
+    assert finding.unconfirmed is True
+    assert "does not exist" in finding.reason and "write bit" in finding.reason
+    assert "did not confirm" in finding.reason
+    assert "could create it" not in finding.reason
+
+
+@pytest.mark.parametrize(
+    ("anchor", "ok"),
+    [
+        ("/tmp/gone/..", False),
+        ("/tmp/gone/ca.pem/", False),
+        ("/tmp/gone/ca.pem/.", False),
+        ("/tmp/ca.pem/", None),
+        ("/tmp/ca.pem/.", None),
+    ],
+    ids=["gone-dotdot", "gone-name-slash", "gone-name-slash-dot", "slash", "slash-dot"],
+)
+def test_posix_missing_names_followed_by_more_keep_their_verdict(
+    anchor: str, ok: bool | None
+) -> None:
+    """The path-check result alone: a missing name followed by ``..``, ``name/`` or ``name/.``
+    keeps the verdict this branch gave it, and only ``.`` names after the missing entry leave it
+    indeterminate. This hold changes no verdict, so this passes before and after it."""
+    assert _posix(anchor, {}).ok is ok
+
+
+@pytest.mark.parametrize("anchor", ["/tmp/gone/..", "/tmp/gone/ca.pem/"], ids=["dotdot", "slash"])
+def test_a_missing_name_followed_by_more_is_not_called_replaceable(anchor: str) -> None:
+    """Lander hold item 2: for ``/tmp/gone/..`` nothing created at ``gone`` replaces a file, so the
+    refusal must not say the anchor can be replaced through its path. Red under that header."""
+    text = _path_text(_posix(anchor, {}), anchor, pin_setting="[x].pin")
+    assert "can be replaced through its path" not in text, text
+    assert "did not confirm" in text.lower(), text
+
+
+def _missing_under(fstype: dict[str, str] | None, anchor: str = "/tmp/ca.pem") -> ap.PathVerdict:
+    """A missing entry in ``/tmp`` under the given mount types, or with no mount table (None)."""
+
+    def lstat_fn(p: str) -> PosixStat:
+        if p not in _ETC:
+            raise FileNotFoundError(2, "not recorded", p)
+        return PosixStat(*_ETC[p])
+
+    mounts = [("/", "ext4"), *(fstype or {}).items()]
+    return posix_path_verdict(
+        anchor,
+        cwd="/",
+        euid=10001,
+        lstat_fn=lstat_fn,
+        readlink_fn=lambda p: "",
+        fstype_fn=(lambda p: None) if fstype is None else (lambda p: ap.mount_of(p, mounts)),
+    )
+
+
+@pytest.mark.parametrize(
+    "fstype", [{"/": "overlay"}, None], ids=["overlay-root", "unread-mount-table"]
+)
+@pytest.mark.parametrize("by_path", [False, True], ids=["verified-bytes", "by-path"])
+def test_the_missing_entry_fix_under_an_untrusted_root_says_no_location_passes(
+    fstype: dict[str, str] | None, by_path: bool
+) -> None:
+    """Lander hold item 3: with ``/`` on overlay, or no mount table, no location passes. Restoring
+    the file in a safe folder clears the missing entry but not the mount finding; then a pin made
+    from the verified CA helps only an anchor that loads the checked bytes and whose permission
+    check does not refuse it, and an anchor read again by path cannot pass at enforce there. It
+    does not call the path replaceable. Red under "The path is also replaceable"."""
+    v = _missing_under(fstype)
+    text = _path_text(v, "/tmp/ca.pem", pin_setting="[x].pin", loads_verified_bytes=not by_path)
+    low = text.lower()
+    assert "no location passes" in low, text
+    assert "can clear the missing entry, but not the mount finding" in low, text
+    assert "loads the checked bytes" in low and "permission check does not refuse it" in low, text
+    assert "read again by path cannot pass at enforce" in low, text
+    assert "the path is also replaceable" not in low, text
+    assert "can be replaced through its path" not in text, text
+    assert "chmod" not in text and "chown" not in text, text
+
+
+def test_the_missing_entry_fix_under_an_untrusted_mount_below_root_names_where_it_can_pass() -> (
+    None
+):
+    """Under an NFS ``/srv``, a new location passes only with its whole path on mounts the check
+    trusts, outside ``/srv``."""
+    table = {"/srv": (0, D755), "/srv/s": (0, D1777)}
+    full = {**_ETC, **table}
+
+    def lstat_fn(p: str) -> PosixStat:
+        if p not in full:
+            raise FileNotFoundError(2, "not recorded", p)
+        return PosixStat(*full[p])
+
+    mounts = [("/", "ext4"), ("/srv", "nfs")]
+    v = posix_path_verdict(
+        "/srv/s/ca.pem",
+        cwd="/",
+        euid=10001,
+        lstat_fn=lstat_fn,
+        readlink_fn=lambda p: "",
+        fstype_fn=lambda p: ap.mount_of(p, mounts),
+    )
+    text = _path_text(v, "/srv/s/ca.pem", pin_setting="[x].pin")
+    low = text.lower()
+    assert "whole path is on mounts the check trusts, outside '/srv'" in low, text
+    assert "no location passes" not in low and "the path is also replaceable" not in low, text
+
+
+def test_a_missing_entry_beside_a_replaceable_folder_keeps_both_and_says_the_commands_do_not_fix_it() -> (
+    None
+):
+    """Lander hold items 2 and 3: a writable folder keeps its replaceable finding and its chmod;
+    the missing entry below it is listed apart, and the text says the commands fix only the other
+    findings, not the missing entry. Red under one header for both and no such sentence."""
+    table = {"/srv": (0, D755), "/srv/ww": (0, D777), "/srv/ww/t": (0, D1777)}
+    v = _posix("/srv/ww/t/ca.pem", table)
+    assert v.ok is False
+    text = _path_text(v, "/srv/ww/t/ca.pem", pin_setting="[x].pin")
+    head = text.index("can be replaced through its path")
+    unconfirmed = text.lower().index("did not confirm")
+    assert text.index("'/srv/ww':") < unconfirmed < text.index("'/srv/ww/t/ca.pem':"), text
+    assert head < unconfirmed, text
+    assert "  chmod go-w /srv/ww" in text, text
+    assert "not the missing entry" in text.lower(), text
+
+
+#: The walk's reason where only ``.`` names follow a file, which a trailing ``/`` or ``/.`` gives,
+#: in the setting or in a link target: the check cannot tell which (Lander hold item 3).
+_TRAILING_REASON = "the path continues past a file: a '/' or '/.' follows it"
+
+_PAST = [
+    ("/srv/a.pem/x", {"/srv/a.pem": (0, F664)}, "group or others can write to it"),
+    ("/srv/p/x", {"/srv/p": (0, stat.S_IFIFO | 0o644)}, "it is not a regular file"),
+]
+
+
+@pytest.mark.parametrize(("anchor", "table", "definite"), _PAST, ids=["writable-file", "fifo"])
+@pytest.mark.parametrize("fstype", [None, {"/": "overlay"}], ids=["trusted", "overlay-root"])
+def test_a_path_past_a_file_says_to_correct_the_path_first(
+    anchor: str,
+    table: dict[str, tuple[int, int]],
+    definite: str,
+    fstype: dict[str, str] | None,
+) -> None:
+    """Lander hold item 3: where a path continues past a file, the fix is, in this order, correct
+    the path or link, check again, then fix only the permissions still reported. No command comes
+    first, since it could change the wrong file, and the text does not call the anchor replaceable
+    or offer a pin. Under an untrusted mount too. Red under the chmod offered for the file."""
+    v = _posix(anchor, {"/srv": (0, D755), **table}, fstype=fstype)
+    assert v.ok is False
+    text = _path_text(v, anchor, pin_setting="[x].pin")
+    low = text.lower()
+    first = low.index("first, correct the path")
+    again = low.index("run the check again")
+    then = low.index("fix only the permissions it still reports")
+    assert first < again < then, text
+    assert definite in text and "the path continues past a file" in text, text
+    assert "chmod" not in text and "chown" not in text, text
+    assert "can be replaced through its path" not in text, text
+    assert "set [x].pin to" not in text and "pin it to" not in text, text
+    if fstype:
+        assert _s1("/", "overlay").lower() in low, text
+
+
+@pytest.mark.parametrize(("anchor", "table", "definite"), _PAST, ids=["writable-file", "fifo"])
+async def test_a_path_past_a_file_audits_and_remembers_the_past_a_file_reason(
+    store: MessageStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    anchor: str,
+    table: dict[str, tuple[int, int]],
+    definite: str,
+) -> None:
+    """Lander hold item 3: beside a definite finding, the ``path_insecure`` row adds the
+    past-a-file reason, and nothing else indeterminate, and ``_warned_state`` carries it too. Red
+    under the row and the state that held only the definite findings."""
+    v = _posix(anchor, {"/srv": (0, D755), **table})
+    monkeypatch.setattr(ta, "dacl_is_owner_only", lambda _p: True)
+    monkeypatch.setattr(ta, "anchor_path_verdict", lambda _p: v)
+    spec = AnchorSpec("t", "[x]", str(_pem(tmp_path)), None)
+    await ta.run_anchor_preflight([spec], store, enforcing=False)
+    row = next(r for r in await _events(store) if r["event"] == "path_insecure")
+    reasons = [c["reason"] for c in row["components"]]
+    assert any(definite in r for r in reasons), reasons
+    assert "the path continues past a file" in reasons, reasons
+    state = ta._warned_state(ta.evaluate_anchor(spec))
+    assert state is not None and "the path continues past a file" in repr(state), state
+
+
+_TRAILING = [
+    ("/etc/ssl/certs/ca-certificates.crt/", {}),
+    ("/etc/ssl/certs/ca-certificates.crt/.", {}),
+    ("/etc/l", {"/etc/l": "/etc/ssl/certs/ca-certificates.crt/"}),
+    ("/etc/l", {"/etc/l": "ssl/certs/ca-certificates.crt/."}),
+]
+
+
+@pytest.mark.parametrize(
+    ("anchor", "links"),
+    _TRAILING,
+    ids=["setting-slash", "setting-slash-dot", "link-slash", "link-slash-dot"],
+)
+def test_a_trailing_slash_after_a_file_says_to_remove_it_where_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, anchor: str, links: dict[str, str]
+) -> None:
+    """Lander hold item 3: the check cannot tell a trailing ``/`` from ``/.``, or the setting from
+    a link target, so the refusal says to remove either from whichever has it, in the safe order,
+    and offers no pin. Red under the move-or-pin fix of an indeterminate read."""
+    v = _posix(anchor, {"/etc/l": (0, LNK)} if links else {}, links=links)
+    assert v.ok is None
+    text = _refusal(tmp_path, monkeypatch, v, pin_setting="[x].pin")
+    low = text.lower()
+    assert "'/' or '/.'" in text and "whichever" in low, text
+    assert "the setting" in low and "link" in low, text
+    assert low.index("first, correct the path") < low.index("run the check again"), text
+    assert "set [x].pin to" not in text and "move the anchor" not in low, text
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "writable-file-past", "fifo-past"],
+)
+def test_the_second_warning_offers_no_pin_for_a_new_definite_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    """Lander hold item 3: at warn, beside permissions that could not be read, the second warning
+    (the could-not-settle one) offers no pin for a definite missing entry or a path past a file.
+    Red under the pin offer that warning made for any definite path finding with no mount."""
+    if case == "missing":
+        v = _posix("/tmp/ca.pem", {})
+    else:
+        anchor, table, _definite = _PAST[0 if case == "writable-file-past" else 1]
+        v = _posix(anchor, {"/srv": (0, D755), **table})
+    assert v.ok is False
+    monkeypatch.setattr(ta, "dacl_is_owner_only", lambda _p: None)
+    monkeypatch.setattr(ta, "anchor_path_verdict", lambda _p: v)
+    with caplog.at_level("WARNING", logger=ta.log.name):
+        ta.enforce_anchor(
+            AnchorSpec("t", "[x]", str(_pem(tmp_path)), None, "[x].pin"), enforcing=False
+        )
+    second = [r.message for r in caplog.records if "could not settle" in r.message]
+    assert len(second) == 1, [r.message for r in caplog.records]
+    assert "set [x].pin to" not in second[0] and "pin it to" not in second[0], second[0]
+
+
+@pytest.mark.parametrize("case", ["missing", "writable-file-past", "fifo-past"])
+def test_a_matching_pin_does_not_load_past_a_new_definite_finding_at_enforce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The path-check result at enforce with a matching pin: a definite missing entry, and a
+    definite finding on a file the path continues past, refuse whatever the pin. This hold changes
+    no verdict or pin, so this passes before and after it."""
+    if case == "missing":
+        v = _posix("/tmp/ca.pem", {})
+    else:
+        anchor, table, _definite = _PAST[0 if case == "writable-file-past" else 1]
+        v = _posix(anchor, {"/srv": (0, D755), **table})
+    digest = hashlib.sha256(_pem(tmp_path).read_bytes()).hexdigest()
+    text = _refusal(tmp_path, monkeypatch, v, pin_setting="[x].pin", pin=digest)
+    assert "enforce refuses it" in text, text
 
 
 def test_posix_a_missing_entry_in_a_non_sticky_shared_folder_names_only_the_folder() -> None:
@@ -1144,8 +1434,10 @@ def test_posix_a_missing_entry_in_a_non_sticky_shared_folder_names_only_the_fold
 def test_posix_a_missing_entry_elsewhere_stays_indeterminate(
     table: dict[str, tuple[int, int]], error: type[OSError]
 ) -> None:
-    """The control for the test above: a missing entry in a folder others cannot write, sticky or
-    not, and an entry that could not be read for another reason, still answer indeterminate."""
+    """The negative control for the sticky-shared refusal tests earlier in this file
+    (``test_posix_a_missing_entry_in_a_sticky_shared_folder_refuses`` and the one after it): a
+    missing entry in a folder others cannot write, sticky or not, and an entry that could not be
+    read for another reason, still answer indeterminate."""
     full = {**_ETC, "/srv": (0, D755), **table}
 
     def lstat_fn(p: str) -> PosixStat:
@@ -1179,9 +1471,12 @@ def test_posix_a_path_past_a_file_keeps_the_files_definite_findings(
     anchor: str, table: dict[str, tuple[int, int]], definite: str
 ) -> None:
     """Vault BACKLOG #6063 (S12-14): a path that continues past a file is indeterminate, and the
-    file's own definite findings are still made, so the verdict is insecure. Red under the elif
-    chain, where the indeterminate finding hid the write bit and the file type; the foreign-owner
-    case is a control, since the owner finding was made before that chain and passes either way."""
+    file's own definite findings are still made, so the verdict is insecure. The writable-file and
+    FIFO cases followed by a name are red under the elif chain, where the indeterminate finding hid
+    the write bit and the file type. The writable-file-slash-dot case is red for the opposite
+    reason: that chain skipped the trailing ``.``, made the write finding and no indeterminate one,
+    and set the file as reached. The foreign-owner case is a control, since the owner finding was
+    made before that chain and passes either way."""
     v = _posix(anchor, {"/srv": (0, D755), **table})
     assert v.ok is False
     assert any(f.insecure and definite in f.reason for f in v.findings), v.findings
@@ -1206,7 +1501,7 @@ def test_posix_a_trailing_slash_after_a_file_does_not_pass(
     split that dropped the empty last name and passed the path as the file."""
     v = _posix(anchor, {"/etc/l": (0, LNK)} if links else {}, links=links)
     assert v.ok is None
-    assert [f.reason for f in v.findings] == ["the path continues past a file"]
+    assert [f.reason for f in v.findings] == [_TRAILING_REASON]
     assert v.regular_file is None
 
 
@@ -1235,7 +1530,7 @@ def test_posix_a_slash_dot_after_a_file_does_not_pass(anchor: str) -> None:
     every trailing ``.`` and passed the path as the file."""
     v = _posix(anchor, {})
     assert v.ok is None
-    assert [f.reason for f in v.findings] == ["the path continues past a file"]
+    assert [f.reason for f in v.findings] == [_TRAILING_REASON]
     assert v.regular_file is None
 
 

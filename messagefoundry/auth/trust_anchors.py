@@ -42,9 +42,11 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
    anchor, links included, read in-process by SID on Windows and by ``lstat`` on POSIX
    (:mod:`messagefoundry.auth.anchor_path`). A directory that lets an untrusted principal delete or
    rename an entry lets it replace the anchor without any right on the file itself. ``path_ok`` is
-   ``False`` then, and it refuses at ``enforce`` and warns at ``warn``, as ``acl_ok`` does. So does
-   an entry on a POSIX chain that is missing from a sticky folder others can write, since any of
-   them could create it (vault BACKLOG #6063). A chain that could not otherwise be read is
+   ``False`` then, and it refuses at ``enforce`` and warns at ``warn``, as ``acl_ok`` does. So
+   does, on POSIX, a finding the check refuses without confirming replacement: at least the
+   missing-entry rule ``anchor_path.posix_path_verdict`` states, which is that rule's one
+   statement, and a finding on a file the path continues past (vault BACKLOG #6063). Its message
+   shows those apart from the replaceable ones. A chain that could not otherwise be read is
    ``path_indeterminate`` and audited; item 6 says when it refuses. The file
    arm (1) still runs beside it, so the combined verdict is never weaker than the file arm alone.
 5. **The checked bytes are the loaded bytes** (BACKLOG #1142, slice 2). :func:`evaluate_anchor` reads
@@ -66,9 +68,10 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
    and a reserved name after a device prefix that the walk reaches, are definite findings, which
    no pin escapes (vault BACKLOG #5197). Their refusal offers no pin: it names one fix, to move
    the anchor and name it by a plain spelling. A walk that stops first, at a share or at a name or
-   volume the host could not read, stays indeterminate. Nor is a POSIX entry missing from a sticky
-   folder others can write (item 4): that is definite, and no pin escapes it, so an anchor removed
-   from such a folder after it was read is refused at ``enforce`` even with a matching pin.
+   volume the host could not read, stays indeterminate. The POSIX findings item 4 names are
+   definite too, so no pin escapes them. That covers only what the path check's own read saw, as
+   the missing-entry rule states: an anchor removed after the check read its entry is not refused
+   by that rule, and a failed re-read of a parent after ``..`` stays indeterminate.
    The refusal of an indeterminate read names both fixes: move the anchor, or set the pin. Under a
    mount the check cannot vouch for, it names no move, and offers the pin only where the path is
    not also replaceable and the anchor's consumer loads the verified bytes.
@@ -389,7 +392,10 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_chec
 from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth.anchor_path import (
     LINK,
+    MISSING_ENTRY,
+    PAST_A_FILE,
     PATH,
+    TRAILING_AFTER_A_FILE,
     ChainFinding,
     PathVerdict,
     anchor_path_verdict,
@@ -1702,6 +1708,81 @@ def _findings(verdict: AnchorVerdict, *, insecure: bool) -> list[ChainFinding]:
     return [f for f in (check.findings if check else ()) if f.insecure is insecure]
 
 
+def _past_a_file(verdict: AnchorVerdict) -> list[ChainFinding]:
+    """The POSIX findings that the path continues past a file (vault BACKLOG #6063)."""
+    check = verdict.path_check
+    return [f for f in (check.findings if check else ()) if f.reason.startswith(PAST_A_FILE)]
+
+
+def _shown_findings(verdict: AnchorVerdict, *, insecure: bool) -> list[ChainFinding]:
+    """:func:`_findings`, and beside definite ones, the past-a-file reasons too: a definite
+    finding on a file the path continues past is fixed only once the path is (vault BACKLOG
+    #6063), so the audit row and :func:`_warned_state` carry that reason with it."""
+    found = _findings(verdict, insecure=insecure)
+    if insecure and found:
+        found += [f for f in _past_a_file(verdict) if not f.insecure]
+    return found
+
+
+def _past_a_file_fix(verdict: AnchorVerdict) -> list[str]:
+    """The fix where the path continues past a file, or ``[]``: correct the path first, check
+    again, and only then fix the permissions still reported, since a permission change made first
+    could change the wrong file (vault BACKLOG #6063)."""
+    found = _past_a_file(verdict)
+    if not found:
+        return []
+    lines = [
+        "Fix, in this order. First, correct the path, or the target of the link on it, so it "
+        "names the CA file itself and nothing after it. Next, run the check again. Then fix only "
+        "the permissions it still reports: a permission change made first could change the wrong "
+        "file."
+    ]
+    if any(f.reason == TRAILING_AFTER_A_FILE for f in found):
+        lines.append(
+            "A '/' or '/.' follows the file, in the setting or in the target of a link on the "
+            "path; the check cannot tell which of the two, or where. Remove it from whichever "
+            "holds it."
+        )
+    return lines
+
+
+def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str]:
+    """The fix for the missing-entry rule's finding (``anchor_path.posix_path_verdict`` states the
+    rule). It never suggests changing the shared folder's mode, and says that no command for
+    another finding fixes it (vault BACKLOG #6063)."""
+    lines = [
+        "Fix the missing entry: restore a copy of the CA that you have checked against the CA "
+        "itself, then point the setting, or the link on the path, at the restored copy. Do not "
+        "change the shared folder's mode for it: no command for another finding fixes the missing "
+        "entry."
+    ]
+    if mount is None:
+        lines.append(
+            "Restore it into a folder only administrators and the engine's account can change, "
+            f"such as a root-owned 755 folder like {_POSIX_FOLDER}, whose whole path is on mounts "
+            "the check trusts."
+        )
+        return lines
+    kind = mount.fstype or "unread mount table"
+    if mount.path == "/":
+        lines.append(
+            f"No location passes on this host: the check cannot vouch for the mount at '/' "
+            f"({kind}), and every path is below it."
+        )
+    else:
+        lines.append(
+            "A new location passes only if its whole path is on mounts the check trusts, outside "
+            f"{mount.path!r}."
+        )
+    lines.append(
+        "Restoring the file in a safe folder can clear the missing entry, but not the mount "
+        "finding. After that, a pin made from the verified CA helps only an anchor that loads the "
+        "checked bytes, and only if its permission check does not refuse it. An anchor read again "
+        "by path cannot pass at enforce there."
+    )
+    return lines
+
+
 def _ps_quote(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
@@ -1747,18 +1828,24 @@ def _pin_offer(spec: AnchorSpec, verdict: AnchorVerdict) -> str:
 
 
 def _mount_fix(
-    spec: AnchorSpec, verdict: AnchorVerdict, mount: ChainFinding, fixes: list[str]
+    spec: AnchorSpec,
+    verdict: AnchorVerdict,
+    mount: ChainFinding,
+    fixes: list[str],
+    *,
+    offer_pin: bool = True,
 ) -> list[str]:
     """The fix under a mount the check cannot vouch for. It says nothing about moving the anchor:
     each wording that did turned out false for some layout. ``fixes`` is what the path itself
-    needs, for a replaceable path; a pin is offered only where the path is not replaceable."""
+    needs, for a replaceable path; a pin is offered only where the path is not replaceable, and
+    not where ``offer_pin`` is off, as for a path that continues past a file."""
     kind = mount.fstype or "unread mount table"
     lines = [
         f"The check cannot vouch for the mount at {mount.path!r} ({kind}), so it cannot settle "
         "any anchor below that mount.",
         *fixes,
     ]
-    if verdict.path_ok is not False and spec.loads_verified_bytes:
+    if offer_pin and verdict.path_ok is not False and spec.loads_verified_bytes:
         offer = _pin_offer(spec, verdict)
         lines.append(offer[0].upper() + offer[1:])
     elif not spec.loads_verified_bytes and spec.pin:
@@ -1837,6 +1924,11 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
     # Both are the regular file the walk reached, resolved as the kernel resolves the path; a path
     # that names no regular file has neither.
     mount = _untrusted_mount(verdict)
+    past = _past_a_file_fix(verdict)
+    if past:
+        # The path continues past a file: no command comes first, since it could change the wrong
+        # file, and no pin is offered (vault BACKLOG #6063).
+        return past if mount is None else _mount_fix(spec, verdict, mount, past, offer_pin=False)
     reached = check.regular_file if check is not None else None
     own = {reached} if reached else set()
     own_folders = {posixpath.dirname(reached)} if reached else set()
@@ -1848,6 +1940,18 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
             cmds.append(f"  chown -h root {q}")
         if any(f.writable for f in here) and (mount is None or obj in own | own_folders):
             cmds.append(f"  chmod go-w {q}")
+    if any(f.reason == MISSING_ENTRY for f in bad):
+        fix = _missing_entry_fix(spec, mount)
+        if any(not f.unconfirmed for f in bad):
+            # The replaceable findings beside it keep their own fix, said to be theirs alone.
+            others = (
+                "The other findings named above, not the missing entry, make the path replaceable"
+            )
+            if cmds:
+                fix += [others + ". These commands fix them, and not the missing entry:", *cmds]
+            else:
+                fix.append(others + "; fix them first.")
+        return fix if mount is None else _mount_fix(spec, verdict, mount, fix)
     if mount is not None:
         lead = "The path is also replaceable; fix that first"
         fixes = [lead + ":", *cmds] if cmds else [lead + "."]
@@ -1861,16 +1965,26 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
 
 def _path_message(spec: AnchorSpec, verdict: AnchorVerdict) -> str:
     bad = _findings(verdict, insecure=True)
-    replaceable = [f for f in bad if f.kind != PATH]
+    replaceable = [f for f in bad if f.kind != PATH and not f.unconfirmed]
+    # Refused without the check confirming replacement (vault BACKLOG #6063), so shown apart, with
+    # the reason a path continues past a file, which its fix starts from.
+    unconfirmed = [f for f in bad if f.unconfirmed]
     unwalkable = [f for f in bad if f.kind == PATH]
     lines: list[str] = []
-    if replaceable or not unwalkable:
+    if replaceable or not (unwalkable or unconfirmed):
         lines.append(
             f"{spec.setting}: the trust anchor {spec.path!r} can be replaced through its path, and "
             "anyone who replaces it can substitute the anchor and defeat the TLS check that "
             "trusts it:"
         )
         lines += [f"  {f.kind} {f.path!r}: {f.reason}" for f in replaceable]
+    if unconfirmed:
+        lines.append(
+            f"{spec.setting}: the path of the trust anchor {spec.path!r} has a condition the check "
+            "refuses, though it did not confirm that anyone can replace the anchor through it:"
+        )
+    past = [f for f in _past_a_file(verdict) if not f.insecure]
+    lines += [f"  {f.kind} {f.path!r}: {f.reason}" for f in unconfirmed + past]
     if unwalkable:
         # A definite path-wide finding (anchor_path.DEFINITE_CAUSE_KINDS): the walk cannot open
         # an object the way the open reads it, so no pin stands in for the read (vault BACKLOG
@@ -1917,6 +2031,10 @@ def _indeterminate_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> str:
     check = verdict.path_check
     windows = check.platform == "windows" if check is not None else os.name == "nt"
     mount = _untrusted_mount(verdict)
+    if _past_a_file(verdict) or any(f.unconfirmed for f in _findings(verdict, insecure=True)):
+        # A path past a file, or the missing-entry rule's finding: the path's own fix, which comes
+        # first and offers no pin (vault BACKLOG #6063).
+        return "\n".join(_path_fix(spec, verdict))
     if mount is not None and verdict.path_ok is False:
         # The ACL could not be read beside a replaceable path: the path's own fix, which offers no
         # pin for a replaceable path and no folder below the mount.
@@ -2024,7 +2142,7 @@ def _warned_state(verdict: AnchorVerdict) -> tuple[object, ...] | None:
     (every verdict it passes with a warning has an ACL or path that is not plainly fine)."""
     if _is_clean(verdict):
         return None
-    path_findings = tuple((f.path, f.reason) for f in _findings(verdict, insecure=True))
+    path_findings = tuple((f.path, f.reason) for f in _shown_findings(verdict, insecure=True))
     return (verdict.fingerprint, verdict.acl_ok, verdict.path_ok, verdict.pin_ok, path_findings)
 
 
@@ -2165,6 +2283,19 @@ def enforced_anchor(
 def enforce_anchor(spec: AnchorSpec, *, enforcing: bool) -> str:
     """:func:`enforced_anchor`, returning only the fingerprint."""
     return enforced_anchor(spec, enforcing=enforcing).fingerprint
+
+
+def verdict_refusal(
+    spec: AnchorSpec, verdict: AnchorVerdict, *, enforcing: bool
+) -> TrustAnchorError | None:
+    """The refusal :func:`_enforce_verdict` gives ``verdict``, or ``None`` where it passes, with no
+    warning logged and no file read. For a report that read the anchor itself and must not say the
+    engine loads what it refuses (``verify``'s ``fed.idp_tls`` row, vault BACKLOG #6063)."""
+    try:
+        _enforce_verdict(spec, verdict, enforcing=enforcing, warn=_silent)
+    except TrustAnchorError as exc:
+        return exc
+    return None
 
 
 def anchor_refusal(
@@ -3210,7 +3341,7 @@ async def _audit_verdict(
             enforcing=enforcing,
             components=[
                 {"path": f.path, "kind": f.kind, "reason": f.reason}
-                for f in _findings(verdict, insecure=insecure)
+                for f in _shown_findings(verdict, insecure=insecure)
             ],
             **extra,
         )

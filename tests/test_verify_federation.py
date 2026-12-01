@@ -573,3 +573,80 @@ def test_a_spelling_refusal_is_not_reported_as_a_replaceable_path(
     # The evidence separates its fields with "; ", so the words must not add a field of their own.
     assert row.evidence is not None
     assert len(row.evidence.split("; ")) == 5, row.evidence
+
+
+def _unconfirmed_check(case: str) -> Any:
+    """A POSIX path verdict whose only definite finding the check did not confirm as replaceable
+    (vault BACKLOG #6063): a missing entry in a sticky shared folder, or a file the path continues
+    past."""
+    from messagefoundry.auth.anchor_path import PosixStat, posix_path_verdict
+
+    table = {
+        "/": (0, 0o40755),
+        "/tmp": (0, 0o41777),
+        "/srv": (0, 0o40755),
+        "/srv/a.pem": (0, 0o100664),
+    }
+
+    def lstat_fn(p: str) -> PosixStat:
+        if p not in table:
+            raise FileNotFoundError(2, "not recorded", p)
+        return PosixStat(*table[p])
+
+    anchor = "/tmp/ca.pem" if case == "missing" else "/srv/a.pem/x"
+    return posix_path_verdict(
+        anchor,
+        cwd="/",
+        euid=10001,
+        lstat_fn=lstat_fn,
+        readlink_fn=lambda p: "",
+        fstype_fn=lambda p: ("/", "ext4"),
+    )
+
+
+@pytest.mark.parametrize("case", ["missing", "past-a-file"])
+def test_an_unconfirmed_path_finding_is_not_reported_as_a_replaceable_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Lander hold on vault BACKLOG #6063, item 3: for a missing entry in a sticky shared folder,
+    or a path that continues past a file, the ``fed.idp_tls`` row does not say the path is
+    replaceable, since the check did not confirm that. Red under _PATH_WORDS[False]."""
+    from messagefoundry.auth import trust_anchors as ta
+    from messagefoundry.verify import federation as fed
+
+    check = _unconfirmed_check(case)
+    assert check.ok is False
+    verdict = ta.AnchorVerdict("ab" * 32, True, None, False, check)
+    ca = tmp_path / "ca.pem"
+    ca.write_bytes(b"x")
+    monkeypatch.setattr(fed, "_idp_opener", lambda _s, **_k: None)
+    monkeypatch.setattr(ta, "evaluate_anchor", lambda _spec: verdict)
+    row, _opener = fed._tls_row(_warn(_settings(oidc_tls_ca_cert_file=str(ca))))
+    assert row.status is Status.MANUAL
+    for text in (row.detail, row.evidence or ""):
+        assert "replaceable" not in text, text
+        assert "did not confirm" in text, text
+    assert row.evidence is not None
+    assert len(row.evidence.split("; ")) == 5, row.evidence
+
+
+@pytest.mark.parametrize("case", ["missing", "past-a-file"])
+def test_the_row_does_not_say_the_engine_loads_an_anchor_it_refuses_at_enforce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Lander hold item 3: with a matching pin at enforce, the engine refuses a definite finding,
+    so where the row's own read finds one, it must not say the engine loads the anchor. Red under
+    "The engine loads it without refusing at this [security].enforcement setting"."""
+    from messagefoundry.auth import trust_anchors as ta
+    from messagefoundry.verify import federation as fed
+
+    verdict = ta.AnchorVerdict("ab" * 32, True, True, False, _unconfirmed_check(case))
+    ca = tmp_path / "ca.pem"
+    ca.write_bytes(b"x")
+    monkeypatch.setattr(fed, "_idp_opener", lambda _s, **_k: None)
+    monkeypatch.setattr(ta, "evaluate_anchor", lambda _spec: verdict)
+    row, _opener = fed._tls_row(
+        _settings(oidc_tls_ca_cert_file=str(ca), oidc_tls_ca_cert_pin="ab" * 32)
+    )
+    assert "loads it without refusing" not in row.detail, row.detail
+    assert "would refuse" in row.detail, row.detail
