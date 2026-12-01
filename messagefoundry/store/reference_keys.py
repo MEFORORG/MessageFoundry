@@ -3,10 +3,11 @@
 """The reference-snapshot key rules every store backend applies before its transaction (BACKLOG
 #4917, #6613).
 
-A key some backend could not hold exactly is refused on every backend, as ``SetState`` refuses
-such a state key, so a set behaves the same wherever it runs. A leaf module, so each backend's
+The rules here are refused on every backend, as ``SetState`` refuses such a state key, so a set
+that breaks one fails the same way wherever it runs. Not every backend limit is here: SQL Server's
+column widths stay its own ``_guard_reference_widths``. A leaf module, so each backend's
 ``write_reference_snapshot`` imports it at module level; ``store.base`` re-exports the two error
-classes.
+classes, and ``pipeline/dryrun.py`` runs the same rules in a preview.
 """
 
 from __future__ import annotations
@@ -39,10 +40,11 @@ class ReferenceKeyCollision(ReferenceSnapshotRefused):
 
 def refuse_unstorable_reference_keys(name: str, rows: Mapping[str, Any]) -> None:
     """Raise :class:`ReferenceSnapshotRefused` for a key holding U+0000, which Postgres text cannot
-    store, and :class:`ReferenceKeyCollision` for two keys equal once trailing U+0020 is stripped.
+    store, or a surrogate code point (U+D800..U+DFFF), which no backend stores, and
+    :class:`ReferenceKeyCollision` for two keys equal once trailing U+0020 is stripped.
 
     One pass. Only a key ending in a space can pad onto another, so only those are stripped and
-    held: usually none, so a large set costs a containment test and an ``endswith`` per key."""
+    held: usually none. An ASCII key, the usual MRN-style one, skips the surrogate scan."""
     padded: dict[str, int] = {}  # stripped form of a space-ending key -> its ordinal
     for ordinal, key in enumerate(rows):
         if "\x00" in key:
@@ -50,6 +52,12 @@ def refuse_unstorable_reference_keys(name: str, rows: Mapping[str, Any]) -> None
                 f"reference set {name!r}: key #{ordinal} contains U+0000 (NUL), which Postgres"
                 " text cannot store; refusing the snapshot (key value withheld: reference keys"
                 " may be PHI)"
+            )
+        if not key.isascii() and any("\ud800" <= ch <= "\udfff" for ch in key):
+            raise ReferenceSnapshotRefused(
+                f"reference set {name!r}: key #{ordinal} contains a surrogate code point"
+                " (U+D800..U+DFFF), which no backend stores; refusing the snapshot (key value"
+                " withheld: reference keys may be PHI)"
             )
         if not key.endswith(" "):
             continue

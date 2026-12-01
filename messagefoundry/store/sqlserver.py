@@ -801,8 +801,8 @@ def _utf16_units(text: str) -> int:
 
 #: ``reference.name``'s width in ``_SCHEMA``, in UTF-16 code units.
 _REFERENCE_NAME_MAX_UNITS: Final = 256
-#: ``reference.[key]``'s width in ``_SCHEMA``, in UTF-16 code units: the widest that keeps
-#: ``pk_reference`` under SQL Server's 1700-byte nonclustered key cap.
+#: ``reference.[key]``'s width in ``_SCHEMA``, in UTF-16 code units. ``pk_reference`` is then
+#: 2*(256+64+450) = 1540 bytes, under SQL Server's 1700-byte nonclustered key cap.
 _REFERENCE_KEY_MAX_UNITS: Final = 450
 
 
@@ -10543,14 +10543,13 @@ class SqlServerStore(ServerCipherWalk):
             " AND name IN ('namespace', 'key', 'name', 'version')"
         )
         # Any binary collation compares code points, as the caches do; only a linguistic one folds.
-        found: dict[str, set[str]] = {}
+        found: dict[str, set[str]] = {}  # table -> its folding collations
         for r in rows:
             collation = str(r["collation_name"])
             # A token, not a suffix: Latin1_General_100_BIN2_UTF8 is binary too.
             if not {"BIN", "BIN2"} & set(collation.upper().split("_")):
-                group = "state" if r["table_name"] == "state" else "reference"
-                found.setdefault(group, set()).add(collation)
-        state = ", ".join(sorted(found["state"])) if "state" in found else None
+                found.setdefault(str(r["table_name"]), set()).add(collation)
+        state = ", ".join(sorted(found.pop("state"))) if "state" in found else None
         if state is not None:
             log.warning(
                 "sqlserver: the state table's namespace/key columns use collation %s, not a binary"
@@ -10562,16 +10561,18 @@ class SqlServerStore(ServerCipherWalk):
                 state,
                 _STATE_KEY_COLLATION,
             )
-        if "reference" in found:
+        if found:
             log.warning(
-                "sqlserver: the reference, reference_version tables' key columns use collation %s,"
-                " not a binary one such as the %s the shipped DDL names. Keys this collation"
-                " compares as equal, such as ones differing only in case under a case-insensitive"
-                " collation, collide there, so a sync of a set holding both fails; the engine does"
-                " not repair them. Remedy: drop both tables and delete the schema_meta row, so the"
+                "sqlserver: the %s table's name/version/key columns use collation %s, not a binary"
+                " one such as the %s the shipped DDL names. Values this collation compares as"
+                " equal, such as ones differing only in case under a case-insensitive collation,"
+                " are one value there: at least, two such keys fail a set's sync, and two such set"
+                " names share one stored set. The engine does not repair them. Remedy: drop the"
+                " reference and reference_version tables and delete the schema_meta row, so the"
                 " next open (or provision-schema) re-runs the DDL batch and creates them again;"
                 " the next sync then materializes each set from its source",
-                ", ".join(sorted(found["reference"])),
+                ", ".join(sorted(found)),
+                ", ".join(sorted(set().union(*found.values()))),
                 _STATE_KEY_COLLATION,
             )
         return state
@@ -10582,8 +10583,9 @@ class SqlServerStore(ServerCipherWalk):
         A failed AEAD tag (:class:`UnauthenticatedCipherError`) is how a row merged across a case
         or accent variant shows: its value was sealed to the other spelling. When
         :meth:`_report_key_collations` found a folding ``folded_collation``, that error carries a
-        note naming it (BACKLOG #4917, #6613). Any other ``CipherError``, a corrupt cell or a key
-        not supplied, is not such a merge and carries no note."""
+        note naming it as a possible cause (BACKLOG #4917, #6613). A key not supplied fails the tag
+        too, so it carries the note as well. A plain ``CipherError``, such as a malformed cell,
+        cannot come from a merge and carries none."""
         try:
             self._state_cache = await cipher_bulk_call(
                 self._cipher,
@@ -10706,7 +10708,8 @@ class SqlServerStore(ServerCipherWalk):
                 f"({name_units} UTF-16 code units); refusing the snapshot"
             )
         for ordinal, key in enumerate(rows):
-            units = _utf16_units(key)
+            # ASCII is one unit per char, so the usual MRN-style key skips the encode.
+            units = len(key) if key.isascii() else _utf16_units(key)
             if units > _REFERENCE_KEY_MAX_UNITS:
                 digest = hashlib.sha256(key.encode()).hexdigest()[:12]
                 raise ValueError(

@@ -15680,8 +15680,8 @@ class MessageStore:
         (served from the in-memory cache) until this commits; a **failed** sync rolls back wholesale, so
         the last-good snapshot stays active (graceful degradation). The cache is swapped **only after**
         commit — a rolled-back write never leaks into :meth:`reference_view`. Replaces the whole set
-        (build-new-then-flip), so it is idempotent on a re-run with the same rows. A key some backend
-        could not hold exactly is refused first, as on every backend (BACKLOG #6613)."""
+        (build-new-then-flip), so it is idempotent on a re-run with the same rows. The key rules every
+        backend shares are applied first (BACKLOG #6613)."""
         refuse_unstorable_reference_keys(name, rows)
         encoded = [(k, encode_reference_value(v)) for k, v in rows.items()]
         encrypted = [

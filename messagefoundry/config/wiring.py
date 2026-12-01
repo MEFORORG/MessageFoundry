@@ -7575,13 +7575,15 @@ class Registry:
             self.handler_accepts[name] = accepts
 
     def add_reference(self, spec: ReferenceSpec) -> None:
-        # BACKLOG #6613: SQL Server pads a trailing space when it compares reference_version.name
-        # (the `state` comment in store/sqlserver.py's _SCHEMA says why), so `npi` and `npi ` would
-        # be one set there, each sync overwriting the other's; Postgres text cannot hold U+0000.
-        # Refused on every backend, as SetState refuses such a key.
-        if spec.name.endswith(" "):
+        # BACKLOG #6613: SQL Server pads a trailing space when it compares a set name (the `state`
+        # comment in store/sqlserver.py's _SCHEMA says why). case_twins already refuses `npi` beside
+        # `npi ` in one graph, but not across reloads: a set renamed from one to the other would
+        # share the stored rows of the old one there, where SQLite and Postgres keep them apart.
+        # Postgres text cannot hold U+0000. Refused on every backend, as SetState refuses such a
+        # key. A name that is not a string is left to graph_problems, as before.
+        if isinstance(spec.name, str) and spec.name.endswith(" "):
             raise WiringError(f"reference set {spec.name!r}: a set name must not end with a space")
-        if "\x00" in spec.name:
+        if isinstance(spec.name, str) and "\x00" in spec.name:
             raise WiringError(
                 f"reference set {spec.name!r}: a set name must not contain U+0000 (NUL)"
             )
