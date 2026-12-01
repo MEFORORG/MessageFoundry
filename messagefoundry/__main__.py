@@ -15027,10 +15027,8 @@ def _cluster_vip(args: argparse.Namespace) -> int:
     installer reads them, so ``test_cli_cluster_vip`` asserts them rather than leaving two fields in
     a machine contract with no reader at all.
 
-    What it prints is what :func:`_ai_policy` states it prints, read with ``payload`` below as the
-    success path's fields: on stdout no message data, and config only as that docstring bounds it,
-    which on the failure path can still include a value an error's own message quotes; stderr is not
-    covered. Exit 2 and a ``{"error": ...}`` line on a
+    What it prints, and what that does not cover, is what :func:`_ai_policy` states for itself, with
+    ``payload`` below as the success path's fields. Exit 2 and a ``{"error": ...}`` line on a
     config that will not load, mirroring ``ai-policy``, so a caller parsing stdout as JSON sees the
     reason rather than an empty read. ``OSError`` is in the catch, and ``OSError`` is what the catch
     has to name: a ``--service-config`` that names a DIRECTORY passes ``Path.exists()`` and then

@@ -883,9 +883,11 @@ def test_an_empty_pem_block_refuses_wherever_it_sits(
     because :func:`~messagefoundry.auth.trust_anchors.anchor_cadata` itself refuses a dropped mark
     below the OpenSSL version it names, so those rows load on one version and refuse on another.
     This refusal has no version branch: the read-to-end probe runs on every OpenSSL version.
-    What is version-bound here is only the gap this test records, that ``cadata=`` stops without an
-    error, measured on OpenSSL 3.5.7. If a later OpenSSL raises instead, this test fails rather
-    than skips, so the refusal's text and the docs that describe the gap are read again."""
+    What is version-bound here is what this test records of the libraries: the gap, that
+    ``cadata=`` stops without an error, measured on OpenSSL 3.5.7, and in the ``before`` rows
+    CPython's message text, measured on 3.14.7. If a later OpenSSL raises instead, or a later
+    CPython rewords the message, this test fails rather than skips, so the refusal's text and the
+    docs that describe the gap are read again."""
     first, second = cas
     data = {"between": first.pem + empty + second.pem, "after": first.pem + second.pem + empty}
     data["before"] = empty + first.pem + second.pem
