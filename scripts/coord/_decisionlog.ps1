@@ -174,25 +174,41 @@ function Test-DecisionTag([string]$Tag) {
 }
 
 function Test-DecisionTagged($Record, [string]$Tag) {
-    # True when any `tags` entry, or the note, contains $Tag as a bare word, ignoring case: no
-    # letter, digit, hyphen or underscore on either side, so `<tag>-extra` or `x_<tag>` does not
-    # match, while any space, comma, semicolon, quote, bracket or backtick beside it does. Each
-    # entry is matched on its own, every item of a nested list included; a bare string or null
-    # reads as well. A record that only mentions the word still matches, because an extra line is
-    # safer than a missed record (decision.ps1's header, TAGS).
+    # True when anything inside `tags` or the note contains $Tag as a bare word, ignoring case. One
+    # search serves both: it walks nested lists, JSON objects (their property names and values) and
+    # dictionaries (their keys and values), and matches each string, number or boolean on its own;
+    # null is skipped. Bare means no ASCII letter, digit, hyphen or underscore on either side, so
+    # `<tag>-extra` or `x_<tag>` does not match, while any space, comma, semicolon, quote, bracket
+    # or backtick beside it does. A dictionary is walked through .Keys and .Values, never by
+    # foreach over it, and each object is walked once, so a structure that holds itself ends. The
+    # data is never turned into JSON text first: that would write a newline before the word as `\n`,
+    # and the `n` would stop the match. A record that only mentions the word still matches, because
+    # an extra line is safer than a missed record (decision.ps1's header, TAGS).
     $pattern = "(?<![A-Za-z0-9_-])$([regex]::Escape($Tag))(?![A-Za-z0-9_-])"
+    $seen = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
     $todo = [System.Collections.Generic.Stack[object]]::new()
     $todo.Push($Record.tags)
+    $todo.Push($Record.note)
     while ($todo.Count) {
         $t = $todo.Pop()
         if ($null -eq $t) { continue }
-        if ($t -is [System.Collections.IEnumerable] -and $t -isnot [string]) {
-            foreach ($one in $t) { $todo.Push($one) }
+        if ($t -is [string] -or $t -is [ValueType]) {
+            if ([string]$t -match $pattern) { return $true }
             continue
         }
-        if ([string]$t -match $pattern) { return $true }
+        if (-not $seen.Add($t)) { continue }
+        if ($t -is [System.Collections.IDictionary]) {
+            foreach ($k in @($t.Keys)) { $todo.Push($k) }
+            foreach ($v in @($t.Values)) { $todo.Push($v) }
+        } elseif ($t -is [System.Management.Automation.PSCustomObject]) {
+            foreach ($p in $t.PSObject.Properties) { $todo.Push($p.Name); $todo.Push($p.Value) }
+        } elseif ($t -is [System.Collections.IEnumerable]) {
+            foreach ($one in $t) { $todo.Push($one) }
+        } elseif ([string]$t -match $pattern) {
+            return $true
+        }
     }
-    return [string]$Record.note -match $pattern
+    return $false
 }
 
 function Complete-DecisionRecord($Record) {

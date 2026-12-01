@@ -49,13 +49,18 @@
     $LASTEXITCODE can then hold an earlier value, 10 included, or one left by a command this script
     ran, so it proves nothing, and $? cannot tell such a failure from a real exit 10, which sets it
     false too. The rules for an in-process caller:
-      -Gate: A caller must set `$global:LASTEXITCODE = 1` first, and must treat the result as
-        NO-REVIEW only if the call did not throw, the code is 10, and the last line this call
-        printed to its output is exactly `NO-REVIEW`.
+      -Gate: A caller must set `$global:LASTEXITCODE = 1` immediately before each call, and must
+        treat the result as NO-REVIEW only if the call did not throw, the code is 10, and the last
+        line this call printed to its output is exactly `NO-REVIEW`. Use a fresh output variable
+        for each call. This rule is for `-Gate` without `-Json`, because JSON output does not end
+        with the bare word.
       -Log: A caller must not take 0 as proof that the record was logged. It must check that this
         call printed `LOGGED <id>`. If that line is missing, the record may still have been logged,
-        so the caller must check the log before trying again. As of this change, `digest.ps1 -Rate`
-        does not check for that line.
+        so the caller must check the log before trying again. A record in the log is not a gate
+        answer. For an unreviewed Class B decision, if this call printed no `GATE <word>`, treat
+        the answer as REVIEW. At least two callers do not follow this rule: `digest.ps1 -Rate` does
+        not check for that line, and `afk-tripwire.ps1` treats a missing line as proof that nothing
+        was recorded, which may be wrong.
     Under `pwsh -File` a binder failure exits 1. A read that fails, a seat that cannot be named, and a cost reading
     that is UNKNOWN all answer REVIEW. HALT comes from the cost rung only, and is checked first; the
     Lander is exempt from it (korus roles/COMMON.md, The three usage states). The gate stops at the

@@ -259,20 +259,24 @@ if (-not $res.Complete) {
     $md.Add('The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list.')
 }
 if (-not $refusal.Count) {
-    $md.Add("None: no record read in the window has the word ``$script:DecisionRefusalTag`` in its tags or note.")
+    $md.Add("None: no record this digest parsed in the window has the word ``$script:DecisionRefusalTag`` in its tags or note. Records it could not parse are not covered.")
+}
+if ($refusalDecisions.Count) {
+    $md.Add("Finish your blind ratings before you open any decision's log record: records can show the choices you are rating.")
 }
 foreach ($r in $refusalDecisions) {
     $who = if ($r.seat) { "seat $(Get-Short ([string]$r.seat) 40)" } else { 'unknown seat' }
     $item = if ($r.item) { Get-Short ([string]$r.item) 40 } else { '(none)' }
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
     $head = "- ``$(Get-Short ([string]$r.id) 40)`` decision, $who, item $item"
-    # decision.ps1 -Tag puts the tag on Class C only, but a hand-posted record or a mention skips
-    # that check, so any other class gets one warning.
-    if ([string]$r.class -cne 'C') {
-        $shown = if (([string]$r.class).Trim()) { Get-Short ([string]$r.class) 40 } else { '(none)' }
-        $head += " [class `"$shown`": a tagged decision must be Class C, so check this record]"
+    # decision.ps1 -Tag puts the tag on Class C only, but a record can reach the log without that
+    # check, so any class other than C, ignoring case and surrounding spaces, gets one warning.
+    $class = ([string]$r.class).Trim()
+    if (-not [string]::Equals($class, 'C', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $shown = if ($class) { Get-Short $class 40 } else { '(none)' }
+        $head += " [class `"$shown`": a tagged decision must be Class C; check this record only after you finish your blind ratings]"
     }
-    $md.Add("$head${flag}: outcome and undo are not shown in this section; check the decision's log records")
+    $md.Add("$head${flag}: outcome and undo are not shown in this section")
 }
 $others = $refusal.Count - $refusalDecisions.Count
 if ($others) { $md.Add("$others other record(s) with the word are not listed, because their kind is not ``decision``. They may be mentions, or decisions with a missing or wrong kind.") }

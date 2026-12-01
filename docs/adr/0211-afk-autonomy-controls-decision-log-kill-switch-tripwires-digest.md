@@ -168,20 +168,25 @@ commands; and a calibration table. Added 2026-11-30: a section "Refusal-affected
 rule `decision.ps1`'s header (TAGS) cites. It reads the `-Window` days ending the digest's day.
 
 - It lists, in one form, the id, seat and item of each **decision** whose `tags` or note
-  contains the word `refusal-affected-work`, with one warning where its class is not exactly `C`.
+  contains the word `refusal-affected-work`, with one warning where its class is not `C`, ignoring
+  case and surrounding spaces.
   Other records with the word are only counted, since their kind is not `decision`; they may be
   mentions, or decisions with a missing or wrong kind. A record that only mentions the word also
   matches.
 - It prints no outcome, undo, `ref` or `buildsOn` field, and the line's form never depends on
   links. But the id, seat, item and class it prints can still let a reader match a decision to one
   in the blind sample, or can contain link text someone typed. This section does not prevent that.
+  Opening log records before rating can show a blind choice. The section says to rate first, but
+  nothing enforces that.
 - Other sections can still show a tagged decision's recommendation or outcome, as they did before
   this section existed: at least "Decisions by class", for each of the day's decisions outside the
   blind sample, and "Class C questions", for every open Class C decision. That text can give away a
   related blind choice, and this section does nothing to prevent it.
 - It looks for the bare word in `tags` and the note. It lists decisions that only mention the
-  word. It misses a record if the word is elsewhere or written another way, and it can also miss
-  one when the log is not fully read. A "None" line covers only records that were read.
+  word. At least these can be missed: the word elsewhere or written another way; a record the
+  digest could not read or parse, which may happen without an INCOMPLETE line; and one whose
+  duplicate id was replaced by another copy. A 'None' line covers only the parsed records it
+  searched.
 
 **The blind sample.** Class B decisions from the day, drawn at random and saved locally, so a
 rerun shows the same sample. The target is 5 or 10 percent of the day's Class B decisions,
@@ -318,13 +323,7 @@ failure in PowerShell's binder (a rejected value, or an ambiguous name such as `
 and `-ThresholdsFile`) or a crash the caller catches, sets no exit code of its own. The caller's
 `$LASTEXITCODE` can then hold an earlier value, 10 included, or one left by a command the script
 ran, so it proves nothing, and `$?` cannot tell such a failure from a real exit 10. The rules for
-an in-process caller (the script's header, IT FAILS CLOSED): for `-Gate`, a caller must set
-`$global:LASTEXITCODE = 1` first, and must treat the result as NO-REVIEW only if the call did not
-throw, the code is 10, and the last line this call printed to its output is exactly `NO-REVIEW`.
-For `-Log`, a caller must not take 0 as proof that the record was logged. It must check that this
-call printed `LOGGED <id>`. If that line is missing, the record may still have been logged, so the
-caller must check the log before trying again. As of this change, `digest.ps1 -Rate` does not check
-for that line. NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
+an in-process caller (the script's header, IT FAILS CLOSED): read that header for the full rules. NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
 revert or PR close to undo the act, no Class C path touched, and live state read this turn, which
 the gate cannot see, so the session still checks those. The script's header lists the gate's own
 conditions; in short, NO-REVIEW needs all of them:
