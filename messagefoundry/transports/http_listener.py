@@ -1069,6 +1069,15 @@ class HttpSource(SourceConnector):
         self.port: int = port_setting(s["port"], transport="HTTP source")
         #: How this source names itself in a log line.
         self._log_name: str = config.name or f"{self.host}:{self.port}"
+        if s.get("intake_auth") == "mtls_subject" and s.get("intake_auth_health") == "allow":
+            # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way, and
+            # before the TLS build below can log or refuse first. `_authorize_peer_cert` runs at
+            # accept, before the request method is read, so no probe could be exempted.
+            raise ValueError(
+                f"HTTP source {self._log_name}: intake_auth_health='allow' cannot apply under "
+                "intake_auth='mtls_subject', because the client certificate is checked before the "
+                "request method is read; remove intake_auth_health"
+            )
         # Caps below: key absent → secure default; None/0 in any spelling (including the string "0"
         # an uncast env() yields) → disabled where allowed; a negative or NaN → refused at build
         # (BACKLOG #1872).
@@ -1188,15 +1197,6 @@ class HttpSource(SourceConnector):
             s.get("intake_client_subjects")
         )
         self.intake_auth_health: str = str(s.get("intake_auth_health") or "require")
-        if self.intake_auth == "mtls_subject" and self.intake_auth_health == "allow":
-            # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way.
-            # `_authorize_peer_cert` runs at accept, before the method is read, and the handshake
-            # requires the certificate first, so no probe could be exempted.
-            raise ValueError(
-                "HTTP source intake_auth_health='allow' cannot apply under "
-                "intake_auth='mtls_subject': the client certificate is checked before the request "
-                "method is read"
-            )
         #: The reverse proxies whose ``X-Forwarded-For`` the failed-attempt budget may key on, under
         #: ``api_key`` and ``bearer`` only (BACKLOG #5525). Empty, the default, keys on the socket
         #: peer, read by :func:`_peer_budget_key`. At least the allowlist, the connection caps and

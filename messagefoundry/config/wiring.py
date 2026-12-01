@@ -3692,7 +3692,7 @@ def Http(
     | None = None,  # mtls_subject allow-list: issuing CA's DN -> QUALIFIED "CN:<v>" / "SAN:DNS:<v>"
     intake_auth_health: Literal[
         "require", "allow"
-    ] = "require",  # whether GET/HEAD probes need the credential too
+    ] = "require",  # whether GET/HEAD probes need the credential too (refused under mtls_subject)
     intake_auth_rate_limit: int
     | None = INTAKE_AUTH_RATE_LIMIT_DEFAULT,  # FAILED intake-auth attempts per minute per peer (0/None disables)
     intake_auth_rate_limit_global: int
@@ -3787,7 +3787,9 @@ def Http(
 
     Health probes are **inside** the gate by default; ``intake_auth_health="allow"`` exempts ``GET``/
     ``HEAD`` for a load-balancer check, at the cost of an unauthenticated "is MessageFoundry up, and
-    where" oracle on a PHI intake socket.
+    where" oracle on a PHI intake socket. Under ``api_key`` and ``bearer`` only: under
+    ``mtls_subject`` it is refused, since the certificate is checked before the method is read
+    (BACKLOG #6979).
 
     ``trusted_proxies`` (BACKLOG #5525) names the HTTP reverse proxies in front of the listener
     that append the client's address to ``X-Forwarded-For``, under ``api_key`` and ``bearer``
