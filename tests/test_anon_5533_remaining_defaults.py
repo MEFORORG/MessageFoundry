@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -37,6 +38,7 @@ _EACH_ADAPTER = pytest.mark.parametrize(
 # The fields this pass added to DEFAULT_RULES, with the kind each takes. An MRG field takes the
 # kind of the field it is the prior value of (MRG-2 with PID-4, MRG-5 with PV1-19, MRG-6 with
 # PV1-50), so a prior value gets the same surrogate as that value written identically in its pair.
+# _MRG_PAIRS below also holds MRG-4 with PID-2, which a later pass moved to mrn.
 _NEW_DEFAULTS = {
     "GT1-4": SurrogateKind.NAME,
     "GT1-19": SurrogateKind.ID,
@@ -142,13 +144,13 @@ def test_the_default_rules_map_every_field_on_the_list(module: Any) -> None:
         assert kinds.get(address) == kind, address
 
 
-_MRG_PAIRS = (("MRG-2", "PID-4"), ("MRG-5", "PV1-19"), ("MRG-6", "PV1-50"))
+_MRG_PAIRS = (("MRG-2", "PID-4"), ("MRG-4", "PID-2"), ("MRG-5", "PV1-19"), ("MRG-6", "PV1-50"))
 
 
 @_EACH_RULES
-def test_each_new_mrg_field_takes_the_kind_of_its_current_value(module: Any) -> None:
-    """The merge linkage for the MRG fields this pass maps: each prior id is keyed with the same
-    kind as the field it was the value of. MRG-3 and MRG-4 are not this pass's (see BACKLOG #5533)."""
+def test_each_paired_mrg_field_takes_the_kind_of_its_current_value(module: Any) -> None:
+    """The merge linkage: each prior id is keyed with the same kind as the field it was the value
+    of. MRG-4 joined in a later pass (BACKLOG #5533); MRG-3 is the pair whose kinds differ."""
     kinds = {rule.path: rule.kind for rule in module.DEFAULT_RULES}
     for prior, current in _MRG_PAIRS:
         assert kinds[prior] == kinds[current], prior
@@ -162,7 +164,15 @@ def test_a_shared_value_gets_one_surrogate_across_the_merge(
     """The same id in an MRG field and in the field it was the value of maps to one surrogate."""
     shared = "SHAREDID4242^^^HOSP^AN"
     pv1 = "|".join(["PV1", "1"] + [shared if f"PV1-{i}" == current else "" for i in range(2, 51)])
-    pid = "|".join(["PID", "1", "", "12345^^^HOSP^MR", shared if current == "PID-4" else ""])
+    pid = "|".join(
+        [
+            "PID",
+            "1",
+            shared if current == "PID-2" else "",
+            "12345^^^HOSP^MR",
+            shared if current == "PID-4" else "",
+        ]
+    )
     mrg = "|".join(["MRG", "1"] + [shared if f"MRG-{i}" == prior else "" for i in range(2, 7)])
     message = "\r".join(
         (r"MSH|^~\&|SAPP|SFAC|RAPP|RFAC|20260315142233||ADT^A40|MSGCTRL|P|2.5.1", pid, mrg, pv1)
@@ -205,3 +215,49 @@ def test_no_listed_date_survives(adapter: Callable[..., str]) -> None:
 
 def test_both_adapters_agree_on_the_message() -> None:
     assert _out(engine_anonymize) == _out(tee_anonymize)
+
+
+@_EACH_ADAPTER
+def test_mrg_4_keeps_the_cx_authority_components_an_mrn_field_keeps(
+    adapter: Callable[..., str],
+) -> None:
+    """MRG-4 takes mrn, which rewrites CX.1 and keeps CX.4 to CX.6 as captured (BACKLOG #5533)."""
+    message = "\r".join(
+        (
+            r"MSH|^~\&|SAPP|SFAC|RAPP|RFAC|20260315142233||ADT^A40|MSGCTRL|P|2.5.1",
+            "PID|1||12345^^^HOSP^MR||DOE^JOHN",
+            "MRG|1|||PRIORPID4404^^^HOSP^PI^FAC",
+        )
+    )
+    out = _field_of(adapter(message, salt=_SALT), "MRG-4")
+    assert "PRIORPID4404" not in out
+    assert out.split("^")[3:6] == ["HOSP", "PI", "FAC"]
+
+
+@_EACH_RULES
+def test_an_overlay_pointing_mrg_4_at_name_is_a_retarget(module: Any, tmp_path: Path) -> None:
+    """Unlisted, ``name`` on MRG-4 is refused; listed under retarget_acknowledged, it loads."""
+    unlisted = tmp_path / "unlisted.toml"
+    unlisted.write_text('[hl7.fields]\n"MRG-4" = "name"\n', encoding="utf-8")
+    with pytest.raises(module.RuleError, match="MRG-4"):
+        module.load_rules(unlisted)
+    listed = tmp_path / "listed.toml"
+    listed.write_text(
+        '[hl7]\nretarget_acknowledged = ["MRG-4"]\n[hl7.fields]\n"MRG-4" = "name"\n',
+        encoding="utf-8",
+    )
+    kinds = {rule.path: rule.kind for rule in module.load_rules(listed)}
+    assert kinds["MRG-4"] == module.SurrogateKind.NAME
+
+
+@_EACH_RULES
+def test_acknowledging_mrg_4_at_its_default_kind_is_a_stray_entry(
+    module: Any, tmp_path: Path
+) -> None:
+    overlay = tmp_path / "stray.toml"
+    overlay.write_text(
+        '[hl7]\nretarget_acknowledged = ["MRG-4"]\n[hl7.fields]\n"MRG-4" = "mrn"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(module.RuleError, match="MRG-4"):
+        module.load_rules(overlay)

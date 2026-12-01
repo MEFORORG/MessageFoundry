@@ -161,6 +161,12 @@
   pass. `MRN` would key it like `PID-2` and keep its CX.3 to CX.6, CX.9 and CX.10 as captured, as
   every `MRN` field does, where `NAME` rewrites the whole repetition; BACKLOG #5533 leaves that
   choice open.
+- **AMENDED 2026-12-01 (BACKLOG #5533): `MRG-4` takes `MRN`.** It is a CX, the prior value of
+  `PID-2`, which takes `MRN`, so the same id written identically in both now gets one surrogate,
+  and `MRG-4` keeps the CX components every `MRN` field keeps, where `NAME` rewrote the whole
+  repetition. This changes one §3 choice. An overlay that points `MRG-4` at `name` is now a
+  retarget, which `load_rules` refuses unless `[hl7].retarget_acknowledged` lists it, and an
+  overlay that sets `MRG-4` to `mrn` while listing it there is refused as a stray entry.
 - **Decision in one line:** ship a **pure-stdlib, dependency-free `anon` package** that turns real,
   messy HL7 v2 into structurally-faithful **PHI-free** datasets via a **two-layer rule model — a
   declarative field-*selection* map (data) over a code registry of pure surrogate *functions* (logic)** —
@@ -326,7 +332,7 @@ NANP-reserved fictional phones) rendered by `cx()`/`xpn()`/`xad()`/`xcn()`.
 
 The **default field map** (`DEFAULT_RULES`) scrubs the standard PHI fields and `KEEP`s the routing/coded
 ones: PID-3/4/18 (`MRN`/`ID`), PID-19 (`SSN`), PID-20 (`ID`; *amended 2026-11-10, #5534: `DLN`*), PID-5/6/9 (`NAME`), PID-7 (`DOB`), PID-11
-(`ADDRESS`), PID-13/14 (`PHONE`); **MRG-1 (`MRN`), MRG-3 (`MRN`), MRG-4 (`NAME`), MRG-7 (`NAME`)** so an A40
+(`ADDRESS`), PID-13/14 (`PHONE`); **MRG-1 (`MRN`), MRG-3 (`MRN`), MRG-4 (`NAME`; *amended 2026-12-01, #5533: `MRN`*), MRG-7 (`NAME`)** so an A40
 patient-merge does not leak the prior MRN/name; NK1-2 (`NAME`), NK1-4 (`ADDRESS`), NK1-5/6/7 (`PHONE`),
 **NK1-3 relationship `KEEP`** (table-coded, not identifying); GT1-3 (`NAME`), GT1-5 (`ADDRESS`), GT1-6/7
 (`PHONE`), GT1-12 (`SSN`); IN1-16 (`NAME`), IN1-19 (`ADDRESS`), IN1-36/49 (`ID`), IN2-2 (`SSN`), IN2-3
