@@ -54,8 +54,8 @@ because the web console suite runs with its own rootdir and reports ``tests/...`
   Where the change's file list could not be read, came back empty, or came back at the API's
   300-file page limit, the failure is counted as touched, so those cases never read untouched. So
   is a failure whose merge-queue ref does not parse, or whose file list has a malformed entry.
-  Other gaps can still make a failure read untouched; see KNOWN LIMITS. The header prints how many
-  runs that happened to.
+  Among red runs whose logs named a test, the header counts those whose file list was treated as
+  unknown. Other gaps can still make a failure read untouched; see KNOWN LIMITS.
 
 A CANDIDATE is a test that failed UNTOUCHED on at least two distinct changes in the window. A change
 is a pull request where one can be read (the queue ref, or the ``(#<n>)`` squash suffix of a
