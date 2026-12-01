@@ -15,7 +15,7 @@ its own and is not the control: it proves the output stays USEFUL. The leg that 
 ``load_settings`` to raise a ``ValidationError`` from a plain model that DOES carry the secret -- the
 shape a section added later outside ``_InputHidingModel`` would raise -- and asserts its control
 first: the planted secret is in ``str(exc)``. Each arm must then render it through
-``settings_error_detail`` and print the field and message without the value, except the
+``settings_error_detail`` and print the field and message without the planted input, except the
 ``_NO_DETAIL_ARMS``, which print no text of the failure at all.
 
 ``_ARMS`` holds at least the operator commands vault BACKLOG #2760 moved onto the renderer and
