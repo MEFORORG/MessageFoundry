@@ -4134,7 +4134,9 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
     * a credential configured while ``intake_auth="none"`` — nothing would ever check it, and an
       operator reading that config would reasonably believe the listener was protected;
     * ``intake_client_subjects`` under ``api_key`` or ``bearer`` — the same reason: only
-      ``mtls_subject`` reads a client certificate (vault BACKLOG #2287).
+      ``mtls_subject`` reads a client certificate (vault BACKLOG #2287);
+    * ``intake_auth_health="allow"`` under ``mtls_subject`` — the certificate is checked before the
+      method is read, so the exemption would exempt nothing (BACKLOG #6979).
 
     The secret itself must be an ``env()`` reference with no default and no cast, mirroring
     ``File(credential_password=...)`` (ADR 0132): a fallback credential is a silent credential.
@@ -4199,6 +4201,15 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
 
     # mtls_subject. The check below reads tls by truthiness, so 0 would be refused as "needs tls=True".
     refuse_bool_literals({"tls": settings["tls"]}, "Http")
+    if settings["intake_auth_health"] == "allow":
+        # BACKLOG #6979: the certificate is required at the handshake and checked at accept, before
+        # the method is read, so no probe could be exempted; honouring it would mean an optional
+        # certificate at the handshake for every request, which is not done.
+        raise WiringError(
+            "Http intake_auth_health='allow' cannot apply under intake_auth='mtls_subject': the "
+            "client certificate is checked before the request method is read, so a GET/HEAD probe "
+            "still needs a listed certificate; remove intake_auth_health"
+        )
     if not settings["tls"] or not settings["tls_ca_file"]:
         raise WiringError(
             "Http intake_auth='mtls_subject' needs tls=True and tls_ca_file — without a CA the "

@@ -1188,6 +1188,15 @@ class HttpSource(SourceConnector):
             s.get("intake_client_subjects")
         )
         self.intake_auth_health: str = str(s.get("intake_auth_health") or "require")
+        if self.intake_auth == "mtls_subject" and self.intake_auth_health == "allow":
+            # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way.
+            # `_authorize_peer_cert` runs at accept, before the method is read, and the handshake
+            # requires the certificate first, so no probe could be exempted.
+            raise ValueError(
+                "HTTP source intake_auth_health='allow' cannot apply under "
+                "intake_auth='mtls_subject': the client certificate is checked before the request "
+                "method is read"
+            )
         #: The reverse proxies whose ``X-Forwarded-For`` the failed-attempt budget may key on, under
         #: ``api_key`` and ``bearer`` only (BACKLOG #5525). Empty, the default, keys on the socket
         #: peer, read by :func:`_peer_budget_key`. At least the allowlist, the connection caps and
