@@ -711,12 +711,33 @@ _ODBC_BRACED_OVERRUN = r"\{[^\r\n]*"
 # an earlier quoted credential then ran on past where the old line ended. Found by the second review
 # round of 2026-10-05.
 #
-# DETERMINISTIC AND POSSESSIVE, so linear: the two branches of the walk cannot match the same
+# DETERMINISTIC AND POSSESSIVE, so linear: the branches of the walk cannot match the same
 # character, and each takes a whole run, so a long run of spaces is walked once.
-_GUARDED_QUOTED_VALUE = (
-    "'(?:[^'\"{\\s:=]++|(?::(?!//)|=|[^\\S\r\n])++(?!'))++(?='(?!\\s*+[:=]))"
-    '|"(?:[^\'"{\\s:=]++|(?::(?!//)|=|[^\\S\r\n])++(?!"))++(?="(?!\\s*+[:=]))'
+#
+# A BACKSLASH ESCAPE PAIR INSIDE A DOUBLE-QUOTED VALUE IS ONE UNIT (BACKLOG #6297), so the escaped
+# quote of a JSON string, ``{"token": "ab\"cd"}``, no longer closes the value and ``cd`` no longer
+# prints. The pair branch opens on "\", which the run class leaves out, so the walk stays
+# deterministic. It reads only under :func:`_token_key_union`, as :data:`_ESCAPE_FRAGMENTS` says.
+_GUARDED_SINGLE_QUOTED = "'(?:[^'\"{\\s:=]++|(?::(?!//)|=|[^\\S\r\n])++(?!'))++(?='(?!\\s*+[:=]))"
+_GUARDED_QUOTED_VALUE_BEFORE = (
+    _GUARDED_SINGLE_QUOTED
+    + '|"(?:[^\'"{\\s:=]++|(?::(?!//)|=|[^\\S\r\n])++(?!"))++(?="(?!\\s*+[:=]))'
 )
+_GUARDED_QUOTED_VALUE = (
+    _GUARDED_SINGLE_QUOTED
+    + '|"(?:[^\'"{\\s:=\\\\]++|\\\\[^\r\n]|(?::(?!//)|=|[^\\S\r\n])++(?!"))++(?="(?!\\s*+[:=]))'
+)
+#: A value quoted with ESCAPED double quotes, ``\"v w\"``, as a JSON document nested inside another
+#: JSON string writes one (BACKLOG #6297): ``{"cfg": "{\"password\": \"v\"}"}`` printed its value
+#: whole, since no label pattern read ``password\"`` as a label or ``\"v\"`` as a value. Any
+#: character but a backslash or a quote; ``\\`` and the unit after it, the nested string's own
+#: escape, so ``\\\"`` is a quote inside the value; or a backslash and anything but a backslash or
+#: a quote; up to the next ``\"``. A bare quote inside refuses it. Each unit opens on a different
+#: first or second character and the walk is possessive, so linear.
+_ESCAPED_QUOTED_VALUE = r'\\"(?:[^\\"\r\n]|\\\\(?:\\[^\r\n]|[^\\"\r\n])|\\[^\\"\r\n])*+\\"'
+#: The optional quote after a label word, which may be an escaped one since BACKLOG #6297.
+_LABEL_QUOTE = r"(?:\\?['\"])?"
+_LABEL_QUOTE_BEFORE = r"['\"]?"
 
 # The braced value for ``_MEFOR_SECRET`` and ``_KEY_MATERIAL``, guarded the same way and for the same
 # reason: no quote inside, so it cannot close on a later label's quoted value, as in
@@ -825,7 +846,7 @@ _KEYWORD_INITIALS = _CAMEL_INITIALS.lower()
 #: why. Each ``_BEFORE`` form is what the pattern held before, a quote before ":" alone.
 _QUOTED_KEY_HEAD = r"(?:['\"]\s*+[:=]|\s*+[:=])"
 _QUOTED_KEY_HEAD_BEFORE = r"(?:['\"]\s*+:|\s*+[:=])"
-_QUOTED_KEY_SEPARATOR = r"(?:['\"]\s*[:=]|\s*[:=])"
+_QUOTED_KEY_SEPARATOR = r"(?:\\?['\"]\s*[:=]|\s*[:=])"
 _QUOTED_KEY_SEPARATOR_BEFORE = r"(?:['\"]\s*:|\s*[:=])"
 #: A label up to where its value starts: the keyword, an optional quote, the ":" or "=", and an auth
 #: scheme word after a token label.
@@ -1023,6 +1044,13 @@ _RUN_ON_INNER = (
 # LINEAR. Each walk is a run or one other character at a time, with the label check in front of each
 # run only. The outer walk ends at the first quote after the opening one; the inner walk ends at the
 # next quote after that. So walks from two labels cannot share more than the span of three quotes.
+#
+# THE DOUBLE-QUOTED FAST PATH TAKES A BACKSLASH ESCAPE PAIR AS ONE UNIT (BACKLOG #6297), so
+# ``"ab\"cd"`` is one value; ``_DQ_FAST_BEFORE`` is the plain form, and where each reads is as
+# :data:`_ESCAPE_FRAGMENTS` says. Linear: the two units open on different characters and the walk
+# is possessive.
+_DQ_FAST_BEFORE = r"\"[^\"\r\n]*+(?<![:=\s])\""
+_DQ_FAST = r"\"(?:[^\"\\\r\n]|\\[^\r\n])*+(?<![:=\s])\""
 _KV_QUOTED_VALUE = (
     r"'[^'\r\n]*+(?<![:=\s])'"
     + r"|'"
@@ -1032,7 +1060,8 @@ _KV_QUOTED_VALUE = (
     + r"(?=')(?:'"
     + _RUN_ON_INNER
     + r"(?='(?!\s*+[:=])))?+)?+'"
-    + r"|\"[^\"\r\n]*+(?<![:=\s])\""
+    + r"|"
+    + _DQ_FAST
     + r"|\""
     + _DQ_RUN_ON_WALK
     + r"(?:"
@@ -1449,6 +1478,8 @@ _BEARER = re.compile(
     + _MARKED_SCHEME_WORDS
     + _BYTES_PROBE
     + r"(?:"
+    + _ESCAPED_QUOTED_VALUE
+    + r"|"
     + _GUARDED_QUOTED_VALUE
     + r"|"
     + _CAMEL_PLAIN_VALUE
@@ -1578,9 +1609,12 @@ _CREDENTIAL_KV = re.compile(
     + r"(?:"
     + _alternation(_CREDENTIAL_WORDS)
     + r"))\b"
-    r"['\"]?\s*[:=]\s*"
+    + _LABEL_QUOTE
+    + r"\s*[:=]\s*"
     + _BYTES_PROBE
     + r"(?:"
+    + _ESCAPED_QUOTED_VALUE
+    + r"|"
     + _ODBC_BRACED
     + r"|"
     + _KV_QUOTED_VALUE
@@ -1621,10 +1655,18 @@ _KEY_LABEL_ALTERNATION = (
     + r")"
 )
 _KEY_MATERIAL = re.compile(
-    r"(?i)(" + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + r"(?:" + _KEY_LABEL_ALTERNATION + r"))\b"
-    r"['\"]?\s*[:=]\s*"
+    r"(?i)("
+    + _LABEL_OR_CAMEL_START
+    + _LABEL_PREFIX
+    + r"(?:"
+    + _KEY_LABEL_ALTERNATION
+    + r"))\b"
+    + _LABEL_QUOTE
+    + r"\s*[:=]\s*"
     + _BYTES_PROBE
     + r"(?:"
+    + _ESCAPED_QUOTED_VALUE
+    + r"|"
     + _GUARDED_BRACED_VALUE
     + rf"(?![^{_KEY_TERMINATORS}])|"
     + _GUARDED_QUOTED_VALUE
@@ -3272,6 +3314,24 @@ _MASKED = b"\x02"
 type _Repl = Callable[[re.Match[str]], str]
 type _Sub = Callable[[re.Pattern[str], _Repl, str, str | int | None], str]
 
+#: The escape readings BACKLOG #6297 added, each with what the patterns held before, swapped back
+#: by :func:`_pre_token_key` and :func:`_pre_camel`, so they read only under
+#: :func:`_token_key_union`. The value alternates come first, since the label quote sits in no
+#: other fragment.
+_ESCAPE_FRAGMENTS = (
+    (r"(?:" + _ESCAPED_QUOTED_VALUE + r"|", r"(?:"),
+    (_GUARDED_QUOTED_VALUE, _GUARDED_QUOTED_VALUE_BEFORE),
+    (_DQ_FAST, _DQ_FAST_BEFORE),
+    (_LABEL_QUOTE, _LABEL_QUOTE_BEFORE),
+)
+#: Every reading :func:`_token_key_union` puts under the union: BACKLOG #3038 step 5's token key
+#: before "=" and BACKLOG #6297's escapes, each with what the patterns held before.
+_LATE_FRAGMENTS = (
+    (_QUOTED_KEY_HEAD, _QUOTED_KEY_HEAD_BEFORE),
+    (_QUOTED_KEY_SEPARATOR, _QUOTED_KEY_SEPARATOR_BEFORE),
+    *_ESCAPE_FRAGMENTS,
+)
+
 #: The camelCase reading, as fragments of a shipped pattern's source, each with what the pattern
 #: before BACKLOG #5545 held in its place. Replaced in this order; no fragment sits inside a later one,
 #: which ``tests/test_secretscrub_camelcase_label.py`` checks.
@@ -3291,10 +3351,9 @@ _CAMEL_FRAGMENTS = (
         + "".join(sorted({w[0] for w in _CREDENTIAL_WORDS + _KEY_MATERIAL_WORDS + _TOKEN_WORDS}))
         + "]",
     ),
-    # Not a camelCase fragment: a token word's quote before "=" (BACKLOG #3038 step 5), which reads
-    # under the union for the reason ``_BEARER`` gives.
-    (_QUOTED_KEY_HEAD, _QUOTED_KEY_HEAD_BEFORE),
-    (_QUOTED_KEY_SEPARATOR, _QUOTED_KEY_SEPARATOR_BEFORE),
+    # Not camelCase fragments: :data:`_LATE_FRAGMENTS`, which read under :func:`_token_key_union`,
+    # so the camelCase reading before swaps them back too.
+    *_LATE_FRAGMENTS,
 )
 
 #: The tail fragments each shipped pattern holds, by its id, for :func:`_pre_camel`'s check.
@@ -3549,12 +3608,24 @@ _BYTES_TRIGGER = re.compile(r"[:=\s]b['\"]")
 _QUOTED_TOKEN_KEY_PROBE = re.compile(
     r"(?:" + _alternation(_TOKEN_WORDS) + r")['\"]\s*+=", re.IGNORECASE
 )
+#: A backslash before a quote, a space, "{", ":" or "=", the only place BACKLOG #6297's escape
+#: readings in :data:`_ESCAPE_FRAGMENTS` read differently from the forms before them. Each takes a
+#: backslash and the character after it as one unit where the form before took the backslash as an
+#: ordinary character, so the two part only where that next character is one the walk treats apart,
+#: and an escaped quote, value or label quote needs a backslash before a quote.
+_ESCAPE_PROBE = re.compile(r"\\[\s'\"{:=]")
 
 
 def _reads_token_key(text: str) -> bool:
-    """Whether a token word's quote before "=" (BACKLOG #3038 step 5) could change anything on
-    ``text``: :data:`_QUOTED_TOKEN_KEY_PROBE` reads the one shape it adds."""
-    return ("'" in text or '"' in text) and _QUOTED_TOKEN_KEY_PROBE.search(text) is not None
+    """Whether a reading of :data:`_LATE_FRAGMENTS` could change anything on ``text``: a token
+    word's quote before "=" (BACKLOG #3038 step 5), which :data:`_QUOTED_TOKEN_KEY_PROBE` reads, or
+    a backslash escape (BACKLOG #6297), which :data:`_ESCAPE_PROBE` reads and which needs a quote
+    too."""
+    if "'" not in text and '"' not in text:
+        return False
+    if "\\" in text and _ESCAPE_PROBE.search(text) is not None:
+        return True
+    return _QUOTED_TOKEN_KEY_PROBE.search(text) is not None
 
 
 def _reads_camel(text: str, folded: str | None, placeholder: str) -> bool:
@@ -3781,15 +3852,15 @@ _PRE_TOKEN_KEY: dict[int, tuple[re.Pattern[str], re.Pattern[str]]] = {}
 
 
 def _pre_token_key(pattern: re.Pattern[str]) -> re.Pattern[str]:
-    """``pattern`` with a token word's separator as it read before BACKLOG #3038 step 5, a quote
-    before ":" alone; a pattern holding neither form, as it is, so an identity check on a pattern
-    still holds. Derived from the live pattern, as :func:`_pre_camel` is. Compiled once."""
+    """``pattern`` with each of :data:`_LATE_FRAGMENTS` swapped back to the form before it; a
+    pattern holding none of them, as it is, so an identity check on a pattern still holds. Derived
+    from the live pattern, as :func:`_pre_camel` is. Compiled once."""
     found = _PRE_TOKEN_KEY.get(id(pattern))
     if found is not None and found[0] is pattern:
         return found[1]
-    source = pattern.pattern.replace(_QUOTED_KEY_HEAD, _QUOTED_KEY_HEAD_BEFORE).replace(
-        _QUOTED_KEY_SEPARATOR, _QUOTED_KEY_SEPARATOR_BEFORE
-    )
+    source = pattern.pattern
+    for fragment, before in _LATE_FRAGMENTS:
+        source = source.replace(fragment, before)
     compiled = pattern if source == pattern.pattern else re.compile(source, pattern.flags)
     if len(_PRE_TOKEN_KEY) >= 64:  # only patched test patterns get here
         _PRE_TOKEN_KEY.clear()

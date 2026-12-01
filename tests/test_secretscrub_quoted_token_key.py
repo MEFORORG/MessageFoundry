@@ -53,6 +53,7 @@ _SURFACES: tuple[tuple[str, Callable[[str], str]], ...] = (
 def test_a_token_key_quoted_before_equals_is_read_as_a_label(shape: str, key: str) -> None:
     """Failed on every surface before this change: the value printed verbatim."""
     line = shape.format(key=key, value=_VALUE)
+    assert len(_SURFACES) >= 3
     printed = [name for name, apply in _SURFACES if _VALUE in apply(line)]
     assert not printed, (line, printed)
     assert key in scrub_credentials(line), "the label must survive so a reader sees which one"

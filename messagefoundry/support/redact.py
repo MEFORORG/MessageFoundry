@@ -141,7 +141,10 @@ _LABEL_START = r"(?:\b|(?<=%[0-9A-Fa-f]{2}))"
 # otherwise print "p w". The guarded quoted form
 # leaves its closer in the text, as the plain classes always did, because a later pass needs it there.
 # Every guard, why the closer stays, and why ``_BEARER`` takes no brace form, are stated once, on the
-# same fragments in ``messagefoundry/secretscrub.py``.
+# same fragments in ``messagefoundry/secretscrub.py``. One difference, at least: BACKLOG #6297's escape
+# unit is not here, so a double-quoted value here still ends at an escaped quote and, in
+# ``password="ab\"cd<V>"``, the bundle prints ``cd<V>``. The unit applied to this copy with no union
+# printed 37 value atoms the bundle hid before, on 80,000 label-dense lines (measured 2026-12-01).
 _ODBC_BRACED = r"\{(?:[^}]|\}\})*+\}(?!\})"
 _ODBC_BRACED_OVERRUN = r"\{[^\r\n]*"
 _GUARDED_QUOTED_VALUE = (

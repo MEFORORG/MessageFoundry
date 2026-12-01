@@ -202,7 +202,6 @@ _TEE_FIELDS: tuple[tuple[str, str], ...] = (
         'Authorization: Digest username="u\x01", nonce="n", response="r"',
         'Authorization=<redacted>"u\x01", nonce="n", response="r"',
     ),
-    ('{"Authorization": "Basic dXNl=="}\x01', '{"Authorization=<redacted> dXNl=="}\x01'),
 )
 
 
@@ -216,6 +215,19 @@ def test_a_tee_field_with_a_control_and_a_tail_ships_the_base_text(
     from messagefoundry.store.audit_tee import _scrub_field
 
     assert _scrub_field(value) == expected
+
+
+def test_a_tee_field_whose_encoded_json_hides_more_ships_redacted_whole() -> None:
+    """This field was a case of the test above, shipping ``{"Authorization=<redacted> dXNl=="}``,
+    until BACKLOG #6297. ``json.dumps`` writes its quotes escaped, and the chain the handler runs
+    over that encoded line printed the value whole before then; it now reads the escaped label and
+    hides the value. The plain result still shows ``dXNl==``, so the field scrub's own check, that it
+    ship no word the chain hides from the encoded line, holds the whole field back. The plain
+    result printing that tail is not fixed: the same field single-quoted, which ``json.dumps`` does
+    not escape, still ships ``{'Authorization=<redacted> dXNl=='}``."""
+    from messagefoundry.store.audit_tee import _FIELD_REDACTED, _scrub_field
+
+    assert _scrub_field('{"Authorization": "Basic dXNl=="}\x01') == _FIELD_REDACTED
 
 
 def test_the_filter_less_json_formatter_branch_is_mask_only_against_the_phi_pass() -> None:

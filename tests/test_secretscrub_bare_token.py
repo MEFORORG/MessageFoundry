@@ -75,6 +75,7 @@ def test_a_bare_self_identifying_token_is_hidden_on_every_surface(context: str, 
     token = _TOKENS[name]
     line = context.format(t=token)
     secret = _secret_part(name, token)
+    assert len(_SURFACES) >= 3
     printed = [surface for surface, apply in _SURFACES if secret[:12] in apply(line)]
     assert not printed, (line, printed)
 

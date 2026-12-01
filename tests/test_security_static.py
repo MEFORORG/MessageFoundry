@@ -840,17 +840,21 @@ _UNSCANNABLE_RE_PATTERNS = {
     # stops; why it is linear is on the pattern. The four ``source`` entries are ``_pre_camel``'s,
     # ``_without_tails``', ``_without_new_dsn_readings``' and ``_pre_token_key``'s compiles of a
     # shipped pattern rewritten at runtime; the third only puts a ``(?!)`` at the head of two groups,
-    # and the fourth only swaps ``['\"]\s*[:=]`` back to ``['\"]\s*:``, so neither adds repetition.
+    # and the fourth only swaps ``_LATE_FRAGMENTS`` back to the forms before them: ``['\"]\s*[:=]``
+    # to ``['\"]\s*:``, and BACKLOG #6297's escape forms to the plain ones, so neither adds
+    # repetition. ``_BEARER``, ``_CREDENTIAL_KV`` and ``_KEY_MATERIAL`` splice BACKLOG #6297's
+    # ``_ESCAPED_QUOTED_VALUE``, why it is linear is on the pattern, and the last two
+    # ``_LABEL_QUOTE``, an optional backslash and quote with no repetition.
     # ``_QUOTED_TOKEN_KEY_PROBE`` (BACKLOG #3038 step 5) is a token-word alternation, a quote, a
     # possessive ``\s*+`` and an "=": no nested repetition. ``_BEARER`` splices
-    # ``_QUOTED_KEY_SEPARATOR``, one optional quote and an unnested ``\s*``.
+    # ``_QUOTED_KEY_SEPARATOR``, an optional backslash, one quote and an unnested ``\s*``.
     "messagefoundry/secretscrub.py": (
         "'(?i)(-----BEGIN (?:(?!PRIVATE )[A-Z0-9]++ )*+PRIVATE KEY-----)(?P<key_body>(?:[ \\\\t]*+' + _KEY_SEPARATOR + _KEY_LINE + '[ \\\\t]*+(?=' + _KEY_SEPARATOR + '|\\\\Z))++)'",
-        "'(?i)(' + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + '(?:' + _alternation(_TOKEN_WORDS) + '))\\\\b' + _QUOTED_KEY_SEPARATOR + '\\\\s*' + _MARKED_SCHEME_WORDS + _BYTES_PROBE + '(?:' + _GUARDED_QUOTED_VALUE + '|' + _CAMEL_PLAIN_VALUE + ')' + _BEARER_TAILS",
+        "'(?i)(' + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + '(?:' + _alternation(_TOKEN_WORDS) + '))\\\\b' + _QUOTED_KEY_SEPARATOR + '\\\\s*' + _MARKED_SCHEME_WORDS + _BYTES_PROBE + '(?:' + _ESCAPED_QUOTED_VALUE + '|' + _GUARDED_QUOTED_VALUE + '|' + _CAMEL_PLAIN_VALUE + ')' + _BEARER_TAILS",
         "'(?i)' + _LABEL_START + '(bearer)\\\\s+(?=[\\'\\\\\"]?[^\\\\s\\'\\\\\",;]{4})' + _PLAIN_SCHEME_VALUE",
         "'\\\\b(' + re.escape(_ENV_PREFIX) + '[A-Z0-9_]+)\\\\b[\\'\\\\\"]?\\\\s*[:=]\\\\s*' + _BYTES_PROBE + '(?:' + _GUARDED_BRACED_NO_SPACE + f'(?![^{_PLAIN_TERMINATORS}])' + '[\\'\\\\\"]?|' + _GUARDED_BRACED_VALUE + f'(?![^{_PLAIN_TERMINATORS}])|' + _MEFOR_GLUED_BRANCH + '|(?=' + _GUARDED_QUOTED_VALUE + ')[\\'\\\\\"][^\\\\s\\'\\\\\"]++[\\'\\\\\"]|' + _GUARDED_QUOTED_VALUE + '|' + _PLAIN_VALUE + '[\\'\\\\\"]?)' + _MEFOR_TAILS",
-        "'(?i)(' + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + '(?:' + _alternation(_CREDENTIAL_WORDS) + '))\\\\b[\\'\\\\\"]?\\\\s*[:=]\\\\s*' + _BYTES_PROBE + '(?:' + _ODBC_BRACED + '|' + _KV_QUOTED_VALUE + '|' + _ODBC_BRACED_OVERRUN + '|' + _PLAIN_KV_VALUE + ')' + _KV_TAILS",
-        "'(?i)(' + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + '(?:' + _KEY_LABEL_ALTERNATION + '))\\\\b[\\'\\\\\"]?\\\\s*[:=]\\\\s*' + _BYTES_PROBE + '(?:' + _GUARDED_BRACED_VALUE + f'(?![^{_KEY_TERMINATORS}])|' + _GUARDED_QUOTED_VALUE + '|' + _CAMEL_PLAIN_KEY_VALUE + ')' + _KV_TAILS",
+        "'(?i)(' + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + '(?:' + _alternation(_CREDENTIAL_WORDS) + '))\\\\b' + _LABEL_QUOTE + '\\\\s*[:=]\\\\s*' + _BYTES_PROBE + '(?:' + _ESCAPED_QUOTED_VALUE + '|' + _ODBC_BRACED + '|' + _KV_QUOTED_VALUE + '|' + _ODBC_BRACED_OVERRUN + '|' + _PLAIN_KV_VALUE + ')' + _KV_TAILS",
+        "'(?i)(' + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + '(?:' + _KEY_LABEL_ALTERNATION + '))\\\\b' + _LABEL_QUOTE + '\\\\s*[:=]\\\\s*' + _BYTES_PROBE + '(?:' + _ESCAPED_QUOTED_VALUE + '|' + _GUARDED_BRACED_VALUE + f'(?![^{_KEY_TERMINATORS}])|' + _GUARDED_QUOTED_VALUE + '|' + _CAMEL_PLAIN_KEY_VALUE + ')' + _KV_TAILS",
         "'(?i)(?<![a-z0-9+.\\\\-])([a-z0-9+.\\\\-]+://[^\\\\s:/@]*+(?:(@)[a-z0-9.\\\\-]++(?:(?P<more_at>@)[a-z0-9.\\\\-]++)*+)?):(?(2)(?:(?P<host_lead>@++)(?!mfb64:)|(?![0-9]++(?![a-z0-9_])|@)(?(more_at)(?!mfb64:)))' + '(?(more_at)' + _DSN_QUALIFIED_WIDE_SEGMENT + '|(?(host_lead)' + _DSN_QUALIFIED_WIDE_SEGMENT + '|' + _DSN_WIDE_SEGMENT + '))' + '|(?:(?<=//:)' + _DSN_WIDE_SEGMENT + '|(?<!//:)(?:(?P<lead>@++)' + _DSN_WIDE_SEGMENT + '|' + _DSN_USER_FIRST_SEGMENT + ')))' + '(?(more_at)' + _DSN_QUALIFIED_RUN + '|(?(host_lead)' + _DSN_QUALIFIED_RUN + '|' + _DSN_RUN + '))' + _DSN_TAIL + '@'",
         "_camel_start('\\\\b[\\'\\\\\"]?\\\\s*+[:=]')",
         "'(?:' + _alternation(_TOKEN_WORDS) + ')[\\'\\\\\"]\\\\s*+='",
