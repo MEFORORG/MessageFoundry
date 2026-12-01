@@ -1282,11 +1282,11 @@ async def _validate_strictly(ic: InboundConnection, text: str) -> ValidationResu
     timeout = _strict_validate_timeout(ic)
     # The same expression wait_for's own timer is set from, read just before it, so the run's deadline
     # is the timer's or earlier. On asyncio's own loops loop.time() IS time.monotonic(), the clock the
-    # worker reads. On uvloop (CPython outside Windows) it is libuv's loop time, in milliseconds and
-    # updated by the loop rather than read fresh, so it can read behind time.monotonic(), and the
-    # timer is set from it; time.monotonic() + timeout there could be later than the timer. That the
-    # two share a base on uvloop, and libuv's sub-millisecond timer rounding, are read from the
-    # libraries' design, not measured: no uvloop runs on the Windows machine this was built on.
+    # worker reads. On uvloop it is libuv's loop time, in milliseconds and updated by the loop rather
+    # than read fresh, so it can read behind time.monotonic(), and the timer is set from it;
+    # time.monotonic() + timeout there could be later than the timer. That the two share a base on
+    # uvloop, and libuv's sub-millisecond timer rounding, are read from the libraries' design, not
+    # measured: uvloop was not installed on the machine this was built on.
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     run = _StrictValidateRun(deadline)
     try:
