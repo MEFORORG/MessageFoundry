@@ -468,7 +468,8 @@ def test_the_advisory_and_fail_fast_premises_hold_in_ci_yml() -> None:
     """``_ADVISORY_JOBS`` and the "every matrix is fail-fast: false" premise are ci.yml facts.
 
     If a job gains job-level ``continue-on-error``, or a matrix turns fail-fast on, the census
-    would blame an advisory job or read a sibling stopped by fail-fast as a hang. This goes red
+    would blame an advisory job, or blame a sibling that fail-fast stopped because another leg
+    failed. This goes red
     first. Any value other than absent or ``false`` counts as advisory, an expression included:
     ``continue-on-error: ${{ matrix.experimental }}`` makes some legs unable to fail the run.
     """
@@ -568,7 +569,23 @@ def test_a_malformed_runs_or_jobs_reply_is_a_failed_query(reply: object) -> None
 
 def test_a_malformed_runs_reply_exits_two(capsys: pytest.CaptureFixture[str]) -> None:
     assert mod.main(["--since", "1d"], source=FakeGh({"repos/o/r/actions/": {}})) == 2
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "a query failed" in captured.err and "malformed workflow_runs reply" in captured.err
+
+
+def test_a_malformed_later_page_or_item_is_a_failed_query() -> None:
+    class Later(FakeGh):
+        def _call(self, path: str, *, raw: bool = False) -> object:
+            if path.endswith("page=1"):
+                return {"total_count": 150, "jobs": [{"id": n} for n in range(100)]}
+            return {"total_count": 150}
+
+    with pytest.raises(RuntimeError, match="page=2"):
+        Later({}).jobs(1)
+    bad_item = FakeGh({"repos/o/r/actions/": {"total_count": 2, "jobs": [{"id": 1}, "x"]}})
+    with pytest.raises(RuntimeError, match="an item is not an object"):
+        bad_item.jobs(1)
 
 
 def test_a_valid_empty_reply_is_an_empty_page() -> None:

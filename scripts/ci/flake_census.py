@@ -76,12 +76,13 @@ KNOWN LIMITS. At least these can still misread:
   * Inside the summary block, a line of a multi-line failure message that starts with ``=`` ends
     the block, so later failures in it are missed; and a message line shaped like a summary entry
     (``FAILED <file>.py::...``) adds a false one.
-  * The steps that run pytest with ``-rs`` (ci.yml's SQL Server and Postgres store suites, at
-    least) print a summary of skips only, with no ``FAILED`` or ``ERROR`` entries, so their failures
-    give no test ids and read as ``[no test id]`` rows.
-  * Those store-suite steps are named ``Run the ... suite`` and similar, not ``... (pytest)``, so the
-    drift WARNING and the summary-less NOTE, which judge only a step whose name ends in ``(pytest)``,
-    never count them.
+  * The steps that run pytest with ``-rs`` (in ci.yml at least the docs-only doc guards, the SQL
+    Server store-principal privilege preflight and the two SQL Server certificate pin tests) print
+    a summary of skips only, with no ``FAILED`` or ``ERROR`` entries, so their failures give no
+    test ids and read as ``[no test id]`` rows.
+  * Steps that run pytest under another name, such as the SQL Server and Postgres store suites
+    (``Run the ... suite``), do not end in ``(pytest)``, so the drift WARNING and the summary-less
+    NOTE, which judge only a step whose name ends that way, never count them.
 
 THE RATE is the red-run rate, ``failed / (succeeded + failed)``, over the window's completed runs on
 all three events, real regressions included. It is NOT a flake rate; the rows are what separate
@@ -528,9 +529,9 @@ def fallback_quarantine_ids(text: str) -> frozenset[str]:
     """The node ids in the quarantine file's text: each non-blank, non-comment line's first word.
 
     A second, LOOSER reader of tests/timing_quarantine.txt, used only where pytest is absent and
-    only for this report. It does not check the format strictly (no reason, ``#<row>``, duplicate,
-    BOM or NUL checks, as ``tests/_timing_quarantine.entries_from`` makes), and it has no effect on
-    which tests CI runs.
+    only for this report. It does not check the format strictly: it skips at least the node-id
+    shape, reason, ``#<row>``, duplicate, BOM and NUL checks that
+    ``tests/_timing_quarantine.entries_from`` makes. It has no effect on which tests CI runs.
     """
     return frozenset(
         line.split()[0]
@@ -548,19 +549,23 @@ class Source(Protocol):
     def changed_files(self, run: Mapping[str, object]) -> frozenset[str] | None: ...
 
 
-def _page(payload: object, key: str) -> tuple[list[dict[str, object]], int]:
-    """One page of a list reply: its ``key`` list and its whole-number ``total_count``.
+def _page(payload: object, key: str, path: str) -> tuple[list[dict[str, object]], int]:
+    """One page of a list reply from ``path``: its ``key`` list and its whole-number total_count.
 
-    A reply that is not an object, or lacks either, RAISES rather than reading as an empty page:
-    "no runs" from a malformed reply would print a complete window and exit 0. A valid empty list
-    is an empty page.
+    A reply that is not an object, lacks either, or holds an item that is not an object RAISES
+    rather than reading as a short or empty page: "no runs", or a dropped job, from a malformed
+    reply would print a complete window and exit 0. A valid empty list is an empty page.
     """
     if not isinstance(payload, dict):
-        raise RuntimeError(f"malformed {key} reply: not an object")
+        raise RuntimeError(f"malformed {key} reply from {path}: not an object")
     batch, total = payload.get(key), payload.get("total_count")
     if not isinstance(batch, list) or not isinstance(total, int) or isinstance(total, bool):
-        raise RuntimeError(f"malformed {key} reply: no {key} list or whole-number total_count")
-    return [item for item in batch if isinstance(item, dict)], total
+        raise RuntimeError(
+            f"malformed {key} reply from {path}: no {key} list or whole-number total_count"
+        )
+    if not all(isinstance(item, dict) for item in batch):
+        raise RuntimeError(f"malformed {key} reply from {path}: an item is not an object")
+    return list(batch), total
 
 
 class Gh:
@@ -594,11 +599,11 @@ class Gh:
         total = 0
         branch = f"&branch={PUSH_BRANCH}" if event == "push" else ""
         for page in range(1, API_RESULT_CAP // PAGE + 1):
-            payload = self._call(
+            path = (
                 f"repos/{self.slug}/actions/workflows/{WORKFLOW}/runs?event={event}{branch}"
                 f"&created=%3E%3D{since}&per_page={PAGE}&page={page}"
             )
-            runs, count = _page(payload, "workflow_runs")
+            runs, count = _page(self._call(path), "workflow_runs", path)
             if page == 1:
                 # The first page's count: a run created while later pages are read raises the
                 # count, but it sits on page one, already read, so a later count would read as
@@ -616,10 +621,8 @@ class Gh:
     def jobs(self, run_id: int) -> list[dict[str, object]]:
         found: list[dict[str, object]] = []
         for page in range(1, API_RESULT_CAP // PAGE + 1):
-            payload = self._call(
-                f"repos/{self.slug}/actions/runs/{run_id}/jobs?per_page={PAGE}&page={page}"
-            )
-            jobs, total = _page(payload, "jobs")
+            path = f"repos/{self.slug}/actions/runs/{run_id}/jobs?per_page={PAGE}&page={page}"
+            jobs, total = _page(self._call(path), "jobs", path)
             found += jobs
             if len(jobs) < PAGE or len(found) >= total:
                 break
