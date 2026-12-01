@@ -216,8 +216,8 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     ASVS 11.6.2's first clause is about — but it is **wider than the approved list**. Measured against
     the real ``build_api_ssl_context``, at both ``tls_min_version`` 1.2 and 1.3, it also accepts
     ``ffdhe2048``, ``ffdhe3072`` and ``secp521r1``, so the residual is at least *wider than policy*.
-    Whether it refuses ``secp224r1`` or ``sect571r1`` is **unmeasured**, so do not cite it as
-    refusing them; `docs/PHI.md` §4 says why that method cannot reach the server for those two.
+    No test in this repository shows whether the built context refuses ``secp224r1`` or
+    ``sect571r1``, so do not say that it does; `docs/PHI.md` §4 explains the limits of the checks.
     Until this returns non-``None``, do not describe
     the engine's key-exchange groups as "pinned" anywhere — they are **inherited**.
 

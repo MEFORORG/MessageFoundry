@@ -1695,14 +1695,15 @@ only the second of them actually takes effect on today's interpreters:
   OpenSSL's default group list. That default *is* forward-secret — the property the TLS 1.2+ floor
   above exists to guarantee — but it is **wider than the approved list**: measured against the real API
   context, it also accepts `ffdhe2048`, `ffdhe3072` and `secp521r1`, so the gap is at least *wider
-  than policy*. That method does **not** test `secp224r1` or `sect571r1` against the server.
+  than policy*. That method pins a client to one group at a time with ``set_ecdh_curve``. If that
+  client can use TLS 1.3, it does **not** test `secp224r1` or `sect571r1` against the server.
   Re-measured 2026-11-30 on 3.14.7 / OpenSSL 3.5.7, a client that allows TLS 1.3 and is pinned to
-  either curve cannot offer it: it fails locally with `NO_SUITABLE_GROUPS` before any ClientHello
-  reaches the server. A client capped at TLS 1.2 does send them, so a TLS 1.2 peer can offer them.
-  Whether the built context refuses them for its group policy is unmeasured: with an EC P-256
-  server certificate, a TLS-1.2-capped client is refused for `secp384r1` too, an approved group, so
-  that refusal does not isolate the group policy. `harden_kex_groups` now **returns the
-  list it actually pinned** — `None` today — and `tests/test_tls_policy.py` asserts that `None`
+  either curve cannot offer it: it fails locally with `NO_SUITABLE_GROUPS` before it sends a
+  ClientHello. A client capped at TLS 1.2 does send them, so a TLS 1.2 peer can offer them.
+  No test in this repository shows whether the built context's group policy refuses either curve.
+  A TLS-1.2-capped client with an EC P-256 server certificate cannot settle it: that client is
+  refused for `secp384r1` too, an approved group, so the refusal does not isolate the group policy.
+  `harden_kex_groups` now **returns the list it actually pinned** — `None` today — and `tests/test_tls_policy.py` asserts that `None`
   unconditionally, so the first interpreter with the API turns the test red instead of letting the
   claim drift back.
 - **`tls_ciphers` is validated, not trusted.** An operator `[api].tls_ciphers` string is rejected at
