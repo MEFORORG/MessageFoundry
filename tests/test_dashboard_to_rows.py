@@ -515,22 +515,27 @@ def test_batch_note_names_the_ledger_it_counts_against() -> None:
 
 
 def test_batch_facts_label_rows_by_what_they_count() -> None:
-    # Reason before this fix: "Rows in batches" counted only rows with a known status, and the
-    # rows listed under live batches had no line.
+    # Reason before this change to the PR: "Rows in batches" counted only rows with a known
+    # status, and the rows listed under live batches had no line; then "Rows listed" did not say
+    # it counts only rows under live batches.
     detail = {"rows_closed": 3, "rows_total": 4, "rows_listed": 6}
     data = {"metrics": [{"id": "batch_progress", "value": 75.0, "detail": detail}]}
     rows = _rows(data)
-    assert rows["batch_progress.rows_closed"]["label"] == "Known rows closed"
-    assert rows["batch_progress.rows_total"]["label"] == "Rows with a known status"
+    assert rows["batch_progress.rows_closed"]["label"] == "Known live-batch rows closed"
+    assert rows["batch_progress.rows_total"]["label"] == "Live-batch rows with a known status"
     assert (
         rows["batch_progress.rows_listed"]["label"],
         rows["batch_progress.rows_listed"]["value"],
     ) == (
-        "Rows listed",
+        "Rows listed in live batches",
         6,
     )
     note = rows["batch_progress"]["note"]
-    assert "covers only readable rows under live batches with a known status" in note
+    assert note == (
+        "Ledger rows closed across the runbook's batches: the rows its Rows tab lists under live "
+        "batches, closed as the vault ledger at origin/main reads them. The percentage covers "
+        "only readable rows under live batches with a known status."
+    )
 
 
 def test_series_rows_carry_the_ledger_history() -> None:

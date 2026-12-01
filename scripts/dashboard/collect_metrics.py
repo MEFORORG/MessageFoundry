@@ -63,7 +63,7 @@ The final window week ends at ``--through``, for the ledger counts as for the Gi
 EXIT STATUS. 0 when the script found no metric error, no ``partial_error`` and no cleanup failure;
 it does not prove that every figure is right. 3 when the snapshot WAS written but something was
 missing, unreadable, inconsistent or in doubt, so a metric carries an error or a detail carries a
-``partial_error`` and a figure may be missing or incomplete, or when the work directory, or a stale
+``partial_error`` and a figure may be missing, incomplete or wrong, or when the work directory, or a stale
 one from a killed run, could not be removed. So exit 3 does not always mean an outage. 1 when
 nothing was written (a refused ``--out`` or work directory, ``--weeks`` outside 2 to 104, or a
 ``--through`` in the future); 2 is argparse's own usage error, a malformed date among them, and
@@ -199,7 +199,7 @@ OPEN_STATUSES = ("open", "partial", "in progress")
 
 #: The census activity columns that take a row off the open ledger.
 CLOSED_COLUMNS = ("closed", "declined", "superseded")
-#: What "closed" means wherever a metric's detail says so.
+#: What "closed" means for metrics that use this text. The batch tile uses ROW_CLOSED_MEANS instead.
 CLOSED_MEANS = "rows whose newest closed banner is shipped, declined or superseded"
 #: The same for a row the batch tile reads through ``_vault_census.row_status``, which names a
 #: closed status only for a row the vault checker does not read as open.
@@ -213,8 +213,9 @@ RUNBOOK_NAME = "MEFOR-backlog-runbook.xlsx"
 RUNBOOK_SHEET = "Batch queue"
 #: The tab that lists each batch's ledger rows, one per line, under its Batch and Row headers.
 RUNBOOK_ROWS_SHEET = "Rows"
-#: A retired batch number: it is no batch to report, and a row listed only under such batches is
-#: not counted. The tile expects no uncounted open row under it, and warns about any it can read.
+#: A retired batch number. A row under no live batch is not counted. If its number can be read and
+#: it is not read as closed, the tile includes it in a warning. The warning shows up to ten row
+#: numbers.
 RUNBOOK_EMPTY = "EMPTY"
 #: A State that starts with the whole word EMPTY, in any case, so "EMPTY (moved to 12)" is retired
 #: and "EMPTYING" is not. The runbook hooks name no EMPTY state, so this is the tile's own rule.
@@ -1552,9 +1553,9 @@ def runbook_batches(queue: Sequence[Sequence[str]], rows: Sequence[Sequence[str]
 
 def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
     """Batches by state, and their ledger rows, each counted once and closed as ``ledger`` reads
-    it. A retired EMPTY batch is left out, and so is a row listed only under EMPTY batches; such a
-    row that ``ledger`` does not read as closed, a row with no status included, is named in
-    ``empty_only``. A row two batches share counts under each one's state, and once in the
+    it. Retired EMPTY batches are left out, and rows under no live batch are not counted. A row of
+    those that ``ledger`` does not read as closed, including one with no status, is in
+    ``no_live_batch``. A row two batches share counts under each one's state, and once in the
     totals."""
     live = {b: s for b, s in book.states.items() if not _is_empty(s)}
     listed_by_state: dict[str, set[int]] = {}
@@ -1563,12 +1564,8 @@ def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
     listed = set().union(*listed_by_state.values())
     known = listed & ledger.keys()
     closed = {n for n in known if ledger[n] in CLOSED_COLUMNS}
-    retired: set[int] = set()
-    elsewhere: set[int] = set()
-    for b, ns in book.members.items():
-        # A batch off the queue is not EMPTY, so a row under one is not listed only under EMPTY.
-        (retired if _is_empty(book.states.get(b, "")) else elsewhere).update(ns)
-    empty_only = {n for n in retired - elsewhere if ledger.get(n) not in CLOSED_COLUMNS}
+    every_row: set[int] = set().union(*book.members.values())
+    no_live_batch = {n for n in every_row - listed if ledger.get(n) not in CLOSED_COLUMNS}
     return {
         "batches": dict(Counter(live.values())),
         "rows": {s: len(ns & known) for s, ns in listed_by_state.items()},
@@ -1577,7 +1574,7 @@ def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
         "known": len(known),
         "closed": len(closed),
         "not_in_ledger": sorted(listed - known),
-        "empty_only": sorted(empty_only),
+        "no_live_batch": sorted(no_live_batch),
         "off_queue": [
             _brief(b)
             for b in sorted((b for b in book.members if b not in book.states), key=_batch_order)
@@ -1595,7 +1592,8 @@ def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
 
 
 def _uncounted(got: Mapping[str, Any]) -> list[str]:
-    """The Rows tab lines and rows the tile could not count, one warning each, empty when none."""
+    """Warnings about unreadable Rows tab entries, off-queue batch values, and rows under no live
+    batch that are not read as closed. An empty list does not show that every row was counted."""
     return [
         f"{len(items)} {what}: {_some(items)}"
         for items, what in (
@@ -1606,9 +1604,9 @@ def _uncounted(got: Mapping[str, Any]) -> list[str]:
                 f"{RUNBOOK_SHEET!r} tab; a value may name more than one batch",
             ),
             (
-                got["empty_only"],
-                "rows are listed only under EMPTY batches and are not read as closed, so they "
-                "are not counted",
+                got["no_live_batch"],
+                "rows are not read as closed and are under no live batch; rows under no live "
+                "batch are never counted",
             ),
         )
         if items
@@ -1652,8 +1650,9 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
     if not ledger:
         raise CollectError(
             f"the vault census reported no row statuses at vault {v.sha}, so no batch row can be "
-            "read as closed; either _vault_census.py printed no row_status, or the vault "
-            "checker's items carry no whole-number num"
+            "read as closed; causes include _vault_census.py printing no row_status, the vault "
+            "checker's items carrying no whole-number num, or every number having no status or "
+            "conflicting statuses"
         )
     unknown = sorted(set(ledger.values()) - {*OPEN_STATUSES, *CLOSED_COLUMNS})
     if unknown:
@@ -1666,12 +1665,14 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
     left_out = "".join(f"; {w}" for w in uncounted)
     if not got["listed"]:
         raise CollectError(
-            f"no readable ledger row is under a live batch on the {RUNBOOK_SHEET!r} tab{left_out}"
+            f"no readable row on the {RUNBOOK_ROWS_SHEET!r} tab is under a live batch on the "
+            f"{RUNBOOK_SHEET!r} tab{left_out}"
         )
     if not got["known"]:
         raise CollectError(
-            f"none of the {got['listed']} distinct readable rows under live batches has a usable "
-            f"status in the vault census at {v.sha} ({_NO_STATUS_CAUSES}){left_out}"
+            f"none of the {got['listed']} distinct readable rows on the {RUNBOOK_ROWS_SHEET!r} "
+            f"tab under live batches has a usable status in the vault census at {v.sha} "
+            f"({_NO_STATUS_CAUSES}){left_out}"
         )
     m.value = floor_pct(got["closed"], got["known"])
     # Progress, not a health bar: no threshold says what share of the runbook should be closed.
@@ -1685,8 +1686,9 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
         "rows_total": got["known"],
         "rows_listed": got["listed"],
         "rows_total_is": "rows the Rows tab lists under live batches that have a status in the "
-        "vault census; rows_listed counts them all. A row two batches share counts once here "
-        "and under each one's state in rows_by_state, so that breakdown can sum higher",
+        "vault census; rows_listed counts all distinct readable rows under live batches, with or "
+        "without a status. A row two batches share counts once here and under each one's state "
+        "in rows_by_state, so that breakdown can sum higher",
         "closed_means": ROW_CLOSED_MEANS,
         "runbook_saved": saved.isoformat(timespec="seconds"),
         "vault_origin_main": v.sha,
