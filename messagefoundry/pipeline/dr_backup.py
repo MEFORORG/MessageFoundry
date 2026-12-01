@@ -1469,16 +1469,16 @@ class BackupRunner:
         # count is the regular files it added.
         regular_names: set[str] = set()
         # Resolved once: every file is opened down from it, never through a link below it. A
-        # share that cannot resolve leaves the path as given, which on Windows fails the final-path
-        # compare, so its files are passed over rather than the store backup lost.
+        # share that cannot resolve leaves the path as given, so on Windows its files' final
+        # paths, where they can be read, do not match it and the files are passed over.
         try:
             root_real = base.resolve()
         except OSError:
             root_real = base.absolute()
-        # One entry per file added although Windows could not report its final path, so the check
-        # that it was reached through no link did not run (vault BACKLOG #6573).
-        unverified: list[OSError] = []
+        # The files added although Windows could not report their final paths, so the check that
+        # each was reached through no link did not run (vault BACKLOG #6573), and the codes seen.
         unverified_names: list[str] = []
+        unverified_codes: set[str] = set()
         # Sorted whole, as the earlier `sorted(rglob)` was, so the member order is unchanged.
         for path in sorted(found):
             rel = path.relative_to(base)
@@ -1486,22 +1486,18 @@ class BackupRunner:
                 continue
             if tar.name is not None and os.path.abspath(path) == tar.name:
                 continue  # the archive being written, which tar.add skipped too
-            unverified_before = len(unverified)
-            opened = _open_config_file(path, base, root_real, unverified)
-            if opened == "gone":
-                # Gone since the listing, such as an editor's save probe: no longer config.
+            opened = _open_config_file(path, base, root_real)
+            if isinstance(opened, str):
+                # "gone" is gone since the listing, such as an editor's save probe: no longer
+                # config.
+                if opened == "passed-over":
+                    passed_over.add(rel.as_posix())
                 continue
-            if opened == "passed-over":
-                passed_over.add(rel.as_posix())
-                continue
-            if len(unverified) > unverified_before:
+            fd, unread = opened
+            if unread is not None:
                 unverified_names.append(rel.as_posix())
-            try:
-                handle = os.fdopen(opened, "rb")
-            except BaseException:
-                os.close(opened)
-                raise
-            with handle:
+                unverified_codes.add(_error_code(unread))
+            with _reader_over(fd) as handle:
                 # The member is described and filled from the handle opened above, never by name
                 # again, so a name swapped for a link after that open adds nothing behind it.
                 info = tar.gettarinfo(arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", fileobj=handle)
@@ -1519,13 +1515,13 @@ class BackupRunner:
         if unverified_names:
             log.warning(
                 "DR backup: the config bundle of %s added %d file(s) whose final path Windows "
-                "could not report (first: %s), so the check that each was reached through no link "
-                "did not run for them. The config dir and each folder below it were held as "
+                "could not report (%s), so the check that each was reached through no link did "
+                "not run for them. The config dir and each folder below it were held as "
                 "themselves, but a folder above the config dir swapped for a link after the backup "
                 "resolved the dir is not detected. First %d by name: %s",
                 base,
                 len(unverified_names),
-                safe_exc(unverified[0]),
+                ", ".join(sorted(unverified_codes)),
                 min(len(unverified_names), _MAX_SKIPPED_RECORDED),
                 scrub_log_argument(", ".join(unverified_names[:_MAX_SKIPPED_RECORDED])),
             )
@@ -3758,19 +3754,19 @@ def _stat_names_another_path(st: os.stat_result) -> bool:
 
 
 def _open_config_file(
-    path: Path, base: Path, root_real: Path, unverified: list[OSError]
-) -> int | Literal["gone", "passed-over"]:
+    path: Path, base: Path, root_real: Path
+) -> tuple[int, OSError | None] | Literal["gone", "passed-over"]:
     """Open the config file ``path``, listed under ``base``, to read, through no link below
-    ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller closes.
-    ``root_real`` is ``base`` resolved. ``"gone"`` means the file is gone since it was listed, and
-    ``"passed-over"`` that the walk passes it over.
+    ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller closes, with the
+    error of a final-path query that failed, else None. ``root_real`` is ``base`` resolved.
+    ``"gone"`` means the file is gone since it was listed, and ``"passed-over"`` that the walk
+    passes it over.
 
     The open is the file connector's confined open
-    (:func:`~messagefoundry.transports.file._open_confined`), opted in through ``unverified`` to
-    return a handle whose final path Windows cannot report, with that query's error appended to
-    ``unverified``. Which outcome each fault gets, and what a link swapped in still reaches, is
-    stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``. A failure raised names
-    the file relative to ``base``, which is operator configuration."""
+    (:func:`~messagefoundry.transports.file._open_confined`), opted in to return a handle whose
+    final path Windows cannot report. Which outcome each fault gets, and what a link swapped in
+    still reaches, is stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``. A
+    failure raised names the file relative to ``base``, which is operator configuration."""
     try:
         st = path.lstat()
     except FileNotFoundError:
@@ -3779,6 +3775,7 @@ def _open_config_file(
         return "passed-over"
     if not stat.S_ISREG(st.st_mode) or _stat_names_another_path(st):
         return "passed-over"
+    unverified: list[OSError] = []
     try:
         fd, _st = _open_confined(path, base, root_real, unverified=unverified)
     except (_Unconfined, _Replaced):
@@ -3802,7 +3799,31 @@ def _open_config_file(
         if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
             return "passed-over"  # the volume does not do what a step of the open asked
         raise _config_file_error(path, base, exc) from exc
-    return fd
+    return fd, unverified[0] if unverified else None
+
+
+def _error_code(exc: OSError) -> str:
+    """``exc``'s Windows code, else its errno, else its class name, for a log line."""
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(winerror, int):
+        return f"WinError {winerror}"
+    return f"errno {exc.errno}" if exc.errno is not None else shown_class_name(exc)
+
+
+def _reader_over(fd: int) -> io.BufferedReader:
+    """A buffered reader that owns ``fd`` and closes it. ``fd`` is closed here if the reader
+    cannot be built, and never twice: ``FileIO`` does not close a descriptor it was handed when
+    it fails, and once it is built the reader is closed through it."""
+    try:
+        raw = io.FileIO(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        return io.BufferedReader(raw)
+    except BaseException:
+        raw.close()
+        raise
 
 
 def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:

@@ -1650,6 +1650,37 @@ def test_the_error_that_fails_the_backup_for_a_config_file_keeps_its_codes(tmp_p
     assert plain.errno == 5 and getattr(plain, "winerror", None) in (None, 0)
 
 
+@pytest.mark.parametrize("fails", ["FileIO", "BufferedReader"])
+def test_the_reader_over_a_config_descriptor_closes_it_once_when_it_cannot_be_built(
+    tmp_path, monkeypatch, fails
+) -> None:
+    """The reader the config walk builds over a descriptor closes that descriptor when either
+    layer cannot be built, and closes it once: the descriptor is closed afterwards, and the
+    failure raised is the build's own, not a second close's EBADF (vault BACKLOG #6573). The
+    control is the same build left alone, which reads the file and leaves it open until closed."""
+    from messagefoundry.pipeline import dr_backup
+
+    target = tmp_path / "a.toml"
+    target.write_bytes(b"own")
+    fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    with dr_backup._reader_over(fd) as handle:  # the control
+        assert handle.read() == b"own"
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+    fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise MemoryError("refused by the test")
+
+    monkeypatch.setattr(io, fails, refuse)
+    with pytest.raises(MemoryError, match="refused by the test"):
+        dr_backup._reader_over(fd)
+    monkeypatch.undo()
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
 def _fail_the_final_path_of(
     monkeypatch: pytest.MonkeyPatch, winerror: int, *checked: Path
 ) -> list[str]:
@@ -1672,15 +1703,15 @@ def _fail_the_final_path_of(
     return failed
 
 
-def _record_handles(monkeypatch: pytest.MonkeyPatch, checked: Path) -> list[io.IOBase]:
-    """Record the file object the walk wraps around each descriptor the confined open returns
-    for ``checked``, so a test can show each was closed."""
+def _record_handles(monkeypatch: pytest.MonkeyPatch, checked: Path) -> list[io.BufferedReader]:
+    """Record the reader the walk builds over each descriptor the confined open returns for
+    ``checked``, so a test can show each was closed."""
     import messagefoundry.pipeline.dr_backup as dr_backup
     from messagefoundry.transports.file import _open_confined as real_open
 
-    real_fdopen = os.fdopen
+    real_reader = dr_backup._reader_over
     fds: list[int] = []
-    handles: list[io.IOBase] = []
+    handles: list[io.BufferedReader] = []
 
     def open_confined(
         path: Path, base: Path, root_real: Path, **kwargs: object
@@ -1690,14 +1721,14 @@ def _record_handles(monkeypatch: pytest.MonkeyPatch, checked: Path) -> list[io.I
             fds.append(fd)
         return fd, st
 
-    def fdopen(fd: int, *args: object, **kwargs: object) -> io.IOBase:
-        handle = real_fdopen(fd, *args, **kwargs)  # type: ignore[call-overload]
+    def reader_over(fd: int) -> io.BufferedReader:
+        handle = real_reader(fd)
         if fd in fds:
             handles.append(handle)
         return handle
 
     monkeypatch.setattr(dr_backup, "_open_confined", open_confined)
-    monkeypatch.setattr(os, "fdopen", fdopen)
+    monkeypatch.setattr(dr_backup, "_reader_over", reader_over)
     return handles
 
 
@@ -1735,6 +1766,7 @@ async def test_a_config_file_whose_final_path_cannot_be_read_is_added_from_its_h
     assert len(warned) == 1, warned
     assert "added 2 file(s)" in warned[0] and "other.toml, swapped.toml" in warned[0]
     assert "above the config dir" in warned[0]
+    assert f"WinError {winerror}" in warned[0]
     assert len(handles) == 1 and handles[0].closed
 
 
