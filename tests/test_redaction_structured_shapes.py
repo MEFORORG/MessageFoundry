@@ -454,14 +454,15 @@ def _ordinary_windows() -> None:
 
 #: The token pattern of the reference workload below: a word, or one punctuation character.
 _REFERENCE_TOKEN = re.compile(r"[^\s\"'\[\](){}<>,=:]+|\S")
-#: Ordinary windows per call of the reference arm, about 90 ms, for the same reason.
-_REFERENCE_PER_CALL = 24
+#: Ordinary windows per call of the reference arm, about 150 ms, for the same reason.
+_REFERENCE_PER_CALL = 40
 
 
 def _reference_work() -> None:
-    """A fixed workload that never calls the redactor: a regex token scan of the ordinary window and a
-    Python step per token, the mix the structured passes run. It is the yardstick the ratio to the
-    redactor's own ordinary path cannot be, because a slowdown the redactor shares does not move it."""
+    """A fixed workload that never calls the redactor: a regex scan of the ordinary window's words
+    and a Python step per word. It is the yardstick the ratio to the redactor's own ordinary path
+    cannot be, because a slowdown the redactor shares does not move it. Its mix of C and Python work
+    is not the structured passes' mix, which is one reason a hosted runner may read it differently."""
     for _ in range(_REFERENCE_PER_CALL):
         out = []
         for token in _REFERENCE_TOKEN.finditer(_ORDINARY_WINDOW):
@@ -494,8 +495,9 @@ _REFERENCE_HIGHEST = {
     "xml-malformed-end-tags": 13.76,
     "xml-stray-end-tags": 7.00,
 }
+assert _REFERENCE_HIGHEST.keys() == _HOSTILE.keys(), "every hostile shape needs a calibration row"
 _REFERENCE_CEILINGS = {
-    name: round(highest * _REFERENCE_MARGIN, 1) for name, highest in _REFERENCE_HIGHEST.items()
+    name: highest * _REFERENCE_MARGIN for name, highest in _REFERENCE_HIGHEST.items()
 }
 #: Readings taken of each window; the median is judged.
 _WINDOW_READINGS = 3
@@ -555,7 +557,7 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
     to_ordinary = statistics.median(h / o for h, o, _ in readings)
     hostile = statistics.median(h for h, _, _ in readings)
     assert to_reference < _REFERENCE_CEILINGS[name], (
-        f"{name}: {to_reference:.1f}x the reference, over {_REFERENCE_CEILINGS[name]} ({shown} CPU s)"
+        f"{name}: {to_reference:.1f}x the reference, over {_REFERENCE_CEILINGS[name]:.2f} ({shown} CPU s)"
     )
     assert to_ordinary < _WINDOW_RATIO_CEILING, (
         f"{name}: {to_ordinary:.1f}x an ordinary window ({shown} CPU s)"

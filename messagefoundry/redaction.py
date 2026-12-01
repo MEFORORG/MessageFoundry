@@ -738,15 +738,15 @@ _USERINFO_SPAN = len(_USERINFO_OPENER) + _USERINFO_TAIL_MAX + 1
 #: frame cap.
 #:
 #: **Those figures predate the structured passes of BACKLOG #1711, which walk tokens in Python and
-#: cost more.** Measured 2026-11-30 on one Windows box (BACKLOG #4899): a 64 KiB window of the worst
-#: shape in ``tests/test_redaction_structured_shapes.py``, ``json-deep``, costs 0.1 s to 0.2 s of CPU
-#: time, and a window of ordinary log text 5 ms to 10 ms. Hosted CI runners read ``json-deep`` at
-#: 0.51 s to 0.59 s of wall time. That file pins a linear-growth ratio, and per window three cost
-#: bounds. A line carrying no structured shape pays a few microseconds for their prefilters.
+#: cost more.** When they landed, a realistic 64 KiB FHIR Bundle measured about 30 ms and the HL7
+#: passes alone about 5 ms; neither was measured again since. The worst shape's current cost is
+#: recorded beside its bounds in ``tests/test_redaction_structured_shapes.py`` (BACKLOG #4899): about
+#: 0.1 s to 0.22 s of CPU time on the author's box, and 0.51 s to 0.59 s of wall time on hosted
+#: runners. A line carrying no structured shape pays a few microseconds for their prefilters.
 #:
-#: **BACKLOG #2079 added a second stage (:func:`redact`), included in the 2026-11-30 figures, which
-#: roughly doubled the cost of text that carries one of its triggers** (:func:`_needs_widened_stage`: an ``mrn``, a ``0010``, a ``name`` or
-#: ``address``, a DICOM keyword word). A review measured 1.45x to 1.87x before the trigger screen; text
+#: **BACKLOG #2079 added a second stage (:func:`redact`), included in those current figures, which
+#: roughly doubled the cost of text that carries one of its triggers** (:func:`_needs_widened_stage`:
+#: an ``mrn``, a ``0010``, a ``name`` or ``address``, a DICOM keyword word). A review measured 1.45x to 1.87x before the trigger screen; text
 #: without a trigger pays the screen and nothing more.
 #:
 #: The number bounds the SCAN, not the answer: :func:`safe_text` still cuts its result to
