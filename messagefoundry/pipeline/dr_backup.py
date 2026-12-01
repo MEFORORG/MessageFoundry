@@ -117,6 +117,7 @@ from messagefoundry.transports.file import (
     _fd_for,
     _file_id,
     _handle_final_path,
+    _open_confined,
     _os_handle,
     _Replaced,
     _Unconfined,
@@ -1425,14 +1426,12 @@ class BackupRunner:
         directory link the walk lists as a directory is named in one WARNING, since the loader and
         the config digest may read through it.
 
-        Not covered, at least: the walk reads each entry, then lists or opens it by name, so a path
-        swapped for a link in between is followed. The swaps that reach it include at least these.
-        A directory swapped for a junction in that gap is descended, as :func:`_walk_unfollowed`
-        says, and the files behind it are bundled. A parent folder swapped for a junction after the
-        walk had already decided to descend into the folder lets ``tar.add`` open each name listed
-        under the folder through the junction. A swapped file adds one member, since ``tar.add`` is
-        not recursive. This walk does not close that race, and this docstring does not bound who
-        can win it; closing it is separate work.
+        Each file is added from a handle :func:`_open_config_file` opened through no link below
+        ``base`` (vault BACKLOG #6573), and its member is described and filled from that handle,
+        never by its name again, so a folder or a file swapped for a link after the walk checked it
+        adds nothing from behind the link to the archive. What a swap still reaches, and when a
+        file the walk accepted fails the backup, is stated once, in the ``include_config`` row of
+        ``docs/CONFIGURATION.md``.
 
         A config editor's lock file and candidate directories are skipped (vault BACKLOG #2782): a
         candidate lives only for one validation, so one listed here may be gone by the add, and a
@@ -1470,35 +1469,42 @@ class BackupRunner:
         # The names this walk added as regular members, which a second hard link may name; their
         # count is the regular files it added.
         regular_names: set[str] = set()
+        # Resolved once: every file is opened down from it, never through a link below it. A
+        # share that cannot resolve leaves the path as given, which on Windows fails the final-path
+        # compare, so its files are passed over rather than the store backup lost.
+        try:
+            root_real = base.resolve()
+        except OSError:
+            root_real = base.absolute()
         # Sorted whole, as the earlier `sorted(rglob)` was, so the member order is unchanged.
         for path in sorted(found):
             rel = path.relative_to(base)
             if _is_config_edit_artifact(rel):
                 continue
-            try:
-                st = path.lstat()
-                regular = stat.S_ISREG(st.st_mode) and not _stat_names_another_path(st)
-            except FileNotFoundError:
+            if tar.name is not None and os.path.abspath(path) == tar.name:
+                continue  # the archive being written, which tar.add skipped too
+            opened = _open_config_file(path, base, root_real)
+            if opened == "gone":
                 # Gone since the listing, such as an editor's save probe: no longer config.
                 continue
-            except OSError:
-                regular = False
-            if not regular:
+            if opened == "passed-over":
                 passed_over.add(rel.as_posix())
                 continue
-            before = len(tar.getmembers())
-            tar.add(path, arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", recursive=False)
-            # Counted from the member tar wrote, so a path swapped for a link or a folder after the
-            # check above does not count as a file, nor one tar skipped, such as a socket.
-            members = tar.getmembers()
-            last = members[-1] if len(members) > before else None
-            # A second name of a file this walk already added is carried too, so it is not passed
-            # over: tar stores it as a link member naming that one, and a restore writes it as a
-            # copy of that file's bytes (`_extract_config_members`) (vault BACKLOG #5233).
-            if last is not None and last.isreg():
-                regular_names.add(last.name)
-            elif not (last is not None and last.islnk() and last.linkname in regular_names):
-                passed_over.add(rel.as_posix())
+            with os.fdopen(opened, "rb") as handle:
+                # The member is described and filled from the handle opened above, never by name
+                # again, so a name swapped for a link after that open adds nothing behind it.
+                info = tar.gettarinfo(arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", fileobj=handle)
+                # A second name of a file this walk already added is carried too, so it is not
+                # passed over: tar stores it as a link member naming that one, and a restore
+                # writes it as a copy of that file's bytes (`_extract_config_members`) (vault
+                # BACKLOG #5233).
+                if info.isreg():
+                    tar.addfile(info, handle)
+                    regular_names.add(info.name)
+                elif info.islnk() and info.linkname in regular_names:
+                    tar.addfile(info)
+                else:
+                    passed_over.add(rel.as_posix())
         if passed_over:
             from messagefoundry.config.fingerprint import describe_left_out
 
@@ -3727,11 +3733,64 @@ def _stat_names_another_path(st: os.stat_result) -> bool:
     )
 
 
+def _open_config_file(
+    path: Path, base: Path, root_real: Path
+) -> int | Literal["gone", "passed-over"]:
+    """Open the config file ``path``, listed under ``base``, to read, through no link at any
+    component below ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller
+    closes. ``root_real`` is ``base`` resolved. ``"gone"`` means the file is gone since it was
+    listed, and ``"passed-over"`` that the walk passes it over as no regular file reached through
+    no link.
+
+    The ``lstat`` screen comes first, so what it passes over is what the walk passed over before:
+    at least a link, a non-regular file and a file whose ``lstat`` fails. The open is the file
+    connector's confined read (:func:`~messagefoundry.transports.file._open_confined`): POSIX opens
+    each component relative to its parent's descriptor with ``O_NOFOLLOW``; Windows holds each
+    folder, opens the file as itself, and requires its final path to be ``root_real`` joined with
+    the listed names. Its refusal of a link is a pass-over. Any other failure is screened again: a
+    name that is now gone is ``"gone"``, and one that is now no regular file, or a link, is passed
+    over. What else is passed over, and what fails the backup, is stated once, in the
+    ``include_config`` row of ``docs/CONFIGURATION.md``. A failure raised names the file relative
+    to ``base``, which is operator configuration."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return "gone"
+    except OSError:
+        return "passed-over"
+    if not stat.S_ISREG(st.st_mode) or _stat_names_another_path(st):
+        return "passed-over"
+    try:
+        fd, _st = _open_confined(path, base, root_real)
+    except (_Unconfined, _Replaced):
+        return "passed-over"
+    except OSError as exc:
+        # Windows refuses to open a folder or a junction as a file with ERROR_ACCESS_DENIED, and a
+        # step of the confined open can report a name it did not find although the file is there,
+        # so the name is screened again rather than read from the error.
+        try:
+            again = path.lstat()
+        except FileNotFoundError:
+            return "gone"
+        except OSError:
+            return "passed-over"
+        if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
+            return "passed-over"
+        if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
+            return "passed-over"  # at least a volume that cannot report a final path
+        name = scrub_log_argument(path.relative_to(base).as_posix())
+        raise OSError(
+            exc.errno, f"the config file {name} cannot be opened: {exc.strerror}"
+        ) from exc
+    return fd
+
+
 def _tree_size(root: Path) -> int:
     """The total size of the regular files under ``root``, on the walk ``_add_config_dir`` uses
     (:func:`_walk_unfollowed`), so a directory link it passes over is not counted. Unlike that
     walk it does not skip the backup's own staging or a config editor's lock file. 0 when ``root``
-    cannot be walked."""
+    cannot be walked. It reads each file by name, not through the handle the walk adds it from
+    (:func:`_open_config_file`, vault BACKLOG #6573)."""
     total = 0
     for dirpath, dirs, files in _walk_unfollowed(root):
         # Candidate directories are pruned, as _add_config_dir skips their files.

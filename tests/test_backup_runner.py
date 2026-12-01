@@ -709,18 +709,20 @@ async def test_add_config_dir_skips_edit_candidates_and_the_lock(
     golden.mkdir(parents=True)
     (golden / "a01.hl7").write_text("MSH|^~\\&|")
 
-    # The edit finishes after the walk listed its candidate: the directory is gone by its add.
-    real_add = tarfile.TarFile.add
+    # The edit finishes after the walk listed its candidate: the directory is gone by its add,
+    # which opens each file through the confined open (vault BACKLOG #6573).
+    from messagefoundry.transports.file import _open_confined as real_open
+
     vanished: list[Path] = []
 
-    def add(self: tarfile.TarFile, name: object, *args: object, **kwargs: object) -> None:
-        if live in Path(str(name)).parents:
+    def open_confined(path: Path, base: Path, root_real: Path) -> tuple[int, os.stat_result]:
+        if live in path.parents:
             shutil.rmtree(live, ignore_errors=True)
-            vanished.append(Path(str(name)))
-        real_add(self, name, *args, **kwargs)  # type: ignore[arg-type]
+            vanished.append(path)
+        return real_open(path, base, root_real)
 
     try:
-        monkeypatch.setattr(tarfile.TarFile, "add", add)
+        monkeypatch.setattr("messagefoundry.pipeline.dr_backup._open_confined", open_confined)
         runner = BackupRunner(
             store,
             _settings(tmp_path / "b", key_b64),
@@ -1324,6 +1326,220 @@ async def test_a_symlink_beside_a_hardlink_pair_is_still_skipped(tmp_path, key_b
     result, manifest, detail, names = await _full_pass_record(tmp_path, key_b64, cfg)
     assert names == ["config/a.toml", "config/b.toml"]
     assert _skipped_everywhere(result, manifest, detail) == ["c.toml"]
+
+
+# --- config bundle: a name swapped for a link after the walk checked it (vault BACKLOG #6573) ---
+
+_SWAP_SECRET = b"SMUGGLED-BY-A-SWAP " * 40
+
+
+def _swap_after_its_first_check(
+    monkeypatch: pytest.MonkeyPatch, checked: Path, aside: Path, make_link, target: Path
+) -> list[Path]:
+    """Swap ``checked`` for a link to ``target``, made by ``make_link(target, link)``, right after
+    the first ``lstat`` of it, and answer that ``lstat`` and every later one of ``checked`` with
+    what the first one read. Every check by ``lstat`` then sees what the operator put there, while
+    every open by name meets the link: the race at its widest. The original is moved to ``aside``.
+    ``make_link`` is tried once first, so a platform that cannot make the link skips before the
+    run, not inside it. Returns the list the swap appends ``checked`` to, so a test can show the
+    swap ran."""
+    probe = aside.with_name(f"{aside.name}-probe")
+    make_link(target, probe)
+    try:
+        os.rmdir(probe)  # a folder, a junction or a Windows directory symlink
+    except OSError:
+        os.unlink(probe)
+    real_lstat = os.lstat
+    key = os.path.normcase(os.fspath(checked))
+    seen: list[os.stat_result] = []
+    swapped: list[Path] = []
+
+    def lstat(path, *args, **kwargs):
+        if (
+            args
+            or kwargs
+            or not isinstance(path, (str, os.PathLike))
+            or os.path.normcase(os.fspath(path)) != key
+        ):
+            return real_lstat(path, *args, **kwargs)
+        if not seen:
+            seen.append(real_lstat(path))
+            os.replace(checked, aside)
+            make_link(target, checked)
+            swapped.append(checked)
+        return seen[0]
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    return swapped
+
+
+def _make_file_symlink(target: Path, link: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("a file symlink cannot be made here (Windows without the privilege)")
+
+
+def _make_folder(target: Path, link: Path) -> None:
+    """Not a link: a plain folder at ``link``, for a file swapped for a folder."""
+    link.mkdir()
+
+
+async def _pass_with_bytes(
+    tmp_path: Path, key_b64: str, cfg: Path
+) -> tuple[BackupResult, list[str], bytes]:
+    """One full pass over ``cfg``: the result, the archive's ``config/`` member names, and the
+    archive's decrypted bytes."""
+    import base64
+
+    store = await _store_with_rows(tmp_path / "msg.db", key_b64)
+    try:
+        result = await BackupRunner(
+            store,
+            _settings(tmp_path / "b", key_b64),
+            store_settings=_store_settings(tmp_path / "msg.db", key_b64),
+            config_dir=cfg,
+        ).run_once(now=1.0)
+    finally:
+        await store.close()
+    assert result is not None and result.verify is not None and result.verify.status == "PASS"
+    with open(result.archive_path, "rb") as src:
+        tar_bytes = _decrypt_to_bytes(src, base64.b64decode(key_b64))
+    names = sorted(n for n in _member_names(tar_bytes) if n.startswith("config/"))
+    return result, names, tar_bytes
+
+
+def _config_for_a_swap(tmp_path: Path) -> tuple[Path, Path]:
+    """A config dir with a file, ``swapped.toml``, shorter than the host secret, and a folder,
+    ``sub``, beside a control file and a control folder; and a host folder outside it holding the
+    secret, ``secret.txt``. Returns both."""
+    cfg = tmp_path / "config"
+    (cfg / "sub").mkdir(parents=True)
+    (cfg / "keep").mkdir()
+    (cfg / "feed.py").write_text("# router")
+    (cfg / "keep" / "plain.txt").write_text("plain subfolder file")
+    (cfg / "sub" / "secret.txt").write_text("the operator's own sub file")
+    (cfg / "swapped.toml").write_bytes(b"#" * 100)
+    host = tmp_path / "host_dir"
+    host.mkdir()
+    (host / "secret.txt").write_bytes(_SWAP_SECRET)
+    return cfg, host
+
+
+async def test_a_file_swapped_for_a_link_after_its_check_adds_nothing_behind_it(
+    tmp_path, key_b64, monkeypatch
+) -> None:
+    """A file the walk checked, then swapped for a symlink to a host file before the add opened
+    it, put up to its own size of the host file's bytes in the archive: the add opened it by name
+    and followed the link. The add now opens what it checked through no link, so nothing behind
+    the link is added and the name is recorded as passed over. The control files are still
+    carried."""
+    cfg, host = _config_for_a_swap(tmp_path)
+    swapped = _swap_after_its_first_check(
+        monkeypatch,
+        cfg / "swapped.toml",
+        tmp_path / "aside.toml",
+        _make_file_symlink,
+        host / "secret.txt",
+    )
+    result, names, tar_bytes = await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert swapped == [cfg / "swapped.toml"], "the swap ran"
+    assert b"SMUGGLED-BY-A-SWAP" not in tar_bytes
+    assert names == ["config/feed.py", "config/keep/plain.txt", "config/sub/secret.txt"]
+    assert result.config_skipped_files == ("swapped.toml",)
+
+
+@pytest.mark.parametrize(
+    "make_link",
+    [_make_folder, _make_junction, _make_dir_symlink],
+    ids=["folder", "junction", "symlink"],
+)
+async def test_a_file_swapped_for_a_folder_between_its_screen_and_its_open_is_passed_over(
+    tmp_path, key_b64, monkeypatch, make_link
+) -> None:
+    """A file swapped for a folder, a junction or a directory symlink after the walk listed it
+    and screened it, just before the add opens it, is passed over and recorded, and the backup
+    still succeeds. Windows refuses to open such a name as a file with an access error, which
+    must not read as a locked config file and fail the backup. The swap is made at the open
+    itself, so it lands in that window and nowhere else. The folder case is the control: it is
+    no link, and is passed over all the same."""
+    from messagefoundry.transports.file import _open_confined as real_open
+
+    cfg, host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    probe = tmp_path / "probe"
+    make_link(host, probe)  # a platform that cannot make the link skips here, before the run
+    try:
+        os.rmdir(probe)
+    except OSError:
+        os.unlink(probe)
+    swapped: list[Path] = []
+
+    def open_after_a_swap(path: Path, base: Path, root_real: Path):
+        if path == checked and not swapped:
+            os.replace(checked, tmp_path / "aside.toml")
+            make_link(host, checked)
+            swapped.append(checked)
+        return real_open(path, base, root_real)
+
+    monkeypatch.setattr("messagefoundry.pipeline.dr_backup._open_confined", open_after_a_swap)
+    result, names, tar_bytes = await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert swapped == [checked], "the swap ran"
+    assert b"SMUGGLED-BY-A-SWAP" not in tar_bytes
+    assert names == ["config/feed.py", "config/keep/plain.txt", "config/sub/secret.txt"]
+    assert result.config_skipped_files == ("swapped.toml",)
+
+
+async def test_a_config_file_that_still_reads_as_regular_but_will_not_open_fails_the_backup(
+    tmp_path, key_b64, monkeypatch
+) -> None:
+    """A file the walk accepted, which still screens as a regular file but whose open fails
+    with an error that is no refusal of a link, such as a permission error, fails the backup,
+    naming the file, rather than being passed over: the archive would otherwise lack a config
+    file with nothing but a WARNING to say so. The control is the same pass with the open left
+    alone."""
+    from messagefoundry.transports.file import _open_confined as real_open
+
+    cfg, _host = _config_for_a_swap(tmp_path)
+    (tmp_path / "control").mkdir()
+    _result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
+    assert "config/swapped.toml" in names  # the control
+
+    def open_confined(path: Path, base: Path, root_real: Path) -> tuple[int, os.stat_result]:
+        if path.name == "swapped.toml":
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, base, root_real)
+
+    monkeypatch.setattr("messagefoundry.pipeline.dr_backup._open_confined", open_confined)
+    with pytest.raises(BackupError, match="swapped.toml"):
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+
+
+@pytest.mark.parametrize(
+    "make_link", [_make_junction, _make_dir_symlink], ids=["junction", "symlink"]
+)
+async def test_a_folder_swapped_for_a_link_after_its_check_adds_nothing_behind_it(
+    tmp_path, key_b64, monkeypatch, make_link
+) -> None:
+    """A folder the walk checked and decided to descend, then swapped for a link to a host
+    folder, was listed through the link, and the add opened each name under it by name, so the
+    host folder's files reached the archive. The add now opens each file down from the config dir
+    through no link, so nothing behind the link is added. Where the walk lists the names behind
+    it, they are recorded as passed over, never their bytes. The control folder is still
+    carried."""
+    if sys.platform == "win32" and make_link is _make_dir_symlink:
+        # Windows' os.walk tests a folder for a symlink itself, not by os.lstat, so it never
+        # descends a symlink swapped in, on the old code or the new: nothing here to show.
+        pytest.skip("os.walk on Windows does not descend a directory symlink swapped in")
+    cfg, host = _config_for_a_swap(tmp_path)
+    swapped = _swap_after_its_first_check(
+        monkeypatch, cfg / "sub", tmp_path / "aside", make_link, host
+    )
+    result, names, tar_bytes = await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert swapped == [cfg / "sub"], "the swap ran"
+    assert b"SMUGGLED-BY-A-SWAP" not in tar_bytes
+    assert names == ["config/feed.py", "config/keep/plain.txt", "config/swapped.toml"]
+    assert result.config_skipped_files == ("sub/secret.txt",)
 
 
 def _lose_config_after_its_inspection(monkeypatch: pytest.MonkeyPatch, cfg: Path) -> None:
