@@ -642,8 +642,8 @@ def _ninth_sweep_problems(config_text: str, connections_text: str) -> list[str]:
     health = _row(connections_text, "intake_auth_health")
     if "It applies under `api_key` and `bearer` only" not in health:
         problems.append(
-            "CONNECTIONS.md intake_auth_health does not say `allow` exempts nothing under "
-            "mtls_subject, where the certificate is checked at accept"
+            "CONNECTIONS.md intake_auth_health does not say the exemption applies under "
+            "api_key and bearer only"
         )
     if "is refused when the configuration loads and when the connection is built" not in health:
         problems.append(
