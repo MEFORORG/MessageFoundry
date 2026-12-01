@@ -3976,6 +3976,7 @@ def test_a_refusal_helper_fails_unless_the_server_refused(
     ``_refused_handshake``. Red: that row, which then reaches the type assertion instead."""
     monkeypatch.setattr(sys.modules[__name__], "_drive_handshake", lambda *_a, **_k: seen)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # pinned floor -- see _verifying_client_ctx
     with pytest.raises(pytest.fail.Exception, match=message):
         _refused_handshake(ctx, ctx, client_cert=None, expect=(ssl.SSLError, "ANY"))
 
