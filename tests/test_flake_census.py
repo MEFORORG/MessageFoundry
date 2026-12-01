@@ -221,7 +221,7 @@ def test_a_killed_pytest_step_is_noted_not_called_parser_drift() -> None:
     census = mod.run_census(source, "x", frozenset())
     assert (census.counts.pytest_unparsed, census.counts.pytest_unreported) == (0, 1)
     text = mod.render(census, 10)
-    assert "1 failed pytest step(s) ended without summarising a failure" in text
+    assert "1 failed or cancelled pytest step(s) ended without summarising a failure" in text
     assert "moved past the parser" not in text
 
 
@@ -263,7 +263,7 @@ def test_a_red_run_with_no_readable_log_makes_the_census_incomplete(
     source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: None}, {})
     assert mod.main(["--since", "1d"], source=source) == 3
     out = capsys.readouterr().out
-    assert "INCOMPLETE: 1 red run(s) had no readable job log" in out
+    assert "INCOMPLETE: 1 red run(s) were not fully read" in out
     assert "WARNING: 1 job log(s) could not be read" in out
 
 
@@ -388,7 +388,7 @@ def test_quarantine_is_cross_referenced_and_a_quarantined_candidate_is_not_liste
     census = _census([_run(1, pr=100), _run(2, pr=200)], quarantined=frozenset({_FLAKY}))
     (row,) = census.rows
     assert row.quarantined and row.candidate
-    assert "candidates not already quarantined: 0" in mod.render(census, 10)
+    assert "candidates not in this checkout's quarantine list: 0" in mod.render(census, 10)
 
 
 def test_counts_rate_and_excluded_runs() -> None:
@@ -435,6 +435,7 @@ def test_main_prints_and_exits_zero_with_a_fake_source(capsys: pytest.CaptureFix
     payload = json.loads(capsys.readouterr().out)
     assert payload["rows"][0]["key"] == _FLAKY
     assert payload["notice"] == mod.NOTICE and payload["notice"].startswith("Leads only.")
+    assert "red_run_rate" in payload["runs"] and "failure_rate" not in payload["runs"]
 
 
 def test_the_text_report_prints_the_leads_only_notice(capsys: pytest.CaptureFixture[str]) -> None:
@@ -443,6 +444,10 @@ def test_the_text_report_prints_the_leads_only_notice(capsys: pytest.CaptureFixt
     out = capsys.readouterr().out
     assert f"NOTICE: {mod.NOTICE}" in out
     assert "It doesn't mean every failure was found." in out
+    assert "only the rules in tests/timing_quarantine.txt decide that" in out
+    assert f"rule: {mod.QUAR_RULE}" in out
+    assert "untouched and fails count RUNS" in out
+    assert "totals include cancelled and other runs" in out
 
 
 def test_a_failed_query_fails_closed(capsys: pytest.CaptureFixture[str]) -> None:
@@ -645,3 +650,69 @@ def test_the_change_is_not_read_when_no_log_named_a_test() -> None:
     logs: dict[int, str | None] = {10: _log("error TS2304"), 20: _log(f"FAILED {_FLAKY}")}
     mod.run_census(Counting([_run(1, pr=1), _run(2, pr=2)], jobs, logs, {}), "x", frozenset())
     assert Counting.reads == 1
+
+
+# --- the Lander's final hold on PR 3503 ---------------------------------------------------------
+
+
+def test_a_jobs_list_shorter_than_its_first_total_is_a_failed_query() -> None:
+    class Short(FakeGh):
+        def _call(self, path: str, *, raw: bool = False) -> object:
+            return {"total_count": 5, "jobs": [{"id": 1}, {"id": 2}]}
+
+    with pytest.raises(RuntimeError, match="jobs"):
+        Short({}).jobs(1)
+
+
+def test_an_unreadable_failed_leg_makes_the_census_incomplete() -> None:
+    failed = _job(10, "test shard 1 (ubuntu-latest, py3.14)")
+    cancelled = _job(11, "test shard 2 (ubuntu-latest, py3.14)") | {"conclusion": "cancelled"}
+    source = FakeSource([_run(1)], {1: [failed, cancelled]}, {10: None, 11: _raw("ok")}, {})
+    census = mod.run_census(source, "x", frozenset())
+    assert census.complete is False
+
+
+def test_an_unreadable_cancelled_leg_alone_is_only_a_warning() -> None:
+    failed = _job(10, "test shard 1 (ubuntu-latest, py3.14)")
+    cancelled = _job(11, "test shard 2 (ubuntu-latest, py3.14)") | {"conclusion": "cancelled"}
+    logs: dict[int, str | None] = {10: _log(f"FAILED {_FLAKY}"), 11: None}
+    census = mod.run_census(
+        FakeSource([_run(1)], {1: [failed, cancelled]}, logs, {}), "x", frozenset()
+    )
+    assert (census.complete, census.counts.logs_unread) == (True, 1)
+
+
+def test_an_empty_log_is_unreadable() -> None:
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: ""}, {})
+    census = mod.run_census(source, "x", frozenset())
+    assert (census.counts.logs_unread, census.complete) == (1, False)
+
+
+def test_a_window_with_no_completed_runs_is_incomplete(capsys: pytest.CaptureFixture[str]) -> None:
+    assert mod.main(["--since", "1d"], source=FakeSource([], {}, {}, {})) == 3
+    assert "no completed runs" in capsys.readouterr().out
+
+
+def test_an_unparsed_queue_ref_reads_as_an_unknown_change() -> None:
+    files = {"files": [{"filename": "tests/test_a.py"}]}
+    gh = FakeGh({"repos/o/r/compare/": files, "repos/o/r/commits/": files})
+    assert gh.changed_files(_run(1, branch="gh-readonly-queue/main/not-a-pr-ref")) is None
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [[{"filename": "a.py"}, "x"], [{"filename": ""}], [{"status": "added"}], [{"filename": 3}]],
+)
+def test_a_malformed_file_entry_reads_as_an_unknown_change(entries: list[object]) -> None:
+    gh = FakeGh({"repos/o/r/commits/": {"files": entries}})
+    assert gh.changed_files(_run(1, event="push")) is None
+
+
+def test_fails_and_untouched_count_runs_not_jobs_or_parameters() -> None:
+    jobs = {1: [_job(10, "test (ubuntu-latest)"), _job(11, "test (windows-2025)")]}
+    logs: dict[int, str | None] = {
+        10: _log("FAILED tests/test_x.py::t[a]", "FAILED tests/test_x.py::t[b]"),
+        11: _log("FAILED tests/test_x.py::t[a]"),
+    }
+    (row,) = mod.run_census(FakeSource([_run(1)], jobs, logs, {}), "x", frozenset()).rows
+    assert (row.failures, row.untouched) == (1, 1)
