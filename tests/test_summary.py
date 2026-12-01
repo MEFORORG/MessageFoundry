@@ -68,8 +68,26 @@ def test_escaping_millions_of_control_characters_stays_linear() -> None:
     started = time.perf_counter()
     escaped = _escape_controls(text)
     elapsed = time.perf_counter() - started
-    assert escaped == "A" + "\\X00\\\\X0B\\" * 2_000_000 + "Z"
+    assert escaped.startswith("A" + "\\X00\\\\X0B\\" * 1000)
     assert elapsed < 3.0, f"escaping took {elapsed:.1f} s"
+
+
+def test_an_escaped_summary_is_never_longer_than_its_source_past_the_floor() -> None:
+    """Round two of the #2823 review: each escape is five characters for one, so a field of
+    control characters the peek's growth budget admitted grew five times past it on the pre-ACK
+    path. Past the floor, the escaped summary is never longer than the unescaped one, holds no
+    control character, and ends on a whole escape."""
+    from messagefoundry.parsing.summary import _ESCAPED_FLOOR, _escape_controls
+
+    text = "\r" * 1_000_000
+    escaped = _escape_controls(text)
+    assert 0 < len(escaped) <= len(text)
+    assert escaped == "\\X0D\\" * (len(text) // 5)
+    small = "MRN 1\x002 · ROE, ANN"
+    assert _escape_controls(small) == "MRN 1\\X00\\2 · ROE, ANN", "a short summary is not cut"
+    near_floor = "\x00" * 1000
+    assert _escape_controls(near_floor) == "\\X00\\" * 819, "cut to fit the floor"
+    assert len(_escape_controls(near_floor)) <= _ESCAPED_FLOOR
 
 
 def test_printable_text_and_other_escapes_are_unchanged() -> None:

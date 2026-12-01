@@ -15,10 +15,18 @@ from __future__ import annotations
 
 from messagefoundry.apiclient.client import (
     ApiError,
+    EncodedReplyRefused,
     EngineClient,
     IdpStepUpRequired,
     MfaConfirmed,
     StepUpRequired,
 )
 
-__all__ = ["EngineClient", "ApiError", "IdpStepUpRequired", "MfaConfirmed", "StepUpRequired"]
+__all__ = [
+    "EngineClient",
+    "ApiError",
+    "EncodedReplyRefused",
+    "IdpStepUpRequired",
+    "MfaConfirmed",
+    "StepUpRequired",
+]

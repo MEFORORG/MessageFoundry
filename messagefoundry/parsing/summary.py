@@ -33,16 +33,34 @@ _SUMMARY_ESCAPES: tuple[tuple[str, str], ...] = tuple(
 )
 _ANY_CONTROL = re.compile("[" + "".join(re.escape(ch) for ch, _ in _SUMMARY_ESCAPES) + "]")
 
+#: The length an escaped summary may always reach, however short the summary it came from.
+_ESCAPED_FLOOR = 4096
+
+#: How many characters one escape writes for one control character.
+_ESCAPE_WIDTH = 5
+
 
 def _escape_controls(text: str) -> str:
-    """``text`` with each control character written as its escape. One ``str.replace`` per
-    character present, each linear: ``str.translate`` with multi-character replacements ran in
-    quadratic time on a field of millions of them, on the pre-ACK path."""
+    """``text`` with each control character written as its escape.
+
+    **Never longer than ``text`` or :data:`_ESCAPED_FLOOR`, whichever is more.** Each escape is five
+    characters for one, and the summary is built on the pre-ACK path from fields the peek's growth
+    budget bounds as unescaped, so an unbounded re-escape would let one small message cost five
+    times what that budget allows. A summary whose escaped form would pass the limit keeps only
+    the prefix whose escaped form is sure to fit, which is cut short; that happens only for a
+    summary made mostly of control characters.
+
+    One ``str.replace`` per character present, each linear: ``str.translate`` with
+    multi-character replacements ran in quadratic time on a field of millions of them."""
     if _ANY_CONTROL.search(text) is None:
         return text
-    for char, escape in _SUMMARY_ESCAPES:
-        if char in text:
-            text = text.replace(char, escape)
+    present = [(char, escape) for char, escape in _SUMMARY_ESCAPES if char in text]
+    limit = max(len(text), _ESCAPED_FLOOR)
+    growth = (_ESCAPE_WIDTH - 1) * sum(text.count(char) for char, _ in present)
+    if len(text) + growth > limit:
+        text = text[: limit // _ESCAPE_WIDTH]
+    for char, escape in present:
+        text = text.replace(char, escape)
     return text
 
 

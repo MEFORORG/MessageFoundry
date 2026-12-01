@@ -1644,8 +1644,9 @@ def build_transit_cipher(
     addr, token = store_vault_hop()
     # The CA anchor is read once too, like the address and token, and handed to every thread's own
     # client (BACKLOG #5963). Not everything is: each build still reads the settings object, and
-    # hvac and requests read their own environment (at least proxies) as each client is made.
-    ca_kwargs = _vault_ca_kwargs(addr)
+    # hvac and requests read their own environment (at least proxies) as each client is made. It is
+    # read inside the startup build's try below, so an error from it converts as the build's does.
+    ca_kwargs: dict[str, str] = {}
 
     def build_client() -> Any:
         # One construction for the first client and for each thread's own (BACKLOG #5963), so every
@@ -1676,6 +1677,7 @@ def build_transit_cipher(
     # converts: a thread's later build keeps its own handling (`TransitCipher._thread_client`).
     refusal: str | None = None
     try:
+        ca_kwargs.update(_vault_ca_kwargs(addr))
         client = build_client()
     except (ValueError, OSError, re.error) as exc:
         refusal = _client_build_refusal(exc, cell=f"[store].cipher_provider={PROVIDER_NAME!r}")

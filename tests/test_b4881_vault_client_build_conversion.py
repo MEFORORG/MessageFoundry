@@ -105,6 +105,22 @@ def test_a_transit_client_that_cannot_be_built_is_a_key_provider_error(
     assert caught.value.__context__ is None and caught.value.__cause__ is None
 
 
+def test_a_transit_ca_anchor_error_converts_as_the_build_does(
+    transit_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round two of the review: the CA anchor was read before the try, so a ValueError from it
+    still left raw, where the key provider's build converts the same read."""
+    from messagefoundry.store import crypto_transit
+
+    monkeypatch.setattr(
+        crypto_transit, "_vault_ca_kwargs", _raising(ValueError("synthetic anchor refusal"))
+    )
+    with pytest.raises(KeyProviderError) as caught:
+        _build_cipher()
+    assert "synthetic anchor refusal" in str(caught.value)
+    assert str(caught.value).startswith("[store].cipher_provider='vault_transit'")
+
+
 def test_a_transit_build_hop_refusal_or_long_library_error_keeps_no_raw_text(
     transit_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

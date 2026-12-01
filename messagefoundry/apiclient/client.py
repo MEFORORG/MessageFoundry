@@ -91,7 +91,14 @@ from messagefoundry.keywrap import KeyWrapRefused, load_checked_cert_chain
 from messagefoundry.redaction import json_loads_or_refusal
 from messagefoundry.tls_sigalgs import NarrowerRefused, narrow_signature_algorithms
 
-__all__ = ["EngineClient", "ApiError", "IdpStepUpRequired", "MfaConfirmed", "StepUpRequired"]
+__all__ = [
+    "EngineClient",
+    "ApiError",
+    "EncodedReplyRefused",
+    "IdpStepUpRequired",
+    "MfaConfirmed",
+    "StepUpRequired",
+]
 
 _log = logging.getLogger(__name__)
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -255,6 +262,20 @@ class ApiError(RuntimeError):
         self.status = status
 
 
+class EncodedReplyRefused(ApiError):
+    """The engine's reply was in a ``Content-Encoding`` other than ``identity``, and this client
+    refused it unread rather than inflate it (BACKLOG #1577).
+
+    ``may_have_applied`` is True when its status was a success: the engine, or whatever answered
+    for it, says the request was carried out, so a caller must not retry it as a plain failure. A
+    replay or a create retried then would run twice. A subclass of :class:`ApiError`, so a caller
+    that catches only that still sees the refusal."""
+
+    def __init__(self, message: str, *, status: int, may_have_applied: bool) -> None:
+        super().__init__(message, status=status)
+        self.may_have_applied = may_have_applied
+
+
 class IdpStepUpRequired(ApiError):
     """The engine wants a step-up that only the identity provider can give (BACKLOG #2158).
 
@@ -321,15 +342,13 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
             # The coding's own name is the sender's text, so it is not quoted. A success status
             # means the request may have been carried out, which the caller must not read as a
             # failure to retry blindly: a replay or a create would then run twice.
-            applied = (
-                "; the status says it succeeded, so the request may have been applied"
-                if 200 <= streaming.status_code < 300
-                else ""
-            )
-            raise ApiError(
+            applied = 200 <= streaming.status_code < 300
+            note = "; the status says it succeeded, so the request may have been applied"
+            raise EncodedReplyRefused(
                 "engine reply is in a Content-Encoding other than identity, which this client did "
-                f"not ask for and does not inflate; refusing it unread{applied}",
+                f"not ask for and does not inflate; refusing it unread{note if applied else ''}",
                 status=streaming.status_code,
+                may_have_applied=applied,
             )
         # A reply that names no coding reads through iter_bytes, whose decoder is then the identity
         # one; a bodiless reply that names a coding reads raw, so that coding is never applied.

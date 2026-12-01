@@ -26,7 +26,7 @@ import httpx
 import pytest
 
 from messagefoundry.apiclient import client as apiclient_module
-from messagefoundry.apiclient.client import ApiError, EngineClient
+from messagefoundry.apiclient.client import ApiError, EncodedReplyRefused, EngineClient
 from messagefoundry.tray import probe as tray_probe
 from messagefoundry.tray.state import HealthProbe, UiProbe
 
@@ -169,10 +169,22 @@ def test_the_tray_discards_the_bypass_reply_on_the_wire(caplog: pytest.LogCaptur
 # --- the apiclient, through its transport seam ------------------------------------------------
 
 
+#: Every EngineClient a test here built, closed after the test.
+_OPENED: list[EngineClient] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_clients() -> Iterator[None]:
+    yield
+    while _OPENED:
+        _OPENED.pop().close()
+
+
 def _client_replying(
     status: int, headers: dict[str, str], body: bytes, seen: list[httpx.Request] | None = None
 ) -> EngineClient:
     client = EngineClient("http://127.0.0.1:8765")
+    _OPENED.append(client)
 
     def _send(request: httpx.Request, *args: object, **kwargs: object) -> httpx.Response:
         if seen is not None:
@@ -209,13 +221,15 @@ def test_the_bypass_headers_are_refused_through_the_seam() -> None:
     """A 2xx refused unread says the request may have been applied, so it is not retried as a
     plain failure; a refusal of an error status does not say so."""
     client = _client_replying(200, _BYPASS_HEADERS, _BOMB)
-    with pytest.raises(ApiError, match="Content-Encoding other than identity") as caught:
+    with pytest.raises(EncodedReplyRefused, match="Content-Encoding other than identity") as caught:
         client.health()
     assert "may have been applied" in str(caught.value)
+    assert caught.value.may_have_applied is True
     client = _client_replying(500, _BYPASS_HEADERS, _BOMB)
-    with pytest.raises(ApiError, match="Content-Encoding other than identity") as caught:
+    with pytest.raises(EncodedReplyRefused, match="Content-Encoding other than identity") as caught:
         client.health()
     assert "may have been applied" not in str(caught.value)
+    assert caught.value.may_have_applied is False
 
 
 def test_a_bodiless_reply_naming_a_coding_is_read_raw_not_refused() -> None:

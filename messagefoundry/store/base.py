@@ -4125,7 +4125,11 @@ def build_store_cipher(
     :class:`StoreCipherConfigError`, which subclasses it: at least a key that is not base64 of 32 bytes, an unknown ``cipher_provider`` and a Transit
     client setting it refuses. Each comes from the settings or the key provider before the store
     reads a row, so a caller can treat that class as "could not start" where a bare ``ValueError``
-    from the open could mean anything (vault BACKLOG #3054, item 8).
+    from the open could mean anything (vault BACKLOG #3054, item 8). A Transit client BUILD that
+    raises a ``ValueError``, ``OSError`` or ``re.error`` is the exception: the Transit cipher
+    raises it as :class:`~messagefoundry.store.keyprovider.KeyProviderError` (BACKLOG #4881), so
+    it leaves here as that class with the Transit build's fixed text, which a caller treats as a
+    key that could not be resolved.
 
     ``host_key`` is the key :func:`open_store` derived from the host blob it read itself, under the
     ``host`` key provider (vault BACKLOG #3411), so the blob is read once per open; ``None`` resolves
@@ -4559,7 +4563,9 @@ class StoreCipherConfigError(ValueError):
     eighth hold on engine PR 2818): :data:`_UNTEXTED`, or the text the key resolution recorded for
     its own refusal. Three kinds get :func:`_codec_safe_refusal`'s fixed text instead (BACKLOG
     #3471, #4882): one with a codec error on it, one whose chain cannot be read whole, whether or
-    not it holds a codec error, and one whose judgement raised an ``Exception``."""
+    not it holds a codec error, and one whose judgement raised an ``Exception``. A Transit client
+    build's own ``ValueError`` never reaches here as one: the Transit cipher raises it as
+    ``KeyProviderError`` (BACKLOG #4881)."""
 
 
 class KeySeamHopRefused(InsecureHopRefused, KeyProviderError):
