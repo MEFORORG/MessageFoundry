@@ -14957,11 +14957,13 @@ def _ai_policy(args: argparse.Namespace) -> int:
     WHAT IT GUARANTEES, stated as what it is rather than as what it is not. This docstring said
     "Prints config only -- never message data (PHI-safe)" and nothing else. That sentence is TRUE --
     no HL7 reaches this function -- and it is what let a disclosure through review, because the value
-    that leaked was CONFIG, which the sentence says nothing about. So: NO MESSAGE DATA AND NO
-    CONFIGURED VALUE. On the success path that is the [ai] fields named in ``payload`` below; on the
+    that leaked was CONFIG, which the sentence says nothing about. So: NO MESSAGE DATA, and config
+    only as follows. On the success path that is the [ai] fields named in ``payload`` below; on the
     failure path it is a field path and a message from
-    :func:`~messagefoundry.config.settings.settings_error_detail`, whose docstring carries the
-    argument for why ``str(exc)`` is not safe here. Measured at ``19c98e023``: this subcommand, on a
+    :func:`~messagefoundry.config.settings.settings_error_detail`, which drops pydantic's ``input``
+    but returns each validator's message as written, so a message that quotes the value it refused
+    still prints that value. That function's docstring says which do, and carries the argument for
+    why ``str(exc)`` is not safe here. Measured at ``19c98e023``: this subcommand, on a
     ``[store]`` missing ``server`` with ``MEFOR_STORE_PASSWORD`` set as it is on any server-DB node,
     printed that password to the stdout the IDE's ``runJson`` bridge reads.
     ``tests/test_cli_ai_policy.py`` pins the absence with a planted secret and a control.
@@ -15040,8 +15042,9 @@ def _cluster_vip(args: argparse.Namespace) -> int:
     this line. The installer then puts that line in a ``throw`` (``Get-VipSettings``: "Could not read
     [cluster.vip]: ..."), which lands in the operator's transcript and in whatever captured the
     install. :func:`~messagefoundry.config.settings.settings_error_detail` gives the field path and
-    the message and no configured value; ``tests/test_cli_cluster_vip.py`` pins it with a planted
-    secret."""
+    the message without pydantic's ``input``; ``tests/test_cli_cluster_vip.py`` pins that with a
+    planted secret. It returns each validator's message as written, so a message that quotes the
+    value it refused still prints that value; that function's docstring says which do."""
     from pydantic import ValidationError
 
     from messagefoundry.config.settings import load_settings, settings_error_detail
