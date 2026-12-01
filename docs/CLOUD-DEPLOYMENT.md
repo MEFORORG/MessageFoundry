@@ -250,7 +250,8 @@ The reference manifest ([`ha-postgres.yaml`](../docker/k8s/ha-postgres.yaml)) se
 ## 5. Hybrid edge-relay topology (the realistic on-prem-adopter cloud path)
 
 The strongest objection to cloud for HL7 is **connectivity**, not compliance: every MLLP message would
-cross a WAN to an on-prem EHR, and MLLP has no native TLS. The industry answer — and MessageFoundry's
+cross a WAN to an on-prem EHR, and MLLP itself defines no encryption, so many senders speak it only in
+cleartext (MessageFoundry runs MLLP over TLS where both ends set it up). The industry answer — and MessageFoundry's
 recommended cloud path — is **hybrid**: terminate MLLP **near the EHR** and forward it over a **private
 link** to the cloud engine. A private link is not by itself an encrypted one: section 5.1 says when the
 engine treats that hop as encrypted, and what each end needs.
@@ -335,17 +336,19 @@ engine's inbound. The relay answers the real cloud objection (a WAN-crossing, TL
 **without changing the engine** only where its outbound hop is encrypted, as the second bullet
 says:
 
-- The sender's MLLP ends at the relay, on the **LAN**, on a segment near the EHR. The relay's
-  inbound listener is bound off loopback so the EHR can reach it, so under the default
+- The sender's MLLP ends at the relay, on the **LAN** near the EHR. Only a relay on the EHR's own
+  host can bind its inbound listener to loopback, which the bind guard does not check. Anywhere
+  else the listener is bound off loopback so the EHR can reach it, so under the default
   enforcement the bind guard refuses it without `tls=True`: at start the engine leaves that
   listener unbound and starts the rest, and `messagefoundry check` refuses the whole config. What
   crosses that refusal is `tls=True` with a certificate on the listener, or `tls_hop_attested` with
   its reason; `serve --allow-insecure-bind` does nothing there
-  ([Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary)). The attestation fits only a
-  hop that is encrypted end to end by means the engine cannot see: a TLS-terminating proxy or
-  sidecar in front of the listener, or link-layer encryption on the segment
-  ([Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested)). A segment
-  that is only firewalled or isolated carries the feed in cleartext, so do not attest it.
+  ([Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary)). `tls=True` needs a sender
+  that speaks TLS, or a TLS wrapper on the sender's side. The attestation fits only the cases
+  [Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested) names, a
+  TLS-terminating proxy or sidecar in front of the listener, or a segment with its own link-layer
+  encryption. A segment with no encryption of its own, however firewalled, is not one of them, so
+  do not attest it.
 - The relay→cloud hop rides a **private link** (VPN / Direct Connect / ExpressRoute). The engine
   cannot see that link, so it judges the outbound hop on the outbound's own settings, by the rule
   [`DEPLOYMENT.md`](DEPLOYMENT.md#channel--tls-posture-matrix) and

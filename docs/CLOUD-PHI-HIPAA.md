@@ -87,12 +87,14 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
   [`DEPLOYMENT.md`](DEPLOYMENT.md#bind-guard-behavior-summary)). For partners that cross a WAN, prefer the
   **edge-relay** topology ([`CLOUD-DEPLOYMENT.md`](CLOUD-DEPLOYMENT.md) §5), so the sender's MLLP ends on
   the LAN, at the relay. The relay's own hop to the cloud engine is MLLP or TCP over a private link, and
-  it is encrypted only where the relay's outbound and the cloud engine's listener both set `tls=True`, or
-  the link itself encrypts it; that section says how the engine judges it.
+  it is encrypted only where it is MLLP with `tls=True` on both the relay's outbound and the cloud
+  engine's listener, or the link itself encrypts it (`Tcp()` has no TLS option); that section says how
+  the engine judges it.
 - **raw-TCP / X12:** **plaintext-only** (no TLS option), and **exposed-gated** since PR #558 —
-  `check_tcp_tls_exposure` **refuses** a non-loopback raw-TCP/X12 bind at startup, parity with the
-  MLLP/DICOM/HTTP guards. Keep them loopback-bound, OS-firewalled/segmented, or behind a TLS-terminating
-  TCP proxy. **Do not** publish them publicly.
+  `check_tcp_tls_exposure` **refuses** a non-loopback raw-TCP/X12 bind, with the same effect as the
+  MLLP/DICOM/HTTP guards. Keep them loopback-bound, or behind a TLS-terminating TCP proxy with
+  [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested). Firewalling and
+  segmenting them is still worth doing, but it clears no gate. **Do not** publish them publicly.
 - **Store DB connection:** `[store].encrypt = true` (default) + `[store].trust_server_certificate = false`
   (default) — TLS-verified to the managed Postgres. Give the DB a CA-trusted cert; **never** set
   `MEFOR_ALLOW_INSECURE_TLS` in production.

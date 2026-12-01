@@ -269,8 +269,10 @@ address.
 **Fail-closed rule (ADR 0002 §0):** a non-loopback **API** bind is *refused at startup* without a
 certificate (`[api].tls_cert_file`), and a certificate alone does not start one;
 [SECURITY.md, Enforcement model](SECURITY.md#enforcement-model) states the rule. Every inbound
-**listen** type — MLLP, HTTP, DICOM C-STORE SCP, raw TCP/X12 — is refused off-loopback without TLS at
-wiring time.
+**listen** type — MLLP, HTTP, DICOM C-STORE SCP, raw TCP/X12 — is refused off-loopback in cleartext
+(raw TCP/X12 have no TLS option), with the effect
+[Bind-guard behavior](#bind-guard-behavior-summary) states: at engine start only that listener stays
+unbound.
 
 **The API refusal is not about cleartext.** With no certificate configured, the engine still serves
 TLS: it mints a self-signed placeholder on first run
@@ -1074,7 +1076,9 @@ a PHI instance with **no** allow-list populated, and `block_unlisted_outbound` n
   unbound and starts the rest ([ADR 0031](adr/0031-startup-connection-fault-isolation.md)), so `serve`
   does not exit over it. At least `messagefoundry check`, a reload and a `messagefoundry connection`
   edit run the same gate through the build check, and refuse the whole config while the listener
-  would be bound. Override (dev only): `serve --allow-insecure-bind`, under the same clamp.
+  would be bound. Override (dev only): `serve --allow-insecure-bind`, under the same clamp. `check`
+  and `connection` take no such flag: they read only its config twin,
+  `[security].require_encryption_for_remote = false`, under the same clamp.
 - **DICOM C-STORE SCP / HTTP / raw-TCP / X12 inbound** (same module): siblings of the MLLP guard —
   `check_dimse_tls_exposure`, `check_http_tls_exposure`, and `check_tcp_tls_exposure` (raw-TCP **and** X12,
   shipped in PR #558) — each refuses a non-loopback bind without TLS, on the same paths and with the
