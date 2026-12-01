@@ -114,8 +114,9 @@ function Enter-CoordLock {
             # Only a name that is taken is contention. Disk full, a missing directory or an over-long
             # path would otherwise spin to the timeout and be reported as a wedged holder.
             $io = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
-            # Windows codes only (FILE_EXISTS, SHARING_VIOLATION). Elsewhere HResult carries an errno.
-            if ($env:OS -eq 'Windows_NT' -and ($io.HResult -band 0xFFFF) -notin 0x50, 0x20) { throw }
+            # Windows codes only (FILE_EXISTS, SHARING_VIOLATION, LOCK_VIOLATION, ALREADY_EXISTS), each
+            # a name in someone else's hands (BACKLOG #5873). Elsewhere HResult carries an errno.
+            if ($env:OS -eq 'Windows_NT' -and ($io.HResult -band 0xFFFF) -notin 0x50, 0x20, 0x21, 0xB7) { throw }
             $deniedAt = $null
             $absentAt = $null
             if ($clock.Elapsed.TotalSeconds -gt $TimeoutSeconds) {
@@ -156,11 +157,40 @@ function Enter-CoordLock {
         } finally {
             if (-not $recorded) {
                 try { $fs.Dispose() } catch { Write-Verbose "lock stream close failed: $_" }
-                try { [System.IO.File]::Delete($lock) }
-                catch { Write-Warning "Could not remove the '$safe' lock this call created. Remove it by hand: $lock" }
+                Remove-CoordLockFile $lock "the '$safe' lock this call created"
             }
         }
         return $lock
+    }
+}
+
+# Deletes a lock file, retrying for a short while, and warns rather than throws when it cannot
+# (BACKLOG #5873). A delete can fail for a moment because another process, such as a virus scanner,
+# has the file open without delete sharing. One failed attempt used to leave the lock in place, and
+# every later caller then waited out its timeout. If the delete still fails, the warning names the file,
+# so the lock is never left behind silently. Never throws: the callers are cleanup paths, and a throw
+# there would hide the error that sent them there.
+function Remove-CoordLockFile([string]$Path, [string]$What) {
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            # A missing file is not an error here, so a lock already gone counts as released.
+            [System.IO.File]::Delete($Path)
+            return
+        } catch [System.IO.DirectoryNotFoundException] {
+            return
+        } catch {
+            # Only a file that is still there, held or denied, can clear. Anything else, such as a
+            # directory at the path, warns at once rather than after the whole wait.
+            $e = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+            $mayClear = ($e -is [System.IO.IOException] -or $e -is [System.UnauthorizedAccessException]) -and
+                (Test-Path -LiteralPath $Path -PathType Leaf)
+            if (-not $mayClear -or $clock.Elapsed.TotalSeconds -ge 2) {
+                Write-Warning "Could not remove $What, so it will block every later caller. Remove it by hand: $Path ($($_.Exception.Message))"
+                return
+            }
+            Start-Sleep -Milliseconds 50
+        }
     }
 }
 
@@ -168,6 +198,6 @@ function Exit-CoordLock {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$LockPath)
     # Best-effort: a failure to release must never mask the real error from the critical section,
-    # which is usually why we are unwinding in the first place.
-    Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+    # which is usually why we are unwinding in the first place. So it warns, never throws.
+    Remove-CoordLockFile $LockPath "the lock"
 }

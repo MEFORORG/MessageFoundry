@@ -505,6 +505,93 @@ def test_a_name_seen_empty_gets_one_more_try_even_past_the_timeout(repo: Path) -
     assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
 
 
+@pytest.mark.parametrize("code", [0x21, 0xB7])
+def test_a_lock_violation_or_an_existing_name_on_create_is_waited_out(
+    repo: Path, code: int
+) -> None:
+    """BACKLOG #5873: ERROR_LOCK_VIOLATION (0x21) and ERROR_ALREADY_EXISTS (0xB7) are contention.
+
+    Both say the name is in someone's hands, like FILE_EXISTS and SHARING_VIOLATION, so the create is
+    retried rather than the wait aborted. The stub raises the code twice and then lets the real create
+    run, so this can pass only if the function retried.
+    """
+    script = (
+        f". '{LOCK}'\n"
+        "$realOpen = ${function:Open-CoordLockFile}\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++\n"
+        f"  if ($script:attempts -le 2) {{ throw [IO.IOException]::new('simulated', {code}) }}\n"
+        "  & $realOpen $Path }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}'\n"
+        "if ((Get-Content -LiteralPath $l -Raw) -match \"pid=$PID \") { Write-Output 'OWNED' }\n"
+        "Exit-CoordLock $l"
+    )
+    proc = _pwsh(script)
+    assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+
+
+def test_an_io_failure_that_is_not_contention_still_stops_at_once(repo: Path) -> None:
+    """The control for the test above: a full disk (0x70) must not be retried as contention."""
+    script = (
+        f". '{LOCK}'\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++; "
+        "throw [IO.IOException]::new('simulated disk full', 0x70) }\n"
+        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}' }}\n"
+        "catch { Write-Output $_.Exception.Message }\n"
+        'Write-Output "ATTEMPTS=$script:attempts"'
+    )
+    proc = _pwsh(script)
+    assert "simulated disk full" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "ATTEMPTS=1" in proc.stdout, proc.stdout
+
+
+def test_a_release_whose_delete_fails_for_a_moment_still_frees_the_lock(
+    repo: Path, tmp_path: Path
+) -> None:
+    """BACKLOG #5873: a release that fails once must not leave the lock to wedge every later caller.
+
+    A handle opened without delete sharing, as a virus scanner or indexer may hold one, makes the
+    first delete fail. It is closed only after the release has started, so this passes only if the
+    release tried again.
+    """
+    lock = _lock_file(repo)
+    lock.write_text("pid=1 host=RELEASING at=2026-07-29T00:00:00.0000000Z", encoding="utf-8")
+    started = tmp_path / "started"
+    script = (
+        f". '{LOCK}'\n"
+        f"[IO.File]::WriteAllText('{started}', '')\n"
+        f"Exit-CoordLock '{lock}'\n"
+        "Write-Output 'RETURNED'"
+    )
+    with lock.open("rb"):
+        proc = subprocess.Popen(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 90
+        while not started.exists():
+            assert time.monotonic() < deadline, "the release never started"
+            time.sleep(0.02)
+        time.sleep(0.3)
+    out, err = proc.communicate(timeout=60)
+    assert "RETURNED" in out, f"{out}{err}"
+    assert not lock.exists(), f"the release gave up on its first failed delete: {out}{err}"
+
+
+def test_a_release_whose_delete_keeps_failing_says_so_and_does_not_throw(repo: Path) -> None:
+    """A lock left behind must be named, never left silently, and the caller's error must survive."""
+    lock = _lock_file(repo)
+    lock.write_text("pid=1 host=RELEASING at=2026-07-29T00:00:00.0000000Z", encoding="utf-8")
+    with lock.open("rb"):
+        proc = _pwsh(f". '{LOCK}'\nExit-CoordLock '{lock}' 3>&1\nWrite-Output 'RETURNED'")
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert str(lock) in proc.stdout, proc.stdout
+    assert "by hand" in proc.stdout, proc.stdout
+
+
 def test_a_successful_git_call_that_writes_stderr_is_not_fatal(repo: Path, shell: str) -> None:
     """GIT_TRACE makes a succeeding git write to stderr, which Stop makes fatal under 5.1."""
     script = (
