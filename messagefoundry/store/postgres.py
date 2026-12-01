@@ -213,6 +213,7 @@ from messagefoundry.store.queue_tag import (
     reseal_unless_tag_failure,
     set_aside_deadline,
 )
+from messagefoundry.store.reference_keys import refuse_unstorable_reference_keys
 from messagefoundry.store.row_seal import (
     SEAL_PREFIX,
     USER_KIND,
@@ -5507,7 +5508,9 @@ class PostgresStore(ServerCipherWalk):
         """Materialize a new reference snapshot and atomically make it active (ADR 0006). In one
         transaction: drop the set's prior rows, insert the new snapshot (each value JSON-encoded then
         encrypted), and upsert the ``reference_version`` pointer. The read cache swaps only after
-        commit, so a failed sync leaves the last-good snapshot live. Ported, not stubbed."""
+        commit, so a failed sync leaves the last-good snapshot live. Ported, not stubbed. A key some
+        backend could not hold exactly, a NUL among them, is refused first (BACKLOG #6613)."""
+        refuse_unstorable_reference_keys(name, rows)
         encoded = [(k, encode_reference_value(v)) for k, v in rows.items()]
         encrypted = [
             (

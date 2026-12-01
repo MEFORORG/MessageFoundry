@@ -90,6 +90,7 @@ from messagefoundry.store.privilege import (
     probe_failure,
     sqlite_not_applicable,
 )
+from messagefoundry.store.reference_keys import ReferenceKeyCollision, ReferenceSnapshotRefused
 from messagefoundry.store.row_seal import AnyRowSealer, ResealOutcome
 from messagefoundry.store.store import (
     ANY_CLAIM_OWNER,
@@ -196,6 +197,8 @@ __all__ = [
     "ResendSourceAmbiguous",
     "ResendSourceEmpty",
     "ResendSourceNotFound",
+    "ReferenceKeyCollision",
+    "ReferenceSnapshotRefused",
     "RestoreRecord",
     "RevokeResult",
     "Row",
@@ -267,14 +270,6 @@ def seed_filter_clause(table: str) -> str:
     by exact name, or nothing. Each backend's :meth:`Store.table_occupancy` calls this one."""
     seed = SCHEMA_SEED_FILTERS.get(table)
     return "" if seed is None else f" WHERE {seed}"
-
-
-class ReferenceKeyCollision(ValueError):
-    """Two keys of one reference snapshot differ only by trailing spaces, which SQL Server compares
-    as equal (BACKLOG #4917), so its ``write_reference_snapshot`` refuses before the transaction.
-
-    The message holds the set name and the two keys' ordinals, never a key or a hash of one, so
-    ``reference_sync`` logs it whole where it logs any other source error by class name only."""
 
 
 class Row(Protocol):
