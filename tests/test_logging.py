@@ -3658,34 +3658,19 @@ def test_a_query_value_with_no_label_value_outside_it_is_hidden_whole(line: str)
     assert out == expected, out
 
 
-@pytest.mark.parametrize("sep", ["_"])
+@pytest.mark.parametrize("sep", [".", "-", "_"])
 def test_a_label_glued_on_by_a_label_character_still_goes_with_the_value(
     sep: str, tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """THE RESIDUAL, TWO-SIDED. "_" is a label character, so the query value does not stop there
-    and the quoted value still prints through the chain. That shape is owned by #2966's owner
-    ruling and #3122, not by #3002. If this goes red because the value no longer prints, the
-    residual is closed: say so on #2966 and #3122, and delete this test. The "." and "-" cases this
-    test pinned too are closed by BACKLOG #4813; ``test_a_label_glued_on_by_a_dot_or_hyphen_is_hidden``
-    holds them."""
+    """THE RESIDUAL, TWO-SIDED. ".", "-" and "_" are label characters, so the query value does not
+    stop there and the quoted value still prints through the chain. That shape is owned by #2966's
+    owner ruling and #3122, not by #3002. If this goes red because the value no longer prints, the
+    residual is closed: say so on #2966 and #3122, and delete this test."""
     head, tail = _QUERY_SECOND_VALUES
     line = f'retry token={_QUERY_TOKEN_VALUE}{sep}password="{head} {tail}" for svc'
     out, _file = _write_one_record_through_every_sink("text", line, tmp_path, capsys)
     assert _QUERY_TOKEN_VALUE not in out
     assert f'"{head} {tail}"' in out, f"the glued residual is closed on {sep!r}: {out!r}"
-
-
-@pytest.mark.parametrize("sep", [".", "-"])
-def test_a_label_glued_on_by_a_dot_or_hyphen_is_hidden(
-    sep: str, tmp_path: Any, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """BACKLOG #4813: the query value stops at a "." or "-" a label follows, as ``secretscrub``'s
-    own stop does, so neither the token value nor the quoted value prints through the chain."""
-    head, tail = _QUERY_SECOND_VALUES
-    line = f'retry token={_QUERY_TOKEN_VALUE}{sep}password="{head} {tail}" for svc'
-    out, _file = _write_one_record_through_every_sink("text", line, tmp_path, capsys)
-    assert _QUERY_TOKEN_VALUE not in out
-    assert head not in out and tail not in out, out
 
 
 def test_the_query_stop_words_are_secretscrubs_label_words() -> None:

@@ -2,7 +2,8 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """The credential-label vocabulary every log sink scrubs by, stated once (BACKLOG #1478).
 
-A **neutral leaf**: stdlib ``re`` only, no engine, config, FastAPI or Qt imports, so both the
+A **neutral leaf**: the stdlib and two other neutral leaves only, ``controlchars`` and, imported
+inside the one check that needs it, ``redaction``; no engine, config, FastAPI or Qt imports, so both the
 write-time log handler filters (``logging_setup``) and the read-time support-bundle redactor
 (``support/redact.py``) can depend on it. It lives at the package root beside the other neutral leaves
 (``redaction``, ``controlchars``, ``credential``, ``netaddr``) for the reason ``credential``'s docstring
@@ -2711,8 +2712,8 @@ _CAMEL_PROBE = re.compile(_camel_start(r"\b['\"]?\s*+[:=]"), re.IGNORECASE)
 #: is dropped, because any text holding it holds the shorter one too. Derived, so it cannot drift from
 #: the tuples above -- ``pass`` subsumes ``password``/``passwd``/``passphrase``, ``encryption_key``
 #: subsumes ``encryption_keys_retired``, ``api_key`` subsumes ``intake_api_key_next``, ``accesskey``
-#: subsumes ``sharedaccesskey``. One scan of 23 members instead of 30 (counted with BACKLOG #5545's
-#: compound key words), and it rejects the overwhelmingly common record: the one carrying no
+#: subsumes ``sharedaccesskey``. One scan of 36 members instead of 43 (counted with BACKLOG #6131's
+#: token prefixes), and it rejects the overwhelmingly common record: the one carrying no
 #: credential word at all. The member pass's own words (:data:`_MEMBER_EXTRA_HINT`) are in it too,
 #: so a word added there and nowhere else still admits the record (BACKLOG #5030).
 _ANY_HINT = tuple(
@@ -2788,7 +2789,7 @@ def scrub_credentials(text: str, *, placeholder: str = CREDENTIAL_PLACEHOLDER) -
     out = _scrub_credentials(text, placeholder, folded)
     if not _BARE_TOKENS_ON.get():
         return out
-    return _hide_bare_tokens(out, text, placeholder, folded, tails=True)
+    return _hide_bare_tokens(out, placeholder, folded, tails=True)
 
 
 def scrub_credentials_without_tails(
@@ -2819,7 +2820,7 @@ def scrub_credentials_without_tails(
     if not _BARE_TOKENS_ON.get():
         return out
     return _hide_bare_tokens(
-        out, text, placeholder, folded, tails=False, new_dsn_readings=new_dsn_readings
+        out, placeholder, folded, tails=False, new_dsn_readings=new_dsn_readings
     )
 
 
@@ -3184,8 +3185,9 @@ _BARE_TOKENS_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
 @contextlib.contextmanager
 def without_bare_tokens() -> Iterator[None]:
     """Within it, every scrub here leaves a bare self-identifying token in place (BACKLOG #6131),
-    for a caller that compares two readings itself and runs :data:`_BARE_TOKEN` over the one it
-    keeps: the query filter and the support bundle. :func:`_hide_bare_tokens` says why. A switch
+    for a caller that compares two readings itself: the support bundle, which runs
+    :data:`_BARE_TOKEN` over the one it keeps, and the query filter, which leaves the token to the
+    credential filter after it. :func:`_hide_bare_tokens` says why. A switch
     rather than an argument, so a test that stands in for :func:`scrub_credentials` keeps its
     signature."""
     token = _BARE_TOKENS_ON.set(False)
@@ -3277,18 +3279,17 @@ def _run(
 
 def _hide_bare_tokens(
     out: str,
-    text: str,
     placeholder: str,
     folded: str | None,
     *,
     tails: bool,
     new_dsn_readings: bool = True,
 ) -> str:
-    """``out``, the reading of ``text`` the comparisons chose, with each bare self-identifying
-    token replaced by ``placeholder`` (BACKLOG #6131), unless that prints a word the reading before
-    this change hides on a later pass, as :func:`_prints_a_word_settling_hides` says; then ``out``.
-    A token's characters take a label glued on by "_" or "-", as in ``hvs.<token>_pass = {v}w``,
-    and a later handler then had no label to hide ``w`` by (code review of this change).
+    """``out``, the reading the comparisons chose, with each bare self-identifying token replaced
+    by ``placeholder`` (BACKLOG #6131), unless the reading before, settled over that, prints a word
+    it hides when settled over ``out`` (:func:`_settled_before`); then ``out``. A token's characters
+    take a label glued on by "_" or "-", as in ``hvs.<token>_pass = {v}w``, and a later handler then
+    had no label to hide ``w`` by (code review of this change).
 
     NOT A PASS OF :func:`_run`, ON PURPOSE. Each reading :func:`_run` makes is compared with
     another, by the masked tails' control (:func:`_mask_only`) and by the unions' probes, and the
@@ -3302,12 +3303,20 @@ def _hide_bare_tokens(
     hidden = _BARE_TOKEN.sub(lambda m: placeholder, out)
     if hidden == out:
         return out
+    # Compared settled against settled, the reading with the tokens hidden against the one without:
+    # only what the pass itself changes on a later handler counts. Against the settled reading of
+    # ``text`` it fell back wherever the reading before is not idempotent, and the token printed
+    # (code review, round two of this change).
     read, sub = (None, None) if tails else (_without_tails, _without_tails_sub)
-    if _prints_a_word_settling_hides(
-        hidden, text, placeholder, read, sub, new_dsn_readings=new_dsn_readings
-    ):
-        return out
-    return hidden
+    with_pass = _words(
+        _settled_before(hidden, placeholder, read, sub, new_dsn_readings=new_dsn_readings),
+        placeholder,
+    )
+    without = _words(
+        _settled_before(out, placeholder, read, sub, new_dsn_readings=new_dsn_readings),
+        placeholder,
+    )
+    return out if with_pass - without else hidden
 
 
 # --- THE CAMELCASE READING, APPLIED AS A UNION (BACKLOG #5545) ------------------------------------
@@ -4011,18 +4020,25 @@ def _token_key_union(
     return kept
 
 
-#: The most passes :func:`_settled_before` reads a line through: at least the three handlers the
-#: installed chain runs, and the further passes ``logging_setup``'s settled reading may take.
-_SETTLE_PASSES = 8
-#: A word, for :func:`_prints_a_word_settling_hides`: a run of letters and digits. A run of "x" is a
-#: mask, not a word.
-_WORD = re.compile(r"[^\W_]++")
+#: The most passes :func:`_settled_before` reads a line through: the most ``logging_setup``'s
+#: settled reading takes, its ``_SHIPPED_READING_MAX_PASSES``, which covers the three handlers the
+#: installed chain runs. That module imports this one, so the number is copied, not imported.
+_SETTLE_PASSES = 12
+#: A word, for :func:`_prints_a_word_settling_hides`: a run of ASCII letters and digits. ASCII
+#: only, so a non-ASCII letter beside a token does not stand as a word of its own once the token
+#: is hidden. A run of "x" is a mask, not a word, and "redacted" is a placeholder.
+_WORD = re.compile(r"[A-Za-z0-9]++")
+#: The escapes ``scrub_control_chars`` writes, read as the break they stand for, so an escaped
+#: line break does not glue an "n" onto the next word on one side of a comparison only.
+_ESCAPE_SEQUENCE = re.compile(r"\\(?:[nrt]|u[0-9A-Fa-f]{4})")
 
 
 def _words(text: str, placeholder: str) -> Counter[str]:
-    """The words ``text`` prints, counted, with the placeholder and every mask run left out."""
+    """The words ``text`` prints, counted, with control-character escapes, placeholders and mask
+    runs left out."""
+    text = _ESCAPE_SEQUENCE.sub(" ", text.replace(placeholder, " "))
     return Counter(
-        word for word in _WORD.findall(text.replace(placeholder, " ")) if word.strip("xX")
+        word for word in _WORD.findall(text) if word.strip("xX") and word.lower() != "redacted"
     )
 
 
@@ -4084,8 +4100,16 @@ def _prints_a_word_settling_hides(
     prints that the settled reading before also prints is printed by that reading on every pass;
     where ``kept`` prints any other, the line takes the reading before, as it did before this
     change. Counted per word rather than placed, so a value spelled like a word printed elsewhere
-    on the line is not caught: a residual."""
-    printed = _words(kept, placeholder)
+    on the line is not caught: a residual.
+
+    ``kept`` is counted through the PHI pass too, since the settled reading runs it between passes
+    and the chain runs it before this module on every handler: a date or a name this module prints
+    is not a word only the reading before hides. A caller with no PHI pass reads one pass, and the
+    union already holds that pass to the reading before."""
+    # Imported here: the PHI module is far larger than this one, and only this check needs it.
+    from messagefoundry.redaction import redact_untrusted
+
+    printed = _words(redact_untrusted(kept), placeholder)
     if not printed:
         return False
     settled = _words(

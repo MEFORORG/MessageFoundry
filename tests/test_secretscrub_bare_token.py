@@ -43,7 +43,15 @@ _TOKENS = {
     "slack": "xo" + "xb-" + "1234-" + _B62[:24],
 }
 #: Where a bare token arrives in log text: alone, in prose, after a colon, quoted, in a URL path.
-_CONTEXTS = ("{t}", "upstream rejected {t} at login", "detail:{t}", "'{t}'", "GET /cb/{t}?x=1")
+_CONTEXTS = (
+    *("{t}", "upstream rejected {t} at login", "detail:{t}", "'{t}'", "GET /cb/{t}?x=1"),
+    # Shapes code review (round two) found printing the token: a traceback, a PHI-shaped word on
+    # the line, a non-ASCII letter glued on, and a line dense with labels.
+    "Traceback (most recent call last):\nRuntimeError: upstream rejected {t}",
+    "password=abc on 2026-11-30 rejected {t}",
+    "rejected \xe9{t} at login",
+    "credential={{vq0' vq1}}=secret=Bearer 'vq2 vq3=';MEFOR_B_PW: \"vq4 vq5\".password={{vq6}}vq7 {t}",
+)
 
 
 def _through_the_chain(text: str) -> str:
@@ -205,16 +213,16 @@ def test_no_surface_prints_a_value_the_reading_without_the_pass_hid(
 def test_the_bare_differential_sees_the_pass_without_its_settle_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """THE POSITIVE CONTROL. With ``_prints_a_word_settling_hides`` taken out, the pass prints a
-    value a later handler hid without it (5 atoms on this corpus, measured 2026-12-01); the
-    differential above must see that, or its clean result says nothing."""
+    """THE POSITIVE CONTROL. With ``_settled_before`` reading nothing past the first pass, so the
+    settle checks compare one pass only, the pass prints a value a later handler hid without it;
+    the differential above must see that, or its clean result says nothing."""
     from tests.test_secretscrub_quoted_token_key import _ATOM, _SURFACES, _prints
 
     corpus = _token_lines(2000, 6131)
     with monkeypatch.context() as patch:
         _without_the_pass(patch)
         before = {name: [apply(line) for line in corpus] for name, apply in _SURFACES}
-    monkeypatch.setattr(scrub_mod, "_prints_a_word_settling_hides", lambda *a, **k: False)
+    monkeypatch.setattr(scrub_mod, "_settled_before", lambda text, *a, **k: text)
     newly = [
         atom
         for name, apply in _SURFACES
