@@ -336,9 +336,11 @@ engine's inbound. The relay answers the real cloud objection (a WAN-crossing, TL
 **without changing the engine** only where its outbound hop is encrypted, as the second bullet
 says:
 
-- The sender's MLLP ends at the relay, on the **LAN** near the EHR. Only a relay on the EHR's own
-  host can bind its inbound listener to loopback, which the bind guard does not check. Anywhere
-  else the listener is bound off loopback so the EHR can reach it, so under the default
+- The sender's MLLP ends at the relay, on the **LAN** near the EHR. The bind guard does not check
+  a loopback bind, and the relay's inbound listener can bind loopback where what the EHR connects
+  to runs on the relay's host: at least a relay on the EHR's own host, and a TLS-terminating
+  sidecar on the relay's host that forwards to the listener, which then needs no attestation.
+  Otherwise the listener is bound off loopback so the EHR can reach it, so under the default
   enforcement the bind guard refuses it without `tls=True`: at start the engine leaves that
   listener unbound and starts the rest, and `messagefoundry check` refuses the whole config. What
   crosses that refusal is `tls=True` with a certificate on the listener, or `tls_hop_attested` with
@@ -361,17 +363,18 @@ says:
   whether the VPN is there or not, and the VPN encrypts the whole hop only where its tunnel runs
   from the relay to the cloud engine; a leg outside the tunnel, such as one between the relay and
   a separate VPN gateway, is cleartext. Direct Connect and ExpressRoute do not encrypt by
-  themselves, so over either, with no encrypting layer, run the hop as `MLLP()` with `tls=True` on
-  both ends: on the relay's outbound, and on the cloud engine's inbound listener, with a
-  certificate. The cloud end has its own bind guard. Its listener is bound off loopback so the
-  load balancer can reach it, so under the default enforcement it is refused without `tls=True`,
-  on the same rule as the relay's listener in the first bullet. `cleartext_accepted` does not
-  help there: it is an outbound declaration only, so on the relay it lets a cleartext outbound
-  send, with a warning, and it never reaches the cloud engine's listener. An inbound `Tcp()`
-  listener has no TLS option at all. So under the default enforcement a cleartext feed over Direct
-  Connect or ExpressRoute can be bound on the cloud end only with `tls_hop_attested`, and over that
-  link the attestation would be false: do not set it. The cloud host must also be on the
-  [`[egress]`](CONFIGURATION.md#egress) allow-list.
+  themselves. Wherever the link does not encrypt the whole hop, over any of the three, run the
+  hop as `MLLP()` with `tls=True` on both ends: on the relay's outbound, and on the cloud engine's
+  inbound listener, with a certificate. The cloud end has its own bind guard. Its listener is
+  bound off loopback so the load balancer can reach it, so under the default enforcement it is
+  refused without `tls=True`, on the same rule as the relay's listener in the first bullet.
+  `cleartext_accepted` does not help there: it is an outbound declaration only, so on the relay it
+  lets a cleartext outbound send, with a warning, and it never reaches the cloud engine's
+  listener. An inbound `Tcp()` listener has no TLS option at all. So under the default enforcement
+  a cleartext relay hop can be bound on the cloud end only with `tls_hop_attested`, which is true
+  only where the link encrypts the whole hop. Over Direct Connect or ExpressRoute with no
+  encrypting layer, or a VPN leg outside the tunnel, it would be false: do not set it. The cloud
+  host must also be on the [`[egress]`](CONFIGURATION.md#egress) allow-list.
 - A WAN outage is a **buffered queue**, not lost messages, within the bounds above.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA

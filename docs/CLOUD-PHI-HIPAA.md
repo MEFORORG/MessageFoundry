@@ -92,9 +92,11 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
   the engine judges it.
 - **raw-TCP / X12:** **plaintext-only** (no TLS option), and **exposed-gated** since PR #558 —
   `check_tcp_tls_exposure` **refuses** a non-loopback raw-TCP/X12 bind, with the same effect as the
-  MLLP/DICOM/HTTP guards. Keep them loopback-bound, or behind a TLS-terminating TCP proxy with
-  [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested). Firewalling and
-  segmenting them is still worth doing, but it clears no gate. **Do not** publish them publicly.
+  MLLP/DICOM/HTTP guards. Keep them loopback-bound, with a TLS-terminating TCP proxy on the same host
+  in front where the senders are remote. An off-loopback listener crosses the gate only with
+  [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested), in the cases that
+  section names. Firewalling and segmenting them is still worth doing, but it clears no gate.
+  **Do not** publish them publicly.
 - **Store DB connection:** `[store].encrypt = true` (default) + `[store].trust_server_certificate = false`
   (default) — TLS-verified to the managed Postgres. Give the DB a CA-trusted cert; **never** set
   `MEFOR_ALLOW_INSECURE_TLS` in production.
