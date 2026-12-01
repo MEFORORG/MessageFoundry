@@ -64,23 +64,28 @@ def route(msg):  # type: ignore[no-untyped-def]
 @handler("relay_results")
 def relay_results(msg):  # type: ignore[no-untyped-def]
     # 1) Collapse PID-3's identifier repetition list to the MR identifier the EHR expects.
-    #    repetitions() iterates the ~-list; a whole-field write replaces the whole list. Only a
-    #    repetition carrying an ID number (PID-3.1) is a candidate: an empty one reads as None, and
-    #    a placeholder such as "^^^^" or " " holds none. The MR candidate wins, else the first
-    #    candidate. With no candidate the first non-empty repetition is kept, as before; with none
-    #    at all there is nothing to collapse to, and the field is left as it arrived.
+    #    repetitions() iterates the ~-list; a whole-field write replaces the whole list. A candidate
+    #    is a repetition carrying an ID number (PID-3.1): not an empty one (it reads as None), not
+    #    a placeholder such as "^^^^" or " ", and not the HL7 explicit null "". The MR candidate
+    #    wins, else the first candidate.
+    #    With no candidate the pick is the one an earlier version of this template made: the first
+    #    MR-typed repetition, else the first repetition. Where that first repetition is empty (the
+    #    earlier version then failed the message), the first non-empty one is taken instead, and
+    #    with no non-empty repetition the field is left as it arrived.
     identifiers = msg.repetitions("PID-3")
     if len(identifiers) > 1:
         numbers = msg.repetitions("PID-3.1")
         kinds = msg.repetitions("PID-3.5")
-        candidates = [k for k, number in enumerate(numbers) if (number or "").strip()]
+        candidates = [
+            k for k, number in enumerate(numbers) if (number or "").strip() not in ("", '""')
+        ]
         pick = next((k for k in candidates if kinds[k] == "MR"), None)
+        if pick is None and candidates:
+            pick = candidates[0]
         if pick is None:
-            pick = (
-                candidates[0]
-                if candidates
-                else next((k for k, ident in enumerate(identifiers) if ident), None)
-            )
+            pick = next((k for k, kind in enumerate(kinds) if kind == "MR"), 0)
+            if identifiers[pick] is None:
+                pick = next((k for k, ident in enumerate(identifiers) if ident), None)
         if pick is not None:
             msg.set("PID-3", identifiers[pick])
 

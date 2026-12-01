@@ -5,9 +5,10 @@
 The handler collapses PID-3 to its MR identifier, falling back to the first repetition when none is
 MR. ``Message.repetitions`` reads an empty repetition as ``None``, so a PID-3 such as
 ``~P2^^^LAB^PI`` handed ``None`` to ``msg.set``, and the message would have failed with a TypeError
-on a deploying site that copied the template. Only a repetition carrying an ID number (PID-3.1) is
-now a candidate, MR first; with none, the first non-empty repetition is kept, and with no non-empty
-repetition at all the field is left as it arrived.
+on a deploying site that copied the template. Only a repetition carrying an ID number (PID-3.1, not
+the explicit null) is now a candidate, MR first. With none, the pick is origin/main's (MR, else the
+first repetition) wherever origin/main gave a result; where it failed, the first non-empty
+repetition is kept, and with no non-empty repetition the field is left as it arrived.
 """
 
 from __future__ import annotations
@@ -48,8 +49,12 @@ def _relayed_pid3(pid3: str) -> str | None:
         # An MR-typed repetition with no ID number does not beat a real identifier.
         ("^^^LAB^MR~P2^^^LAB^PI", "P2^^^LAB^PI"),
         (" ^^^LAB^MR~P2^^^LAB^PI", "P2^^^LAB^PI"),
-        # With no ID number anywhere, the first non-empty repetition is kept, as origin/main did.
+        # An HL7 explicit null is no ID number, so a null MR does not beat a real identifier.
+        ('""^^^LAB^MR~P2^^^LAB^PI', "P2^^^LAB^PI"),
+        # With no ID number anywhere, the pick is origin/main's: the MR repetition, else the first.
         ("^^^LAB^PI~^^^LAB^XX", "^^^LAB^PI"),
+        ("^^^LAB^PI~^^^LAB^MR", "^^^LAB^MR"),
+        ('""^^^LAB^PI~""^^^LAB^MR', '""^^^LAB^MR'),
         # The controls: an MR identifier still wins, wherever it sits.
         ("~P2^^^LAB^PI~P5^^^LAB^MR", "P5^^^LAB^MR"),
         ("P1^^^LAB^PI~P2^^^LAB^PI", "P1^^^LAB^PI"),
