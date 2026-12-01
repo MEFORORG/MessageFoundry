@@ -33,8 +33,14 @@ def test_a_fhir_object_routes_to_the_handler_with_or_without_a_bom(body: bytes) 
     assert result.handlers == ["fhir_handler"]
 
 
-def test_a_body_that_is_not_a_json_object_stays_unrouted() -> None:
-    # The control: the BOM strip does not make the Router accept a non-object body.
-    result = dry_run(load_config(SAMPLES), _BOM + b"[1, 2]", inbound="IB_FHIR_INTAKE")
+@pytest.mark.parametrize(
+    "body",
+    [_BOM + b"[1, 2]", b"\x0c" + _PATIENT, b"\xc2\xa0" + _PATIENT],
+    ids=["bom-then-array", "form-feed", "no-break-space"],
+)
+def test_a_body_that_is_not_a_json_object_stays_unrouted(body: bytes) -> None:
+    # The controls: the BOM strip does not make the Router accept a non-object body, nor a body
+    # led by whitespace JSON does not allow, which FhirPeek.parse would refuse.
+    result = dry_run(load_config(SAMPLES), body, inbound="IB_FHIR_INTAKE")
     assert result.handlers == []
     assert result.disposition.value == "unrouted"
