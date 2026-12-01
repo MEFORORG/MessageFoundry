@@ -6446,6 +6446,52 @@ async def test_finalizer_isolation_outranks_a_role_default(store) -> None:
             await _set_role_isolation_default(conn, prior if prior in _ISOLATION_LEVELS else None)
 
 
+async def test_audit_append_isolation_outranks_a_role_default(store) -> None:
+    """BACKLOG #5737 item 1: an audit append reads the chain head after its advisory lock, and only
+    under READ COMMITTED does that read see the previous holder's row. With the role's default in
+    this database set to REPEATABLE READ, every append here still runs READ COMMITTED, and two
+    concurrent appends both land, on consecutive ``seq``. CONTROL: on the same handle a transaction
+    that names no isolation runs REPEATABLE READ, so the role default is in force.
+
+    The role's prior setting is restored in a ``finally``, as the finalizer's test does; a hard
+    kill, such as pytest-timeout's thread method ending the process, skips that restore."""
+    from messagefoundry.config.settings import load_settings
+    from messagefoundry.store.postgres import PostgresStore
+
+    async with store._pool.acquire() as conn:
+        prior = await _role_isolation_default(conn)
+        await _set_role_isolation_default(conn, "repeatable read")
+    try:
+        s = await PostgresStore.open(load_settings(environ=os.environ).store)
+        try:
+            async with s._pool.acquire() as conn, conn.transaction():
+                assert await conn.fetchval("SHOW transaction_isolation") == "repeatable read"
+
+            seen: list[str] = []
+            append = s._append_audit_row
+
+            async def spy(conn: Any, action: str, **kw: Any) -> Any:
+                seen.append(await conn.fetchval("SHOW transaction_isolation"))
+                return await append(conn, action, **kw)
+
+            s._append_audit_row = spy  # type: ignore[method-assign]
+            before = await s._pool.fetchval("SELECT COALESCE(MAX(seq), 0) FROM audit_log")
+            await asyncio.gather(
+                s.record_audit("probe.one", actor="tester", detail="synthetic"),
+                s.record_audit("probe.two", actor="tester", detail="synthetic"),
+            )
+            assert seen and set(seen) == {"read committed"}, seen
+            rows = await s._pool.fetch(
+                "SELECT seq FROM audit_log WHERE seq > $1 ORDER BY seq", before
+            )
+            assert [r["seq"] for r in rows] == [before + 1, before + 2]
+        finally:
+            await s.close()
+    finally:
+        async with store._pool.acquire() as conn:
+            await _set_role_isolation_default(conn, prior if prior in _ISOLATION_LEVELS else None)
+
+
 @pytest.mark.parametrize("case", KEYLESS_BLANK_CASES, ids=lambda c: c.__name__)
 async def test_keyless_blank_contract(store, case) -> None:
     """BACKLOG #3495: the first keyed open seals a live empty row, the same contract the SQLite suite
