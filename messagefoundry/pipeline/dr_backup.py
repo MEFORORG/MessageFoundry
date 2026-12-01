@@ -67,6 +67,7 @@ from messagefoundry.config.settings import BackupSettings, StoreBackend, StoreSe
 from messagefoundry.config.tls_policy import HopPosture
 from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.last_resort import run_guarded
+from messagefoundry.path_reach import is_absent
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink, utc_or_unknown
 from messagefoundry.pipeline.cluster import ClusterCoordinator, NullCoordinator
 from messagefoundry.redaction import json_loads_or_refusal, safe_exc, safe_text, shown_class_name
@@ -108,6 +109,7 @@ from messagefoundry.store.gcm_bound import bounded_cipher
 from messagefoundry.store.schema_verify import SchemaMismatchError, is_schema_step_error
 from messagefoundry.terminal_text import escape_for_terminal
 from messagefoundry.transports.file import (
+    _FILE_READ_ATTRIBUTES,
     _FLAG_BACKUP_SEMANTICS,
     _FLAG_OPEN_REPARSE_POINT,
     _NAME_SURROGATE,
@@ -117,6 +119,7 @@ from messagefoundry.transports.file import (
     _fd_for,
     _file_id,
     _handle_final_path,
+    _listed_parts,
     _open_confined,
     _os_handle,
     _Replaced,
@@ -124,6 +127,7 @@ from messagefoundry.transports.file import (
     _win_create,
     _win_hold_dirs,
     _win_lstat,
+    _win_open_confined,
     _win_open_file,
     _win_release,
 )
@@ -1429,7 +1433,9 @@ class BackupRunner:
         Each file is added from a handle :func:`_open_config_file` opened through no link below
         ``base`` (vault BACKLOG #6573), and its member is described and filled from that handle,
         never by its name again, so a folder or a file swapped for a link after the walk checked it
-        adds nothing from behind the link to the archive. What a swap still reaches, and when a
+        adds nothing from behind the link to the archive. On Windows a file whose final path
+        cannot be read (:func:`_final_path_fails`) is added by its name instead, as before, which
+        follows a link swapped in. What a swap still reaches, and when a
         file the walk accepted fails the backup, is stated once, in the ``include_config`` row of
         ``docs/CONFIGURATION.md``.
 
@@ -1489,6 +1495,19 @@ class BackupRunner:
                 continue
             if opened == "passed-over":
                 passed_over.add(rel.as_posix())
+                continue
+            if opened == "by-name":
+                # Windows could not read this file's final path: added by its name, as before
+                # vault BACKLOG #6573, and counted from the member tar wrote, so a name swapped for
+                # a folder does not count as a file, nor one tar skipped, such as a socket.
+                before = len(tar.getmembers())
+                tar.add(path, arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", recursive=False)
+                members = tar.getmembers()
+                last = members[-1] if len(members) > before else None
+                if last is not None and last.isreg():
+                    regular_names.add(last.name)
+                elif not (last is not None and last.islnk() and last.linkname in regular_names):
+                    passed_over.add(rel.as_posix())
                 continue
             with os.fdopen(opened, "rb") as handle:
                 # The member is described and filled from the handle opened above, never by name
@@ -3735,22 +3754,26 @@ def _stat_names_another_path(st: os.stat_result) -> bool:
 
 def _open_config_file(
     path: Path, base: Path, root_real: Path
-) -> int | Literal["gone", "passed-over"]:
+) -> int | Literal["gone", "passed-over", "by-name"]:
     """Open the config file ``path``, listed under ``base``, to read, through no link at any
     component below ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller
     closes. ``root_real`` is ``base`` resolved. ``"gone"`` means the file is gone since it was
-    listed, and ``"passed-over"`` that the walk passes it over as no regular file reached through
-    no link.
+    listed, ``"passed-over"`` that the walk passes it over as no regular file reached through no
+    link, and ``"by-name"`` that the caller adds it by its name, as the walk did before.
 
     The ``lstat`` screen comes first, so what it passes over is what the walk passed over before:
     at least a link, a non-regular file and a file whose ``lstat`` fails. The open is the file
     connector's confined read (:func:`~messagefoundry.transports.file._open_confined`): POSIX opens
     each component relative to its parent's descriptor with ``O_NOFOLLOW``; Windows holds each
     folder, opens the file as itself, and requires its final path to be ``root_real`` joined with
-    the listed names. Its refusal of a link is a pass-over. Any other failure is screened again: a
-    name that is now gone is ``"gone"``, and one that is now no regular file, or a link, is passed
-    over. What else is passed over, and what fails the backup, is stated once, in the
-    ``include_config`` row of ``docs/CONFIGURATION.md``. A failure raised names the file relative
+    the listed names. Its refusal of a link is a pass-over. A share or network path it cannot
+    reach, which Windows reports as a name not found, fails the backup
+    (:func:`~messagefoundry.path_reach.is_absent`). Any other failure is screened again: a name
+    that is now gone is ``"gone"``, one that is now no regular file, or a link, is passed over,
+    and a screen that fails for any reason but absence fails the backup. On Windows a file whose
+    final path alone cannot be read, with an error other than the ones that say the volume does
+    not do that, is ``"by-name"`` (:func:`_final_path_fails`). What else is passed over, and what
+    fails the backup, is stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``. A failure raised names the file relative
     to ``base``, which is operator configuration."""
     try:
         st = path.lstat()
@@ -3765,24 +3788,56 @@ def _open_config_file(
     except (_Unconfined, _Replaced):
         return "passed-over"
     except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and not is_absent(exc):
+            # A share or network path that cannot be reached, which Windows maps to ENOENT: the
+            # file was there at the screen, so this is a fault, as the add by name met it before.
+            raise _config_file_error(path, base, exc) from exc
         # Windows refuses to open a folder or a junction as a file with ERROR_ACCESS_DENIED, and a
         # step of the confined open can report a name it did not find although the file is there,
         # so the name is screened again rather than read from the error.
         try:
             again = path.lstat()
-        except FileNotFoundError:
-            return "gone"
-        except OSError:
-            return "passed-over"
+        except OSError as screen_exc:
+            if is_absent(screen_exc):
+                return "gone"
+            raise _config_file_error(path, base, screen_exc) from screen_exc
         if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
             return "passed-over"
-        if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
+        winerror = getattr(exc, "winerror", None)
+        if winerror in _WIN_UNSUPPORTED:
             return "passed-over"  # at least a volume that cannot report a final path
-        name = scrub_log_argument(path.relative_to(base).as_posix())
-        raise OSError(
-            exc.errno, f"the config file {name} cannot be opened: {exc.strerror}"
-        ) from exc
+        if isinstance(winerror, int) and _final_path_fails(path, base, root_real, winerror):
+            return "by-name"
+        raise _config_file_error(path, base, exc) from exc
     return fd
+
+
+def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
+    """The error that fails the backup for the config file ``path``, naming it relative to
+    ``base`` and keeping ``exc``'s errno and text."""
+    name = scrub_log_argument(path.relative_to(base).as_posix())
+    return OSError(exc.errno, f"the config file {name} cannot be opened: {exc.strerror}")
+
+
+def _final_path_fails(path: Path, base: Path, root_real: Path, winerror: int) -> bool:
+    """Windows: whether the confined open of ``path`` fails at its final-path check alone, with
+    ``winerror``, as on a volume mounted with no drive letter (ERROR_PATH_NOT_FOUND). The file is
+    opened again through no link, as :func:`_open_confined` does, and its final path read; any
+    other outcome, the open's own failure included, is False. Always False on POSIX, which has no
+    final-path check."""
+    if sys.platform != "win32":
+        return False
+    try:
+        fd = _win_open_confined(root_real, _listed_parts(path, base), _FILE_READ_ATTRIBUTES)
+    except OSError:
+        return False
+    try:
+        _handle_final_path(_os_handle(fd))
+    except OSError as exc:
+        return getattr(exc, "winerror", None) == winerror
+    finally:
+        os.close(fd)
+    return False
 
 
 def _tree_size(root: Path) -> int:

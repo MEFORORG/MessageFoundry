@@ -1515,6 +1515,153 @@ async def test_a_config_file_that_still_reads_as_regular_but_will_not_open_fails
         await _pass_with_bytes(tmp_path, key_b64, cfg)
 
 
+def _os_error(code: int, text: str, winerror: int | None = None) -> OSError:
+    """An ``OSError`` as the platform raises it for ``code``, carrying ``winerror`` where given.
+    Windows maps ``winerror`` to the errno itself; POSIX has no such attribute, so it is set."""
+    exc = OSError(code, text, None, winerror) if winerror is not None else OSError(code, text)
+    if winerror is not None and not hasattr(exc, "winerror"):
+        setattr(exc, "winerror", winerror)  # noqa: B010 - not an attribute on POSIX
+    return exc
+
+
+def _fault_the_open_and_its_screen(
+    monkeypatch: pytest.MonkeyPatch, checked: Path, open_exc: OSError, screen_exc: OSError
+) -> list[Path]:
+    """Fail the confined open of ``checked`` with ``open_exc``, and from then on every ``lstat``
+    of ``checked`` with ``screen_exc``, so the walk's first screen sees the file and the screen
+    after the failed open meets the fault. Returns the list the open appends ``checked`` to, so a
+    test can show the fault ran."""
+    from messagefoundry.transports.file import _open_confined as real_open
+
+    real_lstat = os.lstat
+    key = os.path.normcase(os.fspath(checked))
+    faulted: list[Path] = []
+
+    def open_confined(path: Path, base: Path, root_real: Path) -> tuple[int, os.stat_result]:
+        if path == checked:
+            faulted.append(path)
+            raise open_exc
+        return real_open(path, base, root_real)
+
+    def lstat(path, *args, **kwargs):
+        if (
+            faulted
+            and not args
+            and not kwargs
+            and isinstance(path, (str, os.PathLike))
+            and os.path.normcase(os.fspath(path)) == key
+        ):
+            raise screen_exc
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr("messagefoundry.pipeline.dr_backup._open_confined", open_confined)
+    monkeypatch.setattr(os, "lstat", lstat)
+    return faulted
+
+
+@pytest.mark.parametrize("winerror", [53, 67], ids=["bad-netpath", "bad-net-name"])
+async def test_a_config_file_on_an_unreachable_share_fails_the_backup(
+    tmp_path, key_b64, monkeypatch, winerror
+) -> None:
+    """A file the walk screened, whose confined open then fails because its share or network
+    path cannot be reached (Windows ERROR_BAD_NETPATH or ERROR_BAD_NET_NAME, which Python maps to
+    ENOENT), fails the backup, naming the file, as the add by name did before vault BACKLOG #6573.
+    It is not read as a file gone since the listing, though the screen after the open meets the
+    same fault. The control is a plain ENOENT at both, which is a file gone and is left out."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+
+    (tmp_path / "control").mkdir()
+    gone = _os_error(2, "No such file or directory")
+    faulted = _fault_the_open_and_its_screen(monkeypatch, checked, gone, gone)
+    result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
+    assert faulted == [checked], "the control's fault ran"
+    assert "config/swapped.toml" not in names  # the control: a file gone is left out
+    assert result.config_skipped_files == ()
+    monkeypatch.undo()
+
+    share = _os_error(2, "The network path was not found", winerror)
+    faulted = _fault_the_open_and_its_screen(monkeypatch, checked, share, share)
+    with pytest.raises(BackupError, match="swapped.toml"):
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted == [checked], "the fault ran"
+
+
+@pytest.mark.parametrize(
+    ("code", "winerror"), [(5, None), (22, 64)], ids=["eio", "netname-deleted"]
+)
+async def test_a_config_file_whose_screen_fails_after_a_failed_open_fails_the_backup(
+    tmp_path, key_b64, monkeypatch, code, winerror
+) -> None:
+    """A file the walk screened, whose confined open then fails and whose ``lstat`` after it
+    fails for a reason other than absence, such as EIO or a Windows share whose name was deleted,
+    fails the backup, naming the file, as the add by name did before vault BACKLOG #6573. It is
+    not passed over."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    fault = _os_error(code, "I/O fault", winerror)
+    faulted = _fault_the_open_and_its_screen(
+        monkeypatch, checked, _os_error(13, "Permission denied"), fault
+    )
+    with pytest.raises(BackupError, match="swapped.toml"):
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted == [checked], "the fault ran"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the final-path check is Windows-only")
+async def test_a_config_file_whose_final_path_cannot_be_read_is_added_by_name(
+    tmp_path, key_b64, monkeypatch
+) -> None:
+    """On Windows a file whose final path cannot be read with an error other than the ones that
+    say the volume does not do that, such as ERROR_PATH_NOT_FOUND on a volume mounted with no
+    drive letter, is added by its name, as it was before vault BACKLOG #6573, rather than failing
+    every backup of that config dir. The control is the same error from the confined open itself
+    with the final path readable, which still fails the backup, naming the file."""
+    import messagefoundry.pipeline.dr_backup as dr_backup
+    import messagefoundry.transports.file as file_mod
+
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = os.path.normcase(os.fspath((cfg / "swapped.toml").resolve()))
+    real_final = file_mod._handle_final_path
+    failed: list[str] = []
+
+    def final_path(handle: int) -> str:
+        found = real_final(handle)
+        if os.path.normcase(file_mod._plain(found)) == checked:
+            failed.append(found)
+            raise _os_error(2, "The system cannot find the path specified", 3)
+        return found
+
+    monkeypatch.setattr(file_mod, "_handle_final_path", final_path)
+    monkeypatch.setattr(dr_backup, "_handle_final_path", final_path)
+    result, names, tar_bytes = await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert failed, "the final-path fault ran"
+    assert names == [
+        "config/feed.py",
+        "config/keep/plain.txt",
+        "config/sub/secret.txt",
+        "config/swapped.toml",
+    ]
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r") as tar:
+        member = tar.extractfile("config/swapped.toml")
+        assert member is not None and member.read() == b"#" * 100
+    assert result.config_skipped_files == ()
+    monkeypatch.undo()
+
+    # The control: the open itself fails so, and the final path reads, so the backup fails.
+    real_open = file_mod._open_confined
+
+    def open_confined(path: Path, base: Path, root_real: Path) -> tuple[int, os.stat_result]:
+        if path.name == "swapped.toml":
+            raise _os_error(2, "The system cannot find the path specified", 3)
+        return real_open(path, base, root_real)
+
+    monkeypatch.setattr(dr_backup, "_open_confined", open_confined)
+    (tmp_path / "control").mkdir()
+    with pytest.raises(BackupError, match="swapped.toml"):
+        await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
+
+
 @pytest.mark.parametrize(
     "make_link", [_make_junction, _make_dir_symlink], ids=["junction", "symlink"]
 )
