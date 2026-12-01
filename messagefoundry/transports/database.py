@@ -6097,8 +6097,10 @@ def _credential_free_detail(exc: BaseException) -> str:
     such as ``KeyError('MRN42')``, is named by its type alone, as one with no such shape is, so the
     detail does not show which it was (vault BACKLOG #8353, item 4). It never raises: an error
     whose state cannot be read, such as one whose ``sqlstate`` attribute raises, is named by its
-    type and a fixed note. The line is built once, from the state read once: a second render
-    could read the attribute again, find nothing, and print the error's text."""
+    type and a fixed note. The line is built once, from the state those two calls read: the
+    ``sqlstate`` attribute once, and for a driver not in the SQLSTATE allow-list once more where
+    :func:`_shown_state` compares it. No second render follows, which could read the attribute
+    again, find nothing, and print the error's text."""
     try:
         shown = _shown_state(_log_sqlstate(exc), exc)
         return _state_line(exc, shown) if shown else type(exc).__name__

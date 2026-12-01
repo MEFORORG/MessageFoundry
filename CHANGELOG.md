@@ -18,7 +18,7 @@ All notable changes to MessageFoundry are documented here. The format follows
   now of the drivers whose first argument IS a state, pyodbc alone, read from the error's exact
   class: a subclass another module defines is not read as pyodbc's. Any other driver's error
   names a state only from its own `sqlstate` attribute, as asyncpg's and psycopg's carry;
-  otherwise it names none, for example `psycopg.errors.UniqueViolation: [driver message withheld]`. The
+  otherwise it names none, and a traceback line reads `<module>.<type>: [driver message withheld]`. The
   store's own SQLSTATE reader, which the store CLI and its close log print from, is unchanged and
   still reads the first argument of an asyncpg error with no `sqlstate`. The connector still
   classifies an error by that shape, so its disposition is unchanged. Two of the connector's

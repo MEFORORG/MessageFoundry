@@ -2038,8 +2038,8 @@ a logged traceback line and the one-line reason the engine's redaction gives for
 the same rule: any other driver's error names a SQLSTATE only from its own `sqlstate` attribute,
 such as asyncpg's or psycopg's, and otherwise names none, even when its message is five digits or
 uppercase letters, because that message can be a value. On a traceback line it then reads
-`<module>.<type>: [driver message withheld]`, for example
-`psycopg.errors.UniqueViolation: [driver message withheld]`, and on this connector's own log
+`<module>.<type>: [driver message withheld]`, the error class's module and name with no state,
+and on this connector's own log
 lines `<type> [driver message withheld]`. To see the state, read the server's own log.
 
 **Connection faults (BACKLOG #5713).** Some permanent failures are the connection's, not the
