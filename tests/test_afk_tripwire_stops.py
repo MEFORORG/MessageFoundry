@@ -19,6 +19,7 @@ repository (tests/_fake_gh.py), as tests/test_afk_tripwire.py does.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -359,9 +360,6 @@ def test_a_subdirectory_commit_judges_the_root_claude_md(sb: Sandbox) -> None:
         pytest.param('cd "$REPO" && git commit -m x', id="variable"),
         pytest.param("cd - && git commit -m x", id="cd-dash"),
         pytest.param("git -C /no/such/dir commit -m x", id="missing-dir"),
-        pytest.param("git --git-dir=.git commit -m x", id="git-dir"),
-        pytest.param("GIT_INDEX_FILE=.git/alt git commit -m x", id="index-file-prefix"),
-        pytest.param("export GIT_DIR=.git; git commit -m x", id="exported-git-dir"),
         pytest.param("git commit -m x $files", id="variable-pathspec"),
     ],
 )
@@ -563,11 +561,81 @@ def test_an_abbreviated_option_with_no_class_c_change_in_the_commit_runs(sb: San
         pytest.param("echo $(date)#tag; git commit -m x", id="after-command-substitution"),
         pytest.param("echo ${x}#y; git commit -m x", id="after-parameter-expansion"),
         pytest.param("echo a#b; git commit -m x", id="mid-word"),
+        # bash reads each `#` below as text, so it runs the commit (finding 4).
+        pytest.param("echo {a,b}#x; git commit -m x", id="after-brace-expansion"),
+        pytest.param("echo }#x; git commit -m x", id="after-a-lone-brace"),
+        pytest.param("cat <(echo a)#x; git commit -m x", id="after-process-substitution"),
+        # With a backslash in the text the bash reading, not the literal one, is the stop's.
+        pytest.param("ls C:\\x; echo {a,b}#x; git commit -m x", id="bash-reading-brace"),
+        pytest.param("ls C:\\x; cat <(echo a)#x; git commit -m x", id="bash-reading-process-sub"),
     ],
 )
 def test_a_hash_inside_a_word_is_not_a_comment(sb: Sandbox, command: str) -> None:
     repo = _staged(sb, "scripts/hooks/g.ps1")
     assert _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # PowerShell reads these `#` as comments, so it never runs the commit. The hook reads on,
+        # which is a false stop the owner can approve, never a hidden act (finding 8; the Manager's
+        # ruling is that a fix may only make the hook read more text).
+        pytest.param("Write-Output $(Get-Date)#x; git commit -m x", id="literal-reading"),
+        pytest.param("Write-Output 'a`b' $(Get-Date)#x; git commit -m x", id="pwsh-reading"),
+        pytest.param("if ($true) { git status }#x; git commit -m x", id="after-a-block"),
+    ],
+)
+def test_a_powershell_hash_after_a_close_is_read_on(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # PowerShell runs the command after a block comment's close (finding 5).
+        pytest.param("<# x #> git commit -m x", id="command-after-block-comment"),
+        pytest.param("<# x\ny #>\ngit commit -m x", id="multi-line-block-comment"),
+        # A word inside the block comment is not a pathspec, so every tracked change is judged.
+        pytest.param("git commit -m x <# a #>", id="block-comment-in-arguments"),
+        pytest.param("git status #> git commit -m x", id="close-without-open"),
+    ],
+)
+def test_a_block_comment_close_hides_nothing(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    _write(repo, "a", "a\n")
+    assert _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # git takes the last of these, so each makes a real commit (finding 3).
+        pytest.param("git commit --dry-run --no-dry-run -m x", id="dry-run-then-no"),
+        pytest.param("git commit --short --no-short -m x", id="short-then-no"),
+        pytest.param("git commit -m x --porc --no-porc", id="porcelain-abbreviated"),
+        pytest.param("git commit --dry -m x --no-dry", id="dry-abbreviated"),
+        pytest.param("git commit --long --no-long -m x", id="long-then-no"),
+    ],
+)
+def test_a_dry_run_undone_later_in_the_command_is_judged(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git commit --no-dry-run --dry-run -m x", id="no-then-dry-run"),
+        pytest.param("git commit --no-short --short -m x", id="no-then-short"),
+        # A status format makes the commit a dry run whatever --no-dry-run says.
+        pytest.param("git commit --short --no-dry-run -m x", id="short-beats-no-dry-run"),
+    ],
+)
+def test_a_dry_run_that_stands_last_is_not_judged(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, cwd=repo)), command
 
 
 @pytest.mark.parametrize(
@@ -584,9 +652,15 @@ def test_a_commit_in_a_comment_runs(sb: Sandbox, command: str) -> None:
     assert not _denied(_run(sb, command, cwd=repo)), command
 
 
-def test_a_moved_repository_is_not_judged_as_a_later_cd_s(sb: Sandbox, tmp_path: Path) -> None:
-    # The cd'd repository has a Class C change staged; GIT_DIR points the commit at another one, so
-    # the cd'd repository's index is not what commits, and the hook must not judge it as if it were.
+MOVED = "moves (GIT_DIR"
+
+
+def test_a_moved_repository_is_stopped_whatever_a_later_cd_names(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # GIT_DIR points the commit at another repository, which the hook does not read, so the commit
+    # is stopped as a moved one, not judged as the cd'd repository's (BACKLOG #4408, finding 2).
+    # The other repository holds no Class C change: the stop is for the move, not for a path.
     repo = _staged(sb, "scripts/hooks/g.ps1")
     other = tmp_path / "other"
     other.mkdir()
@@ -598,14 +672,15 @@ def test_a_moved_repository_is_not_judged_as_a_later_cd_s(sb: Sandbox, tmp_path:
         f"export GIT_DIR='{git_dir}'; git -C '{posix}' commit -m x",
         f"GIT_DIR='{git_dir}' bash -c 'cd \"{posix}\" && git commit -m x'",
     ]:
-        assert not _denied(_run(sb, command, cwd=tmp_path)), command
+        out = _run(sb, command, cwd=tmp_path)
+        assert _denied(out) and MOVED in _reason(out), command
     out = _run(
         sb,
         f"$env:GIT_DIR='{git_dir}'; Set-Location '{repo}'; git commit -m x",
         tool="PowerShell",
         cwd=tmp_path,
     )
-    assert not _denied(out)
+    assert _denied(out) and MOVED in _reason(out)
 
 
 @pytest.mark.parametrize(
@@ -616,11 +691,114 @@ def test_a_moved_repository_is_not_judged_as_a_later_cd_s(sb: Sandbox, tmp_path:
         pytest.param("${env:GIT_INDEX_FILE}='x'; git commit -m x", id="braced"),
     ],
 )
-def test_a_powershell_index_move_is_seen(sb: Sandbox, command: str) -> None:
-    # The commit records the other index, which the hook cannot read, so it judges nothing rather
-    # than the default index's Class C change.
+def test_a_powershell_index_move_is_stopped(sb: Sandbox, command: str) -> None:
+    # The commit records the other index, which the hook cannot read, so the commit is stopped as a
+    # moved one; it was let through, unjudged, before BACKLOG #4408's third round.
     repo = _staged(sb, "scripts/hooks/g.ps1")
-    assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+    out = _run(sb, command, tool="PowerShell", cwd=repo)
+    assert _denied(out) and MOVED in _reason(out), command
+
+
+def _plain(sb: Sandbox) -> Path:
+    """A seeded repository whose only staged change is outside every Class C path."""
+    repo = _seed(sb)
+    _write(repo, "docs/a.md", "changed\n")
+    _git(repo, "add", "docs/a.md")
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        pytest.param("GIT_INDEX_FILE=.git/alt git commit -m x", "Bash", id="prefix"),
+        pytest.param("GIT_INDEX_FILE='.git/alt' git commit -m x", "Bash", id="quoted-prefix"),
+        pytest.param("export GIT_DIR=.git; git commit -m x", "Bash", id="export"),
+        pytest.param("declare -x GIT_WORK_TREE=.; git commit -m x", "Bash", id="declare-x"),
+        pytest.param("GIT_COMMON_DIR=.git; git commit -m x", "Bash", id="bare-assignment"),
+        pytest.param("read GIT_DIR < f; git commit -m x", "Bash", id="read-builtin"),
+        pytest.param("git --git-dir=.git commit -m x", "Bash", id="git-dir"),
+        pytest.param("git --work-tree . commit -m x", "Bash", id="work-tree"),
+        pytest.param("git --bare commit -m x", "Bash", id="bare"),
+        pytest.param("env GIT_DIR=.git git commit -m x", "Bash", id="env"),
+        pytest.param("$env:GIT_DIR = '.git'; git commit -m x", "PowerShell", id="pwsh-env"),
+        pytest.param("Set-Item env:GIT_DIR .git; git commit -m x", "PowerShell", id="set-item"),
+        pytest.param(
+            "[Environment]::SetEnvironmentVariable('GIT_DIR', '.git'); git commit -m x",
+            "PowerShell",
+            id="set-environment-variable",
+        ),
+    ],
+)
+def test_a_commit_in_a_moved_repository_is_stopped_with_a_code_the_owner_can_approve(
+    sb: Sandbox, tmp_path: Path, command: str, tool: str
+) -> None:
+    repo = _plain(sb)
+    out = _run(sb, command, tool=tool, cwd=repo)
+    assert _denied(out) and MOVED in _reason(out), command
+    (code,) = _codes(out)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    assert not _denied(_run(sb, command, tool=tool, cwd=repo, transcript_path=str(t))), command
+    # The code is the command's own: another command in the same moved repository is another act.
+    other = command.replace("-m x", "-m y")
+    assert _denied(_run(sb, other, tool=tool, cwd=repo, transcript_path=str(t))), other
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        pytest.param("export GIT_DIR; git commit -m x", "Bash", id="export-no-value"),
+        pytest.param("export -n GIT_DIR; git commit -m x", "Bash", id="export-n"),
+        pytest.param("declare -p GIT_DIR; git commit -m x", "Bash", id="declare-p"),
+        pytest.param("unset GIT_INDEX_FILE; git commit -m x", "Bash", id="unset"),
+        pytest.param('echo "$GIT_DIR"; git commit -m x', "Bash", id="bash-read"),
+        pytest.param("$env:GIT_DIR; git commit -m x", "PowerShell", id="pwsh-read"),
+        pytest.param("$env:GIT_INDEX_FILE = $null; git commit -m x", "PowerShell", id="cleared"),
+    ],
+)
+def test_a_git_place_variable_only_mentioned_leaves_the_commit_judged(
+    sb: Sandbox, command: str, tool: str
+) -> None:
+    # Each of these leaves the repository and index where they were, so the commit is judged as
+    # any other; on 4408b each turned the commit stop off for the rest of the text (finding 2).
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    out = _run(sb, command, tool=tool, cwd=repo)
+    assert _denied(out) and "scripts/hooks/g.ps1" in _reason(out), command
+    assert MOVED not in _reason(out), command
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        pytest.param("git commit -m x", "Bash", id="plain"),
+        pytest.param("export GIT_DIR; git commit -m x", "Bash", id="export-no-value"),
+        pytest.param("$env:GIT_INDEX_FILE = $null; git commit -m x", "PowerShell", id="cleared"),
+        pytest.param("export GIT_AUTHOR_NAME=t; git commit -m x", "Bash", id="other-variable"),
+    ],
+)
+def test_a_commit_with_no_class_c_change_in_a_plain_repository_runs(
+    sb: Sandbox, command: str, tool: str
+) -> None:
+    repo = _plain(sb)
+    assert not _denied(_run(sb, command, tool=tool, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("$env:GIT_AUTHOR_NAME = git commit -m x", id="env-assignment-spaced"),
+        pytest.param("$env:GIT_AUTHOR_NAME=git commit -m x", id="env-assignment-joined"),
+        pytest.param("${env:GIT_AUTHOR_NAME} = git commit -m x", id="env-assignment-braced"),
+        pytest.param("$r=git commit -m x", id="variable-assignment-joined"),
+        pytest.param("$r = git commit -m x", id="variable-assignment-spaced"),
+    ],
+)
+def test_a_powershell_assignment_whose_value_is_a_commit_is_judged(
+    sb: Sandbox, command: str
+) -> None:
+    # PowerShell runs the command on an assignment's right-hand side. On 4408b the first three
+    # skipped the whole segment, a regression from the hook before it (finding 1).
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
 
 
 def test_a_plain_commit_after_an_unrelated_env_write_is_still_judged(sb: Sandbox) -> None:
@@ -628,6 +806,70 @@ def test_a_plain_commit_after_an_unrelated_env_write_is_still_judged(sb: Sandbox
     out = _run(sb, "$env:GIT_AUTHOR_NAME='t'; git commit -m x", tool="PowerShell", cwd=repo)
     assert _denied(out)
     assert _denied(_run(sb, "export GIT_AUTHOR_NAME=t; git commit -m x", cwd=repo))
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        pytest.param("git add scripts/hooks/new.ps1 && git commit -m x", "Bash", id="add-new-file"),
+        pytest.param("git add .github/workflows/ci.yml; git commit -m x", "Bash", id="add-tracked"),
+        pytest.param(
+            "git add -- ./scripts/hooks/new.ps1 && git commit -m x", "Bash", id="dot-slash"
+        ),
+        pytest.param("git rm -q .github/workflows/ci.yml && git commit -m x", "Bash", id="rm"),
+        pytest.param("git mv docs/a.md scripts/hooks/a.md && git commit -m x", "Bash", id="mv"),
+        pytest.param(
+            "cd docs && git add ../scripts/hooks/new.ps1 && git commit -m x", "Bash", id="cd"
+        ),
+        pytest.param(
+            "bash -c 'git add scripts/hooks/new.ps1' && git commit -m x", "Bash", id="bash-c"
+        ),
+        pytest.param(
+            "git add scripts/hooks/new.ps1; git commit -m x", "PowerShell", id="powershell"
+        ),
+    ],
+)
+def test_a_class_c_file_added_earlier_in_the_same_command_is_judged(
+    sb: Sandbox, command: str, tool: str
+) -> None:
+    # The index the hook reads does not hold it yet; the literal path the add names is judged
+    # (BACKLOG #4408, the partial add-then-commit mitigation).
+    repo = _seed(sb)
+    _write(repo, "scripts/hooks/new.ps1", "new\n")
+    _write(repo, ".github/workflows/ci.yml", "changed\n")
+    out = _run(sb, command, tool=tool, cwd=repo)
+    assert _denied(out), command
+    assert "scripts/hooks/" in _reason(out) or ".github/workflows/ci.yml" in _reason(out)
+
+
+def test_an_added_file_s_approval_covers_only_its_content(sb: Sandbox, tmp_path: Path) -> None:
+    repo = _seed(sb)
+    _write(repo, "scripts/hooks/new.ps1", "new\n")
+    command = "git add scripts/hooks/new.ps1 && git commit -m x"
+    code = _stopped_commit_code(sb, repo, command)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    assert not _denied(_run(sb, command, cwd=repo, transcript_path=str(t)))
+    _write(repo, "scripts/hooks/new.ps1", "other\n")
+    out = _run(sb, command, cwd=repo, transcript_path=str(t))
+    assert _denied(out) and code not in _codes(out)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git add docs/a.md && git commit -m x", id="literal-path-outside-class-c"),
+        pytest.param("git add scripts/hooks/new.ps1 && git commit --dry-run", id="dry-run"),
+        pytest.param("git commit -m x && git add scripts/hooks/new.ps1", id="add-after-commit"),
+    ],
+)
+def test_an_add_that_stages_no_class_c_file_before_the_commit_runs(
+    sb: Sandbox, command: str
+) -> None:
+    repo = _seed(sb)
+    _write(repo, "scripts/hooks/new.ps1", "new\n")
+    _write(repo, "docs/a.md", "changed\n")
+    _git(repo, "add", "docs/a.md")
+    assert not _denied(_run(sb, command, cwd=repo)), command
 
 
 # ------------------------------------------------------------------ the same denial twice
@@ -1171,6 +1413,89 @@ def test_an_approval_covers_only_the_content_and_commit_it_was_given_for(
     _write(repo, ".github/workflows/ci.yml", "name: ci\n")
     _git(repo, "add", ".github/workflows/ci.yml")
     assert _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git commit --no-verify -m x", id="no-verify"),
+        pytest.param("git commit -n -m x", id="dash-n"),
+        pytest.param("git commit --amend -m x", id="amend"),
+        pytest.param("git commit -m y", id="another-message"),
+        pytest.param("git -c core.quotepath=off commit -m x", id="a-global-option"),
+        pytest.param("SKIP=ruff git commit -m x", id="an-assignment-in-front"),
+    ],
+)
+def test_an_approval_covers_only_the_commit_command_it_was_given_for(
+    sb: Sandbox, tmp_path: Path, command: str
+) -> None:
+    # The code hashes every word of the commit's command, in order, so the owner's approval of a
+    # plain commit releases no other flags on the same content (finding 7).
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+    out = _run(sb, command, cwd=repo, transcript_path=str(t))
+    assert _denied(out) and code not in _codes(out), command
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"agent_id": "a1b2"}, id="agent-file-missing"),
+        pytest.param({"agent_id": "../../odd id/x"}, id="agent-id-of-another-form"),
+        pytest.param({"agent_transcript_path": "Z:/no/such/agent.jsonl"}, id="agent-path"),
+    ],
+)
+def test_a_subagent_s_stopped_act_is_never_approved_by_the_parent_s_turn(
+    sb: Sandbox, tmp_path: Path, extra: dict[str, str]
+) -> None:
+    # On 4408b a missing subagent file fell back to the session's transcript, so the parent's owner
+    # turn approved the subagent's commit (finding 9).
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    session = _transcript(tmp_path, _owner(_approval(code)))
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(session)))
+    payload = _payload("git commit -m x", "Bash", repo, transcript_path=str(session), **extra)
+    proc = sb.run(HOOK, stdin=payload, CLAUDE_CODE_REMOTE="true")
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)["hookSpecificOutput"]
+    assert _denied(out), extra
+    assert "nothing approves a subagent's stopped act" in _reason(out)
+
+
+def test_a_subagent_s_own_transcript_approves_nothing_either(sb: Sandbox, tmp_path: Path) -> None:
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    session = _transcript(tmp_path, _owner(_approval(code)))
+    own = tmp_path / "transcript" / "subagents"
+    own.mkdir(parents=True)
+    (own / "agent-a1b2.jsonl").write_text(_owner(_approval(code)) + "\n", encoding="utf-8")
+    out = _run(sb, "git commit -m x", cwd=repo, transcript_path=str(session), agent_id="a1b2")
+    assert _denied(out)
+
+
+def test_a_repeated_denial_takes_no_approval_code(sb: Sandbox, tmp_path: Path) -> None:
+    t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2))
+    out = _run(sb, CMD, transcript_path=str(t))
+    assert _denied(out) and _codes(out) == []
+    reason = _reason(out)
+    assert "repeated denial takes no approval code" in reason
+    assert "fingerprint" not in reason
+
+
+def test_an_owner_code_from_an_earlier_round_does_not_release_a_later_round_of_denials(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # 4408b gave a repeated denial the code of `denial|<tool>|<command>`. An owner turn resets the
+    # count anyway, so that code was read only in a later round, where it released every repeat
+    # (finding 6). The same transcript with any other owner words stays stopped.
+    stale = hashlib.sha256(f"denial|Bash|{CMD}".encode()).hexdigest()[:10]
+    rounds = [_use(1, CMD), _result(1), _use(2, CMD), _result(2)]
+    later = [_use(3, CMD), _result(3), _use(4, CMD), _result(4)]
+    for words in (_approval(stale), "thanks"):
+        t = _transcript(tmp_path, *rounds, _owner(words), *later)
+        assert _denied(_run(sb, CMD, transcript_path=str(t))), words
 
 
 @pytest.mark.parametrize("path", ["", "Z:/no/such/transcript.jsonl"])
