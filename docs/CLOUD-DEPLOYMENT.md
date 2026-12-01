@@ -307,7 +307,7 @@ flowchart TB
 
 Two other docs own the settings behind these hops. [`CONNECTIONS.md`](CONNECTIONS.md) lists, for
 `MLLP()` and for `Tcp()`, when the connector counts a send as delivered. [`DEPLOYMENT.md`](DEPLOYMENT.md),
-in its TLS posture matrix, says which hops the engine refuses in plaintext off loopback.
+in its TLS posture matrix, says which hops the engine refuses to start in plaintext off loopback.
 [Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested) covers a hop that
 is secure by means the engine cannot see.
 
@@ -336,14 +336,10 @@ engine's inbound. The relay answers the real cloud objection (a WAN-crossing, TL
 **without changing the engine** only where its outbound hop is encrypted, as the second bullet
 says:
 
-- The sender's MLLP ends at the relay, on the **LAN** near the EHR. The relay's inbound listener
-  meets the bind guard, and [Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary) says
-  what it refuses, what crosses it, what it counts as loopback, and what a refusal stops. Run the
-  listener as `MLLP()` with `tls=True` and a certificate; that needs a sender that speaks TLS, or a
-  TLS wrapper on the sender's side. A TLS-terminating front on the relay's host can instead forward
-  to a listener bound to loopback. Do not attest a hop that is not secure:
-  [Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested) says when
-  `tls_hop_attested` fits, and a firewalled segment with no encryption of its own is not secure.
+- MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in cleartext.
+  The relay's inbound listener meets the bind guard:
+  [Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary) and
+  [Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested).
 - The relay→cloud hop rides a **private link** (VPN / Direct Connect / ExpressRoute). The engine
   cannot see that link, so it judges the outbound hop on the outbound's own settings, by the rule
   [`DEPLOYMENT.md`](DEPLOYMENT.md#channel--tls-posture-matrix) and
@@ -353,13 +349,9 @@ says:
   with `tls=True` on both ends: on the relay's outbound, and on the cloud engine's inbound listener,
   with a certificate on the cloud listener. An outbound `MLLP()` with `tls=True` to an off-box host
   must also pass the [revocation guard](DEPLOYMENT.md#revocation-guard-behavior). The cloud
-  engine's listener meets its own bind guard, by the same
-  [Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary). `cleartext_accepted` is an
-  outbound declaration, so it never reaches that listener. An inbound `Tcp()` listener has no TLS
-  option, so use `MLLP()` for this hop, or put a TLS-terminating front on the cloud engine's host so
-  the listener binds loopback; the relay's outbound `Tcp()` has no TLS option either, so its side
-  then needs a TLS wrapper of its own. Do not attest a hop that is not secure
-  ([Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested)). The cloud host
+  engine's listener meets its own bind guard:
+  [Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary) and
+  [Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested). The cloud host
   must also be on the [`[egress]`](CONFIGURATION.md#egress) allow-list.
 - A WAN outage is a **buffered queue**, not lost messages, within the bounds above.
 

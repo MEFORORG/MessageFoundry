@@ -735,8 +735,9 @@ Document which pattern you chose; the §6 runbook's sender-repoint step executes
    and on-promotion `reset_stale_inflight` re-pends in-flight rows. Any
    `[cluster].acquire_delay_seconds` set on it (§5.1) counts from when the dead leader's lease
    expired, on the database's clock, not from this start: if the lease expired less than that delay
-   ago, the claim waits out the remainder. If that is too long, lower it before the start, in its service config, or in its
-   `MEFOR_CLUSTER_ACQUIRE_DELAY_SECONDS` if one is set, which wins over the file.
+   ago, the claim waits out the remainder. If that is too long, lower it in its service config before the start; a
+   `MEFOR_CLUSTER_ACQUIRE_DELAY_SECONDS` in the service's environment wins over the file, so change
+   or remove it there if one is set.
    The claim holds only for a promotable
    node: a DR engine set `[cluster].promotable = false` (§5.1) never acquires or renews the lease,
    so this start leaves it a non-leader and, with the hospital engines down, the cluster with no
@@ -797,11 +798,11 @@ So **before you RESUME** the old primary:
 1. Confirm the two engine configs are **identical** before promoting (§5.1; a divergent config can
    dead-letter rows on promotion).
 2. **Stop the DR engine cold (§5.1).** First confirm on `/cluster/nodes` that a primary-DC engine
-   is running and promotable: with none, stopping the DR engine leaves the cluster with no leader,
-   so start one first and wait until `/cluster/nodes` shows it promotable.
+   is running and promotable: with none, stopping the DR engine leaves the cluster with no leader.
    If you made the DR engine promotable at activation (runbook step 5), set `[cluster].promotable =
-   false` in its service config again, so a later stray start cannot take the lease, and undo any
-   `MEFOR_CLUSTER_PROMOTABLE` or lowered `acquire_delay_seconds` you changed then. Then run this
+   false` in its service config again, so a later stray start cannot take the lease. Undo any
+   `MEFOR_CLUSTER_PROMOTABLE` or `acquire_delay_seconds` change you made at activation, in the file
+   or the service's environment, whether or not you changed `promotable`. Then run this
    on the DR engine VM, in an elevated PowerShell, with the same `$n` as the §5.1 line. It sets the
    start type back to manual and stops the service. The clean stop releases the lease immediately,
    and the primary-DC standby promotes in ≈ one heartbeat: this is §5.3's recovery mechanism, used
