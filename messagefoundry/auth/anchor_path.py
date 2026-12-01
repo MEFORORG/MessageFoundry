@@ -12,12 +12,15 @@ anchor, from the volume root down, with each link spliced in and each link objec
 
 On a directory it counts only the rights that remove or rename an entry. Adding files is not one of
 them. That distinction is what lets ``C:\\`` and ``C:\\ProgramData`` pass as Windows ships them,
-while a directory granting delete-child to an untrusted principal refuses.
+while a directory granting delete-child to an untrusted principal refuses. The one exception is on
+POSIX: where the next entry in the chain is missing from a sticky folder others can write, adding
+it is the attack, so that refuses too (:func:`posix_path_verdict`, vault BACKLOG #6063).
 
 The verdict is tri-state, like the file arm's:
 
 * ``True`` -- every object in the chain was read, and only trusted principals can replace anything.
-* ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain.
+* ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain,
+  or, on POSIX, create a missing part of it in a sticky shared folder.
 * ``None`` -- nothing was found insecure, but something could not be read or described.
 
 A definite ``False`` anywhere beats ``None``: the walk evaluates every object it reached, even
@@ -1124,6 +1127,14 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
     return [finding for finding in found if finding is not None]
 
 
+def _posix_names(text: str) -> list[str]:
+    """The names in a POSIX path or link target, with a trailing ``/`` read as a trailing ``.``:
+    the kernel opens no file through ``file/``, as through ``file/.``, so the walk must not drop
+    it (vault BACKLOG #6063)."""
+    names = [c for c in text.split("/") if c]
+    return [*names, "."] if names and text.endswith("/") else names
+
+
 def posix_path_verdict(
     path: str,
     *,
@@ -1144,8 +1155,8 @@ def posix_path_verdict(
     write bit. A link's own mode means nothing, and its owner counts only through the sticky rule.
     An entry missing from a sticky folder others can write is definite too, since any of them can
     create it; an entry missing elsewhere, or one that could not be read, is indeterminate. A path
-    that continues past a file, a trailing ``/.`` included, is indeterminate, and the file's own
-    findings are still made (vault BACKLOG #6063).
+    that continues past a file, a trailing ``/`` or ``/.`` included, is indeterminate, and the
+    file's own findings are still made (vault BACKLOG #6063).
 
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
@@ -1188,7 +1199,7 @@ def posix_path_verdict(
                 )
             )
 
-    todo = [c for c in path.split("/") if c]
+    todo = _posix_names(path)
     cur = "/"
     hops = 0
     regular: str | None = None
@@ -1220,38 +1231,36 @@ def posix_path_verdict(
         writable = _posix_folder_write_finding(cur, cur_st)
         if writable is not None:
             findings.append(writable)
-        elif cur_st.mode & 0o022 and isinstance(missing, FileNotFoundError):
-            # A sticky folder others can write: any of them can create the missing entry, and
-            # would own it. Named on the entry, as the link case below is; the unread finding
-            # below still follows, for a caller that keeps only that one.
-            findings.append(
-                ChainFinding(
-                    child,
-                    DIRECTORY if todo else FILE,
-                    True,
-                    "it does not exist, and the folder that would hold it lets others add "
-                    "entries, so another account could create it",
+        elif cur_st.mode & 0o022:
+            # A sticky folder others can write. The entry's owner decides who can replace it, so
+            # each finding names the entry, never the shared folder: the fix belongs on the entry.
+            if isinstance(missing, FileNotFoundError):
+                # Any of them can create the missing entry, and would own it. The unread finding
+                # below still follows, for a caller that keeps only that one.
+                findings.append(
+                    ChainFinding(
+                        child,
+                        DIRECTORY if todo else FILE,
+                        True,
+                        "it does not exist, and the folder that would hold it lets others add "
+                        "entries, so another account could create it",
+                    )
                 )
-            )
-        elif (
-            cur_st.mode & 0o022
-            and child_st is not None
-            and child_st.uid not in trusted
-            and stat.S_ISLNK(child_st.mode)
-        ):
-            # In a sticky folder the entry's owner decides who can replace it, so the finding
-            # names the entry, never the shared folder: the fix belongs on the entry. A folder or
-            # file entry gets the same finding from its own owner test when it is visited.
-            findings.append(
-                ChainFinding(
-                    child,
-                    LINK,
-                    True,
-                    f"it is owned by uid {child_st.uid}, not root or the engine, and sits in "
-                    f"{cur!r}, which others can write to",
-                    owner=True,
+            elif (
+                child_st is not None and child_st.uid not in trusted and stat.S_ISLNK(child_st.mode)
+            ):
+                # A folder or file entry gets the same finding from its own owner test when it is
+                # visited.
+                findings.append(
+                    ChainFinding(
+                        child,
+                        LINK,
+                        True,
+                        f"it is owned by uid {child_st.uid}, not root or the engine, and sits in "
+                        f"{cur!r}, which others can write to",
+                        owner=True,
+                    )
                 )
-            )
         if child_st is None:
             # Checked after the directory, so a writable directory is still reported.
             findings.append(ChainFinding(child, PATH, False, f"it could not be read: {missing}"))
@@ -1274,7 +1283,7 @@ def posix_path_verdict(
                     ChainFinding(child, LINK, False, f"the link could not be read: {exc}")
                 )
                 break
-            todo = [c for c in target.split("/") if c] + todo
+            todo = _posix_names(target) + todo
             continue
         if stat.S_ISDIR(child_st.mode):
             visit(child, child_st, DIRECTORY)

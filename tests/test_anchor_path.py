@@ -1084,6 +1084,33 @@ def test_posix_a_missing_entry_in_a_sticky_shared_folder_refuses(
 
 
 @pytest.mark.parametrize(
+    ("anchor", "table", "links", "entry"),
+    [
+        ("/srv/g/ca.pem", {"/srv/g": (0, stat.S_IFDIR | 0o1770)}, {}, "/srv/g/ca.pem"),
+        ("/etc/ca.pem", {"/etc/ca.pem": (0, LNK)}, {"/etc/ca.pem": "/tmp/ca.pem"}, "/tmp/ca.pem"),
+    ],
+    ids=["group-writable-sticky", "dangling-link-into-tmp"],
+)
+def test_posix_a_missing_entry_in_other_sticky_shared_folders_refuses(
+    anchor: str, table: dict[str, tuple[int, int]], links: dict[str, str], entry: str
+) -> None:
+    """Vault BACKLOG #6063 (S12-13): a sticky folder only its group can write counts as shared,
+    and a root-owned link whose target is missing from ``/tmp`` is refused on the missing target.
+    Red under a rule that read only the other-write bit, or the indeterminate missing entry."""
+    v = _posix(anchor, {"/srv": (0, D755), **table}, links=links)
+    assert v.ok is False
+    assert [(f.path, f.kind) for f in v.findings if f.insecure] == [(entry, FILE)]
+
+
+def test_posix_a_missing_entry_in_a_non_sticky_shared_folder_names_only_the_folder() -> None:
+    """A folder others can write without the sticky bit already refuses on its own finding, so the
+    missing entry below it adds no second definite finding: the fix is the folder's."""
+    v = _posix("/srv/ww/ca.pem", {"/srv": (0, D755), "/srv/ww": (0, D777)})
+    assert v.ok is False
+    assert [f.path for f in v.findings if f.insecure] == ["/srv/ww"]
+
+
+@pytest.mark.parametrize(
     ("table", "error"),
     [
         ({}, FileNotFoundError),
@@ -1131,12 +1158,49 @@ def test_posix_a_path_past_a_file_keeps_the_files_definite_findings(
 ) -> None:
     """Vault BACKLOG #6063 (S12-14): a path that continues past a file is indeterminate, and the
     file's own definite findings are still made, so the verdict is insecure. Red under the elif
-    chain, where the indeterminate finding hid the write bit and the file type."""
+    chain, where the indeterminate finding hid the write bit and the file type; the foreign-owner
+    case is a control, since the owner finding was made before that chain and passes either way."""
     v = _posix(anchor, {"/srv": (0, D755), **table})
     assert v.ok is False
     assert any(f.insecure and definite in f.reason for f in v.findings), v.findings
     assert any(not f.insecure and "continues past a file" in f.reason for f in v.findings)
     assert v.regular_file is None
+
+
+@pytest.mark.parametrize(
+    ("anchor", "links"),
+    [
+        ("/etc/ssl/certs/ca-certificates.crt/", {}),
+        ("/etc/l", {"/etc/l": "/etc/ssl/certs/ca-certificates.crt/"}),
+        ("/etc/l", {"/etc/l": "ssl/certs/ca-certificates.crt/"}),
+    ],
+    ids=["path", "absolute-link-target", "relative-link-target"],
+)
+def test_posix_a_trailing_slash_after_a_file_does_not_pass(
+    anchor: str, links: dict[str, str]
+) -> None:
+    """Vault BACKLOG #6063 (S12-14): the kernel refuses ``file/`` as it refuses ``file/.``, in the
+    path or in a link target, so the walk reads a trailing ``/`` as a trailing ``.``. Red under the
+    split that dropped the empty last name and passed the path as the file."""
+    v = _posix(anchor, {"/etc/l": (0, LNK)} if links else {}, links=links)
+    assert v.ok is None
+    assert [f.reason for f in v.findings] == ["the path continues past a file"]
+    assert v.regular_file is None
+
+
+@pytest.mark.parametrize(
+    ("anchor", "links"),
+    [("/etc/ssl/certs/", {}), ("/etc/l", {"/etc/l": "/etc/ssl/certs/"}), ("/", {})],
+    ids=["folder", "link-to-folder", "root"],
+)
+def test_posix_a_trailing_slash_after_a_folder_still_names_a_folder(
+    anchor: str, links: dict[str, str]
+) -> None:
+    """The control for the test above: a trailing ``/`` after a folder, in the path or a link
+    target, still reaches that folder, which is not a file."""
+    v = _posix(anchor, {"/etc/l": (0, LNK)} if links else {}, links=links)
+    assert v.ok is False
+    assert [f.reason for f in v.findings] == ["the path names a directory, not a file"]
 
 
 @pytest.mark.parametrize(
