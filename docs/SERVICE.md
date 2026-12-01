@@ -194,7 +194,10 @@ Override any of them, e.g.:
     -Config D:\hl7\config -ServiceConfig D:\hl7\messagefoundry.toml -DataDir D:\MessageFoundry
 ```
 
-The install script is idempotent — re-running it reconfigures the existing service.
+The install script is idempotent — re-running it reconfigures the existing service. It refuses,
+before anything acts, when that service's environment holds entries it did not write, unless you
+pass `-KeepServiceEnvironment`
+([Reinstalling over a service that has environment entries](#reinstalling-over-a-service-that-has-environment-entries)).
 
 ### Configure off-box log forwarding before the first start
 
@@ -322,8 +325,11 @@ than that grant. At least a surviving inherit-only deny entry, and every object 
 refused. *(CORRECTED 2026-11-30, vault BACKLOG #8387 item 1: every other account's plain allow
 entry is now removed by SID, so an APPLICATION PACKAGE AUTHORITY one goes, and the read-back
 reads the raw security descriptor and refuses every object, conditional and compound allow
-entry, the service account's own included, so an object entry is listed. At least an object deny
-entry, and a surviving inherit-only deny entry, are still not refused.)* When the script does not read that provider, it refuses
+entry, the service account's own included, so an object entry is listed. At least a surviving
+inherit-only deny entry is still not refused.)* *(CORRECTED again 2026-11-30, vault BACKLOG #8387
+item 1: the deny read-back reads the raw security descriptor too, so an object or conditional
+deny entry that applies to the directory itself is refused. The script removes only the deny
+entries `Get-Acl` lists, as before, so it does not remove one of those.)* When the script does not read that provider, it refuses
 `-CustodyDir`.
 
 **The engine.** When `MEFOR_CUSTODY_DIRECTORY` is set, the host provider reads and writes the two
@@ -497,7 +503,9 @@ shows. The installer refuses an editable install, so a restart never runs whatev
 checkout has.
 
 **Reinstall** instead when paths or flags change (port, config dir, data dir) or the service
-definition drifted — the install script is idempotent (it stops and reconfigures in place):
+definition drifted — the install script is idempotent (it stops and reconfigures in place). It
+refuses, before anything acts, when the service's environment holds entries it did not write;
+the next section says what to do:
 
 ```powershell
 .\scripts\service\install-service.ps1 -Environment prod -Config D:\hl7\config -ServiceConfig D:\hl7\messagefoundry.toml   # elevated; re-points the exe + AppParameters
@@ -532,10 +540,23 @@ $kept = @((Get-Item -LiteralPath $key).GetValue('AppEnvironmentExtra') |
 Set-ItemProperty -LiteralPath $key -Name AppEnvironmentExtra -Type MultiString -Value $kept
 ```
 
-A string the refusal counts without showing has to be found by reading the list yourself, on
-the console of the host, where nothing is logged: `(Get-Item -LiteralPath $key).GetValue('AppEnvironment')`
-for NSSM's lists, and the same on `HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry` with
-`'Environment'` for the SCM's. Remove it the same way, by what it starts with.
+A string the refusal counts without showing may be part of a value, a secret included, so find it
+without printing any string. List each one's position and length, test a position against a name
+you expect, which prints only `True` or `False`, and drop the string by its position. For example,
+elevated, for NSSM's `AppEnvironment` (use `AppEnvironmentExtra` the same way, and for the SCM's
+list the service's own key, `HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry`, with
+`Environment`):
+
+```powershell
+$key = "HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry\Parameters"
+$list = @((Get-Item -LiteralPath $key).GetValue('AppEnvironment'))
+for ($i = 0; $i -lt $list.Count; $i++) { "{0}: {1} characters" -f $i, $list[$i].Length }
+$list[2].StartsWith('PATH=', [StringComparison]::OrdinalIgnoreCase)   # True or False only
+$kept = @(for ($i = 0; $i -lt $list.Count; $i++) { if ($i -ne 2) { $list[$i] } })
+Set-ItemProperty -LiteralPath $key -Name AppEnvironment -Type MultiString -Value $kept
+```
+
+When nothing is left, remove the value with `Remove-ItemProperty` instead.
 
 Do not clear the whole of `AppEnvironmentExtra` with `nssm reset`: the rerun reads the secrets
 directory the service names from it. Without that entry it falls back to `-SecretsDir` or the
@@ -1429,10 +1450,24 @@ acts, again just before it makes the folder, and again just before it locks it, 
 follows a junction to its target. After the data directory's own lockdown it walks the `logs` folder and every file in it
 without `icacls /T`, which follows a junction: an owner other than SYSTEM, Administrators or the
 service account becomes Administrators, the broad principals and every other account's own
-grant are removed by SID, and each item is read back. It leaves a deny entry where it is, and
-leaves alone, and names in a warning, a link, a junction, a reparse point and a hard-linked
-file, whose other names share its access list. Whatever it could not remove is a warning, as the
-data directory's lockdown is: remove it by hand.
+grant are removed by SID, and each item is read back. An entry marked inherited on an item that
+does not inherit counts as the item's own. It leaves a deny entry where it is, and leaves alone,
+and names in a warning, at least: a folder that is a junction, a link or a mounted folder; a file
+that is a symbolic link, or any file reparse point whose link type reads empty or cannot be read,
+since an item's own access list can hide a link's type, which names a file Data Deduplication or
+a tiering filter has optimized too; a file it reads as hard-linked, whose other names share its
+access list; and a file whose link count `fsutil hardlink list` cannot read. A plain grant it could
+not remove is a warning: remove it by hand.
+
+**It refuses, disabling the service, when the data directory, or an item in `logs` with entries
+of its own, has an access list it cannot read, or keeps an object, conditional (callback) or
+compound allow entry**, whoever that entry names, the service account and the two administrator
+ones included (vault BACKLOG #8387 item 1, as the secrets and custody directories already refuse).
+`icacls` and `Get-Acl`'s `.Access` do not list an object entry, and nothing in the script can tell
+who a conditional one lets in. The refusal names each entry. Remove it by hand with
+`Get-Acl` / `Set-Acl` or the folder's Security tab, then re-run; or point `-DataDir` at a folder
+only SYSTEM and Administrators can reach. The script removes no deny entry, since removing one
+would let in whoever it shut out.
 
 ### Who owns which log file, and what happens when one cannot be written
 

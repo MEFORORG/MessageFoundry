@@ -1387,6 +1387,7 @@ _ACL_FNS = [
     "Get-DataDirLinkProblem",
     "Get-ReparsePointAncestor",
     "Reset-LogTreeAcl",
+    "Get-LockdownReadBack",
 ]
 
 _windows_only = pytest.mark.skipif(
@@ -1802,6 +1803,207 @@ def test_a_data_directory_under_a_junction_is_refused_before_anything_changes(
     assert "logs" in got["extra"]["logs"] and "junction" in got["extra"]["logs"], (
         f"a junctioned logs folder under a plain data directory was not refused: {got}"
     )
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_data_dir_lockdown_refuses_an_object_entry_on_it_and_on_a_log_file(
+    tmp_path: Path, host: str
+) -> None:
+    """vault BACKLOG #8387 item 1, on the data directory. An object entry granting Users full
+    control is not in .Access and icacls cannot remove it, so the lockdown used to warn at most.
+    It now refuses, naming the entry on the data directory and on a log file, as the secrets and
+    custody lockdowns do, and still removes the plain Users grant beside it."""
+    got = _data_dir_run(
+        tmp_path,
+        prepare=rf"""
+  [IO.File]::WriteAllText((Join-Path $logs 'service.out.log'), 'x')
+  Add-Sddl $data '(OA;;FA;{_GUID};;BU)'
+  Add-Sddl (Join-Path $logs 'service.out.log') '(OA;;FR;{_GUID};;BU)'
+  & icacls $data /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+  $extra['planted'] = (Get-Acl -LiteralPath $data).Sddl + ' ' + (Get-Acl -LiteralPath (Join-Path $logs 'service.out.log')).Sddl
+""",
+        act="$r = Set-SecureDataDirAcl -Path $data -Account $me; if ($r) { throw $r }",
+        host=host,
+    )
+    planted = got["extra"]["planted"]
+    assert planted.count(_GUID) == 2, (
+        f"CONTROL FAILED: the object entries were not planted: {planted}"
+    )
+    refusal = got["refusal"]
+    assert "was not locked down" in refusal and "cannot judge or remove" in refusal, got
+    assert refusal.count("AccessAllowedObject entry") >= 2 and "service.out.log" in refusal, got
+    assert "removes no deny entry" in refusal, got
+    assert "S-1-5-32-545" not in got["logs"], f"the plain Users grant was not removed: {got}"
+
+
+def test_an_unread_list_is_a_data_dir_refusal() -> None:
+    """vault BACKLOG #8387 item 1: Get-LockdownReadBack reports an unread list as Unread, which
+    Set-SecureDataDirAcl and Reset-LogTreeAcl turn into a refusal, never a warning."""
+    text = _script_text()
+    m = re.search(r"(?ms)^function Set-SecureDataDirAcl \{.*?^\}", text)
+    assert m is not None, "Set-SecureDataDirAcl is missing"
+    fn = m.group(0)
+    assert "if ($left.Unread) { $refusals +=" in fn, "an unread data-directory list does not refuse"
+    assert "if ($problem.Refuse) { $refusals +=" in fn, "a log-tree refusal is only warned about"
+    assert re.search(r"if \(\$refusals\) \{\s*return", fn), "the refusals are collected but dropped"
+    assert re.search(
+        r"\$dataDirRefusal = Set-SecureDataDirAcl -Path \$DataDir.*?\n"
+        r"if \(\$dataDirRefusal\) \{\s*throw .*?Disable-RefusedService",
+        text,
+    ), "the installer does not refuse, disabling the service, on the data directory's refusal"
+
+
+@_windows_only
+def test_get_lockdown_read_back_names_an_unread_list(tmp_path: Path) -> None:
+    """The read-back's Unread arm, with Get-Acl made to throw and to return nothing. The control is
+    a real folder, which reads with no Unread."""
+    assert _SCRIPT is not None
+    real = tmp_path / "real"
+    real.mkdir()
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $res = @{{}}
+  $res['real'] = (Get-LockdownReadBack -Path {_psq(str(real))} -Account $me).Unread
+  function Get-Acl {{ param($LiteralPath, $ErrorAction) throw 'Attempted to perform an unauthorized operation.' }}
+  $res['threw'] = (Get-LockdownReadBack -Path 'C:\x' -Account $me).Unread
+  function Get-Acl {{ param($LiteralPath, $ErrorAction) }}
+  $res['nothing'] = (Get-LockdownReadBack -Path 'C:\x' -Account $me).Unread
+  $res | ConvertTo-Json -Compress
+"""
+    got = json.loads(
+        _ok(
+            _extract(
+                _SCRIPT, ["Get-LockdownReadBack", "Get-BroadAclResidue", "Get-DaclEntry"], body
+            ),
+            tmp_path,
+        )
+        .strip()
+        .splitlines()[-1]
+    )
+    assert got["real"] == "", f"CONTROL FAILED: a real folder read as unread: {got}"
+    assert "could not be read" in got["threw"], got
+    assert "read as nothing" in got["nothing"], got
+
+
+@_windows_only
+@pytest.mark.parametrize("protected", [True, False])
+def test_an_entry_marked_inherited_on_a_protected_log_item_is_judged(
+    tmp_path: Path, protected: bool
+) -> None:
+    """A1 review repair, Reset-LogTreeAcl. An entry flagged inherited on a list that does not
+    inherit came from nowhere above, so the data directory never judged it; the walk skipped it
+    as inherited. Set-Acl strips the flag from a protected list, so the list is stubbed: the same
+    Users entry, flagged inherited, is removed and read back when the list is protected, and left
+    as judged above when it is not (the control)."""
+    assert _SCRIPT is not None
+    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
+    logs.mkdir()
+    (logs / "service.out.log").write_text("x", encoding="utf-8")
+    body = rf"""
+  $seen = @{{ removed = 0; read = 0 }}
+  $isProtected = ${"true" if protected else "false"}
+  function Get-Acl {{
+    param($LiteralPath, $ErrorAction)
+    $o = [pscustomobject]@{{ AreAccessRulesProtected = $isProtected }}
+    $o | Add-Member -MemberType ScriptMethod -Name GetOwner -Value {{ param($t) [pscustomobject]@{{ Value = 'S-1-5-32-544' }} }}
+    $o
+  }}
+  function Get-DaclEntry {{
+    param($Acl)
+    [pscustomobject]@{{ Sid = 'S-1-5-32-545'; Name = 'BUILTIN\Users'; Allow = $true; Deny = $false
+      Plain = $true; Mask = [int64]1179817; InheritOnly = $false; ObjectInherit = $false
+      Inherited = $true; Type = 'AccessAllowed' }}
+  }}
+  function icacls {{ $global:LASTEXITCODE = 0 }}
+  function Remove-OtherAllowEntry {{ param($Path, $Account) $seen.removed++ }}
+  function Get-LockdownReadBack {{
+    param($Path, $Account)
+    $seen.read++
+    [pscustomobject]@{{ Unread = ''; Unjudged = @(); Plain = @('BUILTIN\Users') }}
+  }}
+  $problems = @(Reset-LogTreeAcl -Path {_psq(str(logs))} -Account 'nobody-b20051')
+  [pscustomobject]@{{ removed = $seen.removed; read = $seen.read
+    problems = @($problems | ForEach-Object {{ $_.Text }}) }} | ConvertTo-Json -Compress
+"""
+    got = json.loads(
+        _ok(_extract(_SCRIPT, ["Reset-LogTreeAcl", "Get-WellKnownBroadSids"], body), tmp_path)
+        .strip()
+        .splitlines()[-1]
+    )
+    problems = got["problems"] or []
+    if protected:
+        assert got["removed"] == 2 and got["read"] == 2, got
+        assert len([p for p in problems if "still grants access to: BUILTIN\\Users" in p]) == 2, got
+    else:
+        assert got["removed"] == 0 and got["read"] == 0, f"CONTROL FAILED: {got}"
+        assert problems == [], got
+
+
+@_windows_only
+def test_a_log_file_link_or_hard_link_whose_type_is_hidden_is_named_not_locked(
+    tmp_path: Path,
+) -> None:
+    """A1 review repair, Reset-LogTreeAcl. LinkType opens the item, and the item's own list can
+    refuse that, which empties it. A hard-linked log whose list denies the reads then read as one
+    name, and was locked, changing its list under its other name too. It is now named, because
+    fsutil cannot read its link count. A symbolic link whose type is hidden the same way is named
+    as a reparse point, where it was locked as a file, when this account can make one.
+
+    THE HARNESS STARTS WITH THE BACKUP AND RESTORE PRIVILEGES OFF, as the config-tree test does,
+    since either lets the reads pass the deny entry."""
+    from tests.test_worktree_remove_in_use import _privileges_disabled
+
+    assert _SCRIPT is not None
+    can_link = True
+    probe = tmp_path / "symlink-probe"
+    try:
+        probe.symlink_to(tmp_path)
+        probe.unlink()
+    except OSError:
+        can_link = False
+    prepare = r"""
+  $outside = Join-Path $root 'outside.log'
+  [IO.File]::WriteAllText($outside, 'x')
+  & icacls $outside /grant '*S-1-5-32-547:R' | Out-Null
+  $linked = Join-Path $logs 'linked.log'
+  [IO.File]::WriteAllText($linked, 'x')
+  New-Item -ItemType HardLink -Path (Join-Path $root 'other-name.log') -Target $linked | Out-Null
+  & icacls $linked /deny "${me}:(R,S)" | Out-Null
+  $extra['hardType'] = "$((Get-Item -LiteralPath $linked -Force).LinkType)"
+  if ($canLink) {
+    $hidden = Join-Path $logs 'hidden.log'
+    New-Item -ItemType SymbolicLink -Path $hidden -Target $outside | Out-Null
+    & icacls $hidden /L /deny "${me}:(S)" | Out-Null
+    $extra['linkType'] = "$((Get-Item -LiteralPath $hidden -Force).LinkType)"
+  }
+"""
+    with _privileges_disabled() as were_on:
+        try:
+            got = _data_dir_run(
+                tmp_path,
+                prepare=f"  $canLink = ${'true' if can_link else 'false'}\n" + prepare,
+                act="Set-SecureDataDirAcl -Path $data -Account $me",
+            )
+        finally:
+            restore = "  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name\n" + "".join(
+                f"  & icacls {_psq(str(p))} /L /remove:d $me | Out-Null\n"
+                for p in tmp_path.glob("dd-*/MessageFoundry/logs/*.log")
+            )
+            _run(_extract(_SCRIPT, [], restore), tmp_path)
+    assert got["extra"]["hardType"] == "", (
+        "CONTROL FAILED: the deny did not hide the hard link's type (privileges this test "
+        f"switched off: {were_on}): {got}"
+    )
+    warnings = " | ".join(got["warnings"])
+    assert "linked.log" in warnings and "fsutil" in warnings, (
+        f"a hard-linked log whose type is hidden was not named: {got}"
+    )
+    if can_link:
+        assert got["extra"]["linkType"] == "", f"CONTROL FAILED: the link's type still reads: {got}"
+        assert "hidden.log" in warnings and "reads empty" in warnings, (
+            f"a link whose type is hidden was not named: {got}"
+        )
 
 
 # --- the -LockConfigDir lockdown is READ BACK too (BACKLOG #5562) ----------------------------------

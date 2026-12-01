@@ -1329,7 +1329,7 @@ SCRIPT_SITES: dict[str, Site] = {
         7, OPERATOR, "Fixed names under the repo root, the helper source and the install directory."
     ),
     "scripts/service/install-service.ps1": Site(
-        45,
+        51,
         OPERATOR,
         "Fixed names, and a folder named from a fresh GUID under the Windows temp folder, under "
         "paths the operator passes or the script derives (repo root, install "
@@ -1340,8 +1340,9 @@ SCRIPT_SITES: dict[str, Site] = {
         "the data directory's own leaf name with -secrets or -custody after it, the leaf name of "
         "the engine wheel "
         "the operator passes, which must match messagefoundry-<version>-*.whl, plus registry keys "
-        "named after the service's own images, and the fixed Parameters key under each key the "
-        "registry lists below Services.",
+        "named after the service's own images, the fixed Parameters key under each key the "
+        "registry lists below Services, and the service's own key there, named by -ServiceName, "
+        "which its ValidatePattern limits to letters, digits, space, '.', '_' and '-'.",
     ),
     "scripts/service/measure-store-access.ps1": Site(
         17,

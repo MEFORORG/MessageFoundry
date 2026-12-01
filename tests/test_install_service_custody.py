@@ -245,7 +245,9 @@ def test_the_custody_grant_rule(tmp_path: Path) -> None:
         f"  $out = @()\n{cases}\n  ConvertTo-Json -InputObject $out -Compress\n"
     )
     try:
-        got = json.loads(_ok(_extract(_SCRIPT, ["Get-CustodyGrantProblem"], body), tmp_path))
+        got = json.loads(
+            _ok(_extract(_SCRIPT, ["Get-CustodyGrantProblem", "Get-DaclEntry"], body), tmp_path)
+        )
     finally:
         restore = "\n".join(
             "  $s = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n"
@@ -255,6 +257,57 @@ def test_the_custody_grant_rule(tmp_path: Path) -> None:
         )
         _run(_extract(_SCRIPT, [], restore), tmp_path)
     assert [not p for p in got] == [ok for _, ok in _GRANTS], list(zip(_GRANTS, got, strict=True))
+
+
+@_windows_only
+def test_the_custody_grant_rule_reads_an_object_deny_from_the_raw_descriptor(
+    tmp_path: Path,
+) -> None:
+    """vault BACKLOG #8387 item 1. ``.Access`` does not list an object deny entry, so the deny arm
+    read nothing on a directory that denies Users add-file through one. The control is the same
+    grant with no deny, which passes; the planted entry is read back from the descriptor first."""
+    from tests.test_service_install_manifest import _ADD_SDDL, _GUID
+
+    assert _SCRIPT is not None
+    plain, denied = tmp_path / "plain", tmp_path / "denied"
+    plain.mkdir()
+    denied.mkdir()
+    body = (
+        _ADD_SDDL
+        + rf"""
+  $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $out = [ordered]@{{}}
+  # Planted first: Set-Acl on the protected list icacls leaves asks for the audit privilege.
+  Add-Sddl {_psq(str(denied))} '(OD;;0x2;{_GUID};;BU)'
+  foreach ($d in @({_psq(str(plain))}, {_psq(str(denied))})) {{
+    & icacls $d /inheritance:r /grant:r "*${{mySid}}:(RX,WD)" '*S-1-5-32-544:(OI)F' | Out-Null
+  }}
+  $out['planted'] = (Get-Acl -LiteralPath {_psq(str(denied))}).Sddl
+  $out['plain'] = [string](Get-CustodyGrantProblem -Acl (Get-Acl -LiteralPath {_psq(str(plain))}) -AccountSid $mySid)
+  $out['denied'] = [string](Get-CustodyGrantProblem -Acl (Get-Acl -LiteralPath {_psq(str(denied))}) -AccountSid $mySid)
+  $out | ConvertTo-Json -Compress
+"""
+    )
+    try:
+        got = json.loads(
+            _ok(_extract(_SCRIPT, ["Get-CustodyGrantProblem", "Get-DaclEntry"], body), tmp_path)
+            .strip()
+            .splitlines()[-1]
+        )
+    finally:
+        restore = "\n".join(
+            "  $s = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n"
+            f'  & icacls {_psq(str(d))} /inheritance:e /grant "*${{s}}:(OI)(CI)F" | Out-Null'
+            for d in (plain, denied)
+        )
+        _run(_extract(_SCRIPT, [], restore), tmp_path)
+    assert "(OD;" in got["planted"] and _GUID in got["planted"], (
+        f"CONTROL FAILED: the object deny was not planted: {got['planted']}"
+    )
+    assert got["plain"] == "", f"CONTROL FAILED: the plain grant was refused: {got}"
+    assert "deny entry" in got["denied"] and "AccessDeniedObject entry" in got["denied"], (
+        f"an object deny that takes add-file away was not read: {got}"
+    )
 
 
 @_windows_only

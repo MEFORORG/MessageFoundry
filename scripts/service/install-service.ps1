@@ -873,8 +873,13 @@ function Set-SecureDataDirAcl {
       Lock the data/log directory down to SYSTEM + Administrators (+ the service account). NSSM
       captures the engine's stdout/stderr under here, and those logs are a PHI sink (parallel to the
       DB), so they must not be world-readable - this mirrors the runtime DB lockdown (_secure_file /
-      STORE-2). Review finding H-13. Best-effort: a failure warns but never aborts the install.
-      When the data directory or its logs folder is, or sits under, a junction, a link or a
+      STORE-2). Review finding H-13. Best-effort for the rest: a failed icacls call and a plain
+      grant left over warn. It RETURNS A REFUSAL, after doing what it can, when the data directory
+      or an item in its logs folder has an access list it cannot read or keeps an object,
+      conditional or compound allow entry (vault BACKLOG #8387 item 1), as the secrets and custody
+      lockdowns refuse those, and "" otherwise; the caller throws it and disables the service.
+      Returned rather than thrown so the call stays one plain statement, which the order guard in
+      tests/test_service_install_manifest.py reads. When the data directory or its logs folder is, or sits under, a junction, a link or a
       mounted volume, it warns and changes nothing (BACKLOG #6309); the caller refuses that case,
       disabling the service, from its own reads just before and just after the call. Well-known
       SIDs so it works on non-English Windows.
@@ -942,18 +947,35 @@ function Set-SecureDataDirAcl {
             "(docs/PHI.md).")
         return
     }
-    $residue = Get-BroadAclResidue -Path $Path -Account $Account
-    if ($residue) {
-        Write-Warning ("'$Path' still grants access to: $($residue -join ', '). The engine's logs " +
+    # A list that cannot be read, and an entry nothing here can judge or remove, refuse, as on the
+    # secrets and custody directories (vault BACKLOG #8387 item 1); a plain grant left over warns.
+    $refusals = @()
+    $left = Get-LockdownReadBack -Path $Path -Account $Account
+    if ($left.Unread) { $refusals += "'$Path': $($left.Unread)" }
+    if ($left.Unjudged) {
+        $refusals += "'$Path' holds entries this installer cannot judge or remove: $($left.Unjudged -join ', ')"
+    }
+    if ($left.Plain) {
+        Write-Warning ("'$Path' still grants access to: $($left.Plain -join ', '). The engine's logs " +
             "under it can contain operational/PHI detail (docs/PHI.md); remove those grants by hand " +
             "or point -DataDir at a directory only SYSTEM and Administrators can reach.")
     }
     # The log directory and the files in it carry their own entries, which the lockdown above does
     # not reach (BACKLOG #6309).
     foreach ($problem in @(Reset-LogTreeAcl -Path (Join-Path $Path "logs") -Account $Account)) {
-        Write-Warning ("$problem. The engine's logs can contain operational/PHI detail " +
+        if ($problem.Refuse) { $refusals += $problem.Text; continue }
+        Write-Warning ("$($problem.Text). The engine's logs can contain operational/PHI detail " +
             "(docs/PHI.md); fix it by hand.")
     }
+    if ($refusals) {
+        return ("The data directory '$Path' was not locked down: $($refusals -join '; '). The engine's " +
+            "logs under it can contain operational/PHI detail (docs/PHI.md), and nothing here can " +
+            "show who else such an entry, or a list it could not read, lets in. Remove each entry " +
+            "named, by hand, or point -DataDir at a folder only SYSTEM and Administrators can reach, " +
+            "and re-run the installer; docs/SERVICE.md 'Logs' says how. The " +
+            "installer removes no deny entry.")
+    }
+    return ""
 }
 
 function Get-DataDirLinkProblem {
@@ -992,21 +1014,42 @@ function Reset-LogTreeAcl {
       For each item: an owner other than SYSTEM, Administrators or $Account is replaced by
       Administrators, since an owner can rewrite the list; the well-known broad principals and
       every other plain Allow entry of its own are removed by SID; and the list is read back with
-      Get-BroadAclResidue, which names what is left, an entry that is not plain included. A deny
+      Get-LockdownReadBack, which names what is left, an entry that is not plain included. A deny
       entry is left as it is. Nothing is reset to what it inherits, since that would take away a
       deny.
 
+      ONE OBJECT PER PROBLEM: Text, and Refuse, which is true for an access list that could not be
+      read and for an object, conditional (callback) or compound allow entry left on an item
+      (vault BACKLOG #8387 item 1). Set-SecureDataDirAcl refuses on those, as the secrets and
+      custody lockdowns do, and warns on the rest.
+
+      AN ENTRY MARKED INHERITED ON A PROTECTED LIST IS AN ENTRY OF ITS OWN. Nothing above the item
+      reaches a list that does not inherit, so the flag says nothing about where the entry came
+      from, and the data directory's lockdown never judged it. Such an item is changed and read
+      back like one with explicit entries.
+
       NO icacls /T, WHICH FOLLOWS A JUNCTION OUT OF THE TREE (measured, Reset-ConfigTreeAcl). The
-      walk is done here, and each change is made with /L. An item the listing shows as a junction,
-      a link or a mounted folder, a file reparse point whose link type cannot be read, and a file
-      with a hard link, whose other names share its list, are left alone and named.
+      walk is done here, and each change is made with /L. These are left alone and named, at least:
+      an item the listing shows as a junction, a link or a mounted folder; a file reparse point
+      whose link type reads empty or cannot be read, since the item's own list can hide a
+      symbolic link's type (Reset-ConfigTreeAcl, measured), which also names a file Data
+      Deduplication or a tiering filter has optimized; a file it reads as hard-linked, whose other
+      names share its list; and a file whose link count fsutil cannot read.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account)
+    $problems = New-Object System.Collections.Generic.List[object]
+    $note = {
+        param([string]$Text, [bool]$Refuse = $false)
+        $problems.Add([pscustomobject]@{ Text = $Text; Refuse = $Refuse })
+    }
     # Absent is nothing to do; unreadable is a problem, never a clean result.
     $root = $null
     try { $root = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
     catch [System.Management.Automation.ItemNotFoundException] { return }
-    catch { return @("'$Path' could not be read ($($_.Exception.Message)), so nothing in it was locked") }
+    catch {
+        & $note "'$Path' could not be read ($($_.Exception.Message)), so nothing in it was locked" $true
+        return $problems
+    }
     $accountSid = $null
     if ($Account) {
         try { $accountSid = ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value }
@@ -1014,7 +1057,6 @@ function Reset-LogTreeAcl {
     }
     $owners = @("S-1-5-18", "S-1-5-32-544") + @($accountSid | Where-Object { $_ })
     $broad = Get-WellKnownBroadSids
-    $problems = @()
     $pending = New-Object System.Collections.Generic.Queue[object]
     $pending.Enqueue($root)
     while ($pending.Count -gt 0) {
@@ -1025,65 +1067,111 @@ function Reset-LogTreeAcl {
         if ($entry.PSIsContainer) {
             $entry = Get-Item -LiteralPath $item -Force -ErrorAction SilentlyContinue
             if (-not $entry) {
-                $problems += "'$item' changed while it was being locked, so nothing in it was"
+                & $note "'$item' changed while it was being locked, so nothing in it was"
                 continue
             }
         }
-        # A folder reparse point (a junction, a folder link or a mounted folder) and a file that is
-        # a symbolic link, or whose link type cannot be read, are left alone, as Reset-ConfigTreeAcl
-        # leaves them. Any other file reparse point, such as a file Data Deduplication or a tiering
-        # filter has optimized, is a file, and is locked with /L like any other.
+        # LinkType opens the item, and the item's own list can refuse that, which empties it
+        # (Reset-ConfigTreeAcl, measured). The ReparsePoint bit comes from the listing and needs no
+        # open. So a file reparse point whose type reads empty is named, failing closed: it may be
+        # a symbolic link whose own list hides it. A reparse point read as hard-linked is named
+        # below as one.
         $linkType = ""
-        $linkUnread = $false
-        try { $linkType = "$($entry.LinkType)" } catch { $linkUnread = $true }
-        if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            if ($entry.PSIsContainer -or $linkUnread -or $linkType -in @("Junction", "SymbolicLink")) {
-                $problems += "'$item' is a junction, a link or a mounted folder, so it was not changed"
+        try { $linkType = "$($entry.LinkType)" } catch { $linkType = "" }
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
+                ($entry.PSIsContainer -or $linkType -ne "HardLink")) {
+            $what = if ($entry.PSIsContainer -or $linkType) { "a junction, a link or a mounted folder" }
+                    else { "a reparse point whose link type reads empty or could not be read, so it may be a link" }
+            & $note "'$item' is $what, so it was not changed"
+            continue
+        }
+        if (-not $entry.PSIsContainer -and $linkType -ne "HardLink") {
+            # LinkType also reads empty for a hard-linked file it could not open, such as one whose
+            # own list refuses the read or SYNCHRONIZE (measured 2026-11-30 on PowerShell 7.6 and
+            # 5.1), so the count is read again with fsutil, and a count it cannot read fails closed.
+            # By exit code and line count only: fsutil's text is translated on other languages.
+            $names = @(& fsutil hardlink list $item)
+            if ($LASTEXITCODE -ne 0) {
+                & $note "the hard links of '$item' could not be read (fsutil exit $LASTEXITCODE), so its entries, which every name of it would share, were not changed"
                 continue
             }
+            if (@($names | Where-Object { "$_".Trim() }).Count -gt 1) { $linkType = "HardLink" }
         }
         if (-not $entry.PSIsContainer -and $linkType -eq "HardLink") {
-            $problems += "'$item' has a hard link, so its entries, which every name of it shares, were not changed"
+            & $note "'$item' has a hard link, so its entries, which every name of it shares, were not changed"
             continue
         }
         # One read per item, and a change only where one is due. An item whose every entry it
-        # inherits from the data directory was judged there, so it is not named again here.
+        # inherits from the data directory was judged there, so it is not named again here. On a
+        # protected list nothing is inherited, whatever an entry's flag says.
         $acl = $null
         try { $acl = Get-Acl -LiteralPath $item -ErrorAction Stop } catch { }
         $entries = @()
         if ($acl) { try { $entries = @(Get-DaclEntry -Acl $acl) } catch { $acl = $null } }
         if (-not $acl) {
-            $problems += "the access list of '$item' could not be read, so nothing showed who else it lets in"
+            & $note "the access list of '$item' could not be read, so nothing showed who else it lets in" $true
         } else {
+            $own = if ($acl.AreAccessRulesProtected) { $entries } else { @($entries | Where-Object { -not $_.Inherited }) }
             $owner = $null
             try { $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { }
             if ($owners -notcontains $owner) {
                 & icacls $item /L /setowner "*S-1-5-32-544" | Out-Null
                 if ($LASTEXITCODE -ne 0) {
-                    $problems += "Administrators could not be made the owner of '$item' (icacls exit $LASTEXITCODE)"
+                    & $note "Administrators could not be made the owner of '$item' (icacls exit $LASTEXITCODE)"
                 }
             }
-            if (@($entries | Where-Object { $_.Allow -and -not $_.Inherited }).Count -gt 0) {
+            if (@($own | Where-Object { $_.Allow }).Count -gt 0) {
                 & icacls $item /L /remove:g @broad | Out-Null
                 if ($LASTEXITCODE -ne 0) {
-                    $problems += "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
+                    & $note "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
                 }
                 Remove-OtherAllowEntry -Path $item -Account $Account
             }
-            if (@($entries | Where-Object { -not $_.Inherited }).Count -gt 0) {
-                $residue = @(Get-BroadAclResidue -Path $item -Account $Account)
-                if ($residue) { $problems += "'$item' still grants access to: $($residue -join ', ')" }
+            if (@($own).Count -gt 0) {
+                $left = Get-LockdownReadBack -Path $item -Account $Account
+                if ($left.Unread) { & $note "'$item': $($left.Unread)" $true }
+                if ($left.Unjudged) {
+                    & $note "'$item' holds entries this installer cannot judge or remove: $($left.Unjudged -join ', ')" $true
+                }
+                if ($left.Plain) { & $note "'$item' still grants access to: $($left.Plain -join ', ')" }
             }
         }
         if ($entry.PSIsContainer) {
             try {
                 foreach ($child in @(Get-ChildItem -LiteralPath $item -Force -ErrorAction Stop)) { $pending.Enqueue($child) }
             } catch {
-                $problems += "the contents of '$item' could not be listed ($($_.Exception.Message))"
+                & $note "the contents of '$item' could not be listed ($($_.Exception.Message))"
             }
         }
     }
     return $problems
+}
+
+function Get-LockdownReadBack {
+    <#
+      What the access list of $Path still lets in beyond SYSTEM, Administrators and $Account, as the
+      data-directory lockdown sorts it (vault BACKLOG #8387 item 1). Unread: why the list could not
+      be read, or "". Unjudged: each object, conditional (callback), compound or unknown allow entry,
+      whoever it names, as "<name> (<kind> entry)". Plain: every other name Get-BroadAclResidue
+      returns. The first two are refusals, as on the secrets and custody directories; the third is a
+      warning, as it has always been on the data directory.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [string]$Account)
+    $unread = { param([string]$Why) [pscustomobject]@{ Unread = $Why; Unjudged = @(); Plain = @() } }
+    $acl = $null
+    try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch {
+        return (& $unread "its access list could not be read ($($_.Exception.Message))")
+    }
+    if ($null -eq $acl) { return (& $unread "its access list was read as nothing") }
+    $entries = @()
+    try { $entries = @(Get-DaclEntry -Acl $acl) } catch {
+        return (& $unread "its security descriptor could not be read ($($_.Exception.Message))")
+    }
+    $unjudged = @($entries | Where-Object { $_.Allow -and -not $_.Plain } |
+        ForEach-Object { "$($_.Name) ($($_.Type) entry)" } | Select-Object -Unique)
+    $plain = @(Get-BroadAclResidue -Path $Path -Account $Account -Acl $acl |
+        Where-Object { $unjudged -notcontains $_ })
+    return [pscustomobject]@{ Unread = ""; Unjudged = $unjudged; Plain = $plain }
 }
 
 function Set-DataDirOwner {
@@ -1169,8 +1257,9 @@ function Get-BroadAclResidue {
 
 function Remove-OtherAllowEntry {
     <#
-      Remove from $Path, by SID, every plain Allow entry of its own (not inherited) for anyone but
-      SYSTEM, Administrators and $Account. Returns nothing; the caller's read-back is the verdict.
+      Remove from $Path, by SID, every plain Allow entry of its own for anyone but SYSTEM,
+      Administrators and $Account: one not inherited, or any on a list that does not inherit,
+      whatever its inherited flag says. Returns nothing; the caller's read-back is the verdict.
 
       BY SID, AS *SID (vault BACKLOG #8387 item 1). The name Get-Acl prints for an APPLICATION
       PACKAGE AUTHORITY principal is one icacls refuses (exit 1332, measured by the Lander's review
@@ -1188,10 +1277,16 @@ function Remove-OtherAllowEntry {
             $keep += ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value
         } catch { }
     }
+    # On a protected list an entry's inherited flag says nothing: nothing above reaches it.
+    $protected = $false
     $entries = @()
-    try { $entries = @(Get-DaclEntry -Acl (Get-Acl -LiteralPath $Path -ErrorAction Stop)) } catch { return }
+    try {
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $protected = $acl.AreAccessRulesProtected
+        $entries = @(Get-DaclEntry -Acl $acl)
+    } catch { return }
     $sids = @($entries | Where-Object {
-            $_.Plain -and $_.Allow -and -not $_.Inherited -and $_.Sid -and ($keep -notcontains $_.Sid) } |
+            $_.Plain -and $_.Allow -and ($protected -or -not $_.Inherited) -and $_.Sid -and ($keep -notcontains $_.Sid) } |
         ForEach-Object { $_.Sid } | Select-Object -Unique)
     foreach ($sid in $sids) { & icacls $Path /L /remove:g "*$sid" | Out-Null }
 }
@@ -1236,12 +1331,15 @@ function ConvertTo-EngineStripped {
 
 function Get-OtherServiceNamingPath {
     <#
-      The names of the services, other than $ServiceName, whose NSSM environment names as $Name the
-      directory $Path, a folder inside it, or a folder it sits inside, compared by ConvertTo-NormalPath
-      and ignoring case, or names an absolute value ConvertTo-NormalPath cannot read, which cannot
-      be compared. Empty when none does. A spelling ConvertTo-NormalPath leaves apart is not
-      recognised, and a service whose Parameters key cannot be read is skipped: at least some
-      protected Windows services deny administrators that read, and none of them is an NSSM service.
+      The names of the services, other than $ServiceName, that name as $Name, in any of the three
+      environment lists, the directory $Path, a folder inside it, or a folder it sits inside,
+      compared by ConvertTo-NormalPath and ignoring case, or name an absolute value
+      ConvertTo-NormalPath cannot read, which cannot be compared. The three are NSSM's
+      AppEnvironmentExtra and AppEnvironment under the service's Parameters key and the SCM's
+      Environment value on its own key. Empty when none does. A spelling ConvertTo-NormalPath leaves
+      apart is not recognised. When a service's Parameters key cannot be read, only its SCM
+      Environment value is: at least some protected Windows services deny administrators that read,
+      and nothing here checks that none of them is an NSSM service.
 
       A SECOND SERVICE ON THE SAME -DataDir GETS THE SAME DEFAULT secrets directory, and
       Set-SecretsDirAcl tries to remove every Allow entry Get-Acl lists but its own service's and
@@ -1514,19 +1612,20 @@ function Get-CustodyGrantProblem {
     $read = $rights::ReadAndExecute
     $add = $rights::CreateFiles
     $allowed = [int64]($read -bor $add -bor $rights::Synchronize)
+    # A deny is read before an allow, and one for a group the account is in, such as Users, binds
+    # it as one for the account does. Which groups it is in is not read here, so any deny that
+    # applies to the directory itself is refused. Read from the raw descriptor (vault BACKLOG #8387
+    # item 1): .Access does not list an object deny, and a conditional one names no one this can
+    # judge. A descriptor that cannot be read throws, for the caller to refuse.
+    foreach ($deny in @(Get-DaclEntry -Acl $Acl | Where-Object { $_.Deny -and -not $_.InheritOnly })) {
+        $kind = if ($deny.Plain) { "" } else { " ($($deny.Type) entry)" }
+        return "a deny entry for $($deny.Name)$kind applies to the directory (access mask 0x$('{0:X}' -f $deny.Mask))"
+    }
     $held = [int64]0
     foreach ($rule in @($Acl.Access)) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
         $sid = try { $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
                catch { "$($rule.IdentityReference)" }
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
-            # A deny is read before an allow, and one for a group the account is in, such as
-            # Users, binds it as one for the account does. Which groups it is in is not read here,
-            # so any deny that applies to the directory itself is refused.
-            if (-not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) {
-                return "a deny entry for $($rule.IdentityReference) applies to the directory ($($rule.FileSystemRights))"
-            }
-            continue
-        }
         if ($sid -ne $AccountSid) { continue }
         if ($rule.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None) {
             return "an entry for it is inherited by what the directory holds ($($rule.FileSystemRights))"
@@ -4120,7 +4219,11 @@ $refuseLinkedDataDir = {
     }
 }
 & $refuseLinkedDataDir
-Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount
+# An unread list or an entry it cannot judge is a refusal (vault BACKLOG #8387 item 1).
+$dataDirRefusal = Set-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount
+if ($dataDirRefusal) {
+    throw "$dataDirRefusal $(Disable-RefusedService -ServiceName $ServiceName -Consequence 'it cannot start writing logs that such an entry may let others read')"
+}
 & $refuseLinkedDataDir
 # The owner too, not only the DACL: the engine's store rule reads it (ADR 0183 Wave 0b).
 Set-DataDirOwner -Path $DataDir
