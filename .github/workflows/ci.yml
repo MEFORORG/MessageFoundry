@@ -6368,8 +6368,11 @@ jobs:
       # first its only principal. These steps MEASURE that; they fix nothing, and a red here is the
       # reading Wave 0 exists to produce -- do not weaken the check to turn it green. The fix is 0b.
       #
-      # Each arm installs the service under the DEFAULT virtual account (NT SERVICE\MessageFoundry),
-      # with sign-in required, on its own fresh data directory, and uninstalls it afterwards. The helper
+      # Each arm installs the service under the DEFAULT virtual account (NT SERVICE\<its -ServiceName>),
+      # with sign-in required, on its own fresh data directory, and uninstalls it afterwards. Each arm
+      # has its own -ServiceName, distinct from the smoke's MessageFoundry: the helper refuses to run
+      # over a registration it did not make (BACKLOG #7216), so a shared name would let one leftover
+      # registration stop every later arm from measuring. The helper
       # asserts the SCM run-as account and the owner of each sampled service process, so an arm that
       # silently ran as some other account goes red instead of measuring the wrong thing.
       # What a red means: the helper's header.
@@ -6384,13 +6387,13 @@ jobs:
         if: ${{ !cancelled() && env.SMOKE_ACCOUNT == 'virtual' }}
         timeout-minutes: 15
         shell: powershell
-        run: .\scripts\service\measure-store-access.ps1 -Order ProvisionFirst -NssmDir $env:SMOKE_NSSM_DIR -DataDir C:\ProgramData\MessageFoundry-w0-provision-first
+        run: .\scripts\service\measure-store-access.ps1 -Order ProvisionFirst -ServiceName MefW0ProvisionFirst -NssmDir $env:SMOKE_NSSM_DIR -DataDir C:\ProgramData\MessageFoundry-w0-provision-first
 
       - name: Store access, auth on -- the service first, then the operator (ADR 0183 Wave 0)
         if: ${{ !cancelled() && env.SMOKE_ACCOUNT == 'virtual' }}
         timeout-minutes: 15
         shell: powershell
-        run: .\scripts\service\measure-store-access.ps1 -Order StartFirst -NssmDir $env:SMOKE_NSSM_DIR -DataDir C:\ProgramData\MessageFoundry-w0-start-first
+        run: .\scripts\service\measure-store-access.ps1 -Order StartFirst -ServiceName MefW0StartFirst -NssmDir $env:SMOKE_NSSM_DIR -DataDir C:\ProgramData\MessageFoundry-w0-start-first
 
       # ADR 0183 Amendment A, Wave 2: the engine creates no account on its own now, so the start-first
       # order is the one an operator who starts the service before provisioning meets. This third arm
@@ -6405,7 +6408,7 @@ jobs:
         if: ${{ !cancelled() && env.SMOKE_ACCOUNT == 'virtual' }}
         timeout-minutes: 15
         shell: powershell
-        run: .\scripts\service\measure-store-access.ps1 -Order StartFirstEndToEnd -NssmDir $env:SMOKE_NSSM_DIR -DataDir C:\ProgramData\MessageFoundry-w2-start-first-e2e
+        run: .\scripts\service\measure-store-access.ps1 -Order StartFirstEndToEnd -ServiceName MefW2StartFirstE2E -NssmDir $env:SMOKE_NSSM_DIR -DataDir C:\ProgramData\MessageFoundry-w2-start-first-e2e
 
       - name: Upload store-access logs (ADR 0183 Wave 0)
         if: ${{ always() && env.SMOKE_ACCOUNT == 'virtual' }}

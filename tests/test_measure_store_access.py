@@ -12,7 +12,7 @@ What is pinned, by row:
 - BACKLOG #7216. The preflight refuses a registered service, one only marked for deletion (and does
   not call it registered), an existing -DataDir or settings folder, and a volume-root -DataDir. It
   runs before any top-level statement that deletes or writes, and no statement deletes -DataDir.
-  The cleanup uninstalls only a registration this run's install made, waits out a removal that is
+  The cleanup uninstalls nothing for a run that stopped before its install, waits out a removal that is
   still finishing, and reds the run on one still there at its deadline.
 - BACKLOG #8198 item 12 (this script's half). The secrets directory the installer named is read
   back from the registered list, exactly one entry naming a folder that is there, and the arm's
@@ -147,6 +147,32 @@ $res | ConvertTo-Json -Compress
     assert res["data_kept"] is True
     assert "already exists" in str(res["settings"]) and str(settings) in str(res["settings"])
     assert "already exists" in str(res["secrets"]) and str(secrets) in str(res["secrets"])
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_a_folder_that_appeared_after_the_preflight_is_not_adopted(
+    host: str, tmp_path: Path
+) -> None:
+    fresh = tmp_path / "w0-store-access-config-ProvisionFirst"
+    taken = tmp_path / "data-settings"
+    taken.mkdir()
+    (taken / "keep.py").write_text("x = 1\n", encoding="ascii")
+    script = (
+        _lift(["New-OwnDirectory"])
+        + f"""
+function Invoke-Make([string]$Path) {{ try {{ New-OwnDirectory $Path; 'OK' }} catch {{ 'THROW ' + $_.Exception.Message }} }}
+[ordered]@{{ fresh = Invoke-Make {_psq(str(fresh))}; taken = Invoke-Make {_psq(str(taken))} }} | ConvertTo-Json -Compress
+"""
+    )
+    res = _run(host, tmp_path, script)
+    assert res["fresh"] == "OK" and fresh.is_dir()
+    assert res["taken"].startswith("THROW ") and "appeared after the preflight" in res["taken"]
+    assert sorted(p.name for p in taken.iterdir()) == ["keep.py"]
+    # Each folder the installer re-owns is made this way, never with -Force.
+    text = _SCRIPT.read_text(encoding="utf-8")
+    assert "New-OwnDirectory $ConfigDir" in text and "New-OwnDirectory $SettingsDir" in text
+    assert "-Force -Path $ConfigDir" not in text
+    assert "-Force -Path (Split-Path -Parent $ServiceConfig)" not in text
 
 
 @pytest.mark.parametrize("host", ["pwsh"])
@@ -306,11 +332,12 @@ function Invoke-Read([string[]]$List) {{
   try {{ return 'OK ' + (Get-NamedSecretsDirectory -List $List) }} catch {{ return 'THROW ' + $_.Exception.Message }}
 }}
 $other = 'MEFOR_STORE_KEY_PROVIDER=dpapi'
+$named = {_psq("MEFOR_SECRETS_DIRECTORY=" + str(secrets))}
 $res = [ordered]@{{}}
-$res['one'] = Invoke-Read @($other, 'MEFOR_SECRETS_DIRECTORY={secrets}')
+$res['one'] = Invoke-Read @($other, $named)
 $res['none'] = Invoke-Read @($other)
-$res['two'] = Invoke-Read @('MEFOR_SECRETS_DIRECTORY={secrets}', 'MEFOR_SECRETS_DIRECTORY={secrets}')
-$res['missing'] = Invoke-Read @('MEFOR_SECRETS_DIRECTORY={missing}')
+$res['two'] = Invoke-Read @($named, $named)
+$res['missing'] = Invoke-Read @({_psq("MEFOR_SECRETS_DIRECTORY=" + str(missing))})
 $res['empty'] = Invoke-Read @('MEFOR_SECRETS_DIRECTORY=')
 $res | ConvertTo-Json -Compress
 """
@@ -334,8 +361,7 @@ $cmds = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.Co
 # Every write of the list, by nssm or to the registry.
 $sets = @($cmds | Where-Object {{ $_.Extent.Text -match 'AppEnvironmentExtra' -and
     ($_.CommandElements[0].Extent.Text -eq '$Nssm' -or $_.GetCommandName() -eq 'Set-ItemProperty') }})
-$reads = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and
-    $args[0].Left.Extent.Text -eq '$SecretsDir' }}, $true))
+$reads = @($cmds | Where-Object {{ $_.GetCommandName() -eq 'Get-NamedSecretsDirectory' }})
 $merges = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and
     $args[0].Left.Extent.Text -eq '$serviceEnvironment' }}, $true))
 $res = [ordered]@{{

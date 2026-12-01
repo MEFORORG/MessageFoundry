@@ -80,7 +80,7 @@
     would take over (BACKLOG #7216). At least these refuse, each naming its cause and remedy:
       - a service named -ServiceName that is registered, that Windows has marked for deletion and
         not yet removed, or whose registry key cannot be read. It is read again just before the
-        install, so one registered in between is refused too.
+        install, so at least one registered before that second read is refused too.
       - -DataDir, or a folder that this run or the installer writes into and re-owns, already
         existing: the folders beside -DataDir with -settings or -secrets after its name, and the
         config folder under the temp directory, w0-store-access-config-<Order>.
@@ -88,9 +88,12 @@
     It never deletes -DataDir or those folders, so every run leaves them behind, and a second run
     with the same -DataDir and -Order is refused until they are removed by hand. It does delete
     and recreate its own work folder under the temp directory, w0-store-access-<Order>.
-    The cleanup at the end uninstalls only a registration this run's install made. It then waits
-    for the registration to be gone, and one still there, registered or only marked for deletion,
-    reds THIS run, so the next run on the host is not the first to find it.
+    The cleanup at the end uninstalls a registration of -ServiceName only when this run reached its
+    install. It does not prove the run's install made that registration: one registered by
+    something else after the second read above, or after an install that failed before it
+    registered anything, would be uninstalled too. It then waits for the registration to be gone,
+    and one still there, registered or only marked for deletion, reds THIS run, so the next run on
+    the host is not the first to find it.
 
     IT RE-OWNS AND LOCKS FOLDERS OUTSIDE -DataDir, and does not undo that. It runs
     install-service.ps1 with -LockConfigDir and with -ProjectRoot set to this checkout, so the
@@ -651,6 +654,21 @@ function Get-PreflightRefusal {
     return ""
 }
 
+function New-OwnDirectory([string]$Path) {
+    <#
+      Create a folder the installer will re-own and lock, and fail if it is already there. Without
+      -Force the create itself is the claim, so a folder that appeared after the preflight read it
+      as absent is refused here rather than adopted (BACKLOG #7216).
+    #>
+    try {
+        New-Item -ItemType Directory -Path $Path -ErrorAction Stop | Out-Null
+    } catch {
+        throw ("the folder '$Path' could not be created as this run's own: it appeared after the " +
+            "preflight found it absent, or could not be made ($($_.Exception.Message)). Nothing " +
+            "was written into it. Find what made it, delete it if it is a leftover, and run again.")
+    }
+}
+
 function Wait-RegistrationGone {
     <#
       Poll until the registration is absent, for at most $Seconds. Returns the last state read, so a
@@ -705,9 +723,12 @@ function Invoke-UninstallService {
 
 function Remove-RunRegistration {
     <#
-      The cleanup's uninstall (BACKLOG #7216). It removes only a registration this run's install
-      made: the preflight refused a run that found one, and $InstallAttempted is set only just
-      before install-service.ps1 runs, so a run that stopped before it removes nothing. After the
+      The cleanup's uninstall (BACKLOG #7216). At least this holds: a run that stopped before its
+      install removes nothing, because $InstallAttempted is set only just before install-service.ps1
+      runs, and a registration found by the preflight or by the re-read just before the install
+      refuses the run. It does not prove the registration it removes is the install's own: one made
+      by something else after that re-read, or after an install that failed before registering,
+      is removed too. After the
       uninstall it waits for the registration to be gone, and reds THIS run when it is not, so a
       removal Windows left pending is not first seen by the next run's preflight.
     #>
@@ -976,7 +997,7 @@ $InstallAttempted = $false
 
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
-New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+New-OwnDirectory $ConfigDir
 
 # The smallest graph `serve` accepts: one loopback MLLP inbound whose router selects nothing. The
 # measurement is store access, so no connector the store question does not need is wired.
@@ -1198,7 +1219,7 @@ try {
     # sets everything through the environment, so the file holds only a comment. It sits in a folder
     # of its own beside the data directory, which -LockConfigDir locks.
     $ServiceConfig = Join-Path $SettingsDir "messagefoundry.toml"
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ServiceConfig) | Out-Null
+    New-OwnDirectory $SettingsDir
     [System.IO.File]::WriteAllText($ServiceConfig, "# ADR 0183 store-access arm: set through the service's environment.`n")
     # The installer refuses an editable or user-writable engine install (vault BACKLOG #2626), and
     # the launcher on PATH is the checkout's editable one. So the service runs the installer's
@@ -1257,7 +1278,7 @@ try {
     # Set-ServiceEnvironmentValue writes it, so no entry passes through a native command line.
     $parametersKey = "$ServicesKey\$ServiceName\Parameters"
     $registered = (Get-ItemProperty -LiteralPath $parametersKey -Name AppEnvironmentExtra).AppEnvironmentExtra
-    $SecretsDir = Get-NamedSecretsDirectory -List @($registered)
+    [void](Get-NamedSecretsDirectory -List @($registered))
     $serviceEnvironment = Merge-EnvironmentList -Registered @($registered) -Settings @(
         "MEFOR_STORE_ENCRYPTION_KEY_FILE=$StoreKeyFile",
         "MEFOR_ALERTS_EMAIL_SMTP_HOST=127.0.0.1",
