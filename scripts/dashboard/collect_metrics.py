@@ -1482,7 +1482,8 @@ def _batch_key(text: str) -> str:
 class Runbook:
     """The two runbook tabs, reduced to what batch progress reads."""
 
-    #: Batch number -> its State, upper-cased, "(blank)" when empty; EMPTY batches (``_is_empty``)
+    #: Batch number -> its State, upper-cased, as ``_repeated_state`` reads its lines, so
+    #: "(blank)" only when every line's State cell is blank; EMPTY batches (``_is_empty``) are
     #: included, so their rows are known.
     states: dict[str, str]
     #: Batch number -> the ledger row numbers the Rows tab lists under it.
@@ -1560,7 +1561,8 @@ def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
         "no_rows": sorted((b for b in live if not book.members.get(b)), key=_batch_order),
         "unreadable": book.unreadable,
         "repeated": [
-            f"{b} (read as {book.states[b]})" if b in book.mixed else b for b in book.repeated
+            f"{b} (read as {_brief(book.states[b])})" if b in book.mixed else b
+            for b in book.repeated
         ],
     }
 

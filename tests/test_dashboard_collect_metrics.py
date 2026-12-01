@@ -1794,7 +1794,10 @@ def test_batch_progress_names_a_batch_the_queue_holds_twice(tmp_path: Path) -> N
         }
     )
     m = _progress(tmp_path, book, _LEDGER)
-    assert "1 batches are on the 'Batch queue' tab more than once: 7" in m.detail["partial_error"]
+    # The lines differ, so the warning names the State read; it is the only warning here.
+    assert m.detail["partial_error"] == (
+        "1 batches are on the 'Batch queue' tab more than once: 7 (read as FREE)"
+    )
     # The last State that is not EMPTY is read, and the batch's rows still count.
     assert m.detail["batches_by_state"] == {"FREE": 1}
     assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (50.0, 2, 2)
@@ -1917,10 +1920,10 @@ def test_a_repeated_batch_with_different_states_names_the_state_read(tmp_path: P
         }
     )
     m = _progress(tmp_path, book, _LEDGER)
-    partial = m.detail["partial_error"]
-    # Batch 9's lines agree once upper-cased, so its number stands alone.
-    assert "2 batches are on the 'Batch queue' tab more than once: 7 (read as IN PROGRESS), 9" in (
-        partial
+    # Batch 9's lines agree once upper-cased, so its number stands alone. Its warning is the only
+    # one here, so the whole partial_error is compared.
+    assert m.detail["partial_error"] == (
+        "2 batches are on the 'Batch queue' tab more than once: 7 (read as IN PROGRESS), 9"
     )
 
 
