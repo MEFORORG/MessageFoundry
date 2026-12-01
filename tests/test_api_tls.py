@@ -4556,6 +4556,7 @@ def test_a_pair_minted_for_a_127_bind_verifies_at_each_loopback_name(
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.load_cert_chain(cert, key)
     client_ctx = ssl.create_default_context(cafile=cert)
+    client_ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # pinned floor -- see _verifying_client_ctx
     assert client_ctx.check_hostname
     assert _handshake(server_ctx, client_ctx, client_cert=None, server_hostname=dialled)
 
@@ -4569,6 +4570,7 @@ def test_a_pair_minted_for_a_127_bind_fails_verification_at_a_name_it_lacks(
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.load_cert_chain(cert, key)
     client_ctx = ssl.create_default_context(cafile=cert)
+    client_ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # pinned floor -- see _verifying_client_ctx
     with pytest.raises(ssl.SSLCertVerificationError) as refused:
         _handshake(server_ctx, client_ctx, client_cert=None, server_hostname="127.0.0.2")
     # Refused for the address, not for another chain defect the same exception type carries.
