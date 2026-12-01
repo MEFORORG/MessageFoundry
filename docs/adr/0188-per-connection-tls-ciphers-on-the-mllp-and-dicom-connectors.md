@@ -486,3 +486,25 @@ reading is inferred, not measured.
   AES-128. One documents a proxy requirement. The ruling chose none of them.
 - **It records no override.** As with R4, the gap is named, and no exception accepts it.
 - **It changes no proxy configuration.** The reference fence stays as it is.
+
+## Amendment (2026-12-01): the FTPS context honours a hand-built `tls_ciphers` (BACKLOG #6102)
+
+The *Out of scope* paragraph above names FTPS. The remote-file FTPS context
+(`transports/remotefile.py`, `_ftps_ssl_context`) builds its own `SSLContext`, as the MLLP and DICOM
+seams do, so the library-context traps that paragraph gives do not apply to it. A hand-built spec's
+`tls_ciphers` was read by nothing there: the context narrowed to the approved default whatever the
+setting said.
+
+### What changed
+
+- The FTPS context calls `apply_connection_tls_ciphers`, with `harden_cipher_suites` on the next
+  line, so a set value is checked by `validate_tls_ciphers` and applied, and unset narrows to the
+  approved default as before. A refused string fails the build and names the connection.
+- `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too.
+
+### What it does not change
+
+- **`Ftp()` takes no `tls_ciphers` parameter**, so neither code-first config nor `connections.toml`
+  can set it; only a hand-built `ConnectionSpec` reaches it, as with `tls_check_hostname`.
+- The other hops this paragraph names stay out of scope. A `tls_ciphers` on a plain-FTP or SFTP
+  spec is still not read.

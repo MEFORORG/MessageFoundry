@@ -1605,6 +1605,10 @@ poll/write shape against a remote server, selected by an internal `protocol` set
 - **`Ftp(...)`** — stdlib `ftplib`, **no extra**: `tls=False` is plain FTP, `tls=True` is **FTPS**
   (explicit TLS + `PROT P`, encrypting the control *and* data channels). FTPS **verifies the server
   certificate and hostname by default** (a verifying `SSLContext`, not ftplib's no-verify fallback).
+  It offers the approved AEAD suites. `Ftp()` takes no `tls_ciphers` parameter, but a hand-built
+  spec that sets one is honoured, checked by the validator the
+  [`[api].tls_ciphers` row](CONFIGURATION.md#api) describes; a string it refuses fails the build,
+  naming the connection (BACKLOG #6102).
   A `username` or `password` is refused over plain FTP, and over FTPS with either check off
   (`tls_verify = false` or `tls_check_hostname = false`, from a hand-built spec). Either half
   counts. The rule is in [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#no-escape-sends-a-credential-to-an-unverified-peer).
