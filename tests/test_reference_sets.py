@@ -30,6 +30,7 @@ from messagefoundry.config.wiring import (
     ReferenceSpec,
     Registry,
     Send,
+    WiringError,
     env,
 )
 from messagefoundry.parsing.message import Message
@@ -653,6 +654,24 @@ def test_reference_declaration_registers() -> None:
     assert reg.references["provider_npi"].refresh_seconds == 600
 
 
+@pytest.mark.parametrize(
+    ("name", "rule"),
+    [("npi ", "must not end with a space"), ("np\x00i", r"must not contain U\+0000")],
+)
+def test_a_reference_set_name_some_backend_cannot_hold_is_refused(name: str, rule: str) -> None:
+    """BACKLOG #6613: SQL Server pads a trailing space when it compares ``reference_version.name``,
+    so ``npi`` and ``npi `` would be one set there, the later sync overwriting the earlier; Postgres
+    text cannot hold U+0000. Refused at declaration on every backend, as ``SetState`` refuses such a
+    key. The control: a name with an inner space and one with a leading space still register."""
+    reg = Registry()
+    with pytest.raises(WiringError, match=rule):
+        reg.add_reference(ReferenceSpec(name=name, source=FileRef(path="x.csv")))
+    assert reg.references == {}
+    for ok in ("provider npi", " npi"):
+        reg.add_reference(ReferenceSpec(name=ok, source=FileRef(path="x.csv")))
+    assert set(reg.references) == {"provider npi", " npi"}
+
+
 def test_dryrun_resolves_file_reference(tmp_path: Path) -> None:
     # A handler that enriches via reference(...) resolves in a dry-run from the file-backed declaration.
     csv = _csv(tmp_path / "npi.csv", "key,value\nMED1,9991\n")
@@ -1039,6 +1058,39 @@ async def test_a_trailing_space_collision_is_logged_with_its_ordinals(
         assert result.failed == 1 and result.synced == 0
         assert f"{text} (not synced)" in caplog.text  # the ordinals reach the log
         assert "keeping last-good): ReferenceKeyCollision" in caplog.text  # still transient
+    finally:
+        await store.close()
+
+
+async def test_a_nul_key_refusal_is_logged_whole(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #6613: every backend refuses a key holding U+0000 before the transaction. The
+    refusal's text holds the set's name and the key's ordinal, never the key, so it is logged
+    whole like the collision, and stays a transient failure: last-good kept, retried."""
+    from messagefoundry.store.base import ReferenceSnapshotRefused
+
+    csv = _csv(tmp_path / "npi.csv", "key,value\nMED1,9991\n")
+    store = await MessageStore.open(tmp_path / "nul.db")
+    text = "reference set 'provider_npi': key #4 contains U+0000 (NUL)"
+
+    async def refused_write(*, name: str, version: str, rows: Any) -> None:
+        raise ReferenceSnapshotRefused(text)
+
+    store.write_reference_snapshot = refused_write  # type: ignore[method-assign]
+    runner = ReferenceSyncRunner(
+        store,
+        lambda: [_spec("provider_npi", csv)],
+        REF,
+        alert_sink=_CapturingAlerts(),
+        egress=EgressSettings(deny_by_default=False),
+    )
+    try:
+        with caplog.at_level("WARNING"):
+            result = await runner.sync_all()
+        assert result.failed == 1 and result.synced == 0
+        assert f"{text} (not synced)" in caplog.text
+        assert "keeping last-good): ReferenceSnapshotRefused" in caplog.text
     finally:
         await store.close()
 
