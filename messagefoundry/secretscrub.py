@@ -176,7 +176,10 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import re
+from collections import Counter
 from collections.abc import Callable, Iterator
+
+from messagefoundry.controlchars import scrub_control_chars
 
 __all__ = [
     "CREDENTIAL_PLACEHOLDER",
@@ -842,8 +845,8 @@ _RUN_UNIT = r"(?:(?-i:[A-Z]++)" + _LOWER_RUN + r"*+|" + _LOWER_RUN + r"++)"
 _KEYWORD_INITIALS = _CAMEL_INITIALS.lower()
 #: What follows a token word in :data:`_LABEL_HEAD` and ``_BEARER``: an optional quote and the ":" or
 #: "=". A quote before "=" (``'token'=v``) is read only since BACKLOG #3038 step 5, and only through
-#: :func:`_union`, which this pair's entry in :data:`_CAMEL_FRAGMENTS` puts it under; ``_BEARER`` says
-#: why. Each ``_BEFORE`` form is what the pattern held before, a quote before ":" alone.
+#: :func:`_token_key_union`, which this pair's entry in :data:`_LATE_FRAGMENTS` puts it under;
+#: ``_BEARER`` says why. Each ``_BEFORE`` form is what the pattern held before, a quote before ":" alone.
 _QUOTED_KEY_HEAD = r"(?:['\"]\s*+[:=]|\s*+[:=])"
 _QUOTED_KEY_HEAD_BEFORE = r"(?:['\"]\s*+:|\s*+[:=])"
 _QUOTED_KEY_SEPARATOR = r"(?:\\?['\"]\s*[:=]|\s*[:=])"
@@ -1398,7 +1401,7 @@ _KEY_BLOCK_HINT = ("private key-----",)
 # well-known prefix and a minimum length, so ordinary prose, a dotted identifier, a version string
 # and a path holding one of the prefixes are left alone; the tests in
 # ``tests/test_secretscrub_bare_token.py`` hold that. The whole token is replaced, so its kind is
-# lost; group 1 is empty so :func:`_union`'s trace reads the replacement.
+# lost. It runs once, over the reading every comparison chose; :func:`_hide_bare_tokens` says why.
 #
 # A JWT is ``eyJ`` (base64url of ``{"``), at least eight more header characters, a payload, and any
 # number of further dot-separated segments, so a five-segment JWE is taken whole and an unsigned
@@ -1418,18 +1421,12 @@ _KEY_BLOCK_HINT = ("private key-----",)
 # is read by that label's pattern.
 _BARE_RUN_ANCHOR = r"(?<![A-Za-z0-9_\-])"
 _BARE_TOKEN = re.compile(
-    r"()"
-    + _BARE_RUN_ANCHOR
-    + r"(?:eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]++(?:\.[A-Za-z0-9_\-]*+)++"
+    _BARE_RUN_ANCHOR + r"(?:eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]++(?:\.[A-Za-z0-9_\-]*+)++"
     r"|hv[sbr]\.[A-Za-z0-9_\-]{24,}+"
     r"|gh[pousr]_[A-Za-z0-9]{36,}+"
     r"|github_pat_[A-Za-z0-9_]{50,}+"
     r"|glpat-[A-Za-z0-9_\-]{20,}+"
     r"|xox[abposr]-[A-Za-z0-9\-]{10,}+)"
-    # A run of the base64 alphabet glued on after the token is taken too. The support bundle's
-    # long-base64 sweep read ``hvs.<token>/vq4`` as one run and hid it whole; with the token alone
-    # replaced, the short tail was left to it and printed (measured on this change's differential).
-    r"(?:[+/=]++[A-Za-z0-9_\-]*+)*+"
 )
 #: What a line must hold for :data:`_BARE_TOKEN` to match, folded for the admission gate.
 _BARE_TOKEN_HINT = (
@@ -1458,14 +1455,15 @@ _BARE_TOKEN_HINT = (
 # step 5). Read here alone, as the other families read it, it printed 147 value atoms the patterns
 # before it hid, in ``test_the_change_prints_no_value_the_pre_change_patterns_hid``: a token label in
 # a ``'label'=`` echo then ran its plain value over a later key-material label. So
-# :data:`_QUOTED_KEY_SEPARATOR` and :data:`_QUOTED_KEY_HEAD` are entries of :data:`_CAMEL_FRAGMENTS`,
-# and :func:`_reads_camel` sends every line holding a token word, a quote and an "=" to
-# :func:`_union`, which keeps a character only where the reading without them printed it too. So on
-# this function's own output the "=" form hides more and prints nothing the reading before it hid.
-# A later pass reads that output, as on the installed chain and in the support bundle; the
-# differential ``tests/test_secretscrub_quoted_token_key.py`` measures those two surfaces against
-# the reading before. Where the union returns its reading before whole, a member key's ";" or an
-# untraceable replacement, the value prints as it did before.
+# :data:`_QUOTED_KEY_SEPARATOR` and :data:`_QUOTED_KEY_HEAD` are entries of :data:`_LATE_FRAGMENTS`,
+# and :func:`_reads_token_key` sends every line holding a token word, a quote and an "=" to
+# :func:`_token_key_union`, which keeps a character only where the readings without them printed it
+# too. So on this function's own output the "=" form hides more and prints nothing the readings
+# before it hid. A later pass reads that output, as on the installed chain and in the support
+# bundle; the differential ``tests/test_secretscrub_quoted_token_key.py`` measures those two
+# surfaces against the reading before. Where the union returns its reading before whole, at ANY
+# ";" the shipped reading hid and the readings before printed, or at an untraceable replacement,
+# the value prints as it did before, so a value holding a ";" is not read in the "=" form.
 _BEARER = re.compile(
     r"(?i)("
     + _LABEL_OR_CAMEL_START
@@ -2780,15 +2778,24 @@ def scrub_credentials(text: str, *, placeholder: str = CREDENTIAL_PLACEHOLDER) -
 
     A line a camelCase or compound key label could be read on takes :func:`_union`, so the reading
     BACKLOG #5545 added can hide more of this function's output but never print what the reading
-    before it hid there. The comment on :data:`_CAMEL_START` says what a later pass still sees."""
+    before it hid there. The comment on :data:`_CAMEL_START` says what a later pass still sees.
+
+    Inside :func:`without_bare_tokens` a bare self-identifying token is left in place, for a caller
+    that compares this reading with another itself; :func:`_hide_bare_tokens` says why."""
     folded = _gate_fold(text)
     if not _admits(folded, _ANY_HINT):
         return text
-    return _scrub_credentials(text, placeholder, folded)
+    out = _scrub_credentials(text, placeholder, folded)
+    if not _BARE_TOKENS_ON.get():
+        return out
+    return _hide_bare_tokens(out, text, placeholder, folded, tails=True)
 
 
 def scrub_credentials_without_tails(
-    text: str, *, placeholder: str = CREDENTIAL_PLACEHOLDER, new_dsn_readings: bool = True
+    text: str,
+    *,
+    placeholder: str = CREDENTIAL_PLACEHOLDER,
+    new_dsn_readings: bool = True,
 ) -> str:
     """:func:`scrub_credentials` as it read before the masked tails and the key-block pass, for a
     caller that compares the two readings itself (``support/redact.py``).
@@ -2800,12 +2807,19 @@ def scrub_credentials_without_tails(
     where one of those readings hid the last copy, nothing was left to mark the word, and it
     printed. The "@"-lead reading hid the second ``P`` in
     ``jdbc:sqlserver://db:1433;sslpassword=P@ss_Sec9;x;postgres://ops@srv:@P@h`` and ``ss_Sec9``
-    printed (code review). ``origin/main`` printed one placeholder for each."""
+    printed (code review). ``origin/main`` printed one placeholder for each.
+
+    A bare self-identifying token as :func:`scrub_credentials`."""
     folded = _gate_fold(text)
     if not _admits(folded, _ANY_HINT):
         return text
-    return _scrub_credentials(
+    out = _scrub_credentials(
         text, placeholder, folded, tails=False, new_dsn_readings=new_dsn_readings
+    )
+    if not _BARE_TOKENS_ON.get():
+        return out
+    return _hide_bare_tokens(
+        out, text, placeholder, folded, tails=False, new_dsn_readings=new_dsn_readings
     )
 
 
@@ -3160,6 +3174,27 @@ def dsn_readings_as_before_batch_20010() -> Iterator[None]:
         _BATCH_20010_DSN_READINGS.reset(token)
 
 
+#: False inside :func:`without_bare_tokens`, which :func:`scrub_credentials` and
+#: :func:`scrub_credentials_without_tails` read.
+_BARE_TOKENS_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "messagefoundry_bare_tokens_on", default=True
+)
+
+
+@contextlib.contextmanager
+def without_bare_tokens() -> Iterator[None]:
+    """Within it, every scrub here leaves a bare self-identifying token in place (BACKLOG #6131),
+    for a caller that compares two readings itself and runs :data:`_BARE_TOKEN` over the one it
+    keeps: the query filter and the support bundle. :func:`_hide_bare_tokens` says why. A switch
+    rather than an argument, so a test that stands in for :func:`scrub_credentials` keeps its
+    signature."""
+    token = _BARE_TOKENS_ON.set(False)
+    try:
+        yield
+    finally:
+        _BARE_TOKENS_ON.reset(token)
+
+
 def _run(
     text: str,
     placeholder: str,
@@ -3237,11 +3272,42 @@ def _run(
     if ";" in text and (_admits(folded, _CREDENTIAL_HINT) or _admits(folded, _MEMBER_EXTRA_HINT)):
         text = apply(_CONNECTION_STRING_MEMBER, _mask_member, text, 2)
         text = apply(_CONNECTION_STRING_FIRST_MEMBER, _mask_member, text, 2)
-    # After every label pass, so it reads only what they left, and changes no text they read
-    # (BACKLOG #6131; see the pattern).
-    if _admits(folded, _BARE_TOKEN_HINT):
-        text = apply(_BARE_TOKEN, lambda m: placeholder, text, None)
     return text
+
+
+def _hide_bare_tokens(
+    out: str,
+    text: str,
+    placeholder: str,
+    folded: str | None,
+    *,
+    tails: bool,
+    new_dsn_readings: bool = True,
+) -> str:
+    """``out``, the reading of ``text`` the comparisons chose, with each bare self-identifying
+    token replaced by ``placeholder`` (BACKLOG #6131), unless that prints a word the reading before
+    this change hides on a later pass, as :func:`_prints_a_word_settling_hides` says; then ``out``.
+    A token's characters take a label glued on by "_" or "-", as in ``hvs.<token>_pass = {v}w``,
+    and a later handler then had no label to hide ``w`` by (code review of this change).
+
+    NOT A PASS OF :func:`_run`, ON PURPOSE. Each reading :func:`_run` makes is compared with
+    another, by the masked tails' control (:func:`_mask_only`) and by the unions' probes, and the
+    token is one value two readings can hide in two ways: a tail writes it as "x", this pass writes
+    the placeholder. Inside every reading, it flipped those comparisons to the reading without the
+    tails, which printed the other tails' values, and turned off :func:`_union`'s item-4 guard. So
+    it runs once, over the reading the comparisons chose; a caller that compares readings itself
+    reads them inside :func:`without_bare_tokens` and runs it over the one it keeps."""
+    if not _admits(folded, _BARE_TOKEN_HINT):
+        return out
+    hidden = _BARE_TOKEN.sub(lambda m: placeholder, out)
+    if hidden == out:
+        return out
+    read, sub = (None, None) if tails else (_without_tails, _without_tails_sub)
+    if _prints_a_word_settling_hides(
+        hidden, text, placeholder, read, sub, new_dsn_readings=new_dsn_readings
+    ):
+        return out
+    return hidden
 
 
 # --- THE CAMELCASE READING, APPLIED AS A UNION (BACKLOG #5545) ------------------------------------
@@ -3604,7 +3670,7 @@ _BYTES_TRIGGER = re.compile(r"[:=\s]b['\"]")
 
 #: A token word followed by a quote and an "=", the one shape :data:`_QUOTED_KEY_HEAD` and
 #: :data:`_QUOTED_KEY_SEPARATOR` read that the forms before them did not (BACKLOG #3038 step 5), for
-#: :func:`_reads_camel`. Folded as the label patterns are, so a fold character in the word is found.
+#: :func:`_reads_token_key`. Folded as the label patterns are, so a fold character in the word is found.
 _QUOTED_TOKEN_KEY_PROBE = re.compile(
     r"(?:" + _alternation(_TOKEN_WORDS) + r")['\"]\s*+=", re.IGNORECASE
 )
@@ -3737,7 +3803,7 @@ def _union(
     # whole, which reads no camelCase label, so ``Abc9`` printed (found by code review). Those
     # shapes masked nothing before item 4, so the bundle reading their key on the shipped
     # reading or not prints nothing ``origin/main`` hid.
-    if fallback and ";" in text and _hides_a_member_key(text, state, shipped):
+    if fallback and ";" in text and _hides_a_member_key(text, state, shipped, _MEMBER_KEY):
         return old
     return _kept(new, shipped, state, old_masks, placeholder)
 
@@ -3759,11 +3825,11 @@ def _states(length: int, trace: _Trace, out: str) -> tuple[bytearray, dict[int, 
 
 
 def _hides_a_member_key(
-    text: str, state: bytearray, shipped: _Trace, key: re.Pattern[str] | None = _MEMBER_KEY
+    text: str, state: bytearray, shipped: _Trace, key: re.Pattern[str] | None
 ) -> bool:
     """Whether ``shipped`` hid a ";" that ``state`` printed and that opens what ``key`` reads, a
-    connection-string member key by default: the member-key fallback :func:`_union` states. With
-    ``key`` None, any ";"."""
+    connection-string member key for :func:`_union`'s member-key fallback. With ``key`` None, any
+    ";". The caller passes the key, read when it runs, so a test that patches it reaches here."""
     carried = bytearray(len(text))
     for start, end, origin, _masked in shipped.runs:
         carried[origin : origin + end - start] = b"\x01" * (end - start)
@@ -3840,7 +3906,7 @@ def _kept(
 # reading, :func:`_reading_before_token_key`, printed at most what those two readings before both
 # printed: it is the first alone, or the second alone, or :func:`_union` of the two. Where it would
 # return a reading whole rather than trace one, at an untraceable replacement or where the shipped
-# reading would hide a member key's ";" the readings before printed, the line takes
+# reading would hide any ";" the readings before printed, the line takes
 # :func:`_reading_before_token_key` instead, which is the code before this step.
 #
 # THAT HOLDS FOR THIS FUNCTION'S OUTPUT, as the camelCase union's guarantee does, and for the same
@@ -3935,4 +4001,95 @@ def _token_key_union(
         return _reading_before_token_key(
             text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
         )
-    return _kept(new, shipped, state, masks, placeholder)
+    kept = _kept(new, shipped, state, masks, placeholder)
+    if kept != old and _prints_a_word_settling_hides(
+        kept, text, placeholder, read, sub, new_dsn_readings=new_dsn_readings
+    ):
+        return _reading_before_token_key(
+            text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
+        )
+    return kept
+
+
+#: The most passes :func:`_settled_before` reads a line through: at least the three handlers the
+#: installed chain runs, and the further passes ``logging_setup``'s settled reading may take.
+_SETTLE_PASSES = 8
+#: A word, for :func:`_prints_a_word_settling_hides`: a run of letters and digits. A run of "x" is a
+#: mask, not a word.
+_WORD = re.compile(r"[^\W_]++")
+
+
+def _words(text: str, placeholder: str) -> Counter[str]:
+    """The words ``text`` prints, counted, with the placeholder and every mask run left out."""
+    return Counter(
+        word for word in _WORD.findall(text.replace(placeholder, " ")) if word.strip("xX")
+    )
+
+
+def _settled_before(
+    text: str,
+    placeholder: str,
+    read: Callable[[re.Pattern[str]], re.Pattern[str]] | None,
+    sub: _Sub | None,
+    *,
+    new_dsn_readings: bool,
+) -> str:
+    """``text`` read by :func:`_reading_before_token_key` again and again, over its own output,
+    until it stops changing or :data:`_SETTLE_PASSES` passes have run. Each pass's output has its
+    control characters escaped, as the installed chain's last filter writes them before the next
+    handler reads the record: ``"v\\n"`` with a real line break is no quoted value, and with the
+    escape it is one, which a later pass hides. Each pass after the first reads through the PHI pass
+    first, as the chain's first filter does, since it too hid more on a later handler. Not the query
+    filter, which lives above this module: a residual."""
+    # Imported here: the PHI module is far larger than this one, and only this check needs it.
+    from messagefoundry.redaction import redact_untrusted
+
+    out = text
+    for at in range(_SETTLE_PASSES):
+        read_in = out if at == 0 else redact_untrusted(out)
+        again = scrub_control_chars(
+            _reading_before_token_key(
+                read_in,
+                placeholder,
+                _gate_fold(read_in),
+                read,
+                sub,
+                new_dsn_readings=new_dsn_readings,
+            )
+        )
+        if again == out:
+            break
+        out = again
+    return out
+
+
+def _prints_a_word_settling_hides(
+    kept: str,
+    text: str,
+    placeholder: str,
+    read: Callable[[re.Pattern[str]], re.Pattern[str]] | None,
+    sub: _Sub | None,
+    *,
+    new_dsn_readings: bool,
+) -> bool:
+    """Whether ``kept`` prints a word, counted, that the reading before prints on no pass after
+    enough passes over ``text``.
+
+    THE UNION HOLDS FOR ONE PASS, AND A HANDLER RUNS THE CHAIN OVER THE RECORD ITS PREDECESSOR LEFT.
+    The reading before is not idempotent: its second and third passes hide words its first printed,
+    where one label's value runs into another. The readings here leave lines it would erode that
+    way stable, so a third handler printed a word the third handler before this change hid (code
+    review of this change: 14 to 24 value atoms per 40,000 label-dense lines, on the third handler,
+    and more on ``logging_setup``'s settled reading). A pass only ever hides, so a word ``kept``
+    prints that the settled reading before also prints is printed by that reading on every pass;
+    where ``kept`` prints any other, the line takes the reading before, as it did before this
+    change. Counted per word rather than placed, so a value spelled like a word printed elsewhere
+    on the line is not caught: a residual."""
+    printed = _words(kept, placeholder)
+    if not printed:
+        return False
+    settled = _words(
+        _settled_before(text, placeholder, read, sub, new_dsn_readings=new_dsn_readings),
+        placeholder,
+    )
+    return bool(printed - settled)

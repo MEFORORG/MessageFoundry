@@ -19,7 +19,7 @@ from collections.abc import Callable
 import pytest
 
 from messagefoundry import secretscrub as scrub_mod
-from messagefoundry.logging_setup import _install_phi_filters
+from messagefoundry.logging_setup import _install_phi_filters, sink_readings
 from messagefoundry.secretscrub import scrub_credentials
 from messagefoundry.support.redact import redact_log_line
 from tests._growth import _growth_between
@@ -44,6 +44,9 @@ def _through_the_chain(text: str) -> str:
 _SURFACES: tuple[tuple[str, Callable[[str], str]], ...] = (
     ("scrub_credentials", scrub_credentials),
     ("write-time chain", _through_the_chain),
+    # The third configured handler, which runs the chain over what the first two left: the
+    # reading before is not idempotent, so one pass alone missed what a later handler printed.
+    ("third handler", lambda text: sink_readings(text)[-1]),
     ("support bundle", redact_log_line),
 )
 

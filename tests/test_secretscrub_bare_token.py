@@ -149,3 +149,78 @@ def test_the_bare_token_pattern_grows_linearly_in_line_length() -> None:
     assert control_growth > _MAX_GROWTH, (
         f"the unanchored control grew only {control_growth:.1f}x, so this box cannot tell"
     )
+
+
+# --- The differential: no surface prints a value the reading without the pass hid ---------------
+
+
+def _token_lines(count: int, seed: int) -> list[str]:
+    """Label-dense lines from the quoted-token-key corpus, each with bare tokens glued on, quoted
+    or standing beside a label, so a token meets a label pass and a masked tail."""
+    import random
+
+    from tests.test_secretscrub_quoted_token_key import _lines
+
+    rng = random.Random(seed)
+    tokens = sorted(_TOKENS.values())
+    glue = ("{t} ", "b'{t}' ", "{t}_", "{t}-", "{t}=", "'{t}'", "{t};", "{t}\n", " {t}")
+    out = []
+    for line in _lines(count, seed):
+        at = rng.randrange(len(line) + 1)
+        out.append(line[:at] + rng.choice(glue).format(t=rng.choice(tokens)) + line[at:])
+    return out
+
+
+def _without_the_pass(patch: pytest.MonkeyPatch) -> None:
+    from messagefoundry.support import redact as redact_mod
+
+    patch.setattr(scrub_mod, "_hide_bare_tokens", lambda out, *a, **k: out)
+    patch.setattr(redact_mod, "_BARE_TOKEN", re.compile(r"(?!)"))
+
+
+def test_no_surface_prints_a_value_the_reading_without_the_pass_hid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On 2,000 lines, on scrub, the chain's first and third handlers and the bundle. Code review
+    found the pass, then run inside every reading, printing what the masked tails' control and the
+    unions hid; ``secretscrub._hide_bare_tokens`` says how."""
+    from tests.test_secretscrub_quoted_token_key import _ATOM, _SURFACES, _prints
+
+    corpus = _token_lines(2000, 6131)
+    assert len(_SURFACES) >= 4
+    with monkeypatch.context() as patch:
+        _without_the_pass(patch)
+        before = {name: [apply(line) for line in corpus] for name, apply in _SURFACES}
+    newly = [
+        f"{name}: {atom} in {line!r} -> {after!r}"
+        for name, apply in _SURFACES
+        for line, old in zip(corpus, before[name], strict=True)
+        for after in (apply(line),)
+        for atom in set(_ATOM.findall(line))
+        if _prints(atom, after) and not _prints(atom, old)
+    ]
+    assert not newly, f"{len(newly)} value atoms newly printed, first: {newly[:3]}"
+
+
+def test_the_bare_differential_sees_the_pass_without_its_settle_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """THE POSITIVE CONTROL. With ``_prints_a_word_settling_hides`` taken out, the pass prints a
+    value a later handler hid without it (5 atoms on this corpus, measured 2026-12-01); the
+    differential above must see that, or its clean result says nothing."""
+    from tests.test_secretscrub_quoted_token_key import _ATOM, _SURFACES, _prints
+
+    corpus = _token_lines(2000, 6131)
+    with monkeypatch.context() as patch:
+        _without_the_pass(patch)
+        before = {name: [apply(line) for line in corpus] for name, apply in _SURFACES}
+    monkeypatch.setattr(scrub_mod, "_prints_a_word_settling_hides", lambda *a, **k: False)
+    newly = [
+        atom
+        for name, apply in _SURFACES
+        for line, old in zip(corpus, before[name], strict=True)
+        for after in (apply(line),)
+        for atom in set(_ATOM.findall(line))
+        if _prints(atom, after) and not _prints(atom, old)
+    ]
+    assert newly, "with the settle check out the differential found nothing, so it cannot see one"

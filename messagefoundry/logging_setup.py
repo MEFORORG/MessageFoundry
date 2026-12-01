@@ -95,6 +95,7 @@ from messagefoundry.secretscrub import (
     mask_private_key_blocks_then,
     scrub_credentials,
     scrub_credentials_without_tails,
+    without_bare_tokens,
 )
 
 # THE OTHER LEAF IMPORTED FOR ITS DEFINITION (BACKLOG #1478): the credential-label vocabulary, held in
@@ -378,29 +379,31 @@ _QUERY_STOP_WORDS = (
 #: chain while ``scrub_credentials`` alone hid it. The start needs only a letter or digit after the
 #: separator now, and :data:`_QUERY_VALUE` takes that separator into the value it hides, so the
 #: label follows the query placeholder, which ends in ">", and the credential pass reads it from the
-#: ``\b`` there. Left in front, a ``MEFOR_`` name after it had no ``\b`` and printed.
+#: ``\b`` there. NOT A ``MEFOR_`` NAME, which keeps its ``\b`` start: ``secretscrub`` hides such a
+#: value without its quote, and a token key's plain value before it then ran on over the next label,
+#: so ``token=a.MEFOR_Y="v",pass: w`` printed ``w`` (code review, round one of this change).
 _LABEL_WITH_ITS_VALUE_OUTSIDE = (
-    r"(?=[A-Za-z0-9])(?:(?-i:MEFOR_[A-Z0-9_]+)|"
+    r"(?:\b(?-i:MEFOR_[A-Z0-9_]+)|(?=[A-Za-z0-9])"
     + _LABEL_PREFIX
     + r"(?:"
     + "|".join(re.escape(word) for word in sorted(_QUERY_STOP_WORDS, key=len, reverse=True))
     + r"))\b['\"]?\s*[:=]\s*['\"]"
 )
 
-#: The same label, starting right after a "." or "-" INSIDE a run of label characters (BACKLOG
-#: #4813), with its keyword or ``MEFOR_`` right there and no prefix. A label with more than six
-#: dotted or hyphenated prefix segments, and a ``MEFOR_`` name behind such a prefix, as in
-#: ``x.MEFOR_DB_DSN``, were past the reach of the start above, which walks from the separator and
-#: cannot restart; ``secretscrub`` restarts at the ``\b`` after every "." or "-", so it read both.
+#: The same label's keyword, starting right after a "." or "-" INSIDE a run of label characters
+#: (BACKLOG #4813), with no prefix. A label with more than six dotted or hyphenated prefix segments
+#: was past the reach of the start above, which walks from the separator and cannot restart;
+#: ``secretscrub`` restarts at the ``\b`` after every "." or "-", so it read one. A ``MEFOR_`` name
+#: there, as in ``x.MEFOR_DB_DSN``, is not a stop, for the reason the start above gives.
 #: The value stops at that "." or "-", as ``secretscrub``'s own stop lands at the keyword after a
 #: dotted run, so the run in front of the keyword stays inside the hidden value: it is a value's
 #: tail by one reading. NO UNDERSCORED PREFIX, for ``secretscrub``'s reason: allowed one, the stop
 #: printed a value's tail as label, ``-81_password=`` out of a token value ``qtk-Qs_A-81`` and
 #: ``-vq5_x_authorization`` out of another (measured on this change's differential).
 _LABEL_AFTER_A_DOT = (
-    r"(?:(?-i:MEFOR_[A-Z0-9_]+)|(?:"
+    r"(?:"
     + "|".join(re.escape(word) for word in sorted(_QUERY_STOP_WORDS, key=len, reverse=True))
-    + r"))\b['\"]?\s*[:=]\s*['\"]"
+    + r")\b['\"]?\s*[:=]\s*['\"]"
 )
 
 #: A query value: every character up to "&", whitespace or a quote, as before, except that it stops
@@ -420,14 +423,15 @@ _LABEL_AFTER_A_DOT = (
 #: Other shapes still print the later value, at least these, and each printed the same before:
 #: a braced value (``;PWD={p w}``, also #2966's); an unquoted value after a space
 #: (``;password= v``); a label more than six segments deep joined by "_" alone, and a ``MEFOR_``
-#: name glued on by "_", which ``secretscrub`` does not read either; a bare ``Bearer`` scheme word;
+#: name glued on by "_", which ``secretscrub`` does not read either; a ``MEFOR_`` name glued on by
+#: ".", "-" or a non-ASCII letter, which :data:`_LABEL_WITH_ITS_VALUE_OUTSIDE` says why it leaves;
+#: a bare ``Bearer`` scheme word;
 #: and a percent-encoded separator, where the label has no ``\b``. A token-word label quoted before
 #: "=" stops it since ``secretscrub`` reads one (BACKLOG #3038 step 5).
 #:
 #: LINEAR. The three branches take disjoint characters and are possessive. Each lookahead runs only
 #: at a separator, a "." or a "-". The separator's walks label characters only, so it ends at the
-#: next separator; the dot's walks one word or one ``MEFOR_`` name, so it ends at the
-#: next "." or "-". Past a quote or a space it walks one run of spaces, and then the value has
+#: next separator; the dot's walks one word, so it ends at the next "." or "-". Past a quote or a space it walks one run of spaces, and then the value has
 #: ended. The non-ASCII separator after the loop is one character and one more lookahead.
 _QUERY_VALUE = (
     r"(?:[A-Za-z0-9_]++|[.\-](?!"
@@ -465,11 +469,14 @@ def _scrub_credential_query(text: str) -> str:
     # prints is what it printed before the tails, with characters written as "x"; the comment on
     # secretscrub's _NO_LABEL_BEFORE states this control.
     before = _scrub_credential_query_without_tails(text)
-    if tailed == before or _mask_only(
-        scrub_credentials_without_tails(before), scrub_credentials(tailed)
-    ):
+    # Both readings leave a bare self-identifying token in place, since the two hide one in two ways;
+    # secretscrub's _hide_bare_tokens says what that printed. The credential pass after this filter
+    # still hides it.
+    if tailed == before:
         return tailed
-    return before
+    with without_bare_tokens():
+        kept = _mask_only(scrub_credentials_without_tails(before), scrub_credentials(tailed))
+    return tailed if kept else before
 
 
 def _scrub_credential_query_without_tails(text: str) -> str:

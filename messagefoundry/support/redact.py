@@ -75,6 +75,7 @@ from messagefoundry.secretscrub import (
     could_take_a_tail,
     scrub_credentials,
     scrub_credentials_without_tails,
+    without_bare_tokens,
 )
 from messagefoundry.secretscrub import _DSN_PASSWORD as _SHARED_NARROW_DSN_PASSWORD
 from messagefoundry.secretscrub import _PRIVATE_KEY_BLOCK as _SHARED_PRIVATE_KEY_BLOCK
@@ -714,7 +715,8 @@ def redact_log_line(line: str) -> str:
     reading, over the whole line too (BACKLOG #5386). On a line a masked tail could fire on, the
     line is also read without the tails, the key-block pattern's included, and that reading is kept
     unless the tailed one differs from it only by characters written as "x" (the comment on the
-    comparison below says why). A final long-base64 sweep catches any residual key/token run.
+    comparison below says why). A final long-base64 sweep catches any residual key/token run, and
+    after it secretscrub's bare self-identifying token pattern (BACKLOG #6131).
     The leading log timestamp is carved off first so the engine's date pass doesn't scrub it. This errs
     toward over-redaction (e.g. a capitalized two-word phrase in ordinary log text may be scrubbed) —
     the correct trade-off for a file that leaves the box."""
@@ -758,12 +760,14 @@ def redact_log_line(line: str) -> str:
         # whether or not a pass above hid its value; the comment on _DSN_PASSWORD says which.
         if "@" in body and "://" in body:
             body = _WIDE_DSN_PASSWORD.sub(_keep_dsn_user, body)
-        # A bare self-identifying token (BACKLOG #6131): secretscrub's pattern, which the second
-        # layer already ran over each piece, run once more over the joined line, last, so it reads
-        # only what every pass above left and changes no text they read.
-        return _BARE_TOKEN.sub(REDACTION_PLACEHOLDER, body)
+        return body
 
-    body = layers(original, _same, scrub_credentials)
+    # Both readings leave a bare self-identifying token in place (BACKLOG #6131): a tail writes one
+    # as "x" and that pass writes the placeholder, so read inside them it flipped the comparison
+    # below; secretscrub's _hide_bare_tokens says what that printed. It runs last instead, after the
+    # long-base64 sweep, which reads base64 glued in front of a token as one run with it.
+    with without_bare_tokens():
+        body = layers(original, _same, scrub_credentials)
     # THE MASKED TAILS' CONTROL (BACKLOG #5546 to #5550), stated on ``_NO_LABEL_BEFORE`` in
     # secretscrub. The first layer's tails mask text before the PHI pass reads it, and a masked
     # token can end a name run or an HL7 segment that pass would have hidden. So on a line a tail
@@ -771,15 +775,16 @@ def redact_log_line(line: str) -> str:
     # it is that reading with characters written as "x". Compared before the long-base64 sweep,
     # which reads an "x" run as base64 and only ever hides more.
     if could_take_a_tail(original):
-        before = layers(original, _without_tails, scrub_credentials_without_tails)
+        with without_bare_tokens():
+            before = layers(original, _without_tails, scrub_credentials_without_tails)
         if not _mask_only(before, body):
             body = before
         elif body != before:
             # The sweep reads a masked run as base64 and would join runs the reading before kept
             # apart, so it hides exactly the runs it hides there, at the same places.
-            return prefix + _swept_as(before, body)
+            return prefix + _BARE_TOKEN.sub(REDACTION_PLACEHOLDER, _swept_as(before, body))
     body = _LONG_B64.sub(REDACTION_PLACEHOLDER, body)
-    return prefix + body
+    return prefix + _BARE_TOKEN.sub(REDACTION_PLACEHOLDER, body)
 
 
 def _swept_as(before: str, after: str) -> str:

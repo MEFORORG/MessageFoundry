@@ -6,10 +6,12 @@
 separator only where a credential label with a quoted value follows (BACKLOG #3002). Three label
 shapes did not stop it, so the value ran over the label to its opening quote, and the quoted value
 printed on every configured sink while ``scrub_credentials`` alone hid it: a label with more than six
-dotted or hyphenated prefix segments, a ``MEFOR_`` name behind a dotted or hyphenated prefix, and a
-label after a separator that is a non-ASCII letter. The fourth shape the row names, a token-family
-label quoted before its "=", is ``tests/test_secretscrub_quoted_token_key.py``'s. Every value here
-is synthetic."""
+dotted or hyphenated prefix segments, and a label after a separator that is a non-ASCII letter. The
+shape the row names between them, a ``MEFOR_`` name behind a dotted or hyphenated prefix, is not
+stopped for: the stop printed a later label's value, and the comment on
+``logging_setup._LABEL_WITH_ITS_VALUE_OUTSIDE`` says why. The fourth shape, a token-family label
+quoted before its "=", is ``tests/test_secretscrub_quoted_token_key.py``'s. Every value here is
+synthetic."""
 
 from __future__ import annotations
 
@@ -38,8 +40,6 @@ _SHAPES = (
     ("a.b.c.d.e.f.g.password", ";"),
     ("a-b-c-d-e-f-g-h-secret", ","),
     ("cfg.x.y.z.w.v.u.t.api_key", "|"),
-    ("x.MEFOR_DB_DSN", ";"),
-    ("svc-MEFOR_STORE_DSN", "/"),
     ("password", "é"),
     ("client_secret", "ß"),
 )
@@ -56,15 +56,6 @@ def test_a_query_value_stops_before_these_labels_on_the_chain(label: str, sep: s
     assert "qtk-1" not in out, out
 
 
-def test_a_mefor_name_after_a_non_ascii_separator_is_hidden_on_the_chain() -> None:
-    """The query value takes the non-ASCII separator, so the name follows its placeholder and
-    ``_MEFOR_SECRET`` finds its ``\\b``. ``scrub_credentials`` alone still prints this value, since
-    ``_MEFOR_SECRET`` keeps ``\\b`` for the reason its comment gives; the chain no longer does."""
-    line = f'retry token=qtk-1éMEFOR_DB_PW="{_HEAD} {_TAIL}" for svc'
-    out = _through_the_chain(line)
-    assert _HEAD not in out and _TAIL not in out and "qtk-1" not in out, out
-
-
 @pytest.mark.parametrize(
     "line",
     (
@@ -73,6 +64,10 @@ def test_a_mefor_name_after_a_non_ascii_separator_is_hidden_on_the_chain() -> No
         'token=qtk-1;a_b_c_d_e_f_g_password="v w"',
         # A MEFOR_ name glued on by "_": no word boundary, so no pass reads it as a label.
         'token=qtk-1;X_MEFOR_DB_DSN="v w"',
+        # A MEFOR_ name glued on by "." or a non-ASCII letter: no stop, for the reason the module
+        # docstring gives.
+        'token=qtk-1;x.MEFOR_DB_DSN="v w"',
+        'token=qtk-1éMEFOR_DB_PW="v w"',
         # No quote after the label: the query value runs on and is hidden whole, as before.
         "token=qtk-1;a.b.c.d.e.f.g.password=v",
         "token=qtk-1épassword=v",
@@ -92,8 +87,9 @@ _COST_UNIT = ";a.b.c.d.e.f.g.h.i.j.passwor"
 
 
 def test_the_widened_stop_grows_linearly_in_line_length() -> None:
-    """The prefix walk is unbounded over "." and "-" segments now. It still starts only at a
-    separator and ends at the next one, so walks from two separators cannot overlap."""
+    """The stop after a separator walks at most six prefix segments and ends at the next
+    separator. The stop after a "." or "-" walks one word and ends at the next "." or "-", so walks
+    from two such starts cannot overlap."""
 
     def line(n: int) -> str:
         return "token=" + (_COST_UNIT * (n // len(_COST_UNIT) + 1))[:n]
