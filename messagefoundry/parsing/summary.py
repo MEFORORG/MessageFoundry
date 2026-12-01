@@ -91,8 +91,11 @@ def _patient_name(peek: Peek) -> str | None:
 def summarize(peek: Peek) -> str:
     """e.g. ``MRN 100001 · DOE, JANE`` (+ ``· Order 12345 · Acc 67890`` for ORM/ORU).
 
-    A control character in a field is written as a hex escape, so the summary holds none
-    (BACKLOG #2823); :data:`_SUMMARY_ESCAPES` says what that leaves ambiguous."""
+    Each C0 control character (U+0000-U+001F) and DEL (U+007F) in a field is written as a hex
+    escape, so the summary holds none of those (BACKLOG #2823). C1 control characters
+    (U+0080-U+009F), such as a NEL or an 8-bit CSI a sender's ``\\X85\\`` or ``\\X9B\\`` decodes
+    to, are NOT escaped and can reach the summary raw. :data:`_SUMMARY_ESCAPES` says what the
+    escaping leaves ambiguous."""
     parts: list[str] = []
 
     mrn = peek.field("PID-3.1")
