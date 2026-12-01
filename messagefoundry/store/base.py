@@ -669,10 +669,12 @@ class QueueStore(StoreLifecycle, Protocol):
         (:meth:`reschedule_claimed`), and is retried no sooner than that, for as long as the
         failure lasts, with no cap and no alert of its own. A tag failure whose dead-letter write
         failed is still alerted, and its audit row attempted. On the server backends, which contain only
-        ``CipherError``, any other error propagates and leaves the row ``inflight`` until
-        :meth:`reset_stale_inflight` or, on Postgres, its lease expiry re-pends it; the SQLite
-        claims dead-letter it as an unopenable row. :meth:`claim_ready` and
-        :meth:`claim_next_fifo_batch` settle a row the same way.
+        ``CipherError``, any other error propagates; the SQLite claims dead-letter it as an
+        unopenable row. :meth:`claim_ready` and :meth:`claim_next_fifo_batch` settle a row the
+        same way. An ``Exception`` that escapes the open step, a failed set-aside write or an
+        engine error included, re-pends every row the claim took with that same backoff and
+        ``attempts`` undone before it is re-raised (BACKLOG #5723); a cancellation leaves them
+        ``inflight``. ``queue_tag.release_unreturned`` says what each leaves where.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before

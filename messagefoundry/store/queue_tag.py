@@ -65,6 +65,7 @@ __all__ = [
     "UNOPENABLE_NOT_WRITTEN_OUTCOME",
     "UNOPENABLE_WRITE_FAILED_OUTCOME",
     "QueueOpenFault",
+    "check_claim_limit",
     "fault_text",
     "no_verdict_fault",
     "queue_open_fault",
@@ -192,35 +193,63 @@ def no_verdict_fault(exc: BaseException) -> QueueOpenFault | None:
     return queue_open_fault(exc)
 
 
+def check_claim_limit(name: str, value: int, floor: int) -> None:
+    """Refuse a claim's row limit below ``floor`` with :class:`ValueError`, on every backend and
+    before any statement runs (BACKLOG #5723). SQLite reads a negative ``LIMIT`` as no limit at
+    all, so the claim would take every due row of its stage. An explicit refusal, never an
+    ``assert``, which ``python -O`` strips."""
+    if value < floor:
+        raise ValueError(f"{name} must be >= {floor}, got {value}")
+
+
 class _Releaser(Protocol):
     async def release_claimed(self, ids: Sequence[str], now: float | None = None) -> None: ...
 
+    async def reschedule_claimed(
+        self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
+    ) -> None: ...
 
-async def release_unreturned(store: _Releaser, lanes: Iterable[Iterable[Any]]) -> None:
-    """Return every row of ``lanes`` that ``claim_fifo_heads`` claimed but will not return to
-    ``pending``, through ``store.release_claimed``, before the claim re-raises an ``Exception``
-    that escaped its decode (BACKLOG #5735). The claim committed before it decoded, so without
+
+async def release_unreturned(
+    store: _Releaser, lanes: Iterable[Iterable[Any]], *, until: float | None = None
+) -> None:
+    """Return every row of ``lanes`` that a claim committed but will not return to ``pending``
+    before the claim re-raises an ``Exception`` that escaped its decode, with the claim's
+    ``attempts`` increment undone. ``claim_fifo_heads`` (BACKLOG #5735) releases them through
+    ``store.release_claimed``, due at once. The per-lane claims ``claim_ready``,
+    ``claim_next_fifo`` and ``claim_next_fifo_batch``, on every backend, pass ``until``
+    (:func:`set_aside_deadline`) and re-pend them through ``store.reschedule_claimed`` (BACKLOG
+    #5723): their escaping error may be a failed set-aside write, or an engine error that recurs
+    on every pass, and a durable backoff keeps a lane from re-claiming the same rows at once while
+    an unordered claim drains the rows behind them. Neither caps the retries: a row whose handling
+    always raises is re-pended for as long as it does, and the error re-raised each pass is the
+    only signal. The claim committed before it decoded, so without
     this every lane's rows stay ``inflight`` and the next claim delivers past them. A cancellation,
     or any other ``BaseException`` that is not an ``Exception``, that escapes the decode never
     reaches this: the claim leaves its rows ``inflight`` then, as the pooled dispatcher's teardown
     leaves a cancelled serializer's (ADR 0066), for lease expiry or ``reset_stale_inflight``, with
-    the claim's ``attempts`` increment left in place. A release during a demotion's cancel is a
-    return-to-``pending`` write ADR 0157 C1 leaves unfenced, so it could re-pend rows a successor
-    already claimed. A row the claim already settled (dead-lettered) is
-    not ``inflight``, and the release leaves it as it is. A release that fails with an
-    ``Exception``, building the id list included, is logged and swallowed, so the caller re-raises
-    the original error; the rows then stay ``inflight`` until ``reset_stale_inflight``. A
-    cancellation delivered while the release awaits is not swallowed: it propagates in place of
-    the original error, which survives only as its ``__context__``, and the release may not land,
-    leaving the rows ``inflight`` as any other cancellation does."""
+    the claim's ``attempts`` increment left in place. The release is a return-to-``pending``
+    write guarded only by ``status='inflight'``, never by owner or lease, as ADR 0157 C1 leaves
+    it: a release during a demotion's cancel, or after a claim held its rows past their lease
+    (Postgres), could re-pend rows a successor already claimed. A row the claim already settled
+    (dead-lettered, or set aside) is not ``inflight``, and the release leaves it as it is. A
+    release that fails with an ``Exception``, building the id list included, is logged and
+    swallowed, so the caller re-raises the original error; the rows then stay ``inflight`` until
+    lease expiry (Postgres) or ``reset_stale_inflight``. A cancellation delivered while the
+    release awaits is not swallowed: it propagates in place of the original error, which survives
+    only as its ``__context__``, and the release may not land, leaving the rows ``inflight`` as
+    any other cancellation does."""
     ids: list[str] = []
     try:
         ids = [str(row["id"]) for rows in lanes for row in rows]
-        await store.release_claimed(ids)
+        if until is None:
+            await store.release_claimed(ids)
+        else:
+            await store.reschedule_claimed(ids, until)
     except Exception as failed:  # noqa: BLE001 -- the error being re-raised must stay the caller's
         _log.error(
             "could not release %d claimed queue row(s) after an error in the claim (%s);"
-            " they stay inflight until the next start",
+            " they stay inflight until lease expiry or the next start",
             len(ids),
             type(failed).__name__,
         )

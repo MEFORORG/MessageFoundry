@@ -195,6 +195,7 @@ from messagefoundry.store.queue_tag import (
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
+    check_claim_limit,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
@@ -11919,7 +11920,8 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised."""
+        containment), not raised. A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
@@ -11959,27 +11961,57 @@ class SqlServerStore(ServerCipherWalk):
             except Exception:
                 await conn.rollback()
                 raise
-        items = []
-        for row in rows:
-            d = dict(zip(columns, row))  # noqa: B905
-            try:
-                payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(d, stage, exc) is not None:
+        claimed = [dict(zip(columns, row)) for row in rows]  # noqa: B905
+        return await self._open_per_lane(claimed, stage, now, fifo=False)
+
+    async def _open_per_lane(
+        self,
+        claimed: Sequence[dict[str, Any]],
+        stage: str,
+        now: float,
+        *,
+        fifo: bool,
+        with_created_at: bool = False,
+    ) -> list[OutboxItem]:
+        """Open the rows a per-lane claim committed, in order, after its commit (BACKLOG #5723);
+        the SQLite twin, :meth:`MessageStore._open_per_lane`, gives the full contract. A row
+        refused for its own content is dead-lettered and dropped; one that could not be opened for
+        a reason that is not the row is set aside, with every later row when ``fifo``. An
+        ``Exception`` that escapes sends every claimed row through
+        :func:`~messagefoundry.store.queue_tag.release_unreturned` before it is re-raised. Only
+        the single FIFO claim's OUTPUT projects ``created_at``, which ADR 0082's batch window and
+        BHS-7 read, so it passes ``with_created_at`` and a missing column fails loudly; the other
+        claims' items carry ``None``."""
+        items: list[OutboxItem] = []
+        try:
+            for i, d in enumerate(claimed):
+                try:
+                    payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
+                except CipherError as exc:
+                    if await self._dead_letter_unopenable(d, stage, exc) is None:
+                        continue
+                    if fifo:
+                        await self._set_aside_claimed(claimed[i:], now)
+                        break  # set aside with the rest of the lane: never deliver past it
                     await self._set_aside_claimed([d], now)
-                continue
-            items.append(
-                OutboxItem(
-                    id=d["id"],
-                    message_id=d["message_id"],
-                    channel_id=d["channel_id"],
-                    destination_name=d["destination_name"],
-                    handler_name=d["handler_name"],
-                    payload=payload,
-                    attempts=d["attempts"],
-                    stage=stage,
+                    continue
+                items.append(
+                    OutboxItem(
+                        id=d["id"],
+                        message_id=d["message_id"],
+                        channel_id=d["channel_id"],
+                        destination_name=d["destination_name"],
+                        handler_name=d["handler_name"],
+                        payload=payload,
+                        attempts=d["attempts"],
+                        stage=stage,
+                        created_at=d["created_at"] if with_created_at else None,
+                    )
                 )
-            )
+        except Exception:
+            items.clear()  # no opened body stays reachable from the re-raised error's frames
+            await release_unreturned(self, [claimed], until=set_aside_deadline(now))
+            raise
         return items
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
@@ -12037,9 +12069,9 @@ class SqlServerStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[dict[str, Any]], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim, and on
-        this backend only ``reset_stale_inflight`` at the next start re-pends the rows: a claim
-        here sets no lease."""
+        too, its error propagates out of the claim
+        (:func:`~messagefoundry.store.queue_tag.release_unreturned`); a claim here sets no lease,
+        so only ``reset_stale_inflight`` recovers a row that release leaves ``inflight``."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
             " its dead-letter write raised, for a reason the claim could not settle",
@@ -12191,26 +12223,11 @@ class SqlServerStore(ServerCipherWalk):
                 raise
         if row is None or d is None:
             return None
-        try:
-            payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-        except CipherError as exc:
-            if await self._dead_letter_unopenable(d, stage, exc) is not None:
-                await self._set_aside_claimed([d], now)
-            return None
-        return OutboxItem(
-            id=d["id"],
-            message_id=d["message_id"],
-            channel_id=d["channel_id"],
-            destination_name=d["destination_name"],
-            handler_name=d["handler_name"],
-            payload=payload,
-            attempts=d["attempts"],
-            stage=stage,
-            # ADR 0082 (#134): the batch delivery body reads the head's created_at for the
-            # deterministic BHS-7 (re-run-stable) and the max_wait_ms coalescing deadline. Previously
-            # omitted from this claim's OUTPUT (ingest-time carried None here); now projected.
-            created_at=d["created_at"],
-        )
+        # ADR 0082 (#134): the batch delivery body reads the head's created_at for the
+        # deterministic BHS-7 (re-run-stable) and the max_wait_ms coalescing deadline, so this
+        # claim's OUTPUT projects it and the item carries it.
+        items = await self._open_per_lane([d], stage, now, fifo=True, with_created_at=True)
+        return items[0] if items else None
 
     async def claim_next_fifo_batch(
         self,
@@ -12263,7 +12280,9 @@ class SqlServerStore(ServerCipherWalk):
         containment); the surviving tail keeps its order. Any other open failure sets that row and
         every later claimed row aside (BACKLOG #5735). The outbound/delivery lane is never batched — callers pass an
         ingress/routed ``stage`` (the H2 skip-and-complete that the single outbound claim runs in-txn is
-        deliberately absent here; ingress/routed rows have ``destination_name`` NULL and never hit it)."""
+        deliberately absent here; ingress/routed rows have ``destination_name`` NULL and never hit it).
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lane_col = self._lane_col(stage)  # code-controlled literal
         # H1 FENCING TOKEN — identical to the single claim: gate the UPDATE on the held leader epoch still
@@ -12340,28 +12359,7 @@ class SqlServerStore(ServerCipherWalk):
         # extra OUTPUT field over the single claim; it is the plaintext FIFO key, never PHI, and is not
         # read as created_at. The worker then iterates strictly oldest-first (it never re-sorts).
         decoded = sorted((dict(zip(columns, r)) for r in rows), key=lambda d: d["seq"])  # noqa: B905
-        items: list[OutboxItem] = []
-        for i, d in enumerate(decoded):
-            try:
-                payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(d, stage, exc) is not None:
-                    await self._set_aside_claimed(decoded[i:], now)
-                    break  # set aside with the rest of the lane: never deliver past it (#5735)
-                continue
-            items.append(
-                OutboxItem(
-                    id=d["id"],
-                    message_id=d["message_id"],
-                    channel_id=d["channel_id"],
-                    destination_name=d["destination_name"],
-                    handler_name=d["handler_name"],
-                    payload=payload,
-                    attempts=d["attempts"],
-                    stage=stage,
-                )
-            )
-        return items
+        return await self._open_per_lane(decoded, stage, now, fifo=True)
 
     async def claim_fifo_heads(
         self,
@@ -12423,7 +12421,8 @@ class SqlServerStore(ServerCipherWalk):
         ``channel_id`` lanes are unaffected (an uncommitted N implies no committed N+1 exists)."""
         now = time.time() if now is None else now
         lane_col = self._lane_col(stage)  # code-controlled literal
-        assert per_lane_limit >= 1, "per_lane_limit must be >= 1"  # nosec B101 — caller contract
+        # A caller contract, refused explicitly so ``python -O`` cannot strip it (BACKLOG #5723).
+        check_claim_limit("per_lane_limit", per_lane_limit, 1)
         if stage not in (Stage.INGRESS.value, Stage.ROUTED.value):
             # HARD-1 for OUTBOUND/RESPONSE (ADR 0066 §3.2 STEP 6): H2 atomicity + the single-
             # outstanding-head retry semantics — exactly as ADR 0058 excludes them from batching.

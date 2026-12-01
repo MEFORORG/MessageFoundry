@@ -200,6 +200,7 @@ from messagefoundry.store.queue_tag import (
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
+    check_claim_limit,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
@@ -5564,7 +5565,9 @@ class PostgresStore(ServerCipherWalk):
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
-        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised."""
+        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5604,13 +5607,33 @@ class PostgresStore(ServerCipherWalk):
             f" FROM due WHERE q.id=due.id{epoch_guard} RETURNING q.*"
         )
         rows = await self._fetchall(sql, *claim_args)
+        return await self._open_per_lane(rows, now, fifo=False)
+
+    async def _open_per_lane(
+        self, rows: Sequence[Any], now: float, *, fifo: bool
+    ) -> list[OutboxItem]:
+        """Open the rows a per-lane claim committed, in order, after its commit (BACKLOG #5723);
+        the SQLite twin, :meth:`MessageStore._open_per_lane`, gives the full contract. A row
+        refused for its own content is dead-lettered (its own txn) and dropped; one that could not
+        be opened for a reason that is not the row is set aside, with every later row when
+        ``fifo``. An ``Exception`` that escapes sends every claimed row through
+        :func:`~messagefoundry.store.queue_tag.release_unreturned` before it is re-raised."""
         items: list[OutboxItem] = []
-        for row in rows:
-            try:
-                items.append(await cipher_call(self._cipher, self._outbox_item, row))
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(row, exc) is not None:
+        try:
+            for i, row in enumerate(rows):
+                try:
+                    items.append(await cipher_call(self._cipher, self._outbox_item, row))
+                except CipherError as exc:
+                    if await self._dead_letter_unopenable(row, exc) is None:
+                        continue
+                    if fifo:
+                        await self._set_aside_claimed(rows[i:], now)
+                        break  # set aside with the rest of the lane: never deliver past it
                     await self._set_aside_claimed([row], now)
+        except Exception:
+            items.clear()  # no opened body stays reachable from the re-raised error's frames
+            await release_unreturned(self, [rows], until=set_aside_deadline(now))
+            raise
         return items
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
@@ -5759,8 +5782,12 @@ class PostgresStore(ServerCipherWalk):
                         )
                         await self._maybe_finalize_message(conn, row["message_id"], now)
                         row = None
-        item, _set_aside = await self._fifo_item_or_dead_letter(row, tail=[row], now=now)
-        return item
+        # Decode AFTER the claim txn; an undecryptable head is dead-lettered so the next poll
+        # advances, and an escaping error releases the head (BACKLOG #5723).
+        if row is None:
+            return None  # nothing pending, or the head is backing off: block the lane
+        items = await self._open_per_lane([row], now, fifo=True)
+        return items[0] if items else None
 
     async def claim_next_fifo_batch(
         self,
@@ -5796,7 +5823,9 @@ class PostgresStore(ServerCipherWalk):
         ``created_at`` (Postgres surfaces it). Decode runs AFTER the claim txn: an undecryptable row is
         dead-lettered (its own txn) and dropped, mirroring the single claim. The outbound/delivery lane is
         never batched — callers pass an ingress/routed ``stage`` (ingress/routed rows have a NULL
-        ``destination_name`` and never reach the H2 skip-and-complete the single outbound claim runs)."""
+        ``destination_name`` and never reach the H2 skip-and-complete the single outbound claim runs).
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         lane_col = self._lane_col(stage)  # code-controlled literal
@@ -5861,15 +5890,7 @@ class PostgresStore(ServerCipherWalk):
         # insert-commit order) to be certain the worker iterates oldest-first. This is the THIRD of the
         # three lockstep ordering refs (see the prefix_sql comment). An undecryptable interior row is
         # dead-lettered (its own txn) and dropped; the surviving tail keeps its order.
-        ordered = sorted(rows, key=lambda r: r["seq"])
-        items: list[OutboxItem] = []
-        for i, row in enumerate(ordered):
-            item, set_aside = await self._fifo_item_or_dead_letter(row, tail=ordered[i:], now=now)
-            if set_aside:
-                break  # set aside with the rest of the lane: never deliver past it (#5735)
-            if item is not None:
-                items.append(item)
-        return items
+        return await self._open_per_lane(sorted(rows, key=lambda r: r["seq"]), now, fifo=True)
 
     async def claim_fifo_heads(
         self,
@@ -5912,7 +5933,8 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         lane_col = self._lane_col(stage)  # code-controlled literal
-        assert per_lane_limit >= 1, "per_lane_limit must be >= 1"  # nosec B101 — caller contract
+        # A caller contract, refused explicitly so ``python -O`` cannot strip it (BACKLOG #5723).
+        check_claim_limit("per_lane_limit", per_lane_limit, 1)
         if stage not in (Stage.INGRESS.value, Stage.ROUTED.value):
             # HARD-1 for OUTBOUND/RESPONSE (ADR 0066 §3.2 STEP 6): H2 atomicity + the single-
             # outstanding-head retry semantics — exactly as ADR 0058 excludes them from batching.
@@ -6167,25 +6189,6 @@ class PostgresStore(ServerCipherWalk):
                     OutboxStatus.INFLIGHT.value,
                 )
 
-    async def _fifo_item_or_dead_letter(
-        self, row: Any, *, tail: Sequence[Any], now: float | None
-    ) -> tuple[OutboxItem | None, bool]:
-        """Decode a claimed FIFO head into an :class:`OutboxItem`, or dead-letter an undecryptable head
-        and return ``None`` so the lane advances on the next poll (mirrors SQLite). Runs AFTER the claim
-        txn so the dead-letter is its own transaction. The flag is ``True`` when the row was set
-        aside with ``tail`` instead (BACKLOG #5735), so the caller stops at it."""
-        if row is None:
-            return None, False  # nothing pending, or the head is backing off — block the lane
-        try:
-            return await cipher_call(self._cipher, self._outbox_item, row), False
-        except CipherError as exc:
-            # An undecryptable head must not stall the lane — dead-letter it and let the next poll
-            # advance, rather than raising into the worker (mirrors SQLite).
-            if await self._dead_letter_unopenable(row, exc) is None:
-                return None, False
-            await self._set_aside_claimed(tail, now)
-            return None, True
-
     async def _dead_letter_unopenable(self, row: Any, exc: CipherError) -> QueueOpenFault | None:
         """Dead-letter a claimed row whose payload could not be opened. A row that failed its queue
         tag is also audited and alerted (BACKLOG #2593), a corrupt cell included, whose audit row
@@ -6226,8 +6229,8 @@ class PostgresStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim; the rows'
-        lease and startup recovery re-pend them."""
+        too, its error propagates out of the claim
+        (:func:`~messagefoundry.store.queue_tag.release_unreturned`)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
             " its dead-letter write raised, for a reason the claim could not settle",
