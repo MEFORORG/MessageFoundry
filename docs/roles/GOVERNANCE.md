@@ -298,7 +298,7 @@ own independent review the paragraph above requires, before the merge. The proce
 ## Refusal-affected work
 
 Refusal-affected work: owner ruling 2026-11-30 (AskUserQuestion in a Manager's chat, answer
-'Adopt revised rule (Recommended)', record d20261130T212032740-ab4069). Its text is in the empower
-skill, section 'Refusal-affected work', and in korus `roles/COMMON.md`, section *A refusal stops
-the act: Q1 and Q3*, and `roles/LANDER.md`, section *Work a refusal touched*, on a korus branch
-not yet merged to korus main.
+'Adopt revised rule (Recommended)', record d20261130T212032740-ab4069). Its text is in korus
+`roles/COMMON.md`, section *A refusal stops the act: Q1 and Q3*, and `roles/LANDER.md`, section
+*Work a refusal touched: Q1 and Q3 are fixed, and Q2 is decided by the merge seat*, at korus main
+`8cefd945`, and in the empower skill's paragraph 'Refusal-affected work'.
