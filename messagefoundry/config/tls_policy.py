@@ -2434,19 +2434,27 @@ def vault_hop_refusal_text(exc: InsecureHopRefused, connector: str) -> str:
     return f"{connector}: the hop was refused ({type(exc).__name__})"
 
 
+#: How much of an engine-worded build refusal :func:`vault_client_build_text` keeps, the cut
+#: ``privilege_probes._why`` applies to a text it keeps.
+_KEPT_BUILD_TEXT = 200
+
+
 def vault_client_build_text(exc: BaseException, connector: str) -> str:
     """How a Vault client build that raised ``exc`` is worded, for the store key provider, the
     Transit cipher and the connector-secret provider alike (BACKLOG #3471, #4881).
 
     A hop refusal keeps its text only when it is the hop's marked one, as
     :func:`vault_hop_refusal_text` says. A ``ValueError`` or ``OSError``, subclasses included,
-    keeps its text, through ``codec_safe_str``, only when the engine raised it
-    (``exception_origin.raised_by_the_engine``): the engine's own refusals are those, at least the
-    length bound, the TLS suite assertion, ``EngineTlsListRefused`` and ``CaFileUnreadable``. Any
-    other error is named by its type alone, by the rule ``privilege_probes._why`` applies (vault
-    BACKLOG #3454): the refusal is raised as a provider error, whose text ``_why`` and the store
-    open print whole, and a library's text can quote what it was given, a proxy URL's credentials
-    included.
+    keeps its text, through ``codec_safe_str`` and cut to :data:`_KEPT_BUILD_TEXT` characters as
+    ``privilege_probes._why`` cuts it, only when a ``raise`` statement in engine code raised it
+    (``exception_origin.worded_by_the_engine``): the engine's own refusals are those, at least the
+    length bound, the TLS suite assertion, ``EngineTlsListRefused`` and ``CaFileUnreadable``. A
+    builtin's failure called from engine code, such as ``open()`` or ``int()``, did not come from
+    a ``raise`` there and is named by its type alone, as any library error is. This is wider than
+    ``_why``, which keeps only an exact ``ValueError``; it follows the same vault BACKLOG #3454
+    rule that text written outside the engine is not printed: the refusal is raised as a provider
+    error, whose text ``_why`` and the store open print whole, and a library's or builtin's text
+    can quote what it was given, a proxy URL's credentials or a path included.
 
     Every failure logs one WARNING naming the error's class and no text, so the store open, which
     replaces the refusal with fixed text, still records what failed. A withheld text is logged at
@@ -2455,15 +2463,15 @@ def vault_client_build_text(exc: BaseException, connector: str) -> str:
     **Call it outside the ``except`` block that caught ``exc``.** A log handler or ``safe_exc``
     that raised inside the handler would carry ``exc``, and a library's text with it, as its
     context into a traceback."""
-    from messagefoundry.exception_origin import raised_by_the_engine
+    from messagefoundry.exception_origin import worded_by_the_engine
     from messagefoundry.redaction import codec_safe_str, safe_exc
 
     name = type(exc).__name__
     logger.warning("%s: the Vault client could not be built (%s)", connector, name)
     if isinstance(exc, InsecureHopRefused):
         return vault_hop_refusal_text(exc, connector)
-    if isinstance(exc, ValueError | OSError) and raised_by_the_engine(exc):
-        return codec_safe_str(exc)
+    if isinstance(exc, ValueError | OSError) and worded_by_the_engine(exc):
+        return codec_safe_str(exc)[:_KEPT_BUILD_TEXT]
     logger.debug("%s: the Vault client build raised %s", connector, safe_exc(exc))
     return name
 

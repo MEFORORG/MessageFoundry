@@ -304,7 +304,7 @@ def test_an_engine_raised_value_error_from_the_build_keeps_its_text(
     from messagefoundry import exception_origin
     from messagefoundry.store import keyprovider_vault
 
-    monkeypatch.setattr(exception_origin, "raised_by_the_engine", lambda exc: True)
+    monkeypatch.setattr(exception_origin, "worded_by_the_engine", lambda exc: True)
     error = ValueError("synthetic TLS suite refusal")
     monkeypatch.setattr(keyprovider_vault, "_build_client", _raising(error))
     with pytest.raises(KeyProviderError) as caught:

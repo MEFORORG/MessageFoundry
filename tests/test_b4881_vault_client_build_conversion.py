@@ -18,6 +18,7 @@ import logging
 import re
 import traceback
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -214,10 +215,65 @@ def test_an_engine_raised_value_error_subclass_keeps_its_text(
     with pytest.raises(SecretProviderError) as caught:
         _resolve()
     assert str(caught.value).endswith("EngineTlsListRefused"), "a library-raised one is named only"
-    monkeypatch.setattr(exception_origin, "raised_by_the_engine", lambda exc: True)
+    monkeypatch.setattr(exception_origin, "worded_by_the_engine", lambda exc: True)
     with pytest.raises(SecretProviderError) as caught:
         _resolve()
     assert str(caught.value).endswith("synthetic suites cannot be narrowed"), str(caught.value)
+
+
+def _engine_module_function(source: str, name: str) -> Callable[..., Any]:
+    """``name`` from ``source`` compiled as if it were an engine module: its file is under the
+    package directory and its ``__name__`` is under ``messagefoundry``, which is what
+    ``exception_origin`` reads. No file is written."""
+    import messagefoundry
+
+    path = str(Path(messagefoundry.__file__).parent / "_synthetic_b4881_probe.py")
+    scope: dict[str, Any] = {"__name__": "messagefoundry._synthetic_b4881_probe"}
+    exec(compile(source, path, "exec"), scope)  # noqa: S102 -- a fixed test source, no input
+    function: Callable[..., Any] = scope[name]
+    return function
+
+
+@pytest.mark.parametrize(
+    ("source", "kind"),
+    [
+        ("def build(*a, **k):\n    return open('/no/such/synthetic/ca.pem')\n", FileNotFoundError),
+        ("def build(*a, **k):\n    return int('synthetic-not-a-number')\n", ValueError),
+    ],
+    ids=["open", "int"],
+)
+def test_a_builtin_failure_inside_engine_code_is_named_by_type_only(
+    source: str, kind: type[Exception], secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Manager's follow-up brief, item 2: ``open()`` or ``int()`` failing inside engine code
+    leaves an engine frame innermost, but no engine ``raise`` wrote the text, which quotes a path
+    or a value; it is named by its type alone."""
+    from messagefoundry.config import secretprovider_vault
+
+    build = _engine_module_function(source, "build")
+    monkeypatch.setattr(secretprovider_vault, "_build_client", build)
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    text = str(caught.value)
+    assert text.endswith(kind.__name__), text
+    assert "synthetic" not in text.partition("could not be built")[2], text
+
+
+def test_an_engine_raise_keeps_its_text_cut_to_200_characters(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control for the case above: a ``raise`` statement in engine code keeps its text, cut
+    to the 200 characters ``privilege_probes._why`` keeps."""
+    from messagefoundry.config import secretprovider_vault
+
+    source = "def build(*a, **k):\n    raise ValueError('synthetic engine refusal ' + 'x' * 400)\n"
+    monkeypatch.setattr(
+        secretprovider_vault, "_build_client", _engine_module_function(source, "build")
+    )
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    kept = str(caught.value).partition("could not be built: ")[2]
+    assert kept.startswith("synthetic engine refusal x") and len(kept) == 200, kept
 
 
 def test_a_failed_build_logs_its_class_at_warning_and_no_text(
@@ -279,7 +335,7 @@ def test_an_engine_raised_value_error_keeps_its_text_through_the_secret_provider
     from messagefoundry import exception_origin
     from messagefoundry.config import secretprovider_vault
 
-    monkeypatch.setattr(exception_origin, "raised_by_the_engine", lambda exc: True)
+    monkeypatch.setattr(exception_origin, "worded_by_the_engine", lambda exc: True)
     error = ValueError("synthetic TLS suite refusal")
     monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
     with pytest.raises(SecretProviderError) as caught:

@@ -307,7 +307,8 @@ class VaultSecretProvider:
         # the TLS suite assertion refuses with a bare ValueError, and an OSError or re.error can
         # come out of the build too. Each used to leave as itself; each is now raised as
         # SecretProviderError, so it still reads as a configuration refusal. A
-        # SecretProviderError from the build is not caught.
+        # SecretProviderError from the build is not caught unless it is also a ValueError, as the
+        # store's `KeySeamHopRefused` is for KeyProviderError; one such would lose its class.
         failure: BaseException | None = None
         try:
             client = _build_client(

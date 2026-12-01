@@ -632,7 +632,8 @@ class VaultKeyProvider:
         # build too. Each left the provider as itself, so a command with a key arm for this
         # module's type and none for those reached the dispatch floor. Raised as KeyProviderError,
         # so it still reads as a configuration refusal. A KeyProviderError from the build is not
-        # caught. How each is worded is `_client_build_refusal`'s.
+        # caught unless it is also a ValueError, as `base.KeySeamHopRefused` is; one such would be
+        # re-raised as a plain KeyProviderError. How each is worded is `_client_build_refusal`'s.
         failure: BaseException | None = None
         try:
             client = _build_client(
