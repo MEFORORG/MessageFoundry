@@ -155,10 +155,9 @@ def classify_ui(status_code: int | None) -> UiProbe:
 def _safe_json(body: bytes | None) -> object:
     """Parse ``body`` as JSON, or return ``None`` when it is absent or not JSON.
 
-    ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES`, or in a content coding
-    (BACKLOG #1577), and was discarded unread. An encoded one classifies ``FOREIGN`` too, because
-    the probe cannot read it to tell, though the engine behind a compressing proxy would send one;
-    the oversized case is argued below.
+    ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES` and was discarded
+    unread. A reply discarded for its content coding never reaches here: :func:`probe_health`
+    reads it as DOWN (BACKLOG #1577).
     ``None`` out is what :func:`classify_health` already reads as "not our ``/health``", so an
     oversized reply classifies :data:`~messagefoundry.tray.state.HealthProbe.FOREIGN` with no extra
     branch -- which is the correct answer, not a fallback: the engine's ``/health`` is a few hundred
@@ -236,8 +235,9 @@ def _note_reply(client: httpx.Client, path: str, *, discarded: bool, plain_whole
         )
 
 
-def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
-    """``GET path`` and return its status plus at most :data:`MAX_PROBE_RESPONSE_BYTES` of body.
+def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None, bool]:
+    """``GET path`` and return its status, at most :data:`MAX_PROBE_RESPONSE_BYTES` of body, and
+    whether the body was discarded for its content coding.
 
     ASVS 15.2.2 (BACKLOG #1577). The request is dispatched with ``stream=True`` so the body is read
     a chunk at a time and abandoned the moment it passes the ceiling -- the peak allocation is the
@@ -286,15 +286,25 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
         response.close()
     _note_reply(client, path, discarded=discarded, plain_whole=whole and not coded)
     if discarded or not whole:
-        return status, None
-    return status, b"".join(chunks)
+        return status, None, discarded
+    return status, b"".join(chunks), False
 
 
 def probe_health(client: httpx.Client) -> HealthProbe:
-    """Probe ``GET /health`` tokenlessly via ``client`` (its ``base_url`` is the engine URL)."""
+    """Probe ``GET /health`` tokenlessly via ``client`` (its ``base_url`` is the engine URL).
+
+    **A reply discarded for its content coding reads DOWN, never FOREIGN** (BACKLOG #1577). The
+    engine behind a proxy that compresses regardless of ``Accept-Encoding`` sends exactly such a
+    reply, so FOREIGN, "another program answers on this port", would be the loud, wrong alarm
+    :func:`classify_health` is written to avoid, and would grey out the service actions. Nor can it
+    read OK, because the probe did not read a healthy ``/health``. So it is classified as origin/main
+    classifies a probe that got no healthy ``/health`` it could read: DOWN, the verdict a transport
+    failure gets. The discard itself is logged by :func:`_note_reply`."""
     try:
-        status_code, body = _get_bounded(client, "/health")
+        status_code, body, discarded = _get_bounded(client, "/health")
     except httpx.HTTPError:
+        return HealthProbe.DOWN
+    if discarded:
         return HealthProbe.DOWN
     return classify_health(status_code, _safe_json(body))
 
@@ -307,7 +317,7 @@ def probe_ui(client: httpx.Client) -> UiProbe:
     cannot change this verdict, it just does not get buffered.
     """
     try:
-        status_code, _ = _get_bounded(client, "/ui")
+        status_code, _, _ = _get_bounded(client, "/ui")
     except httpx.HTTPError:
         return UiProbe.UNKNOWN
     return classify_ui(status_code)
