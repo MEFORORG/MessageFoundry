@@ -183,7 +183,11 @@ function Test-DecisionTagged($Record, [string]$Tag, [switch]$AlsoNote) {
     # or `refusal-affected-work_followup` does not count, while backticks, quotes, brackets or `=`
     # around it do. A sentence that mentions the bare word still counts, and is listed: an extra
     # line, not a missed record.
-    foreach ($t in @($Record.tags)) { if (([string]$t).Trim() -eq $Tag) { return $true } }
+    # A hand-posted string may hold several tags, so each entry is split at commas and whitespace,
+    # newlines included, and compared whole.
+    foreach ($t in @($Record.tags)) {
+        foreach ($one in ([string]$t -split '[,\s]+')) { if ($one -and $one -eq $Tag) { return $true } }
+    }
     if (-not $AlsoNote) { return $false }
     return [string]$Record.note -match "(?<![A-Za-z0-9_-])$([regex]::Escape($Tag))(?![A-Za-z0-9_-])"
 }

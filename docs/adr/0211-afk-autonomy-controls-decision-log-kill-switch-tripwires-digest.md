@@ -167,6 +167,11 @@ section says so and points at `scripts/coord/usage.ps1`: designed, not built); c
 commands; and a calibration table. Added 2026-11-30: a section "Refusal-affected work" lists
 every record in the `-Window` days ending the digest's day tagged `refusal-affected-work`, in its
 `tags` or as a bare word in its `note`; `decision.ps1`'s header, TAGS, cites the rule it serves.
+It hides the outcome and undo of a record linked to a decision that may still be blind, or with a
+link it could not check. A hidden decision keeps its id, seat and item, so every tagged record can
+be found (Lander decision on PR 3508). That leaves a small risk to blind rating: a reader can tell
+the decision is linked to a drawn one, and its item or seat can match the drawn decision's heading,
+though nothing in the section states the option chosen.
 
 **The blind sample.** Class B decisions from the day, drawn at random and saved locally, so a
 rerun shows the same sample. The target is 5 or 10 percent of the day's Class B decisions,

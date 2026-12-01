@@ -470,14 +470,20 @@ REFUSAL = "## Refusal-affected work"
 REFUSAL_NONE = "None: no record read in the window carries the tag `refusal-affected-work`."
 REFUSAL_UNREAD = "The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list."
 HIDDEN = (
-    "may still be blind, or is about a decision that may be, so its outcome and undo are not "
-    "shown here"
+    "its outcome and undo are hidden, because it may still be blind, is linked to a decision "
+    "that may be, or has a link that could not be checked"
 )
-# A hidden record that is not a decision names nothing of itself (Lander hold on PR 3508, fix 1).
+# A hidden record that is not a decision names nothing of itself, and no line says when a hidden
+# record will show (Lander holds on PR 3508).
 HIDDEN_OTHER = (
-    "- a tagged record about a decision that may still be blind, hidden until it is rated"
+    "- a tagged record, hidden because it is linked to a decision that may still be blind, "
+    "or a link could not be checked"
 )
 NOT_C = "[Class B, not C as the ruling requires]"
+NOTE_ONLY = (
+    "[Class B; tag appears in the note only; check whether this is a tagged record, because "
+    "tagged decisions must be Class C]"
+)
 TAG = "refusal-affected-work"
 C: dict[str, Any] = {"class": "C"}
 
@@ -533,14 +539,31 @@ def test_refusal_affected_work_reads_hand_posted_and_interim_forms(sb: Sandbox) 
 
 
 def test_refusal_affected_work_flags_a_tagged_decision_that_is_not_class_c(sb: Sandbox) -> None:
-    """A note, or a hand-posted record, does not pass decision.ps1's Class C check, so the digest
-    names the breach. The decision is rated, so its outcome and undo show beside the flag."""
+    """A hand-posted record with the tag in its tags does not pass decision.ps1's Class C check, so
+    the digest names the breach. One with the tag only in its note may merely mention it, so it
+    gets a question instead, and is still listed. Both are rated, so outcome and undo show."""
+    tagged = rec(item="8", tags=[TAG], undo="t")
     noted = rec(item="9", note=TAG, undo="u")
-    rating = rec("rating", item="9", ref=noted["id"], rating="agree", seat="owner")
-    seed_vault(sb, [noted, rating])
-    assert refusal_section(digest(sb, "-Sample", "0")) == [
-        f"- `{noted['id']}` decision, seat manager, item 9 {NOT_C}: outcome pending; undo: u"
+    rated = [
+        rec("rating", item=r["item"], ref=r["id"], rating="agree", seat="owner")
+        for r in (tagged, noted)
     ]
+    seed_vault(sb, [tagged, noted, *rated])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [
+        f"- `{tagged['id']}` decision, seat manager, item 8 {NOT_C}: outcome pending; undo: t",
+        f"- `{noted['id']}` decision, seat manager, item 9 {NOTE_ONLY}: outcome pending; undo: u",
+    ]
+
+
+def test_refusal_affected_work_splits_a_hand_posted_tags_string(sb: Sandbox) -> None:
+    """A hand-posted `tags` string holding several tags, split at commas and whitespace, newlines
+    included, still matches whole tags; a longer tag that contains this one does not."""
+    pair = rec(item="1", tags=f"other, {TAG}", **C)
+    lines_ = rec(item="2", tags=f"other\n{TAG}", **C)
+    longer = rec(item="3", tags=f"other {TAG}-extra", **C)
+    seed_vault(sb, [pair, lines_, longer])
+    lines = refusal_section(digest(sb, "-Sample", "0"))
+    assert [ln.split("`")[1] for ln in lines] == [pair["id"], lines_["id"]], lines
 
 
 def test_refusal_affected_work_prints_none_when_nothing_is_tagged(sb: Sandbox) -> None:

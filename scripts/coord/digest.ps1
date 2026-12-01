@@ -252,7 +252,10 @@ $md.Add('')
 # a later run may draw it; and any record it reaches through `ref` and `buildsOn` that is one, or
 # that this digest did not read. A hidden record that is not a decision also loses its id, kind,
 # seat and item, which beside the reversals section could name the blind decision (Lander hold on
-# PR 3508). One that can never be drawn
+# PR 3508). A hidden DECISION keeps its id, seat and item, so every tagged record can be found
+# (Lander decision on PR 3508). THE RISK LEFT: a reader can tell that decision is linked to one in
+# the blind sample, and its item or seat can match a drawn decision's heading, though nothing here
+# states the option chosen. One that can never be drawn
 # stays hidden here too, and the day's decision list shows what it shows. This check is this
 # section's; the sections above keep their own. Every printed field goes through Get-Short, so a
 # newline in a hand-posted record cannot forge a line.
@@ -300,18 +303,28 @@ foreach ($r in $refusal) {
     $item = if ($r.item) { Get-Short ([string]$r.item) 40 } else { '(none)' }
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
     $head = "- ``$(Get-Short ([string]$r.id) 40)`` $(Get-Short ([string]$r.kind) 20), $who, item $item"
-    # The ruling puts the tag on Class C decisions only; decision.ps1 -Tag enforces it, but a note
-    # or a hand-posted record does not pass through that check, so a breach is named here.
+    # The ruling puts the tag on Class C decisions only; decision.ps1 -Tag enforces it, but a
+    # hand-posted record does not pass through that check, so a breach is named here. A note that
+    # only mentions the tag is no breach, so it gets a question rather than the charge.
     $class = ([string]$r.class).Trim()
-    if ($r.kind -eq 'decision' -and $class -ne 'C') { $head += " [Class $(if ($class) { Get-Short $class 4 } else { '(none)' }), not C as the ruling requires]" }
+    if ($r.kind -eq 'decision' -and $class -ne 'C') {
+        $shown = if ($class) { Get-Short $class 4 } else { '(none)' }
+        $head += if (Test-DecisionTagged $r $script:DecisionRefusalTag) {
+            " [Class $shown, not C as the ruling requires]"
+        } else {
+            " [Class $shown; tag appears in the note only; check whether this is a tagged record, because tagged decisions must be Class C]"
+        }
+    }
     if (Test-RefusalTouchesBlind $r) {
         if ($r.kind -ne 'decision') {
             # No id, kind, seat or item: beside the reversals section's line, any of them could
             # say which blind decision was reversed.
-            $md.Add("- a tagged record about a decision that may still be blind, hidden until it is rated$flag")
+            $md.Add("- a tagged record, hidden because it is linked to a decision that may still be blind, or a link could not be checked$flag")
             continue
         }
-        $md.Add("${head}: may still be blind, or is about a decision that may be, so its outcome and undo are not shown here$flag")
+        # A decision keeps its id, seat and item, so the owner can find every tagged record, as the
+        # ruling requires (Lander decision on PR 3508); the comment above names what that risks.
+        $md.Add("${head}: its outcome and undo are hidden, because it may still be blind, is linked to a decision that may be, or has a link that could not be checked$flag")
         continue
     }
     if ($r.kind -ne 'decision') {
