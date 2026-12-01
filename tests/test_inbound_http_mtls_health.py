@@ -45,16 +45,15 @@ def test_the_factory_refuses_allow_under_mtls_subject() -> None:
 
 
 def test_the_listener_refuses_allow_under_mtls_subject_when_built() -> None:
-    """A ``Source`` built some way other than the factory is refused too, before any socket."""
-    settings = {
-        "host": "127.0.0.1",
-        "port": 0,
-        "intake_auth": "mtls_subject",
-        "intake_client_subjects": _SUBJECTS,
-        "intake_auth_health": "allow",
-    }
-    with pytest.raises(ValueError, match="intake_auth_health.*mtls_subject"):
-        HttpSource(Source(type=ConnectorType.HTTP, settings=settings))
+    """A ``Source`` built some way other than the factory is refused too, before any socket and
+    before the TLS build, so a certificate path that does not exist is not what it reports. The
+    refusal names the connection and the remedy."""
+    settings = {**_mtls(intake_auth_health="allow"), "host": "127.0.0.1", "port": 0}
+    settings["tls_cert_file"] = "/nonexistent/synthetic.pem"
+    with pytest.raises(ValueError, match="intake_auth_health.*mtls_subject") as caught:
+        HttpSource(Source(type=ConnectorType.HTTP, name="IB_MTLS", settings=settings))
+    assert "IB_MTLS" in str(caught.value)
+    assert "remove intake_auth_health" in str(caught.value)
 
 
 @pytest.mark.parametrize("mode", ["api_key", "bearer"])
@@ -77,9 +76,11 @@ def test_allow_still_builds_under_the_header_modes(mode: Literal["api_key", "bea
     )
 
 
-def test_the_certificate_check_runs_before_any_method_is_known() -> None:
-    """Why ``allow`` cannot be honoured there: the check takes no request at all, so it has no
-    method to exempt. A writer with no certificate is refused whatever request would follow."""
+def test_the_certificate_check_takes_no_request_to_exempt() -> None:
+    """Why ``allow`` cannot be honoured there: ``_authorize_peer_cert`` takes the connection and
+    no request, so it has no method to exempt, and a connection with no certificate is refused.
+    This pins the check's inputs, not where ``_on_client`` calls it; that ordering is read from
+    the code, which calls it before ``_serve_one`` reads the head."""
     source = HttpSource(
         Source(
             type=ConnectorType.HTTP,
