@@ -1018,12 +1018,15 @@ has met none of the text or HL7 ingress checks, and the Handler cannot see `Cont
 the bytes. The bounded decompressors are listed under *Unpacking a payload* below.
 `tests/test_inbound_http_content_encoding.py` pins each outcome above.
 
-**`Expect: 100-continue` is answered** (BACKLOG #6476). A client that holds its body back for the
-interim answer, as .NET and SOAP stacks do by default, gets `100 Continue` once its request has
-passed the checks made before the body is read: at least the head rules, intake authentication and
-`max_body_bytes`. A request any of them refuses gets that refusal instead, never a `100`, so its
-client never sends the body. An HTTP/1.0 request and a request with an empty body get no `100`, and
-any other expectation is ignored rather than refused `417`.
+**`Expect: 100-continue` is answered** (BACKLOG #6476). A client that sends the expectation waits a
+short while for the interim answer before it sends its body. It gets `100 Continue` once its
+request has passed the checks made before the body is read: at least the head rules, intake
+authentication and `max_body_bytes`. A request any of them refuses gets that refusal instead, never
+a `100`. A client that stops waiting and sends its body anyway may then see the connection reset
+rather than read the refusal. A `100` is not a promise to accept: a body within `max_body_bytes`
+can still be refused after it is read, at least over the engine's ingress ceiling. An HTTP/1.0
+request and a request with an empty body get no `100`, nor does one that arrives as the listener
+stops, and any other expectation is ignored rather than refused `417`.
 
 **Synchronous captured-downstream reply (`reply_from`, ADR 0154 increment B).** Naming `reply_from` makes
 the HTTP turn **block** until the named outbound's reply has been captured **and committed to the store**,
