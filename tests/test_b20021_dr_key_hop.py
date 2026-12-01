@@ -145,14 +145,21 @@ async def _give_up_once_entered(
             await task
         took = time.monotonic() - start
         if slow is not None:
-            # The bound first: a hold long enough to fail it can also outlast the provider's cap,
-            # and the bound names that cause where the blocked read would not.
+            # Both checks, then one failure naming every cause that fired: one stall can fail
+            # both, and a check that ran first would hide the other's cause.
+            causes = []
             if took > _GIVE_UP_BOUND:
-                pytest.fail(
-                    f"the give-up took {took:.3f}s from the call's start, past "
-                    f"{_GIVE_UP_BOUND:.3f}s: the hop held the loop, or the runner stalled it"
+                causes.append(
+                    f"the give-up took {took:.3f}s from the call's start, "
+                    f"{took - _GIVE_UP_BOUND:.3f}s past the {_GIVE_UP_BOUND}s bound: the hop "
+                    "held the loop, the runner stalled it, or the give-up waited for the provider"
                 )
-            _fail_unless_blocked(slow, given_up=True, start=start)
+            try:
+                _fail_unless_blocked(slow, given_up=True, start=start)
+            except pytest.fail.Exception as blocked:
+                causes.append(str(blocked))
+            if causes:
+                pytest.fail("; and ".join(causes))
     except BaseException as failure:
         # Reap the task, and keep what the call itself raised beside the failure, not instead.
         task.cancel()
