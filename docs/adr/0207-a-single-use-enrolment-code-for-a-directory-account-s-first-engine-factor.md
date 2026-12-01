@@ -725,7 +725,8 @@ that removes the directory re-bind under owner ruling A5, and the Lander files i
 
 - Admitting the TOTP begin with no grant lets anyone holding a session on the account restage its
   secret. The #3025 compare-and-set then fails a confirm the real holder had in flight, and that
-  confirm ends its session (section A2). It cannot change which secret is enabled, and it binds
+  confirm asks the store to end its session (section A2; the 2026-11-30 correction below says when
+  it stays live). It cannot change which secret is enabled, and it binds
   nothing. **It must not cost the holder's code either**, so on the TOTP path the spend is folded
   into the enable's conditional sealed write through `_write_user` (section A3): a confirm whose enable matches no row spends
   nothing. The begin's ceremony-budget draw bounds how often it can restage.
@@ -753,8 +754,10 @@ At least four parts of the record describe code that has since changed. Each is 
   the confirm verified a code against, and writes only where the row still holds it and TOTP is
   still off. `confirm_mfa_enrollment` takes `verified_cell` from the same account read as the staged
 secret, before the floor and the directory lookup, and on an enable that
-  matches no row it ends the session it rotated, returns `session_lost`, and writes
-  `auth.mfa_enroll_refused`. **Section 3's bullets "The enable turns on only the secret that was
+  matches no row it asks the store to end the session it rotated, returns `session_lost`, and
+  writes `auth.mfa_enroll_refused`. *(Corrected 2026-11-30, BACKLOG #8156: the store can refuse
+  both revoke attempts, so the session can stay live; `docs/SECURITY.md`, "Multi-factor
+  authentication", says when.)* **Section 3's bullets "The enable turns on only the secret that was
   verified" and "A confirm whose enable did not take effect ends its session" are shipped**, and
   the build adds nothing for them. The Consequences line "an `enable_totp` that binds the verified
   secret" is dropped from what the build costs.
@@ -796,7 +799,8 @@ bullet says.
   Pinned today by `tests/test_passkey_finish_factor_binding.py`. The build adds, for an unstamped
   directory session, the `auth.enrolment_code_refused` row with `factor_present`.
 - **AC-13** (restated) -- the #3025 behaviour: no replacing secret is enabled, and an enable that
-  does not take effect ends the rotated session and returns no token, for a local account and a
+  does not take effect asks the store to end the rotated session (which can still stay live, as
+  the correction above says) and returns no token, for a local account and a
   directory account alike. The local-account half is pinned today by the BACKLOG #3025 tests in
   `tests/test_mfa.py`, which all sign in a local account. The directory-account half has no test
   yet: the build adds one, in which a valid code was presented and, because the enable did not take
@@ -885,8 +889,9 @@ racing passkey ceremony before the enable now fails at the enable. By then the T
 consumed and the session rotated, so that confirm answers `session_lost` and writes
 `auth.mfa_enroll_refused`, not the one code-refused reply of section 3. AC-3 holds for a code
 refused at the read, which is every case but that race. The race fails closed, binds nothing, and
-tells the caller nothing about the code it did not already know. That enable already
-ends the rotated session when it changes no row (#3025). Section 3's "First read the code" is
+tells the caller nothing about the code it did not already know. The confirm already
+asks the store to end the rotated session when that enable changes no row (#3025; the 2026-11-30
+correction above says when it stays live). Section 3's "First read the code" is
 amended to that place: still before the TOTP step is consumed, but after the floor, the lookup and
 the re-check. Section 3's "Then spend the code" before the stamp, and its "A failure after the spend
 costs the code" for the TOTP path, are replaced by this folded write. A session revoked mid-ceremony
