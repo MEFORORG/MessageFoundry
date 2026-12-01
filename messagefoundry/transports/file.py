@@ -3226,7 +3226,12 @@ class _AttributeTag(ctypes.Structure):
 
 
 def _open_confined(
-    path: Path, directory: Path, root_real: Path, *, for_move: bool = False
+    path: Path,
+    directory: Path,
+    root_real: Path,
+    *,
+    for_move: bool = False,
+    unverified: list[OSError] | None = None,
 ) -> tuple[int, os.stat_result]:
     """Open ``path`` to read only if it is a regular file inside the watch root reached through no link
     (BACKLOG #2507). Returns the descriptor and its ``fstat``; the caller closes the descriptor.
@@ -3241,10 +3246,17 @@ def _open_confined(
     junction below the root is followed, not even to be refused (BACKLOG #2535). The handle's final
     path, every link and junction resolved, must then still equal the root joined with the listed
     name. A volume that cannot report a normalized final path fails that check, which leaves the file
-    in place.
+    in place, unless the caller opts in through ``unverified``, below.
 
     ``for_move`` asks Windows for a handle that can also rename and delete the file, which the move and
     the delete then act on. POSIX ignores it: there they act relative to the parent's descriptor.
+
+    ``unverified``, where given, opts in to trusting a handle whose final path cannot be read (vault
+    BACKLOG #6573); the file connector never passes it. On Windows the root is then held and
+    refused if it names another path too, as each folder below it is (:func:`_win_hold_dirs`), and
+    when the query for the final path itself fails, after the regular-file check passed, the
+    descriptor is returned all the same and the query's error appended to ``unverified``. A final
+    path that is read and names another path is still refused.
 
     Either way a link that stays inside the root is refused too. A hard link is not: see
     :func:`_pin_confined` for why."""
@@ -3256,7 +3268,15 @@ def _open_confined(
         finally:
             os.close(parent)
     elif sys.platform == "win32":
-        fd = _win_open_confined(root_real, parts, _GENERIC_READ | (_DELETE if for_move else 0))
+        access = _GENERIC_READ | (_DELETE if for_move else 0)
+        if unverified is None:
+            fd = _win_open_confined(root_real, parts, access)
+        else:
+            root_held = _win_hold_dirs(root_real, (), hold_root=True)
+            try:
+                fd = _win_open_confined(root_real, parts, access)
+            finally:
+                _win_release(root_held)
     else:  # pragma: no cover - no supported platform lands here, and failing closed is the safe arm
         raise _Unconfined("this platform cannot confine a read to the watch root")
     try:
@@ -3265,8 +3285,16 @@ def _open_confined(
             raise _Unconfined("not a regular file")
         if not _WALK_BY_DIR_FD:
             expected = os.path.normcase(_plain(str(root_real.joinpath(*parts))))
-            if os.path.normcase(_plain(_final_path(fd))) != expected:
-                raise _Unconfined("reached through a link or a junction")
+            handle = _os_handle(fd)
+            try:
+                final = _handle_final_path(handle)
+            except OSError as exc:
+                if unverified is None:
+                    raise
+                unverified.append(exc)
+            else:
+                if os.path.normcase(_plain(final)) != expected:
+                    raise _Unconfined("reached through a link or a junction")
     except OSError:
         os.close(fd)
         raise
@@ -3604,18 +3632,22 @@ def _win_open_confined(root_real: Path, parts: tuple[str, ...], access: int) -> 
         _win_release(held)
 
 
-def _win_hold_dirs(root: Path, dirs: tuple[str, ...]) -> list[int]:
+def _win_hold_dirs(root: Path, dirs: tuple[str, ...], *, hold_root: bool = False) -> list[int]:
     """Windows: open each directory ``root/dirs...`` as itself, refuse one that is not a plain
     directory, and return their handles, held so that none can be renamed (BACKLOG #2535). The caller
-    passes them to :func:`_win_release`.
+    passes them to :func:`_win_release`. ``hold_root`` holds and checks ``root`` itself first, the
+    same way (vault BACKLOG #6573).
 
     The DR staging truncate fail-safe holds its directories with this too (BACKLOG #4992), so one
     Windows walk serves both modules rather than two that drift apart."""
+    targets = [root] if hold_root else []
+    where = root
+    for part in dirs:
+        where = where / part
+        targets.append(where)
     held: list[int] = []
     try:
-        where = root
-        for part in dirs:
-            where = where / part
+        for where in targets:
             handle = _win_create(
                 where,
                 _FILE_LIST_DIRECTORY,
@@ -3848,14 +3880,10 @@ def _open_no_link(name: str, flags: int, dir_fd: int) -> int:
     raise OSError(code, text)
 
 
-def _final_path(fd: int) -> str:
-    """Windows: the final path of the file open on ``fd``, every link and junction resolved."""
-    return _handle_final_path(_os_handle(fd))
-
-
 def _handle_final_path(handle: int) -> str:
     """Windows: the final path of the object open on the OS ``handle``, every link and junction
-    resolved. The DR staging fail-safe reads its held directories' paths with this (BACKLOG #4992)."""
+    resolved. :func:`_open_confined` checks each file it opens with this, and the DR staging
+    fail-safe reads its held directories' paths with it (BACKLOG #4992)."""
     query = _kernel32().GetFinalPathNameByHandleW
     size = 512
     while True:

@@ -109,7 +109,6 @@ from messagefoundry.store.gcm_bound import bounded_cipher
 from messagefoundry.store.schema_verify import SchemaMismatchError, is_schema_step_error
 from messagefoundry.terminal_text import escape_for_terminal
 from messagefoundry.transports.file import (
-    _FILE_READ_ATTRIBUTES,
     _FLAG_BACKUP_SEMANTICS,
     _FLAG_OPEN_REPARSE_POINT,
     _NAME_SURROGATE,
@@ -119,7 +118,6 @@ from messagefoundry.transports.file import (
     _fd_for,
     _file_id,
     _handle_final_path,
-    _listed_parts,
     _open_confined,
     _os_handle,
     _Replaced,
@@ -127,7 +125,6 @@ from messagefoundry.transports.file import (
     _win_create,
     _win_hold_dirs,
     _win_lstat,
-    _win_open_confined,
     _win_open_file,
     _win_release,
 )
@@ -1430,14 +1427,10 @@ class BackupRunner:
         directory link the walk lists as a directory is named in one WARNING, since the loader and
         the config digest may read through it.
 
-        Each file is added from a handle :func:`_open_config_file` opened through no link below
-        ``base`` (vault BACKLOG #6573), and its member is described and filled from that handle,
-        never by its name again, so a folder or a file swapped for a link after the walk checked it
-        adds nothing from behind the link to the archive. On Windows a file whose final path
-        cannot be read (:func:`_final_path_fails`) is added by its name instead, as before, which
-        follows a link swapped in. What a swap still reaches, and when a
-        file the walk accepted fails the backup, is stated once, in the ``include_config`` row of
-        ``docs/CONFIGURATION.md``.
+        Each file is added from the handle :func:`_open_config_file` opened (vault BACKLOG #6573),
+        and its member is described and filled from that handle, never by its name again. What a
+        link swapped in still reaches, which files are passed over and which fail the backup, is
+        stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``.
 
         A config editor's lock file and candidate directories are skipped (vault BACKLOG #2782): a
         candidate lives only for one validation, so one listed here may be gone by the add, and a
@@ -1482,6 +1475,10 @@ class BackupRunner:
             root_real = base.resolve()
         except OSError:
             root_real = base.absolute()
+        # One entry per file added although Windows could not report its final path, so the check
+        # that it was reached through no link did not run (vault BACKLOG #6573).
+        unverified: list[OSError] = []
+        unverified_names: list[str] = []
         # Sorted whole, as the earlier `sorted(rglob)` was, so the member order is unchanged.
         for path in sorted(found):
             rel = path.relative_to(base)
@@ -1489,27 +1486,22 @@ class BackupRunner:
                 continue
             if tar.name is not None and os.path.abspath(path) == tar.name:
                 continue  # the archive being written, which tar.add skipped too
-            opened = _open_config_file(path, base, root_real)
+            unverified_before = len(unverified)
+            opened = _open_config_file(path, base, root_real, unverified)
             if opened == "gone":
                 # Gone since the listing, such as an editor's save probe: no longer config.
                 continue
             if opened == "passed-over":
                 passed_over.add(rel.as_posix())
                 continue
-            if opened == "by-name":
-                # Windows could not read this file's final path: added by its name, as before
-                # vault BACKLOG #6573, and counted from the member tar wrote, so a name swapped for
-                # a folder does not count as a file, nor one tar skipped, such as a socket.
-                before = len(tar.getmembers())
-                tar.add(path, arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", recursive=False)
-                members = tar.getmembers()
-                last = members[-1] if len(members) > before else None
-                if last is not None and last.isreg():
-                    regular_names.add(last.name)
-                elif not (last is not None and last.islnk() and last.linkname in regular_names):
-                    passed_over.add(rel.as_posix())
-                continue
-            with os.fdopen(opened, "rb") as handle:
+            if len(unverified) > unverified_before:
+                unverified_names.append(rel.as_posix())
+            try:
+                handle = os.fdopen(opened, "rb")
+            except BaseException:
+                os.close(opened)
+                raise
+            with handle:
                 # The member is described and filled from the handle opened above, never by name
                 # again, so a name swapped for a link after that open adds nothing behind it.
                 info = tar.gettarinfo(arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", fileobj=handle)
@@ -1524,6 +1516,19 @@ class BackupRunner:
                     tar.addfile(info)
                 else:
                     passed_over.add(rel.as_posix())
+        if unverified_names:
+            log.warning(
+                "DR backup: the config bundle of %s added %d file(s) whose final path Windows "
+                "could not report (first: %s), so the check that each was reached through no link "
+                "did not run for them. The config dir and each folder below it were held as "
+                "themselves, but a folder above the config dir swapped for a link after the backup "
+                "resolved the dir is not detected. First %d by name: %s",
+                base,
+                len(unverified_names),
+                safe_exc(unverified[0]),
+                min(len(unverified_names), _MAX_SKIPPED_RECORDED),
+                scrub_log_argument(", ".join(unverified_names[:_MAX_SKIPPED_RECORDED])),
+            )
         if passed_over:
             from messagefoundry.config.fingerprint import describe_left_out
 
@@ -3753,28 +3758,19 @@ def _stat_names_another_path(st: os.stat_result) -> bool:
 
 
 def _open_config_file(
-    path: Path, base: Path, root_real: Path
-) -> int | Literal["gone", "passed-over", "by-name"]:
-    """Open the config file ``path``, listed under ``base``, to read, through no link at any
-    component below ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller
-    closes. ``root_real`` is ``base`` resolved. ``"gone"`` means the file is gone since it was
-    listed, ``"passed-over"`` that the walk passes it over as no regular file reached through no
-    link, and ``"by-name"`` that the caller adds it by its name, as the walk did before.
+    path: Path, base: Path, root_real: Path, unverified: list[OSError]
+) -> int | Literal["gone", "passed-over"]:
+    """Open the config file ``path``, listed under ``base``, to read, through no link below
+    ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller closes.
+    ``root_real`` is ``base`` resolved. ``"gone"`` means the file is gone since it was listed, and
+    ``"passed-over"`` that the walk passes it over.
 
-    The ``lstat`` screen comes first, so what it passes over is what the walk passed over before:
-    at least a link, a non-regular file and a file whose ``lstat`` fails. The open is the file
-    connector's confined read (:func:`~messagefoundry.transports.file._open_confined`): POSIX opens
-    each component relative to its parent's descriptor with ``O_NOFOLLOW``; Windows holds each
-    folder, opens the file as itself, and requires its final path to be ``root_real`` joined with
-    the listed names. Its refusal of a link is a pass-over. A share or network path it cannot
-    reach, which Windows reports as a name not found, fails the backup
-    (:func:`~messagefoundry.path_reach.is_absent`). Any other failure is screened again: a name
-    that is now gone is ``"gone"``, one that is now no regular file, or a link, is passed over,
-    and a screen that fails for any reason but absence fails the backup. On Windows a file whose
-    final path alone cannot be read, with an error other than the ones that say the volume does
-    not do that, is ``"by-name"`` (:func:`_final_path_fails`). What else is passed over, and what
-    fails the backup, is stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``. A failure raised names the file relative
-    to ``base``, which is operator configuration."""
+    The open is the file connector's confined open
+    (:func:`~messagefoundry.transports.file._open_confined`), opted in through ``unverified`` to
+    return a handle whose final path Windows cannot report, with that query's error appended to
+    ``unverified``. Which outcome each fault gets, and what a link swapped in still reaches, is
+    stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``. A failure raised names
+    the file relative to ``base``, which is operator configuration."""
     try:
         st = path.lstat()
     except FileNotFoundError:
@@ -3784,7 +3780,7 @@ def _open_config_file(
     if not stat.S_ISREG(st.st_mode) or _stat_names_another_path(st):
         return "passed-over"
     try:
-        fd, _st = _open_confined(path, base, root_real)
+        fd, _st = _open_confined(path, base, root_real, unverified=unverified)
     except (_Unconfined, _Replaced):
         return "passed-over"
     except OSError as exc:
@@ -3803,41 +3799,21 @@ def _open_config_file(
             raise _config_file_error(path, base, screen_exc) from screen_exc
         if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
             return "passed-over"
-        winerror = getattr(exc, "winerror", None)
-        if winerror in _WIN_UNSUPPORTED:
-            return "passed-over"  # at least a volume that cannot report a final path
-        if isinstance(winerror, int) and _final_path_fails(path, base, root_real, winerror):
-            return "by-name"
+        if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
+            return "passed-over"  # the volume does not do what a step of the open asked
         raise _config_file_error(path, base, exc) from exc
     return fd
 
 
 def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
     """The error that fails the backup for the config file ``path``, naming it relative to
-    ``base`` and keeping ``exc``'s errno and text."""
+    ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and its text."""
     name = scrub_log_argument(path.relative_to(base).as_posix())
-    return OSError(exc.errno, f"the config file {name} cannot be opened: {exc.strerror}")
-
-
-def _final_path_fails(path: Path, base: Path, root_real: Path, winerror: int) -> bool:
-    """Windows: whether the confined open of ``path`` fails at its final-path check alone, with
-    ``winerror``, as on a volume mounted with no drive letter (ERROR_PATH_NOT_FOUND). The file is
-    opened again through no link, as :func:`_open_confined` does, and its final path read; any
-    other outcome, the open's own failure included, is False. Always False on POSIX, which has no
-    final-path check."""
-    if sys.platform != "win32":
-        return False
-    try:
-        fd = _win_open_confined(root_real, _listed_parts(path, base), _FILE_READ_ATTRIBUTES)
-    except OSError:
-        return False
-    try:
-        _handle_final_path(_os_handle(fd))
-    except OSError as exc:
-        return getattr(exc, "winerror", None) == winerror
-    finally:
-        os.close(fd)
-    return False
+    text = f"the config file {name} could not be added to the backup: {exc.strerror}"
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(winerror, int):
+        return OSError(exc.errno, text, None, winerror)
+    return OSError(exc.errno, text)
 
 
 def _tree_size(root: Path) -> int:
