@@ -164,6 +164,14 @@ Server-side `state` is a CSRF/mix-up defence, **not** a browser binding — whoe
   the `kid` lookup, so such a token spends no JWKS fetch. Since the same change, a JWKS that gives
   two usable keys one `kid` is audited `ambiguous_kid` on the sign-in whose fetch returned it.
 
+  *Note 2026-12-01 (BACKLOG #8370).* The rung list above gains one rung, the shape of `amr`, which
+  now applies. An `amr` that is present but is not an array of strings is refused as
+  `claim_amr_malformed`, on sign-in and on step-up, whatever `oidc_require_mfa_claim` says and even
+  when the returned `acr` matches. It runs inside the claims rung, after `aud`/`azp` and before the
+  time, `nonce` and `sub` checks, so it is checked before the MFA gate in AC-5. Sign-in shows the
+  console code `oidc_claim_malformed`, whose message sends the visitor to an administrator; step-up
+  keeps its own message. The text above is kept as the history of the list.
+
   > **Forward note for cell 10.5.5 (back-channel logout receiver).** A logout token legitimately
   > carries `events` and no `nonce`, so `validate_id_token` will refuse it — correctly. Build that
   > receiver its **own** logout-token ladder (OIDC Back-Channel Logout §2.4: require `events`, forbid
@@ -176,6 +184,15 @@ Server-side `state` is a CSRF/mix-up defence, **not** a browser binding — whoe
 - **AC-5** — WHEN `oidc_require_mfa_claim` is true and the verified token carries no configured
   `amr`/`acr` value, THE SYSTEM SHALL refuse with `sso_mfa_required` and audit `mfa_claim_missing`.
   → `tests/test_auth_oidc.py`, `tests/test_auth_oidc_service.py`
+
+  *Note 2026-12-01 (BACKLOG #8370).* This criterion now applies only to a token whose `amr` is
+  absent or an array of strings. A malformed `amr` is checked first, in the claims rung (AC-3's note
+  of the same date): it is always refused with `claim_amr_malformed`, with the gate on or off and
+  even when the returned `acr` matches, and sign-in shows `oidc_claim_malformed` rather than
+  `sso_mfa_required`. Before this, a non-string element was dropped and the rest judged, and an
+  `amr` that was not an array read as no `amr`. The text above is kept as history.
+  → `tests/test_oidc_claim_shapes.py`, `tests/test_verify_federation_amr_malformed_8370.py`,
+  `packaging/messagefoundry-webconsole/tests/test_ui_oidc_amr_malformed_8370.py`
 - **AC-6** — WHEN a federated session is minted, THE SYSTEM SHALL cap `expires_at` at the verified
   `id_token.exp`, and SHALL leave local and AD session expiry unchanged.
   → `tests/test_auth_session_lifecycle.py` (local/AD unchanged), `tests/test_auth_oidc_service.py` (the cap itself)

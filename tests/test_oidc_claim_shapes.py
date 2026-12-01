@@ -5,7 +5,8 @@
 ``aud`` and ``amr`` are both typed by their specs: ``aud`` is a string or an array of strings
 (RFC 7519 section 4.1.3), and ``amr`` is an array of strings (OpenID Connect Core section 2). A
 claim of any other shape is malformed, and is refused as malformed rather than read as some other
-value. These call the claim checks directly with a claim set, so no token is minted. The
+value. This engine also chooses to refuse an empty ``aud`` array and an empty ``aud`` string; no
+spec text is cited here as requiring either. These call the claim checks directly with a claim set, so no token is minted. The
 signed-token path for a malformed ``amr``, gate on and off, is in ``tests/test_auth_oidc.py``.
 
 Each refusal comes with a near neighbour that must still pass, so a check that refused everything
@@ -77,8 +78,8 @@ def _core_refusal(claims: dict[str, Any]) -> oidc.ClaimsError:
 )
 def test_a_top_level_aud_of_the_wrong_shape_is_refused_as_malformed(aud: Any) -> None:
     """Each of these used to be read as no audience, so its refusal said the audience did not
-    contain the client, which names a membership failure for what is a shape failure. An empty
-    array carries no audience at all, so it is refused like the empty string already is."""
+    contain the client, which names a membership failure for what is a shape failure. The engine
+    chooses to refuse an empty array as malformed, as it already chose for the empty string."""
     err = _core_refusal(_claims(aud=aud))
     assert err.reason == "claim_aud"
     assert str(err) == "aud is malformed"

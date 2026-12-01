@@ -85,6 +85,15 @@ REASONS: frozenset[str] = frozenset(
     }
 )
 
+#: The remedy for ``claim_amr_malformed``, defined once. The sign-in and step-up legs log it as one
+#: WARNING, and ``verify`` shows it in the claims rung's failure. It is fixed text: nothing from the
+#: token, its claims, subject or username is ever added to it.
+AMR_MALFORMED_REMEDY = (
+    "id_token refused: amr is not an array of strings. At the identity provider, send amr as an "
+    "array of strings. Leave it out only if oidc_require_mfa_claim is off, or the returned acr "
+    "matches oidc_required_acr_values."
+)
+
 
 class ClaimsError(ValueError):
     """A verified-or-rejected ``id_token`` failed a rung. ``reason`` is always in :data:`REASONS`."""
@@ -306,10 +315,11 @@ def _check_core_claims(
 
     aud = claims.get("aud")
     # RFC 7519 section 4.1.3: ``aud`` is a string or an array of strings. A present claim of any
-    # other shape (a number, null, an object), an array carrying a non-string element, and an empty
-    # array are malformed, and are refused even when the claim also names our client_id, rather than
-    # the stray value being read as no audience or silently ignored (BACKLOG #5339). The RFC allows
-    # an empty string; this engine refuses an empty audience too, by choice. Checking the elements
+    # other shape (a number, null, an object) is malformed and is refused, rather than read as no
+    # audience. An array carrying a non-string element is malformed too, and is refused even when
+    # another of its elements names our client_id, rather than the stray element being silently
+    # ignored (BACKLOG #5339). This engine also chooses to refuse an empty array and an empty
+    # string as malformed; no spec text is cited here as requiring either. Checking the elements
     # first also keeps an unhashable one (a nested list or a dict) away from ``set()``, whose
     # TypeError would otherwise escape as a 500 with no closed-set audit row. Only an ABSENT claim
     # reads as no audience, and meets the membership refusal below.

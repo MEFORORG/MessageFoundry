@@ -53,15 +53,38 @@ def mod():
     return _load_scanner()
 
 
-def test_no_allowlist_entry_excuses_a_prose_citation(mod) -> None:
-    """An entry that pins a comment line verbatim makes every rewording of that comment an allowlist
-    edit, and a citation can be written without the shape the scan reads as an address. So prose
-    is reworded, never allowlisted: no loaded entry names the OIDC citation, or opens with a
-    ``#`` comment, which is the shape that entry had. Other comment syntaxes are not detected."""
+#: The pattern openings the guard below reads as a ``#`` comment line: the shape the removed OIDC
+#: citation entry had. Only these are checked.
+_HASH_COMMENT_OPENINGS = (r"^\s*#", "^#")
+
+
+def _oidc_or_hash_comment_entries(patterns: list[str]) -> list[str]:
+    """The entries that name ``OIDC`` or open with one of :data:`_HASH_COMMENT_OPENINGS`."""
+    return [p for p in patterns if "OIDC" in p or p.startswith(_HASH_COMMENT_OPENINGS)]
+
+
+def test_no_allowlist_entry_names_oidc_or_opens_as_a_hash_comment(mod) -> None:
+    """No loaded entry names ``OIDC``, or opens with ``^#`` or ``^\\s*#``, the shape the removed
+    OIDC citation entry had. That is all this checks. An entry that excuses a whole comment line in
+    any other shape can be missed: at least a ``//`` or ``--`` comment, a ``#`` reached some other
+    way, or prose with no comment marker at all."""
     assert mod.ALLOWLIST, "the committed allowlist must load"
-    patterns = [p.pattern for p in mod.ALLOWLIST]
-    assert [p for p in patterns if "OIDC" in p] == []
-    assert [p for p in patterns if p.startswith((r"^\s*#", "^#"))] == []
+    assert _oidc_or_hash_comment_entries([p.pattern for p in mod.ALLOWLIST]) == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(r"^\s*# an invented citation the guard must catch$", id="spaced-hash"),
+        pytest.param("^# an invented citation the guard must catch$", id="bare-hash"),
+        pytest.param("^invented OIDC prose the guard must catch$", id="names-oidc"),
+    ],
+)
+def test_the_guard_catches_an_invented_entry_of_each_shape_it_checks(entry: str) -> None:
+    """Proof: an invented, in-memory entry of each checked shape is caught beside a committed one.
+    Nothing is written to the allowlist."""
+    committed = r"^ABUSE_\d{6}_ABUSE$"
+    assert _oidc_or_hash_comment_entries([committed, entry]) == [entry]
 
 
 def test_the_claim_ladder_scans_clean_as_tracked(mod) -> None:
@@ -70,9 +93,8 @@ def test_the_claim_ladder_scans_clean_as_tracked(mod) -> None:
 
 
 def test_a_leak_beside_the_citation_shape_still_trips(mod, tmp_path: Path) -> None:
-    """The defect: the citation shape on a line excused the whole line, so the IP beside it was
-    never seen. Each variant carries the shape the old unanchored entry searched for, and the hit
-    must name the PLANTED address, not only the section number that now reads as one."""
+    """A routable address planted on a line beside the dotted citation shape is detected: the scan's
+    hit must name the PLANTED address, not only the section number that also reads as one."""
     ip = _routable_ip()
     variants = (
         f"# OIDC core {_section()}/4 host {ip}",

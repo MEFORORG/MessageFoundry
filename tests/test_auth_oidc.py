@@ -448,8 +448,9 @@ def test_multi_aud_with_matching_azp_accepted(rsa_key: rsa.RSAPrivateKey) -> Non
 
 # --- claims: azp is checked whenever present, and a malformed aud array is refused (BACKLOG #5339) --
 #
-# What is refused, what is still accepted, and the spec items behind it: the comments above the aud
-# and azp checks in messagefoundry/auth/oidc/claims.py (_check_core_claims).
+# What is refused and what is still accepted, as an operator reads it, with the trusted-audience gap:
+# the oidc_client_id row of docs/CONFIGURATION.md. The spec items behind each check: the comments
+# above the aud and azp checks in messagefoundry/auth/oidc/claims.py (_check_core_claims).
 
 _ABSENT = object()
 

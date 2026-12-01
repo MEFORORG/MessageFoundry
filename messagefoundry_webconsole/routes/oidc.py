@@ -235,6 +235,12 @@ _REASON_TO_CODE = {
     "state_unknown": "flow_binding_missing",
     "state_mismatch": "flow_binding_missing",
     "mfa_claim_missing": "sso_mfa_required",
+    # BACKLOG #8370: an id_token whose ``amr`` is not an array of strings. A distinct code is safe:
+    # the sign-in leg refuses the token at the claim ladder, inside _authenticate_oidc, before the
+    # bound (issuer, sub) pair selects any account or any directory entry is read, and audits it
+    # under the anonymous ``<oidc>`` actor. So the code says nothing about an account. Its message
+    # names the IdP's settings as the cause, never a password.
+    "claim_amr_malformed": "oidc_claim_malformed",
     # BACKLOG #1143 (ADR 0184 AC-4). The IdP identity is bound to no account, so the login is refused
     # until an administrator binds it. A distinct code is safe here, unlike ``disabled`` and
     # ``locked``, and the reason differs by path, so it is stated per path:

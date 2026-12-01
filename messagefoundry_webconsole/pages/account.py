@@ -99,6 +99,13 @@ def login(
         "sso_mfa_required": (
             "Your identity provider did not confirm multi-factor authentication for this sign-in."
         ),
+        # BACKLOG #8370: the IdP sent an amr that is not an array of strings. Decided before any
+        # account is chosen, so it names none, and it offers no password, which a directory account
+        # cannot use here.
+        "oidc_claim_malformed": (
+            "Your identity provider sent sign-in details this system can't accept."
+            " Ask your administrator to check the identity provider's settings."
+        ),
         # BACKLOG #1143 (ADR 0184 AC-4): the IdP identity is not bound to an account yet.
         "oidc_not_linked": (
             "Your identity provider sign-in is not linked to an account yet."

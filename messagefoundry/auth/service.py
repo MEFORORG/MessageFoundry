@@ -7680,6 +7680,9 @@ class AuthService:
         except oidc.ClaimsError as exc:
             # A verification-rung failure: the token was reachable but did not satisfy the ladder.
             # exc.reason is closed-set, so nothing IdP-influenced reaches the audit row.
+            if exc.reason == "claim_amr_malformed":
+                # The remedy is at the IdP, so the operator gets it in the log. Fixed text only.
+                _log.warning(oidc.AMR_MALFORMED_REMEDY)
             await self._directory_reject_audit("<oidc>", "oidc", exc.reason, client=client)
             return LoginOutcome(ok=False, error="federated sign-in failed", reason=exc.reason)
         except oidc.TokenRefusedError as exc:
@@ -8256,6 +8259,9 @@ class AuthService:
             )
         except oidc.ClaimsError as exc:
             # exc.reason is closed-set, so nothing IdP-influenced reaches the audit row.
+            if exc.reason == "claim_amr_malformed":
+                # As on the sign-in leg: the remedy is at the IdP. Fixed text only.
+                _log.warning(oidc.AMR_MALFORMED_REMEDY)
             return await refuse(exc.reason)
         except oidc.TokenRefusedError as exc:
             # The endpoint answered. As on the sign-in leg, that is not an outage (#1948), and the

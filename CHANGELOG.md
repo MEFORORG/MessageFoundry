@@ -12,13 +12,18 @@ All notable changes to MessageFoundry are documented here. The format follows
   `LIN` or `PAT` in a 270), was kept in `X12SegmentError.segment_id` and `message`, as the 0.5.3
   notes said. It is now `None`, shown as `?`, and `line` still locates it. Sender text the walk
   accepts as a segment at that point is still kept. (`BACKLOG #5370`)
-- **OIDC sign-in refuses an id_token whose `amr` is not an array of strings, with the MFA gate on or
-  off.** In the shipped code an `amr` element that was not a string was dropped and the rest
-  judged, so `["pwd", 7, "mfa"]` would have passed the gate on `mfa` and been audited as
-  `["pwd", "mfa"]`; an `amr` that was not an array read as no `amr`. Both are now refused and
-  audited as the new reason `claim_amr_malformed`, at the claim rung that checks `aud`, so
-  `verify --section federation` reports it on that rung even without `--fed-nonce`. The remedy
-  is at the identity provider; `docs/CONFIGURATION.md` says what it must send. (`BACKLOG #8370`)
+- **OIDC sign-in and step-up refuse an id_token whose `amr` is not an array of strings, with the
+  MFA gate on or off, and even when its `acr` matches `oidc_required_acr_values`.** In the shipped
+  code an `amr` element that was not a string was dropped and the rest judged, so
+  `["pwd", 7, "mfa"]` would have passed the gate on `mfa` and been audited as `["pwd", "mfa"]`; an
+  `amr` that was not an array read as no `amr`. Such tokens would have been accepted before. They
+  are now refused and audited as the new reason `claim_amr_malformed` (`auth.login_failed` on
+  sign-in, `auth.reauth` on step-up), at the claim rung that checks `aud`, so
+  `verify --section federation` reports it on that rung even without `--fed-nonce`. Sign-in shows
+  a new message that sends the visitor to an administrator; step-up keeps its own. The remedy is
+  at the identity provider: send `amr` as an array of strings, and leave it out only if
+  `oidc_require_mfa_claim` is off, or the returned `acr` matches `oidc_required_acr_values`. Each
+  refusal logs that remedy as one WARNING, and `verify` shows it. (`BACKLOG #8370`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

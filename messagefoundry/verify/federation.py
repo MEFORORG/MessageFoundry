@@ -680,7 +680,13 @@ def _replay_rows(
     settings: ServiceSettings, id_token_file: str, jwks_file: str, nonce: str | None
 ) -> list[CheckResult]:
     """Drive a captured ``id_token`` through the real ladder and report a verdict per rung."""
-    from messagefoundry.auth.oidc import ClaimsError, JwksCache, OidcClaimPolicy, validate_id_token
+    from messagefoundry.auth.oidc import (
+        AMR_MALFORMED_REMEDY,
+        ClaimsError,
+        JwksCache,
+        OidcClaimPolicy,
+        validate_id_token,
+    )
     from messagefoundry.config.models import SignatureAlgorithm
 
     rows: list[CheckResult] = []
@@ -790,7 +796,11 @@ def _replay_rows(
                 )
             else:
                 stopped_because = "an earlier rung failed"
-                rows.append(CheckResult(rid, title, Status.FAIL, f"reason={failed_reason}"))
+                detail = f"reason={failed_reason}"
+                if failed_reason == "claim_amr_malformed":
+                    # The remedy is at the IdP. Fixed text, defined once with the claim ladder.
+                    detail = f"{detail}: {AMR_MALFORMED_REMEDY}"
+                rows.append(CheckResult(rid, title, Status.FAIL, detail))
         elif is_mfa_rung and not auth.oidc_require_mfa_claim:
             # _check_mfa_gate returns before reading a claim when the gate is off, so this rung
             # could only ever read PASS -- a check that cannot fail, which this section reserves
