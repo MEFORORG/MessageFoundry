@@ -681,6 +681,85 @@ def test_a_failed_check_does_not_prove_the_lock_gone(repo: Path) -> None:
     assert _lock_file(repo).exists()
 
 
+def test_an_unclear_owner_warning_does_not_say_the_lock_remains(repo: Path) -> None:
+    """Hold 2 item 3: the delete may have worked and still reported an error.
+
+    So the warning says the delete reported an error or could not be confirmed, never that the lock
+    could not be removed or is still there, and it still says the file may be another session's.
+    """
+    proc = _release(
+        repo,
+        "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+        "  throw [IO.IOException]::new('simulated delete error') }\n"
+        "function Get-CoordLockPathState([string]$Path) { 'unknown' }\n",
+    )
+    out = proc.stdout.lower()
+    assert "returned" in out, f"{proc.stdout}{proc.stderr}"
+    assert "could not confirm" in out, proc.stdout
+    assert "another session" in out, proc.stdout
+    assert "could not remove" not in out, proc.stdout
+    assert "still holds" not in out, proc.stdout
+    assert "by hand" not in out, proc.stdout
+
+
+# A child script that inherits the lock functions from its caller but not the caller's record, which
+# lives in the caller's script scope. ``preference`` is set inside the child before anything runs.
+def _child_script(tmp_path: Path, repo: Path, preference: str, body: str) -> Path:
+    child = tmp_path / "child.ps1"
+    child.write_text(
+        f"{preference}\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}'\n"
+        "Write-Output 'ACQUIRED'\n"
+        f"{body}\n",
+        encoding="utf-8",
+    )
+    return child
+
+
+def test_a_child_script_without_the_record_releases_and_keeps_the_callers_error(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Hold 2 item 2: with no usable record, Exit-CoordLock must not throw over the caller's error.
+
+    The child stops on errors and fails inside its critical section; the release runs in its
+    finally block. The caller must see that original error, and the lock must be gone.
+    """
+    child = _child_script(
+        tmp_path,
+        repo,
+        "$ErrorActionPreference = 'Stop'",
+        "try { throw 'the original error' } finally { Exit-CoordLock $l }",
+    )
+    proc = _pwsh(
+        f". '{LOCK}'\n"
+        f"try {{ & '{child}' }} catch {{ Write-Output \"CAUGHT: $($_.Exception.Message)\" }}"
+    )
+    assert "ACQUIRED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "CAUGHT: the original error" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert not _lock_file(repo).exists(), proc.stdout
+
+
+def test_a_failed_record_save_with_verbose_stopping_neither_throws_nor_leaves_the_lock(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Hold 2 item 2: a record that cannot be saved, and a release with none, under a stopping
+    verbose preference: the acquire returns and the release removes the lock."""
+    child = _child_script(
+        tmp_path,
+        repo,
+        "$VerbosePreference = 'Stop'",
+        "Exit-CoordLock $l\nWrite-Output 'RELEASED'",
+    )
+    proc = _pwsh(
+        f". '{LOCK}'\n"
+        f"try {{ & '{child}' }} catch {{ Write-Output \"CAUGHT: $($_.Exception.Message)\" }}"
+    )
+    assert "ACQUIRED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "RELEASED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "CAUGHT" not in proc.stdout, proc.stdout
+    assert not _lock_file(repo).exists(), proc.stdout
+
+
 def test_a_directory_not_found_error_alone_is_not_a_release(repo: Path) -> None:
     """Hold item 1: the file is still there and still this session's, so the warning names it."""
     proc = _release(

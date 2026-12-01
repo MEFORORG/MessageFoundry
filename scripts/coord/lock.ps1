@@ -49,6 +49,12 @@ if ($null -eq (Get-Variable -Name CoordLockHeldText -Scope Script -ValueOnly -Er
     $script:CoordLockHeldText = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
 }
 
+# A verbose note that can never throw. Under a caller's $VerbosePreference = 'Stop', a bare
+# Write-Verbose throws, and on a release path that would hide the caller's real error.
+function Write-CoordLockNote([string]$Message) {
+    try { Write-Verbose $Message } catch { $null = $_ }
+}
+
 function ConvertTo-CoordLockKey([string]$Path) {
     return [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
 }
@@ -241,7 +247,7 @@ function Enter-CoordLock {
             # The exact text this call wrote, which is what lets Exit-CoordLock retry a delete. A
             # record that cannot be saved only costs that retry, so it never fails the acquire.
             try { $script:CoordLockHeldText[(ConvertTo-CoordLockKey $lock)] = $whoText }
-            catch { Write-Verbose "lock record not saved: $_" }
+            catch { Write-CoordLockNote "lock record not saved: $_" }
         } catch {
             # Not redundant with Stop above. Measured: with this clause removed, a failed write ran
             # the cleanup and then returned the deleted lock, and the caller printed ACQUIRED.
@@ -275,9 +281,12 @@ function Enter-CoordLock {
 # and no text check can see it. The check narrows the window to that gap; it does not close it. The
 # first attempt has no check at all, as before.
 #
-# GONE MEANS CONFIRMED GONE. The lock counts as released only when the directory is listed and holds
-# no entry of that name. A failed look, or a DirectoryNotFoundException on its own, proves nothing,
-# so the release then says it could not confirm who holds the file.
+# WHEN IT COUNTS AS RELEASED. A delete that returns without an error counts as released, on the
+# first attempt or a checked retry. That is the delete's own word, and it does not prove the name is
+# free: another session may already have taken it. After a failed first delete, released needs
+# either a checked retry that returns without an error, or a listing of the directory that holds no
+# entry of that name. A failed look, or a DirectoryNotFoundException on its own, proves nothing, so
+# the release then says it could not confirm who holds the file.
 #
 # THE LAST CHECK DECIDES THE WARNING. Ownership is checked again right before any warning. A warning
 # says "remove it by hand" only for a lock this call still owns, or for a directory at the path. For a
@@ -312,7 +321,7 @@ function Remove-CoordLockFile([string]$Path, [string]$What, [string]$Expected) {
                         if ([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReadOnly) {
                             [System.IO.File]::SetAttributes($Path, [System.IO.FileAttributes]::Normal)
                         }
-                    } catch { Write-Verbose "could not clear the read-only flag: $_" }
+                    } catch { Write-CoordLockNote "could not clear the read-only flag: $_" }
                 }
                 try {
                     Invoke-CoordLockDelete $Path
@@ -328,7 +337,7 @@ function Remove-CoordLockFile([string]$Path, [string]$What, [string]$Expected) {
         $failure = $_.Exception.Message
     }
     $owner = 'unknown'
-    try { $owner = Get-CoordLockOwnership -Path $Path -Expected $Expected -Final } catch { Write-Verbose "ownership check failed: $_" }
+    try { $owner = Get-CoordLockOwnership -Path $Path -Expected $Expected -Final } catch { Write-CoordLockNote "ownership check failed: $_" }
     switch ($owner) {
         'missing' { return 'released' }
         'owned' {
@@ -340,7 +349,8 @@ function Remove-CoordLockFile([string]$Path, [string]$What, [string]$Expected) {
             return 'unclear'
         }
         default {
-            Write-Warning -WarningAction Continue "Could not remove $What, and could not confirm who holds the file at $Path now ($failure). It may be another session's live lock, so check its text before doing anything with it."
+            # The delete may have worked and still reported an error, so this does not say the lock remains.
+            Write-Warning -WarningAction Continue "Deleting $What reported an error ($failure), and the release could not confirm whether it worked or who holds the file at $Path now. It may be another session's live lock, so check its text before doing anything with it."
             return 'unclear'
         }
     }
@@ -350,14 +360,24 @@ function Exit-CoordLock {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$LockPath)
     # Best-effort: a failure to release must never mask the real error from the critical section,
-    # which is usually why we are unwinding in the first place. So it warns, never throws.
-    $key = $LockPath
+    # which is usually why we are unwinding in the first place. So it warns, never throws: a missing or
+    # unusable record (a child script that inherited these functions has none in its own scope) only
+    # means one attempt and no retry, whatever the caller's error or verbose preference.
+    $key = $null
     $expected = $null
     try {
         $key = ConvertTo-CoordLockKey $LockPath
         $null = $script:CoordLockHeldText.TryGetValue($key, [ref]$expected)
-    } catch { Write-Verbose "lock record lookup failed: $_" }
-    $outcome = Remove-CoordLockFile $LockPath "the lock" $expected
+    } catch {
+        $expected = $null
+        Write-CoordLockNote "lock record lookup failed: $_"
+    }
+    $outcome = 'unclear'
+    try { $outcome = Remove-CoordLockFile $LockPath "the lock" $expected }
+    catch { Write-CoordLockNote "lock release failed: $_" }
     # Kept only while this session's lock is still there, so a later release can still prove it.
-    if ($outcome -ne 'owned') { $null = $script:CoordLockHeldText.Remove($key) }
+    if ($outcome -ne 'owned' -and $null -ne $key) {
+        try { $null = $script:CoordLockHeldText.Remove($key) }
+        catch { Write-CoordLockNote "lock record not removed: $_" }
+    }
 }
