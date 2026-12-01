@@ -9,8 +9,6 @@ note. Tolerant: any missing field is simply omitted.
 
 from __future__ import annotations
 
-import re
-
 from messagefoundry.controlchars import has_control_char
 from messagefoundry.parsing.peek import Peek
 
@@ -31,7 +29,6 @@ _ORDER_TYPES = {"ORM", "ORU"}
 _SUMMARY_ESCAPES: tuple[tuple[str, str], ...] = tuple(
     (chr(code), f"\\X{code:02X}\\") for code in range(0x100) if has_control_char(chr(code))
 )
-_ANY_CONTROL = re.compile("[" + "".join(re.escape(ch) for ch, _ in _SUMMARY_ESCAPES) + "]")
 
 #: The length an escaped summary may always reach, however short the summary it came from.
 _ESCAPED_FLOOR = 4096
@@ -52,9 +49,9 @@ def _escape_controls(text: str) -> str:
 
     One ``str.replace`` per character present, each linear: ``str.translate`` with
     multi-character replacements ran in quadratic time on a field of millions of them."""
-    if _ANY_CONTROL.search(text) is None:
-        return text
     present = [(char, escape) for char, escape in _SUMMARY_ESCAPES if char in text]
+    if not present:
+        return text
     limit = max(len(text), _ESCAPED_FLOOR)
     growth = (_ESCAPE_WIDTH - 1) * sum(text.count(char) for char, _ in present)
     if len(text) + growth > limit:
