@@ -1662,11 +1662,21 @@ def test_the_reader_over_a_config_descriptor_closes_it_once_when_it_cannot_be_bu
 
     target = tmp_path / "a.toml"
     target.write_bytes(b"own")
+    mine = (target.stat().st_dev, target.stat().st_ino)
+
+    def closed(fd: int) -> bool:
+        # Another thread may have reused the number since; it then names another file.
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return True
+        return (st.st_dev, st.st_ino) != mine
+
     fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     with dr_backup._reader_over(fd) as handle:  # the control
         assert handle.read() == b"own"
-    with pytest.raises(OSError):
-        os.fstat(fd)
+        assert not closed(fd)
+    assert closed(fd)
 
     fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
@@ -1677,8 +1687,7 @@ def test_the_reader_over_a_config_descriptor_closes_it_once_when_it_cannot_be_bu
     with pytest.raises(MemoryError, match="refused by the test"):
         dr_backup._reader_over(fd)
     monkeypatch.undo()
-    with pytest.raises(OSError):
-        os.fstat(fd)
+    assert closed(fd)
 
 
 def _fail_the_final_path_of(
@@ -1799,7 +1808,7 @@ async def test_a_tar_failure_closes_the_handle_of_a_file_whose_final_path_cannot
         return real_addfile(self, tarinfo, *args, **kw)  # type: ignore[arg-type]
 
     monkeypatch.setattr(tarfile.TarFile, "addfile", addfile)
-    with pytest.raises((BackupError, OSError)):
+    with pytest.raises(BackupError, match="swapped.toml"):
         await _pass_with_bytes(tmp_path, key_b64, cfg)
     assert refused == ["config/swapped.toml"], "the tar fault ran"
     assert len(handles) == 1 and handles[0].closed

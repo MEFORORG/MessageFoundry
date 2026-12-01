@@ -1499,19 +1499,25 @@ class BackupRunner:
                 unverified_codes.add(_error_code(unread))
             with _reader_over(fd) as handle:
                 # The member is described and filled from the handle opened above, never by name
-                # again, so a name swapped for a link after that open adds nothing behind it.
-                info = tar.gettarinfo(arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", fileobj=handle)
-                # A second name of a file this walk already added is carried too, so it is not
-                # passed over: tar stores it as a link member naming that one, and a restore
-                # writes it as a copy of that file's bytes (`_extract_config_members`) (vault
-                # BACKLOG #5233).
-                if info.isreg():
-                    tar.addfile(info, handle)
-                    regular_names.add(info.name)
-                elif info.islnk() and info.linkname in regular_names:
-                    tar.addfile(info)
-                else:
-                    passed_over.add(rel.as_posix())
+                # again, so a name swapped for a link after that open adds nothing behind it. A
+                # read or write that fails here fails the backup naming the file.
+                try:
+                    info = tar.gettarinfo(
+                        arcname=f"{_CONFIG_PREFIX}{rel.as_posix()}", fileobj=handle
+                    )
+                    # A second name of a file this walk already added is carried too, so it is
+                    # not passed over: tar stores it as a link member naming that one, and a
+                    # restore writes it as a copy of that file's bytes
+                    # (`_extract_config_members`) (vault BACKLOG #5233).
+                    if info.isreg():
+                        tar.addfile(info, handle)
+                        regular_names.add(info.name)
+                    elif info.islnk() and info.linkname in regular_names:
+                        tar.addfile(info)
+                    else:
+                        passed_over.add(rel.as_posix())
+                except OSError as exc:
+                    raise _config_file_error(path, base, exc) from exc
         if unverified_names:
             log.warning(
                 "DR backup: the config bundle of %s added %d file(s) whose final path Windows "
@@ -3830,7 +3836,8 @@ def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
     """The error that fails the backup for the config file ``path``, naming it relative to
     ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and its text."""
     name = scrub_log_argument(path.relative_to(base).as_posix())
-    text = f"the config file {name} could not be added to the backup: {exc.strerror}"
+    reason = exc.strerror if exc.strerror is not None else str(exc)
+    text = f"the config file {name} could not be added to the backup: {reason}"
     winerror = getattr(exc, "winerror", None)
     if isinstance(winerror, int):
         return OSError(exc.errno, text, None, winerror)
