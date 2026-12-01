@@ -94,6 +94,7 @@ from messagefoundry.secretscrub import (
     mask_private_key_blocks_then,
     scrub_credentials,
     scrub_credentials_without_tails,
+    token_key_decided_once,
     without_bare_tokens,
 )
 
@@ -435,9 +436,12 @@ def _scrub_credential_query(text: str) -> str:
         return tailed
     # Both readings leave a bare self-identifying token in place (BACKLOG #6131), since the two
     # hide one in two ways; secretscrub's _hide_bare_tokens says what that printed. This filter
-    # does not hide one itself: CredentialScrubFilter, after it, does.
+    # does not hide one itself: CredentialScrubFilter, after it, does. The two take secretscrub's
+    # token-key union together or not at all (token_key_decided_once says why).
     with without_bare_tokens():
-        kept = _mask_only(scrub_credentials_without_tails(before), scrub_credentials(tailed))
+        kept = token_key_decided_once(
+            lambda: _mask_only(scrub_credentials_without_tails(before), scrub_credentials(tailed))
+        )
     return tailed if kept else before
 
 

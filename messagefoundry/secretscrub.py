@@ -1404,10 +1404,15 @@ _KEY_BLOCK_HINT = ("private key-----",)
 # ``tests/test_secretscrub_bare_token.py`` hold that. The whole token is replaced, so its kind is
 # lost. It runs once, over the reading every comparison chose; :func:`_hide_bare_tokens` says why.
 #
-# A JWT is ``eyJ`` (base64url of ``{"``), at least eight more header characters, a payload, and any
-# number of further dot-separated segments, so a five-segment JWE is taken whole and an unsigned
-# JWT's empty signature is too. Legacy Vault tokens (``s.`` and 24 characters) are left out: ``s.``
-# is ordinary text, so it would discriminate nothing.
+# A JWT is ``eyJ`` (base64url of ``{"``), at least eight more header characters, a payload and ONE
+# more dot-separated segment, the signature, which may be empty, as an unsigned JWT's is: a JWS,
+# two dots and no more. Any number of further segments took a dotted label glued on by ".", so in
+# ``eyJ<h>.<p>.<sig>.secret: {v}w`` the label went with the token and a later handler had no label
+# to hide ``w`` by, which the code before printed nowhere past the first handler (code review,
+# round three of this change). THE COST OF THE CAP IS A JWE: a five-segment one is read as its
+# first three segments, so its ciphertext and tag segments print; one under a label is read by
+# that label's pattern. Legacy Vault tokens (``s.`` and 24 characters) are left out: ``s.`` is
+# ordinary text, so it would discriminate nothing.
 #
 # THE START ANCHOR IS WHAT KEEPS THE SCAN LINEAR. A token's characters include "-" and "_", which
 # leave ``\b`` firing or not inside one, so a start allowed anywhere would let a long hyphenated
@@ -1422,7 +1427,7 @@ _KEY_BLOCK_HINT = ("private key-----",)
 # is read by that label's pattern.
 _BARE_RUN_ANCHOR = r"(?<![A-Za-z0-9_\-])"
 _BARE_TOKEN = re.compile(
-    _BARE_RUN_ANCHOR + r"(?:eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]++(?:\.[A-Za-z0-9_\-]*+)++"
+    _BARE_RUN_ANCHOR + r"(?:eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]++\.[A-Za-z0-9_\-]*+"
     r"|hv[sbr]\.[A-Za-z0-9_\-]{24,}+"
     r"|gh[pousr]_[A-Za-z0-9]{36,}+"
     r"|github_pat_[A-Za-z0-9_]{50,}+"
@@ -2849,10 +2854,18 @@ def _scrub_credentials(
             _without_tails_sub,
             new_dsn_readings=new_dsn_readings,
         )
-    tailed = _one_reading(text, placeholder, folded, _same, None)
     if not _could_take_a_tail(folded):
-        return tailed
-    before = _one_reading(text, placeholder, folded, _without_tails, _without_tails_sub)
+        return _one_reading(text, placeholder, folded, _same, None)
+
+    def readings() -> tuple[str, str]:
+        return (
+            _one_reading(text, placeholder, folded, _same, None),
+            _one_reading(text, placeholder, folded, _without_tails, _without_tails_sub),
+        )
+
+    # The two readings take or leave :func:`_token_key_union` together (BACKLOG #3038 step 5); a
+    # line it never reads cannot fall back, so it skips the switch.
+    tailed, before = token_key_decided_once(readings) if _reads_token_key(text) else readings()
     out = tailed if _mask_only(before, tailed) else before
     # The key-block mask once more, over the reading kept (BACKLOG #5550 added items 14 and 26).
     # Where that reading is one the key-block pass did not run in, the reading before the tails or
@@ -2875,7 +2888,16 @@ def _one_reading(
     :func:`_union` on a line the camelCase reading could change, or :func:`_token_key_union` on a
     line a token word's quote before "=" could. ``new_dsn_readings`` as :func:`_run`."""
     if _reads_token_key(text):
-        return _token_key_union(
+        if _TOKEN_KEY_UNION_ON.get():
+            kept = _token_key_union(
+                text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
+            )
+            if kept is not None:
+                return kept
+            fell_back = _TOKEN_KEY_FELL_BACK.get()
+            if fell_back is not None:
+                fell_back.append(True)
+        return _reading_before_token_key(
             text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
         )
     if _reads_camel(text, folded, placeholder):
@@ -3195,6 +3217,57 @@ def without_bare_tokens() -> Iterator[None]:
         yield
     finally:
         _BARE_TOKENS_ON.reset(token)
+
+
+#: False while :func:`token_key_decided_once` reads its readings again without
+#: :func:`_token_key_union`, which :func:`_one_reading` reads.
+_TOKEN_KEY_UNION_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "messagefoundry_token_key_union_on", default=True
+)
+#: Where :func:`_one_reading` records that :func:`_token_key_union` fell back, inside
+#: :func:`token_key_decided_once`; None outside it.
+_TOKEN_KEY_FELL_BACK: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "messagefoundry_token_key_fell_back", default=None
+)
+
+
+def token_key_decided_once[T](readings: Callable[[], T]) -> T:
+    """``readings()``, the readings a caller compares, with :func:`_token_key_union` taken by all
+    of them or by none (BACKLOG #3038 step 5).
+
+    The union falls back to the reading before it line by line, and the masked tails' control
+    (:func:`_mask_only`) compares two readings. Where one reading took the union and the other fell
+    back, it compared a union reading with the code before, which differ by more than an "x", so it
+    kept the reading without the tails, and that printed what the code before hid with the tailed
+    one: ``MEFOR_DB=b'v w' secret\\"=u`` printed ``w`` (code review, round three of this change).
+    So ``readings`` runs once with each fallback recorded, and where any reading fell back it runs
+    again with the union off for every one, so the comparison reads the code before against
+    itself, as it did before this step. A call nested inside, :func:`scrub_credentials`'s own
+    pair included, passes its fallback out to the caller's, so the outer comparison is decided
+    once too.
+
+    For a caller that compares readings itself: :func:`_scrub_credentials`,
+    ``logging_setup._scrub_credential_query`` and ``support/redact.py``'s ``redact_log_line``.
+    The fallback reads nothing :func:`without_bare_tokens` sets, so the decision is the same inside
+    that switch and outside it, and both runs read the switch as the caller set it."""
+    fell_back: list[bool] = []
+    outer = _TOKEN_KEY_FELL_BACK.get()
+    token = _TOKEN_KEY_FELL_BACK.set(fell_back)
+    try:
+        out = readings()
+    finally:
+        _TOKEN_KEY_FELL_BACK.reset(token)
+    if not fell_back:
+        return out
+    if outer is not None:
+        # The outer call runs every reading again with the union off, this one's among them.
+        outer.append(True)
+        return out
+    union = _TOKEN_KEY_UNION_ON.set(False)
+    try:
+        return readings()
+    finally:
+        _TOKEN_KEY_UNION_ON.reset(union)
 
 
 def _run(
@@ -3916,7 +3989,8 @@ def _kept(
 # printed: it is the first alone, or the second alone, or :func:`_union` of the two. Where it would
 # return a reading whole rather than trace one, at an untraceable replacement or where the shipped
 # reading would hide any ";" the readings before printed, the line takes
-# :func:`_reading_before_token_key` instead, which is the code before this step.
+# :func:`_reading_before_token_key` instead, which is the code before this step, and so does every
+# other reading a caller compares with it (:func:`token_key_decided_once`).
 #
 # THAT HOLDS FOR THIS FUNCTION'S OUTPUT, as the camelCase union's guarantee does, and for the same
 # reason a pass that reads that output afterwards can differ. ``tests/test_secretscrub_quoted_token_key.py``
@@ -3978,10 +4052,12 @@ def _token_key_union(
     sub: _Sub | None,
     *,
     new_dsn_readings: bool,
-) -> str:
+) -> str | None:
     """``text`` scrubbed with the shipped patterns, keeping a character of the line only where the
     reading before BACKLOG #3038 step 5 and :func:`_pre_camel`'s both printed it too; the comment
-    above says why that is enough. ``read``, ``sub`` and ``new_dsn_readings`` as :func:`_union`."""
+    above says why that is enough. ``None`` where the line takes :func:`_reading_before_token_key`
+    instead, which the caller reads: :func:`token_key_decided_once` says why the caller and not
+    this function. ``read``, ``sub`` and ``new_dsn_readings`` as :func:`_union`."""
     shipped_read = _same if read is None else read
     before = _Trace(len(text), lambda pattern: shipped_read(_pre_token_key(pattern)))
     pre_camel = _Trace(len(text), _pre_camel)
@@ -3992,9 +4068,7 @@ def _token_key_union(
         older = _run(text, placeholder, folded, pre_camel.sub, new_dsn_readings=new_dsn_readings)
         new = _run(text, placeholder, folded, shipped.sub, new_dsn_readings=new_dsn_readings)
     except _Untraceable:
-        return _reading_before_token_key(
-            text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
-        )
+        return None
     state, masks = _states(len(text), before, old)
     older_state, older_masks = _states(len(text), pre_camel, older)
     for at, kind in enumerate(older_state):
@@ -4007,16 +4081,12 @@ def _token_key_union(
     # own first layer rewrote the label, so ``; password: 'v w`` is a member there, and with its ";"
     # hidden here that mask printed ``w`` (measured on this step's differential).
     if ";" in text and _hides_a_member_key(text, state, shipped, None):
-        return _reading_before_token_key(
-            text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
-        )
+        return None
     kept = _kept(new, shipped, state, masks, placeholder)
     if kept != old and _prints_a_word_settling_hides(
         kept, text, placeholder, read, sub, new_dsn_readings=new_dsn_readings
     ):
-        return _reading_before_token_key(
-            text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
-        )
+        return None
     return kept
 
 

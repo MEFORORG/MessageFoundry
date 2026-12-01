@@ -88,7 +88,7 @@ def test_a_line_with_no_quoted_token_key_takes_no_token_key_union(
     calls: list[str] = []
     real = scrub_mod._token_key_union
 
-    def spy(text: str, *args: object, **kwargs: object) -> str:
+    def spy(text: str, *args: object, **kwargs: object) -> str | None:
         calls.append(text)
         return real(text, *args, **kwargs)  # type: ignore[arg-type]
 

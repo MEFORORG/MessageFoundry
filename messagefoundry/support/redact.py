@@ -75,6 +75,7 @@ from messagefoundry.secretscrub import (
     could_take_a_tail,
     scrub_credentials,
     scrub_credentials_without_tails,
+    token_key_decided_once,
     without_bare_tokens,
 )
 from messagefoundry.secretscrub import _DSN_PASSWORD as _SHARED_NARROW_DSN_PASSWORD
@@ -766,23 +767,32 @@ def redact_log_line(line: str) -> str:
     # as "x" and that pass writes the placeholder, so read inside them it flipped the comparison
     # below; secretscrub's _hide_bare_tokens says what that printed. It runs last instead, after the
     # long-base64 sweep, which reads base64 glued in front of a token as one run with it.
-    with without_bare_tokens():
-        body = layers(original, _same, scrub_credentials)
     # THE MASKED TAILS' CONTROL (BACKLOG #5546 to #5550), stated on ``_NO_LABEL_BEFORE`` in
     # secretscrub. The first layer's tails mask text before the PHI pass reads it, and a masked
     # token can end a name run or an HL7 segment that pass would have hidden. So on a line a tail
     # could fire on, the line is read again without them, and the tailed reading is kept only where
     # it is that reading with characters written as "x". Compared before the long-base64 sweep,
-    # which reads an "x" run as base64 and only ever hides more.
-    if could_take_a_tail(original):
+    # which reads an "x" run as base64 and only ever hides more. The two take secretscrub's
+    # token-key union together or not at all (token_key_decided_once says why).
+    def tailed() -> str:
         with without_bare_tokens():
-            before = layers(original, _without_tails, scrub_credentials_without_tails)
+            return layers(original, _same, scrub_credentials)
+
+    if could_take_a_tail(original):
+
+        def readings() -> tuple[str, str]:
+            with without_bare_tokens():
+                return tailed(), layers(original, _without_tails, scrub_credentials_without_tails)
+
+        body, before = token_key_decided_once(readings)
         if not _mask_only(before, body):
             body = before
         elif body != before:
             # The sweep reads a masked run as base64 and would join runs the reading before kept
             # apart, so it hides exactly the runs it hides there, at the same places.
             return prefix + _BARE_TOKEN.sub(REDACTION_PLACEHOLDER, _swept_as(before, body))
+    else:
+        body = tailed()
     body = _LONG_B64.sub(REDACTION_PLACEHOLDER, body)
     return prefix + _BARE_TOKEN.sub(REDACTION_PLACEHOLDER, body)
 

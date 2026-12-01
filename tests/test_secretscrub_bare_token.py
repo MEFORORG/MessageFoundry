@@ -17,7 +17,7 @@ from collections.abc import Callable
 import pytest
 
 from messagefoundry import secretscrub as scrub_mod
-from messagefoundry.logging_setup import _install_phi_filters
+from messagefoundry.logging_setup import _install_phi_filters, _shipped_reading, sink_readings
 from messagefoundry.secretscrub import CREDENTIAL_PLACEHOLDER, scrub_credentials
 from messagefoundry.support.redact import redact_log_line
 from tests._growth import _growth_between
@@ -33,7 +33,6 @@ _JWT = ".".join(
 _TOKENS = {
     "jwt": _JWT,
     "jwt-unsigned": _JWT.rsplit(".", 1)[0] + ".",
-    "jwe-five-segments": _JWT + ".ct" + _B62[:12] + ".tag" + _B62[:8],
     "vault-service": "hv" + "s." + _B62 + "_-" + _B62[:10],
     "vault-batch": "hv" + "b." + _B62,
     "github-classic": "gh" + "p_" + _B62[:36],
@@ -42,6 +41,9 @@ _TOKENS = {
     "gitlab": "gl" + "pat-" + _B62[:20],
     "slack": "xo" + "xb-" + "1234-" + _B62[:24],
 }
+#: A five-segment JWE. The pattern takes two dots and no more, so it hides the first three
+#: segments of this one and its ciphertext and tag print; ``secretscrub._BARE_TOKEN`` says why.
+_JWE = _JWT + ".ct" + _B62[:12] + ".tag" + _B62[:8]
 #: Where a bare token arrives in log text: alone, in prose, after a colon, quoted, in a URL path.
 _CONTEXTS = (
     *("{t}", "upstream rejected {t} at login", "detail:{t}", "'{t}'", "GET /cb/{t}?x=1"),
@@ -71,7 +73,7 @@ _SURFACES: tuple[tuple[str, Callable[[str], str]], ...] = (
 
 def _secret_part(name: str, token: str) -> str:
     """The part of ``token`` that must not print: all of it but its well-known prefix."""
-    return token[3:] if name.startswith("jwt") or name.startswith("jwe") else token[5:]
+    return token[3:] if name.startswith("jwt") else token[5:]
 
 
 @pytest.mark.parametrize("name", sorted(_TOKENS))
@@ -79,13 +81,64 @@ def _secret_part(name: str, token: str) -> str:
 def test_a_bare_self_identifying_token_is_hidden_on_every_surface(context: str, name: str) -> None:
     """Failed before this change on at least ``scrub_credentials`` and the chain for every token,
     and in the bundle for the GitHub tokens, whose ``_`` keeps the long-base64 sweep from reading
-    them."""
+    them. The whole of the part after the prefix is absent, and each dot-separated segment of
+    it, not only its head."""
     token = _TOKENS[name]
     line = context.format(t=token)
     secret = _secret_part(name, token)
+    pieces = [secret, *(piece for piece in secret.split(".") if len(piece) >= 6)]
     assert len(_SURFACES) >= 3
-    printed = [surface for surface, apply in _SURFACES if secret[:12] in apply(line)]
+    printed = [
+        (surface, piece)
+        for surface, apply in _SURFACES
+        for out in (apply(line),)
+        for piece in pieces
+        if piece in out
+    ]
     assert not printed, (line, printed)
+
+
+def test_a_jwe_is_hidden_in_its_first_three_segments() -> None:
+    """THE JWE LIMIT, pinned so a change to it is seen: the pattern takes a JWS, two dots and no
+    more, so of a five-segment JWE it hides the header, the encrypted key and the IV, and leaves
+    the ciphertext and tag segments to the label passes and, in the bundle, the long-base64
+    sweep."""
+    line = f"upstream rejected {_JWE} at login"
+    first_three = _JWE.split(".")[:3]
+    for surface, apply in _SURFACES:
+        out = apply(line)
+        printed = [part[3:] for part in first_three if part[3:] in out]
+        assert not printed, (surface, out)
+    out = scrub_credentials(line)
+    assert out.endswith(".ct" + _B62[:12] + ".tag" + _B62[:8] + " at login"), out
+
+
+#: A JWS with a label glued on by ".", after a label whose value runs into the token: the shape
+#: code review (round three) found. With any number of segments the token took ``.secret``, and
+#: handlers 2 and 3 printed ``Ck2``, which ``origin/main`` printed on neither (measured
+#: 2026-12-01; the scrub, the bundle and handler 1 print it on ``origin/main`` too).
+_GLUED_LABEL = "MEFOR_DB:\\\"''" + _JWT + ".secret:{}Ck2"
+
+
+def test_a_label_glued_on_by_a_dot_stays_a_label_on_later_handlers() -> None:
+    readings = sink_readings(_GLUED_LABEL)
+    assert len(readings) == 3
+    printed = [n for n, out in enumerate(readings[1:], start=2) if "Ck2" in out]
+    assert not printed, (readings, printed)
+    assert "Ck2" not in (_shipped_reading(_GLUED_LABEL) or "")
+    # The label survives the token pass on the first handler, so a later one reads it.
+    assert ".secret=" in readings[0], readings[0]
+
+
+def test_a_jws_is_still_hidden_whole() -> None:
+    """THE CONTROL for the cap: a three-segment JWS is hidden whole, the label glued after it
+    left in place, on every surface."""
+    for surface, apply in _SURFACES:
+        out = apply(_GLUED_LABEL)
+        printed = [part for part in _JWT.split(".") if part[3:] in out]
+        assert not printed, (surface, out)
+    out = scrub_credentials(f"upstream rejected {_JWT}")
+    assert out == f"upstream rejected {CREDENTIAL_PLACEHOLDER}", out
 
 
 def test_the_text_around_a_bare_token_survives() -> None:
@@ -170,7 +223,7 @@ def _token_lines(count: int, seed: int) -> list[str]:
     from tests.test_secretscrub_quoted_token_key import _lines
 
     rng = random.Random(seed)
-    tokens = sorted(_TOKENS.values())
+    tokens = sorted((*_TOKENS.values(), _JWE))
     glue = ("{t} ", "b'{t}' ", "{t}_", "{t}-", "{t}=", "'{t}'", "{t};", "{t}\n", " {t}")
     out = []
     for line in _lines(count, seed):
