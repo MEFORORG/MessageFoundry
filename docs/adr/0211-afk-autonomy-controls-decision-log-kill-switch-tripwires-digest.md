@@ -5,7 +5,8 @@
   The storage choice, the schema and the enforcement split below are this build's design inside
   that approval; the owner may overrule them at review. **Amended 2026-10-22:** the `-Banner`
   hook also tells non-Special sessions to load driver and empower while the switch reads OFF
-  (owner approval 2026-10-22); the ON banner carries no such instruction.
+  (owner approval 2026-10-22); the ON banner carries no such instruction. **Amended 2026-12-01:**
+  three tripwires stop the act (BACKLOG #4408; the amendment at the end).
 - **Date:** 2026-10-21
 - **Related:** docs/AUTONOMY-PLAN.md sections 3, 4 and 10 (wave 1); CLAUDE.md section 5 (the cloud
   session rule) and section 11 (SDS-3.6, SDS-3.7); SAIDS section 9 (a rule is not a control until
@@ -121,8 +122,10 @@ start"* is wave 2's driver rule, which calls `-Status`.
 ### 4. Tripwires: what a hook enforces, and what is a rule only
 
 `scripts/hooks/afk-tripwire.ps1` runs under `shell-guard-dispatch.ps1` on every Bash and PowerShell
-tool call. **It does not block, so this slice does not meet plan section 4.4, which says each
-tripwire "stops the act".** The brief for this slice left blocking out. Most of these acts are not
+tool call. **In this slice it did not block, so the slice did not meet plan section 4.4, which says
+each tripwire "stops the act".** The brief for this slice left blocking out. The amendment of
+2026-12-01 below makes the hook stop three tripwires; the acts this section's table lists as
+*Hook, not blocked* are still not blocked. Most of these acts are not
 denied by anything else either: the deny rules in `.claude/settings.json` match a few command
 prefixes only, and the hook's header names forms they miss. The context reaches the session
 with the call, so by the time it reads "stop" the act has run. What the hook gives is the record
@@ -146,10 +149,10 @@ Its timeout rises from 60 to 75 seconds, the tripwire's 15-second share.
 | `reset --hard` | **Hook**, not blocked. Some plain forms are also refused by the settings deny rules. |
 | `-Force` on `remove.ps1` or `claim.ps1`; `-AllowOrphanedAllocations` | **Hook**, not blocked. |
 | A write to `MEFOR_AFK_KILL` (not in section 4.4; added because any seat can write it) | **Hook**, not blocked. |
-| A diff touching Class C paths | **Rule only.** No hook reads a diff. |
-| The same permission denial twice | **Rule only.** No hook sees a denial. |
-| `main` red for more than two hours | **Rule only.** |
-| Two seats on one item | **Reported, not enforced**: the digest lists items with decisions from two sessions. |
+| A diff touching Class C paths | **Rule only** in this slice. **Stopped** at `git commit` since the amendment of 2026-12-01. |
+| The same permission denial twice | **Rule only** in this slice. **Stopped** from the next attempt on, for a shell call, since the amendment of 2026-12-01. |
+| `main` red for more than two hours | **Rule only** in this slice. Since the amendment of 2026-12-01 the hook stops a merge when the PR-state cache says so, but **nothing writes that field yet**. |
+| Two seats on one item | **Reported, not enforced**: the digest lists items with decisions from two sessions. Still so after the amendment of 2026-12-01. |
 
 What the hook does not see, at least: a script file that runs one of these acts, an alias or a
 variable that spells the command, git plumbing that moves or deletes a ref (`update-ref -d`,
@@ -260,7 +263,8 @@ trips nothing, because it runs inside the dispatcher's process.
   and class, older ratings fall out of it.
 - Spend is not in the digest; it says so.
 - No tripwire blocks, so section 4.4's "stops the act" is not met. Tripwires for Class C paths,
-  repeated denials and a red `main` are rules only (section 4).
+  repeated denials and a red `main` are rules only (section 4). The amendment of 2026-12-01 changes
+  this for three of them, and says what is still not met.
 - Rating authorship and kill-switch authorship are rules only: every seat holds the same identity.
 - A cloud session reads the kill switch only if its GitHub proxy grants the variables read. If
   not, it reads ON, which is the safe side.
@@ -630,3 +634,33 @@ with its age, as a Class C prune question (plan 6.3). The digest deletes nothing
 A gate that reaches the log reads about one REST request per UTC day in the 60-day window that
 has an issue, plus the listing: the digest's read, once per unreviewed Class B record. It is not
 cached; the cache that Consequences names for the digest would cut both.
+
+## Amendment 2026-12-01: three tripwires stop the act (BACKLOG #4408)
+
+**This amendment adds blocking controls on Claude Code sessions.** `afk-tripwire.ps1` now denies a
+Bash or PowerShell call, so its command does not run, for three plan section 4.4 tripwires. The hook's
+header is the record of what each one reads, what it misses and why; this section does not repeat it.
+
+| Section 4.4 tripwire | Since this amendment |
+|---|---|
+| A diff touching Class C paths | **Stopped** at `git commit`, when the paths the commit would record include a Class C path. During a merge, a cherry-pick or a revert, the diff is taken against the tree git produces by itself (`git merge-tree`), so what git merged cleanly is not the commit's own change, and a resolution or an added edit is. |
+| The same permission denial twice | **Stopped** for a shell call whose exact text the session's transcript shows denied twice since the last owner turn. The two denials are not stopped; nothing sees a denial before it happens. |
+| `main` red for more than two hours | **Designed, not working.** The hook stops `gh pr merge` and a REST merge when the PR-state cache's `data.mainRedSince` is over two hours old, but `scripts/coord/pr_state.py` does not write that field, so this stops nothing yet. |
+| Two seats on one item | **Not built.** Claiming an item another worktree holds is already refused by `claim.ps1`, and a code commit citing it by `claim_check.py`; the takeover, `claim.ps1 -Release -Force`, is BACKLOG #3998's act; unclaimed work leaves nothing local to read. |
+
+**A stopped act is recorded and sent to the Class C bundle in words, not in the log's bundle.** The
+hook spools a `tripwire` record with outcome `stopped`, which the digest lists under *Reversals and
+tripwire hits*. The digest's *Class C questions for you, bundled* lists `decision` records only, so
+the deny reason tells the session to take the act to the owner itself.
+
+**The owner-approval marker is self-serve.** A stopped command runs when it carries the shell
+comment `# MEFOR-CLASS-C-OWNER-OK`, recorded with outcome `owner-marker`. Nothing on one machine can
+tell the owner from a session, so the marker rests on plan R5. A Builder subagent has no owner chat,
+so under R5 it never uses the marker; its Manager does.
+
+**Class B tightenings under a Class C path are stopped too.** Plan section 3 keeps "the tightening and
+follow-on edits that Class B names" out of Class C. A path cannot say whether an edit tightens, so
+every commit touching one is stopped, and goes to the owner.
+
+**Unreadable input fails open**, as the rest of the hook does. Reading the transcript tail runs on every
+shell call; it cost about 140 ms in a fresh process over a 4.5 MB transcript holding denials.
