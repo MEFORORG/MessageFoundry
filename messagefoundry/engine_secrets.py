@@ -68,6 +68,7 @@ __all__ = [
     "open_secrets_directory",
     "secret_setting",
     "secret_settings",
+    "vault_token_unset",
 ]
 
 #: The variable that names the secrets directory. A path, not a secret.
@@ -404,6 +405,30 @@ def secret_settings(
             value = directory.read(name)
         found[name] = environ.get(name) if value is None else value
     return found
+
+
+def vault_token_unset(variable: str, subject: str, platform: str | None = None) -> str:
+    """The refusal for a Vault token ``variable`` that is unset or empty, naming what it is the
+    token of as ``subject``, for ``platform``, this process's when ``None``. Fixed text, never a
+    value. The one builder for both Vault hops' refusals (BACKLOG #2851, #4800).
+
+    On Windows the token goes in the secrets directory only, never in the service's environment
+    (owner ruling 2026-10-01; ``serviceenv`` refuses it in the service's own environment lists),
+    so that text never points a Windows operator at the environment."""
+    if (platform or sys.platform) == "win32":
+        return (
+            f"{variable} is not set or is empty, so the {subject} is not known. On Windows, supply "
+            f"it only as the file named {variable} in the secrets directory "
+            f"{SECRETS_DIRECTORY_VARIABLE} names, never in the service's environment. The engine "
+            f"never reads VAULT_TOKEN or ~/.vault-token in its place. Run check-privileges with "
+            f"{SECRETS_DIRECTORY_VARIABLE} set as the service has it"
+        )
+    return (
+        f"{variable} is not set or is empty, in the secrets directory or the environment, so the "
+        f"{subject} is not known. The engine reads only the token named there, never VAULT_TOKEN "
+        f"or ~/.vault-token. Supply it to the service in one of those two places, and run "
+        f"check-privileges with the service's environment"
+    )
 
 
 def secret_setting(name: str, *, environ: Mapping[str, str] | None = None) -> str | None:
