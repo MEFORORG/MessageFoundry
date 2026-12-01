@@ -10,7 +10,7 @@ REST, SOAP and FHIR. urllib lets a request header override the Digest handler's 
 static credential was sent it is what would have crossed; a lone Basic half sent nothing. All are
 refused under one rule, beside Digest a connection configures exactly one HTTP credential, by
 ``refuse_http_digest_conflicts``. REST, SOAP and FHIR call it at the top of construction, and
-``digest_handler_from_settings`` calls it again. A signing header named ``Authorization`` is
+``digest_handler_from_settings`` runs the same screen again. A signing header named ``Authorization`` is
 refused once the connector has built the signer, by
 ``refuse_authorization_signer_beside_credential``.
 

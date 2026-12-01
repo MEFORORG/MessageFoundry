@@ -90,8 +90,14 @@ def test_a_value_that_is_not_a_string_is_refused_by_setting_type_and_remedy(
     message = str(ei.value)
     # The refusal names the setting and its type, and the remedy, never the value.
     assert refused in message
-    assert 'quote the value in TOML, or use env("...", cast=str)' in message
+    assert 'pass a str or quote the value in TOML (env("...", cast=str) keeps only' in message
     assert "1234" not in message and "svc" not in message
+
+
+def test_a_user_of_control_whitespace_is_named_as_unprintable() -> None:
+    # str.strip() would read these as blank; the refusal names the character class instead.
+    with pytest.raises(HttpAuthError, match=_USER_REFUSAL):
+        refuse_http_digest_conflicts(_settings("\x1f"))
 
 
 def test_a_blank_user_is_refused_as_missing() -> None:
