@@ -241,8 +241,11 @@ async def test_an_exception_after_the_enable_still_returns_the_codes(
         assert len(confirmed.recovery_codes) > 0
         assert (await service.mfa_status(identity)).enabled is True
         assert await service.identity_for_token(confirmed.token) is not None
+        # The ERROR names the step that failed and the error's class (PR 3519 hold item 4).
         assert any(
-            r.levelno == logging.ERROR and "a step after the enable failed" in r.getMessage()
+            r.levelno == logging.ERROR
+            and "clear" in r.getMessage()
+            and "RuntimeError" in r.getMessage()
             for r in caplog.records
         )
     finally:

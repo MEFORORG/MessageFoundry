@@ -231,7 +231,11 @@ change.
   session is already factor-satisfied on an account that holds no factor. The confirm then ends
   that session and returns no token, as it returns `session_lost` today for a session revoked
   mid-ceremony. It never hands the rotated token back for a retry, and it writes no enrolment row.
-  The holder signs in again and starts over.
+  The holder signs in again and starts over. *(Corrected 2026-12-01, BACKLOG #8156; the decision
+  above is kept as history. As built, the confirm asks the store to end that session, and the
+  store can refuse both attempts, so the session can stay live. An enable that raises, rather than
+  changing no row, does not return `session_lost`: the confirm asks for the same revoke and the
+  exception propagates. `docs/SECURITY.md`, "Multi-factor authentication", says when.)*
 - **The order in `finish_webauthn_registration`.** This method writes the credential
   (`add_webauthn_credential`) before it stamps. So the code is spent before that write, not merely
   before the stamp. A check placed only before the stamp would leave the attacker's passkey bound.
@@ -758,8 +762,10 @@ secret, before the floor and the directory lookup, and on an enable that
   writes `auth.mfa_enroll_refused`. *(Corrected 2026-11-30, BACKLOG #8156: the store can refuse
   both revoke attempts, so the session can stay live; `docs/SECURITY.md`, "Multi-factor
   authentication", says when.)* **Section 3's bullets "The enable turns on only the secret that was
-  verified" and "A confirm whose enable did not take effect ends its session" are shipped**, and
-  the build adds nothing for them. The Consequences line "an `enable_totp` that binds the verified
+  verified" and "A confirm whose enable did not take effect ends its session" are shipped**, as
+  that bullet's 2026-12-01 correction qualifies the second (the session is asked to end, not
+  always ended, and a raise propagates rather than returning `session_lost`), and the build adds
+  nothing for them. The Consequences line "an `enable_totp` that binds the verified
   secret" is dropped from what the build costs.
 - **Context item 7 is closed (BACKLOG #3014).** `ui_webauthn_verify` draws `allow_reauth_attempt`
   after the gate's write-floor charge and before the service runs, and refuses over budget.

@@ -457,9 +457,12 @@ class _AccountChangedAfterProof(Exception):
 class _AfterRotationFault(RuntimeError):
     """A ``ValueError`` raised after a ceremony's rotation, re-raised as this (BACKLOG #8156).
 
-    Every refusal a ceremony means to raise as ``ValueError`` comes before its rotation. After it,
-    a ``ValueError`` is a fault, at least aiosqlite's own refusal of a closed connection, and the
-    routes answer a ``ValueError`` as a 400 that echoes its text. Not a ``ValueError``, so it
+    Raised only by ``AuthService._end_unreturned_rotation``, so only from the two guards that call
+    it: the one in ``_elevated_hash`` around the ``auth.session_rotated`` row and the session-cap
+    run, and the one in ``confirm_mfa_enrollment`` around its enable and the steps after it. In
+    those spans a ``ValueError`` is a fault, at least aiosqlite's own refusal of a closed
+    connection, and the routes answer a ``ValueError`` as a 400 that echoes its text. A ceremony's
+    own steps after its rotation outside those spans are not covered. Not a ``ValueError``, so it
     reaches the API's catch-all, which answers a generic 500 and logs this class's name. The
     revoke's WARNING names the ``ValueError``'s class, unless the revoke itself raised outside the
     store errors it takes, which is logged at ERROR instead."""
@@ -13792,8 +13795,10 @@ class AuthService:
         the session's own seal held.
 
         After the rotation returns, an exception from the ``auth.session_rotated`` row, or a cancel
-        there or in the session-cap run (whose own exceptions are logged, never raised), goes to
-        :meth:`_end_unreturned_rotation` (BACKLOG #8156): no token is handed back, so a session left
+        there or in the session-cap run (which only the factor ceremonies run, and whose own
+        exceptions are logged, never raised), goes to :meth:`_end_unreturned_rotation` (BACKLOG
+        #8156). That covers every caller, the federated step-up included, but not a ceremony's own
+        steps after this method returns. No token is handed back, so a session left
         live would carry the ceremony's stamp with no holder. If both revokes are refused, or a
         cancel lands during a refused first one, it stays live until at least its own timers, an
         administrator, the owner's ``DELETE /me/sessions`` or a later cap run ends it. A cancel
@@ -18726,9 +18731,10 @@ class AuthService:
         spent: EnrolmentCodeOutcome | None = None
         enabled = False
         # THE GUARD (BACKLOG #8156). From here the rotated session, stamped MFA-verified, is held
-        # by nobody until this method returns its token. Once the enable has turned TOTP on, an
-        # exception from the steps after it is logged and the token and codes are still returned
-        # (#1902). Any other exception, and a cancel at any point, goes to
+        # by nobody until this method returns its token. Once the enable has turned TOTP on, the
+        # steps after it catch their own exceptions (_enrolment_confirmed); one that still
+        # escapes is logged here and the token and codes are still returned (#1902). Any other
+        # exception, and a cancel at any point, goes to
         # _end_unreturned_rotation and then propagates. The refused enable below asks for its own
         # revoke, and is outside this guard.
         try:
@@ -18752,10 +18758,10 @@ class AuthService:
         except (Exception, asyncio.CancelledError) as exc:
             # Not BaseException, for the reason _stamp_to_rotation gives.
             if enabled and isinstance(exc, Exception):
-                # Broad on purpose: TOTP is on, so a raise would lose the codes (#1902). The steps
-                # after the one that raised are skipped. The class only at ERROR, and the
-                # traceback at DEBUG, since a cause's message may carry a row value (CLAUDE.md
-                # section 9), as _revoke_unrotated logs a stamped session's cause.
+                # Broad on purpose: TOTP is on, so a raise would lose the codes (#1902). A backstop:
+                # _enrolment_confirmed catches each step's own exception, so this is reached only
+                # by one that escapes outside a step. The class only at ERROR, and the traceback
+                # at DEBUG, since a cause's message may carry a row value (CLAUDE.md section 9).
                 _log.error(
                     "a TOTP enrolment by %s was enabled, but a step after the enable failed (%s);"
                     " its recovery codes and token are still returned",
@@ -18857,14 +18863,15 @@ class AuthService:
         address.
 
         TOTP is on and the session rotated, so a fault here must not lose the token and the
-        recovery codes (BACKLOG #1902). The notice goes first, and is best effort, so no fault in
-        a later step can skip it (BACKLOG #8156). A store refusal of any of the three writes is
-        logged at ERROR and the next step runs. The ``auth.mfa_enrolled`` row raises a defect in
-        ``AUDIT_WRITE_DEFECTS`` (BACKLOG #8156 item 14), and any other exception from here also
-        reaches the caller's guard, which logs it and still returns the token and the codes,
-        skipping the steps after it. A cancel propagates, and the caller's guard asks the store to
-        end the rotated session; TOTP then stays on with recovery codes nobody saw, and the steps
-        not yet run, at least the ``auth.mfa_enrolled`` row, are not written."""
+        recovery codes (BACKLOG #1902). The notice goes first, and is best effort, so a fault in a
+        later step cannot skip it (BACKLOG #8156). Each later step is separate: a store refusal of
+        a write is logged at ERROR by ``write_audit_soft``, and any other ``Exception`` a step lets
+        escape is logged at ERROR naming the step and the error's class, never its message, and
+        the next step still runs (PR 3519 hold item 4). The address is marked only when the
+        ``auth.mfa_enrolled`` write is confirmed. A cancel propagates, and the caller's guard asks
+        the store to end the rotated session; TOTP then stays on with recovery codes nobody saw,
+        and a step the cancel prevents or stops, the ``auth.mfa_enrolled`` row included, is not
+        written."""
         # ADR 0197 Amendment A: enrolment now comes BEFORE the first rotation, so whoever intercepts
         # an issued credential can enrol their own authenticator without rotating. The notice to a
         # must-change account says so, and says what to do.
@@ -18875,33 +18882,66 @@ class AuthService:
             client=client,
             detail={"issued_credential": True} if user.must_change_password else None,
         )
-        enrolled_row = await write_audit_soft(
-            lambda: self._audit("auth.mfa_enrolled", actor=identity.username, client=client),
-            log=_log,
-            message="a TOTP enrolment by %s was enabled, but its auth.mfa_enrolled row was lost",
-            args=lambda: (scrub_log_argument(identity.username),),
-            errors=(RowSealError, *audit_write_errors()),
-            defects=AUDIT_WRITE_DEFECTS,
-        )
-        if spent is not None:
-            used = spent  # narrowed, for the lambda
-            await write_audit_soft(
-                lambda: self._record_code_spent(identity, used, "totp", client=client),
+        enrolled_row = False
+        try:
+            enrolled_row = await write_audit_soft(
+                lambda: self._audit("auth.mfa_enrolled", actor=identity.username, client=client),
                 log=_log,
-                message="the enrolment code spent by %s could not record its rows",
+                message=(
+                    "a TOTP enrolment by %s was enabled, but its auth.mfa_enrolled row write"
+                    " failed or could not be confirmed"
+                ),
                 args=lambda: (scrub_log_argument(identity.username),),
                 errors=(RowSealError, *audit_write_errors()),
-                defects=(),
+                defects=AUDIT_WRITE_DEFECTS,
             )
+        except Exception as exc:
+            # Broad on purpose: TOTP is on, so the steps after this must still run (#1902).
+            self._enrolment_step_failed(identity, "the auth.mfa_enrolled row write", exc)
+        if spent is not None:
+            used = spent  # narrowed, for the lambda
+            try:
+                await write_audit_soft(
+                    lambda: self._record_code_spent(identity, used, "totp", client=client),
+                    log=_log,
+                    message="the enrolment code spent by %s could not record its rows",
+                    args=lambda: (scrub_log_argument(identity.username),),
+                    errors=(RowSealError, *audit_write_errors()),
+                    defects=(),
+                )
+            except Exception as exc:
+                # Broad on purpose, as above.
+                self._enrolment_step_failed(identity, "the enrolment code's spend rows", exc)
         else:
-            await self._clear_stale_enrolment_code(user)
+            try:
+                await self._clear_stale_enrolment_code(user)
+            except Exception as exc:
+                # Broad on purpose, as above.
+                self._enrolment_step_failed(identity, "the outstanding enrolment code's clear", exc)
         # vault BACKLOG #2145: a first sign-in under require_mfa finishes HERE, so without this it
         # left no baseline and the account's next sign-in failed open again. Not for a NEW
         # address: see _mark_login_address_known. Last, after the audit row, so no address is known
         # for an enrolment with no row; tests/test_login_new_ip.py pins the order (BACKLOG #2964).
-        # The row is soft now, so a lost one writes no address either (BACKLOG #8156).
+        # The row write is soft now, so an unconfirmed one marks no address either (BACKLOG #8156).
         if enrolled_row:
-            await self._mark_login_address_known(identity.user_id, client, enrolment=user)
+            try:
+                await self._mark_login_address_known(identity.user_id, client, enrolment=user)
+            except Exception as exc:
+                # Broad on purpose, as above; the helper is best effort on its own.
+                self._enrolment_step_failed(identity, "the sign-in address mark", exc)
+
+    @staticmethod
+    def _enrolment_step_failed(identity: Identity, step: str, exc: Exception) -> None:
+        """Log a step after a TOTP enable that let ``exc`` escape (PR 3519 hold item 4): ERROR
+        naming the step and the error's class, never its message, which may carry a row value
+        (CLAUDE.md section 9); the traceback at DEBUG."""
+        _log.error(
+            "a TOTP enrolment by %s was enabled, but %s failed (%s); the steps after it still run",
+            scrub_log_argument(identity.username),
+            step,
+            type(exc).__name__,
+        )
+        _log.debug("the failed step after a TOTP enable", exc_info=exc)
 
     async def _audit_enroll_refused(
         self,
@@ -19538,22 +19578,39 @@ class AuthService:
     ) -> None:
         """For a ceremony whose rotated session will not be handed back because ``cause`` is
         propagating (BACKLOG #8156): ask the store to end the session, through
-        :meth:`_revoke_rotated_shielded`, then write ``auth.session_rotation_failed`` softly with
+        :meth:`_revoke_rotated_shielded`, then write ``auth.session_rotation_failed`` with
         ``reason=raised_after_rotation``, ``revokes_landed`` and ``after_rotation`` set. A
         ``ValueError`` cause is raised here as :class:`_AfterRotationFault`; for any other the
-        caller re-raises it. A cancel that lands during the revoke is re-raised after it, as
-        :meth:`_revoke_stamped_shielded` says, and then no row is written."""
+        caller re-raises it.
+
+        No ``Exception`` from the row's write reaches the caller: ``_audit_rotation_failed`` logs a
+        store refusal itself, and anything else that escapes it, a defect it re-raises included,
+        is logged here at ERROR by class and does not replace ``cause`` (PR 3519 hold item 3). The
+        row is lost at least when a cancel lands during the revoke, which is re-raised after it,
+        as :meth:`_revoke_stamped_shielded` says, or during the row's own write; a new cancel
+        then replaces ``cause``."""
         revoked = await self._revoke_rotated_shielded(rotated_hash, cause)
-        await self._audit_rotation_failed(
-            ceremony=ceremony,
-            actor=actor,
-            client=client,
-            failure={
-                "reason": "raised_after_rotation",
-                "revokes_landed": revoked,
-                "after_rotation": True,
-            },
-        )
+        try:
+            await self._audit_rotation_failed(
+                ceremony=ceremony,
+                actor=actor,
+                client=client,
+                failure={
+                    "reason": "raised_after_rotation",
+                    "revokes_landed": revoked,
+                    "after_rotation": True,
+                },
+            )
+        except Exception as exc:
+            # Broad on purpose: the propagating error or cancel is the answer, and this row only
+            # records it. The class only, as _enrolment_step_failed logs a step.
+            _log.error(
+                "the auth.session_rotation_failed row for a %s ceremony could not be written (%s);"
+                " the original error still propagates",
+                ceremony,
+                type(exc).__name__,
+            )
+            _log.debug("the failed auth.session_rotation_failed write", exc_info=exc)
         if isinstance(cause, ValueError):
             raise _AfterRotationFault("a ceremony failed after its session rotated") from cause
 
@@ -23887,8 +23944,8 @@ class AuthService:
             # username can carry a line break, since an administrator chooses it freely at create.
             _log.warning(
                 "security notice %s for %s dropped: no security-event notifier is configured, so "
-                "the account was not told out of band (the /me/security-events feed still records "
-                "it)",
+                "the account was not told out of band (the /me/security-events feed shows it only "
+                "once its audit row is written)",
                 notice_kind_log_label(event_type),
                 scrub_log_argument(username),
             )
