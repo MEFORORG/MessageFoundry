@@ -1142,6 +1142,10 @@ def posix_path_verdict(
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
     in the chain is owned by a trusted uid. The anchor must be a regular file with no group or other
     write bit. A link's own mode means nothing, and its owner counts only through the sticky rule.
+    An entry missing from a sticky folder others can write is definite too, since any of them can
+    create it; an entry missing elsewhere, or one that could not be read, is indeterminate. A path
+    that continues past a file, a trailing ``/.`` included, is indeterminate, and the file's own
+    findings are still made (vault BACKLOG #6063).
 
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
@@ -1216,6 +1220,19 @@ def posix_path_verdict(
         writable = _posix_folder_write_finding(cur, cur_st)
         if writable is not None:
             findings.append(writable)
+        elif cur_st.mode & 0o022 and isinstance(missing, FileNotFoundError):
+            # A sticky folder others can write: any of them can create the missing entry, and
+            # would own it. Named on the entry, as the link case below is; the unread finding
+            # below still follows, for a caller that keeps only that one.
+            findings.append(
+                ChainFinding(
+                    child,
+                    DIRECTORY if todo else FILE,
+                    True,
+                    "it does not exist, and the folder that would hold it lets others add "
+                    "entries, so another account could create it",
+                )
+            )
         elif (
             cur_st.mode & 0o022
             and child_st is not None
@@ -1264,18 +1281,19 @@ def posix_path_verdict(
             cur, cur_st = child, child_st
             continue
         visit(child, child_st, FILE)
-        if any(c != "." for c in todo):
+        # Independent tests, so an indeterminate finding never hides a definite one. Any name
+        # left, ``.`` included, continues past the file: the kernel opens no file through
+        # ``file/.``.
+        if todo:
             findings.append(ChainFinding(child, FILE, False, "the path continues past a file"))
-        elif not stat.S_ISREG(child_st.mode):
+        if not stat.S_ISREG(child_st.mode):
             findings.append(ChainFinding(child, FILE, True, "it is not a regular file"))
-        else:
+        elif child_st.mode & 0o022:
+            findings.append(
+                ChainFinding(child, FILE, True, "group or others can write to it", writable=True)
+            )
+        if not todo and stat.S_ISREG(child_st.mode):
             regular = child
-            if child_st.mode & 0o022:
-                findings.append(
-                    ChainFinding(
-                        child, FILE, True, "group or others can write to it", writable=True
-                    )
-                )
         break
     else:
         # The components ran out on a directory: the anchor is not a file.

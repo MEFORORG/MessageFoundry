@@ -39,6 +39,7 @@ from messagefoundry.auth.anchor_path import (
     DIRECTORY,
     FILE,
     LINK,
+    PATH,
     PosixStat,
     WinSecurity,
     WinTrust,
@@ -1057,6 +1058,94 @@ def test_posix_link_to_a_good_target_inside_a_writable_directory_refuses() -> No
     v = _posix("/tmp/ww/link.pem", table, links=links, euid=1000)
     assert v.ok is False
     assert [f.path for f in v.findings if f.insecure] == ["/tmp/ww"]
+
+
+@pytest.mark.parametrize(
+    ("anchor", "kind"),
+    [("/tmp/ca.pem", FILE), ("/tmp/gone/ca.pem", DIRECTORY), ("/tmp/ca.pem/.", DIRECTORY)],
+    ids=["anchor", "folder", "anchor-slash-dot"],
+)
+def test_posix_a_missing_entry_in_a_sticky_shared_folder_refuses(anchor: str, kind: str) -> None:
+    """Vault BACKLOG #6063 (S12-13): an entry missing from a sticky folder others can write, such
+    as ``/tmp``, can be created by any account that can write there, and that account then owns
+    what the walk would reach. That is a definite finding naming the missing entry, never the
+    shared folder. The unread entry is still reported, so a caller that keeps only that finding
+    sees it as before. Red under the indeterminate answer the walk gave for every missing entry."""
+    v = _posix(anchor, {})
+    assert v.ok is False
+    entry = anchor.removesuffix("/.") if kind == FILE else "/tmp/" + anchor.split("/")[2]
+    assert [(f.path, f.kind) for f in v.findings if f.insecure] == [(entry, kind)]
+    assert any(f.kind == PATH and not f.insecure and f.path == entry for f in v.findings)
+
+
+@pytest.mark.parametrize(
+    ("table", "error"),
+    [
+        ({}, FileNotFoundError),
+        ({"/srv": (0, stat.S_IFDIR | 0o1755)}, FileNotFoundError),
+        ({"/srv": (0, D1777)}, PermissionError),
+    ],
+    ids=["root-owned-755", "sticky-not-shared", "sticky-shared-unreadable"],
+)
+def test_posix_a_missing_entry_elsewhere_stays_indeterminate(
+    table: dict[str, tuple[int, int]], error: type[OSError]
+) -> None:
+    """The control for the test above: a missing entry in a folder others cannot write, sticky or
+    not, and an entry that could not be read for another reason, still answer indeterminate."""
+    full = {**_ETC, "/srv": (0, D755), **table}
+
+    def lstat_fn(p: str) -> PosixStat:
+        if p not in full:
+            raise error(2 if error is FileNotFoundError else 13, "not recorded", p)
+        return PosixStat(*full[p])
+
+    v = posix_path_verdict(
+        "/srv/ca.pem",
+        cwd="/",
+        euid=10001,
+        lstat_fn=lstat_fn,
+        readlink_fn=lambda p: "",
+        fstype_fn=lambda p: ("/", "ext4"),
+    )
+    assert v.ok is None
+    assert [(f.path, f.kind) for f in v.findings] == [("/srv/ca.pem", PATH)]
+
+
+@pytest.mark.parametrize(
+    ("anchor", "table", "definite"),
+    [
+        ("/srv/a.pem/x", {"/srv/a.pem": (0, F664)}, "group or others can write to it"),
+        ("/srv/a.pem/.", {"/srv/a.pem": (0, F664)}, "group or others can write to it"),
+        ("/srv/p/x", {"/srv/p": (0, stat.S_IFIFO | 0o644)}, "it is not a regular file"),
+        ("/srv/a.pem/x", {"/srv/a.pem": (2000, F644)}, "not root or the engine"),
+    ],
+    ids=["writable-file", "writable-file-slash-dot", "fifo", "foreign-owner"],
+)
+def test_posix_a_path_past_a_file_keeps_the_files_definite_findings(
+    anchor: str, table: dict[str, tuple[int, int]], definite: str
+) -> None:
+    """Vault BACKLOG #6063 (S12-14): a path that continues past a file is indeterminate, and the
+    file's own definite findings are still made, so the verdict is insecure. Red under the elif
+    chain, where the indeterminate finding hid the write bit and the file type."""
+    v = _posix(anchor, {"/srv": (0, D755), **table})
+    assert v.ok is False
+    assert any(f.insecure and definite in f.reason for f in v.findings), v.findings
+    assert any(not f.insecure and "continues past a file" in f.reason for f in v.findings)
+    assert v.regular_file is None
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    ["/etc/ssl/certs/ca-certificates.crt/.", "/etc/ssl/certs/ca-certificates.crt/./."],
+)
+def test_posix_a_slash_dot_after_a_file_does_not_pass(anchor: str) -> None:
+    """Vault BACKLOG #6063 (S12-14): the kernel does not open a file through ``file/.``, so the
+    path continues past a file and the verdict is not a pass. Red under the test that skipped
+    every trailing ``.`` and passed the path as the file."""
+    v = _posix(anchor, {})
+    assert v.ok is None
+    assert [f.reason for f in v.findings] == ["the path continues past a file"]
+    assert v.regular_file is None
 
 
 def test_posix_drvfs_reading_refuses_and_its_mount_is_named() -> None:
