@@ -238,14 +238,14 @@ shipping interpreter (Python 3.14.6 / OpenSSL 3.5.7):
 3. *"…a client offering only a non-approved FFDHE group is refused"* — the opposite is true. Measured by
    pinning a client to one group at a time via `set_ecdh_curve` and handshaking against the real
    `build_api_ssl_context`, at both `tls_min_version` 1.2 and 1.3: `ffdhe2048`, `ffdhe3072` and
-   `secp521r1` are all **accepted**. (`secp224r1` and `sect571r1` are refused.)
+   `secp521r1` are all **accepted**.
 
 A skip was concealing a false assertion, and this ADR cited it as proof. That is worse than an untested
 claim, because it reads as evidence.
 
 **What this ADR relies on is unaffected.** The forward-secrecy property comes from the **TLS 1.2+ floor**,
 which *is* enforced, and the inherited default list is itself forward-secret — the residual is *wider than
-policy*, not *weak*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
+policy*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
 against the built `CERT_REQUIRED` context) were re-confirmed and stand.
 
 **Fixed alongside this amendment:** `harden_kex_groups` now **returns the group list it actually pinned**
