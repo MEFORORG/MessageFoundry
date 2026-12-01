@@ -11,6 +11,9 @@
   **Amended 2026-10-10 (BACKLOG #2108, owner ruling 2026-10-08):** the desktop IDE still offers
   `TLS_AES_128_GCM_SHA256` at TLS 1.3, and that is now a recorded gap, as on CPython 3.14. No code
   changed. See the amendment of 2026-10-10.
+  **Amended 2026-12-01 (BACKLOG #6102):** the remote-file FTPS context honours a hand-built spec's
+  `tls_ciphers` through the same helper, so at least five seams carry the setting, not four. FTPS
+  leaves the *Out of scope* list. See the amendment of 2026-12-01.
 - **Date:** 2026-09-14
 - **Related:** [ADR 0002](0002-phase2-transport-security-and-strong-auth.md) (WP-13b MLLP-over-TLS) · [ADR 0025](0025-dicom-codec-store-connectors.md) (DICOM C-STORE connectors) · [ADR 0094](0094-granular-expiry-only-tls-relaxation.md) (the per-connection TLS opt-in this copies) · [ADR 0172](0172-the-engine-always-serves-tls-minting-a-self-signed-certificate-on-first-run.md) (the engine always serves TLS) · CLAUDE.md §9 (PHI on the wire)
 
@@ -110,7 +113,8 @@ sentence above cannot quietly become half-false.
   SYSTEM SHALL negotiate exactly the suites that string resolves to.
   → `tests/test_connection_tls_ciphers.py::test_opt_in_applies_the_operator_suite_list`
 - **AC-2** — Same for the MLLP outbound, the DICOM SCP inbound, and the DICOM SCU outbound (all four
-  seams).
+  seams). **Amended 2026-12-01 (BACKLOG #6102):** and for the remote-file FTPS context, so the test
+  runs on at least five seams, not four; see the amendment of 2026-12-01.
   → `tests/test_connection_tls_ciphers.py::test_opt_in_applies_the_operator_suite_list`
 - **AC-3** — IF `tls_ciphers` names a suite the shared policy refuses (NULL, anonymous,
   non-forward-secret, under-strength, or simply not on the approved list), THEN THE SYSTEM SHALL raise
@@ -173,7 +177,10 @@ the database hops). Several of them assert through a library's own context (`bui
 traps — `ldap3` in particular **swallows** an invalid `ciphers=` string, which `assert_ldap3_tls_suites`
 already refuses to go near. (Since the 2026-09-30 amendment below, the engine builds the LDAPS
 context itself and passes no `ciphers=` at all.) Retiring the six CBC-SHA2 suites from the inherited default: still gated on
-the peer census.
+the peer census. **Amended 2026-12-01 (BACKLOG #6102):** FTPS is no longer out of scope. The
+remote-file FTPS context builds its own `SSLContext`, as the MLLP and DICOM seams do, and since the
+amendment of 2026-12-01 it applies a hand-built spec's `tls_ciphers`. At least the other hops this
+paragraph names stay out of scope.
 
 ## To resolve on acceptance
 
@@ -489,7 +496,8 @@ reading is inferred, not measured.
 
 ## Amendment (2026-12-01): the FTPS context honours a hand-built `tls_ciphers` (BACKLOG #6102)
 
-The *Out of scope* paragraph above names FTPS. The remote-file FTPS context
+The *Out of scope* paragraph above named FTPS, and AC-2 named four seams; both now carry a note
+pointing here. The remote-file FTPS context
 (`transports/remotefile.py`, `_ftps_ssl_context`) builds its own `SSLContext`, as the MLLP and DICOM
 seams do, so the library-context traps that paragraph gives do not apply to it. A hand-built spec's
 `tls_ciphers` was read by nothing there: the context narrowed to the approved default whatever the
@@ -500,11 +508,17 @@ setting said.
 - The FTPS context calls `apply_connection_tls_ciphers`, with `harden_cipher_suites` on the next
   line, so a set value is checked by `validate_tls_ciphers` and applied, and unset narrows to the
   approved default as before. A refused string fails the build and names the connection.
-- `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too.
+- The pair runs after the client certificate chain loads and the verify flags are set, so the
+  assertion checks the context the hop will use, as `apply_connection_tls_ciphers` states. Every
+  loosening WARNING the context logs (the hostname check off, verification off, the expiry
+  relaxation) comes after the pair, so a build refused for its suites or its certificate chain logs
+  none of them.
+- `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too, so at least
+  five seams carry the setting.
 
 ### What it does not change
 
 - **`Ftp()` takes no `tls_ciphers` parameter**, so neither code-first config nor `connections.toml`
   can set it; only a hand-built `ConnectionSpec` reaches it, as with `tls_check_hostname`.
-- The other hops this paragraph names stay out of scope. A `tls_ciphers` on a plain-FTP or SFTP
-  spec is still not read.
+- At least the other hops the *Out of scope* paragraph names stay out of scope. A `tls_ciphers` on
+  a plain-FTP or SFTP spec is still not read.
