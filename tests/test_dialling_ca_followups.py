@@ -784,37 +784,37 @@ def _store_stopped_runner(store: MessageStore, tmp_path: Path, **kw: Any) -> Reg
     return _runner(store, reg, lane_anchor_check=check, **kw)
 
 
-async def test_only_the_operator_door_holds_a_lane_the_store_stopped(
+async def test_every_door_holds_a_lane_the_store_stopped(
     store: MessageStore, tmp_path: Path, judged: None
 ) -> None:
-    """Vault BACKLOG #3746: the hold is not durable. Held by the operator's door, the lane reads
-    not running, and a start from any other door resumes it with no connector, as main does. That
-    is the open gap the docs state, pinned so a change to it is a decision. Red under: the hold
-    applied by default."""
+    """Vault BACKLOG #5147, which closes the gap #3746 left: every start or restart holds the
+    lane, and only the operator's door raises the line. Red under: the hold applied only with the
+    raise."""
     runner = _store_stopped_runner(store, tmp_path, connection={"auto_start": False})
     await runner.start()
     try:
         with pytest.raises(TrustAnchorError, match="could not be checked") as held:
-            await runner.start_outbound("OUT", hold_on_store_fault=True)
+            await runner.start_outbound("OUT", raise_store_fault=True)
         assert isinstance(held.value.__cause__, AnchorStoreUnavailable)
         assert not runner.outbound_running("OUT")
-        assert "OUT" in runner._outbound_paused  # which suppresses its buildup and stall pages
+        assert runner._holds_store_faulted_lane("OUT")
         await runner.start_outbound("OUT")
-        assert runner.outbound_running("OUT") and "OUT" not in runner._destinations
+        assert not runner.outbound_running("OUT") and "OUT" not in runner._destinations
         with pytest.raises(TrustAnchorError, match="could not be checked"):
-            await runner.restart_outbound("OUT", hold_on_store_fault=True)
+            await runner.restart_outbound("OUT", raise_store_fault=True)
         assert not runner.outbound_running("OUT")
         await runner.restart_outbound("OUT")
-        assert runner.outbound_running("OUT")
+        assert not runner.outbound_running("OUT")
+        assert runner._holds_store_faulted_lane("OUT")
     finally:
         await runner.stop()
 
 
-async def test_a_scheduler_tick_resumes_a_lane_the_store_stopped_as_main_does(
+async def test_a_scheduler_tick_holds_a_lane_the_store_stopped(
     store: MessageStore, tmp_path: Path, judged: None
 ) -> None:
-    """Vault BACKLOG #3746: a window open has nobody to answer, so it keeps its old behaviour. Red
-    under: the start holding the lane for every caller."""
+    """Vault BACKLOG #5147: a window open has nobody to answer, so it holds the lane without a
+    raise. Red under: the window open resuming it with no connector."""
     schedule = _day_schedule()
     runner = _store_stopped_runner(
         store,
@@ -827,32 +827,37 @@ async def test_a_scheduler_tick_resumes_a_lane_the_store_stopped_as_main_does(
         await runner.stop_outbound("OUT")
         assert not runner.outbound_running("OUT")
         await runner._reconcile_schedule("OUT", "outbound", schedule)
-        assert runner.outbound_running("OUT") and "OUT" not in runner._destinations
+        assert not runner.outbound_running("OUT") and "OUT" not in runner._destinations
+        assert runner._holds_store_faulted_lane("OUT")
+        assert "OUT" not in runner._schedule_parked
     finally:
         await runner.stop()
 
 
-async def test_a_calendar_resume_of_a_lane_the_store_stopped_is_as_main_does(
+async def test_a_calendar_resume_of_a_lane_the_store_stopped_holds_it(
     store: MessageStore, tmp_path: Path, judged: None
 ) -> None:
-    """The reload's resume of a lane whose schedule went has nobody to answer either. Red under:
-    the start holding the lane for every caller."""
+    """Vault BACKLOG #5147: the reload's resume of a lane whose schedule went has nobody to
+    answer either, so it holds the lane without a raise. Red under: that resume resuming it with
+    no connector."""
     runner = _store_stopped_runner(store, tmp_path)
     await runner.start()
     try:
         await runner.stop_outbound("OUT")
         runner._schedule_parked.add("OUT")
         await runner._resume_unscheduled_outbound("OUT")
-        assert runner.outbound_running("OUT")
+        assert not runner.outbound_running("OUT")
+        assert runner._holds_store_faulted_lane("OUT")
     finally:
         await runner.stop()
 
 
-async def test_a_rule_fired_restart_resumes_a_lane_the_store_stopped_as_main_does(
+async def test_a_rule_fired_restart_holds_a_lane_the_store_stopped(
     store: MessageStore, tmp_path: Path, judged: None
 ) -> None:
-    """An alert rule's restart keeps its old behaviour. Red under: the start holding the lane for
-    every caller, which left it stopped as an operator pause that nothing automatic lifts."""
+    """Vault BACKLOG #5147: the ``connection_stopped`` rule's restart holds the lane as the
+    engine's park, which pages and which a reload or a later start lifts. Red under: the rule's
+    restart resuming it with no connector."""
     ca = _ca(tmp_path)
     faulty: Any = _FaultyAuditStore("list_audit")
     engine = Engine(
@@ -866,7 +871,8 @@ async def test_a_rule_fired_restart_resumes_a_lane_the_store_stopped_as_main_doe
         rr = engine.registry_runner
         assert rr is not None
         await _alert_control_action(engine, "restart_outbound", "OUT", default_target=False)
-        assert rr.outbound_running("OUT")
+        assert not rr.outbound_running("OUT")
+        assert rr._holds_store_faulted_lane("OUT")
     finally:
         await engine.stop()
 
@@ -874,9 +880,10 @@ async def test_a_rule_fired_restart_resumes_a_lane_the_store_stopped_as_main_doe
 async def test_a_refused_row_records_the_lane_s_true_running_state(
     store: MessageStore, tmp_path: Path, judged: None
 ) -> None:
-    """Vault BACKLOG #3746: a lane that failed at boot on the store fault was never paused, so the
-    503 leaves it running, and its row must say so. It keeps claiming with no connector, which is
-    the open gap the docs state. Red under: the row hard-coding ``running`` false."""
+    """Vault BACKLOG #3746: the refused row records the lane's true running state. A lane that
+    failed at boot on the store fault was never paused, and the operator's start now holds it
+    (vault BACKLOG #5147), so the row reads not running. Red under: the row reading the state
+    from before the start."""
     ca = _ca(tmp_path)
     faulty: Any = _FaultyAuditStore("list_audit")
     engine = Engine(
@@ -891,9 +898,9 @@ async def test_a_refused_row_records_the_lane_s_true_running_state(
         assert rr is not None and rr.outbound_running("OUT")
         r = await _control(engine, "start", "OUT")
         assert r.status_code == 503, r.text
-        assert rr.outbound_running("OUT")
+        assert not rr.outbound_running("OUT")
         rows = await _rows(store, "connection_control")
-        assert [(row["running"], row["refused"]) for row in rows] == [(True, True)]
+        assert [(row["running"], row["refused"]) for row in rows] == [(False, True)]
     finally:
         await engine.stop()
 

@@ -3115,15 +3115,17 @@ failure. On an outbound it holds for a failure raised as a `TrustAnchorError`, a
 store-stopped CA check is; any other outbound start failure records its line and alerts each time. A
 refused-CA lane whose line a store fault replaced is no longer kept failed across a reload, so the
 next reload reads its CA again. An outbound checks its CA at a start only when it has no connector.
-An operator start of such a lane that was paused would leave it paused with its rows pending,
-because a resumed lane with no connector charges each row it claims an attempt, and a finite
-`max_attempts` would dead-letter it with nothing known against the CA.
 
-**That hold covers the operator control route only, and it ends at the lane's next start**, which
-at least an operator, a schedule or a rule can make. While a lane is held it sits in the paused
-set, which suppresses its buildup and stall pages. A lane that was not paused, such as one that failed at boot
-on the same fault, is not held: it would keep claiming with no connector, unless a restart paused
-it.
+**Every door holds an outbound the store fault left with no connector (vault BACKLOG #5147).** A
+start or restart from any caller, an operator, a schedule, an alert rule or a calendar resume,
+leaves such a lane parked with its rows pending, because a resumed lane with no connector would
+charge each row it claims an attempt, and a finite `max_attempts` would dead-letter it with
+nothing known against the CA. Only the operator route answers it, with the 503 above. A lane that
+failed at boot on the fault is held at its first claim, and that row goes back uncharged. The park
+is the engine's: the calendar leaves it alone, and it ends when a build succeeds, at least on a
+reload, an operator start or a rule's restart. While it holds, the lane's buildup and stall
+checks still page (vault BACKLOG #5148). An operator stop makes the pause the operator's, and
+then they are silent as on any paused lane.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row
 the route writes to `audit_log.detail` would carry that line and the same `reason`. The

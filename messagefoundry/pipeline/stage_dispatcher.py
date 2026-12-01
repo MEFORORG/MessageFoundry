@@ -326,6 +326,28 @@ class _Stranded:
 _RECORDED_ENDS = frozenset({HoldResult.ABANDONED, HoldResult.EXHAUSTED})
 
 
+class StrandedVerdict(Enum):
+    """What a stranded-row record may do now: see :func:`stranded_verdict`."""
+
+    WRITE = auto()  # send its re-pend
+    WAIT = auto()  # send nothing and keep it
+    DROP = auto()  # drop it unwritten
+
+
+def stranded_verdict(fence: RependFence, *, owned: bool) -> StrandedVerdict:
+    """The fence rule for a stranded-row record, shared by the pooled :class:`_Stranded` and the
+    runner's per-lane record (BACKLOG #5744, vault BACKLOG #4770). Its writes are sent only while
+    this node leads under ``fence``; it is kept unwritten while this node does not lead; and it is
+    dropped unwritten once this node leads under another lease, or once this engine no longer
+    owns the lane (``owned``), because another node or engine shard may hold the rows. Raises
+    what a lease read raises, which a caller treats as WAIT."""
+    if not owned:
+        return StrandedVerdict.DROP
+    if not fence.is_leader():
+        return StrandedVerdict.WAIT
+    return StrandedVerdict.DROP if fence.superseded() else StrandedVerdict.WRITE
+
+
 @dataclass
 class _LaneState:
     phase: _LanePhase = _LanePhase.IDLE
@@ -1784,8 +1806,7 @@ class StageDispatcher:
         disowned = False
         try:
             disowned = lane not in self._lane_provider()
-            leading = not disowned and fence.is_leader()
-            moved = leading and fence.superseded()
+            verdict = stranded_verdict(fence, owned=not disowned)
         except Exception:  # noqa: BLE001 — a lease read fault must not wedge the held lane
             st0 = self._states.get(lane)
             # Once per record, then quiet: the park below backs off, and its next pass reads again.
@@ -1797,10 +1818,10 @@ class StageDispatcher:
                 lane,
                 exc_info=True,
             )
-            leading = moved = False
-        if disowned or moved:
+            verdict = StrandedVerdict.WAIT
+        if verdict is StrandedVerdict.DROP:
             ended = HoldResult.SUPERSEDED
-        elif leading:
+        elif verdict is StrandedVerdict.WRITE:
             if left.head is not None:
                 head_id, dated = left.head
                 ended = await self._land_while_holding(
