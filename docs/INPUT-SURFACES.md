@@ -538,8 +538,8 @@ help. Each rule is in the script's `param()` block or its body.
 | | `-ServiceName`, `-EngineServiceName` | The `-ServiceName` rule above |
 | `uninstall-net-helper.ps1` | `-ServiceName` | The `-ServiceName` rule above |
 | `measure-store-access.ps1` | `-Order` | Required. One of `ProvisionFirst`, `StartFirst`, `StartFirstEndToEnd` |
-| | `-DataDir` | Required. Refused when it is a volume root, when it already exists, and when a folder beside it named after it with `-settings` or `-secrets` already exists. The run creates `-DataDir` and those folders and never deletes them, so a second run with the same `-DataDir` is refused until they are removed by hand. The config folder the run writes under the temp directory, `w0-store-access-config-<Order>`, is refused the same way |
-| | `-ServiceName` | The `-ServiceName` rule above. Refused when a service of that name is registered, is marked for deletion and not yet removed, or has a registry key whose values cannot be read, at the start of the run and again just before the install |
+| | `-DataDir` | Required. Refused at least when it is a volume root, when it already exists (read at the start and again by creating it just before the install), and when a folder beside it named after it with `-settings` or `-secrets` already exists. The run creates `-DataDir` and those folders and never deletes them, so a second run with the same `-DataDir` is refused until they are removed by hand. The config folder the run writes under the temp directory, `w0-store-access-config-<Order>`, is refused the same way |
+| | `-ServiceName` | The `-ServiceName` rule above. Refused at least when a service of that name is registered, is marked for deletion and not yet removed, or has a registry key whose values cannot be read, at the start of the run and again just before the install |
 | `import-db-ca.ps1` | `-CaPath` | Required. A certificate file. The shapes it reads and what it refuses are stated once, in the help block at the top of the script, which `Get-Help` does not print, as the paragraph above says |
 
 `install-service.ps1` also relates parameters to each other. `-EngineWheel` refuses `-AppExe` and

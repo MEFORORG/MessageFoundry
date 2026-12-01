@@ -404,6 +404,40 @@ def test_the_install_reads_the_registration_again_first() -> None:
     before = text[max(0, at - 900) : at]
     assert "$late = Get-RegistrationState" in before
     assert 'if ($late -ne "absent")' in before and "throw" in before
+    # -DataDir is created as this run's own after that re-read and before the installer, which
+    # would otherwise adopt one that appeared since the preflight (create it with -Force).
+    claim = text.index("New-OwnDirectory $DataDir")
+    install = text.index('& (Join-Path $PSScriptRoot "install-service.ps1")')
+    assert text.index("$late = Get-RegistrationState") < claim < at < install
+
+
+@pytest.mark.parametrize("host", ["pwsh"])
+def test_a_preflight_refusal_is_reported_like_every_other_red(host: str, tmp_path: Path) -> None:
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({_psq(str(_SCRIPT))}, [ref]$null, [ref]$null)
+$if = @($ast.EndBlock.Statements | Where-Object {{
+    $_ -is [System.Management.Automation.Language.IfStatementAst] -and
+    $_.Clauses[0].Item1.Extent.Text -eq '$preflight' }})
+$script:failures = New-Object System.Collections.ArrayList
+$script:hosted = New-Object System.Collections.ArrayList
+$Failures = $script:failures
+$Order = 'ProvisionFirst'
+$preflight = 'a stand-in refusal'
+function Add-Failure([string]$Message) {{ [void]$script:failures.Add($Message) }}
+function Write-Host([string]$Object) {{ [void]$script:hosted.Add($Object) }}
+$thrown = ''
+if ($if.Count -eq 1) {{
+  try {{ . ([scriptblock]::Create($if[0].Extent.Text)) }} catch {{ $thrown = $_.Exception.Message }}
+}}
+[ordered]@{{ ifs = $if.Count; failures = @($script:failures); hosted = @($script:hosted); thrown = $thrown }} | ConvertTo-Json -Compress
+"""
+    res = _run(host, tmp_path, script)
+    assert res["ifs"] == 1, res
+    failures = [str(f) for f in res["failures"] or []]
+    assert len(failures) == 1 and "a stand-in refusal" in failures[0], res
+    assert any(str(h).startswith("RED: ") for h in res["hosted"] or []), res
+    assert res["thrown"].startswith("RED [ProvisionFirst]: "), res
 
 
 @pytest.mark.parametrize("host", _HOSTS)

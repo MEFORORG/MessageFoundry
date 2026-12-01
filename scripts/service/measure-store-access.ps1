@@ -747,7 +747,8 @@ function Remove-RunRegistration {
     if ($left -ne "absent") {
         $when = if ($uninstallError) { "after the uninstall failed ($uninstallError)" }
                 else { "$Seconds s after the uninstall" }
-        Add-Failure ("the service '$ServiceName' this run installed is still " +
+        Add-Failure ("a service named '$ServiceName', which the cleanup uninstalled because this " +
+            "run reached its install, is still " +
             "$(Format-RegistrationState $left) $when, so the next run on this host would be " +
             "refused on it. Remove it by hand, or restart the host if it is only marked for deletion.")
     }
@@ -991,7 +992,12 @@ $Probe = Join-Path $Work "probe.py"
 # install-service.ps1's default for a run that names none, as this one does.
 $preflight = Get-PreflightRefusal -Path $DataDir -Registration (Get-RegistrationState) `
     -Folders @($SettingsDir, "$($DataDir.TrimEnd('\'))-secrets", $ConfigDir)
-if ($preflight) { throw "measure-store-access.ps1 refused to run and changed nothing: $preflight" }
+if ($preflight) {
+    # Reported the way every other red is: an ::error annotation, a RED line, then the throw.
+    Add-Failure "measure-store-access.ps1 refused to run and changed nothing: $preflight"
+    Write-Host "RED: $($Failures[0])"
+    throw "RED [$Order]: 1 failure(s); the first: $($Failures[0])"
+}
 # Set just before install-service.ps1 runs. The cleanup uninstalls nothing while it is false.
 $InstallAttempted = $false
 
@@ -1236,6 +1242,10 @@ try {
             "absent when this run started, so this run did not register it and will not install " +
             "over it. Find what registered it, and run again once it is gone.")
     }
+    # The installer creates -DataDir with -Force and re-owns it, so it would adopt one that appeared
+    # since the preflight. Creating it here, without -Force, makes the create the claim: one that
+    # appeared in between is refused, not adopted (BACKLOG #7216). Nothing before this writes it.
+    New-OwnDirectory $DataDir
     $InstallAttempted = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
         -NssmDir $NssmDir -Config $ConfigDir -ServiceConfig $ServiceConfig -ProjectRoot $RepoRoot `
