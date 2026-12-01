@@ -1360,6 +1360,54 @@ _PRIVATE_KEY_BLOCK = re.compile(
 #: certificate holds too.
 _KEY_BLOCK_HINT = ("private key-----",)
 
+# BACKLOG #6131. A SELF-IDENTIFYING TOKEN WITH NO LABEL IN FRONT OF IT: a JWT of three or more
+# segments, a HashiCorp Vault service, batch or recovery token, a GitHub personal, OAuth, user,
+# server or refresh token or fine-grained personal token, a GitLab personal token and a Slack token.
+# Every other pattern here finds a credential by its label, and the admission gate held no word such
+# a token carries, so a library error echoing one bare, ``upstream rejected eyJ...`` or a Vault
+# client's ``permission denied for hvs....``, would print it on every surface. Each shape is a
+# well-known prefix and a minimum length, so ordinary prose, a dotted identifier, a version string
+# and a path holding one of the prefixes are left alone; the tests in
+# ``tests/test_secretscrub_bare_token.py`` hold that. The whole token is replaced, so its kind is
+# lost; group 1 is empty so :func:`_union`'s trace reads the replacement.
+#
+# A JWT is ``eyJ`` (base64url of ``{"``), at least eight more header characters, a payload, and any
+# number of further dot-separated segments, so a five-segment JWE is taken whole and an unsigned
+# JWT's empty signature is too. Legacy Vault tokens (``s.`` and 24 characters) are left out: ``s.``
+# is ordinary text, so it would discriminate nothing.
+#
+# THE START ANCHOR IS WHAT KEEPS THE SCAN LINEAR. A token's characters include "-" and "_", which
+# leave ``\b`` firing or not inside one, so a start allowed anywhere would let a long hyphenated
+# run of ``eyJ`` heads with no "." offer one start per head, each walking to the end of the run:
+# quadratic, on text an attacker can influence. :data:`_BARE_RUN_ANCHOR` forbids a start right
+# after a letter, a digit, "-" or "_", so a start opens only at the head of such a run, and every
+# repetition after the literal prefix is possessive over a class that excludes the next delimiter.
+# A start may follow a ".", which no token class but the JWT's segments holds, and a JWT start there
+# walks at most its own header and payload before it fails. ``tests/test_secretscrub_bare_token.py``
+# times it against the pattern without the anchor. THE COST OF THE ANCHOR IS COVERAGE: a token
+# glued on by "-" or "_", as in ``x-eyJ...`` or ``jwt_eyJ...``, is not read here; one under a label
+# is read by that label's pattern.
+_BARE_RUN_ANCHOR = r"(?<![A-Za-z0-9_\-])"
+_BARE_TOKEN = re.compile(
+    r"()"
+    + _BARE_RUN_ANCHOR
+    + r"(?:eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]++(?:\.[A-Za-z0-9_\-]*+)++"
+    r"|hv[sbr]\.[A-Za-z0-9_\-]{24,}+"
+    r"|gh[pousr]_[A-Za-z0-9]{36,}+"
+    r"|github_pat_[A-Za-z0-9_]{50,}+"
+    r"|glpat-[A-Za-z0-9_\-]{20,}+"
+    r"|xox[abposr]-[A-Za-z0-9\-]{10,}+)"
+    # A run of the base64 alphabet glued on after the token is taken too. The support bundle's
+    # long-base64 sweep read ``hvs.<token>/vq4`` as one run and hid it whole; with the token alone
+    # replaced, the short tail was left to it and printed (measured on this change's differential).
+    r"(?:[+/=]++[A-Za-z0-9_\-]*+)*+"
+)
+#: What a line must hold for :data:`_BARE_TOKEN` to match, folded for the admission gate.
+_BARE_TOKEN_HINT = (
+    *("eyj", "hvs.", "hvb.", "hvr.", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
+    *("github_pat_", "glpat-", "xox"),
+)
+
 # A bearer/authorization token or an opaque session token in a header-ish or "token=" shape.
 #
 # The ``(?:bearer|basic|digest)\s+`` group is load-bearing, not decoration: without it the value class
@@ -2639,6 +2687,7 @@ _ANY_HINT = tuple(
                 *_ENV_HINT,
                 *_DSN_HINT,
                 *_KEY_BLOCK_HINT,
+                *_BARE_TOKEN_HINT,
             }
             if not any(
                 other != word and other in word
@@ -2650,6 +2699,7 @@ _ANY_HINT = tuple(
                     *_ENV_HINT,
                     *_DSN_HINT,
                     *_KEY_BLOCK_HINT,
+                    *_BARE_TOKEN_HINT,
                 }
             )
         }
@@ -3145,6 +3195,10 @@ def _run(
     if ";" in text and (_admits(folded, _CREDENTIAL_HINT) or _admits(folded, _MEMBER_EXTRA_HINT)):
         text = apply(_CONNECTION_STRING_MEMBER, _mask_member, text, 2)
         text = apply(_CONNECTION_STRING_FIRST_MEMBER, _mask_member, text, 2)
+    # After every label pass, so it reads only what they left, and changes no text they read
+    # (BACKLOG #6131; see the pattern).
+    if _admits(folded, _BARE_TOKEN_HINT):
+        text = apply(_BARE_TOKEN, lambda m: placeholder, text, None)
     return text
 
 

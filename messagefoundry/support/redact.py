@@ -53,6 +53,7 @@ import re
 from collections.abc import Callable
 
 from messagefoundry.redaction import redact as _redact_phi
+from messagefoundry.secretscrub import _BARE_TOKEN as _SHARED_BARE_TOKEN
 from messagefoundry.secretscrub import (
     _BEARER_TAILS,
     _BYTES_PROBE,
@@ -600,6 +601,9 @@ _WIDE_DSN_PASSWORD = _SHARED_DSN_PASSWORD
 #: A PRIVATE KEY block, its body masked (BACKLOG #5550): secretscrub's object, assigned under the
 #: same name so a test disables it in both layers by that name.
 _PRIVATE_KEY_BLOCK = _SHARED_PRIVATE_KEY_BLOCK
+#: A bare self-identifying token (BACKLOG #6131): secretscrub's object, assigned under the same name
+#: for the same reason.
+_BARE_TOKEN = _SHARED_BARE_TOKEN
 
 # The tails each copy pattern holds, registered where secretscrub's ``_without_tails`` checks them,
 # so a strip of this copy that changes nothing raises rather than leaving the comparison in
@@ -751,7 +755,10 @@ def redact_log_line(line: str) -> str:
         # whether or not a pass above hid its value; the comment on _DSN_PASSWORD says which.
         if "@" in body and "://" in body:
             body = _WIDE_DSN_PASSWORD.sub(_keep_dsn_user, body)
-        return body
+        # A bare self-identifying token (BACKLOG #6131): secretscrub's pattern, which the second
+        # layer already ran over each piece, run once more over the joined line, last, so it reads
+        # only what every pass above left and changes no text they read.
+        return _BARE_TOKEN.sub(REDACTION_PLACEHOLDER, body)
 
     body = layers(original, _same, scrub_credentials)
     # THE MASKED TAILS' CONTROL (BACKLOG #5546 to #5550), stated on ``_NO_LABEL_BEFORE`` in

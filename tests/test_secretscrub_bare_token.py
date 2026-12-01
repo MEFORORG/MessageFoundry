@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #6131: a self-identifying token with no label in front of it, a three-segment JWT, a
+HashiCorp Vault token or a GitHub, GitLab or Slack token, is hidden by the credential scrub.
+
+Every pattern in :mod:`messagefoundry.secretscrub` found a credential by its label, and the admission
+gate held no word such a token carries, so a library error echoing one bare would print it on every
+surface. Each value here is synthetic and built from parts at import time, so no token-shaped literal
+sits in this file."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Callable
+
+import pytest
+
+from messagefoundry import secretscrub as scrub_mod
+from messagefoundry.logging_setup import _install_phi_filters
+from messagefoundry.secretscrub import CREDENTIAL_PLACEHOLDER, scrub_credentials
+from messagefoundry.support.redact import redact_log_line
+from tests._growth import _growth_between
+
+_B62 = "".join(("Zq7", "Kv9", "Wm3", "Tx5", "Pn2", "Rb8", "Hd4", "Gf6", "Lc1", "Js0", "Yu5", "Ae3"))
+_JWT = ".".join(
+    (
+        "eyJ" + "hbGciOiJIUzI1NiJ9",
+        "eyJ" + "zdWIiOiJ6cTd0azQyIn0",
+        "sig" + _B62[:24] + "_-x",
+    )
+)
+_TOKENS = {
+    "jwt": _JWT,
+    "jwt-unsigned": _JWT.rsplit(".", 1)[0] + ".",
+    "jwe-five-segments": _JWT + ".ct" + _B62[:12] + ".tag" + _B62[:8],
+    "vault-service": "hv" + "s." + _B62 + "_-" + _B62[:10],
+    "vault-batch": "hv" + "b." + _B62,
+    "github-classic": "gh" + "p_" + _B62[:36],
+    "github-oauth": "gh" + "o_" + _B62[:36],
+    "github-fine-grained": "github" + "_pat_" + _B62[:22] + "_" + _B62[:30] + _B62[:29],
+    "gitlab": "gl" + "pat-" + _B62[:20],
+    "slack": "xo" + "xb-" + "1234-" + _B62[:24],
+}
+#: Where a bare token arrives in log text: alone, in prose, after a colon, quoted, in a URL path.
+_CONTEXTS = ("{t}", "upstream rejected {t} at login", "detail:{t}", "'{t}'", "GET /cb/{t}?x=1")
+
+
+def _through_the_chain(text: str) -> str:
+    handler = logging.NullHandler()
+    _install_phi_filters(handler)
+    record = logging.LogRecord("t", logging.ERROR, __file__, 1, "%s", (text,), None)
+    assert handler.filter(record)
+    return record.getMessage()
+
+
+_SURFACES: tuple[tuple[str, Callable[[str], str]], ...] = (
+    ("scrub_credentials", scrub_credentials),
+    ("write-time chain", _through_the_chain),
+    ("support bundle", redact_log_line),
+)
+
+
+def _secret_part(name: str, token: str) -> str:
+    """The part of ``token`` that must not print: all of it but its well-known prefix."""
+    return token[3:] if name.startswith("jwt") or name.startswith("jwe") else token[5:]
+
+
+@pytest.mark.parametrize("name", sorted(_TOKENS))
+@pytest.mark.parametrize("context", _CONTEXTS)
+def test_a_bare_self_identifying_token_is_hidden_on_every_surface(context: str, name: str) -> None:
+    """Failed before this change on at least ``scrub_credentials`` and the chain for every token,
+    and in the bundle for the GitHub tokens, whose ``_`` keeps the long-base64 sweep from reading
+    them."""
+    token = _TOKENS[name]
+    line = context.format(t=token)
+    secret = _secret_part(name, token)
+    printed = [surface for surface, apply in _SURFACES if secret[:12] in apply(line)]
+    assert not printed, (line, printed)
+
+
+def test_the_text_around_a_bare_token_survives() -> None:
+    out = scrub_credentials(f"upstream rejected {_JWT} at login")
+    assert out == f"upstream rejected {CREDENTIAL_PLACEHOLDER} at login", out
+
+
+#: Text that looks a little like a token and is not one, which must pass untouched: prose, a dotted
+#: identifier and a path holding one of the prefixes, a version string, a short prefixed word, a
+#: base64 file name with one dot, and a prefix glued inside a longer word.
+_NOT_TOKENS = (
+    "the eyJ prefix marks a JWT header",
+    "loaded com.example.eyJunk.Widget from the jar",
+    "/data/eyJhbGciOiJIUzI1NiJ9.json",
+    "engine 1.2.3 started on eyJ-host",
+    "hvs.short is not a vault token",
+    "the hvs.toggle setting is on",
+    "ghp_short and gho_ are prefixes only",
+    "xoxb- is a Slack bot prefix",
+    "a glpat- token goes in the header",
+    "mygithub_pat_settings and theghp_" + _B62[:36] + " stay",
+    "run abc" + _B62[:36] + " finished",
+)
+
+
+@pytest.mark.parametrize("line", _NOT_TOKENS)
+def test_text_that_only_looks_like_a_token_is_left_alone(line: str) -> None:
+    assert scrub_credentials(line) == line
+
+
+#: The span and growth bound the module's other growth arms use: 8x the length, linear near 8.
+_SPAN = (2048, 16384)
+_MAX_GROWTH = 24.0
+
+
+def _runs(unit: str) -> Callable[[int], str]:
+    return lambda n: (unit * (n // len(unit) + 1))[:n]
+
+
+def test_the_bare_token_pattern_grows_linearly_in_line_length() -> None:
+    """The pattern runs on text an attacker can influence. Each shape is built so that a start
+    without the anchor would walk to the end of the run and fail: a hyphenated run of JWT headers
+    with no dot, a run of short dotted ``eyJ`` segments, a Vault prefix run, and a GitHub run too
+    short at every start. THE POSITIVE CONTROL is the same pattern with its leading anchor removed,
+    on the hyphenated run, which must grow quadratically, or this box cannot tell the two apart."""
+    shipped = scrub_mod._BARE_TOKEN
+    for shape, build in (
+        ("hyphenated headers", _runs("eyJabcdefgh-")),
+        ("dotted segments", _runs("eyJabcdefgh.x.")),
+        ("vault prefixes", _runs("hvs.ab")),
+        ("github prefixes", _runs("ghp_ab")),
+        ("glued base64 tail", lambda n: "hvs." + "A" * 24 + _runs("/ab+cd=")(n)),
+    ):
+        growth = _growth_between(
+            lambda text: shipped.sub("x", text), build(_SPAN[0]), build(_SPAN[1]), rounds=5
+        )
+        assert growth < _MAX_GROWTH, f"{shape} grew {growth:.1f}x for 8x the length"
+        whole = _growth_between(scrub_credentials, build(_SPAN[0]), build(_SPAN[1]), rounds=5)
+        assert whole < _MAX_GROWTH, f"scrub_credentials on {shape} grew {whole:.1f}x"
+    anchor = scrub_mod._BARE_RUN_ANCHOR
+    assert anchor in shipped.pattern
+    control = re.compile(shipped.pattern.replace(anchor, ""), shipped.flags)
+    control_growth = _growth_between(
+        lambda text: control.sub("x", text),
+        _runs("eyJabcdefgh-")(512),
+        _runs("eyJabcdefgh-")(4096),
+        rounds=5,
+    )
+    assert control_growth > _MAX_GROWTH, (
+        f"the unanchored control grew only {control_growth:.1f}x, so this box cannot tell"
+    )

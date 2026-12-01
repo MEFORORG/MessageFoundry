@@ -304,6 +304,10 @@ QUOTED_FAMILIES: tuple[Family, ...] = tuple(
 
 #: Every secret family the redactor applies a pattern for. Tokens carry a hyphen AND an underscore on
 #: purpose: that breaks the long-base64 run so no family can be redacted by the backstop by accident.
+#: A synthetic JWT payload segment for the bare-token family, joined from parts so no token-shaped
+#: literal sits in this file.
+_BARE_JWT_PAYLOAD = "-".join(("eyJz", "dW_IiOi", "J6c_Td0"))
+
 FAMILIES: tuple[Family, ...] = (
     # --- families that already worked at 4633a295, kept as live positive controls ------------------
     Family(
@@ -385,6 +389,14 @@ FAMILIES: tuple[Family, ...] = (
         line="provider bind secret=sc-V4ult_Val-44",
         secret="sc-V4ult_Val-44",
         patterns=("_CREDENTIAL_KV",),
+    ),
+    Family(
+        # BACKLOG #6131: a JWT with no label in front of it. Its segments carry "-" and "_" so the
+        # long-base64 sweep cannot reach the payload the family names.
+        name="bare_self_identifying_token",
+        line=f"upstream rejected eyJhb-Gc_iOiJ.{_BARE_JWT_PAYLOAD}.sG-n4_tUr-e9 at login",
+        secret=_BARE_JWT_PAYLOAD,
+        patterns=("_BARE_TOKEN",),
     ),
     Family(
         name="dsn_inline_password",
@@ -2538,6 +2550,9 @@ def _gated_keywords() -> tuple[str, ...]:
     # The key-block gate (BACKLOG #5550) keys on a marker, not a label with a value after it, so
     # its fold lines are built by ``test_the_key_block_gate_admits_a_marker_spelled_with_a_fold``.
     gates.discard("_KEY_BLOCK_HINT")
+    # The bare-token gate (BACKLOG #6131) keys on a token's own case-sensitive prefix, such as
+    # ``eyJ`` or ``ghp_``, not a label with a value after it, so a fold spelling of it is no token.
+    gates.discard("_BARE_TOKEN_HINT")
     return tuple(sorted({word for name in gates for word in getattr(scrub_mod, name)}))
 
 
