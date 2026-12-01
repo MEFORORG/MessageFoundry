@@ -210,6 +210,9 @@ RUNBOOK_SHEET = "Batch queue"
 RUNBOOK_ROWS_SHEET = "Rows"
 #: A retired batch number holding no row; it is no batch to report.
 RUNBOOK_EMPTY = "EMPTY"
+#: A State that starts with the whole word EMPTY, in any case, so "EMPTY (moved to 12)" is retired
+#: and "EMPTYING" is not. The runbook hooks name no EMPTY state, so this is the tile's own rule.
+_EMPTY_STATE = re.compile(rf"{RUNBOOK_EMPTY}\b", re.IGNORECASE)
 
 
 class CollectError(Exception):
@@ -1439,8 +1442,8 @@ def _header(rows: Sequence[Sequence[str]], sheet: str, need: Sequence[str]) -> d
     # Refused, as scripts/hooks/runbook_take_prompt.py refuses it, rather than read the first of
     # two. The two readers still differ elsewhere, at least here: this one skips an empty first
     # sheet row, reads a cell such as 7.5 as unreadable where the hook truncates it, and reads a
-    # batch the queue holds twice by its last State that is not EMPTY, where the hook reads its
-    # last line.
+    # batch the queue holds twice by its last live State, else EMPTY, else blank, where the hook
+    # reads its last line.
     doubled = [h for h in need if header.count(h) > 1]
     if doubled:
         raise CollectError(f"the {sheet!r} tab has more than one column headed {doubled}")
@@ -1479,35 +1482,46 @@ def _batch_key(text: str) -> str:
 class Runbook:
     """The two runbook tabs, reduced to what batch progress reads."""
 
-    #: Batch number -> its State, upper-cased; EMPTY batches included, so their rows are known.
+    #: Batch number -> its State, upper-cased, "(blank)" when empty; EMPTY batches (``_is_empty``)
+    #: included, so their rows are known.
     states: dict[str, str]
     #: Batch number -> the ledger row numbers the Rows tab lists under it.
     members: dict[str, set[int]]
     #: Rows tab lines with no Batch, or a Row that is no whole number, outside EMPTY batches. A
     #: Batch that is no number is kept under its text, and is then reported as off the queue.
     unreadable: list[str]
-    #: Batch numbers the queue tab holds more than once. The last State that is not EMPTY is
-    #: read; the batch is EMPTY only when every one of its lines is.
+    #: Batch numbers the queue tab holds more than once, read as ``_repeated_state`` says.
     repeated: list[str]
+    #: The repeated batches whose lines carry different States, so the warning names the one read.
+    mixed: set[str] = field(default_factory=set)
+
+
+def _is_empty(state: str) -> bool:
+    """Whether a State retires its batch: it starts with the whole word EMPTY, in any case."""
+    return _EMPTY_STATE.match(state.strip()) is not None
+
+
+def _repeated_state(lines: Sequence[str]) -> str:
+    """One State for a batch's queue lines: the last live one; with none, the last EMPTY one; with
+    neither, "(blank)". A blank line never overrides a real State, and an EMPTY line never
+    retires a batch another of its lines keeps live."""
+    live = [s for s in lines if s and not _is_empty(s)]
+    empty = [s for s in lines if _is_empty(s)]
+    return live[-1] if live else empty[-1] if empty else "(blank)"
 
 
 def runbook_batches(queue: Sequence[Sequence[str]], rows: Sequence[Sequence[str]]) -> Runbook:
     """The queue tab's batches and the Rows tab's rows under each, both read by header."""
     q = _header(queue, RUNBOOK_SHEET, ("Batch", "State"))
     r = _header(rows, RUNBOOK_ROWS_SHEET, ("Batch", "Row"))
-    states: dict[str, str] = {}
-    repeated: set[str] = set()
+    lines: dict[str, list[str]] = {}
     for row in queue[1:]:
         batch = _cell(row, q["Batch"])
         if batch:
-            key = _batch_key(batch)
-            state = _cell(row, q["State"]).upper() or "(blank)"
-            if key in states:
-                repeated.add(key)
-                # A repeated EMPTY line never retires a batch another of its lines keeps live.
-                if state == RUNBOOK_EMPTY:
-                    continue
-            states[key] = state
+            lines.setdefault(_batch_key(batch), []).append(_cell(row, q["State"]).upper())
+    states = {key: _repeated_state(seen) for key, seen in lines.items()}
+    repeated = sorted((key for key, seen in lines.items() if len(seen) > 1), key=_batch_order)
+    mixed = {key for key in repeated if len(set(lines[key])) > 1}
     members: dict[str, set[int]] = {}
     unreadable: list[str] = []
     for row in rows[1:]:
@@ -1516,18 +1530,18 @@ def runbook_batches(queue: Sequence[Sequence[str]], rows: Sequence[Sequence[str]
             continue
         n = _number(cell)
         if not batch or n is None:
-            if states.get(_batch_key(batch)) != RUNBOOK_EMPTY:
+            if not _is_empty(states.get(_batch_key(batch), "")):
                 unreadable.append(f"batch {_brief(batch)} row {_brief(cell)}")
             continue
         members.setdefault(_batch_key(batch), set()).add(n)
-    return Runbook(states, members, unreadable, sorted(repeated, key=_batch_order))
+    return Runbook(states, members, unreadable, repeated, mixed)
 
 
 def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
     """Batches by state, and their ledger rows, each counted once and closed as ``ledger`` reads
     it. A retired EMPTY batch and its rows are left out. A row two batches share counts under each
     one's state, and once in the totals."""
-    live = {b: s for b, s in book.states.items() if s != RUNBOOK_EMPTY}
+    live = {b: s for b, s in book.states.items() if not _is_empty(s)}
     listed_by_state: dict[str, set[int]] = {}
     for b, s in live.items():
         listed_by_state.setdefault(s, set()).update(book.members.get(b, ()))
@@ -1545,7 +1559,9 @@ def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
         "off_queue": sorted((b for b in book.members if b not in book.states), key=_batch_order),
         "no_rows": sorted((b for b in live if not book.members.get(b)), key=_batch_order),
         "unreadable": book.unreadable,
-        "repeated": book.repeated,
+        "repeated": [
+            f"{b} (read as {book.states[b]})" if b in book.mixed else b for b in book.repeated
+        ],
     }
 
 

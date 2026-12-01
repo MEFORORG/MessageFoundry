@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import io
+import itertools
 import json
 import sys
 import zipfile
@@ -1820,7 +1821,8 @@ def test_a_repeated_batch_reads_its_last_state_that_is_not_empty(
     got = cm.batch_census(book, {101: "closed", 102: "open"})
     assert got["batches"] == {state: 1}
     assert (got["closed"], got["known"], got["listed"]) == (1, 2, 2)
-    assert got["repeated"] == ["7"]
+    # The lines differ, so the warning names the State read.
+    assert got["repeated"] == [f"7 (read as {state})"]
 
 
 def test_a_repeated_batch_whose_lines_are_all_empty_is_empty() -> None:
@@ -1834,6 +1836,92 @@ def test_a_repeated_batch_whose_lines_are_all_empty_is_empty() -> None:
     got = cm.batch_census(book, {101: "closed", 102: "open"})
     assert got["batches"] == {"FREE": 1}
     assert (got["closed"], got["known"], got["listed"]) == (0, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("lines", "state"),
+    [
+        # Every order of a live, an EMPTY and a blank line: the live one is read.
+        *[(order, "IN PROGRESS") for order in itertools.permutations(("IN PROGRESS", "EMPTY", ""))],
+        (("IN PROGRESS", ""), "IN PROGRESS"),
+        (("", "IN PROGRESS"), "IN PROGRESS"),
+        # No live line: EMPTY beats blank, in either order.
+        (("EMPTY", ""), "EMPTY"),
+        (("", "EMPTY"), "EMPTY"),
+        (("", ""), "(blank)"),
+    ],
+)
+def test_a_blank_state_never_overrides_a_live_or_empty_one(
+    lines: tuple[str, ...], state: str
+) -> None:
+    # Reason on the old code: a blank line was read as a State, so a trailing blank replaced a
+    # live State or an EMPTY one, and a blank before an EMPTY line kept the batch live as (blank).
+    queue = [["Batch", "State"], *[["7", s] for s in lines], ["8", "FREE"]]
+    rows = [["Batch", "Row"], ["7", "101"], ["8", "102"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.states == {"7": state, "8": "FREE"}
+    assert book.repeated == ["7"]
+    got = cm.batch_census(book, {101: "closed", 102: "open"})
+    if state == "EMPTY":
+        assert got["batches"] == {"FREE": 1}
+        assert got["known"] == 1
+    else:
+        assert got["batches"] == {state: 1, "FREE": 1}
+        assert got["known"] == 2
+
+
+@pytest.mark.parametrize(
+    ("state", "retired"),
+    [
+        ("EMPTY", True),
+        ("Empty", True),
+        ("empty - retired", True),
+        ("EMPTY (moved to 12)", True),
+        ("Empty(moved to 12)", True),
+        ("EMPTYING", False),
+        ("emptying", False),
+    ],
+)
+def test_a_state_is_empty_when_it_starts_with_the_whole_word(state: str, retired: bool) -> None:
+    # Reason on the old code: only a State that is exactly EMPTY retired a batch, so a note after
+    # it read the batch as live and its rows, and its unreadable lines, back into the tile.
+    queue = [["Batch", "State"], ["7", state], ["8", "FREE"]]
+    rows = [["Batch", "Row"], ["7", "101"], ["7", "x"], ["8", "102"]]
+    book = cm.runbook_batches(queue, rows)
+    got = cm.batch_census(book, {101: "closed", 102: "open"})
+    if retired:
+        assert book.unreadable == []
+        assert got["batches"] == {"FREE": 1}
+        assert (got["closed"], got["known"]) == (0, 1)
+    else:
+        assert book.unreadable == ["batch 7 row x"]
+        assert got["batches"] == {state.upper(): 1, "FREE": 1}
+        assert (got["closed"], got["known"]) == (1, 2)
+
+
+def test_an_empty_line_with_a_note_never_retires_a_repeated_live_batch() -> None:
+    # Reason on the old code: "EMPTY (MOVED TO 12)" was not EMPTY, so as the last line it was read
+    # as the batch's live State in place of IN PROGRESS.
+    queue = [["Batch", "State"], ["7", "IN PROGRESS"], ["7", "EMPTY (moved to 12)"]]
+    rows = [["Batch", "Row"], ["7", "101"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.states == {"7": "IN PROGRESS"}
+
+
+def test_a_repeated_batch_with_different_states_names_the_state_read(tmp_path: Path) -> None:
+    # Reason on the old code: the warning named only the batch number.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "IN PROGRESS"), (7, "EMPTY"), (9, "FREE"), (9, "free")),
+            "Rows": _rows_tab((7, 101), (9, 102)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    partial = m.detail["partial_error"]
+    # Batch 9's lines agree once upper-cased, so its number stands alone.
+    assert "2 batches are on the 'Batch queue' tab more than once: 7 (read as IN PROGRESS), 9" in (
+        partial
+    )
 
 
 def test_runbook_batches_names_unreadable_lines_briefly_and_in_order() -> None:
