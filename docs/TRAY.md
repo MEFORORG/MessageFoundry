@@ -77,6 +77,16 @@ tray remembers about the engine, so a wedged engine is still reported as wedged 
 back. Service control and the console link stay greyed out while the state is `UNKNOWN`, because the
 tray cannot say what it would be acting on.
 
+`FOREIGN` also covers an engine behind a proxy that compresses `/health` (BACKLOG #1577). The tray
+asks for an uncompressed reply and never inflates one, so it cannot read a compressed `/health` as
+the engine's, and it discards it unread. It reads that as `FOREIGN` on purpose: Start, Stop and
+Restart are greyed out, and a different program on the port is still flagged. Reading it as down
+instead would show a running service as `WEDGED` with Stop and Restart enabled on a healthy engine,
+and with the service stopped would hide a program squatting the port. `tray.log` records each
+discarded reply with a `WARNING` naming the path, at most on the 1st, 2nd, 4th, 8th and so on of a
+run, which is how you tell this case apart. The remedy is to stop the proxy compressing `/health`,
+or to point `engine_url` past it.
+
 Hover for a tooltip; the tray raises a brief balloon only on meaningful transitions (engine
 came up, stopped unexpectedly, went unreachable), rate-limited so a crash-loop can't spam you.
 

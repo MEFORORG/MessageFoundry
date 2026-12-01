@@ -161,7 +161,7 @@ def test_the_tray_discards_the_bypass_reply_on_the_wire(caplog: pytest.LogCaptur
         _raw_server(_bypass_reply) as (url, heads),
         httpx.Client(base_url=url, trust_env=False) as client,
     ):
-        assert tray_probe.probe_health(client) is HealthProbe.DOWN
+        assert tray_probe.probe_health(client) is HealthProbe.FOREIGN
     assert heads and _asked_for_identity(heads[0]), heads
     assert [r.getMessage() for r in caplog.records if "discarded" in r.getMessage()], caplog.text
 
@@ -317,7 +317,7 @@ def test_ui_redirects_between_health_discards_do_not_reset_the_run(
     client = _tray_client({"/health": [_ENCODED_HEALTH] * ticks, "/ui": [_UI_REDIRECT] * ticks})
     with client:
         for _ in range(ticks):
-            assert tray_probe.probe_health(client) is HealthProbe.DOWN
+            assert tray_probe.probe_health(client) is HealthProbe.FOREIGN
             assert tray_probe.probe_ui(client) is UiProbe.ENABLED
     warnings = _lines(caplog, "/health", "discarded a reply")
     assert len(warnings) == 4, warnings
@@ -333,23 +333,26 @@ def test_ui_redirects_between_health_discards_do_not_reset_the_run(
         (200, _BYPASS_HEADERS, _BOMB),
         (200, {"content-encoding": "gzip", "content-length": str(len(_BOMB))}, _BOMB),
         (503, {"content-encoding": "br", "content-length": "4"}, b"xxxx"),
+        (200, {"content-encoding": "gzip"}, gzip.compress(_PLAIN_HEALTH[2])),
     ],
-    ids=["gzip-200", "bypass", "gzip-200-again", "br-503"],
+    ids=["gzip-200", "bypass", "gzip-200-again", "br-503", "gzipped-engine-health"],
 )
-def test_an_encoded_health_reply_reads_down_never_foreign(reply: _Reply) -> None:
-    """The Manager's ruling on the #1577 rebuild: the engine behind a compressing proxy sends
-    exactly this, so it must not read as another program on the port. It reads DOWN, as a probe
-    that got no healthy ``/health`` it could read does; never OK, since nothing healthy was read."""
+def test_an_encoded_health_reply_reads_foreign_never_down_or_ok(reply: _Reply) -> None:
+    """The Manager's final ruling on the #1577 rebuild: an encoded ``/health`` reads FOREIGN, even
+    when it is the engine's own body behind a compressing proxy. DOWN would read WEDGED with the
+    service running, enabling Stop and Restart on a healthy engine, and would hide a squatter with
+    it stopped; OK would vouch for a reply nobody read. FOREIGN greys out the service actions."""
     client = _tray_client({"/health": [reply]})
     with client:
-        assert tray_probe.probe_health(client) is HealthProbe.DOWN
-
-
-def test_a_plain_non_engine_reply_still_reads_foreign() -> None:
-    """The control: a plain reply that is not our ``/health`` is still FOREIGN, as on origin/main."""
-    client = _tray_client({"/health": [(200, {}, b'{"status": "ok"}')]})
-    with client:
         assert tray_probe.probe_health(client) is HealthProbe.FOREIGN
+
+
+def test_the_same_engine_health_body_sent_plain_reads_ok() -> None:
+    """The control: the body the gzipped case above carries reads OK when sent plain, so FOREIGN
+    there comes from the coding alone."""
+    client = _tray_client({"/health": [_PLAIN_HEALTH]})
+    with client:
+        assert tray_probe.probe_health(client) is HealthProbe.OK
 
 
 def test_a_bodiless_reply_naming_a_coding_ends_no_run(caplog: pytest.LogCaptureFixture) -> None:

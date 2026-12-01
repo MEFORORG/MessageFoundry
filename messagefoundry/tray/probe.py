@@ -157,7 +157,7 @@ def _safe_json(body: bytes | None) -> object:
 
     ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES` and was discarded
     unread. A reply discarded for its content coding never reaches here: :func:`probe_health`
-    reads it as DOWN (BACKLOG #1577).
+    reads it as FOREIGN itself (BACKLOG #1577).
     ``None`` out is what :func:`classify_health` already reads as "not our ``/health``", so an
     oversized reply classifies :data:`~messagefoundry.tray.state.HealthProbe.FOREIGN` with no extra
     branch -- which is the correct answer, not a fallback: the engine's ``/health`` is a few hundred
@@ -293,19 +293,20 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None, bo
 def probe_health(client: httpx.Client) -> HealthProbe:
     """Probe ``GET /health`` tokenlessly via ``client`` (its ``base_url`` is the engine URL).
 
-    **A reply discarded for its content coding reads DOWN, never FOREIGN** (BACKLOG #1577). The
-    engine behind a proxy that compresses regardless of ``Accept-Encoding`` sends exactly such a
-    reply, so FOREIGN, "another program answers on this port", would be the loud, wrong alarm
-    :func:`classify_health` is written to avoid, and would grey out the service actions. Nor can it
-    read OK, because the probe did not read a healthy ``/health``. So it is classified as origin/main
-    classifies a probe that got no healthy ``/health`` it could read: DOWN, the verdict a transport
-    failure gets. The discard itself is logged by :func:`_note_reply`."""
+    **A reply discarded for its content coding reads FOREIGN** (BACKLOG #1577), as any answer
+    the probe cannot read as the engine's ``/health`` does. That includes the engine behind a
+    proxy that compresses regardless of ``Accept-Encoding``, which reads as another program on the
+    port, and that is the chosen cost. The alternatives are worse: DOWN would, with the service
+    running, read WEDGED and enable Stop and Restart on a healthy engine, and with it stopped would
+    hide a process squatting the port; OK would vouch for a reply nobody read. FOREIGN greys out
+    the service actions and still names a squatter. The discard itself is logged by
+    :func:`_note_reply`, which is how an operator tells the proxy case apart."""
     try:
         status_code, body, discarded = _get_bounded(client, "/health")
     except httpx.HTTPError:
         return HealthProbe.DOWN
     if discarded:
-        return HealthProbe.DOWN
+        return HealthProbe.FOREIGN
     return classify_health(status_code, _safe_json(body))
 
 
