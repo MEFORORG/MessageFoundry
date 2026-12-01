@@ -584,8 +584,11 @@ $list[2].StartsWith('PATH=', [StringComparison]::OrdinalIgnoreCase)   # True or 
 ```
 
 Then drop the string at the position you chose. Put this host's name for `<HOST>`, and the count,
-position and length the listing printed for `<COUNT>`, `<AT>` and `<LENGTH>`: the block changes
-nothing unless all four still hold, so it cannot drop another string, on this host or another.
+position and length the listing printed for `<COUNT>`, `<AT>` and `<LENGTH>`. The block changes
+nothing unless it runs on that host and the list still holds that many strings with one of that
+length at that position. It does not compare the string itself, so a list changed since you read
+it, with another string of the same length at that position, would lose that string instead: run
+the listing again just before.
 When nothing would be left, remove the value with `Remove-ItemProperty` instead.
 
 ```powershell
@@ -1500,13 +1503,16 @@ since an item's own access list can hide a link's type, which names a file Data 
 a tiering filter has optimized too; a file it reads as hard-linked, whose other names share its
 access list; and a file whose link count `fsutil hardlink list` cannot read, which on a data
 directory on a network share is every log file, since fsutil cannot read one there (measured over
-`\\localhost\D$`). A plain grant it could not remove is a warning: remove it by hand.
+`\\localhost\D$`). Such a file still loses the broad principals' grants, removed by SID, and is
+read back. A file deleted while the walk runs is skipped. A plain grant it could not remove is a
+warning: remove it by hand.
 
 **It refuses, disabling the service, when the data directory, or a file or folder in `logs` it
 reads with entries of its own, has an access list it cannot read, or keeps an object, conditional
 (callback) or compound allow entry, or a folder in `logs` cannot be listed**. A hard-linked file,
-and one whose link count it cannot read, is still read and refused on those grounds, though left
-unchanged. At least these are not judged: a link or reparse point it leaves alone, as above; and
+and one whose link count it cannot read, is still read and refused on those grounds. A
+hard-linked file is left unchanged, since its other names share its list, so it also refuses
+when it grants a well-known broad principal, such as Users or Everyone, itself. At least these are not judged: a link or reparse point it leaves alone, as above; and
 the whole `logs` folder when `icacls` could not change the data directory's own list, which is a
 warning. So a clean install does not show that no log file carries such an entry; check the
 items it names. The refusal covers such an entry whoever it names, the service account and the

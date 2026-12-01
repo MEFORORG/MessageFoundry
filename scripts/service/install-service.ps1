@@ -1053,7 +1053,10 @@ function Reset-LogTreeAcl {
       whose link type reads empty or cannot be read, since the item's own list can hide a
       symbolic link's type (Reset-ConfigTreeAcl, measured), which also names a file Data
       Deduplication or a tiering filter has optimized; a file it reads as hard-linked, whose other
-      names share its list; and a file whose link count fsutil cannot read.
+      names share its list; and a file whose link count fsutil cannot read. The last two are still
+      read: a hard-linked file that grants a well-known broad principal refuses, and a file whose
+      count is unread loses those principals' grants by SID, as A1 removed them, and is read back.
+      A file gone since the listing is skipped.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account)
     $problems = New-Object System.Collections.Generic.List[object]
@@ -1119,27 +1122,61 @@ function Reset-LogTreeAcl {
         # protected list nothing is inherited, whatever an entry's flag says. Read before the
         # hard-link test, so a list nobody can read refuses whatever its link count.
         $acl = $null
-        try { $acl = Get-Acl -LiteralPath $item -ErrorAction Stop } catch { }
+        # A file gone since the listing, such as a rotated log a cleanup task deleted, holds
+        # nothing to lock, so it is skipped rather than read as a list nobody can read.
+        $gone = $false
+        try { $acl = Get-Acl -LiteralPath $item -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { $gone = $true }
+        catch { }
+        if ($gone) { continue }
         $entries = @()
         if ($acl) { try { $entries = @(Get-DaclEntry -Acl $acl) } catch { $acl = $null } }
         $linked = ""
         if ($linkType -eq "HardLink") {
             $linked = "'$item' has a hard link, so its entries, which every name of it shares, were not changed"
         } elseif ($linkType -like "Unread:*") {
-            $linked = ("the hard links of '$item' could not be read (fsutil exit $($linkType.Substring(7))), " +
-                "so its entries, which every name of it would share, were not changed. fsutil cannot " +
-                "read them on a network share")
+            $linked = ("the hard links of '$item' could not be read (fsutil exit $($linkType.Substring(7)), " +
+                "as on a network share, a volume with no hard links or a list that refuses it), so " +
+                "only the broad principals' grants were removed from it")
         }
+        # The well-known broad principals' plain grants, by SID, the only grants either branch
+        # below touches. A deny is never removed. Its own entries only, as the walk judges below: an
+        # inherited one came from the folder above, which was locked first.
+        $broadSids = @($broad | ForEach-Object { $_.TrimStart('*') })
+        $mine = if ($acl -and $acl.AreAccessRulesProtected) { $entries } else { @($entries | Where-Object { -not $_.Inherited }) }
+        $broadHeld = @($mine | Where-Object { $_.Allow -and $_.Plain -and ($broadSids -contains $_.Sid) } |
+            ForEach-Object { $_.Name } | Select-Object -Unique)
         if (-not $acl) {
             & $note "the access list of '$item' could not be read, so nothing showed who else it lets in" $true
-        } elseif ($linked) {
-            # Left unchanged, but still judged: an entry nothing can judge refuses here too.
+        } elseif ($linkType -eq "HardLink") {
+            # Left unchanged, since its other names share the list, but still judged: an entry
+            # nothing can judge, and a broad principal's grant, refuse.
             & $note $linked
             $unjudged = @($entries | Where-Object { $_.Allow -and -not $_.Plain } |
                 ForEach-Object { "$($_.Name) ($($_.Type) entry)" } | Select-Object -Unique)
             if ($unjudged) {
                 & $note "'$item' holds entries this installer cannot judge or remove: $($unjudged -join ', ')" $true
             }
+            if ($broadHeld) {
+                & $note ("'$item' has a hard link and grants $($broadHeld -join ', '), which the installer " +
+                    "does not remove there, since that would change the list under every name of it") $true
+            }
+        } elseif ($linked) {
+            # The link count is unread (BACKLOG #6309, A1): the broad grants still go, by SID, as
+            # A1 removed them, and the list is read back. Nothing else is changed.
+            & $note $linked
+            if ($broadHeld) {
+                & icacls $item /L /remove:g @broad | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    & $note "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
+                }
+            }
+            $left = Get-LockdownReadBack -Path $item -Account $Account
+            if ($left.Unread) { & $note "'$item': $($left.Unread)" $true }
+            if ($left.Unjudged) {
+                & $note "'$item' holds entries this installer cannot judge or remove: $($left.Unjudged -join ', ')" $true
+            }
+            if ($left.Plain) { & $note "'$item' still grants access to: $($left.Plain -join ', ')" }
         } else {
             $own = if ($acl.AreAccessRulesProtected) { $entries } else { @($entries | Where-Object { -not $_.Inherited }) }
             $owner = $null
@@ -3819,6 +3856,10 @@ if (-not $secretsProblem) {
 # Compared as paths, so an 8.3 or \\?\ spelling of the named directory is still it (vault BACKLOG
 # #8198 item 8); one that cannot be compared is not, and is refused below if it exists.
 $SecretsDirNamed = [bool]$RegisteredSecretsDir -and ((Test-SamePath -Path $RegisteredSecretsDir -Other $SecretsDir) -eq $true)
+# The same folder keeps the spelling the service already names. Test-SamePath reads at least
+# \\localhost\C$ as C:, and that spelling, written into the environment, would send the service
+# through the administrative share, which its account cannot use.
+if ($SecretsDirNamed) { $SecretsDir = $RegisteredSecretsDir }
 if (-not $secretsProblem -and (Test-Path -LiteralPath $SecretsDir)) {
     if (-not $SecretsDirNamed) {
         # A key file there, or a listing that fails, may be a store's only key (vault BACKLOG
@@ -3963,6 +4004,8 @@ if (-not $HostCustody) {
     # Compared as paths, so an 8.3 or \\?\ spelling of the named directory is still it (vault
     # BACKLOG #8198 item 8); one that cannot be compared is not.
     $CustodyDirNamed = [bool]$RegisteredCustodyDir -and ((Test-SamePath -Path $RegisteredCustodyDir -Other $CustodyDir) -eq $true)
+    # Kept as the service names it, for the secrets directory's reason.
+    if ($CustodyDirNamed) { $CustodyDir = $RegisteredCustodyDir }
     $custodyProblem = Get-CustodyDirProblem -Path $CustodyDir -ServiceName $ServiceName `
         -Named:$CustodyDirNamed -Holds (@($SecretsHolds) + $SecretsDir) `
         -NotWithin (@($SecretsNotWithin) + $SecretsDir)

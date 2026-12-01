@@ -1938,6 +1938,83 @@ def test_get_lockdown_read_back_names_an_unread_list(tmp_path: Path) -> None:
 
 
 @_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_log_files_whose_link_count_is_unread_still_lose_broad_grants(
+    tmp_path: Path, host: str
+) -> None:
+    """Batch 20051 A2 final pass, Reset-LogTreeAcl. fsutil is stubbed to fail, as it does on a
+    share, for every file. A1 removed a broad grant from such a file; it is removed again, by SID,
+    and a deny beside it stays. A hard-linked file that grants Users itself refuses, since its
+    list is shared and left. A file deleted during the walk (the stub deletes it) is skipped, not
+    refused. The controls are the before-reads."""
+    assert _SCRIPT is not None
+    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
+    logs.mkdir()
+    outside = tmp_path / f"out-{uuid.uuid4().hex[:8]}"
+    outside.mkdir()
+    body = rf"""
+  $logs = {_psq(str(logs))}
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $plain = Join-Path $logs 'service.out.log'
+  $linked = Join-Path $logs 'linked.log'
+  $gone = Join-Path $logs 'gone.log'
+  foreach ($f in @($plain, $linked, $gone)) {{ [IO.File]::WriteAllText($f, 'x') }}
+  New-Item -ItemType HardLink -Path {_psq(str(outside / "other.log"))} -Target $linked | Out-Null
+  & icacls.exe $plain /grant '*S-1-5-32-545:R' | Out-Null
+  & icacls.exe $plain /deny '*S-1-5-32-546:(W)' | Out-Null
+  & icacls.exe $linked /grant '*S-1-5-32-545:R' | Out-Null
+  $sids = {{ param($p) @((Get-Acl -LiteralPath $p).Access | ForEach-Object {{
+    "$($_.AccessControlType):" + $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }}) }}
+  $before = @(& $sids $plain)
+  function fsutil {{
+    if ("$($args[-1])" -like '*linked.log') {{ & fsutil.exe @args; return }}
+    if ("$($args[-1])" -like '*gone.log') {{ Remove-Item -LiteralPath $args[-1] -Force }}
+    'Error 3: The system cannot find the path specified.'
+    $global:LASTEXITCODE = 1
+  }}
+  $problems = @(Reset-LogTreeAcl -Path $logs -Account $me)
+  [pscustomobject]@{{ before = $before; after = @(& $sids $plain)
+    problems = @($problems | ForEach-Object {{ [pscustomobject]@{{ text = $_.Text; refuse = $_.Refuse }} }}) }} |
+    ConvertTo-Json -Depth 4 -Compress
+"""
+    names = [
+        "Reset-LogTreeAcl",
+        "Get-WellKnownBroadSids",
+        "Get-DaclEntry",
+        "Remove-OtherAllowEntry",
+        "Get-LockdownReadBack",
+        "Get-BroadAclResidue",
+    ]
+    got = json.loads(_ok(_extract(_SCRIPT, names, body), tmp_path, host).strip().splitlines()[-1])
+    assert "Allow:S-1-5-32-545" in got["before"], f"CONTROL FAILED: no Users grant planted: {got}"
+    assert "Deny:S-1-5-32-546" in got["before"], f"CONTROL FAILED: no deny planted: {got}"
+    assert "Allow:S-1-5-32-545" not in got["after"], f"the Users grant survived: {got}"
+    assert "Deny:S-1-5-32-546" in got["after"], f"a deny entry was removed: {got}"
+    problems = got["problems"] or []
+    texts = [p["text"] for p in problems]
+    assert any("service.out.log" in t and "fsutil exit 1" in t for t in texts), got
+    linked = [
+        p for p in problems if "linked.log" in p["text"] and "grants BUILTIN\\Users" in p["text"]
+    ]
+    assert linked and all(p["refuse"] for p in linked), (
+        f"a broad grant on a hard link passed: {got}"
+    )
+    assert not any("gone.log" in t for t in texts), f"a deleted file was not skipped: {got}"
+    assert not any(p["refuse"] for p in problems if "service.out.log" in p["text"]), got
+
+
+def test_a_named_directory_keeps_the_spelling_the_service_already_names() -> None:
+    """Batch 20051 A2 final pass. Test-SamePath reads \\\\localhost\\C$ as C:, so -SecretsDir or
+    -CustodyDir spelled that way matched the named directory, and that spelling was then written
+    into the service's environment. A match now keeps the registered spelling."""
+    text = _script_text()
+    for kind in ("Secrets", "Custody"):
+        named = text.index(f"${kind}DirNamed = [bool]$Registered{kind}Dir -and ((Test-SamePath")
+        keep = text.index(f"if (${kind}DirNamed) {{ ${kind}Dir = $Registered{kind}Dir }}")
+        assert named < keep < named + 600, kind
+
+
+@_windows_only
 @pytest.mark.parametrize("protected", [True, False])
 def test_an_entry_marked_inherited_on_a_protected_log_item_is_judged(
     tmp_path: Path, protected: bool
