@@ -77,7 +77,7 @@ from messagefoundry.netaddr import (
 from messagefoundry.proactor_accept import guard_accepts
 from messagefoundry.redaction import safe_exc
 from messagefoundry.tls_handshake_failures import HUNG_UP, HandshakeFailures, handshake_cause
-from messagefoundry.transports.admission import ListenerAdmission
+from messagefoundry.transports.admission import ListenerAdmission, notify_refusal
 from messagefoundry.transports.base import (
     INTAKE_AUDIT_ACTIONS,
     InboundHandler,
@@ -150,12 +150,15 @@ DEFAULT_MAX_HEADER_BYTES = (
 #: first and one stalling address could hold every slot. ``docs/DEPLOYMENT.md``, *Per-address
 #: listener caps behind the VIP*, holds the rationale and the L4 load-balancer counter-case.
 DEFAULT_MAX_HANDSHAKES_PER_HOST = 32
-#: The most declared body bytes the whole listener holds at once, across every request whose body is
-#: being read or handed to the engine (BACKLOG #6978). ``max_body_bytes`` bounds one body and
+#: The most body bytes the whole listener holds at once, across every request whose body is being
+#: read or handed to the engine (BACKLOG #6978). ``max_body_bytes`` bounds one body and
 #: ``max_connections`` the connections, so without this the bodies in flight were bounded only by
-#: their product, 4 GiB at the defaults, from authenticated peers. 256 MiB is sixteen bodies at the
-#: default ``max_body_bytes``: room for a burst of large ones, a sixteenth of that product.
+#: their product, 4 GiB at the defaults. 256 MiB is sixteen bodies at the default
+#: ``max_body_bytes``: room for a burst of large ones, a sixteenth of that product.
 DEFAULT_MAX_INFLIGHT_BODY_BYTES = 256 * 1024 * 1024
+#: The most body bytes one read takes while the budget is charged, so a share grows with the bytes
+#: actually received rather than with what a peer declared.
+_BODY_CHUNK_BYTES = 64 * 1024
 #: The ``Retry-After`` seconds on the ``503`` refusing a body the in-flight budget has no room for.
 #: The budget frees as soon as the bodies ahead of it are committed, so a short wait is enough.
 BODY_BUDGET_RETRY_AFTER_SECONDS = 5
@@ -694,6 +697,7 @@ async def _read_body(
     *,
     max_body_bytes: int | None,
     before_read: Callable[[int], Awaitable[None]] | None = None,
+    charge: Callable[[int], None] | None = None,
 ) -> bytes:
     """Read the body belonging to an already-parsed ``head``, applying the body cap.
 
@@ -701,10 +705,11 @@ async def _read_body(
     :func:`_read_head`).
 
     ``before_read`` is awaited with the declared length once a non-empty one has passed the cap,
-    before the first body byte is read. ``HttpSource._serve_one`` takes the length from the
-    listener's in-flight budget there (BACKLOG #6978), then sends ``100 Continue``, having
-    authorised the head first (BACKLOG #6476); either may refuse by raising. It is not called for
-    an empty body or for a method that reads none.
+    before the first body byte is read. ``HttpSource._serve_one`` checks there that the length fits
+    the listener's in-flight budget (BACKLOG #6978), then sends ``100 Continue``, having authorised
+    the head first (BACKLOG #6476); either may refuse by raising. It is not called for an empty body
+    or for a method that reads none. ``charge``, when given, is called with the size of each chunk
+    as it is read, and may refuse by raising; see :func:`_read_exactly`.
 
     **This function no longer decides framing, and the ordering warning that used to live here is
     gone because the thing it warned about was done deliberately** (BACKLOG #1125, ASVS 4.2.1). It
@@ -734,7 +739,7 @@ async def _read_body(
         raise HttpRequestError(413, "body exceeds cap", kind="frame_oversize")
     if before_read is not None and content_length:
         await before_read(content_length)
-    return await _read_exactly(reader, content_length)
+    return await _read_exactly(reader, content_length, charge=charge)
 
 
 async def _read_request(
@@ -753,15 +758,33 @@ async def _read_request(
     return head
 
 
-async def _read_exactly(reader: asyncio.StreamReader, n: int) -> bytes:
+async def _read_exactly(
+    reader: asyncio.StreamReader, n: int, *, charge: Callable[[int], None] | None = None
+) -> bytes:
     """Read exactly ``n`` declared Content-Length body bytes, or refuse.
 
     A peer that closes before sending all of it has broken its own declared framing — the same
     class of defect :func:`_read_head` already refuses via :class:`HttpRequestError`, just on the
     body side. Silently returning the short ``exc.partial`` bytes would let a truncated body flow
-    on to become an ingress row and a 202, understating what the sender actually declared."""
+    on to become an ingress row and a 202, understating what the sender actually declared.
+
+    With ``charge``, the body is read in chunks of at most :data:`_BODY_CHUNK_BYTES`, and each is
+    charged as it arrives, before it is kept (BACKLOG #6978). So a share of the in-flight budget
+    is bytes received, never bytes promised: a peer that declares a large body and sends none of
+    it holds nothing."""
     if n == 0:
         return b""
+    if charge is not None:
+        chunks: list[bytes] = []
+        remaining = n
+        while remaining:
+            chunk = await reader.read(min(remaining, _BODY_CHUNK_BYTES))
+            if not chunk:
+                raise HttpRequestError(400, "incomplete request body", kind="framing_error")
+            charge(len(chunk))
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
     # Refused outside the handler: IncompleteReadError.partial holds the body read so far (#2085).
     with contextlib.suppress(asyncio.IncompleteReadError):
         return await reader.readexactly(n)
@@ -1249,7 +1272,8 @@ class HttpSource(SourceConnector):
             # so a source it refuses has not logged it. The line names the setting, never its value.
             logger.warning(
                 "HTTP source %s: max_body_bytes is off, so a request body of any declared size is "
-                "read whole; set a positive value to bound it",
+                "read whole, up to max_inflight_body_bytes where that is on; set a positive value "
+                "to bound it",
                 self._log_name,
             )
 
@@ -1577,30 +1601,45 @@ class HttpSource(SourceConnector):
         except Exception as exc:  # swallow + log; a capture bug can't drop an HTTP client
             logger.warning("HTTP connection-event emit failed: %s", safe_exc(exc))
 
-    def _take_body_share(self, writer: asyncio.StreamWriter, length: int) -> None:
-        """Hold ``length`` declared body bytes of the in-flight budget for ``writer``, or refuse
-        the request before a body byte is read (BACKLOG #6978).
+    def _budget_refusal(self) -> HttpRequestError:
+        """The ``503`` for a body the in-flight budget has no room for (BACKLOG #6978), told to the
+        refusal observers as every listener-cap refusal is, so the security-signal layer sees it
+        even with connection events off."""
+        notify_refusal(self._admission.name)
+        return HttpRequestError(
+            503,
+            "max_inflight_body_bytes",
+            kind="at_capacity",
+            headers={"Retry-After": str(BODY_BUDGET_RETRY_AFTER_SECONDS)},
+        )
 
-        Taken after authentication and the ``max_body_bytes`` check, so only a request that would
-        otherwise be read can hold a share. A body larger than the whole budget could never fit,
-        so it is ``413``, as a body over ``max_body_bytes`` is; one that does not fit what is left
-        now is ``503`` with ``Retry-After``, since the budget frees as earlier bodies commit.
-        Synchronous between the check and the add, so two requests on the loop cannot both take
-        the last room."""
+    def _check_body_room(self, length: int) -> None:
+        """Refuse a body the in-flight budget has no room for, before a byte of it is read.
+
+        Run after authentication and the ``max_body_bytes`` check. It reserves nothing: the bytes
+        held are those bodies already received, so a peer that only declares a body holds no room.
+        A body larger than the whole budget could never fit, so it is ``413``, naming this
+        setting; one that does not fit what bodies now hold is ``503`` with ``Retry-After``,
+        since the budget frees as those bodies reach the engine."""
         budget = self.max_inflight_body_bytes
         if budget is None:
             return
         if length > budget:
-            raise HttpRequestError(413, "body exceeds cap", kind="frame_oversize")
-        if self._inflight_body_bytes + length > budget:
             raise HttpRequestError(
-                503,
-                "max_inflight_body_bytes",
-                kind="at_capacity",
-                headers={"Retry-After": str(BODY_BUDGET_RETRY_AFTER_SECONDS)},
+                413, "body exceeds max_inflight_body_bytes", kind="frame_oversize"
             )
-        self._inflight_body_bytes += length
-        self._body_shares[writer] = self._body_shares.get(writer, 0) + length
+        if self._inflight_body_bytes + length > budget:
+            raise self._budget_refusal()
+
+    def _charge_body(self, writer: asyncio.StreamWriter, size: int) -> None:
+        """Charge ``size`` received body bytes to ``writer``'s share, or refuse the request where
+        they would take the listener over its budget. Synchronous between the check and the add, so
+        two requests on the loop cannot both take the last room."""
+        budget = self.max_inflight_body_bytes
+        if budget is not None and self._inflight_body_bytes + size > budget:
+            raise self._budget_refusal()
+        self._inflight_body_bytes += size
+        self._body_shares[writer] = self._body_shares.get(writer, 0) + size
 
     def _give_body_share(self, writer: asyncio.StreamWriter) -> None:
         """Give back whatever share ``writer``'s request holds; a no-op when it holds none."""
@@ -2066,10 +2105,10 @@ class HttpSource(SourceConnector):
             self._authorize_head(head, peer_host)
 
             async def _ready(length: int) -> None:
-                # BACKLOG #6978: hold this body's share of the listener's in-flight budget, or
-                # refuse it before a byte is read. Before the interim answer, so a client told to
-                # retry is never also invited to send.
-                self._take_body_share(writer, length)
+                # BACKLOG #6978: refuse a body the listener's in-flight budget has no room for
+                # before a byte is read. Before the interim answer, so a client told to retry is
+                # never also invited to send.
+                self._check_body_room(length)
                 if not head.expects_continue:
                     return
                 # BACKLOG #6476: the interim answer is sent only here, after header-mode auth above
@@ -2087,6 +2126,11 @@ class HttpSource(SourceConnector):
                 head,
                 max_body_bytes=self.max_body_bytes,
                 before_read=_ready,
+                charge=(
+                    None
+                    if self.max_inflight_body_bytes is None
+                    else lambda size: self._charge_body(writer, size)
+                ),
             )
             return head
 

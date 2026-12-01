@@ -3657,8 +3657,7 @@ def Http(
     | None = 60.0,  # bound the whole-request read (slow-loris guard), seconds
     max_body_bytes: int | None = 16 * 1024 * 1024,  # cap one request body's bytes (OOM guard)
     max_header_bytes: int | None = 64 * 1024,  # cap the request line + headers (header-flood guard)
-    # cap the body bytes ALL requests hold at once (BACKLOG #6978); at least max_body_bytes
-    max_inflight_body_bytes: int | None = 256 * 1024 * 1024,
+    max_inflight_body_bytes: int | None = 256 * 1024 * 1024,  # cap body bytes held by ALL requests
     max_connections_per_host: int
     | None = None,  # cap clients from ONE peer address; OFF by default
     max_handshakes_per_host: int
@@ -3735,10 +3734,10 @@ def Http(
     **DoS guards** are HTTP twins of MLLP's: ``max_connections`` (flood), ``receive_timeout`` (slow-loris
     — bounds the whole-request read), ``max_body_bytes`` (the frame-cap twin — refused on the declared
     ``Content-Length`` before a byte is buffered), and ``max_header_bytes`` (header flood).
-    ``max_inflight_body_bytes`` (256 MiB) bounds the declared body bytes of every request being read
+    ``max_inflight_body_bytes`` (256 MiB) bounds the body bytes of every request being read
     or handed to the engine at once, so the bodies in flight are not bounded only by
     ``max_connections`` times ``max_body_bytes``; a body that does not fit is refused ``503`` with
-    ``Retry-After`` before a byte is read (BACKLOG #6978).
+    ``Retry-After`` (BACKLOG #6978).
     ``max_connections_per_host`` caps concurrent sockets from one peer address and **ships off** here
     (vault BACKLOG #2606): behind a reverse proxy every partner arrives from one address, so a cap
     would become the listener's whole capacity. Set one only where the listener sees real client

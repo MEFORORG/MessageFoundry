@@ -4,11 +4,13 @@
 
 ``max_body_bytes`` bounds one body and ``max_connections`` bounds the connections, so before this
 budget the bodies one listener could hold at once were bounded only by their product: at the
-defaults, 256 connections of 16 MiB each, 4 GiB of resident payload from authenticated peers.
-``max_inflight_body_bytes`` bounds the declared bytes of every body being read or handed to the
-engine at once. A request whose declared body does not fit in what is left is refused ``503`` with
-``Retry-After`` before a body byte is read, rather than buffered. A body larger than the whole
-budget can never fit, so it is refused ``413``. Synthetic, PHI-free payloads only."""
+defaults, 256 connections of 16 MiB each, 4 GiB of resident payload. ``max_inflight_body_bytes``
+bounds the body bytes of every request being read or handed to the engine at once. Each body is
+charged as its bytes arrive, so a peer that only declares a body holds nothing. A request whose
+declared body does not fit what bodies already hold is refused ``503`` with ``Retry-After`` before a
+body byte is read; one whose arriving bytes would take the listener over the budget is refused the
+same way mid-body. A body larger than the whole budget can never fit, so it is refused ``413``.
+Synthetic, PHI-free payloads only."""
 
 from __future__ import annotations
 
@@ -19,11 +21,12 @@ import pytest
 
 from messagefoundry.config.models import ConnectorType, Source
 from messagefoundry.config.wiring import Http
-from messagefoundry.transports import http_listener
+from messagefoundry.transports import admission, http_listener
 from messagefoundry.transports.http_listener import HttpSource
 from messagefoundry.transports.receipt import IngressReceipt, receipt_handler
 
 _CONTINUE = http_listener._CONTINUE
+_RETRY_AFTER = str(http_listener.BODY_BUDGET_RETRY_AFTER_SECONDS)
 
 
 class _Started:
@@ -36,7 +39,7 @@ class _Started:
 async def _start(**settings: Any) -> _Started:
     base: dict[str, Any] = {"host": "127.0.0.1", "port": 0}
     base.update(settings)
-    source = HttpSource(Source(type=ConnectorType.HTTP, settings=base))
+    source = HttpSource(Source(type=ConnectorType.HTTP, name="IB_BUDGET", settings=base))
     bodies: list[bytes] = []
     events: list[tuple[Any, ...]] = []
 
@@ -74,121 +77,204 @@ def _headers(answer: bytes) -> dict[str, str]:
 
 
 async def _until(predicate: Any) -> None:
-    for _ in range(200):
+    for _ in range(300):
         if predicate():
             return
         await asyncio.sleep(0.01)
     raise AssertionError("condition not reached")
 
 
-async def _send_and_read(port: int, head: bytes, body: bytes) -> bytes:
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+class _Peer:
+    """One client connection kept open across several writes."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.reader, self.writer = reader, writer
+
+    @classmethod
+    async def open(cls, port: int, data: bytes) -> _Peer:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        peer = cls(reader, writer)
+        await peer.send(data)
+        return peer
+
+    async def send(self, data: bytes) -> None:
+        self.writer.write(data)
+        await self.writer.drain()
+
+    async def answer(self) -> bytes:
+        return await _answer(self.reader)
+
+    def close(self) -> None:
+        self.writer.close()
+
+
+async def _send_and_read(port: int, data: bytes) -> bytes:
+    peer = await _Peer.open(port, data)
     try:
-        writer.write(head + body)
-        await writer.drain()
-        return await _answer(reader)
+        return await peer.answer()
     finally:
-        writer.close()
-        try:  # noqa: SIM105
-            await writer.wait_closed()
-        except OSError:
-            pass
+        peer.close()
 
 
-async def test_a_body_that_does_not_fit_the_budget_is_refused_503_not_buffered() -> None:
-    """One request holds 1000 of a 1500-byte budget while its body arrives. A second request
-    declaring 1000 more is refused at once with ``503`` and ``Retry-After``, before the listener
-    reads a byte of it. Once the first is answered its share is free again, and a third is read.
+async def test_a_body_that_does_not_fit_what_is_held_is_refused_503_before_it_is_read() -> None:
+    """One request holds 900 received bytes of a 1500-byte budget. A second request declaring
+    1000 more is refused at once with ``503`` and ``Retry-After``, before the listener reads a
+    byte of it. Once the first is answered its share is free again, and a third is read.
 
     Before the budget the second request was read like the first: the listener waited for its
     body, so it got no answer here within the read timeout."""
     started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1500)
-    port = started.source.sockport
-    first_reader, first_writer = await asyncio.open_connection("127.0.0.1", port)
+    source, port = started.source, started.source.sockport
+    peers: list[_Peer] = []
     try:
-        first_writer.write(_head(1000) + b"a" * 10)  # holds its share while the rest is awaited
-        await first_writer.drain()
-        await _until(lambda: started.source._inflight_body_bytes == 1000)
-        second = await _send_and_read(port, _head(1000), b"")
+        first = await _Peer.open(port, _head(1000) + b"a" * 900)
+        peers.append(first)
+        await _until(lambda: source._inflight_body_bytes == 900)
+        second = await _send_and_read(port, _head(1000))
         assert _status(second) == 503
-        assert _headers(second)["retry-after"] == str(http_listener.BODY_BUDGET_RETRY_AFTER_SECONDS)
+        assert _headers(second)["retry-after"] == _RETRY_AFTER
         assert ("at_capacity", "max_inflight_body_bytes") in started.events
-        first_writer.write(b"a" * 990)
-        await first_writer.drain()
-        first = await _answer(first_reader)
+        await first.send(b"a" * 100)
+        assert _status(await first.answer()) == 202
+        assert source._inflight_body_bytes == 0
+        assert _status(await _send_and_read(port, _head(1000) + b"b" * 1000)) == 202
     finally:
-        first_writer.close()
-    try:
-        assert _status(first) == 202
-        assert started.source._inflight_body_bytes == 0
-        third = await _send_and_read(port, _head(1000), b"b" * 1000)
-        assert _status(third) == 202
-    finally:
-        await started.source.stop()
+        for peer in peers:
+            peer.close()
+        await source.stop()
     assert started.bodies == [b"a" * 1000, b"b" * 1000]
 
 
-async def test_a_request_whose_body_never_arrives_gives_its_share_back() -> None:
-    started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000)
-    port = started.source.sockport
+async def test_bytes_that_would_take_the_listener_over_the_budget_are_refused_mid_body() -> None:
+    """Two requests fit when declared, but their bodies together would not: the one whose bytes
+    arrive over the budget is refused ``503`` and its share given back, and the other completes."""
+    started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1500)
+    source, port = started.source, started.source.sockport
+    peers: list[_Peer] = []
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write(_head(1000) + b"a" * 10)
-        await writer.drain()
-        writer.write_eof()  # the body stops short: refused 400, and its share released
-        assert _status(await _answer(reader)) == 400
-        writer.close()
-        await _until(lambda: started.source._inflight_body_bytes == 0)
-        assert _status(await _send_and_read(port, _head(1000), b"c" * 1000)) == 202
+        first = await _Peer.open(port, _head(1000) + b"a" * 500)
+        peers.append(first)
+        await _until(lambda: source._inflight_body_bytes == 500)
+        second = await _Peer.open(port, _head(1000) + b"b" * 900)
+        peers.append(second)
+        await _until(lambda: source._inflight_body_bytes == 1400)
+        await first.send(b"a" * 200)  # 1600 would be over the budget
+        refused = await first.answer()
+        assert _status(refused) == 503
+        assert _headers(refused)["retry-after"] == _RETRY_AFTER
+        await _until(lambda: source._inflight_body_bytes == 900)
+        await second.send(b"b" * 100)
+        assert _status(await second.answer()) == 202
     finally:
-        await started.source.stop()
+        for peer in peers:
+            peer.close()
+        await source.stop()
+    assert started.bodies == [b"b" * 1000]
+
+
+async def test_a_declared_body_never_sent_holds_no_room() -> None:
+    """Bytes promised are not bytes held. Requests that declare the whole budget and send nothing
+    do not keep a request that does send its body out."""
+    started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000)
+    source, port = started.source, started.source.sockport
+    peers: list[_Peer] = []
+    try:
+        for _ in range(3):
+            peers.append(await _Peer.open(port, _head(1000)))
+        await asyncio.sleep(0.1)
+        assert source._inflight_body_bytes == 0
+        assert _status(await _send_and_read(port, _head(1000) + b"c" * 1000)) == 202
+    finally:
+        for peer in peers:
+            peer.close()
+        await source.stop()
+
+
+async def test_a_request_whose_body_stops_short_gives_its_share_back() -> None:
+    started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000)
+    source, port = started.source, started.source.sockport
+    try:
+        peer = await _Peer.open(port, _head(1000) + b"a" * 10)
+        await _until(lambda: source._inflight_body_bytes == 10)
+        peer.writer.write_eof()  # the body stops short: refused 400, and its share released
+        assert _status(await peer.answer()) == 400
+        peer.close()
+        await _until(lambda: source._inflight_body_bytes == 0)
+        assert _status(await _send_and_read(port, _head(1000) + b"c" * 1000)) == 202
+    finally:
+        await source.stop()
 
 
 async def test_a_refused_request_that_expects_continue_gets_no_100() -> None:
-    """The budget is taken before the interim answer, so a client that waits for it is told to
+    """The room is checked before the interim answer, so a client that waits for it is told to
     retry instead of being invited to send a body the listener has no room for."""
     started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000)
-    port = started.source.sockport
-    first_reader, first_writer = await asyncio.open_connection("127.0.0.1", port)
+    source, port = started.source, started.source.sockport
+    peers: list[_Peer] = []
     try:
-        first_writer.write(_head(1000) + b"a")
-        await first_writer.drain()
-        await _until(lambda: started.source._inflight_body_bytes == 1000)
-        second = await _send_and_read(port, _head(10, "Expect: 100-continue"), b"")
+        peers.append(await _Peer.open(port, _head(1000) + b"a" * 999))
+        await _until(lambda: source._inflight_body_bytes == 999)
+        second = await _send_and_read(port, _head(10, "Expect: 100-continue"))
     finally:
-        first_writer.close()
-        await started.source.stop()
+        for peer in peers:
+            peer.close()
+        await source.stop()
     assert _status(second) == 503
     assert _CONTINUE not in second
 
 
+async def test_a_budget_refusal_reaches_the_refusal_observers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As every listener-cap refusal does, so the security-signal layer sees it with connection
+    events off."""
+    seen: list[str] = []
+    monkeypatch.setattr(admission, "_REFUSAL_OBSERVERS", (seen.append,))
+    started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000)
+    source, port = started.source, started.source.sockport
+    peers: list[_Peer] = []
+    try:
+        peers.append(await _Peer.open(port, _head(1000) + b"a" * 999))
+        await _until(lambda: source._inflight_body_bytes == 999)
+        assert _status(await _send_and_read(port, _head(10))) == 503
+    finally:
+        for peer in peers:
+            peer.close()
+        await source.stop()
+    assert seen == ["IB_BUDGET"]
+
+
 async def test_with_max_body_bytes_off_a_body_over_the_whole_budget_is_413() -> None:
-    """It could never fit, so asking the sender to retry would be false."""
+    """It could never fit, so asking the sender to retry would be false. The reason names the
+    budget, since ``max_body_bytes`` is off."""
     started = await _start(max_body_bytes=None, max_inflight_body_bytes=100)
     try:
-        answer = await _send_and_read(started.source.sockport, _head(101), b"")
+        answer = await _send_and_read(started.source.sockport, _head(101))
     finally:
         await started.source.stop()
     assert _status(answer) == 413
+    assert b"max_inflight_body_bytes" in answer
     assert started.bodies == []
 
 
 async def test_the_budget_switched_off_bounds_nothing() -> None:
     started = await _start(max_body_bytes=1000, max_inflight_body_bytes=0)
-    port = started.source.sockport
-    first_reader, first_writer = await asyncio.open_connection("127.0.0.1", port)
+    source, port = started.source, started.source.sockport
+    assert source.max_inflight_body_bytes is None
+    peers: list[_Peer] = []
     try:
-        first_writer.write(_head(1000) + b"a")
-        await first_writer.drain()
+        first = await _Peer.open(port, _head(1000) + b"a" * 999)
+        peers.append(first)
         await asyncio.sleep(0.1)
-        second = await _send_and_read(port, _head(1000), b"b" * 1000)
-        first_writer.write(b"a" * 999)
-        await first_writer.drain()
-        first = await _answer(first_reader)
+        second = await _send_and_read(port, _head(1000) + b"b" * 1000)
+        await first.send(b"a")
+        first_answer = await first.answer()
     finally:
-        first_writer.close()
-        await started.source.stop()
-    assert (_status(first), _status(second)) == (202, 202)
+        for peer in peers:
+            peer.close()
+        await source.stop()
+    assert (_status(first_answer), _status(second)) == (202, 202)
+    assert source._inflight_body_bytes == 0
 
 
 def test_the_default_budget_binds_below_what_the_connection_and_body_caps_allow() -> None:
@@ -200,7 +286,7 @@ def test_the_default_budget_binds_below_what_the_connection_and_body_caps_allow(
 
 
 def test_a_body_cap_above_the_budget_is_refused_at_construction() -> None:
-    """A body that passes ``max_body_bytes`` must be able to fit an empty budget, or it would be
+    """A body that passes ``max_body_bytes`` must be able to fit an idle budget, or it would be
     refused every time; the refusal names both settings and withholds both values."""
     settings = {"port": 0, "max_body_bytes": 2001, "max_inflight_body_bytes": 2000}
     with pytest.raises(ValueError, match="max_body_bytes.*max_inflight_body_bytes") as caught:
@@ -208,6 +294,7 @@ def test_a_body_cap_above_the_budget_is_refused_at_construction() -> None:
     assert "2000" not in str(caught.value) and "2001" not in str(caught.value)
 
 
-def test_the_factory_carries_the_budget() -> None:
-    assert Http(port=0).settings["max_inflight_body_bytes"] == 256 * 1024 * 1024
+def test_the_factory_default_is_the_listener_default() -> None:
+    default = http_listener.DEFAULT_MAX_INFLIGHT_BODY_BYTES
+    assert Http(port=0).settings["max_inflight_body_bytes"] == default
     assert Http(port=0, max_inflight_body_bytes=None).settings["max_inflight_body_bytes"] is None
