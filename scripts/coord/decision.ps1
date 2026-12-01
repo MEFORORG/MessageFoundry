@@ -42,13 +42,14 @@
     3 reversals fleet-wide or 2 of the seat's own decisions inside 24 hours close it for 24 hours);
     the chain is no deeper than two (plan 4.6, below); and the cost rung is not hit (plan 4.7).
     IT FAILS CLOSED. No exit code but 10 is NO-REVIEW, so a crash (1), a usage error (2) or anything
-    else reads as no permission. EXCEPT IN-PROCESS: ANY failure in PowerShell's binder sets no exit
-    code for an `& decision.ps1` caller, whose $LASTEXITCODE keeps an earlier command's value, 10
-    included. A rejected value does it (-Class X, a -UsageTimeoutSeconds out of range), and so does
-    an ambiguous name (-T matches both -Tag and -ThresholdsFile). Checking $? cannot tell the two
-    apart, since a real exit 10 sets it false too. So an in-process caller sets
-    `$global:LASTEXITCODE = 1` before each call and reads only 10 afterwards as NO-REVIEW. Under
-    `pwsh -File` a binder failure exits 1. A read that fails, a seat that cannot be named, and a cost reading
+    else reads as no permission. EXCEPT IN-PROCESS: a call that ends without reaching `exit` sets
+    no exit code for an `& decision.ps1` caller, whose $LASTEXITCODE keeps an earlier command's
+    value, 10 included. ANY failure in PowerShell's binder does it: a rejected value (-Class X, a
+    -UsageTimeoutSeconds out of range) or an ambiguous name (-T matches both -Tag and
+    -ThresholdsFile). So does a crash the caller catches. $? cannot tell such a failure from a real
+    exit 10, which sets it false too. So an in-process caller sets `$global:LASTEXITCODE = 1`
+    before each call and reads only 10 afterwards as NO-REVIEW. Under `pwsh -File` a binder failure
+    exits 1. A read that fails, a seat that cannot be named, and a cost reading
     that is UNKNOWN all answer REVIEW. HALT comes from the cost rung only, and is checked first; the
     Lander is exempt from it (korus roles/COMMON.md, The three usage states). The gate stops at the
     first condition that closes the no-review path before the log is read, so a REVIEW for a kill
@@ -103,8 +104,9 @@
     The script takes named parameters only, so a misspelt -Tags, or a second value after -Tag,
     cannot bind to another parameter and leave the record untagged; both land in -ExtraArguments,
     a name no other parameter shares a prefix with, which the script refuses itself rather than
-    leaving to PowerShell's binder, for the in-process reason under IT FAILS CLOSED. A value a
-    parameter's own validation rejects still fails in the binder. Common parameters bind, but the
+    leaving to PowerShell's binder, for the in-process reason under IT FAILS CLOSED. Every other
+    binder failure, a rejected value or an ambiguous name such as -Re or -T, still fails in the
+    binder and exits 1, not 2 (IT FAILS CLOSED says what that means in-process). Common parameters bind, but the
     script sets its own $ErrorActionPreference, so an -ErrorAction a caller passes changes nothing.
 
     The seat defaults to the one this session declared in the seat registry, found by its session

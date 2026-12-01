@@ -616,10 +616,14 @@ def test_refusal_affected_work_names_nothing_of_a_hidden_reversal(sb: Sandbox) -
         "outcome", item="81", ref=blind["id"], outcome="reversed", seat="lander", tags=[TAG]
     )
     seed_vault(sb, [blind, reversal])
-    lines = refusal_section(digest(sb, "-Sample", "0"))
+    # Drawn, so the reversals section hides it too, and the whole digest is checked.
+    out = digest(sb, "-Sample", "1")
+    assert f"### `{blind['id']}`" in out, "the blind decision was not drawn"
+    lines = refusal_section(out)
     assert lines == [HIDDEN_OTHER]
     for leak in (reversal["id"], blind["id"], "81", "lander", "outcome"):
         assert leak not in "\n".join(lines), leak
+    assert reversal["id"] not in out and "item 81" not in out
 
 
 def test_refusal_affected_work_follows_builds_on_and_ref_chains_to_a_blind_decision(
@@ -631,11 +635,17 @@ def test_refusal_affected_work_follows_builds_on_and_ref_chains_to_a_blind_decis
     direct = rec(item="1", undo="secret one", buildsOn=[blind["id"]], tags=[TAG], **C)
     middle = rec("outcome", item="2", ref=blind["id"], outcome="noted", **C)
     chained = rec(item="3", undo="secret two", ref=middle["id"], tags=[TAG], **C)
-    seed_vault(sb, [blind, direct, middle, chained])
+    # ref, then buildsOn past the first hop.
+    step = rec(item="4", buildsOn=[blind["id"]], **C)
+    mixed = rec(item="5", undo="secret three", ref=step["id"], tags=[TAG], **C)
+    # The outcome this section prints comes from a later outcome record, which builds on it.
+    told = rec(item="6", undo="secret four", tags=[TAG], **C)
+    told_out = rec("outcome", item="6", ref=told["id"], buildsOn=[blind["id"]], outcome="go")
+    seed_vault(sb, [blind, direct, middle, chained, step, mixed, told, told_out])
     lines = refusal_section(digest(sb, "-Sample", "0"))
     assert lines == [
-        f"- `{direct['id']}` decision, seat manager, item 1: {HIDDEN}",
-        f"- `{chained['id']}` decision, seat manager, item 3: {HIDDEN}",
+        f"- `{r['id']}` decision, seat manager, item {r['item']}: {HIDDEN}"
+        for r in (direct, chained, mixed, told)
     ], lines
     assert "secret" not in "\n".join(lines)
 

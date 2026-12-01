@@ -250,7 +250,9 @@ $md.Add('')
 # referring to, a decision that may still be blind keeps its outcome and undo out of this section
 # (Manager decisions, 2026-11-30): an unrated Class B decision whatever today's sample holds, since
 # a later run may draw it; and any record it reaches through `ref` and `buildsOn` that is one, or
-# that this digest did not read. One that can never be drawn
+# that this digest did not read. A hidden record that is not a decision also loses its id, kind,
+# seat and item, which beside the reversals section could name the blind decision (Lander hold on
+# PR 3508). One that can never be drawn
 # stays hidden here too, and the day's decision list shows what it shows. This check is this
 # section's; the sections above keep their own. Every printed field goes through Get-Short, so a
 # newline in a hand-posted record cannot forge a line.
@@ -269,7 +271,8 @@ foreach ($d in $joined) {
 }
 function Test-RefusalTouchesBlind($Record) {
     # True when the record, or any record it reaches through `ref` and `buildsOn`, followed all the
-    # way, may still be blind or was not read: its undo or outcome can show the blind choice. Each
+    # way, may still be blind or was not read: its undo or outcome can show the blind choice. A
+    # decision's latest outcome record is reached too, since this section prints its outcome. Each
     # id is visited once, so a loop ends.
     $seen = [System.Collections.Generic.HashSet[string]]::new()
     $todo = [System.Collections.Generic.Queue[object]]::new()
@@ -277,7 +280,8 @@ function Test-RefusalTouchesBlind($Record) {
     while ($todo.Count) {
         $r = $todo.Dequeue()
         if ($stillBlind.Contains([string]$r.id)) { return $true }
-        foreach ($link in @(@([string]$r.ref) + @($r.buildsOn | ForEach-Object { [string]$_ }) | Where-Object { $_ })) {
+        $later = if ($r.kind -eq 'decision' -and $outcomes.ContainsKey([string]$r.id)) { [string]$outcomes[[string]$r.id].id } else { '' }
+        foreach ($link in @(@([string]$r.ref, $later) + @($r.buildsOn | ForEach-Object { [string]$_ }) | Where-Object { $_ })) {
             if (-not $seen.Add($link)) { continue }
             if (-not $readById.ContainsKey($link)) { return $true }
             $todo.Enqueue($readById[$link])
