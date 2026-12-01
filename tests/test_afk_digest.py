@@ -473,6 +473,10 @@ HIDDEN = (
     "may still be blind, or is about a decision that may be, so its outcome and undo are not "
     "shown here"
 )
+# A hidden record that is not a decision names nothing of itself (Lander hold on PR 3508, fix 1).
+HIDDEN_OTHER = (
+    "- a tagged record about a decision that may still be blind, hidden until it is rated"
+)
 NOT_C = "[Class B, not C as the ruling requires]"
 TAG = "refusal-affected-work"
 C: dict[str, Any] = {"class": "C"}
@@ -567,7 +571,7 @@ def test_refusal_affected_work_hides_an_unrated_class_b_decisions_give_aways(
     out = digest(sb, "-Sample", sample)
     assert refusal_section(out) == [
         f"- `{tagged['id']}` decision, seat manager, item 8 {NOT_C}: {HIDDEN}",
-        f"- `{reversal['id']}` outcome, seat manager, item 8: {HIDDEN}",
+        HIDDEN_OTHER,
     ]
     # The day's decision list shows an undrawn decision's outcome, as it did before this section,
     # so with no draw only the section is checked; with one, the whole digest is.
@@ -599,8 +603,54 @@ def test_refusal_affected_work_hides_a_record_about_a_decision_it_did_not_read(
     about = rec("outcome", item="8", ref=unread, outcome="answered-secret", tags=[TAG], **C)
     seed_vault(sb, [about])
     out = digest(sb, "-Sample", "0")
-    assert refusal_section(out) == [f"- `{about['id']}` outcome, seat manager, item 8: {HIDDEN}"]
+    assert refusal_section(out) == [HIDDEN_OTHER]
     assert "answered-secret" not in out
+
+
+def test_refusal_affected_work_names_nothing_of_a_hidden_reversal(sb: Sandbox) -> None:
+    """A tagged reversal of an unrated Class B decision shows no id, kind, seat or item: read
+    beside the reversals section's line, any of them could say which blind decision was
+    reversed."""
+    blind = rec(item="8", recommendation="go", undo="u")
+    reversal = rec(
+        "outcome", item="81", ref=blind["id"], outcome="reversed", seat="lander", tags=[TAG]
+    )
+    seed_vault(sb, [blind, reversal])
+    lines = refusal_section(digest(sb, "-Sample", "0"))
+    assert lines == [HIDDEN_OTHER]
+    for leak in (reversal["id"], blind["id"], "81", "lander", "outcome"):
+        assert leak not in "\n".join(lines), leak
+
+
+def test_refusal_affected_work_follows_builds_on_and_ref_chains_to_a_blind_decision(
+    sb: Sandbox,
+) -> None:
+    """A Class C decision whose undo could show a blind choice is hidden when it reaches an
+    unrated Class B decision through buildsOn directly, or through a chain of ref and buildsOn."""
+    blind = rec(item="8", recommendation="go")
+    direct = rec(item="1", undo="secret one", buildsOn=[blind["id"]], tags=[TAG], **C)
+    middle = rec("outcome", item="2", ref=blind["id"], outcome="noted", **C)
+    chained = rec(item="3", undo="secret two", ref=middle["id"], tags=[TAG], **C)
+    seed_vault(sb, [blind, direct, middle, chained])
+    lines = refusal_section(digest(sb, "-Sample", "0"))
+    assert lines == [
+        f"- `{direct['id']}` decision, seat manager, item 1: {HIDDEN}",
+        f"- `{chained['id']}` decision, seat manager, item 3: {HIDDEN}",
+    ], lines
+    assert "secret" not in "\n".join(lines)
+
+
+def test_refusal_affected_work_ends_on_a_link_loop(sb: Sandbox) -> None:
+    """Two read Class C decisions that build on each other are a loop with nothing blind in it:
+    the walk ends, and both show."""
+    first = rec(item="1", undo="u1", tags=[TAG], **C)
+    second = rec(item="2", undo="u2", buildsOn=[first["id"]], tags=[TAG], **C)
+    first["buildsOn"] = [second["id"]]
+    seed_vault(sb, [first, second])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [
+        f"- `{first['id']}` decision, seat manager, item 1: outcome pending; undo: u1",
+        f"- `{second['id']}` decision, seat manager, item 2: outcome pending; undo: u2",
+    ]
 
 
 def test_refusal_affected_work_shows_a_decision_about_a_record_it_read(sb: Sandbox) -> None:

@@ -547,6 +547,37 @@ def test_an_in_process_refusal_never_leaves_an_earlier_no_review_code(
     assert lines and lines[-1] == "rc=2", (proc.stdout, proc.stderr)
 
 
+@pytest.mark.parametrize("bad", ["-T x", "-Class X"])
+def test_an_in_process_caller_that_resets_lastexitcode_never_reads_a_binder_failure_as_10(
+    sb: Sandbox, bad: str
+) -> None:
+    """The header's in-process rule (IT FAILS CLOSED): any binder failure, an ambiguous name (-T is
+    -Tag or -ThresholdsFile) or a rejected value, leaves an earlier 10 in place; a caller that sets
+    $global:LASTEXITCODE = 1 before the call reads 1 instead. The first line is the hazard's own
+    control, so the test fails if the binder ever starts setting an exit code."""
+    local = sb.argv(DECISION)[4].replace("'", "''")
+    command = (
+        "$global:LASTEXITCODE = 10; "
+        f"& '{local}' -Gate -Item 1 {bad} 2>$null; "
+        '"without=$LASTEXITCODE"; '
+        "$global:LASTEXITCODE = 1; "
+        f"& '{local}' -Gate -Item 1 {bad} 2>$null; "
+        '"with=$LASTEXITCODE"'
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=str(sb.repo),
+        env=sb.env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
+    )
+    lines = proc.stdout.strip().splitlines()
+    assert lines[-2:] == ["without=10", "with=1"], (proc.stdout, proc.stderr)
+
+
 def test_a_common_parameter_still_binds(sb: Sandbox) -> None:
     proc = sb.run(DECISION, *C_DECISION, "-ErrorAction", "Stop", "-Tag", "refusal-affected-work")
     assert proc.returncode == 0, (proc.stdout, proc.stderr)

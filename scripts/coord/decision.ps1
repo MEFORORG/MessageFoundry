@@ -42,10 +42,13 @@
     3 reversals fleet-wide or 2 of the seat's own decisions inside 24 hours close it for 24 hours);
     the chain is no deeper than two (plan 4.6, below); and the cost rung is not hit (plan 4.7).
     IT FAILS CLOSED. No exit code but 10 is NO-REVIEW, so a crash (1), a usage error (2) or anything
-    else reads as no permission. EXCEPT IN-PROCESS: a value PowerShell's binder rejects (such as
-    -Class X, or a -UsageTimeoutSeconds out of range) sets no exit code for an `& decision.ps1`
-    caller, whose $LASTEXITCODE keeps an earlier command's value, 10 included; such a caller checks
-    $? first. Under `pwsh -File` it exits 1. A read that fails, a seat that cannot be named, and a cost reading
+    else reads as no permission. EXCEPT IN-PROCESS: ANY failure in PowerShell's binder sets no exit
+    code for an `& decision.ps1` caller, whose $LASTEXITCODE keeps an earlier command's value, 10
+    included. A rejected value does it (-Class X, a -UsageTimeoutSeconds out of range), and so does
+    an ambiguous name (-T matches both -Tag and -ThresholdsFile). Checking $? cannot tell the two
+    apart, since a real exit 10 sets it false too. So an in-process caller sets
+    `$global:LASTEXITCODE = 1` before each call and reads only 10 afterwards as NO-REVIEW. Under
+    `pwsh -File` a binder failure exits 1. A read that fails, a seat that cannot be named, and a cost reading
     that is UNKNOWN all answer REVIEW. HALT comes from the cost rung only, and is checked first; the
     Lander is exempt from it (korus roles/COMMON.md, The three usage states). The gate stops at the
     first condition that closes the no-review path before the log is read, so a REVIEW for a kill

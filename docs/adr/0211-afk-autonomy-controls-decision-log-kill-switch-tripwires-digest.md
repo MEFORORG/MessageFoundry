@@ -298,9 +298,11 @@ owner's 2026-10-21 approval of the plan, and the owner may overrule it at review
 `scripts/coord/decision.ps1 -Gate -Item <item> [-Seat <seat>] [-BuildsOn <id>]` answers which path
 a Class B act may take, as one word: **NO-REVIEW** (exit 10), **REVIEW** (exit 11) or **HALT**
 (exit 12). None is 0 or 4, so a crash (1), a usage error (2), the cloud refusal (3) or "spooled"
-(4) never reads as permission. Except in-process: a value PowerShell's binder rejects sets no exit
-code for an `& decision.ps1` caller, whose earlier `$LASTEXITCODE`, 10 included, stands, so such a
-caller checks `$?` first (the script's header, IT FAILS CLOSED). NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
+(4) never reads as permission. Except in-process: any failure in PowerShell's binder, a rejected
+value or an ambiguous name such as `-T` (both `-Tag` and `-ThresholdsFile`), sets no exit code for
+an `& decision.ps1` caller, whose earlier `$LASTEXITCODE`, 10 included, stands. `$?` cannot tell
+that from a real exit 10, so such a caller sets `$global:LASTEXITCODE = 1` before each call and
+reads only 10 afterwards as NO-REVIEW (the script's header, IT FAILS CLOSED). NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
 revert or PR close to undo the act, no Class C path touched, and live state read this turn, which
 the gate cannot see, so the session still checks those. The script's header lists the gate's own
 conditions; in short, NO-REVIEW needs all of them:
