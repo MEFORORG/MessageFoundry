@@ -536,12 +536,15 @@ two hospital engines and the DR engine. Give each an **identical config dir** an
   sets the service to start automatically (`SERVICE_AUTO_START`) on every run, a re-run over an
   existing service included, so a stopped DR engine starts by itself at its next reboot, against the
   cold posture. A manual start type lasts only until the installer's next run, so set it again after
-  every run of the installer: run this on the DR engine VM. It matches
+  every run of the installer: run this on the DR engine VM, in an elevated PowerShell, because
+  changing a service's start type needs one. It matches
   the service by its exact name, as the installer does, because `-Name` also matches a display name;
-  put your `-ServiceName` in `$n` if you changed it from the default `MessageFoundry`:
+  put your `-ServiceName` in `$n` if you changed it from the default `MessageFoundry`. If the change
+  fails, for example in a shell that is not elevated, `-ErrorAction Stop` ends the line at the error,
+  so it never prints the readback as if the change had been made:
 
   ```powershell
-  if ([Environment]::MachineName -ne '<DR-ENGINE-HOST>') { Write-Host "STOP     this must run on <DR-ENGINE-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { $n = 'MessageFoundry'; $svc = Get-Service | Where-Object { $_.Name -eq $n }; if (-not $svc) { Write-Host "STOP     no service is named $n here; nothing changed" } else { Set-Service -InputObject $svc -StartupType Manual; Get-Service | Where-Object { $_.Name -eq $n } | Select-Object Name, Status, StartType } }
+  if ([Environment]::MachineName -ne '<DR-ENGINE-HOST>') { Write-Host "STOP     this must run on <DR-ENGINE-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { $n = 'MessageFoundry'; $svc = Get-Service | Where-Object { $_.Name -eq $n }; if (-not $svc) { Write-Host "STOP     no service is named $n here; nothing changed" } else { Set-Service -InputObject $svc -StartupType Manual -ErrorAction Stop; Get-Service | Where-Object { $_.Name -eq $n } | Select-Object Name, Status, StartType } }
   ```
 
   A manual start type stops only the start at boot. A manual service still starts on demand, so the
@@ -550,9 +553,9 @@ two hospital engines and the DR engine. Give each an **identical config dir** an
   as its next step, and the restart after a re-run of the installer in
   [REMOTE-CONSOLE.md](REMOTE-CONSOLE.md). While a §6 activation has the DR engine carrying the
   traffic, a manual start type means a reboot of its VM leaves no engine running: run the same line
-  with `-StartupType Automatic` once it is up, and with `Manual` again at failback. Setting `Manual`
-  does not stop the service: failback's engine-side step 2 restarts the DR engine, and it runs on
-  after that until it is stopped.
+  with `-StartupType Automatic` once it is up (§6 runbook step 5), and with `Manual` again at
+  failback. Setting `Manual` does not stop the service: failback's engine-side step 2 restarts the
+  DR engine, and it runs on after that until engine-side step 4 stops it.
 - Timing defaults (`[…]` = `[cluster]`, with the invariant `heartbeat < fence < ttl` enforced at
   config load): `heartbeat_seconds = 10`, `leader_fence_timeout_seconds = 20`,
   `leader_lease_ttl_seconds = 30`, `node_timeout_seconds = 30`. `[store].pool_size ≥ 2` is
@@ -732,7 +735,12 @@ Document which pattern you chose; the §6 runbook's sender-repoint step executes
    on-promotion `reset_stale_inflight` re-pends in-flight rows. That holds only for a promotable
    node: a DR engine set `[cluster].promotable = false` (§5.1) never acquires or renews the lease,
    so this start leaves it a non-leader and, with the hospital engines down, the cluster with no
-   leader. Repoint senders per the §5.4 pattern:
+   leader. So if you set it non-promotable, make it promotable before you start it: set
+   `[cluster].promotable = true` in the service config its service reads (the installer's
+   `-ServiceConfig`, [SERVICE.md](SERVICE.md)). A node reads that setting once, when it starts, so
+   on a node that is already running the change waits for its next start. Once the service is up,
+   set its start type to automatic with the §5.1 line, written with `-StartupType Automatic`, so a
+   reboot of its VM while it carries the traffic starts it again. Repoint senders per the §5.4 pattern:
    a global LB / GSLB follows automatically via the health check *once the service is up*; per-DC
    VIPs execute the sender cutover list; with RHI, **advertise the DR /32** now.
 6. **Verify the hospital-side /32 was withdrawn.** If the hospital site advertised the MLLP VIP as a
@@ -781,12 +789,23 @@ So **before you RESUME** the old primary:
    dead-letter rows on promotion).
 2. **Cleanly restart the DR engine service.** The clean stop releases the lease immediately, and
    the primary-DC standby promotes in ≈ one heartbeat. This is §5.3's recovery mechanism, used
-   deliberately as the failback lever.
+   deliberately as the failback lever. If you made the DR engine promotable at activation (runbook
+   step 5), set `[cluster].promotable = false` in its service config again first, so it comes back
+   from this restart unable to take the lease.
 3. Verify the primary-DC node reports `role == "primary"` on `/cluster/nodes`, and that the
    listener DNS has flipped back to the primary subnet (the step-4 `Resolve-DnsName` check, run
    from the primary-DC engine VM).
-4. Check for stuck `INFLIGHT` rows (§5.3) and confirm dispositions are flowing.
-5. Repoint senders back (reverse of the §5.4 cutover, if per-DC VIPs).
+4. **Return the DR engine to cold (§5.1).** The restart in step 2 left it running, so set its
+   start type back to manual and stop it. Run this on the DR engine VM, in an elevated PowerShell,
+   with the same `$n` as the §5.1 line. If either change fails, `-ErrorAction Stop` ends the line
+   at that error, so the readback prints only once both are made:
+
+   ```powershell
+   if ([Environment]::MachineName -ne '<DR-ENGINE-HOST>') { Write-Host "STOP     this must run on <DR-ENGINE-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { $n = 'MessageFoundry'; $svc = Get-Service | Where-Object { $_.Name -eq $n }; if (-not $svc) { Write-Host "STOP     no service is named $n here; nothing changed" } else { Set-Service -InputObject $svc -StartupType Manual -ErrorAction Stop; Stop-Service -InputObject $svc -ErrorAction Stop; Get-Service | Where-Object { $_.Name -eq $n } | Select-Object Name, Status, StartType } }
+   ```
+
+5. Check for stuck `INFLIGHT` rows (§5.3) and confirm dispositions are flowing.
+6. Repoint senders back (reverse of the §5.4 cutover, if per-DC VIPs).
 
 ### The RPO statement — be honest about it
 

@@ -83,10 +83,12 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
   hop is **plaintext** and not encrypted by the engine; when `serve` accepts that is
   [SECURITY.md, Plaintext proxy hop](SECURITY.md#plaintext-proxy-hop).
 - **MLLP data plane:** **MLLP-over-TLS** (`tls=True` per connection). A non-loopback MLLP listener without
-  TLS is **refused at wiring time** (`check_mllp_tls_exposure`). For partners that cross a WAN, prefer the
-  **edge-relay** topology ([`CLOUD-DEPLOYMENT.md`](CLOUD-DEPLOYMENT.md) §5) so MLLP stays on the LAN and
-  the WAN hop rides a private link. That hop is encrypted only where the relay's outbound sets
-  `tls=True` or the link itself encrypts it; that section says how the engine judges it.
+  TLS is **refused** (`check_mllp_tls_exposure`; what the refusal stops is in
+  [`DEPLOYMENT.md`](DEPLOYMENT.md#bind-guard-behavior-summary)). For partners that cross a WAN, prefer the
+  **edge-relay** topology ([`CLOUD-DEPLOYMENT.md`](CLOUD-DEPLOYMENT.md) §5), so the sender's MLLP ends on
+  the LAN, at the relay. The relay's own hop to the cloud engine is MLLP or TCP over a private link, and
+  it is encrypted only where the relay's outbound and the cloud engine's listener both set `tls=True`, or
+  the link itself encrypts it; that section says how the engine judges it.
 - **raw-TCP / X12:** **plaintext-only** (no TLS option), and **exposed-gated** since PR #558 —
   `check_tcp_tls_exposure` **refuses** a non-loopback raw-TCP/X12 bind at startup, parity with the
   MLLP/DICOM/HTTP guards. Keep them loopback-bound, OS-firewalled/segmented, or behind a TLS-terminating
@@ -120,7 +122,9 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
   never traverses the public internet even within the provider.
 - **No public MLLP ingress.** MLLP is never exposed on a public load balancer. Partners reach it via:
   - the **edge-relay** topology (MLLP terminated on-prem near the EHR, forwarded over a private link,
-    encrypted only as the bullet above says — the recommended path), or
+    encrypted only as the *MLLP data plane* bullet in
+    [section 3](#3-encryption-in-transit--no-phi-on-the-wire-in-cleartext) says — the recommended
+    path), or
   - an **internal** L4 NLB reachable only from your private network / VPN (`aws-load-balancer-scheme:
     internal`), never `internet-facing`.
 - **Segment the management plane** (console/IDE → API) from the data plane; keep the API off general-user

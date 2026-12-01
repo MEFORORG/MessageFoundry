@@ -252,7 +252,8 @@ The reference manifest ([`ha-postgres.yaml`](../docker/k8s/ha-postgres.yaml)) se
 The strongest objection to cloud for HL7 is **connectivity**, not compliance: every MLLP message would
 cross a WAN to an on-prem EHR, and MLLP has no native TLS. The industry answer — and MessageFoundry's
 recommended cloud path — is **hybrid**: terminate MLLP **near the EHR** and forward it over a **private
-encrypted link** to the cloud engine.
+link** to the cloud engine. A private link is not by itself an encrypted one: section 5.1 says when the
+engine treats that hop as encrypted, and what each end needs.
 
 ### 5.1 The sender's MLLP ends at the edge relay, and the relay's store buffers the WAN
 
@@ -334,13 +335,17 @@ engine's inbound. The relay answers the real cloud objection (a WAN-crossing, TL
 **without changing the engine** only where its outbound hop is encrypted, as the second bullet
 says:
 
-- The sender's MLLP ends at the relay, on the **LAN** (loopback-or-segment near the EHR). The
-  relay's inbound listener is bound off loopback so the EHR can reach it, so under the default
+- The sender's MLLP ends at the relay, on the **LAN**, on a segment near the EHR. The relay's
+  inbound listener is bound off loopback so the EHR can reach it, so under the default
   enforcement the bind guard refuses it without `tls=True`: at start the engine leaves that
   listener unbound and starts the rest, and `messagefoundry check` refuses the whole config. What
   crosses that refusal is `tls=True` with a certificate on the listener, or `tls_hop_attested` with
   its reason; `serve --allow-insecure-bind` does nothing there
-  ([Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary)).
+  ([Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary)). The attestation fits only a
+  hop that is encrypted end to end by means the engine cannot see: a TLS-terminating proxy or
+  sidecar in front of the listener, or link-layer encryption on the segment
+  ([Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested)). A segment
+  that is only firewalled or isolated carries the feed in cleartext, so do not attest it.
 - The relay→cloud hop rides a **private link** (VPN / Direct Connect / ExpressRoute). The engine
   cannot see that link, so it judges the outbound hop on the outbound's own settings, by the rule
   [`DEPLOYMENT.md`](DEPLOYMENT.md#channel--tls-posture-matrix) and
@@ -353,9 +358,17 @@ says:
   whether the VPN is there or not, and the VPN encrypts the whole hop only where its tunnel runs
   from the relay to the cloud engine; a leg outside the tunnel, such as one between the relay and
   a separate VPN gateway, is cleartext. Direct Connect and ExpressRoute do not encrypt by
-  themselves, so over either without an encrypting layer the honest declaration is
-  `cleartext_accepted`, and MLLP or TCP then crosses the WAN in cleartext. The cloud host must also
-  be on the [`[egress]`](CONFIGURATION.md#egress) allow-list.
+  themselves, so over either, with no encrypting layer, run the hop as `MLLP()` with `tls=True` on
+  both ends: on the relay's outbound, and on the cloud engine's inbound listener, with a
+  certificate. The cloud end has its own bind guard. Its listener is bound off loopback so the
+  load balancer can reach it, so under the default enforcement it is refused without `tls=True`,
+  on the same rule as the relay's listener in the first bullet. `cleartext_accepted` does not
+  help there: it is an outbound declaration only, so on the relay it lets a cleartext outbound
+  send, with a warning, and it never reaches the cloud engine's listener. An inbound `Tcp()`
+  listener has no TLS option at all. So under the default enforcement a cleartext feed over Direct
+  Connect or ExpressRoute can be bound on the cloud end only with `tls_hop_attested`, and over that
+  link the attestation would be false: do not set it. The cloud host must also be on the
+  [`[egress]`](CONFIGURATION.md#egress) allow-list.
 - A WAN outage is a **buffered queue**, not lost messages, within the bounds above.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA

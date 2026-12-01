@@ -1068,12 +1068,17 @@ a PHI instance with **no** allow-list populated, and `block_unlisted_outbound` n
   `[security].web_console_public_address`. The same Plaintext proxy hop section says when each one
   refuses.
 - **MLLP inbound** ([`pipeline/wiring_runner.py`](../messagefoundry/pipeline/wiring_runner.py),
-  `check_mllp_tls_exposure`): a non-loopback MLLP source without `tls=true` raises a `WiringError` at
-  wiring time (before the engine starts). Override (dev only): `serve --allow-insecure-bind`, under the
-  same clamp.
+  `check_mllp_tls_exposure`): a non-loopback MLLP source without `tls=true` raises a `WiringError`
+  wherever that listener would be bound, and what the refusal stops depends on the path. When the
+  engine starts, it stops only that listener: the engine records the listener as failed, leaves it
+  unbound and starts the rest ([ADR 0031](adr/0031-startup-connection-fault-isolation.md)), so `serve`
+  does not exit over it. At least `messagefoundry check`, a reload and a `messagefoundry connection`
+  edit run the same gate through the build check, and refuse the whole config while the listener
+  would be bound. Override (dev only): `serve --allow-insecure-bind`, under the same clamp.
 - **DICOM C-STORE SCP / HTTP / raw-TCP / X12 inbound** (same module): siblings of the MLLP guard —
   `check_dimse_tls_exposure`, `check_http_tls_exposure`, and `check_tcp_tls_exposure` (raw-TCP **and** X12,
-  shipped in PR #558) — each refuses a non-loopback bind without TLS at wiring time. raw-TCP/X12 are
+  shipped in PR #558) — each refuses a non-loopback bind without TLS, on the same paths and with the
+  same effect as the MLLP guard: all four run through one function, `check_inbound_tls_exposure`. raw-TCP/X12 are
   plaintext-only, so for them the supported passes include loopback and `--allow-insecure-bind` (or its
   config twin `[security].require_encryption_for_remote = false`) under the clamp below. OS
   firewall/segmentation is still worth doing, but it clears none of these gates. So every inbound
@@ -1092,8 +1097,9 @@ a PHI instance with **no** allow-list populated, and `block_unlisted_outbound` n
 
 ### Exit codes — a startup-stage refusal exits **3**, not 2
 
-Every refusal listed above happens in `serve`'s pre-flight, before the web server starts, and exits
-**2**. One refusal happens later and exits **3**: the PHI **security-notice deliverability** gate
+Every refusal listed above, except the four inbound listener gates, happens in `serve`'s pre-flight,
+before the web server starts, and exits **2**. The inbound gates do not end `serve`: at start each
+leaves only its own listener unbound, as the MLLP bullet says. One refusal happens later and exits **3**: the PHI **security-notice deliverability** gate
 ([ADR 0167](adr/0167-phi-security-notification-readiness-gates-on-a-deliverable-address-checked-early-in-the-asgi-lifespan.md)).
 On an instance under `[security].enforcement = enforce` with security notices switched on and
 `[alerts].security_notifications_required = true`, it refuses to start when **no enabled
