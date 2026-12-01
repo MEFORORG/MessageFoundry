@@ -8,9 +8,10 @@
 .DESCRIPTION
     THE DIGEST is built from scripts/coord/decision.ps1's log alone, for one UTC day (-Day, default
     today), and holds at least: the kill switch's state; the day's decisions by class; the blind
-    sample; reversals and tripwire hits; every record in the -Window tagged refusal-affected-work
-    (decision.ps1's header, TAGS, cites the rule), with an explicit none line, whatever the kill
-    switch reads; the open Class C questions, bundled; spend (not in the log,
+    sample; reversals and tripwire hits; records in the -Window containing the word
+    refusal-affected-work in their tags or note, decisions listed, others counted (decision.ps1's
+    header, TAGS, cites the rule; ADR 0211 section 5 says what it can miss), with an explicit none
+    line, whatever the kill switch reads; the open Class C questions, bundled; spend (not in the log,
     so it says so); collisions, meaning two sessions logging on one item; Class D commands; and the
     calibration table per seat and class.
 
@@ -244,45 +245,37 @@ foreach ($r in $trip) {
 }
 $md.Add('')
 
-# REFUSAL-AFFECTED WORK: the id, seat and item of each decision tagged refusal-affected-work that
-# the digest reads and recognises, all in one form with no outcome, undo or link, and a count of
-# the other tagged records; ADR 0211 section 5 says what that does and does not protect. The rule
-# is decision.ps1's header (TAGS). Unconditional, so it shows with the kill switch on, and it reads
-# the whole window. Every printed field goes through Get-Short, so a newline in a hand-posted
-# record cannot forge a line.
+# REFUSAL-AFFECTED WORK: records containing the word refusal-affected-work in their tags or note;
+# decisions listed, in one form, others counted. ADR 0211 section 5 says what it prints, what it
+# can miss and what it does not prevent. Every printed field goes through Get-Short, so a newline
+# in a hand-posted record cannot forge a line.
 $md.Add('## Refusal-affected work')
 $md.Add('')
-$md.Add("Every record tagged ``$script:DecisionRefusalTag``, in its tags or as a bare word in its note, in the $Window days ending $Day (the rule is cited in ``scripts/coord/decision.ps1``, TAGS).")
+$md.Add("Decisions whose tags or note contain the word ``$script:DecisionRefusalTag``, in the $Window days ending $Day, are listed below. Other records with it are only counted. A record that only mentions the word also matches (the rule is cited in ``scripts/coord/decision.ps1``, TAGS).")
 $md.Add('')
-$refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag -AlsoNote })
+$refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag })
 $refusalDecisions = @($refusal | Where-Object { $_.kind -eq 'decision' })
 if (-not $res.Complete) {
     $md.Add('The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list.')
 }
 if (-not $refusal.Count) {
-    $md.Add("None: no record read in the window carries the tag ``$script:DecisionRefusalTag``.")
+    $md.Add("None: no record read in the window has the word ``$script:DecisionRefusalTag`` in its tags or note.")
 }
 foreach ($r in $refusalDecisions) {
     $who = if ($r.seat) { "seat $(Get-Short ([string]$r.seat) 40)" } else { 'unknown seat' }
     $item = if ($r.item) { Get-Short ([string]$r.item) 40 } else { '(none)' }
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
     $head = "- ``$(Get-Short ([string]$r.id) 40)`` decision, $who, item $item"
-    # The ruling puts the tag on Class C decisions only; decision.ps1 -Tag enforces it, but a
-    # hand-posted record does not pass through that check, so a breach is named here. A note that
-    # only mentions the tag is no breach, so it gets a question rather than the charge.
-    $class = ([string]$r.class).Trim()
-    if ($class -ne 'C') {
-        $shown = if ($class) { Get-Short $class 40 } else { '(none)' }
-        $head += if (Test-DecisionTagged $r $script:DecisionRefusalTag) {
-            " [Class $shown, not C as the ruling requires]"
-        } else {
-            " [Class $shown; tag appears in the note only; check whether this is a tagged record, because tagged decisions must be Class C]"
-        }
+    # decision.ps1 -Tag puts the tag on Class C only, but a hand-posted record or a mention skips
+    # that check, so any other class gets one warning.
+    if ([string]$r.class -cne 'C') {
+        $shown = if (([string]$r.class).Trim()) { Get-Short ([string]$r.class) 40 } else { '(none)' }
+        $head += " [class `"$shown`": a tagged decision must be Class C, so check this record]"
     }
-    $md.Add("$head${flag}: outcome and undo are not shown in this section")
+    $md.Add("$head${flag}: outcome and undo are not shown in this section; check the decision's log records")
 }
 $others = $refusal.Count - $refusalDecisions.Count
-if ($others) { $md.Add("$others tagged record(s) that are not decisions are not listed here.") }
+if ($others) { $md.Add("$others other record(s) with the word are not listed, because their kind is not ``decision``. They may be mentions, or decisions with a missing or wrong kind.") }
 $md.Add('')
 
 $md.Add('## Class C questions for you, bundled')

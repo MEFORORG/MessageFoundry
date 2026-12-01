@@ -48,10 +48,15 @@
     matches both -Tag and -ThresholdsFile). So does a crash the caller catches. The caller's
     $LASTEXITCODE can then hold an earlier value, 10 included, or one left by a command this script
     ran, so it proves nothing, and $? cannot tell such a failure from a real exit 10, which sets it
-    false too. So an in-process caller sets `$global:LASTEXITCODE = 1` before each call and reads
-    only 10 afterwards as NO-REVIEW. An in-process -Log caller does not take 0 as proof the record
-    was logged: it checks for the printed `LOGGED <id>` line, which comes only after the record is
-    spooled. Under `pwsh -File` a binder failure exits 1. A read that fails, a seat that cannot be named, and a cost reading
+    false too. The rules for an in-process caller:
+      -Gate: A caller must set `$global:LASTEXITCODE = 1` first, and must treat the result as
+        NO-REVIEW only if the call did not throw, the code is 10, and the last line this call
+        printed to its output is exactly `NO-REVIEW`.
+      -Log: A caller must not take 0 as proof that the record was logged. It must check that this
+        call printed `LOGGED <id>`. If that line is missing, the record may still have been logged,
+        so the caller must check the log before trying again. As of this change, `digest.ps1 -Rate`
+        does not check for that line.
+    Under `pwsh -File` a binder failure exits 1. A read that fails, a seat that cannot be named, and a cost reading
     that is UNKNOWN all answer REVIEW. HALT comes from the cost rung only, and is checked first; the
     Lander is exempt from it (korus roles/COMMON.md, The three usage states). The gate stops at the
     first condition that closes the no-review path before the log is read, so a REVIEW for a kill
@@ -98,10 +103,10 @@
     Its rule is the owner ruling of 2026-11-30, record d20261130T212032740-ab4069; condition 5 as
     numbered in korus roles/LANDER.md, section "Work a refusal touched", which is on a pushed korus
     branch and not yet on korus main as of 2026-11-30. digest.ps1's section "Refusal-affected work"
-    lists the id, seat and item of each decision carrying the tag, in `tags` or as a bare word in
-    `note`, where that text told seats to put it until this field existed, and counts the other
-    tagged records; ADR 0211 section 5 says what it shows and what it can miss. It reads only the
-    -Window days ending its -Day, 60 by default, and says so when a read was incomplete.
+    covers records containing the word in `tags` or the note, where that text told seats to put it
+    until this field existed: decisions listed, others counted. A record that only mentions the
+    word matches too. ADR 0211 section 5 says what it prints and what it can miss. It reads only
+    the -Window days ending its -Day, 60 by default, and says so when a read was incomplete.
 
     AN UNKNOWN PARAMETER OR AN EXTRA VALUE IS REFUSED, exit 2, before anything is read or written.
     The script takes named parameters only, so a misspelt -Tags, or a second value after -Tag,

@@ -173,25 +173,26 @@ function Test-DecisionTag([string]$Tag) {
     return $Tag -cmatch '\A[a-z0-9]+(-[a-z0-9]+)*\z'
 }
 
-function Test-DecisionTagged($Record, [string]$Tag, [switch]$AlsoNote) {
-    # True when the record carries $Tag, ignoring case, so a hand-posted record in another case is
-    # still listed rather than missed. Complete-DecisionRecord gives a record from before the field
-    # an empty list; a hand-posted one may hold a bare string or null, which @() reads as well.
-    # -AlsoNote also counts the tag as a bare word in the note, for a tag some text told seats to put
-    # there before the field existed; only the caller knows which tag that is (decision.ps1, TAGS).
-    # Bare means no letter, digit, hyphen or underscore on either side, so `x_refusal-affected-work`
-    # or `refusal-affected-work_followup` does not count, while backticks, quotes, brackets or `=`
-    # around it do. A sentence that mentions the bare word still counts, and is listed: an extra
-    # line, not a missed record.
-    # A hand-posted string may hold several tags, so each entry is split at commas, semicolons and
-    # newlines only; each piece is trimmed of spaces, quotes, backticks and brackets and compared
-    # whole. Tags separated only by spaces are one piece, so prose such as `not <tag>` never matches.
-    $trim = [char[]]" `t`"'``[](){}"
-    foreach ($t in @($Record.tags)) {
-        foreach ($one in ([string]$t -split '[,;\r\n]+')) { if ($one.Trim($trim) -eq $Tag) { return $true } }
+function Test-DecisionTagged($Record, [string]$Tag) {
+    # True when any `tags` entry, or the note, contains $Tag as a bare word, ignoring case: no
+    # letter, digit, hyphen or underscore on either side, so `<tag>-extra` or `x_<tag>` does not
+    # match, while any space, comma, semicolon, quote, bracket or backtick beside it does. Each
+    # entry is matched on its own, every item of a nested list included; a bare string or null
+    # reads as well. A record that only mentions the word still matches, because an extra line is
+    # safer than a missed record (decision.ps1's header, TAGS).
+    $pattern = "(?<![A-Za-z0-9_-])$([regex]::Escape($Tag))(?![A-Za-z0-9_-])"
+    $todo = [System.Collections.Generic.Stack[object]]::new()
+    $todo.Push($Record.tags)
+    while ($todo.Count) {
+        $t = $todo.Pop()
+        if ($null -eq $t) { continue }
+        if ($t -is [System.Collections.IEnumerable] -and $t -isnot [string]) {
+            foreach ($one in $t) { $todo.Push($one) }
+            continue
+        }
+        if ([string]$t -match $pattern) { return $true }
     }
-    if (-not $AlsoNote) { return $false }
-    return [string]$Record.note -match "(?<![A-Za-z0-9_-])$([regex]::Escape($Tag))(?![A-Za-z0-9_-])"
+    return [string]$Record.note -match $pattern
 }
 
 function Complete-DecisionRecord($Record) {
