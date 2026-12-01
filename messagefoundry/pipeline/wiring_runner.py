@@ -5009,7 +5009,8 @@ class RegistryRunner:
 
     async def start_outbound(self, name: str, *, raise_store_fault: bool = False) -> None:
         """RESUME delivery on one outbound connection (a no-op if neither paused nor STOPPED,
-        BACKLOG #5700). The OPPOSITE primitive to the inbound stop/start: it un-pauses DELIVERY, keeping the connector WARM. Takes the reload lock
+        BACKLOG #5700, except that a connector-less lane whose CA check the store stops is held,
+        paused if it was running: see :meth:`_start_outbound_unsafe`). The OPPOSITE primitive to the inbound stop/start: it un-pauses DELIVERY, keeping the connector WARM. Takes the reload lock
         so it can't race a concurrent reload/stop (review M-10). Sharded: owner-only (ADR 0073).
 
         **REFUSES while a #122 log-failure halt is in force and the log is still unwritable** —
@@ -5292,14 +5293,24 @@ class RegistryRunner:
         records the store fault is handed back uncharged.
 
         The park is the ENGINE's (``_gate_parked``), not the calendar's, so it pages
-        (:meth:`_holds_store_faulted_lane`) and the scheduler leaves it alone. It ends when a build
-        succeeds: at least a reload, an operator start or an alert rule's restart builds it again.
+        (:meth:`_holds_store_faulted_lane`), and the scheduler and an alert rule's restart leave it
+        alone. It ends when a build succeeds: at least a reload or an operator start builds it.
         A lane not yet paused may have a row in flight, so it is paused the cooperative way."""
         self._store_held.add(name)
         if name not in self._outbound_paused:
+            log.warning(
+                "outbound connection %r: held parked, because the store stopped its CA check and "
+                "it has no connector; a reload or a start builds it again",
+                name,
+            )
             self._stop_outbound_unsafe(name)
         self._schedule_parked.discard(name)
         self._gate_parked.add(name)
+
+    def outbound_store_held(self, name: str) -> bool:
+        """Whether the engine holds outbound ``name`` because the store stopped its CA check
+        (vault BACKLOG #5147). An alert rule's restart reads it and leaves the lane alone."""
+        return self._holds_store_faulted_lane(name)
 
     def _holds_store_faulted_lane(self, name: str) -> bool:
         """Whether :meth:`_hold_store_faulted_lane` holds outbound ``name`` now: still parked by
@@ -5327,7 +5338,10 @@ class RegistryRunner:
         """Run the buildup and stall checks of each lane this engine shard owns that a fault holds
         parked (:meth:`_pages_suppressed`). The in-flight watch calls it on its own clock, since a
         parked lane never reaches the delivery path that runs them. Each lane's checks are isolated:
-        one that raises is logged, and neither the other lanes nor the watch stop for it."""
+        one that raises is logged, and neither the other lanes nor the watch stop for it. Only the
+        leader pages, as in :meth:`_check_inflight_strands`."""
+        if not self._coordinator.is_leader():
+            return
         for name in sorted(set(self._dr_unbuilt) | self._store_held):
             try:
                 if (
@@ -8775,6 +8789,10 @@ class RegistryRunner:
             )
             if ended is HoldResult.STOPPED:
                 return  # stopped while holding them: they stay INFLIGHT for the next start
+            if ended is HoldResult.ABANDONED and dead.fence is not None:
+                # A pause or halt ended the hold with the rows in flight; the replacement loop
+                # re-pends them before it claims (vault BACKLOG #4770).
+                self._strand(worker, name, held.ids, dead.fence)
             # Cleared on every other end, as each fault arm clears: the loop re-stamps the fence
             # with its own lease, under which a later re-pend of these rows would pass unfenced.
             held.ids.clear()
@@ -11776,7 +11794,7 @@ class RegistryRunner:
         self._lane_stranded[(worker, name)] = _LaneStranded(tuple(ids), fence)
         log.warning(
             "%s worker %r: %d claimed row(s) left in flight; this lane re-pends them before its "
-            "next claim",
+            "next claim while this node leads under the lease they were claimed under",
             worker,
             name,
             len(ids),
@@ -15276,7 +15294,10 @@ class RegistryRunner:
         fault's class only. A check that succeeds ends the run; nothing resolves the page, as
         nothing resolves the pooled dispatcher's ``lane_stuck``. A teardown resets the run."""
         try:
-            await self._check_inflight_strands()
+            # Bounded, so a store that hangs rather than raising counts as a failed check.
+            await asyncio.wait_for(
+                self._check_inflight_strands(), timeout=_INFLIGHT_WATCH_INTERVAL_SECONDS
+            )
         except Exception as exc:
             self._inflight_watch_failures += 1
             log.exception("in-flight watch check failed; the next tick retries")

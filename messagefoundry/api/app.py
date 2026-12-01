@@ -1242,6 +1242,15 @@ async def _alert_control_action(
                 target,
             )
             return
+        if rr.outbound_store_held(target):
+            # The store stopped its CA check and the engine holds it (vault BACKLOG #5147). It
+            # pages while held, so a rule firing on that page would read the CA again each time.
+            _log.info(
+                "alert control_action restart_outbound for %r not run: the store stopped its CA "
+                "check; a reload or an operator start builds it again",
+                target,
+            )
+            return
         try:
             await _alert_restart(rr.restart_outbound, action, target)
         except DrParkedError:
@@ -4705,8 +4714,7 @@ async def _record_refused_control_audit(
     """:func:`_record_control_audit` for a control that was refused: at least an inbound start or
     restart, an outbound start or restart the store stopped, and any start, stop or restart a downed
     graph refused (BACKLOG #5702), whose row carries no ``reason``. ``role`` is the resolved role and ``running`` the lane's state
-    after the refusal, which is not always stopped: at least a lane that failed at boot on a store
-    fault stays unpaused through a start the store stopped.
+    after the refusal, which is not always stopped, so it is read, never assumed.
 
     Written fail-soft, as :func:`_audit_refused_reload`'s row is. The refusal's answer stands
     whether or not the row lands, and a store that stopped the trust-anchor check is likely to
@@ -4819,12 +4827,12 @@ _ANCHOR_STORE_DETAIL = (
     "the engine could not reach its store to check a trust anchor; see the engine log"
 )
 
-#: :data:`_ANCHOR_STORE_DETAIL` for a restart, whose stop half already ran. The connection stays
-#: stopped only until the next start, which need not be an operator's (vault BACKLOG #3746).
+#: :data:`_ANCHOR_STORE_DETAIL` for a restart, whose stop half already ran (vault BACKLOG #3746).
+#: An outbound stays held until a start or a reload builds it; its schedule does not start it
+#: (vault BACKLOG #5147). An inbound's next start may also be its schedule's or a rule's.
 _ANCHOR_STORE_RESTART_DETAIL = (
     "the engine could not reach its store to check a trust anchor, so this restart left the "
-    "connection stopped until its next start, which at least an operator, a schedule or a rule "
-    "can make; see the engine log"
+    "connection stopped until a start or a reload succeeds; see the engine log"
 )
 
 

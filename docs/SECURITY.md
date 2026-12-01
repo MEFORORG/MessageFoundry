@@ -3123,10 +3123,10 @@ would charge each row it claims an attempt, and a finite `max_attempts` would de
 nothing known against the CA. Only the operator route answers it, with the 503 above. The claim is
 the backstop for any other door: a lane still declared in the graph that claims a row with no
 connector while its line records the store fault hands that row back uncharged and is held, as one
-that failed at boot on the fault is at its first claim. The park is the engine's: the calendar
-leaves it alone, and it ends when a build succeeds, at least on a reload, an operator start or a
-rule's restart. So a scheduled lane the fault held stays down after the store is back until one of
-those runs. While it holds, the lane's buildup and stall checks still page (vault BACKLOG #5148).
+that failed at boot on the fault is at its first claim. The park is the engine's: the calendar and
+an alert rule's restart leave it alone, and it ends when a build succeeds, at least on a reload or
+an operator start. So a lane the fault held stays down after the store is back until one of those
+runs. While it holds, the lane's buildup and stall checks still page (vault BACKLOG #5148).
 An operator stop makes the pause the operator's, and then they are silent as on any paused lane.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row

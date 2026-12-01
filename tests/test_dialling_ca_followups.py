@@ -873,6 +873,16 @@ async def test_a_rule_fired_restart_holds_a_lane_the_store_stopped(
         await _alert_control_action(engine, "restart_outbound", "OUT", default_target=False)
         assert not rr.outbound_running("OUT")
         assert rr._holds_store_faulted_lane("OUT")
+        # Held, it pages, and a rule firing on that page leaves it alone rather than reading the
+        # CA again each time. Red under: the control action's store-held guard removed.
+        restarts: list[str] = []
+
+        async def counted(name: str, **_k: Any) -> None:
+            restarts.append(name)
+
+        rr.restart_outbound = counted  # type: ignore[method-assign]
+        await _alert_control_action(engine, "restart_outbound", "OUT", default_target=False)
+        assert restarts == []
     finally:
         await engine.stop()
 

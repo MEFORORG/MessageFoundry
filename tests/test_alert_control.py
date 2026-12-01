@@ -467,6 +467,9 @@ async def test_callback_maps_action_to_runner_restart() -> None:
         def outbound_dr_failed(self, name: str) -> bool:
             return False
 
+        def outbound_store_held(self, name: str) -> bool:
+            return False
+
         async def restart_inbound(self, name: str) -> None:
             self.calls.append(("restart_inbound", name))
 
@@ -592,6 +595,9 @@ class _RecordingRunner:
         return None
 
     def outbound_dr_failed(self, name: str) -> bool:
+        return False
+
+    def outbound_store_held(self, name: str) -> bool:
         return False
 
     async def restart_inbound(self, name: str) -> None:
