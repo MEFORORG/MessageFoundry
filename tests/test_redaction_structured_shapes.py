@@ -503,27 +503,46 @@ _REFERENCE_CEILINGS = {
 _WINDOW_READINGS = 3
 
 
-def _window_reading(text: str) -> tuple[float, float, float]:
-    """``(hostile, ordinary, reference)``: CPU seconds for one window of each, from one interleaved
-    sample."""
+#: Windows per call of each arm, to turn a per-call reading into a per-window one.
+_WINDOWS_PER_CALL = {"hostile": 1, "ordinary": _ORDINARY_PER_CALL, "reference": _REFERENCE_PER_CALL}
+
+
+def _window_reading_with_wall(
+    text: str,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """``(hostile, ordinary, reference)`` CPU seconds for one window of each, from one interleaved
+    sample, and beside it the WALL seconds for one window of each over the same calls. Wall time is
+    read for the record only (BACKLOG #4899: hosted readings); no bound reads it. Reading it adds two
+    ``perf_counter`` calls to each timed call."""
+    wall = dict.fromkeys(_WINDOWS_PER_CALL, 0.0)
+    calls = dict.fromkeys(_WINDOWS_PER_CALL, 0)
+
+    def timed(arm: str, work: Callable[[], object]) -> Callable[[], None]:
+        def call() -> None:
+            start = time.perf_counter()
+            work()
+            wall[arm] += time.perf_counter() - start
+            calls[arm] += 1
+
+        return call
+
     per = interleaved_thread_cpu(
         {
-            "hostile": lambda: redact(text),
-            "ordinary": _ordinary_windows,
-            "reference": _reference_work,
+            "hostile": timed("hostile", lambda: redact(text)),
+            "ordinary": timed("ordinary", _ordinary_windows),
+            "reference": timed("reference", _reference_work),
         },
         min_calls=2,
     )
-    return (
-        per["hostile"],
-        per["ordinary"] / _ORDINARY_PER_CALL,
-        per["reference"] / _REFERENCE_PER_CALL,
-    )
+    arms = ("hostile", "ordinary", "reference")
+    cpu = tuple(per[arm] / _WINDOWS_PER_CALL[arm] for arm in arms)
+    wall_per = tuple(wall[arm] / calls[arm] / _WINDOWS_PER_CALL[arm] for arm in arms)
+    return (cpu[0], cpu[1], cpu[2]), (wall_per[0], wall_per[1], wall_per[2])
 
 
 @pytest.mark.parametrize(("name", "shape"), list(_HOSTILE.items()), ids=list(_HOSTILE))
 def test_a_full_window_of_hostile_structure_stays_affordable(
-    name: str, shape: tuple[str, str]
+    name: str, shape: tuple[str, str], record_property: Callable[[str, object], None]
 ) -> None:
     """One window (the most any clamped caller hands the redactor) of each hostile shape, in thread CPU
     time and the median of ``_WINDOW_READINGS`` readings, must cost under:
@@ -538,24 +557,50 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
     the ratios cancel most of a runner's speed; how far they cancel on a hosted runner is unmeasured.
     ``test_each_pass_grows_linearly_in_its_input`` is the growth arm."""
     text = _hostile(shape, redaction._REDACT_WINDOW)
+    # What the junit report carries for each shape, passing or failing, so hosted readings can be
+    # collected (BACKLOG #4899). Recorded before each bound is read.
+    record_property("window_chars", redaction._REDACT_WINDOW)
+    record_property("window_ordinary_windows_per_call", _ORDINARY_PER_CALL)
+    record_property("window_reference_windows_per_call", _REFERENCE_PER_CALL)
+    record_property("window_reference_ceiling", round(_REFERENCE_CEILINGS[name], 4))
     # A first call of each arm outside the samples, so a cold cache is not charged to the few hostile
     # calls. The hostile one is held to the ceiling, so a ruinous window fails here at once.
     _ordinary_windows()
     _reference_work()
+    wall_start = time.perf_counter()
     start = time.thread_time()
     redact(text)
     first = time.thread_time() - start
+    record_property("window_first_call_cpu_s", round(first, 6))
+    record_property("window_first_call_wall_s", round(time.perf_counter() - wall_start, 6))
     assert first < _WINDOW_CEILING_CPU_SECONDS, f"first call {first:.4f} CPU s on {name}"
     # Collected now, and left running, so a collection is unlikely to land in one hostile call while
     # the collections the redactor itself causes are still charged to it.
     gc.collect()
     # The MEDIAN of _WINDOW_READINGS readings is judged, so one burst of load cannot red the test and
     # one quiet reading cannot green a regression: either needs a majority of the readings.
-    readings = [_window_reading(text) for _ in range(_WINDOW_READINGS)]
+    readings = []
+    for index in range(_WINDOW_READINGS):
+        (h, o, r), (h_wall, o_wall, r_wall) = _window_reading_with_wall(text)
+        readings.append((h, o, r))
+        for key, value in (
+            ("hostile_cpu_s", h),
+            ("ordinary_cpu_s", o),
+            ("reference_cpu_s", r),
+            ("hostile_wall_s", h_wall),
+            ("ordinary_wall_s", o_wall),
+            ("reference_wall_s", r_wall),
+            ("to_reference", h / r),
+            ("to_ordinary", h / o),
+        ):
+            record_property(f"window_reading{index}_{key}", round(value, 6))
     shown = "; ".join(f"hostile {h:.4f} ordinary {o:.4f} reference {r:.4f}" for h, o, r in readings)
     to_reference = statistics.median(h / r for h, _, r in readings)
     to_ordinary = statistics.median(h / o for h, o, _ in readings)
     hostile = statistics.median(h for h, _, _ in readings)
+    record_property("window_median_to_reference", round(to_reference, 6))
+    record_property("window_median_to_ordinary", round(to_ordinary, 6))
+    record_property("window_median_hostile_cpu_s", round(hostile, 6))
     assert to_reference < _REFERENCE_CEILINGS[name], (
         f"{name}: {to_reference:.1f}x the reference, over {_REFERENCE_CEILINGS[name]:.2f} ({shown} CPU s)"
     )
