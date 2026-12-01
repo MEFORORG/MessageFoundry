@@ -26,7 +26,7 @@ import pytest
 from messagefoundry.redaction import UNDER_A_DRIVER_ERROR, safe_exc, safe_traceback
 from messagefoundry.transports import database
 from messagefoundry.transports.base import DeliveryError, NegativeAckError
-from tests._fake_dbapi_driver import DriverError
+from tests._fake_dbapi_driver import STAND_IN_MODULE, DriverError
 from tests._odbc_cancel_fakes import RawConn, never
 from tests.test_backlog2394_database_gate import _aioodbc_serving, _destination, _Rig
 from tests.test_backlog5010_database_gate_discard import _WakingPool
@@ -119,6 +119,8 @@ def test_a_non_driver_error_shaped_like_a_drivers_prints_no_value_on_a_log_line(
 
 class _UnreadableState(DriverError):
     """A driver error whose ``sqlstate`` raises when read."""
+
+    __module__ = STAND_IN_MODULE
 
     @property
     def sqlstate(self) -> str:
@@ -228,6 +230,8 @@ def test_the_connector_and_the_log_chain_read_one_sqlstate() -> None:
 
 class _NamedDriverError(DriverError):
     """A driver error that is not SQLite's, carrying an attribute of SQLite's name."""
+
+    __module__ = STAND_IN_MODULE
 
     sqlite_errorname = "SQLITE_CONSTRAINT"
 
@@ -652,6 +656,8 @@ class _ClassRaises(DriverError):
     """A driver error whose ``__class__`` attribute raises when read, as ``isinstance`` reads it
     for a class that does not match."""
 
+    __module__ = STAND_IN_MODULE
+
     @property  # type: ignore[misc]
     def __class__(self) -> type:
         raise RuntimeError("__class__ read")
@@ -750,6 +756,8 @@ async def test_an_asyncpg_message_is_never_printed_as_a_sqlstate(
 
 class _NoArgs(DriverError):
     """A driver error whose ``args`` is missing when read."""
+
+    __module__ = STAND_IN_MODULE
 
     @property
     def args(self) -> Any:  # type: ignore[override]

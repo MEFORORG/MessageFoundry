@@ -36,7 +36,7 @@ from messagefoundry.store import MessageStatus
 from messagefoundry.transports import database
 from messagefoundry.transports.database import DatabaseLookupExecutor
 from messagefoundry.transports.egress import check_lookup_allowed
-from tests._fake_dbapi_driver import DriverError
+from tests._fake_dbapi_driver import STAND_IN_MODULE, DriverError
 
 # --- a faked aioodbc pool/conn/cursor (no driver, no DB) ----------------------
 
@@ -1059,6 +1059,8 @@ _SECRET_VALUE = "000-00-0000"
 
 class _FakeDriverError(DriverError):
     """A pyodbc-shaped error: SQLSTATE in args[0], driver text that echoes DSN attributes."""
+
+    __module__ = STAND_IN_MODULE
 
 
 @pytest.fixture(scope="module")

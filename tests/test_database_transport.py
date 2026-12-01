@@ -59,7 +59,7 @@ from messagefoundry.transports.database import (
     generic_odbc_tls_unenforced,
 )
 from messagefoundry.transports.egress import check_egress_allowed, check_source_allowed
-from tests._fake_dbapi_driver import DriverError
+from tests._fake_dbapi_driver import STAND_IN_MODULE, DriverError
 from tests.test_poll_source_tick_ceilings import _CapturingSink
 
 INSERT = "INSERT INTO obs (mrn, val) VALUES (:mrn, :val)"
@@ -1923,6 +1923,8 @@ def test_poll_log_line_names_an_error_with_no_arguments_by_type_alone() -> None:
 class _UnclassifiableError(DriverError):
     """An error whose ``sqlstate`` property raises something ``getattr`` does not swallow."""
 
+    __module__ = STAND_IN_MODULE
+
     @property
     def sqlstate(self) -> str:
         raise RuntimeError("no state")
@@ -2151,6 +2153,8 @@ async def test_source_poll_failure_reaches_a_sink_as_a_multiline_traceback(
 
 class _UnprintableDriverError(DriverError):
     """A driver-shaped error whose ``__str__`` raises."""
+
+    __module__ = STAND_IN_MODULE
 
     def __str__(self) -> str:
         raise AttributeError("no message")

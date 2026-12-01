@@ -162,6 +162,23 @@ def test_a_module_name_that_is_no_exact_str_cannot_claim_pyodbc(
     assert not redaction.args_hold_a_sqlstate(liar(_VALUE))
 
 
+def test_a_subclass_another_module_defines_is_not_read_as_pyodbcs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails closed: a class from another module that inherits pyodbc's error can carry other
+    text in ``args[0]``, so only the exact type's module counts. Red while the whole MRO was
+    matched, when it printed ``[MRN42]``."""
+    _driver_module(monkeypatch, "pyodbc")
+    wrapper = type("Wrapper", (_error_class("pyodbc"),), {"__module__": "somelib.errors"})
+    exc = wrapper(_VALUE, "no row")
+    assert redaction.raised_by_a_driver(exc)
+    assert not redaction.args_hold_a_sqlstate(exc)
+    assert driver_sqlstate_of(exc) is None
+    assert _VALUE not in _line(exc)
+    assert _VALUE not in redaction.safe_exc(exc)
+    assert database._safe_db_error(exc) == "Wrapper [driver message withheld]"
+
+
 class _UnreadableState(Exception):
     """A pyodbc-shaped error whose ``sqlstate`` raises when read."""
 
@@ -194,6 +211,30 @@ def test_the_credential_free_detail_fallback_never_renders_the_text_again() -> N
     assert detail == "_FlakyState [message withheld: RuntimeError while rendering it]"
     assert "synthetic-secret" not in detail
     assert "db.example.test" not in detail
+
+
+class _CountedState(Exception):
+    """A pyodbc-shaped error that counts reads of its ``sqlstate``, which is None."""
+
+    __module__ = "pyodbc"
+    reads = 0
+
+    @property
+    def sqlstate(self) -> None:
+        type(self).reads += 1
+
+
+def test_the_credential_free_detail_reads_the_state_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review round-f7ab37fd, finding 2: a shown state was rendered a second time through
+    ``_safe_db_error``, which read the attribute again; a read that changed could then print the
+    error's text. The line is built from the one read now."""
+    _driver_module(monkeypatch, "pyodbc")
+    monkeypatch.setattr(_CountedState, "reads", 0)
+    detail = database._credential_free_detail(
+        _CountedState("23000", f"dup ({_VALUE}) (2627) (SQLExecDirectW)")
+    )
+    assert detail == "_CountedState [23000] driver error 2627"
+    assert _CountedState.reads == 1
 
 
 def test_the_credential_free_detail_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:

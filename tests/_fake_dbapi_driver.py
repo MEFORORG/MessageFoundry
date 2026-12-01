@@ -28,9 +28,10 @@ sys.modules.setdefault(STAND_IN_MODULE, sys.modules[__name__])
 
 #: Top-level module names whose errors the tests read as pyodbc's, ``args[0]`` a SQLSTATE: this
 #: stand-in, and the synthetic modules ``tests/test_database_driver_error_text.py`` and
-#: ``tests/test_b611_database_connector.py`` build for pyodbc's shape. The allow-list matches any
-#: class an error inherits, so a class that inherits one of these counts too. A fake of any other
-#: driver is built under a module name not listed here, and inherits none of these classes.
+#: ``tests/test_b611_database_connector.py`` build for pyodbc's shape. The allow-list reads only
+#: the error's exact type's module, so a test subclass of :class:`DriverError` that stands in for
+#: pyodbc sets ``__module__ = STAND_IN_MODULE`` itself; one that does not is read as no pyodbc
+#: error. A fake of any other driver is built under a module name not listed here.
 PYODBC_STAND_INS = frozenset({STAND_IN_MODULE, "synthetic_w5_dbapi_driver", "b611_fake_driver"})
 
 

@@ -3634,7 +3634,10 @@ def _a_driver_class(kind: type) -> bool:
 #: errors hold their message there. A driver that names its state in a ``sqlstate`` attribute, as
 #: asyncpg and psycopg do, still names it (:func:`driver_sqlstate_of`); one that does neither,
 #: psycopg2 among them, whose state is ``pgcode``, names no SQLSTATE in text. This list governs
-#: the traceback line and the DATABASE connector only. The store's own reader,
+#: at least every driver line :func:`safe_exc` and :func:`safe_traceback` print, which reach log
+#: lines, alert reasons and stored details engine-wide, and the DATABASE connector's own text.
+#: Before it, any driver's error but asyncpg's printed a five-character ``args[0]`` as a SQLSTATE
+#: on each of those. The store's own reader,
 #: ``store.base.driver_sqlstate``, does not consult it, and still reads ``args[0]`` as a SQLSTATE
 #: for a server driver's error whose ``sqlstate`` is absent or None, at least asyncpg's
 #: ``InterfaceError`` (vault BACKLOG #8353, item 3).
@@ -3642,11 +3645,12 @@ _SQLSTATE_IN_ARGS_DRIVERS = frozenset({"pyodbc"})
 
 
 def args_hold_a_sqlstate(exc: BaseException) -> bool:
-    """Whether ``exc``'s class, or a class it inherits, is from a package in
-    :data:`_SQLSTATE_IN_ARGS_DRIVERS`, so its ``args[0]`` is a SQLSTATE rather than a message. A
-    ``__module__`` that is not an exact ``str`` does not count. A subclass another module defines
-    counts too, so it is read as pyodbc's: the engine defines none today.
-    :func:`driver_sqlstate_of`, the traceback line's reader, reads a state from ``args[0]`` only
+    """Whether ``exc``'s own class, by its exact type, is from a package in
+    :data:`_SQLSTATE_IN_ARGS_DRIVERS`, so its ``args[0]`` is a SQLSTATE rather than a message.
+    pyodbc raises its own classes. A subclass another module defines does not count, whatever it
+    inherits, since it can carry other text in ``args[0]``; nor does a ``__module__`` that is not an
+    exact ``str``. :func:`driver_sqlstate_of`, which :func:`safe_exc`'s and
+    :func:`safe_traceback`'s driver lines read, reads a state from ``args[0]`` only
     for such an error, and the DATABASE connector's ``_shown_state`` names a state read from
     ``args[0]`` only for one; for any other error it names a state only from the error's own
     ``sqlstate`` attribute, as a copy of its data (:func:`sqlstate_text`), and only when that
@@ -3656,11 +3660,8 @@ def args_hold_a_sqlstate(exc: BaseException) -> bool:
     state is named from its ``args[0]``; that does not raise, so this runs on every link of a
     traceback."""
     try:
-        return any(
-            type(kind.__module__) is str
-            and str.split(kind.__module__, ".")[0] in _SQLSTATE_IN_ARGS_DRIVERS
-            for kind in type(exc).__mro__
-        )
+        name = type(exc).__module__
+        return type(name) is str and str.split(name, ".")[0] in _SQLSTATE_IN_ARGS_DRIVERS
     except Exception:  # noqa: BLE001 - fail closed: an unreadable class names no state from args
         return False
 

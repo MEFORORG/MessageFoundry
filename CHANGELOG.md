@@ -7,15 +7,18 @@ All notable changes to MessageFoundry are documented here. The format follows
 ## [Unreleased]
 
 ### Security
-- **On the traceback line and in the DATABASE connector, only pyodbc's error names a SQLSTATE
-  from its first argument.** Which drivers hold their message there, rather than a state, was a
-  list naming asyncpg alone. So the message of any other DB-API driver's error, at least
-  psycopg's, psycopg2's and duckdb's, would have printed as a SQLSTATE on a logged traceback line
-  when it was five digits or uppercase letters, such as an identifier. The DATABASE connector
-  itself loads only pyodbc, through aioodbc, so those drivers' errors never reached its log lines
-  or stored error. The list is now of the drivers whose first argument IS a state: pyodbc alone.
-  Any other driver's error names a state only from its own `sqlstate` attribute, as asyncpg's and
-  psycopg's carry; otherwise it names none, for example `<type> [driver message withheld]`. The
+- **Only pyodbc's own error names a SQLSTATE from its first argument.** Which drivers hold their
+  message there, rather than a state, was a list naming asyncpg alone. So the message of any
+  other driver's error, at least psycopg's, psycopg2's and duckdb's, and of any subclass of
+  pyodbc's error, would have printed as a SQLSTATE when it was five digits or uppercase letters,
+  such as an identifier. That covered at least every driver line the engine's redaction prints:
+  traceback lines in the log, and the one-line reason `safe_exc` gives, which reaches alert
+  reasons, stored details and log lines engine-wide. The DATABASE connector itself loads only
+  pyodbc, through aioodbc, so those other drivers' errors never reached its own text. The list is
+  now of the drivers whose first argument IS a state, pyodbc alone, read from the error's exact
+  class: a subclass another module defines is not read as pyodbc's. Any other driver's error
+  names a state only from its own `sqlstate` attribute, as asyncpg's and psycopg's carry;
+  otherwise it names none, for example `psycopg.errors.UniqueViolation: [driver message withheld]`. The
   store's own SQLSTATE reader, which the store CLI and its close log print from, is unchanged and
   still reads the first argument of an asyncpg error with no `sqlstate`. The connector still
   classifies an error by that shape, so its disposition is unchanged. Two of the connector's

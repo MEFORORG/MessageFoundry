@@ -3101,11 +3101,18 @@ def _safe_db_error(
             # A driver's error reads as one with no state at all, so the line does not show
             # whether its withheld message had a SQLSTATE's shape (vault BACKLOG #8353, item 4).
             return _withheld(exc) if driver else f"{type(exc).__name__} [message withheld]"
-        code = _driver_code(str(exc))
+        return _state_line(exc, shown)
     except Exception as failure:  # noqa: BLE001 - see docstring
         return (
             f"{type(exc).__name__} [message withheld: {type(failure).__name__} while rendering it]"
         )
+
+
+def _state_line(exc: BaseException, shown: str) -> str:
+    """``<type> [<state>]``, with the driver's native error number when its text carries one: the
+    line for an error whose state :func:`_shown_state` names. It raises where ``str(exc)`` does;
+    its callers catch that."""
+    code = _driver_code(str(exc))
     return f"{type(exc).__name__} [{shown}]" + (f" driver error {code}" if code else "")
 
 
@@ -6090,15 +6097,15 @@ def _credential_free_detail(exc: BaseException) -> str:
     such as ``KeyError('MRN42')``, is named by its type alone, as one with no such shape is, so the
     detail does not show which it was (vault BACKLOG #8353, item 4). It never raises: an error
     whose state cannot be read, such as one whose ``sqlstate`` attribute raises, is named by its
-    type and a fixed note. That note is built here, never by a second render, which could read
-    the attribute again, find nothing, and print the error's text."""
+    type and a fixed note. The line is built once, from the state read once: a second render
+    could read the attribute again, find nothing, and print the error's text."""
     try:
         shown = _shown_state(_log_sqlstate(exc), exc)
+        return _state_line(exc, shown) if shown else type(exc).__name__
     except Exception as failure:  # noqa: BLE001 - see docstring: its callers are error arms
         return (
             f"{type(exc).__name__} [message withheld: {type(failure).__name__} while rendering it]"
         )
-    return _safe_db_error(exc) if shown else type(exc).__name__
 
 
 #: Row ceiling for one ``db_lookup`` call when its ``DatabaseLookup`` sets no ``max_rows``
