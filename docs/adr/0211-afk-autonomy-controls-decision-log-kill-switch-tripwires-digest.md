@@ -168,8 +168,8 @@ commands; and a calibration table. Added 2026-11-30: a section "Refusal-affected
 rule `decision.ps1`'s header (TAGS) cites. It reads the `-Window` days ending the digest's day.
 
 - It lists, in one form, the id, seat and item of each **decision** whose `tags` or note
-  contains the word `refusal-affected-work`, with one warning where its class is not `C`, ignoring
-  case. Other records with the word are only counted, since their kind is not `decision`; they may be
+  contains the word `refusal-affected-work`, with one warning where its class is not exactly the
+  string `C` or `c`. Other records with the word are only counted, since their kind is not `decision`; they may be
   mentions, or decisions with a missing or wrong kind. A record that only mentions the word also
   matches.
 - It prints no outcome, undo, `ref` or `buildsOn` field, and the line's form never depends on

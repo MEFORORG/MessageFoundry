@@ -254,7 +254,8 @@ $md.Add('')
 $md.Add("Decisions whose tags or note contain the word ``$script:DecisionRefusalTag``, in the $Window days ending $Day, are listed below. Other records with it are only counted. A record that only mentions the word also matches (the rule is cited in ``scripts/coord/decision.ps1``, TAGS).")
 $md.Add('')
 $md.Add('Log records can show blind-sample choices you have not rated, from this day or another. This section does not say when it is safe to open one.')
-$refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag })
+$md.Add('')
+$refusal =@($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag })
 $refusalDecisions = @($refusal | Where-Object { $_.kind -eq 'decision' })
 if (-not $res.Complete) {
     $md.Add('The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list.')
@@ -268,12 +269,13 @@ foreach ($r in $refusalDecisions) {
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
     $head = "- ``$(Get-Short ([string]$r.id) 40)`` decision, $who, item $item"
     # decision.ps1 -Tag puts the tag on Class C only, but a record can reach the log without that
-    # check, so any class other than C, ignoring case, gets one warning. The value is compared as
-    # it is, untrimmed, so a C with extra spaces is warned about too; it is trimmed only to show it.
+    # check, so any class that is not exactly the string C or c gets one warning. The comparison is
+    # ordinal and untrimmed. The value is tidied only to show it.
+    $isC = $r.class -is [string] -and [string]::Equals($r.class, 'C', [StringComparison]::OrdinalIgnoreCase)
     $class = [string]$r.class
-    if ($class -cne 'C' -and $class -cne 'c') {
+    if (-not $isC) {
         $shown = if ($class.Trim()) { Get-Short $class 40 } else { '(none)' }
-        $head += " [class `"$shown`": not C, or C with extra spaces; this record may only mention the word]"
+        $head += " [class `"$shown`": the stored value is not exactly the string C or c; this record may only mention the word]"
     }
     $md.Add("$head${flag}: outcome and undo are not shown in this section")
 }

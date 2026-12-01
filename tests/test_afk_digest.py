@@ -491,13 +491,25 @@ C: dict[str, Any] = {"class": "C"}
 ADVICE = ("check this record", "check the decision", "finish your", "only after", "before you open")
 
 
-def refusal_section(out: str) -> list[str]:
+def intro(day: str) -> str:
+    """The section's whole intro line, for the default 60-day window ending `day`."""
+    return (
+        f"{INTRO}, in the 60 days ending {day}, are listed below. Other records with it are only "
+        "counted. A record that only mentions the word also matches (the rule is cited in "
+        "`scripts/coord/decision.ps1`, TAGS)."
+    )
+
+
+def refusal_section(out: str, day: str = TODAY) -> list[str]:
     """Every line of the section after its heading, intro and the always-printed line, up to the
-    next heading. Every digest run through it proves that line is there, right after the intro."""
+    next heading. Every digest run through it proves the whole intro, then that line right after
+    it and a blank line after that, which the raw output is checked for since blank lines are
+    dropped below."""
     assert out.count(REFUSAL) == 1, out
     body = out.split(REFUSAL, 1)[1].split("\n## ", 1)[0]
+    assert f"\n{ALWAYS}\n\n" in body, body
     lines = [ln for ln in body.splitlines() if ln.strip()]
-    assert lines[0].startswith(INTRO), lines
+    assert lines[0] == intro(day), lines
     assert lines[1] == ALWAYS, lines
     text = "\n".join(lines).lower()
     for advice in ADVICE:
@@ -507,7 +519,8 @@ def refusal_section(out: str) -> list[str]:
 
 def warn(value: str) -> str:
     return (
-        f'[class "{value}": not C, or C with extra spaces; this record may only mention the word]'
+        f'[class "{value}": the stored value is not exactly the string C or c; this record may '
+        "only mention the word]"
     )
 
 
@@ -662,16 +675,20 @@ def test_refusal_affected_work_keeps_the_form_for_a_decision_linked_to_a_drawn_o
         assert leak not in text, leak
 
 
+@pytest.mark.timeout(GUARDED_TIMEOUT_S)
 def test_refusal_affected_work_never_says_when_to_open_an_earlier_days_drawn_record(
     sb: Sandbox,
 ) -> None:
-    """An unrated Class B decision drawn on an EARLIER day that mentions the word: today's digest
-    lists it under the always-printed line, with the class warning, and never tells the owner to
-    check, open or finish anything (refusal_section checks that wording on every run)."""
+    """An unrated Class B decision drawn on an EARLIER day that mentions the word: both that
+    day's digest and today's list it under the always-printed line, with the class warning, and
+    never tell the owner to check, open or finish anything (refusal_section checks that wording
+    on every run)."""
     earlier = days_before(1)
     drawn = rec(day=earlier, item="8", recommendation="go", note=f"mentions {TAG}")
     seed_vault(sb, [drawn])
-    assert f"### `{drawn['id']}`" in digest(sb, "-Day", earlier, "-Sample", "1"), "not drawn"
+    first = digest(sb, "-Day", earlier, "-Sample", "1")
+    assert f"### `{drawn['id']}`" in first, "not drawn"
+    assert refusal_section(first, earlier) == [line(drawn, warn("B"))]
     out = digest(sb, "-Sample", "0")
     assert refusal_section(out) == [line(drawn, warn("B"))]
 
@@ -709,12 +726,18 @@ def test_refusal_affected_work_shows_with_the_kill_switch_on(sb: Sandbox) -> Non
 
 
 def test_refusal_affected_work_warns_on_any_class_but_c(sb: Sandbox) -> None:
-    """No warning for exactly `C` or `c`, ignoring case: `c` would fail a case-sensitive
-    comparison. A padded `C` is not trimmed before the comparison, so it is warned about. One
-    warning form for any other class, showing the trimmed value; values longer than 40 characters
-    are shortened, and no class shows as `(none)`."""
+    """No warning for the string `C` or `c`. The comparison is ordinal and untrimmed, so a padded
+    `C`, a `C` with a character a culture comparison can ignore, and a list holding `C` are all
+    warned about. One warning form for any other class, showing the value as text with
+    surrounding spaces trimmed (a list holding `C` shows as `C`); values longer than 40
+    characters are shortened, and no class shows as `(none)`. `c` would fail a case-sensitive
+    comparison."""
     quiet = [rec(item=str(n), tags=[TAG], **{"class": v}) for n, v in enumerate(("C", "c"))]
-    loud_cases = [
+    loud_cases: list[tuple[Any, str]] = [
+        ("C\u200b", "C\u200b"),
+        ("C\u00ad", "C\u00ad"),
+        ("C\u0000", "C\u0000"),
+        (["C"], "C"),
         (" C ", "C"),
         ("Class C", "Class C"),
         ("B", "B"),
@@ -753,7 +776,9 @@ def test_refusal_affected_work_flags_a_spooled_record_and_an_unread_list(sb: San
     did = next(ln for ln in logged.stdout.splitlines() if ln.startswith("LOGGED ")).split()[1]
     sb.set_state(fail=True)
     record = {"id": did, "seat": "manager", "item": "6"}
-    assert refusal_section(digest(sb, "-Day", id_day(did), "-Sample", "0", code=4)) == [
+    assert refusal_section(
+        digest(sb, "-Day", id_day(did), "-Sample", "0", code=4), id_day(did)
+    ) == [
         REFUSAL_UNREAD,
         line(record, flag=" (spooled, not yet posted)"),
     ]
@@ -768,5 +793,5 @@ def test_end_to_end_a_record_logged_with_the_tag_is_in_the_digest(sb: Sandbox) -
     plain = sb.run(DECISION, *args)
     assert plain.returncode == 0, plain.stderr
     did = next(ln for ln in tagged.stdout.splitlines() if ln.startswith("LOGGED ")).split()[1]
-    lines = refusal_section(digest(sb, "-Day", day, "-Sample", "0"))
+    lines = refusal_section(digest(sb, "-Day", day, "-Sample", "0"), day)
     assert lines == listed({"id": did, "seat": "manager", "item": "9"})

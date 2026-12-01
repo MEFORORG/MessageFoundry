@@ -58,7 +58,7 @@
         call printed `LOGGED <id>`. If that line is missing, the record may still have been logged,
         so the caller must check the log before trying again. A saved gate answer is not permission
         to act. For an unreviewed Class B decision, if this call printed no `GATE <word>`, do not
-        act on its result. A saved HALT still means do not act. At least two callers do not follow
+        do the act. A saved HALT still means do not act. At least two callers do not follow
         the `LOGGED` rule: `digest.ps1 -Rate` does not check for `LOGGED <id>`, and
         `afk-tripwire.ps1` treats a missing `LOGGED <id>` as proof that nothing was recorded, which
         may be wrong.
