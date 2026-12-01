@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -476,38 +477,157 @@ def test_a_stopped_commit_is_recorded_without_the_command_text(sb: Sandbox) -> N
     assert "SECRET-WORD" not in text
 
 
-# ------------------------------------------------------------------ the owner-approval marker
+# ------------------------------------------------------------------ the commit stop's readings
 
 
-def test_the_owner_marker_lets_a_stopped_act_run_and_is_recorded(sb: Sandbox) -> None:
-    repo = _staged(sb)
-    out = _run(sb, f"git commit -m x {MARKER}", cwd=repo, cloud=False)
-    assert out is not None and not _denied(out), out
-    assert "owner-approval marker" in out["additionalContext"]
-    (spooled,) = sb.spool()
-    rec = json.loads(spooled.read_text(encoding="utf-8"))
-    assert rec["outcome"] == "owner-marker" and rec["note"].startswith("RAN UNDER THE OWNER MARKER")
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        # The outer text holds the shell's escape character, so the stop reading differs from the
+        # literal one; both find the same body, and only the stop reading's visit collects it.
+        pytest.param("bash -c 'git commit -m x'; ls C:\\x", "Bash", id="bash-c-backslash"),
+        pytest.param('bash -c "git commit -m x"; echo a\\"b', "Bash", id="bash-c-escaped-quote"),
+        pytest.param(
+            "pwsh -Command 'git commit -m x'; Write-Output 'a`b'", "PowerShell", id="pwsh-backtick"
+        ),
+        pytest.param(
+            "pwsh -Command 'git commit -m x'; Get-Item C:\\x", "PowerShell", id="pwsh-backslash"
+        ),
+    ],
+)
+def test_a_commit_behind_a_shell_c_is_stopped_whatever_escapes_the_outer_text_holds(
+    sb: Sandbox, command: str, tool: str
+) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, tool=tool, cwd=repo)), command
 
 
-def test_the_marker_counts_after_an_escaped_quote(sb: Sandbox) -> None:
-    repo = _staged(sb)
-    out = _run(sb, f'git commit -m "a \\" b" {MARKER}', cwd=repo)
-    assert out is not None and not _denied(out), out
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        pytest.param("bash -c 'git status'; ls C:\\x", "Bash", id="bash-c-no-commit"),
+        pytest.param("bash -c 'echo \"git commit -m x\"'; ls C:\\x", "Bash", id="bash-c-mention"),
+        pytest.param(
+            "pwsh -Command 'git status'; Write-Output 'a`b'", "PowerShell", id="pwsh-no-commit"
+        ),
+    ],
+)
+def test_a_shell_c_without_a_commit_runs_whatever_escapes_the_outer_text_holds(
+    sb: Sandbox, command: str, tool: str
+) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, tool=tool, cwd=repo)), command
+
+
+def test_a_shell_c_commit_with_no_class_c_change_runs(sb: Sandbox) -> None:
+    repo = _seed(sb)
+    _write(repo, "docs/a.md", "changed\n")
+    _git(repo, "add", "docs/a.md")
+    assert not _denied(_run(sb, "bash -c 'git commit -m x'; ls C:\\x", cwd=repo))
 
 
 @pytest.mark.parametrize(
     "command",
     [
-        pytest.param(f"git commit -m '{MARKER}'", id="in-a-quoted-message"),
-        pytest.param(f'git commit -m "{MARKER}"', id="in-a-double-quoted-message"),
-        pytest.param(f"git commit -F - <<'EOF'\nsubject\n{MARKER}\nEOF", id="in-a-heredoc"),
-        pytest.param("git commit -m x # mefor-class-c-owner-ok", id="wrong-case"),
-        pytest.param("git commit -m x # MEFOR-CLASS-C-OWNER-OKAY", id="longer-word"),
+        # git takes any unambiguous abbreviation of a long option: these are --message, --cleanup
+        # and --unified, each followed by its value, which is not a path.
+        pytest.param('git commit --m "x"', id="dash-dash-m"),
+        pytest.param("git commit --c strip -m x", id="dash-dash-c"),
+        pytest.param("git commit --unified 3 -m x", id="unified"),
+        pytest.param("git commit -U 3 -m x", id="short-U"),
+        pytest.param("git commit --inc -m x", id="include-abbreviated"),
     ],
 )
-def test_a_marker_that_is_not_a_comment_does_not_count(sb: Sandbox, command: str) -> None:
-    repo = _staged(sb)
+def test_a_long_option_s_value_is_not_read_as_a_pathspec(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
     assert _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_an_abbreviated_option_with_no_class_c_change_in_the_commit_runs(sb: Sandbox) -> None:
+    repo = _seed(sb)
+    _write(repo, "docs/a.md", "changed\n")
+    _git(repo, "add", "docs/a.md")
+    assert not _denied(_run(sb, "git commit --m x", cwd=repo))
+    _write(repo, "scripts/hooks/g.ps1", "changed\n")
+    _git(repo, "add", "scripts/hooks/g.ps1")
+    # A real pathspec after the value still limits the commit to that path.
+    assert not _denied(_run(sb, "git commit --c strip -m x docs/a.md", cwd=repo))
+    # --dry abbreviates --dry-run, which records nothing.
+    assert not _denied(_run(sb, "git commit --dry -m x", cwd=repo))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("echo ${#x}; git commit -m x", id="length-expansion"),
+        pytest.param("echo $(date)#tag; git commit -m x", id="after-command-substitution"),
+        pytest.param("echo ${x}#y; git commit -m x", id="after-parameter-expansion"),
+        pytest.param("echo a#b; git commit -m x", id="mid-word"),
+    ],
+)
+def test_a_hash_inside_a_word_is_not_a_comment(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git status # git commit -m x", id="after-space"),
+        pytest.param("git status;# git commit -m x", id="after-separator"),
+        pytest.param("(git status)# git commit -m x", id="after-a-subshell"),
+        pytest.param("echo $(date) # git commit -m x", id="after-substitution-and-space"),
+    ],
+)
+def test_a_commit_in_a_comment_runs(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_a_moved_repository_is_not_judged_as_a_later_cd_s(sb: Sandbox, tmp_path: Path) -> None:
+    # The cd'd repository has a Class C change staged; GIT_DIR points the commit at another one, so
+    # the cd'd repository's index is not what commits, and the hook must not judge it as if it were.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    git_dir = (other / ".git").as_posix()
+    posix = repo.as_posix()
+    for command in [
+        f"export GIT_DIR='{git_dir}'; cd '{posix}'; git commit -m x",
+        f"export GIT_DIR='{git_dir}'; git -C '{posix}' commit -m x",
+        f"GIT_DIR='{git_dir}' bash -c 'cd \"{posix}\" && git commit -m x'",
+    ]:
+        assert not _denied(_run(sb, command, cwd=tmp_path)), command
+    out = _run(
+        sb,
+        f"$env:GIT_DIR='{git_dir}'; Set-Location '{repo}'; git commit -m x",
+        tool="PowerShell",
+        cwd=tmp_path,
+    )
+    assert not _denied(out)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("$env:GIT_INDEX_FILE='x'; git commit -m x", id="no-spaces"),
+        pytest.param("$env:GIT_INDEX_FILE = 'x'; git commit -m x", id="spaced"),
+        pytest.param("${env:GIT_INDEX_FILE}='x'; git commit -m x", id="braced"),
+    ],
+)
+def test_a_powershell_index_move_is_seen(sb: Sandbox, command: str) -> None:
+    # The commit records the other index, which the hook cannot read, so it judges nothing rather
+    # than the default index's Class C change.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+
+
+def test_a_plain_commit_after_an_unrelated_env_write_is_still_judged(sb: Sandbox) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    out = _run(sb, "$env:GIT_AUTHOR_NAME='t'; git commit -m x", tool="PowerShell", cwd=repo)
+    assert _denied(out)
+    assert _denied(_run(sb, "export GIT_AUTHOR_NAME=t; git commit -m x", cwd=repo))
 
 
 # ------------------------------------------------------------------ the same denial twice
@@ -621,12 +741,14 @@ def test_a_sidechain_entry_is_not_an_owner_turn(sb: Sandbox, tmp_path: Path) -> 
     assert _denied(_run(sb, CMD, transcript_path=str(t)))
 
 
-def test_a_retry_under_the_owner_marker_runs_and_is_recorded(sb: Sandbox, tmp_path: Path) -> None:
+def test_a_retry_carrying_the_marker_in_its_own_text_is_still_stopped(
+    sb: Sandbox, tmp_path: Path
+) -> None:
     t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2))
     out = _run(sb, f"{CMD} {MARKER}", cloud=False, transcript_path=str(t))
-    assert out is not None and not _denied(out), out
+    assert _denied(out), out
     (spooled,) = sb.spool()
-    assert json.loads(spooled.read_text(encoding="utf-8"))["outcome"] == "owner-marker"
+    assert json.loads(spooled.read_text(encoding="utf-8"))["outcome"] == "stopped"
 
 
 def test_an_accepted_run_between_denials_starts_the_count_again(
@@ -642,10 +764,7 @@ def test_denials_of_the_marked_command_count_too(sb: Sandbox, tmp_path: Path) ->
     marked = f"{CMD} {MARKER}"
     t = _transcript(tmp_path, _use(1, marked), _result(1), _use(2, marked), _result(2))
     assert _denied(_run(sb, CMD, transcript_path=str(t)))
-    out = _run(sb, marked, cloud=False, transcript_path=str(t))
-    assert out is not None and not _denied(out)
-    (spooled,) = sb.spool()
-    assert json.loads(spooled.read_text(encoding="utf-8"))["outcome"] == "owner-marker"
+    assert _denied(_run(sb, marked, transcript_path=str(t)))
 
 
 @pytest.mark.parametrize(
@@ -847,7 +966,6 @@ def test_a_merge_with_no_repo_judges_the_directory_s_origin(sb: Sandbox) -> None
             {},
             id="look-alike-host",
         ),
-        pytest.param(f"{MERGE} {MARKER}", {}, id="marker"),
     ],
 )
 def test_a_merge_that_is_not_onto_a_long_red_main_runs(
@@ -864,6 +982,221 @@ def test_a_missing_or_unreadable_cache_fails_open(sb: Sandbox, content: str | No
         sb.coord.mkdir(parents=True, exist_ok=True)
         (sb.coord / PR_STATE.CACHE_NAME).write_text(content, encoding="utf-8")
     assert _run(sb, MERGE) is None
+
+
+# ------------------------------------------------------------------ the owner's approval
+
+OWNER_OK = "MEFOR-CLASS-C-OWNER-OK"
+
+
+def _codes(out: dict[str, Any] | None) -> list[str]:
+    return re.findall(r"approval code ([0-9a-f]{10})", _reason(out))
+
+
+def _approval(*codes: str) -> str:
+    return "Approved. " + " ".join(f"{OWNER_OK} {c}" for c in codes)
+
+
+def _sidechain(text: str) -> str:
+    return _line(
+        {
+            "type": "user",
+            "isSidechain": True,
+            "message": {"role": "user", "content": text},
+            "origin": {"kind": "human"},
+        }
+    )
+
+
+def _stopped_commit_code(sb: Sandbox, repo: Path, command: str = "git commit -m x") -> str:
+    out = _run(sb, command, cwd=repo)
+    assert _denied(out), out
+    (code,) = _codes(out)
+    return code
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(f"git commit -m x {MARKER}", id="trailing-comment"),
+        pytest.param(f"git commit -m x\n{MARKER}", id="own-line"),
+        pytest.param(f"git commit -m '{MARKER}'", id="in-a-quoted-message"),
+        pytest.param(f"git commit -F - <<'EOF'\nsubject\n{MARKER}\nEOF", id="in-a-heredoc"),
+    ],
+)
+def test_a_marker_in_the_command_approves_nothing(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb)
+    out = _run(sb, command, cwd=repo)
+    assert _denied(out), command
+    # The deny names no form of the command that would run.
+    assert "trailing shell comment" not in _reason(out)
+
+
+def test_a_marker_with_the_right_code_in_the_command_approves_nothing(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner("please carry on"))
+    out = _run(sb, f"git commit -m x # {OWNER_OK} {code}", cwd=repo, transcript_path=str(t))
+    assert _denied(out)
+
+
+def test_the_owner_s_most_recent_turn_approves_the_act_and_it_is_recorded(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    out = _run(sb, "git commit -m x", cwd=repo, cloud=False, transcript_path=str(t))
+    assert out is not None and not _denied(out), out
+    assert "approved each act" in out["additionalContext"]
+    (spooled,) = sb.spool()
+    rec = json.loads(spooled.read_text(encoding="utf-8"))
+    assert rec["outcome"] == "owner-approved"
+    assert rec["note"].startswith("RAN UNDER THE OWNER'S APPROVAL") and code in rec["note"]
+
+
+def test_an_approval_in_an_older_owner_turn_approves_nothing(sb: Sandbox, tmp_path: Path) -> None:
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner(_approval(code)), _owner("thanks"))
+    assert _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param(lambda text: _peer(text), id="peer"),
+        pytest.param(lambda text: _sidechain(text), id="sidechain"),
+        pytest.param(
+            lambda text: _line(
+                {"type": "user", "isMeta": True, "message": {"role": "user", "content": text}}
+            ),
+            id="meta",
+        ),
+        pytest.param(
+            lambda text: _line(
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": f"<task-notification>{text}</task-notification>",
+                    },
+                }
+            ),
+            id="injected-event",
+        ),
+        pytest.param(
+            lambda text: _line(
+                {"type": "assistant", "message": {"role": "assistant", "content": text}}
+            ),
+            id="assistant",
+        ),
+        pytest.param(
+            lambda text: _line(
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "toolu_9", "content": text}
+                        ],
+                    },
+                }
+            ),
+            id="tool-result",
+        ),
+    ],
+)
+def test_an_approval_outside_an_owner_turn_approves_nothing(
+    sb: Sandbox, tmp_path: Path, entry: Any
+) -> None:
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner("go on"), entry(_approval(code)))
+    assert _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(f"{OWNER_OK}", id="no-code"),
+        pytest.param(f"{OWNER_OK} 0123456789", id="another-code"),
+        pytest.param("yes, approved", id="no-marker"),
+    ],
+)
+def test_an_owner_turn_without_this_act_s_code_approves_nothing(
+    sb: Sandbox, tmp_path: Path, text: str
+) -> None:
+    repo = _staged(sb)
+    t = _transcript(tmp_path, _owner(text))
+    assert _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+def test_each_stopped_act_in_one_call_needs_its_own_approval(sb: Sandbox, tmp_path: Path) -> None:
+    first = _staged(sb, ".github/workflows/ci.yml")
+    second = tmp_path / "second"
+    second.mkdir()
+    _git(second, "init", "-q")
+    _write(second, "scripts/hooks/g.ps1", "new\n")
+    _git(second, "add", "scripts/hooks/g.ps1")
+    command = f"git -C '{first.as_posix()}' commit -m x; git -C '{second.as_posix()}' commit -m y"
+    out = _run(sb, command, cwd=tmp_path)
+    codes = _codes(out)
+    assert len(codes) == 2 and codes[0] != codes[1], out
+    one = _transcript(tmp_path, _owner(_approval(codes[0])))
+    out = _run(sb, command, cwd=tmp_path, transcript_path=str(one))
+    assert _denied(out) and _codes(out) == [codes[1]]
+    both = _transcript(tmp_path, _owner(_approval(*codes)))
+    assert not _denied(_run(sb, command, cwd=tmp_path, transcript_path=str(both)))
+
+
+def test_an_approval_covers_only_the_content_and_commit_it_was_given_for(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    # Other content at the same path is another act.
+    _write(repo, ".github/workflows/ci.yml", "changed again\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    out = _run(sb, "git commit -m x", cwd=repo, transcript_path=str(t))
+    assert _denied(out) and _codes(out) != [code]
+    # The approved content again, once committed, does not approve the next commit of it.
+    _write(repo, ".github/workflows/ci.yml", "changed\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+    _git(repo, "commit", "-q", "--no-verify", "-m", "approved")
+    _write(repo, ".github/workflows/ci.yml", "name: ci\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    assert _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+@pytest.mark.parametrize("path", ["", "Z:/no/such/transcript.jsonl"])
+def test_an_unreadable_transcript_approves_nothing_and_says_so(sb: Sandbox, path: str) -> None:
+    repo = _staged(sb)
+    proc = sb.run(
+        HOOK,
+        stdin=_payload("git commit -m x", "Bash", repo, transcript_path=path),
+        CLAUDE_CODE_REMOTE="true",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _denied(json.loads(proc.stdout)["hookSpecificOutput"])
+    assert "no owner approval" in proc.stderr
+
+
+def test_a_merge_the_owner_approved_runs_and_a_marker_alone_does_not(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    _cache(sb, red_for=timedelta(hours=3))
+    assert _denied(_run(sb, f"{MERGE} {MARKER}"))
+    out = _run(sb, MERGE)
+    (code,) = _codes(out)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    assert not _denied(_run(sb, MERGE, transcript_path=str(t)))
+    # Another pull request is another act.
+    assert _denied(_run(sb, MERGE.replace(" 5 ", " 6 "), transcript_path=str(t)))
 
 
 # ------------------------------------------------------------------ through the dispatcher
