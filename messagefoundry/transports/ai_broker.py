@@ -81,9 +81,8 @@ from messagefoundry.transports.egress import http_egress_allowed
 # Reuse rest.py's hardened, TLS-verifying, no-redirect opener + URL redaction (no new HTTP plumbing) —
 # exactly as smart.py / fhir.py / soap.py do. No import cycle: rest.py never imports this module.
 from messagefoundry.transports.rest import (
-    _no_redirect_opener,
     _redact_url,
-    _shared_no_redirect_opener,
+    _verifying_opener,
     find_outbound_length_violation,
     http_family_trust_anchor,
     opener_tls_context,
@@ -204,13 +203,19 @@ def endpoint_host_allowed(url: str, allowed: list[str]) -> bool:
     return http_egress_allowed(url, allowed)
 
 
+#: The hop's own label, used at least for its anchored opener, its context read and its reply
+#: read, so a refusal raised there does not name the HTTP-family destinations (BACKLOG #5527
+#: item 9).
+_AI_HOP_LABEL = "AI endpoint"
+
+
 class AiOpenerSlot:
     """Where one app holds the AI endpoint's anchored opener, with the anchor it was built for
     (BACKLOG #5527 items 3 to 5). ``create_app`` puts one on ``app.state.ai_opener_slot`` and the
-    ``POST /ai/chat`` route hands it to the broker, so no process-wide holder keeps the opener.
-    Beyond the app's state, at least the broker of an assist call in flight holds it too, and an
-    opener no longer held lasts until a collection frees it. Two apps in one
-    process each hold their own. Only :func:`_ai_endpoint_opener` fills and clears it."""
+    ``POST /ai/chat`` route hands it to the broker, so this module keeps the opener in no
+    process-wide variable, and two apps in one process each hold their own. Only
+    :func:`_ai_endpoint_opener` fills and clears it; its docstring says what else may hold the
+    opener, and how long one no longer held lasts."""
 
     __slots__ = ("_held", "_lock")
 
@@ -235,57 +240,72 @@ def _ai_endpoint_opener(
     loopback. ``rest.http_family_trust_anchor`` takes the host with ``hop_url_host`` and
     ``tls_policy.resolve_trust_anchor`` asks ``is_loopback_hop_host`` of it, the same two steps as
     the reading :func:`_refuse_an_unrevoked_ai_hop` states, so an endpoint URL holding ``[::1]``
-    takes neither file. So this is where a CRL reaches this hop. An anchor that narrows gets an
-    anchored opener. One that narrows nothing gets rest.py's shared opener, which is never
-    mutated: callers compare an opener to it by identity to learn that.
+    takes neither file. So this is where a CRL reaches this hop. ``rest._verifying_opener`` makes
+    the choice, as for the other HTTP-family hops that call it (BACKLOG #8413 item 8): an anchor
+    that narrows gets an anchored opener, built with this hop's own label, and one that narrows
+    nothing gets rest.py's shared opener, which is never mutated: callers compare an opener to it
+    by identity to learn that.
 
     **The anchored opener is held in ``slot``**, though the broker is built for each request: the
-    slot holds one, keyed on the resolved anchor. A call whose anchor differs from the one held
-    empties the slot first, then builds and holds the new one if its anchor narrows; so a build
-    that raises leaves the slot empty, and a call whose anchor narrows nothing leaves it empty.
-    Only such a call empties it: an assist call refused before it reaches the opener, or no call
-    at all, leaves the slot as it was. Held, its context is a live hop as every connection's is,
-    so ``loaded_crls`` records the CRL it holds, the expiry monitor judges that copy, and
-    ``crl_reload`` brings it current when the file is replaced. An opener that is no longer held
-    keeps its ``loaded_crls`` record until it is garbage-collected. An opener and its handlers form
-    a reference cycle, so only the cyclic collector frees it. The engine's expiry monitor, and
-    ``crl_reload`` on a newly changed file, run a full collection before they read
-    ``loaded_crls``, so neither judges a dropped opener's copy; a ``crl_reload`` pass whose changes
-    are all retries reads without collecting and can still see it. With no slot, as for a broker
-    built directly, a call whose anchor narrows nothing returns the shared opener and builds no
-    opener of its own. A call whose anchor narrows builds an opener of its own, held only by that
-    broker: it reads and judges the CA and CRL files every time, and records a copy in
-    ``loaded_crls`` for each such context until that is collected.
+    slot holds one, keyed on the resolved anchor. A call that finds the opener for its anchor
+    held, or finds the slot empty, unlocked, and an anchor that narrows nothing, returns without
+    taking the slot's lock (BACKLOG #8413 item 6). Any other call takes the lock. There, unless it
+    now finds its own anchor's opener held, it empties the slot, then builds and holds the new
+    opener if its anchor narrows; so a build that raises leaves the slot empty, and a call whose
+    anchor narrows nothing leaves it empty, or finds it so. The slot changes in no other way: an
+    assist call refused before it reaches the opener, or no call at all, leaves it as it was.
+    Beyond the slot, at least the broker of an assist call in flight holds the opener too.
+    Held, its context is a live hop as every connection's is, so ``loaded_crls`` records the CRL
+    it holds, the expiry monitor judges that copy, and ``crl_reload`` brings it current when the
+    file is replaced. An opener no longer held, the slot's or a broker's own, keeps its
+    ``loaded_crls`` record until the cyclic collector frees it, since an opener and its handlers
+    form a reference cycle. The engine's expiry monitor, and ``crl_reload`` on a newly changed
+    file, run a full collection before they read ``loaded_crls``, so neither judges a dropped
+    opener's copy; a ``crl_reload`` pass whose changes are all retries reads without collecting
+    and can still see it.
+
+    With no slot, as for a broker built directly, the call makes no slot and takes no slot lock
+    (BACKLOG #8413 item 9). One whose anchor narrows nothing returns the shared opener and builds
+    no opener of its own. One whose anchor narrows builds an opener of its own, held only by that
+    broker, so it reads and judges the CA and CRL files every time and records a copy in
+    ``loaded_crls`` for each such context.
 
     Raises ``ValueError`` or ``OSError`` for a file that cannot be loaded or a CRL that
     ``harden_crl_check`` refuses."""
     anchor = http_family_trust_anchor(
         {}, url=endpoint, trust_anchor_policy=policy, cell="[ai].endpoint"
     )
-    # A slot made for this call alone, held nowhere, so a broker with none takes the one build
-    # path below.
-    held_by = slot if slot is not None else AiOpenerSlot()
+    if slot is None:
+        # Nothing to hold it in, so no slot and no slot lock (BACKLOG #8413 item 9).
+        return _verifying_opener(trust_anchor=anchor, connector=_AI_HOP_LABEL)
     if anchor.narrows:
         # Read without the lock first, as the shared opener's getter does: a hit, every request
-        # after the first, takes no lock.
-        held = held_by._held
+        # after the first, takes no lock. The pair is replaced whole, so this read sees one pair.
+        held = slot._held
         if held is not None and held[0] == anchor:
             return held[1]
-    with held_by._lock:
-        held = held_by._held
+    elif not slot._lock.locked() and slot._held is None:
+        # BACKLOG #8413 item 6: an empty slot and an anchor that narrows nothing leave nothing to
+        # change, so no lock. The lock is read FIRST: a build in flight holds it, and empties the
+        # slot before it builds, so reading the slot first could see that empty slot and return
+        # while the build goes on to hold an opener this call's anchor no longer resolves. A
+        # build that takes the lock after this read is ordered after this call, as a build that
+        # took it after this call's own critical section would be.
+        return _verifying_opener(trust_anchor=anchor, connector=_AI_HOP_LABEL)
+    with slot._lock:
+        held = slot._held
         if anchor.narrows and held is not None and held[0] == anchor:
             return held[1]
         # BACKLOG #5527 item 3: an opener held for an anchor this call no longer resolves would
         # keep its context, and its loaded_crls record, live for nothing. Emptied under the lock,
         # before any build, so neither a racing build nor one that raises leaves it held.
-        held_by._held = None
-        if not anchor.narrows:
-            return _shared_no_redirect_opener()
-        # The hop's own label, so a refusal raised while the context is built or asserted does not
-        # name the HTTP-family destinations (BACKLOG #5527 item 9).
-        opener = _no_redirect_opener(trust_anchor=anchor, connector="AI endpoint")
-        held_by._held = (anchor, opener)
-        return opener
+        slot._held = None
+        if anchor.narrows:
+            opener = _verifying_opener(trust_anchor=anchor, connector=_AI_HOP_LABEL)
+            slot._held = (anchor, opener)
+            return opener
+    # The shared opener is not the slot's, so its first build runs outside the slot's lock.
+    return _verifying_opener(trust_anchor=anchor, connector=_AI_HOP_LABEL)
 
 
 def _refuse_an_unrevoked_ai_hop(
@@ -386,7 +406,7 @@ def _refuse_an_unrevoked_ai_hop(
     # urllib_handler_context fails closed when it cannot read the handler's context; carried as
     # this module's error type so the route answers 503, not an unhandled 500.
     try:
-        context = opener_tls_context(opener, connector="AI endpoint")
+        context = opener_tls_context(opener, connector=_AI_HOP_LABEL)
     except ValueError as exc:
         context = None
         refusal = str(exc)
@@ -599,7 +619,7 @@ class AiBroker:
                 # off-premises, so its reply is the least-trusted body the engine buffers on egress.
                 body = read_bounded_text(
                     resp,
-                    connector="AI endpoint",
+                    connector=_AI_HOP_LABEL,
                     encoding="utf-8",
                 )
         except EgressReplyError as exc:
