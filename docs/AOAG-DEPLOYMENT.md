@@ -533,9 +533,10 @@ two hospital engines and the DR engine. Give each an **identical config dir** an
   posture is the deliberate counterpart to the cross-WAN-leadership hazard above; the two hospital
   engines, both warm and active-eligible, are what actually cover in-hospital engine failover.
   **Stopped is not enough: set the DR engine's service to manual start.** `install-service.ps1`
-  registers every service to start automatically (`SERVICE_AUTO_START`), so a stopped DR engine
-  starts by itself at its next reboot, against the cold posture. After each install, and after every
-  re-run of the installer, which sets automatic start again, run this on the DR engine VM. It matches
+  sets the service to start automatically (`SERVICE_AUTO_START`) on every run, a re-run over an
+  existing service included, so a stopped DR engine starts by itself at its next reboot, against the
+  cold posture. A manual start type lasts only until the installer's next run, so set it again after
+  every run of the installer: run this on the DR engine VM. It matches
   the service by its exact name, as the installer does, because `-Name` also matches a display name;
   put your `-ServiceName` in `$n` if you changed it from the default `MessageFoundry`:
 
@@ -543,10 +544,15 @@ two hospital engines and the DR engine. Give each an **identical config dir** an
   if ([Environment]::MachineName -ne '<DR-ENGINE-HOST>') { Write-Host "STOP     this must run on <DR-ENGINE-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { $n = 'MessageFoundry'; $svc = Get-Service | Where-Object { $_.Name -eq $n }; if (-not $svc) { Write-Host "STOP     no service is named $n here; nothing changed" } else { Set-Service -InputObject $svc -StartupType Manual; Get-Service | Where-Object { $_.Name -eq $n } | Select-Object Name, Status, StartType } }
   ```
 
-  A manual service still starts on demand, so the §6 runbook's start step works as written. While a
-  §6 activation has the DR engine carrying the traffic, a manual start type means a reboot of its VM
-  leaves no engine running: run the same line with `-StartupType Automatic` once it is up, and with
-  `Manual` again at failback.
+  A manual start type stops only the start at boot. A manual service still starts on demand, so the
+  §6 runbook's start step starts it, and so do at least these: the `Restart-Service` and
+  `Start-Service` lines in [SERVICE.md](SERVICE.md), the `Start-Service` line the installer prints
+  as its next step, and the restart after a re-run of the installer in
+  [REMOTE-CONSOLE.md](REMOTE-CONSOLE.md). While a §6 activation has the DR engine carrying the
+  traffic, a manual start type means a reboot of its VM leaves no engine running: run the same line
+  with `-StartupType Automatic` once it is up, and with `Manual` again at failback. Setting `Manual`
+  does not stop the service: failback's engine-side step 2 restarts the DR engine, and it runs on
+  after that until it is stopped.
 - Timing defaults (`[…]` = `[cluster]`, with the invariant `heartbeat < fence < ttl` enforced at
   config load): `heartbeat_seconds = 10`, `leader_fence_timeout_seconds = 20`,
   `leader_lease_ttl_seconds = 30`, `node_timeout_seconds = 30`. `[store].pool_size ≥ 2` is
@@ -723,7 +729,10 @@ Document which pattern you chose; the §6 runbook's sender-repoint step executes
    *not* already competing for the lease — **start its NSSM service now**, after (a) confirming the
    listener resolves to the DR subnet (step 4) and (b) running the **identical-config check** (§5.1)
    so promotion does not dead-letter rows. On start it acquires the lease within ≈ one heartbeat and
-   on-promotion `reset_stale_inflight` re-pends in-flight rows. Repoint senders per the §5.4 pattern:
+   on-promotion `reset_stale_inflight` re-pends in-flight rows. That holds only for a promotable
+   node: a DR engine set `[cluster].promotable = false` (§5.1) never acquires or renews the lease,
+   so this start leaves it a non-leader and, with the hospital engines down, the cluster with no
+   leader. Repoint senders per the §5.4 pattern:
    a global LB / GSLB follows automatically via the health check *once the service is up*; per-DC
    VIPs execute the sender cutover list; with RHI, **advertise the DR /32** now.
 6. **Verify the hospital-side /32 was withdrawn.** If the hospital site advertised the MLLP VIP as a

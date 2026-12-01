@@ -284,7 +284,7 @@ flowchart TB
     end
   end
 
-  WAN_LINK["Private encrypted link<br/>site-to-site VPN, AWS Direct Connect<br/>or Azure ExpressRoute"]:::ext
+  WAN_LINK["Private link<br/>site-to-site VPN, AWS Direct Connect<br/>or Azure ExpressRoute"]:::ext
 
   subgraph CLOUD["Your cloud VPC"]
     LB["L4 load balancer<br/>operator-built, section 3"]:::ext
@@ -327,25 +327,35 @@ MLLP/TCP connectors** verbatim.
 0001](adr/0001-staged-pipeline-architecture.md)) is the **WAN buffer**: a WAN blip queues outbound rows in
 the relay's durable store, and they drain on reconnect while each row still has retry attempts left.
 A row that uses them up during a long outage is dead-lettered, not dropped, and an operator can replay
-it, as the retry-budget paragraph above says, until `[retention].dead_letter_days` purges its body.
+it, as the retry-budget paragraph above says, until `[retention].dead_letter_days` purges its body,
+or the outbound's own `dead_letter_days`, which overrides that key for the rows it dead-letters.
 Either way the count-and-log invariant holds end to end. The same property protects the cloud
-engine's inbound. This sidesteps the real cloud objection (a WAN-crossing, TLS-less MLLP feed)
-**without changing the engine**:
+engine's inbound. The relay answers the real cloud objection (a WAN-crossing, TLS-less MLLP feed)
+**without changing the engine** only where its outbound hop is encrypted, as the second bullet
+says:
 
-- MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in
-  cleartext. The relay's inbound listener, bound off loopback so the EHR can reach it, meets the
-  bind guard like any other listener.
+- The sender's MLLP ends at the relay, on the **LAN** (loopback-or-segment near the EHR). The
+  relay's inbound listener is bound off loopback so the EHR can reach it, so under the default
+  enforcement the bind guard refuses it without `tls=True`: at start the engine leaves that
+  listener unbound and starts the rest, and `messagefoundry check` refuses the whole config. What
+  crosses that refusal is `tls=True` with a certificate on the listener, or `tls_hop_attested` with
+  its reason; `serve --allow-insecure-bind` does nothing there
+  ([Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary)).
 - The relay→cloud hop rides a **private link** (VPN / Direct Connect / ExpressRoute). The engine
-  cannot see that link, so it judges the outbound hop on the outbound's own settings, and a hop with
-  no TLS to a host off the relay is refused under the default enforcement.
+  cannot see that link, so it judges the outbound hop on the outbound's own settings, by the rule
   [`DEPLOYMENT.md`](DEPLOYMENT.md#channel--tls-posture-matrix) and
-  [`CONNECTIONS.md`](CONNECTIONS.md#declaring-a-cleartext-hop-cleartext_accepted) state that rule
-  once. In short: an outbound `MLLP()` can take `tls=True`; `Tcp()` has no TLS option, so it crosses
-  only on a per-hop declaration.
+  [`CONNECTIONS.md`](CONNECTIONS.md#declaring-a-cleartext-hop-cleartext_accepted) state once. Its
+  on-box carve-out covers only the relay's loopback (`127.0.0.0/8`, `::1`, `localhost`), so the
+  relay's own LAN address counts as off-box. An outbound `MLLP()` with `tls=True` to an off-box
+  host must also pass the [revocation guard](DEPLOYMENT.md#revocation-guard-behavior).
   [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested) fits only a link that
-  encrypts the whole hop. Direct Connect and ExpressRoute do not encrypt by themselves, so over
-  either without an encrypting layer the honest declaration is `cleartext_accepted`. The cloud host
-  must also be on the [`[egress]`](CONFIGURATION.md#egress) allow-list.
+  encrypts the whole hop. The engine judges a hop over a site-to-site VPN on the same settings
+  whether the VPN is there or not, and the VPN encrypts the whole hop only where its tunnel runs
+  from the relay to the cloud engine; a leg outside the tunnel, such as one between the relay and
+  a separate VPN gateway, is cleartext. Direct Connect and ExpressRoute do not encrypt by
+  themselves, so over either without an encrypting layer the honest declaration is
+  `cleartext_accepted`, and MLLP or TCP then crosses the WAN in cleartext. The cloud host must also
+  be on the [`[egress]`](CONFIGURATION.md#egress) allow-list.
 - A WAN outage is a **buffered queue**, not lost messages, within the bounds above.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA

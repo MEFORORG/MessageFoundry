@@ -38,7 +38,9 @@ switches to `[security]` and setting them in `[api]` is now **refused at config 
 `[api].port`, so editing the TOML does not move the bind. Re-run `install-service.ps1` with the
 arguments you installed with, plus `-ListenHost` set to the bind address, such as
 `-ListenHost 10.0.0.12` ([`SERVICE.md`](SERVICE.md#install)). The re-run stops the service and
-does not start it again, so start it afterwards. Every TLS rule below applies to an off-box
+does not start it again, but if the stop times out it only warns and reconfigures the service while
+it runs, and the running engine keeps its old bind. So restart the service afterwards and confirm
+it binds the new address. Every TLS rule below applies to an off-box
 `--host` as it does to `listen_address`.
 
 ### How hard is the TLS requirement?
