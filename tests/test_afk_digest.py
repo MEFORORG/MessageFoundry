@@ -681,8 +681,7 @@ def test_refusal_affected_work_never_says_when_to_open_an_earlier_days_drawn_rec
 ) -> None:
     """An unrated Class B decision drawn on an EARLIER day that mentions the word: both that
     day's digest and today's list it under the always-printed line, with the class warning, and
-    never tell the owner to check, open or finish anything (refusal_section checks that wording
-    on every run)."""
+    never tell the owner to check, open or finish anything."""
     earlier = days_before(1)
     drawn = rec(day=earlier, item="8", recommendation="go", note=f"mentions {TAG}")
     seed_vault(sb, [drawn])
@@ -726,12 +725,10 @@ def test_refusal_affected_work_shows_with_the_kill_switch_on(sb: Sandbox) -> Non
 
 
 def test_refusal_affected_work_warns_on_any_class_but_c(sb: Sandbox) -> None:
-    """No warning for the string `C` or `c`. The comparison is ordinal and untrimmed, so a padded
-    `C`, a `C` with a character a culture comparison can ignore, and a list holding `C` are all
-    warned about. One warning form for any other class, showing the value as text with
-    surrounding spaces trimmed (a list holding `C` shows as `C`); values longer than 40
-    characters are shortened, and no class shows as `(none)`. `c` would fail a case-sensitive
-    comparison."""
+    """No warning for the string `C` or `c`. One warning form for any other class, showing the
+    value as text with surrounding spaces trimmed (a list holding `C` shows as `C`); values longer
+    than 40 characters are shortened, and no class shows as `(none)`. `c` would fail a
+    case-sensitive comparison."""
     quiet = [rec(item=str(n), tags=[TAG], **{"class": v}) for n, v in enumerate(("C", "c"))]
     loud_cases: list[tuple[Any, str]] = [
         ("C\u200b", "C\u200b"),

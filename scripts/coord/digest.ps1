@@ -255,7 +255,7 @@ $md.Add("Decisions whose tags or note contain the word ``$script:DecisionRefusal
 $md.Add('')
 $md.Add('Log records can show blind-sample choices you have not rated, from this day or another. This section does not say when it is safe to open one.')
 $md.Add('')
-$refusal =@($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag })
+$refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag })
 $refusalDecisions = @($refusal | Where-Object { $_.kind -eq 'decision' })
 if (-not $res.Complete) {
     $md.Add('The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list.')
