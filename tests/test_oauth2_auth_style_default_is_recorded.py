@@ -61,8 +61,9 @@ def test_the_docstring_records_the_decision_and_names_the_stronger_option() -> N
     assert 'Why ``auth_style`` defaults to ``"basic"``' in doc
     assert "RFC 6749 section 2.3.1" in doc
     assert "with_smart_backend" in doc
-    # The record must not read as a claim about the header's encoding.
-    assert "not a claim that the header" in doc
+    # The record states the header's encoding as built (BACKLOG #7015), not as RFC 6749 alone asks.
+    assert "encodes the client id and the" in doc
+    assert "vault BACKLOG #7015" in doc
 
 
 def test_the_connections_doc_records_the_same_default() -> None:

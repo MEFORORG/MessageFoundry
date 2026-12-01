@@ -194,8 +194,8 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
     cache so the next call re-mints (the connector calls it on a ``401`` — a token that expired between
     mint and use). ``auth_style`` selects RFC 6749 §2.3.1 ``client_secret_basic`` (the credential rides an
     HTTP ``Basic`` header, the default) or ``client_secret_post`` (in the form body). Why ``basic`` is
-    the default, and what that does not claim about the header, is recorded on
-    :func:`with_oauth2_client_credentials` (vault BACKLOG #2206).
+    the default, and how its header encodes the id and secret, is recorded on
+    :func:`with_oauth2_client_credentials` (vault BACKLOG #2206, #7015).
 
     The token hop and the cache are the SMART provider's own, through the shared base (BACKLOG #2115):
     the cleartext refusal, the #2112 revocation guard, the proxy, ECH and trust-anchor routing, and the
@@ -320,7 +320,12 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
             **self._proxy_auth,  # ADR 0126: pre-emptive Proxy-Authorization when behind an auth proxy
         }
         if self.auth_style == "basic":
-            raw = f"{self.client_id}:{self._client_secret}".encode()
+            # Vault BACKLOG #7015: RFC 6749 section 2.3.1 encodes each half before the Basic join;
+            # with_oauth2_client_credentials records the rule. `quote(safe="")`, not `quote_plus`:
+            # a space as %20 reads back right through a form decoder and a percent decoder alike.
+            user = urllib.parse.quote(self.client_id, safe="")
+            password = urllib.parse.quote(self._client_secret, safe="")
+            raw = f"{user}:{password}".encode("ascii")
             headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
         else:  # client_secret_post
             form["client_id"] = self.client_id
@@ -715,17 +720,25 @@ def with_oauth2_client_credentials(
     ``tests/test_oauth2_destination_binding.py`` holds both halves of this paragraph.
 
     **Why ``auth_style`` defaults to ``"basic"``** (vault BACKLOG #2206, decided 2026-10-04: the default
-    stays, and no behaviour changed). Two reasons. Of the two symmetric styles, RFC 6749 section 2.3.1
+    stays, and that decision changed no behaviour). Two reasons. Of the two symmetric styles, RFC 6749 section 2.3.1
     says an authorization server MUST support HTTP Basic for a client issued a client password, and
     that sending the credentials in the request body is NOT RECOMMENDED. So ``basic`` is the style a
     server is required to accept. And a public-key style cannot be a default: it needs key material,
     which ``with_smart_backend`` requires as ``private_key`` and which no default can supply. The
     stronger option is therefore a choice you make, named in the paragraph above.
 
-    That is a statement about WHICH style is the default. It is not a claim that the header this
-    provider builds follows that section's encoding rule. ``_grant`` base64-encodes the client
-    id and secret as written. The section also asks for each to be form-encoded first, and that step
-    is not applied. The two forms are the same for an id and secret with no reserved character."""
+    **How the ``basic`` header encodes the id and secret** (vault BACKLOG #7015). The same section
+    asks for each to be form-encoded before the Basic join. ``_grant`` encodes the client id and the
+    secret so a form decoder reads them back: it percent-encodes every byte of their UTF-8 except
+    ASCII letters, digits and ``-._~``. That is not byte for byte the form algorithm, which writes a
+    space as ``+``; ``%20`` is used instead, because a form decoder and a plain percent decoder
+    both read it back as a space. So a ``:`` in the id cannot move the user/password split, and a
+    server that decodes each half reads back the configured values. An id and secret made only of
+    those unencoded characters are sent unchanged. A token endpoint that does not decode the halves
+    reads any other value as its encoded form, and fails the client; ``auth_style="post"`` sends
+    the two in the form body instead, where a server reads them as form data. The encoded halves,
+    not the configured ones, count against the outbound header length limit the constructor
+    checks."""
     _require_http_spec(spec, "OAuth2 client-credentials")
     if enabled is True and isinstance(token_url, str) and not token_url.strip():
         raise HttpAuthError(
