@@ -4,7 +4,8 @@
 hold exactly, before its transaction, as ``SetState`` refuses such a state key on every backend.
 
 The rules: two keys that differ only by trailing spaces (SQL Server pads them in ``pk_reference``),
-and a key holding U+0000 (Postgres text cannot store it). The SQLite store is opened for real; the
+a key holding U+0000 (Postgres text cannot store it), and a key holding a surrogate code point (no
+backend stores one). The SQLite store is opened for real; the
 Postgres and SQL Server stores are built bare with ``object.__new__``, so each test shows the guard
 runs before the store touches its cipher or its database. Not env-gated.
 """

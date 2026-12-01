@@ -656,7 +656,11 @@ def test_reference_declaration_registers() -> None:
 
 @pytest.mark.parametrize(
     ("name", "rule"),
-    [("npi ", "must not end with a space"), ("np\x00i", r"must not contain U\+0000")],
+    [
+        ("npi ", "must not end with a space"),
+        ("np\x00i", r"must not contain U\+0000"),
+        ("np\ud800i", "must not contain a surrogate code point"),
+    ],
 )
 def test_a_reference_set_name_some_backend_cannot_hold_is_refused(name: str, rule: str) -> None:
     """BACKLOG #6613: SQL Server pads a trailing space when it compares ``reference_version.name``,
@@ -693,13 +697,18 @@ def test_a_rename_to_a_padded_reference_set_name_is_refused_at_plan_time(tmp_pat
 
 
 def test_dryrun_omits_a_reference_set_every_backend_refuses(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """BACKLOG #6613: a file-backed set holding two keys that differ only by trailing spaces is
     refused by every store backend's write, so the live sync never commits it. The preview omits
     it too, with a warning naming the set and the ordinals and no key, so ``check`` cannot pass a
-    Handler against a set the engine will never serve. The control: a clean set is previewed."""
+    Handler against a set the next sync refuses. The warning is logged once per set per process,
+    since a caller that passes no view rebuilds it for every message. The control: a clean set is
+    previewed."""
+    from messagefoundry.pipeline import dryrun
     from messagefoundry.pipeline.dryrun import dry_run_reference_view
+
+    monkeypatch.setattr(dryrun, "_refused_reference_sets_logged", set())
 
     padded = _csv(tmp_path / "padded.csv", "key,value\nMRN-1,9991\nMRN-1 ,9992\n")
     clean = _csv(tmp_path / "clean.csv", "key,value\nMRN-1,9991\n")
@@ -708,8 +717,10 @@ def test_dryrun_omits_a_reference_set_every_backend_refuses(
     reg.add_reference(ReferenceSpec(name="clean", source=FileRef(path=str(clean))))
     with caplog.at_level("WARNING"):
         view = dry_run_reference_view(reg)
+        assert set(dry_run_reference_view(reg)) == {"clean"}  # a second build, as per message
     assert set(view) == {"clean"}
-    assert "reference set 'padded': keys #0 and #1 differ only by trailing spaces" in caplog.text
+    needle = "reference set 'padded': keys #0 and #1 differ only by trailing spaces"
+    assert caplog.text.count(needle) == 1
     assert "MRN" not in caplog.text
 
 
