@@ -641,19 +641,20 @@ def _screened_digest_credentials(s: Mapping[str, Any]) -> tuple[str, str] | None
             "(mutually exclusive — configure exactly one)"
         )
     user, password = s.get("http_auth_user"), s.get("http_auth_password")
-    if not user or not password or (isinstance(user, str) and not user.strip()):
-        raise HttpAuthError(
-            f"{prefix}HTTP Digest auth requires a non-blank 'http_auth_user' and an "
-            "'http_auth_password' (password via env())"
-        )
     # Vault BACKLOG #7016; the docstring says why. Tests of type and class only, so nothing
-    # raised can carry a value.
+    # raised can carry a value. The type runs first, so a TOML 0 or false is named as a type,
+    # not reported as missing.
     for name, value in (("http_auth_user", user), ("http_auth_password", password)):
-        if not isinstance(value, str):
+        if value is not None and not isinstance(value, str):
             raise HttpAuthError(
                 f"{prefix}{name} must be a string, not {type(value).__name__}; quote the value "
                 'in TOML, or use env("...", cast=str)'
             )
+    if not user or not password or not user.strip():
+        raise HttpAuthError(
+            f"{prefix}HTTP Digest auth requires a non-blank 'http_auth_user' and an "
+            "'http_auth_password' (password via env())"
+        )
     if not (user.isascii() and user.isprintable()) or '"' in user or user.endswith("\\"):
         raise HttpAuthError(
             f"{prefix}http_auth_user cannot be written into an HTTP Digest response as "

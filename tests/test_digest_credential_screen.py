@@ -25,7 +25,8 @@ from messagefoundry.transports.http_auth import (
 
 URL = "https://api.example.invalid/ingest"
 _CHALLENGE = {"realm": "r", "nonce": "n", "qop": "auth", "algorithm": "SHA-256"}
-# Text only the new refusals carry, so the older "requires 'http_auth_user'" refusal cannot pass.
+# Text only the character refusals carry, so the missing-value refusal ("requires a non-blank
+# 'http_auth_user'") cannot pass for one.
 _USER_REFUSAL = "http_auth_user cannot be written into an HTTP Digest response"
 _PASSWORD_REFUSAL = "http_auth_password holds a character that is not ASCII"
 
@@ -74,6 +75,10 @@ def test_a_password_urllib_cannot_hash_is_refused_by_name(password: str) -> None
         # A TOML boolean or number is not coerced: 1234 is refused, not sent as "1234".
         (True, "pw", "http_auth_user must be a string, not bool"),
         (1234, "pw", "http_auth_user must be a string, not int"),
+        # A falsy number or boolean is named as a type too, not reported as missing.
+        (False, "pw", "http_auth_user must be a string, not bool"),
+        ("svc", 0, "http_auth_password must be a string, not int"),
+        ("svc", 0.0, "http_auth_password must be a string, not float"),
     ],
 )
 def test_a_value_that_is_not_a_string_is_refused_by_setting_type_and_remedy(
