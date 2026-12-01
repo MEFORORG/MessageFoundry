@@ -508,17 +508,20 @@ setting said.
 - The FTPS context calls `apply_connection_tls_ciphers`, with `harden_cipher_suites` on the next
   line, so a set value is checked by `validate_tls_ciphers` and applied, and unset narrows to the
   approved default as before. A refused string fails the build and names the connection.
-- The pair runs after the client certificate chain loads and the verify flags are set, so the
-  assertion checks the context the hop will use, as `apply_connection_tls_ciphers` states. Every
-  loosening WARNING the context logs (the hostname check off, verification off, the expiry
-  relaxation) comes after the pair, so a build refused for its suites or its certificate chain logs
-  none of them.
+- `apply_connection_tls_ciphers` states the rule: narrow first, assert last, on the
+  post-`set_ciphers` context. On the FTPS context the pair also runs after the client certificate
+  chain loads and the strict verify flags are set; only the expiry relaxation, which ORs one verify
+  flag, comes after it. Every loosening WARNING the context logs (the hostname check off,
+  verification off, the expiry relaxation) comes after the pair, so a context refused for its
+  suites or its certificate chain logs none of them. A connector can still refuse the hop after the
+  context is built, at least at its revocation guard.
 - `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too, so at least
   five seams carry the setting.
 
 ### What it does not change
 
-- **`Ftp()` takes no `tls_ciphers` parameter**, so neither code-first config nor `connections.toml`
-  can set it; only a hand-built `ConnectionSpec` reaches it, as with `tls_check_hostname`.
+- **`Ftp()` takes no `tls_ciphers` parameter**, so neither an `Ftp()` call nor `connections.toml`
+  can set it; only a `ConnectionSpec` a config module builds by hand reaches it, as with
+  `tls_check_hostname`.
 - At least the other hops the *Out of scope* paragraph names stay out of scope. A `tls_ciphers` on
   a plain-FTP or SFTP spec is still not read.
