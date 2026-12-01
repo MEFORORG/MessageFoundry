@@ -3692,7 +3692,7 @@ def Http(
     | None = None,  # mtls_subject allow-list: issuing CA's DN -> QUALIFIED "CN:<v>" / "SAN:DNS:<v>"
     intake_auth_health: Literal[
         "require", "allow"
-    ] = "require",  # whether GET/HEAD probes need the credential too (refused under mtls_subject)
+    ] = "require",  # whether GET/HEAD probes need the credential too ('allow' refused under mtls_subject)
     intake_auth_rate_limit: int
     | None = INTAKE_AUTH_RATE_LIMIT_DEFAULT,  # FAILED intake-auth attempts per minute per peer (0/None disables)
     intake_auth_rate_limit_global: int
@@ -4203,15 +4203,6 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
 
     # mtls_subject. The check below reads tls by truthiness, so 0 would be refused as "needs tls=True".
     refuse_bool_literals({"tls": settings["tls"]}, "Http")
-    if settings["intake_auth_health"] == "allow":
-        # BACKLOG #6979: the certificate is required at the handshake and checked at accept, before
-        # the method is read, so no probe could be exempted; honouring it would mean an optional
-        # certificate at the handshake for every request, which is not done.
-        raise WiringError(
-            "Http intake_auth_health='allow' cannot apply under intake_auth='mtls_subject': the "
-            "client certificate is checked before the request method is read, so a GET/HEAD probe "
-            "still needs a listed certificate; remove intake_auth_health"
-        )
     if not settings["tls"] or not settings["tls_ca_file"]:
         raise WiringError(
             "Http intake_auth='mtls_subject' needs tls=True and tls_ca_file — without a CA the "
@@ -4235,6 +4226,17 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
             "matched as 'CN:<value>' and 'SAN:DNS:<value>' so a spoofed commonName cannot collide "
             "with a pinned SAN; any other name matches nothing and would 403 every request from the "
             "partner it names"
+        )
+    # Last, so a configuration missing TLS or its subjects hears that first, and the reason
+    # given below, a certificate checked at accept, is then always true.
+    if settings["intake_auth_health"] == "allow":
+        # BACKLOG #6979: the certificate is required at the handshake and checked at accept, before
+        # the method is read, so no probe could be exempted; honouring it would mean an optional
+        # certificate at the handshake for every request, which is not done.
+        raise WiringError(
+            "Http intake_auth_health='allow' cannot apply under intake_auth='mtls_subject': the "
+            "client certificate is checked before the request method is read, so a GET/HEAD probe "
+            "still needs a listed certificate; remove intake_auth_health"
         )
 
 

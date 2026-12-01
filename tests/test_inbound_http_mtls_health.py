@@ -12,6 +12,7 @@ instead, by the ``Http()`` factory and by the listener when it is built, naming 
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Literal
 
 import pytest
@@ -40,6 +41,10 @@ def _mtls(**over: Any) -> dict[str, Any]:
 def test_the_factory_refuses_allow_under_mtls_subject() -> None:
     with pytest.raises(WiringError, match="intake_auth_health.*mtls_subject"):
         Http(**_mtls(intake_auth_health="allow"))
+    # A more basic fault is reported first, so the stated reason is never about a handshake the
+    # configuration does not have.
+    with pytest.raises(WiringError, match="needs tls=True and tls_ca_file"):
+        Http(**_mtls(intake_auth_health="allow", tls_ca_file=None))
     Http(**_mtls())  # "require", the default, still builds
     Http(**_mtls(intake_auth_health="require"))
 
@@ -77,10 +82,16 @@ def test_allow_still_builds_under_the_header_modes(mode: Literal["api_key", "bea
 
 
 def test_the_certificate_check_takes_no_request_to_exempt() -> None:
-    """Why ``allow`` cannot be honoured there: ``_authorize_peer_cert`` takes the connection and
-    no request, so it has no method to exempt, and a connection with no certificate is refused.
-    This pins the check's inputs, not where ``_on_client`` calls it; that ordering is read from
-    the code, which calls it before ``_serve_one`` reads the head."""
+    """Why ``allow`` cannot be honoured there, pinned so the refusal's premise has a control:
+    ``_authorize_peer_cert`` takes the connection and the peer and no request, so it has no method
+    to exempt; ``_on_client`` calls it before ``_serve_one`` reads the head; and a connection with
+    no certificate is refused. If a change gives the check a request, or moves it after the head
+    is read, this fails and the refusal should be revisited rather than kept."""
+    params = list(inspect.signature(HttpSource._authorize_peer_cert).parameters)
+    assert params == ["self", "writer", "peer_host"]
+    on_client = inspect.getsource(HttpSource._on_client)
+    assert "self._authorize_peer_cert(" in on_client and "self._serve_one(" in on_client
+    assert on_client.index("self._authorize_peer_cert(") < on_client.index("self._serve_one(")
     source = HttpSource(
         Source(
             type=ConnectorType.HTTP,
