@@ -1049,6 +1049,24 @@ def test_a_posix_root_that_could_not_be_read_is_refused() -> None:
     assert problem is not None and "could not be read, so no link on it was judged" in problem
 
 
+def test_a_key_missing_from_a_sticky_shared_folder_keeps_the_unread_answer() -> None:
+    """Vault BACKLOG #6063: the anchor walk now also makes a definite finding for an entry missing
+    from a sticky folder others can write. The key-file check keeps only the unread part, as before,
+    so its answer and route do not change."""
+    tree = {"/": (0, stat.S_IFDIR | 0o755), "/tmp": (0, stat.S_IFDIR | 0o1777)}
+
+    def lstat_fn(part: str) -> PosixStat:
+        if part not in tree:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+        return PosixStat(*tree[part])
+
+    problem = restricted_file._posix_link_problem(
+        "/tmp/k.key", cwd="/", euid=_ENGINE_UID, lstat_fn=lstat_fn, readlink_fn=lambda _p: ""
+    )
+    assert problem is not None and "could not be judged" in problem, problem
+    assert "another account could create it" not in problem, problem
+
+
 def _typed_link_problem(path: str, mounts: list[tuple[str, str]] | None) -> str | None:
     """:func:`_posix_link_problem` over :data:`_KEY_TREE`, every object root's or the engine's and
     no folder others may write without the sticky bit, so only the mount type can refuse. With

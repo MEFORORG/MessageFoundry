@@ -12,9 +12,9 @@ anchor, from the volume root down, with each link spliced in and each link objec
 
 On a directory it counts only the rights that remove or rename an entry. Adding files is not one of
 them. That distinction is what lets ``C:\\`` and ``C:\\ProgramData`` pass as Windows ships them,
-while a directory granting delete-child to an untrusted principal refuses. The one exception is on
-POSIX: where the next entry in the chain is missing from a sticky folder others can write, adding
-it is the attack, so that refuses too (:func:`posix_path_verdict`, vault BACKLOG #6063).
+while a directory granting delete-child to an untrusted principal refuses. On POSIX at least one
+case refuses on the right to add a name: where the next entry in the chain is missing from a sticky
+folder others can write, adding it is the attack (:func:`posix_path_verdict`, vault BACKLOG #6063).
 
 The verdict is tri-state, like the file arm's:
 
@@ -1104,7 +1104,8 @@ def _posix_owner_finding(
 def _posix_folder_write_finding(obj: str, st: PosixStat) -> ChainFinding | None:
     """The chain rule's write finding for one folder: no group or other write bit, unless it is
     sticky. In a sticky folder only an entry's owner can replace it, so the rule then judges the
-    entry below by its own owner instead (:func:`posix_path_verdict`)."""
+    entry below by its own owner instead, and a missing entry below as one others can create
+    (:func:`posix_path_verdict`)."""
     if st.mode & 0o022 and not st.mode & stat.S_ISVTX:
         return ChainFinding(obj, DIRECTORY, True, "group or others can write to it", writable=True)
     return None
@@ -1114,8 +1115,10 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
     """The chain rule's findings for ``path`` judged as one folder in a chain, from its own
     ``lstat`` result ``st``: it must be a directory, not a link, owned by root or the engine (only
     root when the engine runs as root), and carry no group or other write bit unless it is sticky.
-    The rule's other parts are left to the caller: the file system type check, and the owner of the
-    entry below a sticky folder, which the caller vets as an object in its own right. An empty list
+    The rule's other parts are left to the caller, at least the file system type check, the owner
+    of the entry below a sticky folder, which the caller vets as an object in its own right, and an
+    entry missing below a sticky folder others can write, which :func:`posix_path_verdict` refuses
+    (vault BACKLOG #6063). An empty list
     means the folder passes. :func:`posix_path_verdict` applies the same owner and write tests."""
     if not stat.S_ISDIR(st.mode):
         return [ChainFinding(path, DIRECTORY, True, "it is not a directory")]
@@ -1154,7 +1157,8 @@ def posix_path_verdict(
     in the chain is owned by a trusted uid. The anchor must be a regular file with no group or other
     write bit. A link's own mode means nothing, and its owner counts only through the sticky rule.
     An entry missing from a sticky folder others can write is definite too, since any of them can
-    create it; an entry missing elsewhere, or one that could not be read, is indeterminate. A path
+    create it, unless only ``.`` names follow it; an entry missing elsewhere, or one that could not
+    be read, is indeterminate. A path
     that continues past a file, a trailing ``/`` or ``/.`` included, is indeterminate, and the
     file's own findings are still made (vault BACKLOG #6063).
 
@@ -1234,9 +1238,12 @@ def posix_path_verdict(
         elif cur_st.mode & 0o022:
             # A sticky folder others can write. The entry's owner decides who can replace it, so
             # each finding names the entry, never the shared folder: the fix belongs on the entry.
-            if isinstance(missing, FileNotFoundError):
-                # Any of them can create the missing entry, and would own it. The unread finding
-                # below still follows, for a caller that keeps only that one.
+            if isinstance(missing, FileNotFoundError) and (not todo or any(c != "." for c in todo)):
+                # Any of them can create the missing entry, and would own it. The group or other
+                # write bit stands in for the right to add a name, as in the write finding above,
+                # though adding also needs search. Where only ``.`` names follow, nothing created
+                # there opens as a file, so the entry is left to the unread finding. That finding
+                # always follows, for a caller that keeps only it.
                 findings.append(
                     ChainFinding(
                         child,

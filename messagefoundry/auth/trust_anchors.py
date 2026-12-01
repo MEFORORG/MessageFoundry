@@ -42,8 +42,10 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
    anchor, links included, read in-process by SID on Windows and by ``lstat`` on POSIX
    (:mod:`messagefoundry.auth.anchor_path`). A directory that lets an untrusted principal delete or
    rename an entry lets it replace the anchor without any right on the file itself. ``path_ok`` is
-   ``False`` then, and it refuses at ``enforce`` and warns at ``warn``, as ``acl_ok`` does. A chain
-   that could not be read is ``path_indeterminate`` and audited; item 6 says when it refuses. The file
+   ``False`` then, and it refuses at ``enforce`` and warns at ``warn``, as ``acl_ok`` does. So does
+   an entry on a POSIX chain that is missing from a sticky folder others can write, since any of
+   them could create it (vault BACKLOG #6063). A chain that could not otherwise be read is
+   ``path_indeterminate`` and audited; item 6 says when it refuses. The file
    arm (1) still runs beside it, so the combined verdict is never weaker than the file arm alone.
 5. **The checked bytes are the loaded bytes** (BACKLOG #1142, slice 2). :func:`evaluate_anchor` reads
    the file once and keeps the bytes it hashed. :func:`verified_anchor_cadata` hands those bytes to the
@@ -64,7 +66,9 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
    and a reserved name after a device prefix that the walk reaches, are definite findings, which
    no pin escapes (vault BACKLOG #5197). Their refusal offers no pin: it names one fix, to move
    the anchor and name it by a plain spelling. A walk that stops first, at a share or at a name or
-   volume the host could not read, stays indeterminate.
+   volume the host could not read, stays indeterminate. Nor is a POSIX entry missing from a sticky
+   folder others can write (item 4): that is definite, and no pin escapes it, so an anchor removed
+   from such a folder after it was read is refused at ``enforce`` even with a matching pin.
    The refusal of an indeterminate read names both fixes: move the anchor, or set the pin. Under a
    mount the check cannot vouch for, it names no move, and offers the pin only where the path is
    not also replaceable and the anchor's consumer loads the verified bytes.

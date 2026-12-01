@@ -1065,9 +1065,9 @@ def test_posix_link_to_a_good_target_inside_a_writable_directory_refuses() -> No
     [
         ("/tmp/ca.pem", "/tmp/ca.pem", FILE),
         ("/tmp/gone/ca.pem", "/tmp/gone", DIRECTORY),
-        ("/tmp/ca.pem/.", "/tmp/ca.pem", DIRECTORY),
+        ("/tmp/gone/../ca.pem", "/tmp/gone", DIRECTORY),
     ],
-    ids=["anchor", "folder", "anchor-slash-dot"],
+    ids=["anchor", "folder", "folder-then-dotdot"],
 )
 def test_posix_a_missing_entry_in_a_sticky_shared_folder_refuses(
     anchor: str, entry: str, kind: str
@@ -1100,6 +1100,28 @@ def test_posix_a_missing_entry_in_other_sticky_shared_folders_refuses(
     v = _posix(anchor, {"/srv": (0, D755), **table}, links=links)
     assert v.ok is False
     assert [(f.path, f.kind) for f in v.findings if f.insecure] == [(entry, FILE)]
+
+
+@pytest.mark.parametrize("anchor", ["/tmp/ca.pem/", "/tmp/ca.pem/."], ids=["slash", "slash-dot"])
+def test_posix_a_missing_entry_named_as_a_folder_in_a_sticky_shared_folder_is_indeterminate(
+    anchor: str,
+) -> None:
+    """Nothing created in the shared folder makes ``ca.pem/`` open as a regular file: a file there
+    is refused by the kernel, and a folder names a directory. So the missing entry is the unread
+    finding alone, not a replaceable one."""
+    v = _posix(anchor, {})
+    assert v.ok is None
+    assert [(f.path, f.kind) for f in v.findings] == [("/tmp/ca.pem", PATH)]
+
+
+def test_the_refusal_for_a_missing_entry_in_a_sticky_shared_folder_offers_no_command() -> None:
+    """The trust-anchor refusal for the missing-entry finding names it under the replaceable
+    header and offers no chown or chmod, since the entry does not exist and the shared folder's
+    mode is not the fault."""
+    v = _posix("/tmp/ca.pem", {})
+    text = _path_text(v, "/tmp/ca.pem", pin_setting="[x].pin")
+    assert "can be replaced through its path" in text and "another account could create it" in text
+    assert "chown" not in text and "chmod" not in text and _S3 not in text, text
 
 
 def test_posix_a_missing_entry_in_a_non_sticky_shared_folder_names_only_the_folder() -> None:
