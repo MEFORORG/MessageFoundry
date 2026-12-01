@@ -532,6 +532,17 @@ two hospital engines and the DR engine. Give each an **identical config dir** an
   identical-config check** below (a divergent DR config dead-letters rows on promotion). This cold
   posture is the deliberate counterpart to the cross-WAN-leadership hazard above; the two hospital
   engines, both warm and active-eligible, are what actually cover in-hospital engine failover.
+  **Stopped is not enough: set the DR engine's service to manual start.** `install-service.ps1`
+  registers every service to start automatically (`SERVICE_AUTO_START`), so a stopped DR engine
+  starts by itself at its next reboot and joins the lease race. After each install, and after every
+  re-run of the installer, which sets automatic start again, run this on the DR engine VM, with your
+  `-ServiceName` if you changed it from the default `MessageFoundry`:
+
+  ```powershell
+  if ([Environment]::MachineName -ne '<DR-ENGINE-HOST>') { Write-Host "STOP     this must run on <DR-ENGINE-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { Set-Service -Name MessageFoundry -StartupType Manual; Get-Service -Name MessageFoundry | Select-Object Name, Status, StartType }
+  ```
+
+  A manual service still starts on demand, so the §6 runbook's start step is unchanged.
 - Timing defaults (`[…]` = `[cluster]`, with the invariant `heartbeat < fence < ttl` enforced at
   config load): `heartbeat_seconds = 10`, `leader_fence_timeout_seconds = 20`,
   `leader_lease_ttl_seconds = 30`, `node_timeout_seconds = 30`. `[store].pool_size ≥ 2` is
