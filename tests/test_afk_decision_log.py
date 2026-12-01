@@ -543,7 +543,8 @@ def test_an_in_process_refusal_never_leaves_an_earlier_no_review_code(
         timeout=120,
         check=False,
     )
-    assert proc.stdout.strip().splitlines()[-1] == "rc=2", (proc.stdout, proc.stderr)
+    lines = proc.stdout.strip().splitlines()
+    assert lines and lines[-1] == "rc=2", (proc.stdout, proc.stderr)
 
 
 def test_a_common_parameter_still_binds(sb: Sandbox) -> None:

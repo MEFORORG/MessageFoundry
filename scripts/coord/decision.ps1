@@ -42,7 +42,10 @@
     3 reversals fleet-wide or 2 of the seat's own decisions inside 24 hours close it for 24 hours);
     the chain is no deeper than two (plan 4.6, below); and the cost rung is not hit (plan 4.7).
     IT FAILS CLOSED. No exit code but 10 is NO-REVIEW, so a crash (1), a usage error (2) or anything
-    else reads as no permission. A read that fails, a seat that cannot be named, and a cost reading
+    else reads as no permission. EXCEPT IN-PROCESS: a value PowerShell's binder rejects (such as
+    -Class X, or a -UsageTimeoutSeconds out of range) sets no exit code for an `& decision.ps1`
+    caller, whose $LASTEXITCODE keeps an earlier command's value, 10 included; such a caller checks
+    $? first. Under `pwsh -File` it exits 1. A read that fails, a seat that cannot be named, and a cost reading
     that is UNKNOWN all answer REVIEW. HALT comes from the cost rung only, and is checked first; the
     Lander is exempt from it (korus roles/COMMON.md, The three usage states). The gate stops at the
     first condition that closes the no-review path before the log is read, so a REVIEW for a kill
@@ -95,11 +98,10 @@
 
     AN UNKNOWN PARAMETER OR AN EXTRA VALUE IS REFUSED, exit 2, before anything is read or written.
     The script takes named parameters only, so a misspelt -Tags, or a second value after -Tag,
-    cannot bind to another parameter and leave the record untagged; both land in -Unbound, which
-    the script refuses itself rather than leaving to PowerShell's binder. A binder refusal sets no
-    exit code for an in-process caller, whose $LASTEXITCODE would keep an earlier command's value,
-    10 included, which is NO-REVIEW. A value a parameter's own validation rejects, such as -Class X,
-    still fails in the binder, as it did before this paragraph. Common parameters bind, but the
+    cannot bind to another parameter and leave the record untagged; both land in -ExtraArguments,
+    a name no other parameter shares a prefix with, which the script refuses itself rather than
+    leaving to PowerShell's binder, for the in-process reason under IT FAILS CLOSED. A value a
+    parameter's own validation rejects still fails in the binder. Common parameters bind, but the
     script sets its own $ErrorActionPreference, so an -ErrorAction a caller passes changes nothing.
 
     The seat defaults to the one this session declared in the seat registry, found by its session
@@ -160,7 +162,7 @@ param(
     [switch]$Json,
     [string]$Repo = 'MEFORORG/MessageFoundry-vault',
     # Every argument nothing else binds; refused below (header, AN UNKNOWN PARAMETER).
-    [Parameter(ValueFromRemainingArguments = $true)][string[]]$Unbound = @()
+    [Parameter(ValueFromRemainingArguments = $true)][string[]]$ExtraArguments = @()
 )
 
 Set-StrictMode -Version Latest
@@ -175,8 +177,8 @@ if ($env:CLAUDE_CODE_REMOTE -eq 'true') {
     exit 3
 }
 
-if ($Unbound.Count) {
-    [Console]::Error.WriteLine("decision.ps1: unknown argument(s): $($Unbound -join ' '). Nothing was read or written.")
+if ($ExtraArguments.Count) {
+    [Console]::Error.WriteLine("decision.ps1: unknown argument(s): $($ExtraArguments -join ' '). Nothing was read or written.")
     exit 2
 }
 

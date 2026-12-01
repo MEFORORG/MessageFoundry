@@ -179,12 +179,13 @@ function Test-DecisionTagged($Record, [string]$Tag, [switch]$AlsoNote) {
     # an empty list; a hand-posted one may hold a bare string or null, which @() reads as well.
     # -AlsoNote also counts the tag as a bare word in the note, for a tag some text told seats to put
     # there before the field existed; only the caller knows which tag that is (decision.ps1, TAGS).
-    # Bare means space or the note's edge before it, and space, the edge or one of .,;: after it, so
-    # `x_refusal-affected-work` or `refusal-affected-work_followup` does not count. A sentence that
-    # mentions the bare word still does, and is listed: an extra line, not a missed record.
+    # Bare means no letter, digit, hyphen or underscore on either side, so `x_refusal-affected-work`
+    # or `refusal-affected-work_followup` does not count, while backticks, quotes, brackets or `=`
+    # around it do. A sentence that mentions the bare word still counts, and is listed: an extra
+    # line, not a missed record.
     foreach ($t in @($Record.tags)) { if (([string]$t).Trim() -eq $Tag) { return $true } }
     if (-not $AlsoNote) { return $false }
-    return [string]$Record.note -match "(?<!\S)$([regex]::Escape($Tag))(?=[\s.,;:]|\z)"
+    return [string]$Record.note -match "(?<![A-Za-z0-9_-])$([regex]::Escape($Tag))(?![A-Za-z0-9_-])"
 }
 
 function Complete-DecisionRecord($Record) {

@@ -513,15 +513,19 @@ def test_refusal_affected_work_reads_hand_posted_and_interim_forms(sb: Sandbox) 
     upper = rec(item="1", tags=["Refusal-Affected-Work"], **C)
     bare = rec(item="2", tags=TAG, **C)
     noted = rec(item="3", note=f"{TAG}: the push was refused", **C)
-    mid = rec(item="4", note=f"logged as {TAG}.", **C)
+    # Punctuation around the word still counts, as korus writes it in backticks.
+    wrapped = [
+        rec(item=str(n), note=note, **C)
+        for n, note in enumerate((f"logged as {TAG}.", f"({TAG})", f"`{TAG}`", f"tag={TAG}"), 4)
+    ]
     joined = [
         rec(item=str(n), note=note, **C)
-        for n, note in enumerate((f"not-{TAG}-x", f"{TAG}_followup", f"x_{TAG}", f"({TAG})"), 5)
+        for n, note in enumerate((f"not-{TAG}-x", f"{TAG}_followup", f"x_{TAG}"), 8)
     ]
-    seed_vault(sb, [upper, bare, noted, mid, *joined])
+    seed_vault(sb, [upper, bare, noted, *wrapped, *joined])
     lines = refusal_section(digest(sb, "-Sample", "0"))
     listed = [ln.split("`")[1] for ln in lines]
-    assert listed == [upper["id"], bare["id"], noted["id"], mid["id"]], lines
+    assert listed == [r["id"] for r in (upper, bare, noted, *wrapped)], lines
 
 
 def test_refusal_affected_work_flags_a_tagged_decision_that_is_not_class_c(sb: Sandbox) -> None:
@@ -585,23 +589,29 @@ def test_refusal_affected_work_shows_a_rated_class_b_decisions_outcome_and_undo(
     ]
 
 
-@pytest.mark.parametrize("drawn", [False, True])
 def test_refusal_affected_work_hides_a_record_about_a_decision_it_did_not_read(
-    sb: Sandbox, drawn: bool
+    sb: Sandbox,
 ) -> None:
     """The review probe's shape: the decision a tagged record refers to was not read (its day's
-    read failed, it sits in another machine's spool, or it is older than the window), and may be
-    in a saved blind draw. Either way the record's outcome stays hidden."""
+    read failed, it sits in another machine's spool, or it is older than the window), so it may
+    be blind, and the record's outcome stays hidden."""
     unread = f"d{days_before(3).replace('-', '')}T120000000-abcdef"
-    if drawn:
-        digests = sb.coord / "digests"
-        digests.mkdir(parents=True, exist_ok=True)
-        (digests / f"{days_before(3)}.sample.json").write_text(json.dumps([unread]))
     about = rec("outcome", item="8", ref=unread, outcome="answered-secret", tags=[TAG], **C)
     seed_vault(sb, [about])
     out = digest(sb, "-Sample", "0")
     assert refusal_section(out) == [f"- `{about['id']}` outcome, seat manager, item 8: {HIDDEN}"]
     assert "answered-secret" not in out
+
+
+def test_refusal_affected_work_shows_a_decision_about_a_record_it_read(sb: Sandbox) -> None:
+    """The negative control: a Class C decision whose ref is a tripwire the digest read is about
+    nothing blind, so its outcome and undo show."""
+    trip = rec("tripwire", note="Bash command carried: git push", **C)
+    decided = rec(item="8", ref=trip["id"], undo="revert", tags=[TAG], **C)
+    seed_vault(sb, [trip, decided])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [
+        f"- `{decided['id']}` decision, seat manager, item 8: outcome pending; undo: revert"
+    ]
 
 
 def test_refusal_affected_work_shows_a_hand_posted_other_kind_as_itself(sb: Sandbox) -> None:
