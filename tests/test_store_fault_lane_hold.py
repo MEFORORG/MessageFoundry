@@ -64,7 +64,10 @@ async def test_a_lane_that_failed_at_boot_on_the_store_fault_charges_no_attempt(
             channel_id="IB_X", raw=_ADT, deliveries=[("OUT", _ADT)]
         )
         runner.notify_work()
-        await asyncio.sleep(0.5)
+        for _ in range(250):  # until the claim has found no connector and held the lane
+            if runner._holds_store_faulted_lane("OUT") and runner.outbound_quiesced("OUT"):
+                break
+            await asyncio.sleep(0.02)
         rows = await store.outbox_for(row_id)
         assert [(row["status"], row["attempts"]) for row in rows] == [("pending", 0)]
         assert runner._holds_store_faulted_lane("OUT")

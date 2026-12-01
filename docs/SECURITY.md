@@ -3116,16 +3116,18 @@ store-stopped CA check is; any other outbound start failure records its line and
 refused-CA lane whose line a store fault replaced is no longer kept failed across a reload, so the
 next reload reads its CA again. An outbound checks its CA at a start only when it has no connector.
 
-**Every door holds an outbound the store fault left with no connector (vault BACKLOG #5147).** A
-start or restart from any caller, an operator, a schedule, an alert rule or a calendar resume,
-leaves such a lane parked with its rows pending, because a resumed lane with no connector would
-charge each row it claims an attempt, and a finite `max_attempts` would dead-letter it with
-nothing known against the CA. Only the operator route answers it, with the 503 above. A lane that
-failed at boot on the fault is held at its first claim, and that row goes back uncharged. The park
-is the engine's: the calendar leaves it alone, and it ends when a build succeeds, at least on a
-reload, an operator start or a rule's restart. While it holds, the lane's buildup and stall
-checks still page (vault BACKLOG #5148). An operator stop makes the pause the operator's, and
-then they are silent as on any paused lane.
+**An outbound the store fault left with no connector is held, not resumed (vault BACKLOG
+#5147).** At least a start or restart from an operator, a schedule, an alert rule or a calendar
+resume leaves such a lane parked with its rows pending, because a resumed lane with no connector
+would charge each row it claims an attempt, and a finite `max_attempts` would dead-letter it with
+nothing known against the CA. Only the operator route answers it, with the 503 above. The claim is
+the backstop for any other door: a lane still declared in the graph that claims a row with no
+connector while its line records the store fault hands that row back uncharged and is held, as one
+that failed at boot on the fault is at its first claim. The park is the engine's: the calendar
+leaves it alone, and it ends when a build succeeds, at least on a reload, an operator start or a
+rule's restart. So a scheduled lane the fault held stays down after the store is back until one of
+those runs. While it holds, the lane's buildup and stall checks still page (vault BACKLOG #5148).
+An operator stop makes the pause the operator's, and then they are silent as on any paused lane.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row
 the route writes to `audit_log.detail` would carry that line and the same `reason`. The

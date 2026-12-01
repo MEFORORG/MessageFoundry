@@ -2464,6 +2464,8 @@ class RegistryRunner:
         # Rows a per-lane worker left INFLIGHT when a hold ended with the lane still running, keyed
         # by worker kind and lane (vault BACKLOG #4770 finding A). See _LaneStranded.
         self._lane_stranded: dict[tuple[str, str], _LaneStranded] = {}
+        # Records whose lease or ownership read faulted, logged once each (_repend_lane_stranded).
+        self._lane_stranded_read_faults: set[tuple[str, str]] = set()
         # Two workers per inbound connection (staged pipeline, ADR 0001 Step B): a ROUTER worker drains
         # the ingress stage (Router → routed-stage rows) and a TRANSFORM worker drains the routed stage
         # (handler transform → outbound rows). Both run independently of whether the source is actively
@@ -5283,10 +5285,11 @@ class RegistryRunner:
 
     def _hold_store_faulted_lane(self, name: str) -> None:
         """Hold outbound ``name`` parked, connector-less, because the store stopped its CA check
-        (vault BACKLOG #5147). Every door that would resume such a lane comes here instead: a start
-        or restart from any caller (:meth:`_start_outbound_unsafe`), and the claim itself, for a
-        lane no start held, such as one that failed at boot (the delivery path's missing-connector
-        arm). So no row is claimed with no connector and charged an attempt for a store fault.
+        (vault BACKLOG #5147). At least these come here instead of resuming the lane: a start or
+        restart from any caller (:meth:`_start_outbound_unsafe`), and the claim itself, the
+        backstop for a lane no start held, such as one that failed at boot (the delivery path's
+        missing-connector arms). So a row claimed with no connector on a declared lane whose line
+        records the store fault is handed back uncharged.
 
         The park is the ENGINE's (``_gate_parked``), not the calendar's, so it pages
         (:meth:`_holds_store_faulted_lane`) and the scheduler leaves it alone. It ends when a build
@@ -5300,12 +5303,15 @@ class RegistryRunner:
 
     def _holds_store_faulted_lane(self, name: str) -> bool:
         """Whether :meth:`_hold_store_faulted_lane` holds outbound ``name`` now: still parked by
-        the engine and still with no connector. An operator stop makes the pause the operator's,
-        and a reload that unparks or builds the lane ends the hold."""
+        the engine, with no connector, not parked by the DR run-profile, and still recorded failed
+        on the store fault. An operator stop makes the pause the operator's, and a reload that
+        unparks, builds, parks or drops the record of the lane ends the hold."""
         return (
             name in self._store_held
             and name in self._gate_parked
             and name not in self._destinations
+            and ("outbound", name) not in self._filtered
+            and self.failed_on_store_fault("outbound", name)
         )
 
     def _pages_suppressed(self, name: str) -> bool:
@@ -5323,14 +5329,15 @@ class RegistryRunner:
         parked lane never reaches the delivery path that runs them. Each lane's checks are isolated:
         one that raises is logged, and neither the other lanes nor the watch stop for it."""
         for name in sorted(set(self._dr_unbuilt) | self._store_held):
-            if not (
-                self._holds_dr_failed_lane(name) or self._holds_store_faulted_lane(name)
-            ) or not self._owns_destination(name):
-                continue
             try:
-                await self._delivery_failure_alert_checks(name)
-            except Exception:
-                log.exception("buildup and stall checks of held outbound %r failed", name)
+                if (
+                    self._holds_dr_failed_lane(name) or self._holds_store_faulted_lane(name)
+                ) and self._owns_destination(name):
+                    await self._delivery_failure_alert_checks(name)
+            except Exception as exc:  # noqa: BLE001 — one lane must not end the in-flight watch
+                log.error(
+                    "buildup and stall checks of held outbound %r failed: %s", name, safe_exc(exc)
+                )
 
     async def _preflight_passive_lanes(self) -> None:
         """On a passive standby, read the CA of each lane an activation would start, and record a
@@ -8494,6 +8501,7 @@ class RegistryRunner:
         self._gate_parked.clear()
         self._dr_unbuilt.clear()
         self._store_held.clear()
+        self._inflight_watch_failures = 0  # a new term's outage pages at its own bound
         if self._lane_stranded:
             log.warning(
                 "teardown drops %d per-lane stranded-row record(s); their rows stay in flight for "
@@ -8501,6 +8509,7 @@ class RegistryRunner:
                 len(self._lane_stranded),
             )
             self._lane_stranded.clear()
+        self._lane_stranded_read_faults.clear()
         self._schedule_parked.clear()
         # start() re-arms every lane from scratch, so no STOP outlives a full teardown.
         self._stop_held.clear()
@@ -11760,23 +11769,17 @@ class RegistryRunner:
 
     def _strand(self, worker: str, name: str, ids: Sequence[str], fence: RependFence) -> None:
         """Record rows ``worker``'s lane ``name`` leaves INFLIGHT with the lane still running
-        (:class:`_LaneStranded`, vault BACKLOG #4770 finding A). A record the lane already holds
-        keeps its rows first, as they were claimed first, and its lease, so a lease that moved
-        since drops them all unwritten, the safe direction."""
+        (:class:`_LaneStranded`, vault BACKLOG #4770 finding A). The lane holds no record already:
+        its worker claims only once :meth:`_repend_lane_stranded` has cleared one."""
         if not ids:
             return
-        old = self._lane_stranded.get((worker, name))
-        kept = old.ids if old is not None else ()
-        rows = kept + tuple(i for i in ids if i not in kept)
-        self._lane_stranded[(worker, name)] = _LaneStranded(
-            rows, old.fence if old is not None else fence
-        )
+        self._lane_stranded[(worker, name)] = _LaneStranded(tuple(ids), fence)
         log.warning(
             "%s worker %r: %d claimed row(s) left in flight; this lane re-pends them before its "
             "next claim",
             worker,
             name,
-            len(rows),
+            len(ids),
         )
 
     async def _release_tail_or_strand(
@@ -11821,14 +11824,17 @@ class RegistryRunner:
             return None
         try:
             verdict = stranded_verdict(rec.fence, owned=self._stranded_lane_owned(worker, name))
-        except Exception:  # noqa: BLE001 — a lease read fault must not wedge the held lane
-            log.warning(
-                "%s worker %r: reading ownership or leadership for its stranded rows failed; "
+        except Exception as exc:  # noqa: BLE001 — a lease read fault must not wedge the held lane
+            # Once per record, then quiet, as the pooled record's read fault is.
+            log.log(
+                logging.DEBUG if key in self._lane_stranded_read_faults else logging.WARNING,
+                "%s worker %r: reading ownership or leadership for its stranded rows failed (%s); "
                 "sending nothing and asking again after a backoff",
                 worker,
                 name,
-                exc_info=True,
+                safe_exc(exc),
             )
+            self._lane_stranded_read_faults.add(key)
             verdict = StrandedVerdict.WAIT
         held: HoldResult | None = None
         if verdict is StrandedVerdict.WRITE:
@@ -11837,6 +11843,8 @@ class RegistryRunner:
             )
             if held is HoldResult.STOPPED:
                 return False
+        if verdict is not StrandedVerdict.WAIT:
+            self._lane_stranded_read_faults.discard(key)
         if verdict is StrandedVerdict.DROP or held is HoldResult.SUPERSEDED:
             self._lane_stranded.pop(key, None)
             log.warning(
@@ -11959,13 +11967,14 @@ class RegistryRunner:
                     woken = await self._wait_for_resume(name)
                     continue
                 # vault BACKLOG #4770: rows an earlier hold left in flight go back before any claim.
-                went_on = await self._repend_lane_stranded(
-                    "delivery", name, faults, abandon=lambda: not self._lane_may_deliver(name)
-                )
-                if went_on is not None:
-                    if went_on:
-                        continue
-                    return
+                if ("delivery", name) in self._lane_stranded:
+                    went_on = await self._repend_lane_stranded(
+                        "delivery", name, faults, abandon=lambda: not self._lane_may_deliver(name)
+                    )
+                    if went_on is not None:
+                        if went_on:
+                            continue
+                        return
                 # FIFO (default): claim only the due head — a backing-off head blocks the lane
                 # (head-of-line), so order is preserved. UNORDERED: claim a batch and rotate past a
                 # backing-off row to drain others. Resolved live so a reload can retune it.
@@ -12283,9 +12292,10 @@ class RegistryRunner:
             return _ItemOutcome.STOPPED, None
         connector = self._destinations.get(name)
         if connector is None:
-            if self.failed_on_store_fault("outbound", name):
+            if self.failed_on_store_fault("outbound", name) and name in self.registry.outbound:
                 # The store stopped the lane's CA check: nothing is known against the CA, so the
-                # row goes back uncharged and the lane is held (vault BACKLOG #5147).
+                # row goes back uncharged and the lane is held (vault BACKLOG #5147). A lane a
+                # reload dropped has no spec to build again from, so it is not held.
                 self._hold_store_faulted_lane(name)
                 return await self._refuse_claimed(name, [item.id])
             # No connector for a claimed row: either a brief mid-reconcile window, or this
@@ -12795,7 +12805,8 @@ class RegistryRunner:
         retired = sending = False  # a reload retired `connector` (_connector_retired); the send ran
         connector = self._destinations.get(name)
         if connector is None:
-            if self.failed_on_store_fault("outbound", name):  # the single-row arm says why
+            if self.failed_on_store_fault("outbound", name) and name in self.registry.outbound:
+                # The single-row arm says why.
                 self._hold_store_faulted_lane(name)
                 return await self._refuse_claimed(name, ids)
             failure = self.outbound_failed(name)
@@ -13258,13 +13269,14 @@ class RegistryRunner:
                 woken = await self._wait_for_work(wait_ev)
                 continue
             # vault BACKLOG #4770: rows an earlier hold left in flight go back before any claim.
-            went_on = await self._repend_lane_stranded(
-                "router", name, faults, abandon=lambda: self._inbound_log_halted(name)
-            )
-            if went_on is not None:
-                if went_on:
-                    continue
-                return
+            if ("router", name) in self._lane_stranded:
+                went_on = await self._repend_lane_stranded(
+                    "router", name, faults, abandon=lambda: self._inbound_log_halted(name)
+                )
+                if went_on is not None:
+                    if went_on:
+                        continue
+                    return
             try:
                 # FIFO per inbound: claim the due head (ingress rows never back off, so this is
                 # effectively the oldest pending row for this inbound). Under active-passive HA the graph
@@ -13718,13 +13730,14 @@ class RegistryRunner:
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
                 woken = await self._wait_for_work(wait_ev)
                 continue
-            went_on = await self._repend_lane_stranded(  # vault #4770: see _router_worker
-                "response", name, faults, abandon=lambda: self._inbound_log_halted(name)
-            )
-            if went_on is not None:
-                if went_on:
-                    continue
-                return
+            if ("response", name) in self._lane_stranded:  # vault #4770: see _router_worker
+                went_on = await self._repend_lane_stranded(
+                    "response", name, faults, abandon=lambda: self._inbound_log_halted(name)
+                )
+                if went_on is not None:
+                    if went_on:
+                        continue
+                    return
             try:
                 item = await self.store.claim_next_fifo(name, stage=Stage.RESPONSE.value)
                 claimed[:] = [] if item is None else [item.id]  # #1611
@@ -14022,13 +14035,14 @@ class RegistryRunner:
             if self._inbound_log_halted(name):  # #122 (ADR 0162) — see _router_worker's gate
                 woken = await self._wait_for_work(wait_ev)
                 continue
-            went_on = await self._repend_lane_stranded(  # vault #4770: see _router_worker
-                "transform", name, faults, abandon=lambda: self._inbound_log_halted(name)
-            )
-            if went_on is not None:
-                if went_on:
-                    continue
-                return
+            if ("transform", name) in self._lane_stranded:  # vault #4770: see _router_worker
+                went_on = await self._repend_lane_stranded(
+                    "transform", name, faults, abandon=lambda: self._inbound_log_halted(name)
+                )
+                if went_on is not None:
+                    if went_on:
+                        continue
+                    return
             try:
                 # FIFO per inbound at the routed stage. Under active-passive HA the graph runs on the
                 # leader ONLY, so a single node drains this lane. ADR 0058: single head when
@@ -15259,7 +15273,8 @@ class RegistryRunner:
         build up (vault BACKLOG #4770 finding B). So a run of :data:`_INFLIGHT_WATCH_BLIND_PAGE_AFTER`
         failed ticks pages ``lane_stuck`` under :data:`_INFLIGHT_WATCH_SUBJECT`, once per run,
         through the alert sink, whose emit is synchronous and needs no store. The detail names the
-        fault's class only. A read that succeeds ends the run."""
+        fault's class only. A check that succeeds ends the run; nothing resolves the page, as
+        nothing resolves the pooled dispatcher's ``lane_stuck``. A teardown resets the run."""
         try:
             await self._check_inflight_strands()
         except Exception as exc:
@@ -15267,9 +15282,9 @@ class RegistryRunner:
             log.exception("in-flight watch check failed; the next tick retries")
             if self._inflight_watch_failures == _INFLIGHT_WATCH_BLIND_PAGE_AFTER:
                 detail = (
-                    f"the in-flight watch could not read the store for "
-                    f"{_INFLIGHT_WATCH_BLIND_PAGE_AFTER} consecutive checks "
-                    f"({type(exc).__name__}); a row stranded in flight cannot be paged until it can"
+                    f"the in-flight watch failed {_INFLIGHT_WATCH_BLIND_PAGE_AFTER} consecutive "
+                    f"checks ({type(exc).__name__}), most likely a store it cannot read; a row "
+                    f"stranded in flight is not paged until a check succeeds"
                 )
                 try:
                     self._alert_sink.lane_stuck(_INFLIGHT_WATCH_SUBJECT, detail=detail)

@@ -58,8 +58,10 @@ async def test_a_pause_that_ends_a_delivery_hold_keeps_the_head_first_after_a_re
     """Finding A, the delivery worker's hold. The head's delivery faults and its re-pend keeps
     failing, so the lane is held; a pause ends the hold with the head INFLIGHT. The store heals, a
     later row is queued, and a start resumes the lane with no restart. The head is delivered
-    before the later row, and nothing is left in flight. Red under: the per-lane re-pend of the
-    record before the claim removed, which delivers the later row and strands the head."""
+    before the later row, and nothing is left in flight. The per_lane case is red under: the
+    per-lane re-pend of the record before the claim removed, which delivers the later row and
+    strands the head. The pooled case drains through the dispatcher's own record (BACKLOG #5744)
+    and is the same assertion in that claim mode, not a pin on the per-lane record."""
     _fast_backoffs(monkeypatch)
     # Long enough that only the pause ends the hold; short enough that the pooled head's T17
     # re-pend date, which this backoff sets, comes due inside the test.
@@ -142,24 +144,35 @@ async def test_a_failed_hand_back_at_the_halt_gate_is_re_pended_before_the_next_
     ids = [await _claimed_ingress_row(store)]
     assert await store.inflight_by_lane(stage=Stage.INGRESS.value) == {"IB": (1, ANY)}
 
-    class _NoWrite:
+    real = runner._repend_fence()
+
+    class _Gated:
+        """The claim's real lease, whose may_write the test closes while the gate holds."""
+
+        writable = False
+
         def may_write(self) -> bool:
-            return False
+            return self.writable and real.may_write()
+
+        def is_leader(self) -> bool:
+            return real.is_leader()
+
+        def superseded(self) -> bool:
+            return real.superseded()
 
     async def no_release(*_a: Any, **_k: Any) -> bool:
         return False
 
+    fence = _Gated()
     monkeypatch.setattr(runner, "_inbound_log_halted", lambda _name: True)
     monkeypatch.setattr(runner, "_release_tail_on_stop", no_release)
     faults = wiring_runner._WorkerFaultLog(kind, "IB")
-    gate = await runner._log_gate_after_claim(kind, "IB", list(ids), faults, _NoWrite())  # type: ignore[arg-type]
+    gate = await runner._log_gate_after_claim(kind, "IB", list(ids), faults, fence)  # type: ignore[arg-type]
     assert gate is False
     assert runner._lane_stranded[(kind, "IB")].ids == tuple(ids)
-    # The gate lifts, and this node leads under a lease it can write with.
+    # The gate lifts, and this node leads under the lease the rows were claimed under.
     monkeypatch.setattr(runner, "_inbound_log_halted", lambda _name: False)
-    runner._lane_stranded[(kind, "IB")] = wiring_runner._LaneStranded(
-        tuple(ids), runner._repend_fence()
-    )
+    fence.writable = True
     assert await runner._repend_lane_stranded(kind, "IB", faults) is True
     assert (kind, "IB") not in runner._lane_stranded
     assert await store.inflight_by_lane(stage=Stage.INGRESS.value) == {}
