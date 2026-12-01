@@ -22,6 +22,7 @@ import ast
 import sys
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -80,10 +81,15 @@ def test_an_unlisted_drivers_message_is_never_named_as_a_sqlstate(
     assert database._log_sqlstate(exc) == _VALUE  # classified by shape, unchanged
     assert database._shown_state(_VALUE, exc) is None
     assert database._safe_db_error(exc) == "DriverError [driver message withheld]"
+    assert database._safe_db_error(exc, withhold=True) == "DriverError [driver message withheld]"
     refused = database._send_refusal(_VALUE, exc)
     assert isinstance(refused, NegativeAckError)
     assert str(refused) == "database rejected the statement [SQLSTATE withheld]"
     assert refused.code == "db"
+    login = database._classify_db_error(
+        "28000", str(exc), connecting=True, shown=database._shown_state("28000", exc)
+    )
+    assert str(login) == "database refused the login [SQLSTATE withheld]"
 
 
 def test_a_sqlstate_attribute_still_names_it(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,16 +145,39 @@ def test_the_shipped_allow_list_is_pyodbc_alone() -> None:
     assert widened - PYODBC_STAND_INS == {"pyodbc"}
 
 
-def test_a_class_that_cannot_be_read_names_no_sqlstate_from_args() -> None:
-    """The allow-list test fails closed: a class whose MRO raises is not pyodbc's."""
+class _ClaimsPyodbc(str):
+    """A ``__module__`` whose ``split`` says pyodbc, whatever its text."""
 
-    class _Meta(type):
-        @property
-        def __mro__(cls) -> tuple[type, ...]:
-            raise RuntimeError("unclassable")
+    def split(self, *args: Any, **kwargs: Any) -> list[str]:  # noqa: ARG002
+        return ["pyodbc"]
 
-    unreadable = _Meta("Unreadable", (Exception,), {})
-    assert not redaction.args_hold_a_sqlstate(unreadable("23000"))
+
+def test_a_module_name_that_is_no_exact_str_cannot_claim_pyodbc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The allow-list fails closed: a ``__module__`` that is a ``str`` subclass is not read."""
+    _driver_module(monkeypatch, "psycopg")
+    liar = _error_class("psycopg.errors")
+    liar.__module__ = _ClaimsPyodbc("psycopg.errors")
+    assert not redaction.args_hold_a_sqlstate(liar(_VALUE))
+
+
+class _UnreadableState(Exception):
+    """A pyodbc-shaped error whose ``sqlstate`` raises when read."""
+
+    __module__ = "pyodbc"
+
+    @property
+    def sqlstate(self) -> str:
+        raise RuntimeError("unreadable")
+
+
+def test_the_credential_free_detail_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its callers are error arms; an attribute that raises takes the fixed note."""
+    _driver_module(monkeypatch, "pyodbc")
+    assert database._credential_free_detail(_UnreadableState("23000")) == (
+        "_UnreadableState [message withheld: RuntimeError while rendering it]"
+    )
 
 
 # --- #8353 item 4: a withheld message does not show whether it was SQLSTATE-shaped -----------

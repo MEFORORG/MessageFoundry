@@ -2980,18 +2980,17 @@ def _shown_state(state: str | None, exc: BaseException) -> str | None:
     error's, whose first argument may be a value such as ``KeyError('MRN42')``'s (engine PR 3150,
     finding 1). The failure is still classified by ``state``; only its text is withheld. A class
     whose driver test raises names nothing (:func:`~messagefoundry.redaction.known_driver_error`).
-    Only pyodbc's error, whose ``args[0]`` is its SQLSTATE
-    (:func:`~messagefoundry.redaction.args_hold_a_sqlstate`), names a ``state`` read from there.
-    Any other driver's error names ``state`` only when it is the error's own ``sqlstate``
-    attribute, since its ``args[0]`` may be its message, such as ``MRN42``: at least asyncpg's,
-    psycopg's, psycopg2's and duckdb's (vault BACKLOG #8353, item 2). An attribute that raises when
-    read or compared names nothing.
+    Only an error whose ``args[0]`` is its SQLSTATE
+    (:func:`~messagefoundry.redaction.args_hold_a_sqlstate`, which says whose) names a ``state``
+    read from there. Any other driver's error names ``state`` only when it is the error's own
+    ``sqlstate`` attribute, since its ``args[0]`` may be its message, such as ``MRN42`` (vault
+    BACKLOG #8353, item 2). An attribute that raises when read or compared names nothing.
 
     What it returns is an exact ``str`` copy of a SQLSTATE's data
     (:func:`~messagefoundry.redaction.sqlstate_text`), never a ``str`` subclass, whose
-    ``__str__`` could print a value however its data reads (engine PR 3163): for a pyodbc error, a
-    copy of ``state``, and for any other driver's, a copy of the ``sqlstate`` attribute it
-    vetted."""
+    ``__str__`` could print a value however its data reads (engine PR 3163): for an error whose
+    ``args[0]`` is its SQLSTATE, a copy of ``state``, and for any other driver's, a copy of the
+    ``sqlstate`` attribute it vetted."""
     if state is None or not known_driver_error(exc):
         return None
     if args_hold_a_sqlstate(exc):
@@ -6089,9 +6088,14 @@ def _credential_free_detail(exc: BaseException) -> str:
     carry DSN attributes (the rule :func:`_lookup_connect_failure` states). Only a state
     :func:`_shown_state` names counts: an error whose ``args[0]`` merely has a SQLSTATE's shape,
     such as ``KeyError('MRN42')``, is named by its type alone, as one with no such shape is, so the
-    detail does not show which it was (vault BACKLOG #8353, item 4)."""
-    state = _log_sqlstate(exc)
-    return _safe_db_error(exc) if _shown_state(state, exc) else type(exc).__name__
+    detail does not show which it was (vault BACKLOG #8353, item 4). It never raises: an error
+    whose state cannot be read, such as one whose ``sqlstate`` attribute raises, takes
+    :func:`_safe_db_error`'s fixed note, which never raises."""
+    try:
+        shown = _shown_state(_log_sqlstate(exc), exc)
+    except Exception:  # noqa: BLE001 - see docstring: its callers are error arms
+        return _safe_db_error(exc)
+    return _safe_db_error(exc) if shown else type(exc).__name__
 
 
 #: Row ceiling for one ``db_lookup`` call when its ``DatabaseLookup`` sets no ``max_rows``

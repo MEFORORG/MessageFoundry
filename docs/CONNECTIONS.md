@@ -2035,9 +2035,9 @@ driver error's SQLSTATE and native error number, and the log line adds its type;
 its message. A SQLSTATE is named only where the driver gives it as one: pyodbc's first argument,
 which is what this connector's ODBC drivers raise, or a driver's own `sqlstate` attribute, such
 as asyncpg's or psycopg's. Any other driver's error names no SQLSTATE, even when its message is
-five letters or digits, because that message can be a value: its log line reads
-`<type> [driver message withheld]`, and a stored error the connector classified reads
-`[SQLSTATE withheld]`. It is still classified as before, so its disposition does not change. To
+five letters or digits, because that message can be a value. Such an error names no state: for
+example its log line reads `<type> [driver message withheld]`, and a stored error the connector
+classified reads `[SQLSTATE withheld]`. It is still classified as before, so its disposition does not change. To
 see the state, read the server's own log.
 
 **Connection faults (BACKLOG #5713).** Some permanent failures are the connection's, not the
