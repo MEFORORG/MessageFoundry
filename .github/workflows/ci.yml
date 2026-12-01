@@ -6370,9 +6370,11 @@ jobs:
       #
       # Each arm installs the service under the DEFAULT virtual account (NT SERVICE\<its -ServiceName>),
       # with sign-in required, on its own fresh data directory, and uninstalls it afterwards. Each arm
-      # has its own -ServiceName, distinct from the smoke's MessageFoundry: the helper refuses to run
-      # over a registration it did not make (BACKLOG #7216), so a shared name would let one leftover
-      # registration stop every later arm from measuring. The helper
+      # has its own -ServiceName, distinct from the smoke's MessageFoundry, so a leftover registration's
+      # NAME cannot collide with a later arm's. That is all it does: install-service.ps1 gives every
+      # registration the same fixed display name, and the helper refuses to run while another service
+      # holds it (BACKLOG #7216), so a leftover from the smoke or an earlier arm still makes every
+      # later arm refuse until the installer takes a -DisplayName parameter (filed). The helper
       # asserts the SCM run-as account and the owner of each sampled service process, so an arm that
       # silently ran as some other account goes red instead of measuring the wrong thing.
       # What a red means: the helper's header.
