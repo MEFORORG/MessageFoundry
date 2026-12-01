@@ -36,8 +36,8 @@
 #
 # FORMAT. One entry per line: the node id (`tests/<file>.py::<test>`, no parameter suffix), then
 # whitespace, then a one-line reason that names its row as `#<n>`. tests/_timing_quarantine.py is the
-# only Python reader that decides which tests CI runs; the ci.yml job also cuts the file paths out of
-# the entry lines in shell. scripts/ci/flake_census.py has a second, looser Python reader, used only
+# only Python reader that decides which tests CI runs. At least ci.yml's job, py314-latest-canary.yml
+# and py315-canary.yml also read the entry lines in shell. scripts/ci/flake_census.py has a second, looser Python reader, used only
 # where pytest is absent and only for its report: it does not check this format strictly and has no
 # effect on which tests CI runs.
 # tests/test_timing_quarantine.py checks that every node id resolves. When the last entry leaves,

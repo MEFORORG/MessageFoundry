@@ -25,8 +25,9 @@ no junit at all.
 
 THE HEADER says what the census could not see: job logs it could not read, red runs with no
 readable log at all (an INCOMPLETE verdict, exit 3), logs where pytest reported failures that the
-parser could not read (format drift), and pytest steps that ended with no summary (killed, hung or
-crashed; not drift).
+parser could not read (format drift), and pytest steps that ended with no summary. The cause of a
+missing summary is not known: a kill, a hang, a crash, an early stop, or a format change (a new
+banner or log prefix looks the same), so it is counted apart from drift but does not rule drift out.
 
 A FAILED JOB WITH NO TEST ID IS KEPT, NOT DROPPED. It is keyed by its first failing step, for
 example a step-margin watchdog or an IDE build, and a job whose log could not be read says so. Such a
@@ -55,10 +56,12 @@ because the web console suite runs with its own rootdir and reports ``tests/...`
 
 A CANDIDATE is a test that failed UNTOUCHED on at least two distinct changes in the window. A change
 is a pull request where one can be read (the queue ref, or the ``(#<n>)`` squash suffix of a
-``push`` or ``schedule`` run's head commit), else the head commit. This is MODELLED ON the selection
-rule ``tests/timing_quarantine.txt`` states, two unrelated pull requests in the merge queue, and is
-wider than it: it also counts runs on ``main``. Being a candidate is a fact to read, not an action:
-entering the quarantine takes an owner ruling, which this script cannot give.
+``push`` or ``schedule`` run's head commit), else the head commit. Being a candidate is a lead to
+read, NOT a way into the quarantine. The rulings ``tests/timing_quarantine.txt`` records (its THE
+SELECTION RULE paragraph holds the full wording) admit only the tests they cover: the first, tests
+that failed in its fixed window of 2026-10-27 16Z to 2026-10-29 15Z, plus tests #4773 names; the
+second, only the two tests it names. Any other test needs a new owner ruling, which this script
+cannot give.
 
 KNOWN LIMITS. At least these can still misread:
 
@@ -83,6 +86,20 @@ KNOWN LIMITS. At least these can still misread:
   * Steps that run pytest under another name, such as the SQL Server and Postgres store suites
     (``Run the ... suite``), do not end in ``(pytest)``, so the drift WARNING and the summary-less
     NOTE, which judge only a step whose name ends that way, never count them.
+  * A web console test can appear under two ids, the xdist crash line's rootdir-relative
+    ``tests/...`` and the summary's ``packaging/messagefoundry-webconsole/tests/...``, so one
+    failure can make two rows and two candidates.
+  * Once one id has been read from a job's log, a summary line the parser lost, or another later
+    failure in the same job, raises no warning: drift is flagged only for a log that yields none.
+  * A ``merge_group`` run whose queue ref does not parse is attributed to its head commit's files
+    only, so a test the queued change touched can read untouched.
+  * Unfinished runs are not counted; failures in cancelled runs are not read; and a ``--since``
+    in the future reads zero runs and reports itself complete.
+  * A jobs list cut short (a short page ends the read) can pass as complete.
+  * If GitHub caps ``total_count`` for a large window, runs past the cap can go unnoticed rather
+    than read as TRUNCATED. Not measured.
+  * A cancelled job whose log could not be read is keyed ``(job cancelled)`` only, not
+    ``(log unreadable)``.
 
 THE RATE is the red-run rate, ``failed / (succeeded + failed)``, over the window's completed runs on
 all three events, real regressions included. It is NOT a flake rate; the rows are what separate
@@ -96,6 +113,11 @@ USAGE
     python scripts/ci/flake_census.py --since 2026-11-25 --json
 
 EXIT
+    The report is LEADS ONLY, and says so in a printed notice and the JSON ``notice`` field: it can
+    miss failures or blame the wrong change. Exit 0 and ``complete`` mean only that the run queries
+    finished untruncated and each red run had at least one readable job log, NOT that every failure
+    was found.
+
     0  the report was produced, every event query was complete, and every red run had at least
        one readable job log; a single unreadable log is a header WARNING, not this verdict
     3  the report was produced but is INCOMPLETE: a red run had no readable job log (or no jobs),
@@ -172,6 +194,12 @@ ATTRIBUTION_RULE = (
     "commit's files; merge_group: <base>...<head>, read now); covered code is not considered; "
     "an unreadable or possibly cut-off change counts as touched"
 )
+#: Printed in the text report and carried in the JSON, so no output reads as proof.
+NOTICE = (
+    "Leads only. This report can miss failures or blame the wrong change. Check each candidate's "
+    "run logs before acting. `complete` means the run queries finished untruncated and each red "
+    "run had at least one readable log. It doesn't mean every failure was found."
+)
 CANDIDATE_RULE = (
     "candidate = failed untouched on >= 2 distinct changes in the window (a change is a PR where "
     "one can be read, else a head commit)"
@@ -214,8 +242,9 @@ class ParsedLog:
     ``reported`` is True when a short-summary block held a ``FAILED``/``ERROR`` entry. A banner
     alone does not count: a ``-rs`` step prints one listing only ``SKIPPED`` lines. A failed pytest
     step whose log reported and yet yielded no id is the parser's positive floor tripping (the format
-    moved). One that never reported ended before pytest summarised a failure: killed, hung, crashed,
-    or stopped early (a conftest import error, an internal error), which is not parser drift.
+    moved). Why one never reported is not known: a kill, a hang, a crash, an early stop (a conftest
+    import error, an internal error), or a format change that hid the banner or entries from the
+    parser, which looks the same.
     """
 
     ids: tuple[str, ...]
@@ -477,7 +506,8 @@ class Counts:
     change_unread: int = 0
     #: Logs that showed pytest reporting failures yet yielded no id: the parser's positive floor.
     pytest_unparsed: int = 0
-    #: Failed or cancelled ``(pytest)`` steps whose log never reported: killed, hung or crashed.
+    #: Failed or cancelled ``(pytest)`` steps whose log never reported. The cause is not known: a
+    #: kill, a hang, a crash, an early stop, or a format change the parser cannot see.
     pytest_unreported: int = 0
     #: Job logs that could not be read.
     logs_unread: int = 0
@@ -695,6 +725,7 @@ class Census:
                 "logs_unread": self.counts.logs_unread,
                 "runs_unread": self.counts.runs_unread,
             },
+            "notice": NOTICE,
             "complete": self.complete,
             "truncated": {k: {"returned": a, "total": b} for k, (a, b) in self.truncated.items()},
             "rows": [r.as_json() for r in self.rows],
@@ -759,6 +790,7 @@ def render(census: Census, limit: int) -> str:
         f"cancelled {sum(c.cancelled.values())}, other {sum(c.other.values())}); "
         f"failed/total by event: {per_event}; red-run rate {rate} of succeeded+failed, all "
         "events, regressions included (not a flake rate)",
+        f"NOTICE: {NOTICE}",
         f"rule: {ATTRIBUTION_RULE}",
         f"rule: {CANDIDATE_RULE}",
     ]
@@ -778,8 +810,8 @@ def render(census: Census, limit: int) -> str:
     if c.pytest_unreported:
         lines.append(
             f"NOTE: {c.pytest_unreported} failed pytest step(s) ended without summarising a "
-            "failure (killed, hung, crashed, or stopped early such as a conftest import error); "
-            "each is a [no test id] row"
+            "failure; the cause is not known (a kill, a hang, a crash, an early stop such as a "
+            "conftest import error, or a log format change); each is a [no test id] row"
         )
     if c.change_unread:
         lines.append(

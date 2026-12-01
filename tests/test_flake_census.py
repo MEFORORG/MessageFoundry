@@ -432,7 +432,17 @@ def test_json_output_and_truncation_warning() -> None:
 def test_main_prints_and_exits_zero_with_a_fake_source(capsys: pytest.CaptureFixture[str]) -> None:
     source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: _log(f"FAILED {_FLAKY}")}, {})
     assert mod.main(["--since", "2026-11-27", "--json"], source=source) == 0
-    assert json.loads(capsys.readouterr().out)["rows"][0]["key"] == _FLAKY
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["rows"][0]["key"] == _FLAKY
+    assert payload["notice"] == mod.NOTICE and payload["notice"].startswith("Leads only.")
+
+
+def test_the_text_report_prints_the_leads_only_notice(capsys: pytest.CaptureFixture[str]) -> None:
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: _log(f"FAILED {_FLAKY}")}, {})
+    assert mod.main(["--since", "2026-11-27"], source=source) == 0
+    out = capsys.readouterr().out
+    assert f"NOTICE: {mod.NOTICE}" in out
+    assert "It doesn't mean every failure was found." in out
 
 
 def test_a_failed_query_fails_closed(capsys: pytest.CaptureFixture[str]) -> None:
