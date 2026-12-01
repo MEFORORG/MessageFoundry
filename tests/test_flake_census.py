@@ -413,7 +413,7 @@ def test_counts_rate_and_excluded_runs() -> None:
     assert mod.ATTRIBUTION_RULE in text
 
 
-def test_json_output_and_truncation_warning() -> None:
+def test_json_output_and_truncation_warning(capsys: pytest.CaptureFixture[str]) -> None:
     class Truncating(FakeSource):
         def runs(self, event: str, since: str) -> tuple[list[dict[str, object]], int]:
             found, total = super().runs(event, since)
@@ -426,7 +426,13 @@ def test_json_output_and_truncation_warning() -> None:
     assert payload["truncated"] == {"merge_group": {"returned": 1, "total": 6}}
     assert payload["rows"][0]["key"] == _FLAKY
     json.dumps(payload)
-    assert "TRUNCATED" in mod.render(census, 10)
+    text = mod.render(census, 10)
+    assert "TRUNCATED" in text
+    assert census.incomplete_check_failed is True
+    assert payload["incomplete_check_failed"] is True
+    assert "INCOMPLETE:" in text
+    code, main_payload = _json_main(capsys, source)
+    assert (code, main_payload["incomplete_check_failed"]) == (3, True)
 
 
 def test_main_prints_and_exits_zero_with_a_fake_source(capsys: pytest.CaptureFixture[str]) -> None:
