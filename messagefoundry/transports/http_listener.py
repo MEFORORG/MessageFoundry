@@ -285,16 +285,21 @@ _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _CONTINUE = b"HTTP/1.1 100 Continue\r\n\r\n"
 
 
-def _expects_continue(version: str, expect: str | None) -> bool:
-    """Whether a request's ``Expect`` header asks for ``100 Continue`` before its body.
+def _expects_continue(version: str, expect_lines: list[str]) -> bool:
+    """Whether a request's ``Expect`` lines ask for ``100 Continue`` before its body.
 
-    The expectation is matched case-insensitively among the field's comma-separated members (RFC
-    9110 section 10.1.1). An HTTP/1.0 request never gets one, since a server MUST NOT send a 1xx to
-    an HTTP/1.0 client. Any other expectation is ignored, as it was before BACKLOG #6476, rather
-    than refused ``417``, which that section allows but does not require."""
-    if expect is None or version == "HTTP/1.0":
+    The expectation is matched case-insensitively among the comma-separated members of every
+    ``Expect`` line, since a field sent twice is one list (RFC 9110 sections 5.3 and 10.1.1). An
+    HTTP/1.0 request never gets one, since a server MUST NOT send a 1xx to an HTTP/1.0 client. Any
+    other expectation is ignored, as it was before BACKLOG #6476, rather than refused ``417``,
+    which that section allows but does not require."""
+    if version == "HTTP/1.0":
         return False
-    return any(m.strip(" \t").lower() == "100-continue" for m in expect.split(","))
+    return any(
+        member.strip(" \t").lower() == "100-continue"
+        for line in expect_lines
+        for member in line.split(",")
+    )
 
 
 #: The ``error`` text of every answer to a body the receipt handler refused AFTER recording it with
@@ -533,7 +538,7 @@ async def _read_head(
     # repeat hidden behind an underscore spelling is still a repeat (BACKLOG #2051).
     folded_counts: dict[str, int] = {}
     forwarded_lines: list[str] = []
-    # Every Expect line, since a field sent twice is one comma-separated list (RFC 9110 5.3).
+    # Every Expect line: `headers` keeps only the last, and `_expects_continue` reads them all.
     expect_lines: list[str] = []
     for line in lines[1:]:
         if not line:
@@ -656,7 +661,7 @@ async def _read_head(
         b"",
         repeated,
         ",".join(forwarded_lines),
-        expects_continue=_expects_continue(version, ",".join(expect_lines) or None),
+        expects_continue=_expects_continue(version, expect_lines),
     )
 
 
@@ -665,17 +670,17 @@ async def _read_body(
     head: HttpRequest,
     *,
     max_body_bytes: int | None,
-    before_read: Callable[[int], Awaitable[None]] | None = None,
+    before_read: Callable[[], Awaitable[None]] | None = None,
 ) -> bytes:
     """Read the body belonging to an already-parsed ``head``, applying the body cap.
 
     Split out of :func:`_read_request` so authentication can run between the two halves (see
     :func:`_read_head`).
 
-    ``before_read`` is awaited with the declared length once that length has passed the cap, and
-    before the first body byte is read. It is the one point where a request is known to be
-    authorised and within its size, so the ``100 Continue`` answer is sent from it (BACKLOG #6476).
-    It is not called for a method that reads no body.
+    ``before_read`` is awaited once a non-empty declared length has passed the cap, before the
+    first body byte is read. ``HttpSource._serve_one`` sends ``100 Continue`` from it, having
+    authorised the head first (BACKLOG #6476). It is not called for an empty body or for a method
+    that reads none.
 
     **This function no longer decides framing, and the ordering warning that used to live here is
     gone because the thing it warned about was done deliberately** (BACKLOG #1125, ASVS 4.2.1). It
@@ -703,8 +708,8 @@ async def _read_body(
     if max_body_bytes is not None and content_length > max_body_bytes:
         # Refuse on the DECLARED size before reading a single body byte (don't buffer to find out).
         raise HttpRequestError(413, "body exceeds cap", kind="frame_oversize")
-    if before_read is not None:
-        await before_read(content_length)
+    if before_read is not None and content_length:
+        await before_read()
     return await _read_exactly(reader, content_length)
 
 
@@ -1983,14 +1988,21 @@ class HttpSource(SourceConnector):
             head = await _read_head(reader, max_header_bytes=self.max_header_bytes)
             self._authorize_head(head, peer_host)
 
-            async def _ready(length: int) -> None:
-                # BACKLOG #6476: a client holding its body back for the interim answer gets it
-                # only here, once authorised and within max_body_bytes, so a refused client never
-                # sends a body. Inside the receive_timeout budget, and its drain is bounded too, so
-                # a peer that stops reading cannot hold the slot (a TimeoutError answers 408).
-                if length and head.expects_continue:
-                    writer.write(_CONTINUE)
-                    await asyncio.wait_for(writer.drain(), _CLIENT_SHUTDOWN_GRACE)
+            async def _ready() -> None:
+                # BACKLOG #6476: the interim answer is sent only here, after header-mode auth above
+                # and the max_body_bytes check in _read_body, so a refused client is never invited
+                # to send its body. Not once stop() has begun or the writer is closing: the body
+                # read then fails or finds a buffered body as it would without the expectation, so
+                # the #5715 handling below still sees it.
+                if not head.expects_continue or self._admission.stopping or writer.is_closing():
+                    return
+                try:
+                    await self._respond(writer, _CONTINUE, budget=_CLIENT_SHUTDOWN_GRACE)
+                except TimeoutError:
+                    # A peer that stops reading. Raised as a connection fault, not a timeout, so
+                    # it reads as `peer_reset`, as a stalled `_respond` does, rather than as the
+                    # 408 the receive_timeout arm below answers a slow request with.
+                    raise ConnectionError("the peer did not read the 100 Continue") from None
 
             head.body = await _read_body(
                 reader, head, max_body_bytes=self.max_body_bytes, before_read=_ready

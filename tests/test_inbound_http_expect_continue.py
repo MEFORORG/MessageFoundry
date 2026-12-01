@@ -2,16 +2,17 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """The inbound HTTP listener answers ``Expect: 100-continue`` (BACKLOG #6476).
 
-A client that sends the expectation, at least the .NET and SOAP stacks that do so by default, holds
-its body back until the server answers ``100 Continue`` or a final status. Before this change the
-listener answered neither: it waited for a body that would not come until the client's own wait ran
-out, and with a client that waits longer than ``receive_timeout`` the request ended in a ``408``.
+A client that sends the expectation waits a short while for ``100 Continue`` or a final status
+before it sends its body. Before this change the listener answered neither, so every such client
+sat out its own wait first, and one that waits longer than ``receive_timeout`` got a ``408``.
 
 The interim answer is sent only once the request is authorised and its declared size is within
 ``max_body_bytes``, immediately before the body is read. So an unauthorised or over-size request
-still gets its refusal, and the client never sends a body the listener would only refuse. Both
-arms are pinned here, as are the cases RFC 9110 section 10.1.1 tells a server to skip: an HTTP/1.0
-request and a request with no content. Synthetic, PHI-free payloads only."""
+gets its refusal and never a ``100``, and its client is never invited to send the body. The refusal
+arms pinned here are at least a wrong or missing credential, a repeated credential header, a spent
+failed-attempt budget and an over-size declaration. No ``100`` is sent to an HTTP/1.0 client, which
+RFC 9110 section 10.1.1 forbids, nor for a request with no content or once ``stop()`` has begun.
+Synthetic, PHI-free payloads only."""
 
 from __future__ import annotations
 
@@ -55,12 +56,14 @@ def _head(
     expect: str | None = "100-continue",
     version: str = "HTTP/1.1",
     key: str | None = None,
+    extra: tuple[str, ...] = (),
 ) -> bytes:
     lines = [f"POST /ingest {version}", "Host: localhost", f"Content-Length: {body_length}"]
     if expect is not None:
         lines.append(f"Expect: {expect}")
     if key is not None:
         lines.append(f"x-api-key: {key}")
+    lines.extend(extra)
     return ("\r\n".join([*lines, "", ""])).encode("ascii")
 
 
@@ -85,8 +88,11 @@ async def _exchange(
         if wait_for_interim:
             first = await _first_answer(reader)
             if first != _CONTINUE:
-                # A final answer: a client honouring the expectation never sends the body.
-                rest = await asyncio.wait_for(reader.read(-1), 5.0)
+                # A final answer, or none: a client honouring the expectation sends no body then.
+                try:
+                    rest = await asyncio.wait_for(reader.read(-1), 5.0)
+                except (ConnectionResetError, OSError):
+                    rest = b""
                 return first, rest
         writer.write(body)
         await writer.drain()
@@ -138,6 +144,66 @@ async def test_a_request_with_no_credential_gets_its_refusal_and_never_a_100_con
     assert _status(first) == 401
     assert _CONTINUE not in first + rest
     assert started.bodies == []
+
+
+async def test_a_repeated_credential_header_gets_400_and_never_a_100_continue() -> None:
+    started = await _start(intake_auth="api_key", intake_api_key=_KEY)
+    try:
+        first, rest = await _exchange(
+            started.source.sockport, _head(2, key=_KEY, extra=(f"x-api-key: {_KEY}",)), b"{}"
+        )
+    finally:
+        await started.source.stop()
+    assert _status(first) == 400
+    assert _CONTINUE not in first + rest
+    assert started.bodies == []
+
+
+async def test_a_spent_failed_attempt_budget_gets_429_and_never_a_100_continue() -> None:
+    """The budget is consulted before the credential, so even the right key is refused here."""
+
+    class _Spent:
+        def check(self, peer: str) -> bool:
+            return False
+
+        def charge_failure(self, peer: str, *, charge_global: bool = True) -> None:
+            pass
+
+        def note_success(self, peer: str) -> None:
+            pass
+
+    started = await _start(intake_auth="api_key", intake_api_key=_KEY)
+    started.source.intake_rate_limiter = _Spent()  # type: ignore[assignment]
+    try:
+        first, rest = await _exchange(started.source.sockport, _head(2, key=_KEY), b"{}")
+    finally:
+        await started.source.stop()
+    assert _status(first) == 429
+    assert _CONTINUE not in first + rest
+    assert started.bodies == []
+
+
+async def test_no_100_continue_is_sent_once_stop_has_begun() -> None:
+    """A stop() that begins between the head and the body leaves the body read to the shutdown
+    handling it would get without the expectation (BACKLOG #5715), rather than writing an
+    invitation the listener is about to close on. Here the listener only reads as stopping, so the
+    body sent with the head is still read and answered."""
+    started = await _start()
+    source = started.source
+    authorize = source._authorize_head
+
+    def _authorize_then_stop(head: Any, peer_host: str | None) -> None:
+        authorize(head, peer_host)
+        source._admission.stopping = True
+
+    source._authorize_head = _authorize_then_stop  # type: ignore[method-assign]
+    try:
+        first, rest = await _exchange(source.sockport, _head(2), b"{}", wait_for_interim=False)
+    finally:
+        source._admission.stopping = False
+        await source.stop()
+    assert _CONTINUE not in first + rest
+    assert _status(rest) == 202
 
 
 async def test_an_over_size_request_gets_413_and_never_a_100_continue() -> None:
