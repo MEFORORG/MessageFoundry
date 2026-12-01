@@ -15,12 +15,13 @@ Synthetic, PHI-free payloads only."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
 
 from messagefoundry.config.models import ConnectorType, Source
-from messagefoundry.config.wiring import Http
+from messagefoundry.config.wiring import Http, WiringError
 from messagefoundry.transports import admission, http_listener
 from messagefoundry.transports.http_listener import HttpSource
 from messagefoundry.transports.receipt import IngressReceipt, receipt_handler
@@ -223,11 +224,11 @@ async def test_a_refused_request_that_expects_continue_gets_no_100() -> None:
     assert _CONTINUE not in second
 
 
-async def test_a_budget_refusal_reaches_the_refusal_observers(
+async def test_a_budget_refusal_is_not_told_to_the_refusal_observers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """As every listener-cap refusal does, so the security-signal layer sees it with connection
-    events off."""
+    """The alert those observers feed names the allowlist and the connection caps as its cause,
+    which a budget refusal is not; the ``at_capacity`` event names it instead."""
     seen: list[str] = []
     monkeypatch.setattr(admission, "_REFUSAL_OBSERVERS", (seen.append,))
     started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000)
@@ -241,7 +242,7 @@ async def test_a_budget_refusal_reaches_the_refusal_observers(
         for peer in peers:
             peer.close()
         await source.stop()
-    assert seen == ["IB_BUDGET"]
+    assert seen == []
 
 
 async def test_with_max_body_bytes_off_a_body_over_the_whole_budget_is_413() -> None:
@@ -289,7 +290,7 @@ def test_a_body_cap_above_the_budget_is_refused_at_construction() -> None:
     """A body that passes ``max_body_bytes`` must be able to fit an idle budget, or it would be
     refused every time; the refusal names both settings and withholds both values."""
     settings = {"port": 0, "max_body_bytes": 2001, "max_inflight_body_bytes": 2000}
-    with pytest.raises(ValueError, match="max_body_bytes.*max_inflight_body_bytes") as caught:
+    with pytest.raises(ValueError, match="max_inflight_body_bytes.*max_body_bytes") as caught:
         HttpSource(Source(type=ConnectorType.HTTP, settings=settings))
     assert "2000" not in str(caught.value) and "2001" not in str(caught.value)
 
@@ -298,3 +299,60 @@ def test_the_factory_default_is_the_listener_default() -> None:
     default = http_listener.DEFAULT_MAX_INFLIGHT_BODY_BYTES
     assert Http(port=0).settings["max_inflight_body_bytes"] == default
     assert Http(port=0, max_inflight_body_bytes=None).settings["max_inflight_body_bytes"] is None
+
+
+def test_the_factory_refuses_a_body_cap_above_the_budget() -> None:
+    """So ``validate`` and the IDE refuse what the listener would refuse when built."""
+    with pytest.raises(WiringError, match="max_inflight_body_bytes.*max_body_bytes"):
+        Http(port=0, max_inflight_body_bytes=8 * 1024 * 1024)
+    Http(port=0, max_inflight_body_bytes=8 * 1024 * 1024, max_body_bytes=8 * 1024 * 1024)
+    Http(port=0, max_inflight_body_bytes=None)
+
+
+def test_switching_the_budget_off_logs_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.transports.http_listener"):
+        HttpSource(Source(type=ConnectorType.HTTP, settings={"port": 0}))
+        assert not [r for r in caplog.records if "max_inflight_body_bytes is off" in r.message]
+        HttpSource(
+            Source(type=ConnectorType.HTTP, settings={"port": 0, "max_inflight_body_bytes": 0})
+        )
+    assert [r for r in caplog.records if "max_inflight_body_bytes is off" in r.message]
+
+
+async def test_a_request_that_times_out_mid_body_gives_its_share_back() -> None:
+    started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000, receive_timeout=0.3)
+    source, port = started.source, started.source.sockport
+    peer = await _Peer.open(port, _head(1000) + b"a" * 400)
+    try:
+        await _until(lambda: source._inflight_body_bytes == 400)
+        assert _status(await peer.answer()) == 408
+        await _until(lambda: source._inflight_body_bytes == 0)
+        assert _status(await _send_and_read(port, _head(1000) + b"c" * 1000)) == 202
+    finally:
+        peer.close()
+        await source.stop()
+
+
+async def test_a_handler_fault_gives_the_share_back() -> None:
+    source = HttpSource(
+        Source(
+            type=ConnectorType.HTTP,
+            settings={
+                "host": "127.0.0.1",
+                "port": 0,
+                "max_body_bytes": 1000,
+                "max_inflight_body_bytes": 1000,
+            },
+        )
+    )
+
+    async def handler(raw: bytes) -> IngressReceipt:
+        raise RuntimeError("synthetic handler fault")
+
+    await source.start(receipt_handler(handler))
+    try:
+        answer = await _send_and_read(source.sockport, _head(1000) + b"a" * 1000)
+        assert _status(answer) == 500
+        assert source._inflight_body_bytes == 0
+    finally:
+        await source.stop()

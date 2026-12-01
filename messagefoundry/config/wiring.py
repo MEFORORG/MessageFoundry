@@ -3864,6 +3864,19 @@ def Http(
     }
     _validate_intake_auth(settings)
     _validate_sync_reply(settings)
+    # BACKLOG #6978: a body max_body_bytes admits must fit an idle in-flight budget. Checked here
+    # for two plain numbers, so `validate` and the IDE refuse what the listener would refuse at
+    # build; an env() value or another spelling is left to the listener's own check.
+    inflight = max_inflight_body_bytes
+    if (
+        type(inflight) is int
+        and type(max_body_bytes) is int
+        and inflight > 0
+        and max_body_bytes > inflight
+    ):
+        raise WiringError(
+            "Http max_inflight_body_bytes must be at least max_body_bytes (values withheld)"
+        )
     # BACKLOG #5525, owner ruling 2026-11-10 ("Per-connection proxies"). Read by the listener's own
     # reader, so the factory and the listener cannot disagree on an entry; never [api].trusted_proxies.
     # The list refusal runs first, as its rule requires. A whole-setting env() is read through the

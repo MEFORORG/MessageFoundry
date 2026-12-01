@@ -43,7 +43,6 @@ row; any other method is ``405``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import ipaddress
 import json
 import logging
@@ -77,7 +76,7 @@ from messagefoundry.netaddr import (
 from messagefoundry.proactor_accept import guard_accepts
 from messagefoundry.redaction import safe_exc
 from messagefoundry.tls_handshake_failures import HUNG_UP, HandshakeFailures, handshake_cause
-from messagefoundry.transports.admission import ListenerAdmission, notify_refusal
+from messagefoundry.transports.admission import ListenerAdmission
 from messagefoundry.transports.base import (
     INTAKE_AUDIT_ACTIONS,
     InboundHandler,
@@ -768,27 +767,22 @@ async def _read_exactly(
     body side. Silently returning the short ``exc.partial`` bytes would let a truncated body flow
     on to become an ingress row and a 202, understating what the sender actually declared.
 
-    With ``charge``, the body is read in chunks of at most :data:`_BODY_CHUNK_BYTES`, and each is
-    charged as it arrives, before it is kept (BACKLOG #6978). So a share of the in-flight budget
-    is bytes received, never bytes promised: a peer that declares a large body and sends none of
-    it holds nothing."""
+    The body is read in chunks of at most :data:`_BODY_CHUNK_BYTES` into one growing buffer, and
+    ``charge``, when given, is called with each chunk's size as it arrives, before it is kept
+    (BACKLOG #6978). So a share of the in-flight budget is bytes received, never bytes promised: a
+    peer that declares a large body and sends none of it holds nothing. One buffer rather than a
+    list of chunks, so a peer sending tiny segments costs no per-segment object the charge misses."""
     if n == 0:
         return b""
-    if charge is not None:
-        chunks: list[bytes] = []
-        remaining = n
-        while remaining:
-            chunk = await reader.read(min(remaining, _BODY_CHUNK_BYTES))
-            if not chunk:
-                raise HttpRequestError(400, "incomplete request body", kind="framing_error")
+    body = bytearray()
+    while len(body) < n:
+        chunk = await reader.read(min(n - len(body), _BODY_CHUNK_BYTES))
+        if not chunk:
+            raise HttpRequestError(400, "incomplete request body", kind="framing_error")
+        if charge is not None:
             charge(len(chunk))
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
-    # Refused outside the handler: IncompleteReadError.partial holds the body read so far (#2085).
-    with contextlib.suppress(asyncio.IncompleteReadError):
-        return await reader.readexactly(n)
-    raise HttpRequestError(400, "incomplete request body", kind="framing_error")
+        body += chunk
+    return bytes(body)
 
 
 def _header_cap(value: Any) -> int:
@@ -1112,10 +1106,10 @@ class HttpSource(SourceConnector):
             # A body max_body_bytes admits could then never fit even an idle listener's budget,
             # and every such request would be told to retry a refusal that never clears.
             raise ValueError(
-                "HTTP source max_body_bytes must not be above max_inflight_body_bytes "
+                "HTTP source max_inflight_body_bytes must be at least max_body_bytes "
                 "(values withheld)"
             )
-        #: Declared body bytes of the requests now holding a share of the budget, and each one's
+        #: Body bytes received by the requests now holding a share of the budget, and each one's
         #: share by its writer, so whichever path ends the request gives back exactly what it took.
         self._inflight_body_bytes = 0
         self._body_shares: dict[asyncio.StreamWriter, int] = {}
@@ -1265,6 +1259,14 @@ class HttpSource(SourceConnector):
                 "trusted as a proxy and may choose its own failed-attempt budget key",
                 self._log_name,
                 ranges,
+            )
+        if self.max_inflight_body_bytes is None:
+            # As for max_body_bytes below (BACKLOG #2749): allowed, documented, never silent.
+            logger.warning(
+                "HTTP source %s: max_inflight_body_bytes is off, so the request bodies held at once "
+                "are bounded only by max_connections and max_body_bytes; set a positive value to "
+                "bound them",
+                self._log_name,
             )
         if self.max_body_bytes is None:
             # Turning the body cap off is documented, so it is allowed, but never silent (BACKLOG
@@ -1602,10 +1604,9 @@ class HttpSource(SourceConnector):
             logger.warning("HTTP connection-event emit failed: %s", safe_exc(exc))
 
     def _budget_refusal(self) -> HttpRequestError:
-        """The ``503`` for a body the in-flight budget has no room for (BACKLOG #6978), told to the
-        refusal observers as every listener-cap refusal is, so the security-signal layer sees it
-        even with connection events off."""
-        notify_refusal(self._admission.name)
+        """The ``503`` for a body the in-flight budget has no room for (BACKLOG #6978). Not told to
+        the admission refusal observers: the alert they feed names the allowlist and the connection
+        caps as its cause, which this refusal is not."""
         return HttpRequestError(
             503,
             "max_inflight_body_bytes",
@@ -2164,6 +2165,7 @@ class HttpSource(SourceConnector):
                 request = await _read_authenticated()
         except TimeoutError:
             # Slow-loris: the request didn't fully arrive within receive_timeout. Pre-ingress refuse.
+            self._give_body_share(writer)  # before the event write, which may be slow (#6978)
             await self._emit_event("idle_timeout", peer_host=peer_host)
             await self._write_safely(writer, build_response(408, '{"error":"request timeout"}'))
             return True
@@ -2174,6 +2176,7 @@ class HttpSource(SourceConnector):
             # for every other kind. Marked answering, as a request read in full is below, so a stop()
             # during the event or audit write leaves the refusal its writer.
             self._answering.add(writer)
+            self._give_body_share(writer)  # the body was dropped; free its share before the writes
             reason = _with_forwarded(exc.reason, exc)
             await self._emit_event(exc.kind, peer_host=peer_host, reason=reason)
             await self._audit_intake_refusal(exc, peer_host)
