@@ -3818,8 +3818,8 @@ client id and secret then ride an `Authorization: Basic` header on every token r
 `auth_style="post"` puts them in the form body. Both styles send the secret itself, so the stronger
 option above is a choice you make per connection. Why `basic` stays the default, how its header
 percent-encodes the id and secret, when `post` helps, and which token endpoints neither style can
-reach (no setting turns the encoding off) are recorded in that function's docstring in
-`messagefoundry/transports/http_auth.py` (vault BACKLOG #2206, #7015).
+reach for an id or secret the encoding changes (no setting turns it off) are recorded in that
+function's docstring in `messagefoundry/transports/http_auth.py` (vault BACKLOG #2206, #7015).
 
 | `with_smart_backend(...)` arg | Default | Notes |
 |---|---|---|
