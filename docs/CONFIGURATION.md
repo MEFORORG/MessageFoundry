@@ -814,16 +814,20 @@ crash-re-run — the same accepted caveat as a code-set hot-reload).
   that does not fit its columns, at least a missing or doubled column, a NULL key or a duplicate key, fails the sync rather than replacing the last-good snapshot; see
   [`CONNECTIONS.md`](CONNECTIONS.md) §*A `DatabaseRef` statement passes the same gate, and a row ceiling*.
 - **Keys and set names are exact.** Every store backend refuses a snapshot holding two keys that
-  differ only by trailing spaces (U+0020), which SQL Server compares as equal, or a key holding
-  NUL (U+0000), which Postgres text cannot store, before the snapshot's transaction (BACKLOG
-  #4917, #6613). The sync then fails and alerts every interval until the source changes, and the
-  last-good snapshot stays active. The log line names the set and the keys by 0-based ordinal,
-  their position among the keys the source yielded, never a key; an ordinal is not a file line
-  number. A lone key with a trailing space is not refused. A `Reference(...)` name that ends in a
-  space or holds NUL is refused at load, on every backend, since SQL Server would read `npi` and
-  `npi ` as one set. SQL Server also bounds a key at 450 UTF-16 code units and a set name at
-  256, and reports a non-binary collation on the `reference` and `reference_version` key
-  columns at open, at WARNING, repairing nothing.
+  differ only by trailing spaces (U+0020), which SQL Server compares as equal, a key holding NUL
+  (U+0000), which Postgres text cannot store, or a key holding a surrogate code point (U+D800 to
+  U+DFFF), which no backend stores, before the snapshot's transaction (BACKLOG #4917, #6613). The
+  sync then fails and alerts every interval until the source changes, and the last-good snapshot
+  stays active. The log line names the set and the keys by 0-based ordinal, their position among
+  the keys the source yielded, never a key; an ordinal is not a file line number. A lone key with
+  a trailing space is not refused. A dry run and `messagefoundry check` skip such a file-backed
+  set with the same warning, so a Handler is not previewed against a set the engine never serves.
+  A `Reference(...)` name that ends in a space or holds NUL is refused at load, on every backend,
+  and so is a rename to such a name. SQL Server compares `npi` and `npi ` as one name, so a set
+  renamed from one to the other across a reload would share the old set's stored rows there; one
+  graph declaring both is refused as twins either way. SQL Server also bounds a key at 450 UTF-16
+  code units and a set name at 256, and reports a non-binary collation on the `reference` and
+  `reference_version` key columns at open, at WARNING, repairing nothing.
 - **Sync.** The engine's `ReferenceSyncRunner` materializes each set once at startup (before listeners
   serve, so `reference(...)` resolves on the first message) and every `refresh_seconds`. A source
   failure is **isolated**: it's logged + alerted and the **last-good snapshot is kept** (the write
