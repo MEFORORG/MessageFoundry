@@ -71,7 +71,8 @@ _VAULT_TRANSIT_CONNECTOR = "Vault transit key provider"
 # None, hvac reads VAULT_ADDR, VAULT_TOKEN and then ~/.vault-token. In an operator's shell those
 # are the operator's own Vault and token, usually with wider rights than the engine needs, and a
 # stray VAULT_ADDR on a service account would receive the engine's token. So an unset or empty
-# variable refuses, with the fixed text below, rather than fall back.
+# variable refuses, with fixed text (the address's below, the token's from
+# engine_secrets.vault_token_unset), rather than fall back.
 _ENV_ADDR = "MEFOR_STORE_VAULT_ADDR"
 _ENV_TOKEN = "MEFOR_STORE_VAULT_TOKEN"  # nosec B105 — this is the env-var NAME, not a token value
 #: The Transit key name (the KEK) the wrapped DEK was sealed under.
@@ -88,8 +89,8 @@ _ENV_WRAPPED_DEK = "MEFOR_STORE_VAULT_WRAPPED_DEK"
 #: ``CURL_CA_BUNDLE``, and only when none is set ``requests``' PUBLIC certifi bundle.
 _ENV_CA_FILE = "MEFOR_STORE_VAULT_CA_FILE"
 
-#: The refusals for an unset address or token: fixed text naming the variable, never a value. One
-#: text each, for the providers and ``check-privileges`` alike (BACKLOG #2851).
+#: The refusal for an unset address: fixed text naming the variable, never a value, for the
+#: providers and ``check-privileges`` alike (BACKLOG #2851). The token's is :func:`_token_unset`.
 _ADDR_UNSET = (
     f"{_ENV_ADDR} is not set or is empty, so the store Vault is not known. The engine sends its "
     f"token only to the address named there, never to VAULT_ADDR. Set it in the service's "

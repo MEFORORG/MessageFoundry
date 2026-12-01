@@ -410,11 +410,13 @@ def secret_settings(
 def vault_token_unset(variable: str, subject: str, platform: str | None = None) -> str:
     """The refusal for a Vault token ``variable`` that is unset or empty, naming what it is the
     token of as ``subject``, for ``platform``, this process's when ``None``. Fixed text, never a
-    value. The one builder for both Vault hops' refusals (BACKLOG #2851, #4800).
+    value. Both Vault hops build their unset-token refusal here (BACKLOG #2851, #4800); each
+    keeps its own unset-address text.
 
-    On Windows the token goes in the secrets directory only, never in the service's environment
-    (owner ruling 2026-10-01; ``serviceenv`` refuses it in the service's own environment lists),
-    so that text never points a Windows operator at the environment."""
+    On Windows the token is to go in the secrets directory only, never in the service's environment
+    (owner ruling 2026-10-01), so that text never points a Windows operator at the environment.
+    ``serviceenv`` refuses it in the service's own environment lists; :func:`secret_settings` still
+    reads one the process inherits any other way (BACKLOG #4800 item 1, not built)."""
     if (platform or sys.platform) == "win32":
         return (
             f"{variable} is not set or is empty, so the {subject} is not known. On Windows, supply "
