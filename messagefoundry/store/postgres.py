@@ -565,14 +565,16 @@ _FINALIZE_LOCK_PREFIX = "mefor_finalize:"
 #: database or role default of REPEATABLE READ must not decide it. Pinned per transaction rather
 #: than as a pool startup parameter, which a stock PgBouncer refuses.
 _FINALIZE_ISOLATION = "read_committed"
-#: The isolation every transaction that appends an ``audit_log`` row opens with (BACKLOG #5737
-#: item 1). ``_append_audit_row`` reads the chain head after taking the audit advisory lock and
-#: inserts ``head.seq + 1``. Under a REPEATABLE READ default the snapshot is taken when the lock
-#: statement starts, before it waits, so a second concurrent append would read the old head and fail
-#: on the unique ``seq``; only READ COMMITTED sees the previous holder's commit. Pinned per
-#: transaction, as :data:`_FINALIZE_ISOLATION` is, and for the same lock-then-read and PgBouncer
-#: reasons, so it is that constant under the name an audit append's reader looks for.
-_AUDIT_ISOLATION = _FINALIZE_ISOLATION
+#: The isolation a transaction that appends an ``audit_log`` row opens with (BACKLOG #5737 item 1);
+#: ``tests/test_postgres_audit_isolation.py`` checks the transactions its census can see, at least
+#: those a ``PostgresStore`` method opens directly or through a helper that yields inside one.
+#: ``_append_audit_row`` reads the chain head after taking the audit advisory lock and inserts
+#: ``head.seq + 1``. Under a REPEATABLE READ default the snapshot is taken when the transaction's
+#: first statement starts, before the lock wait, so an append would read a head another session
+#: had since moved and fail on the unique ``seq``; only READ COMMITTED sees the previous holder's
+#: commit. Pinned per transaction, as :data:`_FINALIZE_ISOLATION` is, for the same PgBouncer reason.
+#: Its own constant, so retuning the finalizer's cannot move it.
+_AUDIT_ISOLATION = "read_committed"
 _OUTBOUND_LANE_LOCK_PREFIX = "mefor_outlane:"
 
 #: SQLSTATE lock_not_available: a statement waited out lock_timeout (BACKLOG #1726).
@@ -3585,7 +3587,8 @@ class PostgresStore(ServerCipherWalk):
         borrows, and pins which methods use it."""
         conn = await self._pool.acquire()
         try:
-            async with conn.transaction():
+            # ``revoke_user_sessions`` appends its audit row in here (BACKLOG #5737 item 1).
+            async with conn.transaction(isolation=_AUDIT_ISOLATION):
                 yield conn
         finally:
             await self._pool.release(conn)

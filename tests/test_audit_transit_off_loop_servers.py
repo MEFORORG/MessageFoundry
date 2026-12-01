@@ -197,6 +197,7 @@ async def test_the_walk_still_reads_a_changed_row_as_a_break(cls: type[Any]) -> 
     transit, store, log = _audit_store(cls)
     await _chain(cls, store, log)
     log[2] = {**log[2], "detail": "changed"}
+    _reset(transit)
     ok, _msg = await store.verify_audit_chain()
     assert not ok
-    assert transit.threads, "the walk made no Transit call"
+    _assert_on_pool(transit, threading.get_ident(), _BULK_THREADS)

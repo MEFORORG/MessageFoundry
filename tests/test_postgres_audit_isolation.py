@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""BACKLOG #5737 item 1: every Postgres transaction that appends an audit row pins READ COMMITTED.
+"""BACKLOG #5737 item 1: Postgres transactions that append an audit row pin READ COMMITTED.
+
+The census below covers at least every ``PostgresStore`` method that appends inside a transaction
+it opens itself or through a store helper that yields inside one, and fails on an appending method
+nothing in the class calls, whose transaction it cannot see.
 
 ``_append_audit_row`` takes the audit advisory lock, then reads the chain head and inserts
 ``head.seq + 1``. Only under READ COMMITTED does that head read see the row the previous lock
@@ -50,14 +54,35 @@ def _calls_to(node: ast.AST, names: frozenset[str] | set[str]) -> Iterator[ast.C
             yield sub
 
 
-def _transaction_items(node: ast.AsyncWith) -> list[ast.Call]:
-    return [
-        item.context_expr
-        for item in node.items
-        if isinstance(item.context_expr, ast.Call)
-        and isinstance(item.context_expr.func, ast.Attribute)
-        and item.context_expr.func.attr == "transaction"
-    ]
+def _transaction_items(node: ast.AsyncWith, openers: dict[str, list[ast.Call]]) -> list[ast.Call]:
+    """The transactions ``node`` opens: a ``conn.transaction(...)`` item itself, and for an item
+    that calls a transaction-opening helper of the store (``openers``), the transactions that
+    helper opens around its ``yield``."""
+    found: list[ast.Call] = []
+    for item in node.items:
+        call = item.context_expr
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        if call.func.attr == "transaction":
+            found.append(call)
+        else:
+            found += openers.get(call.func.attr, [])
+    return found
+
+
+def _openers(
+    methods: dict[str, ast.AsyncFunctionDef | ast.FunctionDef],
+) -> dict[str, list[ast.Call]]:
+    """The store's context-manager helpers that yield inside a transaction they open, such as
+    ``_after_commit_txn``, each with the transactions it yields inside."""
+    found: dict[str, list[ast.Call]] = {}
+    for name, node in methods.items():
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.AsyncWith) and any(
+                isinstance(y, ast.Yield) for stmt in sub.body for y in ast.walk(stmt)
+            ):
+                found.setdefault(name, []).extend(_transaction_items(sub, {}))
+    return {name: calls for name, calls in found.items() if calls}
 
 
 def _names_read_committed(call: ast.Call) -> bool:
@@ -73,6 +98,7 @@ def _census() -> tuple[dict[str, list[ast.Call]], set[str]]:
     caller's connection without opening a transaction there included, so its callers'
     transactions are followed in turn."""
     methods = _methods()
+    openers = _openers(methods)
     appenders: set[str] = set(_APPENDERS)
     opened: dict[str, list[ast.Call]] = {}
     changed = True
@@ -84,11 +110,14 @@ def _census() -> tuple[dict[str, list[ast.Call]], set[str]]:
             holding: list[ast.Call] = []
             enclosed: set[int] = set()
             for sub in ast.walk(node):
-                if not isinstance(sub, ast.AsyncWith) or not _transaction_items(sub):
+                if not isinstance(sub, ast.AsyncWith):
+                    continue
+                transactions = _transaction_items(sub, openers)
+                if not transactions:
                     continue
                 inside = {id(c) for stmt in sub.body for c in _calls_to(stmt, appenders)}
                 if inside:
-                    holding += _transaction_items(sub)
+                    holding += transactions
                     enclosed |= inside
             if holding:
                 opened[name] = holding
@@ -108,11 +137,21 @@ def test_the_pinned_levels_are_read_committed() -> None:
 def test_every_transaction_that_appends_an_audit_row_requests_read_committed() -> None:
     opened, helpers = _census()
     # CONTROL: the census sees the appends at all, so an empty walk cannot pass: a direct append
-    # (record_audit), one through _append_audits (create_user) and an operator mutation's
-    # (cancel_queued).
-    assert {"record_audit", "_execute_with_audits", "create_user", "cancel_queued"} <= set(
-        opened
-    ), sorted(opened)
+    # (record_audit), one through _append_audits (create_user), an operator mutation's
+    # (cancel_queued), and one in a transaction a helper opens (revoke_user_sessions, inside
+    # _after_commit_txn).
+    assert {
+        "record_audit",
+        "_execute_with_audits",
+        "create_user",
+        "cancel_queued",
+        "revoke_user_sessions",
+    } <= set(opened), sorted(opened)
+    # A method that appends outside every transaction the census can see must be called from
+    # one it can see; else its transaction comes from somewhere this census does not read.
+    methods = _methods()
+    uncalled = [h for h in helpers if not any(_calls_to(n, {h}) for n in methods.values())]
+    assert not uncalled, f"appends in a transaction this census cannot see: {uncalled}"
     unpinned = [
         f"{name}:{call.lineno}"
         for name, calls in opened.items()

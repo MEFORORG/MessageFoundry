@@ -6449,9 +6449,11 @@ async def test_finalizer_isolation_outranks_a_role_default(store) -> None:
 async def test_audit_append_isolation_outranks_a_role_default(store) -> None:
     """BACKLOG #5737 item 1: an audit append reads the chain head after its advisory lock, and only
     under READ COMMITTED does that read see the previous holder's row. With the role's default in
-    this database set to REPEATABLE READ, every append here still runs READ COMMITTED, and two
-    concurrent appends both land, on consecutive ``seq``. CONTROL: on the same handle a transaction
-    that names no isolation runs REPEATABLE READ, so the role default is in force.
+    this database set to REPEATABLE READ, every ``record_audit`` append here still runs READ
+    COMMITTED; the spy's reading is the evidence. The two appends run under ``gather`` and land on
+    consecutive ``seq``, but nothing forces them to overlap, so that half proves no race either
+    way. CONTROL: on the same handle a transaction that names no isolation runs REPEATABLE READ, so
+    the role default is in force.
 
     The role's prior setting is restored in a ``finally``, as the finalizer's test does; a hard
     kill, such as pytest-timeout's thread method ending the process, skips that restore."""
