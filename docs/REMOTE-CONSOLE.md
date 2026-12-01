@@ -32,6 +32,17 @@ configure TLS. (`[api].host` was the old spelling; [ADR
 0118](adr/0118-secure-by-default-security-configuration-section.md) moved the bind/console/origin
 switches to `[security]` and setting them in `[api]` is now **refused at config load**.)
 
+**A Windows service installed by `scripts/service/install-service.ps1` ignores those two settings for
+the bind.** The installer puts `--host` on the service's command line, from its `-ListenHost`
+parameter (default `127.0.0.1`), and `--host` overrides `local_access_only` and `listen_address`.
+It puts `--port` there too, from `-Port` (default `8765`), and that overrides `[api].port`. So
+install the service with `-ListenHost` set to the address to bind, and `-Port` to the port; with
+the defaults the service stays on loopback. Set the same values in the file. Where the file
+declares an off-loopback bind and `--host` is loopback, the engine binds loopback, but the posture
+reads, at least `GET /security/posture` and the console's *Local access only* row, still report
+the file's off-loopback declaration as a loosening.
+[SERVICE.md](SERVICE.md#install) gives the installer's parameters.
+
 ### How hard is the TLS requirement?
 
 **For the browser console, absolute.** An off-loopback `/ui` bind without an operator certificate is refused at

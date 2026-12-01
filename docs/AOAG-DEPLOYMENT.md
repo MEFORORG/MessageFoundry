@@ -532,6 +532,22 @@ two hospital engines and the DR engine. Give each an **identical config dir** an
   identical-config check** below (a divergent DR config dead-letters rows on promotion). This cold
   posture is the deliberate counterpart to the cross-WAN-leadership hazard above; the two hospital
   engines, both warm and active-eligible, are what actually cover in-hospital engine failover.
+  **`scripts/service/install-service.ps1` registers the service to start automatically**
+  (`SERVICE_AUTO_START`) and has no switch for another start mode, so a DR engine left as
+  installed starts at its next boot. On the DR engine VM, after each run of the installer, set the
+  service to manual start and stop it, from an elevated PowerShell. Put the name that
+  `[Environment]::MachineName` prints on the DR VM in place of `<DR-HOST>`, and your `-ServiceName`
+  in place of `MessageFoundry` if you passed one; on any other machine the line prints STOP and
+  changes nothing, since on a hospital engine it would stop a live service. A manual service still
+  starts when anything starts it, at least a `Restart-Service` such as the update steps in
+  [SERVICE.md](SERVICE.md) run, so update the DR engine with its service stopped and leave it
+  stopped. Step 5 of the §6 *Full-site-loss runbook* starts it by hand; while it then runs as the
+  site's only engine, a reboot leaves it stopped, so set it back to automatic start for that time if
+  it must come back by itself, and to manual again after failback.
+
+  ```powershell
+  if ([Environment]::MachineName -ne '<DR-HOST>') { Write-Host "STOP     this must run on <DR-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { Set-Service -Name MessageFoundry -StartupType Manual -ErrorAction Stop; Stop-Service -Name MessageFoundry -ErrorAction Stop }
+  ```
 - Timing defaults (`[…]` = `[cluster]`, with the invariant `heartbeat < fence < ttl` enforced at
   config load): `heartbeat_seconds = 10`, `leader_fence_timeout_seconds = 20`,
   `leader_lease_ttl_seconds = 30`, `node_timeout_seconds = 30`. `[store].pool_size ≥ 2` is

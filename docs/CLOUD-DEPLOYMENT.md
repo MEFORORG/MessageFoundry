@@ -325,14 +325,22 @@ MLLP/TCP connectors** verbatim.
 
 **Why the staged store is the selling point.** The relay's **at-least-once staged store** ([ADR
 0001](adr/0001-staged-pipeline-architecture.md)) is the **WAN buffer**: a WAN blip queues outbound rows in
-the relay's durable store and **drains on reconnect** — nothing is dropped (the count-and-log invariant
-holds end to end). The same property protects the cloud engine's inbound. This sidesteps the real cloud
+the relay's durable store, and they drain on reconnect, except a row that spent its retry budget
+first, which waits in the dead-letter queue for replay, as the retry paragraph above says, until
+[`[retention].dead_letter_days`](CONFIGURATION.md#retention) purges its body. The count-and-log
+invariant holds end to end. The same property protects the cloud engine's inbound. This sidesteps the real cloud
 objection (a WAN-crossing, TLS-less MLLP feed) **without changing the engine**:
 
 - MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in cleartext.
-- The relay→cloud hop rides the **private encrypted link** (VPN / Direct Connect / ExpressRoute) — and you
-  can additionally run the relay's outbound MLLP with `tls=True` (MLLP-over-TLS) for defense in depth.
-- A WAN outage is a **buffered queue**, not lost messages.
+- The relay→cloud hop rides the **private encrypted link** (VPN / Direct Connect / ExpressRoute). The
+  engine cannot see that link, so under `[security].enforcement = enforce`, the default, a plaintext
+  hop off loopback is refused, on the relay's outbound and on the cloud engine's inbound alike.
+  Either run the hop as MLLP-over-TLS, `tls=True` on both ends, which on the relay's outbound also
+  takes the [revocation gate](DEPLOYMENT.md#revocation-guard-behavior); or declare
+  [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested), with its reason, on
+  both connections, to say the link secures the hop. `Tcp()` has no TLS (BACKLOG #311), so a `Tcp()`
+  hop takes the attestation.
+- A WAN outage is a **buffered queue**, not lost messages, with the dead-letter exception above.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA
 lives at the cloud engine), or itself an HA pair on-prem if the edge must survive a node loss. Its

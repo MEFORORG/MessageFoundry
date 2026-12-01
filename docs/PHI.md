@@ -47,11 +47,12 @@ levels:
   `[security].enforcement = enforce`, without an effective peer control. **CORRECTED 2026-10-03:** this
   said the listener was not built.
 
-The security controls that only become material off-loopback (mTLS, certificate revocation,
-off-box logs) each lean on the org's environment.
-Its PKI issues the certificates and the CRL files the engine checks, its SIEM receives the forwarded
-logs, and its network controls stay its own. Whether each control is in the engine, and what turns
-it on, is in the
+The security controls that only become material off-loopback, such as mTLS on a listener, lean on
+the org's environment, and so do two that matter whatever the engine binds: certificate
+revocation, whose CRL files the org's PKI issues for the hops the engine dials, and off-box log
+forwarding, whose collector is the org's SIEM. The org's PKI also issues the certificates, and its
+network controls stay its own. Whether each control is in the engine, and what turns it on, is in
+the
 [security controls table](EARLY-ADOPTER-GUIDE.md#security-controls-built-on-by-default-and-not-built)
 of the early-adopter guide. Each is documented per deployment — see
 [DEPLOYMENT.md](DEPLOYMENT.md), and [§7](#7-logging--phi-redaction) for log forwarding.
