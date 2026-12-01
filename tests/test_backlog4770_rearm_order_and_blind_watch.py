@@ -17,6 +17,7 @@ Each test names the mutation it goes red under.
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY
@@ -217,29 +218,80 @@ async def test_a_full_store_outage_pages_through_the_sink(
     assert len(sink.stuck) == 2
 
 
-async def test_a_raising_sink_does_not_end_the_watch(
+async def test_a_hung_store_still_pages_through_the_sink(
     store: MessageStore,  # noqa: F811
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Finding B: the page is guarded, so a sink that raises is logged and the tick returns. Red
-    under: the guard removed."""
-
-    class _Raising(LoggingAlertSink):
-        def lane_stuck(self, name: str, *, detail: str) -> None:
-            raise RuntimeError("synthetic sink fault")
-
+    """Finding B: a store that hangs rather than raising. Both of the tick's store steps, the strand
+    read and the held-lane checks, are bounded, so the run reaches its bound and pages. The bound
+    is its own constant, not the interval. Red under: either step left unbounded (the tick hangs)."""
+    monkeypatch.setattr(wiring_runner, "_INFLIGHT_WATCH_STEP_TIMEOUT_SECONDS", 0.05)
+    sink = _StuckSink()
     runner = RegistryRunner(
         _registry(tmp_path),
         store,
-        alert_sink=_Raising(),
+        alert_sink=sink,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    never = asyncio.Event()
+
+    async def hang(*_a: Any, **_k: Any) -> Any:
+        await never.wait()
+
+    monkeypatch.setattr(store, "inflight_by_lane", hang)
+    monkeypatch.setattr(runner, "_page_fault_held_lanes", hang)
+    for _ in range(wiring_runner._INFLIGHT_WATCH_BLIND_PAGE_AFTER):
+        await asyncio.wait_for(runner._inflight_watch_tick(), timeout=2.0)
+    assert [name for name, _ in sink.stuck] == [wiring_runner._INFLIGHT_WATCH_SUBJECT]
+    assert "TimeoutError" in sink.stuck[0][1]
+
+
+async def test_a_raising_sink_does_not_end_the_watch(
+    store: MessageStore,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Finding B: the page is guarded, so a sink that raises is logged, the tick returns and still
+    runs its held-lane step, and the page is tried again on the next failed tick, where it lands
+    once and only once. Red under: the guard removed (the tick raises), or the page tried only at
+    the bound (no second attempt)."""
+
+    class _RaisingOnce(LoggingAlertSink):
+        def __init__(self) -> None:
+            self.attempts = 0
+            self.landed = 0
+
+        def lane_stuck(self, name: str, *, detail: str) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("synthetic sink fault")
+            self.landed += 1
+
+    sink = _RaisingOnce()
+    runner = RegistryRunner(
+        _registry(tmp_path),
+        store,
+        alert_sink=sink,
         egress=EgressSettings(deny_by_default=False),
     )
 
     async def outage(**_k: Any) -> Any:
         raise RuntimeError("simulated full store outage")
 
+    held_steps: list[int] = []
+
+    async def page_step() -> None:
+        held_steps.append(1)
+
     monkeypatch.setattr(store, "inflight_by_lane", outage)
-    for _ in range(wiring_runner._INFLIGHT_WATCH_BLIND_PAGE_AFTER + 1):
-        await runner._inflight_watch_tick()
+    monkeypatch.setattr(runner, "_page_fault_held_lanes", page_step)
+    bound = wiring_runner._INFLIGHT_WATCH_BLIND_PAGE_AFTER
+    with caplog.at_level(logging.ERROR, logger="messagefoundry.pipeline.wiring_runner"):
+        for _ in range(bound + 3):
+            await runner._inflight_watch_tick()
+    assert (sink.attempts, sink.landed) == (2, 1)
+    assert len(held_steps) == bound + 3
+    assert any("lane_stuck page failed" in r.getMessage() for r in caplog.records)
     await asyncio.sleep(0)

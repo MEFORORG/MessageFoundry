@@ -3098,7 +3098,7 @@ takes them down once the reload releases the lock.
 test (vault BACKLOG #3746).** A start or restart whose CA check the store stopped would answer
 **503**, not the **409** a refused CA answers on an inbound, and its `connection_control` row would
 carry `reason` `store_unavailable`. A restart would have stopped the lane before the check ran, so
-its 503 would say the connection is left stopped until the next start. The lane would read
+its 503 would say the connection is left stopped until a start or a reload succeeds. The lane would read
 `failed`, with a line saying the CA could not be checked. That line would replace one recorded
 earlier for any other reason, with one alert. It is written only for a CA its file checks did not
 refuse (the `store_unavailable` reason for a reload, vault BACKLOG #3091, says why), so it does
@@ -3123,10 +3123,11 @@ would charge each row it claims an attempt, and a finite `max_attempts` would de
 nothing known against the CA. Only the operator route answers it, with the 503 above. The claim is
 the backstop for any other door: a lane still declared in the graph that claims a row with no
 connector while its line records the store fault hands that row back uncharged and is held, as one
-that failed at boot on the fault is at its first claim. The park is the engine's: the calendar and
-an alert rule's restart leave it alone, and it ends when a build succeeds, at least on a reload or
-an operator start. So a lane the fault held stays down after the store is back until one of those
-runs. While it holds, the lane's buildup and stall checks still page (vault BACKLOG #5148).
+that failed at boot on the fault is at its first claim. The park is the engine's, and it ends when
+a build succeeds: at least on a reload, an operator start, or the engine's own CA re-check. The
+engine re-checks a held lane at most once a minute, a scheduled lane only inside its window, so a
+lane the fault held comes back on its own within about a minute and a half of the store's return, or at its window. An alert
+rule's restart leaves it alone, since the lane's own pages would fire the rule again. While it holds, the lane's buildup and stall checks still page (vault BACKLOG #5148).
 An operator stop makes the pause the operator's, and then they are silent as on any paused lane.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row

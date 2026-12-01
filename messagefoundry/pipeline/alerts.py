@@ -377,7 +377,9 @@ class AlertSink(Protocol):
         retrying, look at the dependency" signal apart from a halted lane. ``name`` is the stage-lane
         label; ``detail`` is a PHI-free reason (stage + streak). Emitted by the ``StageDispatcher``.
         Under ``retry_forever`` it also fires for a serializer HOLDING its lane while the re-pend of
-        its claimed rows keeps failing (BACKLOG #1611), which the ADR 0070 streak cannot reach."""
+        its claimed rows keeps failing (BACKLOG #1611), which the ADR 0070 streak cannot reach. The
+        runner's in-flight watch raises it too, under the subject ``in-flight watch``, which is not
+        a connection, when its checks keep failing (vault BACKLOG #4770); ``detail`` says so."""
         ...
 
     def message_stall(self, name: str, *, oldest_age_seconds: float) -> None:
@@ -1233,11 +1235,9 @@ class LoggingAlertSink:
         )
 
     def lane_stuck(self, name: str, *, detail: str) -> None:
-        log.warning(
-            "ALERT lane_stuck: lane %r retrying a persistent infra fault (retry_forever): %s",
-            name,
-            detail,
-        )
+        # The detail says what is stuck: a pooled lane under retry_forever, a held re-pend, or
+        # the in-flight watch itself (vault BACKLOG #4770), so the line asserts nothing of its own.
+        log.warning("ALERT lane_stuck: %r is stuck: %s", name, detail)
 
     def message_stall(self, name: str, *, oldest_age_seconds: float) -> None:
         log.warning(

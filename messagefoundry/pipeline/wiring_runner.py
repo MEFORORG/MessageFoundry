@@ -1148,7 +1148,14 @@ _INFLIGHT_WATCH_INTERVAL_SECONDS = 30.0
 #: BACKLOG #4770 finding B). One failed read is a blip the next tick retries; a run this long is a
 #: store the watch cannot read, at the default interval about a minute and a half.
 _INFLIGHT_WATCH_BLIND_PAGE_AFTER = 3
-#: The subject of that page. It has a space, which ``CONNECTION_NAME_PATTERN`` does not admit.
+#: How long one in-flight watch step may run before it counts as a failed check: its strand read,
+#: and separately its held-lane page step. Its own constant, apart from the interval, so a test
+#: that shortens the interval does not cancel a check that is merely slow.
+_INFLIGHT_WATCH_STEP_TIMEOUT_SECONDS = 20.0
+#: The least time between two automatic CA re-checks of a lane the store fault holds (vault
+#: BACKLOG #5147), so a store that stays down costs one check, and its audit rows, a minute.
+_STORE_HELD_RETRY_SECONDS = 60.0
+#: The subject of the blind page. It has a space, which ``CONNECTION_NAME_PATTERN`` does not admit.
 _INFLIGHT_WATCH_SUBJECT = "in-flight watch"
 
 
@@ -2461,6 +2468,11 @@ class RegistryRunner:
         self._store_held: set[str] = set()
         # Consecutive failed reads of the in-flight watch (vault BACKLOG #4770 finding B).
         self._inflight_watch_failures = 0
+        self._inflight_watch_paged = False  # whether this run of failures has been paged
+        # When each store-held lane may next have its CA re-checked (monotonic), and the task
+        # re-checking the unscheduled ones (vault BACKLOG #5147, _retry_store_held_lane).
+        self._store_held_retry_at: dict[str, float] = {}
+        self._store_held_retry_task: asyncio.Task[None] | None = None
         # Rows a per-lane worker left INFLIGHT when a hold ended with the lane still running, keyed
         # by worker kind and lane (vault BACKLOG #4770 finding A). See _LaneStranded.
         self._lane_stranded: dict[tuple[str, str], _LaneStranded] = {}
@@ -5293,14 +5305,19 @@ class RegistryRunner:
         records the store fault is handed back uncharged.
 
         The park is the ENGINE's (``_gate_parked``), not the calendar's, so it pages
-        (:meth:`_holds_store_faulted_lane`), and the scheduler and an alert rule's restart leave it
-        alone. It ends when a build succeeds: at least a reload or an operator start builds it.
+        (:meth:`_holds_store_faulted_lane`), and an alert rule's restart leaves it alone, since its
+        pages would fire the rule again. It ends when a build succeeds: at least a reload, an
+        operator start, or the engine's own CA re-check, at most once each
+        :data:`_STORE_HELD_RETRY_SECONDS` (:meth:`_retry_store_held_lane`), which the scheduler
+        runs inside the lane's window and the in-flight watch runs for a lane with no schedule.
         A lane not yet paused may have a row in flight, so it is paused the cooperative way."""
         self._store_held.add(name)
+        self._store_held_retry_at[name] = time.monotonic() + _STORE_HELD_RETRY_SECONDS
         if name not in self._outbound_paused:
             log.warning(
                 "outbound connection %r: held parked, because the store stopped its CA check and "
-                "it has no connector; a reload or a start builds it again",
+                "it has no connector; the engine re-checks the CA about once a minute (a "
+                "scheduled lane only inside its window), and a reload or a start builds it too",
                 name,
             )
             self._stop_outbound_unsafe(name)
@@ -6217,11 +6234,14 @@ class RegistryRunner:
         # operator start, which build it first (vault BACKLOG #3263). A window open would only
         # read its CA again each tick. Neither branch has anything to do: the lane is not running.
         # A lane a #122 halt kept unbuilt has not failed, and its window open builds it first
-        # (_start_outbound_unsafe), so the calendar still brings it back. A lane the store fault
-        # holds is left alone the same way, for the same reason (vault BACKLOG #5147).
-        if kind == "outbound" and (
-            self.outbound_dr_failed(name) or self._holds_store_faulted_lane(name)
-        ):
+        # (_start_outbound_unsafe), so the calendar still brings it back.
+        if kind == "outbound" and self.outbound_dr_failed(name):
+            return
+        # A lane the store fault holds is re-checked inside its window, but at most once each
+        # _STORE_HELD_RETRY_SECONDS, not every tick (vault BACKLOG #5147).
+        if kind == "outbound" and self._holds_store_faulted_lane(name):
+            if schedule.is_active(self._schedule_clock()):
+                await self._retry_store_held_lane(name)
             return
         active = schedule.is_active(self._schedule_clock())
         running = self.inbound_running(name) if kind == "inbound" else self.outbound_running(name)
@@ -8516,6 +8536,11 @@ class RegistryRunner:
         self._dr_unbuilt.clear()
         self._store_held.clear()
         self._inflight_watch_failures = 0  # a new term's outage pages at its own bound
+        self._inflight_watch_paged = False
+        self._store_held_retry_at.clear()
+        if self._store_held_retry_task is not None:
+            self._store_held_retry_task.cancel()
+            self._store_held_retry_task = None
         if self._lane_stranded:
             log.warning(
                 "teardown drops %d per-lane stranded-row record(s); their rows stay in flight for "
@@ -15291,32 +15316,89 @@ class RegistryRunner:
         build up (vault BACKLOG #4770 finding B). So a run of :data:`_INFLIGHT_WATCH_BLIND_PAGE_AFTER`
         failed ticks pages ``lane_stuck`` under :data:`_INFLIGHT_WATCH_SUBJECT`, once per run,
         through the alert sink, whose emit is synchronous and needs no store. The detail names the
-        fault's class only. A check that succeeds ends the run; nothing resolves the page, as
-        nothing resolves the pooled dispatcher's ``lane_stuck``. A teardown resets the run."""
+        fault's class only. A page the sink refuses is tried again on the next failed tick. A check
+        that succeeds ends the run; nothing resolves the page, as nothing resolves the pooled
+        dispatcher's ``lane_stuck``. A teardown resets the run.
+
+        Each step is bounded by :data:`_INFLIGHT_WATCH_STEP_TIMEOUT_SECONDS`, so a store that hangs
+        rather than raising counts as a failed check, and the held-lane step, which reads the store
+        too, cannot stall the watch before the page. Then the unscheduled lanes the store fault
+        holds get their own CA re-check (:meth:`_retry_unscheduled_store_held`), in the background."""
         try:
-            # Bounded, so a store that hangs rather than raising counts as a failed check.
             await asyncio.wait_for(
-                self._check_inflight_strands(), timeout=_INFLIGHT_WATCH_INTERVAL_SECONDS
+                self._check_inflight_strands(), timeout=_INFLIGHT_WATCH_STEP_TIMEOUT_SECONDS
             )
         except Exception as exc:
             self._inflight_watch_failures += 1
-            log.exception("in-flight watch check failed; the next tick retries")
-            if self._inflight_watch_failures == _INFLIGHT_WATCH_BLIND_PAGE_AFTER:
+            # The class and the redacted text only: a driver's own message can quote a cell.
+            log.warning("in-flight watch check failed; the next tick retries: %s", safe_exc(exc))
+            if (
+                self._inflight_watch_failures >= _INFLIGHT_WATCH_BLIND_PAGE_AFTER
+                and not self._inflight_watch_paged
+            ):
                 detail = (
-                    f"the in-flight watch failed {_INFLIGHT_WATCH_BLIND_PAGE_AFTER} consecutive "
+                    f"the in-flight watch failed {self._inflight_watch_failures} consecutive "
                     f"checks ({type(exc).__name__}), most likely a store it cannot read; a row "
                     f"stranded in flight is not paged until a check succeeds"
                 )
                 try:
                     self._alert_sink.lane_stuck(_INFLIGHT_WATCH_SUBJECT, detail=detail)
-                except Exception:
-                    log.exception("the in-flight watch's own lane_stuck page failed")
+                except Exception as sink_exc:  # noqa: BLE001 — retried on the next failed tick
+                    log.error(
+                        "the in-flight watch's own lane_stuck page failed: %s", safe_exc(sink_exc)
+                    )
+                else:
+                    self._inflight_watch_paged = True
         else:
             if self._inflight_watch_failures >= _INFLIGHT_WATCH_BLIND_PAGE_AFTER:
                 log.warning("in-flight watch: the store reads again; strands are paged again")
             self._inflight_watch_failures = 0
-        # Its own guard: it logs its own faults, so a strand-check failure must not skip it.
-        await self._page_fault_held_lanes()
+            self._inflight_watch_paged = False
+        # Its own step: a strand-check failure must not skip it.
+        try:
+            await asyncio.wait_for(
+                self._page_fault_held_lanes(), timeout=_INFLIGHT_WATCH_STEP_TIMEOUT_SECONDS
+            )
+        except TimeoutError:
+            log.warning("in-flight watch: the held lanes' buildup and stall checks timed out")
+        self._spawn_store_held_retry()
+
+    def _spawn_store_held_retry(self) -> None:
+        """Start :meth:`_retry_unscheduled_store_held` unless one still runs. A task of its own,
+        since a start waits on the reload lock, which must not stall the watch."""
+        task = self._store_held_retry_task
+        if (task is None or task.done()) and any(
+            self._holds_store_faulted_lane(n) for n in self._store_held
+        ):
+            self._store_held_retry_task = asyncio.create_task(self._retry_unscheduled_store_held())
+
+    async def _retry_unscheduled_store_held(self) -> None:
+        """Re-check the CA of each held lane with no schedule (vault BACKLOG #5147); a scheduled
+        one is re-checked by its scheduler, inside its window. Never raises."""
+        for name in sorted(self._store_held):
+            oc = self.registry.outbound.get(name)
+            if oc is not None and oc.schedule is None:
+                await self._retry_store_held_lane(name)
+
+    async def _retry_store_held_lane(self, name: str) -> None:
+        """Start outbound ``name`` again if the store fault still holds it and its last automatic
+        CA re-check was at least :data:`_STORE_HELD_RETRY_SECONDS` ago (vault BACKLOG #5147). The
+        start builds the lane and resumes it once its check succeeds; one the store stops again
+        stays held, its line already recorded, so it does not alert again. Not under a #122 halt,
+        whose own recovery is a start, nor on a node that does not lead. Never raises."""
+        if not self._holds_store_faulted_lane(name) or self._delivery_halted:
+            return
+        now = time.monotonic()
+        if now < self._store_held_retry_at.get(name, 0.0):
+            return
+        self._store_held_retry_at[name] = now + _STORE_HELD_RETRY_SECONDS
+        try:
+            if not self._coordinator.is_leader():
+                return
+            log.info("outbound connection %r: re-checking the CA the store stopped", name)
+            await self.start_outbound(name)
+        except Exception as exc:  # noqa: BLE001 — a retry must not end its caller
+            log.info("outbound connection %r: CA re-check not run: %s", name, safe_exc(exc))
 
     async def _check_inflight_strands(self, now: float | None = None) -> None:
         """Page on a row held in flight past the lane's age threshold (BACKLOG #1611 part B, P3-03).
