@@ -294,9 +294,11 @@ def _is_held_write_error(exc: BaseException) -> bool:
     store role refused INSERT on ``audit_log``; held, such an error would raise out of the
     reconciler's revocation and end the pass at its first account. Sorted as a refusal, a refused
     row pages ``audit_write_failed``, and where the retry without the row lands, the pass goes on
-    to its next account. **The cost:** a shape error that is the engine's own defect, such as an
-    audit INSERT naming a column the store lacks, is paged as a store refusal on every pass rather
-    than raised. ``tests/test_held_write_classifier_8221.py`` pins this."""
+    to its next account. **The cost:** a shape error that is the engine's own defect is not raised.
+    At least: an audit INSERT naming a column the store lacks pages ``audit_write_failed`` as a
+    store refusal on each pass that writes that row, and in :meth:`AuthService._roles_read_back` a
+    read that fails the same way is logged at ERROR and the change counted as written, with no
+    page. ``tests/test_held_write_classifier_8221.py`` pins the write-with-row case."""
     return isinstance(exc, AUDIT_WRITE_DEFECTS) or not isinstance(exc, audit_write_errors())
 
 
@@ -4846,7 +4848,8 @@ class AuthService:
         #: re-arms it, and the prune drops an account that left.
         self._reconcile_paging_refused: dict[str, str] = {}
         #: The action of each refused row the running reconcile pass noted, in order (BACKLOG
-        #: #3018 step 2; ``ReconcilePlan.audit_refused`` says which rows). Emptied as a pass starts and copied onto the plan it returns, as
+        #: #3018 step 2; ``ReconcilePlan.audit_refused`` says which rows).
+        #: Emptied as a pass starts and copied onto the plan it returns, as
         #: ``ReconcilePlan.audit_refused``, so the lifespan task pages ``audit_write_failed``.
         self._reconcile_refused_rows: list[str] = []
         #: user_id -> that account's last ``2K - 1`` probes, oldest first, True where one read it
@@ -10618,7 +10621,6 @@ class AuthService:
 
         Every plan it returns carries the actions of the refused rows the pass noted
         (``audit_refused``, BACKLOG #3018 step 2, which says which rows), whichever return it took.
-        A pass that raises returns no plan.
         """
         self._reconcile_refused_rows = []
         plan = await self._reconcile_directory_pass()
@@ -12335,9 +12337,11 @@ class AuthService:
         return written
 
     def _note_refused_reconciler_row(self, action: str) -> None:
-        """Note a row the running reconcile pass tried and the store refused, for its plan's
-        ``audit_refused`` (BACKLOG #3018 step 2), whose comment says which rows are noted and which
-        are not. One entry per refused write; the lifespan task pages once per action."""
+        """Note a row the running reconcile pass tried and lost, for its plan's ``audit_refused``
+        (BACKLOG #3018 step 2), whose comment says which rows are noted and which are not. A store
+        refusal of the row, or, through :meth:`_write_with_row`'s ``on_refused``, a retry without
+        the row that raised any error. One entry per refused write; the lifespan task pages once
+        per action."""
         self._reconcile_refused_rows.append(action)
 
     async def _audit_watermark(self) -> _AuditWatermark | None:
@@ -12465,9 +12469,9 @@ class AuthService:
         own is logged at WARNING. A held error, the first or one from the row written on its own,
         is returned for the caller to raise once its own steps have run: the revoke, the user's
         notice and the pages. Every ``Exception`` is caught at the write with its row and at the
-        row written on its own, so an error
-        :func:`~messagefoundry.store.base.audit_write_errors` does not name still gets the retry
-        without the row; :func:`_is_held_write_error` decides only how it is logged and paged.
+        row written on its own, so an error :func:`~messagefoundry.store.base.audit_write_errors`
+        does not name still gets the retry without the row; :func:`_is_held_write_error` decides
+        only how it is logged and paged.
 
         **An error from the retry raises out of here.** The retry may have committed with no row,
         so it is logged at ERROR, ``on_refused`` reports the action, and the first error is raised
@@ -12477,10 +12481,11 @@ class AuthService:
 
         **On the reconciler, either raise ends the pass** (BACKLOG #8221 item 4): this error out
         of here, or a held error the caller raises after its own steps. The accounts after this
-        one go unapplied, and the pass returns no plan, so its alerts and its ``audit_refused``
-        notes, the one ``on_refused`` just made included, are lost, as
-        :meth:`_audit_reconciler_row` says. Only the ERROR lines remain. #4739 item 20 holds the
-        case of a Transit error raised this way."""
+        one go unapplied, and the pass returns no plan, so the alerts the lifespan task raises
+        from it and its ``audit_refused`` notes, any ``on_refused`` made here included, are lost,
+        as :meth:`_audit_reconciler_row` says. What this account's apply raised or sent inline
+        before the raise, such as an Administrator alert or the user's notice, still went. #4739
+        item 20 holds the case of a Transit error raised this way."""
         try:
             result = await write(True)
         except Exception as exc:  # noqa: BLE001 -- sorted below; see the docstring

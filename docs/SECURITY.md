@@ -6509,7 +6509,8 @@ without its row and the row is written on its own. A row refused that second tim
 pass that completes pages `audit_write_failed` keyed `directory-reconciler:<action>`, once per
 action. A pass that raises part-way raises no such page, and its refused rows have only their
 ERROR lines. An error in either write or its row that is not a store refusal still ends the pass,
-and that account gets no `ad_session_revoked` alert; a role change's `no_enabled_administrator`
+and so does any error from a write applied again without its row, a store refusal included
+(BACKLOG #8221 item 4). Either way that account gets no `ad_session_revoked` alert; a role change's `no_enabled_administrator`
 and `administrator_granted` alerts are raised before it. The error is raised only after that
 account's revoke has been tried, again without its row if the row raised. The revoke without its
 row is retried and recorded as the post-commit revoke is (vault BACKLOG #3023, above). A revoke

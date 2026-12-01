@@ -13073,9 +13073,10 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     earlier run left open (:func:`_without_inherited_clears` drops that clear);
     ``_mark_reconcile_clears`` states that rule once.
 
-    A row the pass could not write pages ``audit_write_failed`` first, once per action and on
+    A row the pass lost and noted pages ``audit_write_failed`` first, once per action and on
     every shape of pass, keyed ``directory-reconciler:<action>`` (BACKLOG #3018 step 2;
-    :func:`_alert_refused_reconciler_rows`)."""
+    :func:`_alert_refused_reconciler_rows`). ``ReconcilePlan.audit_refused`` says which rows are
+    noted; not every lost row is (BACKLOG #8221 item 9)."""
     _alert_refused_reconciler_rows(plan, sink)
     if plan.directory_outage:
         # A paging refusal is not the outage, so an outage-shaped pass still pages for it (vault
@@ -13162,8 +13163,9 @@ _RECONCILER_AUDIT_ALERT_PREFIX: Final = "directory-reconciler"
 
 
 def _alert_refused_reconciler_rows(plan: ReconcilePlan, sink: AlertSink) -> None:
-    """Page ``audit_write_failed`` once for each action the pass could not write a row for
-    (BACKLOG #3018 step 2). The service logged each at ERROR with the account; the page carries
+    """Page ``audit_write_failed`` once for each action in ``plan.audit_refused``, the rows the
+    pass lost and noted (BACKLOG #3018 step 2; that field says which rows, and not every lost row
+    is noted). The service logged each at ERROR with the account; the page carries
     only the action, as the alert's contract says. A sink that breaks its never-raise contract
     costs that page only, so the reconcile alerts after it still fire."""
     for action in dict.fromkeys(plan.audit_refused):

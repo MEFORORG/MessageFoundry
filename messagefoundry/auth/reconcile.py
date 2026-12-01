@@ -390,14 +390,14 @@ class ReconcilePlan:
     #: #3709). Read like the other ``*_clear`` flags: the caller resolves the outage's instance on it.
     outage_clear: bool = False
     #: Set by the auth service after the pass, never by :func:`plan_pass` (BACKLOG #3018 step 2):
-    #: the audit action of each row the pass tried and the store refused, where the auth service
-    #: notes it (``AuthService._note_refused_reconciler_row``), one entry per refused write. That
+    #: the audit action of each row the pass tried and lost, where the auth service notes it
+    #: (``AuthService._note_refused_reconciler_row``, which says how), one entry per write. That
     #: includes at least the rows ``AuthService._audit_reconciler_row`` writes, a revocation's
     #: ``auth.ad_roles_resynced`` and ``auth.ad_session_revoked`` rows, and a rename's row. It is
     #: not every row the pass could not write: at least the ``auth.no_enabled_administrator`` row
     #: of a directory demotion is written fail-soft and not noted (BACKLOG #8221 item 9). The
     #: lifespan task pages ``audit_write_failed`` once per action. Set on every plan the pass
-    #: returns, an aborted or outage-shaped one included. A pass that raises returns no plan.
+    #: returns, an aborted or outage-shaped one included.
     audit_refused: tuple[str, ...] = ()
 
     @property
