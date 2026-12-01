@@ -248,6 +248,47 @@ def test_a_plain_reply_still_decodes() -> None:
     assert client.health().status == "ok"
 
 
+_CODED_OK = {"content-encoding": "gzip", "content-length": str(len(_BOMB))}
+
+
+@pytest.mark.parametrize(
+    ("call", "action", "remedy"),
+    [
+        (
+            lambda c: c.confirm_mfa("123456"),
+            "MFA enrolment",
+            "the one-time recovery codes were NOT received; regenerate the recovery codes",
+        ),
+        (lambda c: c.verify_mfa("123456"), "second-factor verification", "sign in again"),
+        (lambda c: c.reauth("synthetic-password"), "re-verification", "sign in again"),
+        (lambda c: c.login("synthetic-user", "synthetic-password"), "sign-in", "sign in again"),
+    ],
+    ids=["confirm_mfa", "verify_mfa", "reauth", "login"],
+)
+def test_a_coded_success_to_an_elevation_says_it_may_have_completed_and_the_remedy(
+    call: Callable[[EngineClient], object], action: str, remedy: str
+) -> None:
+    """The Manager's final brief, item 3: each of these commits on the engine before it replies.
+    A coded success is still refused unread, and the refusal says plainly that the action may
+    have completed, and what to do: the recovery codes for confirm_mfa, a new sign-in for all."""
+    client = _client_replying(200, _CODED_OK, _BOMB)
+    with pytest.raises(EncodedReplyRefused) as caught:
+        call(client)
+    text = str(caught.value)
+    assert f"the engine may have completed the {action}" in text, text
+    assert remedy in text and "sign in again" in text, text
+    assert caught.value.may_have_applied is True and caught.value.status == 200
+
+
+def test_a_coded_error_to_an_elevation_is_not_called_complete() -> None:
+    """The control: a coded refusal status passes through as the plain coded refusal."""
+    client = _client_replying(401, _CODED_OK, _BOMB)
+    with pytest.raises(EncodedReplyRefused) as caught:
+        client.verify_mfa("123456")
+    assert "may have completed" not in str(caught.value)
+    assert caught.value.may_have_applied is False
+
+
 @pytest.mark.parametrize("gate", ["X-MFA-Required", "X-Step-Up-Required"])
 def test_an_encoded_elevation_403_is_refused_before_any_prompt(gate: str) -> None:
     client = _client_replying(

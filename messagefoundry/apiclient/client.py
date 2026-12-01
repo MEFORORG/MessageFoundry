@@ -156,6 +156,11 @@ _ACCEPT_IDENTITY = "identity"
 #: The statuses whose reply carries no body whatever its headers say (RFC 9110 section 6.4.1).
 _BODILESS_STATUSES = frozenset({204, 304})
 
+#: The remedy a refused coded success reply to a session-rotating call gives (BACKLOG #1577).
+_SIGNED_OUT_REMEDY = (
+    "this client did not receive the new session token, so it is signed out; sign in again"
+)
+
 
 def _carries_coding(headers: httpx.Headers) -> bool:
     """Whether ``headers`` name a ``Content-Encoding`` other than ``identity``.
@@ -1429,6 +1434,33 @@ class EngineClient:
         """
         self._hold_issued(_decode(response, _RotatedToken).token)
 
+    def _elevating_request(
+        self, action: str, remedy: str, method: str, path: str, **kw: object
+    ) -> httpx.Response:
+        """:meth:`_request` for a call whose success the engine commits before it replies: a
+        sign-in, an elevation that rotates the session, or an MFA confirmation (BACKLOG #1577).
+
+        A success reply in a content coding is refused unread, as every coded reply is; the body
+        is never read. Here that refusal would hide that ``action`` may already have completed on
+        the engine, and that this client then holds a dead token or lost what the reply carried.
+        So it is raised again saying so, with ``remedy``, still as :class:`EncodedReplyRefused`
+        with ``may_have_applied`` True. Any other refusal passes through unchanged."""
+        refused: EncodedReplyRefused | None = None
+        try:
+            return self._request(method, path, **kw)  # type: ignore[arg-type]
+        except EncodedReplyRefused as exc:
+            if not exc.may_have_applied:
+                raise
+            refused = exc
+        status = refused.status
+        del refused
+        raise EncodedReplyRefused(
+            f"the engine may have completed the {action}, but its reply was in a Content-Encoding "
+            f"other than identity, which this client refuses unread: {remedy}",
+            status=status if status is not None else 200,
+            may_have_applied=True,
+        )
+
     def set_step_up_handler(self, handler: Callable[[], bool] | None) -> None:
         """Register the callback invoked when the engine demands step-up re-verification (403 +
         ``X-Step-Up-Required``). It must prompt the user, call :meth:`reauth`, and return ``True`` iff
@@ -1472,7 +1504,9 @@ class EngineClient:
         # Vault BACKLOG #2950: it rotates the token and queues behind the account's re-proof lock,
         # so it gets the sign-in's timeout (see SIGN_IN_TIMEOUT_SECONDS).
         self._adopt_rotated(
-            self._request(
+            self._elevating_request(
+                "re-verification",
+                _SIGNED_OUT_REMEDY,
                 "POST",
                 "/me/reauth",
                 json=body,
@@ -1532,8 +1566,14 @@ class EngineClient:
             body["enrolment_code"] = enrolment_code
         # Vault BACKLOG #2950: the rotation queues behind the account's re-proof lock, and a lost
         # reply here also loses the one-time recovery codes, so it gets the sign-in's timeout.
-        response = self._request(
-            "POST", "/me/mfa/confirm", json=body, timeout=self._sign_in_timeout()
+        response = self._elevating_request(
+            "MFA enrolment",
+            "the one-time recovery codes were NOT received; regenerate the recovery codes, and "
+            "sign in again, since this client did not receive the new session token either",
+            "POST",
+            "/me/mfa/confirm",
+            json=body,
+            timeout=self._sign_in_timeout(),
         )
         # The token and the codes are read independently. The engine has rotated the session and
         # committed the codes before it replies, so neither half's failure may take the other down.
@@ -1568,7 +1608,9 @@ class EngineClient:
         # Vault BACKLOG #2950: it rotates the token and queues behind the account's credential
         # lock, so it gets the sign-in's timeout (see SIGN_IN_TIMEOUT_SECONDS).
         self._adopt_rotated(
-            self._request(
+            self._elevating_request(
+                "second-factor verification",
+                _SIGNED_OUT_REMEDY,
                 "POST",
                 "/auth/mfa-verify",
                 json={"code": code},
@@ -2072,7 +2114,14 @@ class EngineClient:
         if prior and self._token_cell.issued_here:
             body["supersedes"] = prior
         result = _decode(
-            self._request("POST", "/auth/login", json=body, timeout=self._sign_in_timeout()),
+            self._elevating_request(
+                "sign-in",
+                _SIGNED_OUT_REMEDY,
+                "POST",
+                "/auth/login",
+                json=body,
+                timeout=self._sign_in_timeout(),
+            ),
             LoginResponse,
         )
         self._hold_issued(result.token)
