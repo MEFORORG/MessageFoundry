@@ -351,17 +351,23 @@ tool too.
 The paragraphs whose leads and bold rulings follow moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)
 on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here.
 
-**These leads are only an index. They leave out conditions and give no permission.** Before you arm
-auto-merge, resolve a conflict as the Lander, act on or answer a hold, send or work as a repair
-Builder, or transfer or take over a held PR, read all of `docs/roles/GOVERNANCE.md`. Read it again
-after any compaction. This applies to every seat and every PR author, including Builders, Special
-and sessions with no role card.
+**These leads are only an index. They leave out conditions and give no permission.** Read all of
+`docs/roles/GOVERNANCE.md` before you arm auto-merge, enqueue or merge a PR, resolve a conflict as
+the Lander, act on or answer a hold, tell an author to push again, send or work as a repair Builder,
+or transfer, take over or cancel the transfer of a held PR. Role cards call these the stub-listed
+acts. The Lander reads it at the start of each session, and the Watchdog and every Repair Manager
+read it on arrival. Anyone who has read it, or does one of these acts, reads it again after any
+compaction. This applies to every seat and every PR author, including Builders, Special and sessions
+with no role card.
 
 - **THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE. OWNER RULING 2026-09-29, IN SESSION.**
 - **The Lander may arm auto-merge in two cases (owner ruling 2026-10-07).**
 - **Safeguards for both cases (Manager decision 2026-10-07; the owner was told).**
 - **A required context with no check run on the head yet is pending**
 - Where *4c* tells an author to push again
+
+The two auto-merge cases, the safeguards and the full 2026-09-29 conflict ruling that this section
+cites are in that file.
 
 **ASVS record work is a Manager's, dispatched to vault Builders (owner ruling 2026-09-23).** It
 covers re-scoring a cell, editing the record's own prose, and reconciling the record against a
@@ -412,15 +418,21 @@ text moved in wave 2*.
 The paragraphs whose leads and bold rulings follow moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)
 on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here.
 
-**These leads are only an index. They leave out conditions and give no permission.** Before you arm
-auto-merge, resolve a conflict as the Lander, act on or answer a hold, send or work as a repair
-Builder, or transfer or take over a held PR, read all of `docs/roles/GOVERNANCE.md`. Read it again
-after any compaction. This applies to every seat and every PR author, including Builders, Special
-and sessions with no role card.
+**These leads are only an index. They leave out conditions and give no permission.** Read all of
+`docs/roles/GOVERNANCE.md` before you arm auto-merge, enqueue or merge a PR, resolve a conflict as
+the Lander, act on or answer a hold, tell an author to push again, send or work as a repair Builder,
+or transfer, take over or cancel the transfer of a held PR. Role cards call these the stub-listed
+acts. The Lander reads it at the start of each session, and the Watchdog and every Repair Manager
+read it on arrival. Anyone who has read it, or does one of these acts, reads it again after any
+compaction. This applies to every seat and every PR author, including Builders, Special and sessions
+with no role card.
 
 - **The Lander may send a repair Builder subagent to a held PR as soon as the hold is posted**
 - **Repairing at once, and the shorter windows in the next paragraph, raise at least this risk:**
 - **A held PR whose author has not acknowledged the hold within 30 minutes transfers to the Repair Manager.**
+
+The owner's instruction of 2026-11-26, which the merge bullet says is quoted in the repair-Builder
+paragraph above, is quoted in that file. The paragraph below does not quote it.
 
 **A repair Builder** fetches before it pushes, never force-pushes, stops if the head moved, stops at
 any refusal, and makes only the fixes the hold names. **The author of a held PR** must read the full

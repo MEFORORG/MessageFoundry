@@ -1,26 +1,31 @@
-# Merge and repair governance, moved from CLAUDE.md section 5
+# Conflict, auto-merge and held-PR repair governance, moved from CLAUDE.md section 5
 
 This file holds the Lander's conflict-resolution and auto-merge rules, the auto-merge safeguards,
 and the rules for repairing and transferring a held pull request. Every paragraph between a
 `moved-verbatim` begin marker and its end marker moved here verbatim, byte for byte, from root
 `CLAUDE.md` section 5 on 2026-11-30, under record d20261130T205934217-adcecf. A Manager made this
-class C decision under the Owner's delegation of 2026-11-29; the Owner did not answer this question.
-The move is narrower than the one the decision's review recommended: the merge bullet under *Branch,
-commit one layer, open the PR* stayed in `CLAUDE.md` section 5.
+class C decision under the Owner's delegation of 2026-11-29 (the `empower` skill, *The standing
+delegation*). The Owner did not answer this question, and this note is not authority for any other
+change. Record d20261201T031319508-c10934 narrowed the move. The move is narrower than the one the
+decision's review recommended: the merge bullet under *Branch, commit one layer, open the PR* stayed
+in `CLAUDE.md` section 5.
 
 **These paragraphs bind exactly as `CLAUDE.md` section 5 does.** `CLAUDE.md` section 5 keeps an
 index stub at each place they left, listing every lead.
 
-The Lander, the Watchdog and every Repair Manager read this file on arrival. Anyone else reads it
-before doing an act listed in `CLAUDE.md` section 5's stubs. Everyone rereads it after a compaction.
+The Lander reads this file at the start of each session. The Watchdog and every Repair Manager read
+it on arrival. Anyone else reads it before an act listed in `CLAUDE.md` section 5's stubs. Anyone
+who has read it, or does one of those acts, reads it again after any compaction.
 
-This header adds no rule and does not change who decides anything.
+The reading instructions here, in the stubs and in the role cards are new, because this text no
+longer loads with `CLAUDE.md`. They do not change a moved rule or who decides anything.
 
-Location note, 2026-11-30: positional references in the moved text name places in `CLAUDE.md`
-section 5, where it stood. At least: in the repair-Builder paragraph, *"as the paragraph above
-says"* about a non-trivial fix names the paragraph led *"A MANAGER AND THE LANDER MAY SPAWN A
-SESSION"*; and *"the merge bullet"*, in that paragraph and in the conflict paragraph, names the
-merge bullet under *Branch, commit one layer, open the PR*. Both stay in `CLAUDE.md` section 5.
+Location note, 2026-11-30: a reference to a neighbouring moved paragraph means that paragraph in
+this file. The references below name text that stayed in `CLAUDE.md` section 5. At least these: in
+the repair-Builder paragraph, *"as the paragraph above says"* about a non-trivial fix names the
+paragraph led *"A MANAGER AND THE LANDER MAY SPAWN A SESSION"*; and *"the merge bullet"*, in that
+paragraph and in the conflict paragraph, names the merge bullet under *Branch, commit one layer,
+open the PR*. Both stay in `CLAUDE.md` section 5.
 
 ## Conflict resolution and auto-merge
 

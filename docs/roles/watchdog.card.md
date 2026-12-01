@@ -66,7 +66,8 @@ because one arrived.
 ## On arrival
 
 1. Read the korus `roles/COMMON.md`, then `roles/WATCHDOG.md`, at `origin/main`.
-2. Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
+2. Read `docs/roles/GOVERNANCE.md` on arrival; it holds the conflict, auto-merge and held-PR repair
+   rules moved out of CLAUDE.md section 5.
 3. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,
    write a lesson, decision, gotcha or correction. A miss never blocks. Run korus's wiki scripts by
    path with the stores CLAUDE.md section 5 names: the defaults fail here. How:

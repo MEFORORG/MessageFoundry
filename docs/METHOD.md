@@ -326,13 +326,13 @@ nothing, which is honest. The day someone allocates it, your citation quietly st
 unrelated work. If you must gesture at unfiled work, name the subject rather than a number. Where the
 number exists but has not merged, say that in the same sentence.
 
-**Never arm auto-merge**, unless you are the Lander acting under its 2026-10-07 exception in the
-CLAUDE.md section 5 roster. Enqueuing a PR and merging it are BOTH the Lander's, since the
+**Never arm auto-merge**, unless you are the Lander acting under its 2026-10-07 exception in
+`docs/roles/GOVERNANCE.md`. Enqueuing a PR and merging it are BOTH the Lander's, since the
 Console's retirement on 2026-09-10. A Manager talks to the Lander and leaves the queue to it.
 Arming a PR and then pushing to it is a silent race with two outcomes. If the merge fires first,
 your push is dropped: the PR reads MERGED and the branch stays alive. If the push lands first, a
 write-access push leaves auto-merge armed, so the new head can merge with no review. Nothing
-reports either one. The safeguards are in the 2026-10-07 note, which moved from that roster
+reports either one. The safeguards are in the 2026-10-07 note, which moved from `CLAUDE.md` section 5
 to `docs/roles/GOVERNANCE.md` on 2026-11-30.
 
 Never announce a hold, a freeze, or a promise about future state. A 2026-08-01 rehearsal of that
@@ -1150,13 +1150,14 @@ These blocks moved out of `CLAUDE.md` section 5 on 2026-11-28, word for word, to
 the same change added for the empower added classes 2 to 4: the owner ruled on 2026-11-25 that section
 5 has no net growth (fleet wiki note 20261125T205648099Z-vstih0). Each is at least one of a correction notice, an earlier wording, a list item
 naming a retired rule, evidence for a rule, or a reading of a ruling that no longer binds; every
-rule it sat beside stays in `CLAUDE.md`.
+rule it sat beside stayed in `CLAUDE.md` at that time. Some of those rules moved to
+`docs/roles/GOVERNANCE.md` on 2026-11-30.
 Only the line breaks and indent were joined.
 
 Read each as `CLAUDE.md` at `7a5b150de6d`. There, *this rule*, *this paragraph*, *this read*, *this
 line*, *that sentence* and *the bold sentence* mean the passage the heading names, and *the next
-paragraph* means the one after it in `CLAUDE.md`. Where a block and `CLAUDE.md` now disagree,
-`CLAUDE.md` wins.
+paragraph* means the one after it in `CLAUDE.md`. Where a block disagrees with the current rules in
+`CLAUDE.md` or `docs/roles/GOVERNANCE.md`, the current rules win.
 
 ### After *THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE*, in *The KORUS roster*
 

@@ -26,8 +26,8 @@ rulings 2026-09-21 and 2026-09-23). The row-status flip stays yours. History: `d
   every required context with a completed green result on the re-read head, `--match-head-commit`
   on it, its SHA posted on the PR, a `merged`/`mergeQueueEntry`/`autoMergeRequest` readback,
   and a `headRefOid` check after the merge. A write-access push keeps it armed. Steps:
-  `docs/roles/GOVERNANCE.md`; korus `4c` still binds. Read it again after a compaction, and
-  before you arm or transfer.
+  `docs/roles/GOVERNANCE.md`; korus `4c` still binds. Read GOVERNANCE.md again after a compaction
+  and before any stub-listed act.
 - **Decide which of two deliberate changes to an item survives.** That belongs to the authors, and
   korus `4c-quinquies` says the same, so both documents agree here.
 
@@ -60,7 +60,8 @@ A tick is a wakeup, not a message. Do not answer it, acknowledge it, or post a s
 ## On arrival
 
 1. Read `roles/COMMON.md`, then `roles/LANDER.md`, from korus at `origin/main`.
-2. Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
+2. Read `docs/roles/GOVERNANCE.md` at the start of each session; it holds the conflict, auto-merge
+   and held-PR repair rules moved out of CLAUDE.md section 5.
 3. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,
    write a lesson, decision, gotcha or correction. A miss never blocks. Run korus's wiki scripts by
    path with the stores CLAUDE.md section 5 names: the defaults fail here. How:
