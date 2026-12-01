@@ -43,16 +43,23 @@ _BLOCK = 2.0
 #: that span, before the resolve starts, after the loop's first turn or on the cancel, fails.
 _GIVE_UP_BOUND = 1.0
 
+#: The provider cap for the two controls that must fail on a cause after the first read: wide
+#: enough that a runner stall cannot end the provider before the loop wakes on its entry.
+_CONTROL_CAP = 5.0
+
 
 class _SlowKeys:
-    """A key resolve that blocks until released, or until ``cap`` passes from its entry, and
-    records its thread. Build it inside the running loop that will run the hop.
+    """A key resolve that blocks until ``cap`` passes from its entry, or until it is released
+    after the loop has run its callback, and records its thread. Build it inside the running loop
+    that will run the hop.
 
-    Before it marks its entry it schedules a callback on the loop, and it records whether the cap
-    ran out before the loop ran it; that only names the cause of a failure. On the loop's own
-    thread it returns at once, since the loop could not run anything while it waited. ``left`` is
-    set before the answer is returned, so a check reads it gone from the moment a resolve held on
-    the loop could hand control back to it."""
+    Before it marks its entry it schedules a callback on the loop. It waits for the loop to run
+    that callback before it reads ``release`` at all, so a release set earlier still holds it
+    until the loop turns or the cap runs out, and it records whether the cap ran out first, which
+    names the cause of a failure. On the loop's own thread it returns at once, since the loop
+    could not run anything while it waited. ``left`` is set before the answer is returned, so a
+    check reads it gone from the moment a resolve held on the loop could hand control back to
+    it."""
 
     def __init__(self, answer: object, *, cap: float = _BLOCK) -> None:
         self.release = threading.Event()
@@ -227,7 +234,8 @@ async def test_the_off_loop_check_fails_a_hop_that_holds_the_loop_on_the_cancel(
     """A negative control for the bound: a resolve in a thread of its own, after which the loop
     turns freely until the cancel, which the hop then holds a little past ``_GIVE_UP_BOUND`` but
     inside the provider's cap, fails it rather than passing."""
-    slow = _SlowKeys([])
+    # A wide cap, so a runner stall cannot end the provider first and fail the first read.
+    slow = _SlowKeys([], cap=_CONTROL_CAP)
 
     async def holds_the_loop_on_the_cancel() -> None:
         threading.Thread(target=slow, daemon=True).start()
@@ -249,7 +257,8 @@ async def test_the_off_loop_check_fails_a_give_up_that_waits_for_the_provider(
 ) -> None:
     """A negative control for the second read: a hop off the loop whose give-up waits for the
     provider to answer fails it rather than passing."""
-    slow = _SlowKeys([])
+    # A wide cap, so a runner stall cannot end the provider first and fail the first read.
+    slow = _SlowKeys([], cap=_CONTROL_CAP)
     settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
 
     async def waits_on_cancel() -> object:
