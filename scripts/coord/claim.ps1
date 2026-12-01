@@ -422,10 +422,11 @@ function Add-HistoryLine([string]$Line) {
 # hundreds of claims. A path alone is not a safe key, because a stale listing in one repository can
 # name a path that is now a worktree of another.
 #
-# THE CACHE KEY IS CASE-FOLDED AND THE LISTING CHECK IS NOT. Get-OwningGitCommonDir folds case, so on
-# a case-sensitive filesystem two repositories can share a key. The exact check below is what stops
-# one answering for the other. Only the drive letter folds, because it is case-insensitive on every
-# volume.
+# THE CACHE KEY IS CASE-FOLDED, SO THE LISTING CHECK MUST CONFIRM THE PATH. Get-OwningGitCommonDir
+# folds case, so on a case-sensitive filesystem two repositories can share a key. What stops one
+# answering for the other is that the answer counts only when the listing names the holder: either
+# exactly (only the drive letter folds, because it is case-insensitive on every volume), or in
+# another case that the disk's spelling check below confirms is the same directory.
 #
 # A CASE-ONLY DIFFERENCE COUNTS ONLY WHEN THE DISK SAYS IT IS ONE DIRECTORY (BACKLOG #5870). A
 # case-only rename leaves git's listing and the claim spelled differently, so the exact check alone
@@ -433,8 +434,9 @@ function Add-HistoryLine([string]$Line) {
 # listed path equal to the holder's but for case is spelled the way the disk spells it, and so is the
 # holder. Only the same spelling then counts. A spelling the disk does not have is never walked onto
 # another entry, so on a case-sensitive directory a stale listing cannot answer for a different
-# directory. That is all this check guards: Get-WorktreeOccupants in occupancy.ps1 still folds case
-# when it places sessions. Any path that cannot be spelled reads `present`, the safe direction.
+# directory. That is all this check guards: in occupancy.ps1, Get-WorktreeOccupancy places sessions
+# through a case-folded worktree index, and Get-WorktreeOccupants matches the holder case-folded too.
+# Any path that cannot be spelled reads `present`, the safe direction.
 $script:OccupancyProbes = @{}
 $script:OccupancyLoaded = $null   # $null = not looked up yet. Whether occupancy.ps1 loaded cannot change.
 
