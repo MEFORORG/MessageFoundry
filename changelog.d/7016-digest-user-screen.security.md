@@ -2,6 +2,8 @@
   SOAP or FHIR destination whose `http_auth` selects Digest now refuses an `http_auth_user` that is
   blank, or holds anything but printable ASCII, or holds a `"`, or ends in `\`, and an
   `http_auth_password` holding anything but ASCII. The refusal names the setting, never the value.
+  A value that is not a string, such as a TOML number or boolean, is refused too, not coerced:
+  quote it in TOML, or read it with `env("...", cast=str)`.
   Before, a `"` in the user added parameters to the Digest response, a CR or LF reached the
   `Authorization` value, and a non-ASCII user or password failed every answer with an exception
   that carried the password. Not screened by this change: at least a Digest web proxy's
