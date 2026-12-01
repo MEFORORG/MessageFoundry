@@ -604,13 +604,25 @@ def _unconfirmed_check(case: str) -> Any:
     )
 
 
+def _path_part(row: CheckResult) -> tuple[str, str]:
+    """The row's path words, from its detail and from its evidence."""
+    assert row.evidence is not None
+    detail = row.detail.split("path: ", 1)[1].split(". ", 1)[0]
+    evidence = next(f for f in row.evidence.split("; ") if f.startswith("path="))
+    return detail, evidence
+
+
+@pytest.mark.parametrize("mode", ["warn", "enforce"])
 @pytest.mark.parametrize("case", ["missing", "past-a-file"])
 def test_an_unconfirmed_path_finding_is_not_reported_as_a_replaceable_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, mode: str
 ) -> None:
-    """Lander hold on vault BACKLOG #6063, item 3: for a missing entry in a sticky shared folder,
-    or a path that continues past a file, the ``fed.idp_tls`` row does not say the path is
-    replaceable, since the check did not confirm that. Red under _PATH_WORDS[False]."""
+    """Lander hold on vault BACKLOG #6063: for a missing entry in a sticky shared folder, or a path
+    that continues past a file, the ``fed.idp_tls`` row does not say the path is replaceable,
+    since the check did not confirm that. Its path words describe the condition and never say what
+    the engine does (hold 2, item 2); only the outcome, for the mode in force, says that. Red under
+    _PATH_WORDS[False], and under path words that said "refused" at warn, where the engine loads
+    it."""
     from messagefoundry.auth import trust_anchors as ta
     from messagefoundry.verify import federation as fed
 
@@ -621,13 +633,49 @@ def test_an_unconfirmed_path_finding_is_not_reported_as_a_replaceable_path(
     ca.write_bytes(b"x")
     monkeypatch.setattr(fed, "_idp_opener", lambda _s, **_k: None)
     monkeypatch.setattr(ta, "evaluate_anchor", lambda _spec: verdict)
-    row, _opener = fed._tls_row(_warn(_settings(oidc_tls_ca_cert_file=str(ca))))
+    settings = _settings(oidc_tls_ca_cert_file=str(ca))
+    row, _opener = fed._tls_row(_warn(settings) if mode == "warn" else settings)
     assert row.status is Status.MANUAL
     for text in (row.detail, row.evidence or ""):
         assert "replaceable" not in text, text
         assert "did not confirm" in text, text
+    for words in _path_part(row):
+        assert "refus" not in words and "load" not in words, words
+    if mode == "warn":
+        assert "loads it without refusing" in row.detail, row.detail
+    else:
+        assert "would refuse" in row.detail and "loads it without" not in row.detail, row.detail
     assert row.evidence is not None
     assert len(row.evidence.split("; ")) == 5, row.evidence
+
+
+@pytest.mark.parametrize("mode", ["warn", "enforce"])
+@pytest.mark.parametrize("path_ok", [True, False], ids=["clean-path", "unconfirmed-path"])
+def test_a_pin_mismatch_on_the_second_read_is_never_a_match_or_a_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, path_ok: bool
+) -> None:
+    """Lander hold 2, item 2: the row's own read of the anchor can find a file whose digest no
+    longer matches the pin, after the engine's read let the context build. The row then never
+    says the pin matches, never gives PASS, and never says the engine loads it, since the engine
+    refuses a pin mismatch in either mode. It stays MANUAL. Red under ``pin=matches`` for any pin
+    that was not ``None``, and under the PASS a clean path and ACL earned."""
+    from messagefoundry.auth import trust_anchors as ta
+    from messagefoundry.auth.anchor_path import PathVerdict
+    from messagefoundry.verify import federation as fed
+
+    check = PathVerdict(True) if path_ok else _unconfirmed_check("missing")
+    verdict = ta.AnchorVerdict("ab" * 32, True, False, path_ok, check)
+    ca = tmp_path / "ca.pem"
+    ca.write_bytes(b"x")
+    monkeypatch.setattr(fed, "_idp_opener", lambda _s, **_k: None)
+    monkeypatch.setattr(ta, "evaluate_anchor", lambda _spec: verdict)
+    settings = _settings(oidc_tls_ca_cert_file=str(ca), oidc_tls_ca_cert_pin="cd" * 32)
+    row, _opener = fed._tls_row(_warn(settings) if mode == "warn" else settings)
+    assert row.status is Status.MANUAL, row
+    assert row.evidence is not None and "pin=matches" not in row.evidence, row.evidence
+    assert "pin=does not match" in row.evidence, row.evidence
+    assert "loads it without refusing" not in row.detail, row.detail
+    assert "would refuse" in row.detail, row.detail
 
 
 @pytest.mark.parametrize("case", ["missing", "past-a-file"])

@@ -1129,6 +1129,107 @@ def test_the_refusal_for_a_missing_entry_on_a_trusted_mount_gives_the_restore_fi
     assert "restore a copy of the ca" in low and "point the setting, or the link" in low, text
     assert "whole path is on mounts the check trusts" in low, text
     assert "chown" not in text and "chmod" not in text and "set [x].pin to" not in text, text
+    # Lander hold 2, item 1: an update may be swapping the file; check again once it is done.
+    assert "check again after it finishes" in low, text
+
+
+def _sentences(text: str) -> list[str]:
+    """``text`` split into sentences, for a test that checks what one sentence claims."""
+    return [s for line in text.splitlines() for s in line.split(". ") if s.strip()]
+
+
+@pytest.mark.parametrize("by_path", [False, True], ids=["verified-bytes", "by-path"])
+def test_the_missing_entry_fix_below_root_ties_the_mount_limits_to_a_copy_left_under_it(
+    by_path: bool,
+) -> None:
+    """Lander hold 2, item 1: under an NFS ``/srv``, a copy whose whole path is on trusted mounts
+    outside ``/srv`` can pass, so the mount limits (the mount finding stays, a by-path anchor
+    cannot pass at enforce) are said only of a copy left under ``/srv``. The copy must still pass
+    every other check. Red under the text that said both limits of every copy."""
+    table = {"/srv": (0, D755), "/srv/s": (0, D1777)}
+    full = {**_ETC, **table}
+
+    def lstat_fn(p: str) -> PosixStat:
+        if p not in full:
+            raise FileNotFoundError(2, "not recorded", p)
+        return PosixStat(*full[p])
+
+    mounts = [("/", "ext4"), ("/srv", "nfs")]
+    v = posix_path_verdict(
+        "/srv/s/ca.pem",
+        cwd="/",
+        euid=10001,
+        lstat_fn=lstat_fn,
+        readlink_fn=lambda p: "",
+        fstype_fn=lambda p: ap.mount_of(p, mounts),
+    )
+    text = _path_text(v, "/srv/s/ca.pem", pin_setting="[x].pin", loads_verified_bytes=not by_path)
+    low = text.lower()
+    assert "outside '/srv'" in low and "every other check" in low, text
+    limits = [
+        s
+        for s in _sentences(low)
+        if "not the mount finding" in s or "cannot pass at enforce" in s or "pin made from" in s
+    ]
+    assert limits, text
+    for sentence in limits:
+        assert "under '/srv'" in sentence, (sentence, text)
+    assert "check again after it finishes" in low, text
+
+
+def test_a_path_past_a_file_below_a_replaceable_folder_is_listed_apart_from_it() -> None:
+    """Lander hold 2, item 3: a writable parent folder is proof the path can be replaced; that the
+    path continues past a file is not, so it is listed under a heading of its own. Red under the
+    past-a-file line listed under "can be replaced through its path"."""
+    v = _posix("/srv/a.pem/x", {"/srv": (0, D777), "/srv/a.pem": (0, F644)})
+    assert v.ok is False
+    lines = _path_text(v, "/srv/a.pem/x", pin_setting="[x].pin").splitlines()
+    head = next(i for i, line in enumerate(lines) if "can be replaced through its path" in line)
+    past = next(
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("  ") and "continues past a file" in line
+    )
+    assert head < past, lines
+    assert any(not line.startswith("  ") for line in lines[head + 1 : past]), lines
+
+
+def test_a_path_past_a_file_below_a_replaceable_folder_corrects_the_path_before_any_chmod() -> None:
+    """Lander hold 2, item 4: where the path continues past a file, the path is corrected and
+    checked again before any permission fix, a writable parent folder's included."""
+    v = _posix("/srv/a.pem/x", {"/srv": (0, D777), "/srv/a.pem": (0, F644)})
+    low = _path_text(v, "/srv/a.pem/x", pin_setting="[x].pin").lower()
+    first = low.index("first, correct the path")
+    assert low.index("run the check again") > first, low
+    assert "chmod" not in low or low.index("chmod") > first, low
+
+
+def test_a_missing_entry_beside_a_replaceable_folder_fixes_the_folder_before_the_copy() -> None:
+    """Lander hold 2, item 4: a confirmed risk on a path the restored copy or link will still use
+    is fixed before the copy is trusted. Red under the restore step given first."""
+    table = {"/srv": (0, D755), "/srv/ww": (0, D777), "/srv/ww/t": (0, D1777)}
+    low = _path_text(_posix("/srv/ww/t/ca.pem", table), "/srv/ww/t/ca.pem").lower()
+    assert low.index("chmod go-w /srv/ww") < low.index("restore a copy of the ca"), low
+
+
+def test_the_second_warning_names_or_points_to_the_findings_its_fix_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Lander hold 2, item 4: at warn, beside permissions that could not be read, the second
+    warning's fix speaks of the findings named above. Those are in the path warning, so the second
+    warning lists them or points to that warning. Red under a fix that named findings absent from
+    its own warning."""
+    table = {"/srv": (0, D755), "/srv/ww": (0, D777), "/srv/ww/t": (0, D1777)}
+    v = _posix("/srv/ww/t/ca.pem", table)
+    monkeypatch.setattr(ta, "dacl_is_owner_only", lambda _p: None)
+    monkeypatch.setattr(ta, "anchor_path_verdict", lambda _p: v)
+    with caplog.at_level("WARNING", logger=ta.log.name):
+        ta.enforce_anchor(
+            AnchorSpec("t", "[x]", str(_pem(tmp_path)), None, "[x].pin"), enforcing=False
+        )
+    second = next(r.message for r in caplog.records if "could not settle" in r.message)
+    if "named above" in second:
+        assert "'/srv/ww'" in second or "path warning" in second.lower(), second
 
 
 @pytest.mark.parametrize("mode", [0o1722, 0o1757, 0o1772, 0o1703], ids=oct)
@@ -1332,8 +1433,8 @@ async def test_a_path_past_a_file_audits_and_remembers_the_past_a_file_reason(
     await ta.run_anchor_preflight([spec], store, enforcing=False)
     row = next(r for r in await _events(store) if r["event"] == "path_insecure")
     reasons = [c["reason"] for c in row["components"]]
-    assert any(definite in r for r in reasons), reasons
-    assert "the path continues past a file" in reasons, reasons
+    # Exactly the definite finding and the past-a-file reason: nothing else uncertain.
+    assert sorted(reasons) == sorted([definite, "the path continues past a file"]), reasons
     state = ta._warned_state(ta.evaluate_anchor(spec))
     assert state is not None and "the path continues past a file" in repr(state), state
 

@@ -21,8 +21,9 @@ The verdict is tri-state, like the file arm's:
 * ``True`` -- every object in the chain was read, and only trusted principals can replace anything.
 * ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain,
   or the walk found a condition it refuses without confirming that: at least, on POSIX, the
-  missing-entry rule, and a file the path continues past that has a finding of its own. Such a
-  finding is marked ``unconfirmed`` (:class:`ChainFinding`).
+  missing-entry rule, and a file the path continues past that is not a regular file or carries a
+  group or other write bit. Such a finding is marked ``unconfirmed`` (:class:`ChainFinding`). An
+  owner finding on a file the path continues past stays confirmed.
 * ``None`` -- nothing was found insecure, but something could not be read or described.
 
 A definite ``False`` anywhere beats ``None``: the walk evaluates every object it reached, even
@@ -85,8 +86,9 @@ class ChainFinding:
     no path's type can be read. ``fstype`` is the mount's type, empty where it could not be read.
     ``unconfirmed`` marks a definite finding the check refuses without confirming that anyone can
     replace the anchor through it (vault BACKLOG #6063): the missing-entry rule
-    :func:`posix_path_verdict` states, and a finding on a file the path continues past, which the
-    open does not reach as the anchor. A message shows it apart from the replaceable findings."""
+    :func:`posix_path_verdict` states, and the type and write-bit findings on a file the path
+    continues past, which the open does not reach as the anchor. The owner finding on such a file
+    is not marked. A message shows a marked finding apart from the replaceable ones."""
 
     path: str
     kind: str
@@ -1196,7 +1198,8 @@ def posix_path_verdict(
     A path that continues past a file is indeterminate (:data:`PAST_A_FILE`), a trailing ``/`` or
     ``/.`` included (:data:`TRAILING_AFTER_A_FILE`), and the file's own findings are still made.
     Those made after the file, that it is not a regular file or has a write bit, are
-    ``unconfirmed``, since the open does not reach that file as the anchor.
+    ``unconfirmed``, since the open does not reach that file as the anchor. The owner finding, made
+    when the file is visited, stays confirmed.
 
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``

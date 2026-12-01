@@ -1063,8 +1063,11 @@ def test_a_key_missing_from_a_sticky_shared_folder_keeps_the_unread_answer() -> 
     problem = restricted_file._posix_link_problem(
         "/tmp/k.key", cwd="/", euid=_ENGINE_UID, lstat_fn=lstat_fn, readlink_fn=lambda _p: ""
     )
+    from messagefoundry.auth.anchor_path import MISSING_ENTRY
+
     assert problem is not None and "could not be judged" in problem, problem
-    assert "another account could create it" not in problem, problem
+    # The key-file answer keeps the unread part: the missing-entry finding's own reason is absent.
+    assert MISSING_ENTRY not in problem and "may be able to create it" not in problem, problem
 
 
 def _typed_link_problem(path: str, mounts: list[tuple[str, str]] | None) -> str | None:
