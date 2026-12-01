@@ -150,8 +150,9 @@ async def test_only_an_unauthenticated_row_names_the_drifted_collation(
     """The keyed symptom of a merged row is a failed AEAD tag at the cache warm-up, which the
     cipher raises as ``UnauthenticatedCipherError``. It still fails closed, and when the report
     found a folding collation the error carries a note naming it. The controls: with no drift
-    found there is no note, and a plain ``CipherError`` (a corrupt cell, a missing key) carries
-    none either, since a merged row cannot cause it (BACKLOG #6613)."""
+    found there is no note, and a plain ``CipherError`` (such as a malformed cell) carries none
+    either, since a merged row cannot cause it (BACKLOG #6613). A key not supplied also raises
+    ``UnauthenticatedCipherError``, so it carries the note, which names only a possible cause."""
 
     def _refuse(*args: Any, **kwargs: Any) -> Any:
         raise error("could not decrypt a state row")
@@ -172,30 +173,26 @@ async def test_only_an_unauthenticated_row_names_the_drifted_collation(
 async def test_reference_keys_differing_only_by_trailing_spaces_are_refused() -> None:
     """``pk_reference`` pads trailing spaces, so these would raise a PK duplicate mid-transaction.
     The write refuses first, through the guard every backend shares (BACKLOG #6613), naming both
-    keys by ordinal only: no value, and no hash of one."""
+    keys by ordinal only: no value, and no hash of one. The rule's own cases and controls are in
+    ``tests/test_reference_key_guard.py``; this shows the SQL Server write reaches it."""
     store = object.__new__(SqlServerStore)
-    for rows, first, later in (
-        ({"MRN-1": 1, "MRN-1 ": 2}, 0, 1),
-        ({"MRN-1  ": 1, "other": 2, "MRN-1 ": 3}, 0, 2),  # two padded keys, no bare one
-        ({"MRN-1 ": 1, "other": 2, "MRN-1": 3}, 0, 2),  # the bare key comes later
-    ):
-        with pytest.raises(ReferenceKeyCollision, match="only by trailing spaces") as exc:
-            await store.write_reference_snapshot(name="set", version="v1", rows=rows)
-        text = str(exc.value)
-        assert f"keys #{first} and #{later} differ" in text
-        assert "MRN" not in text and "sha256" not in text  # nothing of the key (PHI)
-
-
-def test_reference_keys_that_do_not_collide_pass_the_width_guard() -> None:
-    """The controls: a lone trailing space, a leading space, a trailing tab, and a case variant are
-    each distinct under BIN2 and pass."""
-    store = object.__new__(SqlServerStore)
-    store._guard_reference_widths("set", {"a ": 1, " a": 2, "a\t": 3, "A": 4, "b": 5})
+    with pytest.raises(ReferenceKeyCollision, match="only by trailing spaces") as exc:
+        await store.write_reference_snapshot(
+            name="set", version="v1", rows={"MRN-1": 1, "MRN-1 ": 2}
+        )
+    text = str(exc.value)
+    assert "keys #0 and #1 differ" in text
+    assert "MRN" not in text and "sha256" not in text  # nothing of the key (PHI)
 
 
 def test_the_width_guard_counts_utf16_units_against_the_column_widths() -> None:
     """The name is ``NVARCHAR(256)`` and the key ``NVARCHAR(450)``, counted in UTF-16 code units:
-    each is accepted at its width and refused one unit over, an astral character counting two."""
+    each is accepted at its width and refused one unit over, an astral character counting two. The
+    guard's constants are pinned to the shipped DDL, so a widened column fails here."""
+    (ddl,) = [stmt for stmt in ss._SCHEMA if "CREATE TABLE reference (" in stmt]
+    assert f"name NVARCHAR({ss._REFERENCE_NAME_MAX_UNITS}) COLLATE" in ddl
+    assert f"[key] NVARCHAR({ss._REFERENCE_KEY_MAX_UNITS}) COLLATE" in ddl
+    assert (ss._REFERENCE_NAME_MAX_UNITS, ss._REFERENCE_KEY_MAX_UNITS) == (256, 450)
     store = object.__new__(SqlServerStore)
     astral = "\U0001f600"
     store._guard_reference_widths("n" * 256, {"k" * 450: 1, astral * 225: 2})

@@ -47,6 +47,17 @@ def test_a_nul_in_a_key_is_refused_naming_its_ordinal_and_no_key() -> None:
     assert not isinstance(exc.value, ReferenceKeyCollision)
 
 
+def test_a_surrogate_in_a_key_is_refused_naming_its_ordinal_and_no_key() -> None:
+    """No backend stores a surrogate code point: before this, the bind raised a bare
+    ``UnicodeEncodeError`` naming no set, rule or row. A lone one and a pair held as two code
+    points are each refused; the control, the same character as one code point, passes."""
+    for key in ("MRN-" + chr(0xD800), "MRN-" + chr(0xD83D) + chr(0xDE00)):
+        with pytest.raises(ReferenceSnapshotRefused, match="key #1 contains a surrogate") as exc:
+            refuse_unstorable_reference_keys("set", {"A": 1, key: 2})
+        assert "MRN" not in str(exc.value)
+    refuse_unstorable_reference_keys("set", {"MRN-\U0001f600": 1, "café": 2})
+
+
 def test_keys_that_every_backend_holds_exactly_pass() -> None:
     """The controls: a lone trailing space, a leading space, a trailing tab, a case variant and
     another control character are each distinct on every backend and pass."""
