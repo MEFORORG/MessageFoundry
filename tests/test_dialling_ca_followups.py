@@ -1284,6 +1284,7 @@ async def test_an_outbound_line_follows_its_class_in_both_directions(
         assert sink.stopped == ["OUT"]
         await runner.start_outbound("OUT")  # the same class again: silent
         assert sink.stopped == ["OUT"]
+        assert sink.held == ["OUT"]  # the hold's own alert (vault BACKLOG #5147), counted apart
 
         switch.exc = _refused()
         await runner.start_outbound("OUT")

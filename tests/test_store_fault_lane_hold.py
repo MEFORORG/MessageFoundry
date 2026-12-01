@@ -20,12 +20,13 @@ from typing import Any
 import pytest
 
 import messagefoundry.auth.trust_anchors as ta
+from messagefoundry.auth.trust_anchors import TrustAnchorError
 from messagefoundry.config.models import RetryPolicy
+from messagefoundry.pipeline.alerts import LoggingAlertSink
 from messagefoundry.store import MessageStore
 from tests.test_dialling_ca_followups import _store_stopped_runner
-from tests.test_dr_passive_followups import _runner
-from tests.test_outbound_ca_anchors import _at, _ca, _day_schedule, _outbound_registry, _sha
-from tests.test_trust_anchors import _FaultyAuditStore, _path_ok
+from tests.test_outbound_ca_anchors import _at, _day_schedule
+from tests.test_trust_anchors import _path_ok
 
 _ADT = "MSH|^~\\&|S|F|R|RF|20260604||ADT^A01|PF1|P|2.5.1\rPID|1||100^^^H^MR||DOE^JANE\r"
 
@@ -107,12 +108,6 @@ async def test_an_in_window_tick_does_not_check_a_held_lane_s_ca_again(
             await runner._reconcile_schedule("OUT", "outbound", schedule)
         assert builds == []
         assert runner._holds_store_faulted_lane("OUT")
-        # Once the backoff has passed, one tick re-checks it, and the next waits again.
-        runner._store_held_retry_at["OUT"] = 0.0
-        for _ in range(3):
-            await runner._reconcile_schedule("OUT", "outbound", schedule)
-        assert builds == ["OUT"]
-        assert runner._holds_store_faulted_lane("OUT")
     finally:
         await runner.stop()
 
@@ -126,107 +121,66 @@ async def _drive_the_calendar_by_hand(runner: Any) -> None:
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def _healable_runner(store: MessageStore, tmp_path: Path, **kw: Any) -> tuple[Any, Any]:
-    """:func:`_store_stopped_runner`, with the faulty store returned so a test can heal it."""
-    ca = _ca(tmp_path)
-    faulty: Any = _FaultyAuditStore("list_audit")
-    check = ta.make_lane_anchor_check(faulty, enforcing=True)
-    reg = _outbound_registry(ca, _sha(ca), **kw.pop("connection", {}))
-    return _runner(store, reg, lane_anchor_check=check, **kw), faulty
+class _HoldSink(LoggingAlertSink):
+    """Counts the ``connection_stopped`` alerts a store-fault hold raises."""
+
+    def __init__(self) -> None:
+        self.held: list[tuple[str, str]] = []
+
+    def connection_stopped(self, name: str, *, detail: str) -> None:
+        if "is held stopped" in detail:
+            self.held.append((name, detail))
 
 
-async def test_a_retry_queued_behind_an_operator_stop_does_nothing(
-    store: MessageStore, tmp_path: Path, judged: None
+@pytest.mark.parametrize(
+    "door", ["operator-start", "start", "restart", "schedule", "calendar-resume", "claim"]
+)
+async def test_every_hold_door_raises_one_held_alert(
+    store: MessageStore, tmp_path: Path, judged: None, door: str
 ) -> None:
-    """Vault BACKLOG #5147: a re-check that read the lane held, then waited on the reload lock
-    behind an operator stop, must not undo the stop once the store is back. Red under: the
-    re-check not reading its state again under the lock."""
-    runner, faulty = _healable_runner(store, tmp_path)
-    await runner.start()
-    try:
-        await runner.restart_outbound("OUT")
-        assert runner._holds_store_faulted_lane("OUT")
-        faulty.fail = None
-        runner._store_held_retry_at["OUT"] = 0.0
-        holding, release = asyncio.Event(), asyncio.Event()
-
-        async def operator() -> None:
-            async with runner._reload_lock:
-                holding.set()
-                await release.wait()
-                runner._operator_stop_unsafe("OUT")
-
-        stop = asyncio.create_task(operator())
-        await holding.wait()
-        retry = asyncio.create_task(runner._retry_store_held_lane("OUT"))
-        await asyncio.sleep(0.05)  # the retry read the lane held and waits on the lock
-        assert runner._store_held_retry_at["OUT"] > 0.0
-        release.set()
-        await asyncio.gather(stop, retry)
-        assert not runner.outbound_running("OUT")
-        assert "OUT" not in runner._destinations
-        assert "OUT" not in runner._store_held
-    finally:
-        await runner.stop()
-
-
-async def test_a_retry_queued_behind_a_reload_to_auto_start_false_does_nothing(
-    store: MessageStore, tmp_path: Path, judged: None
-) -> None:
-    """Vault BACKLOG #5147: a re-check queued behind a reload that made the lane
-    ``auto_start = false`` must not start it after. Red under: the re-check not reading its
-    state again under the lock."""
-    ca = _ca(tmp_path)
-    faulty: Any = _FaultyAuditStore("list_audit")
-    runner = _runner(
-        store,
-        _outbound_registry(ca, _sha(ca)),
-        lane_anchor_check=ta.make_lane_anchor_check(faulty, enforcing=True),
-    )
-    await runner.start()
-    try:
-        await runner.restart_outbound("OUT")
-        assert runner._holds_store_faulted_lane("OUT")
-        faulty.fail = None
-        runner._store_held_retry_at["OUT"] = 0.0
-        reload = asyncio.create_task(
-            runner.reload(_outbound_registry(ca, _sha(ca), auto_start=False))
-        )
-        for _ in range(100):
-            if runner._reload_lock.locked():
-                break
-            await asyncio.sleep(0)
-        assert runner._reload_lock.locked()
-        retry = asyncio.create_task(runner._retry_store_held_lane("OUT"))
-        await asyncio.gather(reload, retry)
-        assert not runner.outbound_running("OUT")
-    finally:
-        await runner.stop()
-
-
-async def test_an_out_of_window_re_check_ends_the_hold_and_leaves_the_lane_to_its_calendar(
-    store: MessageStore, tmp_path: Path, judged: None
-) -> None:
-    """Vault BACKLOG #5147: outside its window a held lane is still re-checked. Once the store is
-    back the hold ends, and with it the pages, but the lane stays parked for its calendar. Red
-    under: the re-check skipped outside the window, or a start in place of the build."""
+    """Vault BACKLOG #5147, owner decision: a held lane never retries on its own, so each hold,
+    from whichever door, raises one ``connection_stopped`` naming the lane, the cause and the
+    remedy. An alert rule's restart is the ``restart`` door. Red under: the hold's alert removed."""
+    sink = _HoldSink()
     schedule = _day_schedule()
-    runner, faulty = _healable_runner(
-        store, tmp_path, connection={"schedule": schedule}, schedule_clock=lambda: _at(20)
+    connection: dict[str, Any] = {}
+    if door == "schedule":
+        connection = {"schedule": schedule}
+    elif door == "operator-start":
+        connection = {"auto_start": False}
+    runner = _store_stopped_runner(
+        store, tmp_path, connection=connection, schedule_clock=lambda: _at(9), alert_sink=sink
     )
     await runner.start()
     try:
         await _drive_the_calendar_by_hand(runner)
-        await runner.restart_outbound("OUT")
+        assert sink.held == []
+        if door == "operator-start":
+            with pytest.raises(TrustAnchorError):
+                await runner.start_outbound("OUT", raise_store_fault=True)
+        elif door == "start":
+            await runner.start_outbound("OUT")
+        elif door == "restart":
+            await runner.restart_outbound("OUT")
+        elif door == "schedule":
+            await runner.stop_outbound("OUT")
+            await runner._reconcile_schedule("OUT", "outbound", schedule)
+        elif door == "calendar-resume":
+            await runner.stop_outbound("OUT")
+            runner._schedule_parked.add("OUT")
+            await runner._resume_unscheduled_outbound("OUT")
+        else:
+            await store.enqueue_message(channel_id="IB_X", raw=_ADT, deliveries=[("OUT", _ADT)])
+            runner.notify_work()
+            for _ in range(250):
+                if runner._holds_store_faulted_lane("OUT"):
+                    break
+                await asyncio.sleep(0.02)
         assert runner._holds_store_faulted_lane("OUT")
-        faulty.fail = None
-        runner._store_held_retry_at["OUT"] = 0.0
-        await runner._reconcile_schedule("OUT", "outbound", schedule)
-        assert not runner._holds_store_faulted_lane("OUT")
-        assert "OUT" in runner._destinations
-        assert not runner.outbound_running("OUT")
-        assert "OUT" in runner._schedule_parked and "OUT" not in runner._gate_parked
-        assert runner._pages_suppressed("OUT")
+        assert len(sink.held) == 1
+        name, detail = sink.held[0]
+        assert name == "OUT"
+        assert "trust-anchor check" in detail and "start the connection or reload" in detail
     finally:
         await runner.stop()
 
@@ -246,42 +200,9 @@ async def test_a_raising_leadership_read_does_not_end_the_watch(
         def raising() -> bool:
             raise RuntimeError("synthetic leadership read fault")
 
-        monkeypatch.setattr(runner._coordinator, "is_leader", raising)
-        await runner._page_fault_held_lanes()
-    finally:
-        monkeypatch.undo()
-        await runner.stop()
-
-
-@pytest.mark.parametrize("scheduled", [True, False], ids=["scheduled", "unscheduled"])
-async def test_a_held_lane_comes_back_on_its_own_once_the_store_is_back(
-    store: MessageStore, tmp_path: Path, judged: None, scheduled: bool
-) -> None:
-    """Vault BACKLOG #5147, owner decision: a held lane recovers with nobody acting. The scheduler
-    re-checks a scheduled lane inside its window, and the in-flight watch an unscheduled one, each
-    at most once per backoff; once the store is back the check passes and the lane runs. Red
-    under: the re-check removed, which leaves the lane held until a reload or a start."""
-    schedule = _day_schedule()
-    connection: dict[str, Any] = {"schedule": schedule} if scheduled else {}
-    runner, faulty = _healable_runner(
-        store,
-        tmp_path,
-        connection=connection,
-        schedule_clock=lambda: _at(9),
-    )
-    await runner.start()
-    try:
-        await _drive_the_calendar_by_hand(runner)
-        await runner.restart_outbound("OUT")
-        assert runner._holds_store_faulted_lane("OUT")
-        faulty.fail = None
-        runner._store_held_retry_at["OUT"] = 0.0
-        if scheduled:
-            await runner._reconcile_schedule("OUT", "outbound", schedule)
-        else:
-            await runner._retry_unscheduled_store_held()
-        assert runner.outbound_running("OUT") and "OUT" in runner._destinations
-        assert not runner._holds_store_faulted_lane("OUT")
+        with monkeypatch.context() as patched:  # only this patch; the fixture's stay to the end
+            patched.setattr(runner._coordinator, "is_leader", raising)
+            await runner._page_fault_held_lanes()
     finally:
         await runner.stop()
 

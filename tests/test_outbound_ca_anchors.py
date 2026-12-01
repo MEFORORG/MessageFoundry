@@ -1360,15 +1360,21 @@ async def test_a_reload_does_not_read_a_lane_below_the_dr_threshold(
 
 
 class _CountingSink:
-    """Counts ``connection_stopped`` alerts per connection; every other alert is a no-op."""
+    """Counts ``connection_stopped`` alerts per connection; every other alert is a no-op. The
+    alert a store-fault hold raises (vault BACKLOG #5147) is counted apart, in ``held``, since
+    ``stopped`` pins the once-per-class rule of a lane's failed line."""
 
     def __init__(self) -> None:
         from messagefoundry.pipeline.alerts import LoggingAlertSink
 
         self._base = LoggingAlertSink()
         self.stopped: list[str] = []
+        self.held: list[str] = []
 
     def connection_stopped(self, name: str, *, detail: str) -> None:
+        if "is held stopped" in detail:
+            self.held.append(name)
+            return
         self.stopped.append(name)
 
     def __getattr__(self, attr: str) -> Any:

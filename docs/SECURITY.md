@@ -3123,16 +3123,15 @@ would charge each row it claims an attempt, and a finite `max_attempts` would de
 nothing known against the CA. Only the operator route answers it, with the 503 above. The claim is
 the backstop for any other door: a lane still declared in the graph that claims a row with no
 connector while its line records the store fault hands that row back uncharged and is held, as one
-that failed at boot on the fault is at its first claim. The park is the engine's, and it ends when
-a build succeeds: at least on a reload, an operator start, or the engine's own CA re-check. The
-engine re-checks a held lane at most once a minute, so the hold ends within about a minute and a
-half of the store's return. A lane with no schedule then runs again. A scheduled lane runs again
-if its window is open; outside it the lane is only built, and stays parked for its calendar until
-the window opens. The re-check reads the lane's state again under the reload lock, so one queued
-behind a reload, an operator stop or a #122 halt does nothing. An alert rule's restart leaves a
-held lane alone, since the lane's own pages would fire the rule again. While it holds, the lane's
-buildup and stall checks still page (vault BACKLOG #5148). An operator stop makes the pause the
-operator's, ends the hold, and then they are silent as on any paused lane.
+that failed at boot on the fault is at its first claim. The park is the engine's, and nothing
+retries it on its own: it ends only when an operator start or a reload builds the lane, once the
+store is back. The calendar and an alert rule's restart leave it alone, since a window open would
+read the CA again each tick and the lane's own pages would fire the rule again. So a held lane is
+never silent: each hold, from whichever door, writes a WARNING and raises one `connection_stopped`
+alert naming the lane, the cause and the remedy (start the connection, or reload, once the store
+is back). While it holds, the lane's buildup and stall checks still page (vault BACKLOG #5148). An
+operator stop makes the pause the operator's, ends the hold, and then they are silent as on any
+paused lane.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row
 the route writes to `audit_log.detail` would carry that line and the same `reason`. The
