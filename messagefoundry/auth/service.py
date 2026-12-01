@@ -13791,12 +13791,12 @@ class AuthService:
         and the account's: an Outage on the account record's check revokes the session too, though
         the session's own seal held.
 
-        After the rotation returns, an exception or a cancel from the ``auth.session_rotated`` row
-        or the session-cap run asks the store to end the ROTATED session, shielded and tried once
-        more, and then propagates, a ``ValueError`` as :class:`_AfterRotationFault` (BACKLOG
-        #8156): no token is handed back, so a session left live would carry the ceremony's stamp
-        with no holder. If both revokes are refused, or a cancel lands during a refused first one,
-        it stays live until its own timers, an administrator or a later cap run ends it. A cancel
+        After the rotation returns, an exception from the ``auth.session_rotated`` row, or a cancel
+        there or in the session-cap run (whose own exceptions are logged, never raised), goes to
+        :meth:`_end_unreturned_rotation` (BACKLOG #8156): no token is handed back, so a session left
+        live would carry the ceremony's stamp with no holder. If both revokes are refused, or a
+        cancel lands during a refused first one, it stays live until at least its own timers, an
+        administrator, the owner's ``DELETE /me/sessions`` or a later cap run ends it. A cancel
         inside the rotation itself, after the store committed the re-key, is not covered."""
         window = _STAMP_WINDOW.get()
         rotated: str | None = None
@@ -13869,9 +13869,9 @@ class AuthService:
             # carries the ceremony's stamp, so the store is asked to end it rather than leave it
             # live until its timers end it. Not BaseException, for the reason _stamp_to_rotation
             # gives.
-            await self._revoke_rotated_shielded(hash_token(rotated), exc)
-            if isinstance(exc, ValueError):
-                raise _AfterRotationFault("a ceremony failed after its session rotated") from exc
+            await self._end_unreturned_rotation(
+                hash_token(rotated), exc, ceremony=ceremony, actor=actor, client=client
+            )
             raise
         return Elevation(token=rotated, recovery_codes=recovery_codes)
 
@@ -17623,8 +17623,8 @@ class AuthService:
           anchor moves only at the IdP (BACKLOG #2142). So after a passkey on a session that had
           already met its factor, this record can hold an address the anchor has not moved to. The
           passkey opens the step-up window only with the UV flag;
-        * a factor enrolment confirmed, first or later (``confirm_mfa_enrollment``,
-          ``finish_webauthn_registration``); a first one is how a first sign-in under
+        * a factor enrolment confirmed, first or later (``confirm_mfa_enrollment``, through
+          ``_enrolment_confirmed``, and ``finish_webauthn_registration``); a first one is how a first sign-in under
           ``require_mfa`` finishes. Those callers pass the account as ``enrolment``, and an address
           that classifies NEW is not written: ADR 0197 Amendment A lets a holder of the password
           alone enrol an authenticator they control, so the enrolment proves nothing about the
@@ -18553,7 +18553,10 @@ class AuthService:
         """Confirm a staged enrollment by proving a live TOTP code. On success: activate MFA, mint the
         single-use recovery codes (returned **once**, plaintext, for the user to save), mark the
         current session MFA-verified, re-key the session (ASVS 7.2.4), audit + notify. Raises
-        :class:`ValueError` for an unknown account or when no enrollment is staged. Accepts a
+        :class:`ValueError` for an unknown account or when no enrollment is staged, always before
+        the rotation. After the rotation, a raise or a cancel that reaches the caller first asks
+        the store to end the rotated session, and a ``ValueError`` there is raised as
+        :class:`_AfterRotationFault`, a ``RuntimeError`` (BACKLOG #8156). Accepts a
         directory account, for the reason :meth:`begin_mfa_enrollment` states.
 
         Returns an :class:`Elevation` whose ``recovery_codes`` carry the plaintext codes; a wrong code
@@ -18725,10 +18728,9 @@ class AuthService:
         # THE GUARD (BACKLOG #8156). From here the rotated session, stamped MFA-verified, is held
         # by nobody until this method returns its token. Once the enable has turned TOTP on, an
         # exception from the steps after it is logged and the token and codes are still returned
-        # (#1902). Any other exception, and a cancel at any point, asks the store to end the
-        # rotated session, shielded from a cancel and tried once more, and then propagates; a
-        # bare ``ValueError`` propagates as :class:`_AfterRotationFault`. The refused enable
-        # below asks for its own revoke, and is outside this guard.
+        # (#1902). Any other exception, and a cancel at any point, goes to
+        # _end_unreturned_rotation and then propagates. The refused enable below asks for its own
+        # revoke, and is outside this guard.
         try:
             if code_digest is None:
                 enabled = await self._store.enable_totp(
@@ -18750,19 +18752,21 @@ class AuthService:
         except (Exception, asyncio.CancelledError) as exc:
             # Not BaseException, for the reason _stamp_to_rotation gives.
             if enabled and isinstance(exc, Exception):
-                # Broad on purpose: TOTP is on, so a raise would lose the codes (#1902). Logged
-                # with its traceback; the steps after the one that raised are skipped.
-                _log.exception(
-                    "a TOTP enrolment by %s was enabled, but a step after the enable failed; its"
-                    " recovery codes and token are still returned",
+                # Broad on purpose: TOTP is on, so a raise would lose the codes (#1902). The steps
+                # after the one that raised are skipped. The class only at ERROR, and the
+                # traceback at DEBUG, since a cause's message may carry a row value (CLAUDE.md
+                # section 9), as _revoke_unrotated logs a stamped session's cause.
+                _log.error(
+                    "a TOTP enrolment by %s was enabled, but a step after the enable failed (%s);"
+                    " its recovery codes and token are still returned",
                     scrub_log_argument(identity.username),
+                    type(exc).__name__,
                 )
+                _log.debug("the failed step after the TOTP enable", exc_info=exc)
                 return elevation
-            await self._revoke_rotated_shielded(rotated, exc)
-            if isinstance(exc, ValueError):
-                raise _AfterRotationFault(
-                    "a TOTP enrolment confirm failed after its session rotated"
-                ) from exc
+            await self._end_unreturned_rotation(
+                rotated, exc, ceremony="mfa_enroll_confirm", actor=identity.username, client=client
+            )
             raise
         if not enabled:
             # BACKLOG #2224, #3025: the conditional enable matched no row, for example because an
@@ -18848,18 +18852,29 @@ class AuthService:
         *,
         client: str | None,
     ) -> None:
-        """Record a TOTP enrolment :meth:`confirm_mfa_enrollment` has just enabled: the
-        ``auth.mfa_enrolled`` row, the enrolment code's rows or its clear, the notice, and the
-        known address.
+        """Record a TOTP enrolment :meth:`confirm_mfa_enrollment` has just enabled: the notice,
+        the ``auth.mfa_enrolled`` row, the enrolment code's rows or its clear, and the known
+        address.
 
         TOTP is on and the session rotated, so a fault here must not lose the token and the
-        recovery codes (BACKLOG #1902). A store refusal of any of the three writes is logged at
-        ERROR and the next step runs. The ``auth.mfa_enrolled`` row raises a defect in
+        recovery codes (BACKLOG #1902). The notice goes first, and is best effort, so no fault in
+        a later step can skip it (BACKLOG #8156). A store refusal of any of the three writes is
+        logged at ERROR and the next step runs. The ``auth.mfa_enrolled`` row raises a defect in
         ``AUDIT_WRITE_DEFECTS`` (BACKLOG #8156 item 14), and any other exception from here also
         reaches the caller's guard, which logs it and still returns the token and the codes,
-        skipping the steps after it. The notice and the address are best effort on their own. A
-        cancel propagates, and the caller's guard asks the store to end the rotated session; TOTP
-        then stays on with recovery codes nobody saw."""
+        skipping the steps after it. A cancel propagates, and the caller's guard asks the store to
+        end the rotated session; TOTP then stays on with recovery codes nobody saw, and the steps
+        not yet run, at least the ``auth.mfa_enrolled`` row, are not written."""
+        # ADR 0197 Amendment A: enrolment now comes BEFORE the first rotation, so whoever intercepts
+        # an issued credential can enrol their own authenticator without rotating. The notice to a
+        # must-change account says so, and says what to do.
+        await self._notify_security(
+            MFA_ENABLED,
+            username=user.username,
+            email=user.notify_email,
+            client=client,
+            detail={"issued_credential": True} if user.must_change_password else None,
+        )
         enrolled_row = await write_audit_soft(
             lambda: self._audit("auth.mfa_enrolled", actor=identity.username, client=client),
             log=_log,
@@ -18880,16 +18895,6 @@ class AuthService:
             )
         else:
             await self._clear_stale_enrolment_code(user)
-        # ADR 0197 Amendment A: enrolment now comes BEFORE the first rotation, so whoever intercepts
-        # an issued credential can enrol their own authenticator without rotating. The notice to a
-        # must-change account says so, and says what to do.
-        await self._notify_security(
-            MFA_ENABLED,
-            username=user.username,
-            email=user.notify_email,
-            client=client,
-            detail={"issued_credential": True} if user.must_change_password else None,
-        )
         # vault BACKLOG #2145: a first sign-in under require_mfa finishes HERE, so without this it
         # left no baseline and the account's next sign-in failed open again. Not for a NEW
         # address: see _mark_login_address_known. Last, after the audit row, so no address is known
@@ -19521,6 +19526,36 @@ class AuthService:
         if await self._revoke_stamped_shielded(rotated_hash, why):
             return True
         return await self._revoke_stamped_shielded(rotated_hash, why)
+
+    async def _end_unreturned_rotation(
+        self,
+        rotated_hash: str,
+        cause: BaseException,
+        *,
+        ceremony: str,
+        actor: str | None,
+        client: str | None,
+    ) -> None:
+        """For a ceremony whose rotated session will not be handed back because ``cause`` is
+        propagating (BACKLOG #8156): ask the store to end the session, through
+        :meth:`_revoke_rotated_shielded`, then write ``auth.session_rotation_failed`` softly with
+        ``reason=raised_after_rotation``, ``revokes_landed`` and ``after_rotation`` set. A
+        ``ValueError`` cause is raised here as :class:`_AfterRotationFault`; for any other the
+        caller re-raises it. A cancel that lands during the revoke is re-raised after it, as
+        :meth:`_revoke_stamped_shielded` says, and then no row is written."""
+        revoked = await self._revoke_rotated_shielded(rotated_hash, cause)
+        await self._audit_rotation_failed(
+            ceremony=ceremony,
+            actor=actor,
+            client=client,
+            failure={
+                "reason": "raised_after_rotation",
+                "revokes_landed": revoked,
+                "after_rotation": True,
+            },
+        )
+        if isinstance(cause, ValueError):
+            raise _AfterRotationFault("a ceremony failed after its session rotated") from cause
 
     async def _code_owes_nothing_to_oidc_session(
         self, session: SessionRecord, user: UserRecord, *, client: str | None

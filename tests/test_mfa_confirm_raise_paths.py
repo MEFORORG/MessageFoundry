@@ -11,6 +11,7 @@ route as a refusal it echoes."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
@@ -52,6 +53,26 @@ def _fail_audit(
     return tried
 
 
+def _spy_address_mark(monkeypatch: pytest.MonkeyPatch, service: AuthService) -> list[str]:
+    """Record each account id the confirm marks a sign-in address known for."""
+    real_mark = service._mark_login_address_known
+    marked: list[str] = []
+
+    async def mark(user_id: str, *args: Any, **kwargs: Any) -> None:
+        marked.append(user_id)
+        await real_mark(user_id, *args, **kwargs)
+
+    monkeypatch.setattr(service, "_mark_login_address_known", mark)
+    return marked
+
+
+async def _rotation_failed_rows(store: MessageStore) -> list[dict[str, Any]]:
+    rows = await store.list_audit(
+        actor=ADMIN_USERNAME, action="auth.session_rotation_failed", limit=10
+    )
+    return [json.loads(str(r["detail"])) for r in rows]
+
+
 @pytest.mark.parametrize(
     "fault",
     [RuntimeError("the store refused the enable"), asyncio.CancelledError()],
@@ -78,6 +99,14 @@ async def test_an_enable_that_raises_ends_the_rotated_session(
             "the rotated session, stamped MFA-verified, is still live"
         )
         assert (await service.mfa_status(identity)).enabled is False
+        assert await _rotation_failed_rows(store) == [
+            {
+                "ceremony": "mfa_enroll_confirm",
+                "reason": "raised_after_rotation",
+                "revokes_landed": True,
+                "after_rotation": True,
+            }
+        ], "the revoke after the raise left no audit row"
     finally:
         await store.close()
 
@@ -260,6 +289,7 @@ async def test_a_refused_enrolled_row_keeps_the_codes_and_the_session(
         tried = _fail_audit(
             monkeypatch, service, "auth.mfa_enrolled", RuntimeError("the audit write was refused")
         )
+        marked = _spy_address_mark(monkeypatch, service)
         with caplog.at_level(logging.ERROR, logger=_LOGGER):
             confirmed = await service.confirm_mfa_enrollment(
                 identity, fresh_totp(enroll.secret), token=token
@@ -273,6 +303,27 @@ async def test_a_refused_enrolled_row_keeps_the_codes_and_the_session(
             r.levelno == logging.ERROR and "auth.mfa_enrolled" in r.getMessage()
             for r in caplog.records
         ), "the lost auth.mfa_enrolled row was not logged at ERROR"
+        assert marked == [], "an address was marked known for an enrolment with no audit row"
+    finally:
+        await store.close()
+
+
+async def test_a_written_enrolled_row_still_marks_the_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The control for the test above: with the ``auth.mfa_enrolled`` row written, the confirm
+    still marks its address (BACKLOG #2145), so that test's empty list is the gate's doing."""
+    store = await _store()
+    try:
+        service = _service(store)
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+        marked = _spy_address_mark(monkeypatch, service)
+        confirmed = await service.confirm_mfa_enrollment(
+            identity, fresh_totp(enroll.secret), token=token
+        )
+        assert confirmed.ok
+        assert marked == [identity.user_id]
     finally:
         await store.close()
 

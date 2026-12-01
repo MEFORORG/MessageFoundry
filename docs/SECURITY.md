@@ -4431,22 +4431,27 @@ ends the request without the confirm's answer.
 **A confirm that raises after its rotation** (BACKLOG #8156). The confirm stamps the session
 MFA-verified before it rotates it, so the rotated session is stamped from the moment it exists, and
 nobody holds its token until the confirm returns it. From the rotation's return to the confirm's,
-an exception or a cancellation, at least from the `auth.session_rotated` row, the session-cap run
-or `enable_totp`, and a cancellation after a successful enable, asks the store to end the rotated
-session and then propagates. The revoke is shielded from a further cancellation, and tried once
-more if the first attempt did not land, unless a cancellation lands during that first attempt.
-That raise writes no `auth.mfa_enroll_refused` row. Its signals are at least the WARNING
-`auth: a stamped session's ceremony did not complete`, which names the cause's class and says
-whether the revoke was refused too; an ERROR `auth: a stamped session's revoke failed` where the
-revoke itself raised outside the store errors it takes, as aiosqlite's closed connection does;
-and the exception itself, which the API's catch-all logs by class name. A bare `ValueError` there,
-at least aiosqlite's refusal of a closed connection, propagates as a `RuntimeError` subclass, so
-the route answers a generic `500` rather than a `400` that echoes the driver's text. The same
-holds after the rotation of every other ceremony that rotates through `AuthService._elevated`. A
-`ValueError` before the rotation returns, at the stamp or inside the rotation, still reaches the
-route as a `ValueError`. A cancellation inside the rotation, after the store committed the re-key,
-is not covered: that session stays live. The refused enable above is not covered by this either:
-its own revoke is the one the previous paragraph describes, and is not shielded.
+an exception from the `auth.session_rotated` row or from `enable_totp`, and a cancellation there,
+in the session-cap run (whose own exceptions are logged, never raised) or after a successful
+enable, asks the store to end the rotated session and then propagates. The revoke is shielded from
+a further cancellation, and tried once more if the first attempt did not land, unless a
+cancellation lands during that first attempt. Then `auth.session_rotation_failed` is written,
+softly, with `reason` `raised_after_rotation`, `revokes_landed` and `after_rotation`, unless a
+cancellation landed during the revoke. That raise writes no `auth.mfa_enroll_refused` row. Its
+other signals are at least the WARNING `auth: a stamped session's ceremony did not complete`, which
+names the cause's class and says whether the revoke was refused too; an ERROR
+`auth: a stamped session's revoke failed` where the revoke itself raised outside the store errors
+it takes, as aiosqlite's closed connection does; and the exception itself, which the API's
+catch-all logs by class name. A bare `ValueError` there, at least aiosqlite's refusal of a closed
+connection, propagates as a `RuntimeError` subclass, so the route answers a generic `500` rather
+than a `400` that echoes the driver's text. Every other ceremony that rotates through
+`AuthService._elevated` gets the same treatment for the `auth.session_rotated` row and the
+session-cap run only, not for its own steps after `_elevated` returns: at least the passkey
+enrolment's `auth.webauthn_enrolled` row is not covered. A `ValueError` before the rotation
+returns, at the stamp or inside the rotation, still reaches the route as a `ValueError`. A
+cancellation inside the rotation, after the store committed the re-key, is not covered: that
+session stays live. The refused enable above is not covered by this either: its own revoke is the
+one the previous paragraph describes, and is not shielded.
 
 **When the rotated session stays live.** At least when both revokes of a refused confirm do not
 land, or its first meets a cancellation or a raise the helper does not answer False; when both
@@ -4456,13 +4461,15 @@ rotation case just named. It is never handed back, and counts as a full session 
 the account's owner signs out other sessions (`DELETE /me/sessions`), or an administrator's
 `POST /users/{id}/reset-mfa` revokes the account's sessions.
 
-**When TOTP is on with recovery codes nobody saw.** Once `enable_totp` has turned TOTP on, an
-exception from the steps after it does not cost the codes: a store refusal of the
-`auth.mfa_enrolled` row or the enrolment code's rows is logged at ERROR and the next step runs, and
-any other exception is logged at ERROR and the codes and the token are returned, with the steps
-after it skipped. A lost `auth.mfa_enrolled` row marks no sign-in address known. TOTP is still left
-on with codes nobody saw in at least these cases: a
-cancellation after the enable; and a raise or a cancellation that reaches the confirm after the
+**When TOTP is on with recovery codes nobody saw.** Once `enable_totp` has turned TOTP on, the
+`MFA_ENABLED` notice goes first, best effort, so no later fault skips it. An exception from the
+steps after the enable does not cost the codes: a store refusal of the `auth.mfa_enrolled` row or
+the enrolment code's rows is logged at ERROR and the next step runs, and any other exception is
+logged at ERROR by class name and the codes and the token are returned, with the steps after it
+skipped. A lost `auth.mfa_enrolled` row marks no sign-in address known. TOTP is still left on with
+codes nobody saw in at least these cases: a cancellation after the enable, which also leaves the
+steps not yet run unwritten, at least the `auth.mfa_enrolled` row; and a raise or a cancellation
+that reaches the confirm after the
 store committed the enable, which at least the Postgres and SQL Server stores can do. The user then
 signs in with the authenticator just proved. `GET /me/mfa` says whether TOTP is on; with no
 recovery codes, a lost authenticator needs an administrator's `POST /users/{id}/reset-mfa`.
