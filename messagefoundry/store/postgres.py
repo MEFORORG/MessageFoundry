@@ -573,7 +573,9 @@ _FINALIZE_ISOLATION = "read_committed"
 #: first statement starts, before the lock wait, so an append would read a head another session
 #: had since moved and fail on the unique ``seq``; only READ COMMITTED sees the previous holder's
 #: commit. Pinned per transaction, as :data:`_FINALIZE_ISOLATION` is, for the same PgBouncer reason.
-#: Its own constant, so retuning the finalizer's cannot move it.
+#: An audit append inside a finalizing transaction, at least ``resend_to``'s and ``cancel_queued``'s,
+#: runs under :data:`_FINALIZE_ISOLATION` instead, so retuning that constant moves those appends too;
+#: ``test_the_pinned_levels_are_read_committed`` pins both to READ COMMITTED.
 _AUDIT_ISOLATION = "read_committed"
 _OUTBOUND_LANE_LOCK_PREFIX = "mefor_outlane:"
 
@@ -11278,6 +11280,9 @@ class PostgresStore(ServerCipherWalk):
         # default and nothing else to the race, so it transfers -- but that step is inference.
         # Everything above is PostgreSQL 16 at its DEFAULT isolation, and READ COMMITTED is the
         # mechanism, so a deployment running a different default may behave differently again.
+        # (The measurement predates BACKLOG #2592, which made this an explicit transaction, and
+        # BACKLOG #5737 item 1, which pins that transaction to READ COMMITTED whatever the default;
+        # the shape measured is the guard and write statements, now inside that transaction.)
         #
         # The residual is absorbed at the call site (`_refresh_cached_username`), by MRO name, the
         # way the ADR 0068 section 4 duplicate-label race and the BACKLOG #1256 federated-subject
