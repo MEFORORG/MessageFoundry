@@ -85,14 +85,19 @@
         existing: the folders beside -DataDir with -settings or -secrets after its name, and the
         config folder under the temp directory, w0-store-access-config-<Order>.
       - a -DataDir that is a volume root, which has no folder beside it for the settings file.
+      - another service already holding the display name install-service.ps1 sets, read from the
+        installer's own DisplayName line. Windows requires display names to be unique, so a
+        different -ServiceName does not get around it. A preflight that cannot run refuses too.
     It never deletes -DataDir or those folders, so every run leaves them behind. A second run is
     refused until they are removed by hand if it reuses the same -DataDir (its folder, -settings
     or -secrets is left) OR the same -Order (its w0-store-access-config-<Order> is left), even with
     the other changed. It does delete and recreate its work folder under the temp directory,
     w0-store-access-<Order>, whoever made it, without checking it.
-    The preflight narrows the window but does not close it: the folders and -DataDir are created
-    without -Force just before use, which refuses one that is already there by then, but a folder
-    created between that check and the create can still be adopted.
+    The preflight narrows the window but does not close it. This script creates -DataDir, the
+    settings folder and the config folder without -Force just before use, which refuses one that is
+    already there by then, but a folder created between that check and the create can still be
+    adopted. It does not create the secrets folder: the installer creates that one, with its own
+    checks, after the preflight read it as absent.
     The cleanup at the end uninstalls a registration of -ServiceName only when this run reached its
     install. It does not prove the run's install made that registration: one registered by
     something else after the second read above, or after an install that failed before it
@@ -607,6 +612,43 @@ function Get-RegistrationState {
     return "registered"
 }
 
+function Get-InstallerDisplayName([string]$InstallerPath) {
+    <#
+      The display name install-service.ps1 sets on the registration, read from its own
+      `Invoke-Nssm set $ServiceName DisplayName "<name>"` line rather than copied here, so the two
+      cannot drift. Throws unless exactly one such line with a literal name is found.
+    #>
+    $errs = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($InstallerPath, [ref]$null, [ref]$errs)
+    if (@($errs).Count) { throw "install-service.ps1 does not parse, so its display name cannot be read: $($errs[0])" }
+    $names = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and
+            $args[0].GetCommandName() -eq 'Invoke-Nssm' }, $true) | ForEach-Object {
+        $e = @($_.CommandElements)
+        for ($i = 1; $i -lt $e.Count - 1; $i++) {
+            if ($e[$i].Extent.Text -eq 'DisplayName' -and
+                $e[$i + 1] -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+                $e[$i + 1].Value
+            }
+        }
+    })
+    if ($names.Count -ne 1) {
+        throw ("install-service.ps1 sets the display name on $($names.Count) lines this script can " +
+            "read, not one, so the display-name check cannot run. Read the installer's DisplayName line.")
+    }
+    return $names[0]
+}
+
+function Get-DisplayNameHolders([string]$DisplayName) {
+    <#
+      The names of services other than $ServiceName whose display name is $DisplayName. Windows
+      requires display names to be unique, so the install would register $ServiceName and then fail
+      to set it, whatever -ServiceName is.
+    #>
+    return @(Get-Service -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -eq $DisplayName -and $_.Name -ne $ServiceName } |
+        ForEach-Object { $_.Name })
+}
+
 function Format-RegistrationState([string]$State) {
     # The state as a sentence reads it: "still <this>".
     if ($State -eq "unreadable") { return "present, with a registry key whose values could not be read," }
@@ -619,9 +661,11 @@ function Get-PreflightRefusal {
       deleted or written, so a refusal leaves the host as it was. Each text names its cause and its
       remedy. $Registration is Get-RegistrationState's answer, passed in so the order of the checks
       does not depend on reading the SCM. $Folders are the folders besides -DataDir that this run
-      or the installer it runs would write into and re-own.
+      or the installer it runs would write into and re-own. $DisplayNameHolders are the other
+      services already holding $DisplayName, the display name the installer sets.
     #>
-    param([string]$Path, [string[]]$Folders, [string]$Registration)
+    param([string]$Path, [string[]]$Folders, [string]$Registration, [string]$DisplayName,
+        [string[]]$DisplayNameHolders)
     $root = [System.IO.Path]::GetPathRoot($Path)
     if ($root -and $Path.TrimEnd('\', '/') -eq $root.TrimEnd('\', '/')) {
         return ("-DataDir '$Path' is a volume root. This script writes a settings folder beside " +
@@ -649,8 +693,17 @@ function Get-PreflightRefusal {
     }
     if (Test-Path -LiteralPath $Path) {
         return ("-DataDir '$Path' already exists, and this run did not create it. This script " +
-            "deletes no data directory it did not create. If it is a leftover of an earlier run, " +
-            "delete it yourself; otherwise pass a new -DataDir.")
+            "deletes no data directory. If it is a leftover of an earlier run, delete it " +
+            "yourself; otherwise pass a new -DataDir.")
+    }
+    $holders = @($DisplayNameHolders | Where-Object { $_ })
+    if ($holders.Count -gt 0) {
+        return ("the display name '$DisplayName' that install-service.ps1 sets is already held by " +
+            "the service(s) $(($holders | ForEach-Object { "'$_'" }) -join ', '). Windows requires " +
+            "display names to be unique, so the install would register '$ServiceName' and then " +
+            "fail, whatever -ServiceName is. This script cannot run beside that service: if it is " +
+            "a leftover, remove it with scripts\service\uninstall-service.ps1 -ServiceName " +
+            "'$($holders[0])', then run again.")
     }
     foreach ($folder in $Folders) {
         if (Test-Path -LiteralPath $folder) {
@@ -1001,8 +1054,15 @@ $Probe = Join-Path $Work "probe.py"
 
 # Before anything below deletes or writes (BACKLOG #7216). The secrets folder is
 # install-service.ps1's default for a run that names none, as this one does.
-$preflight = Get-PreflightRefusal -Path $DataDir -Registration (Get-RegistrationState) `
-    -Folders @($SettingsDir, "$($DataDir.TrimEnd('\'))-secrets", $ConfigDir)
+# The display name is read from the installer itself. A preflight that cannot run is a refusal too.
+$preflight = try {
+    $InstallerDisplayName = Get-InstallerDisplayName "$PSScriptRoot\install-service.ps1"
+    Get-PreflightRefusal -Path $DataDir -Registration (Get-RegistrationState) `
+        -Folders @($SettingsDir, "$($DataDir.TrimEnd('\'))-secrets", $ConfigDir) `
+        -DisplayName $InstallerDisplayName -DisplayNameHolders (Get-DisplayNameHolders $InstallerDisplayName)
+} catch {
+    "the preflight could not run, so nothing was checked: $($_.Exception.Message)"
+}
 if ($preflight) {
     # Reported the way every other red is: an ::error annotation, a RED line, then the throw.
     Add-Failure "measure-store-access.ps1 refused to run and changed nothing: $preflight"

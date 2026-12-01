@@ -3,9 +3,12 @@
   service named `-ServiceName` is registered, is marked for deletion or has a registry key it
   cannot read; when `-DataDir` is a volume root or already exists; or when a folder it or the
   installer would write into already exists (`-DataDir` with `-settings` or `-secrets` after its
-  name, and its config folder under the temp directory). It reads the registration again just
-  before the install, and creates `-DataDir` and those folders without `-Force`, which narrows
-  the window in which one made after the preflight could be adopted but does not close it. It
+  name, and its config folder under the temp directory); or when another service already holds
+  the display name the installer sets, read from the installer itself. It reads the registration
+  again just before the install, and creates `-DataDir`, the `-settings` folder and its config
+  folder without `-Force`, which narrows the window in which one made after the preflight could
+  be adopted but does not close it. The installer, not the script, creates the `-secrets` folder.
+  It
   leaves `-DataDir` and those folders behind, so a second run with the same `-DataDir` or the same
   `-Order` is refused until they are removed by hand. It still deletes its temp work folder, and
   the installer it runs still re-owns and locks this checkout's environments folder. Its cleanup

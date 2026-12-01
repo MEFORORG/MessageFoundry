@@ -154,6 +154,55 @@ $res | ConvertTo-Json -Compress
 
 
 @pytest.mark.parametrize("host", _HOSTS)
+def test_the_preflight_refuses_a_display_name_another_service_holds(
+    host: str, tmp_path: Path
+) -> None:
+    installer = _ROOT / "scripts" / "service" / "install-service.ps1"
+    none = tmp_path / "no-display-name.ps1"
+    none.write_text("Invoke-Nssm set $ServiceName Start SERVICE_AUTO_START\n", encoding="ascii")
+    script = (
+        _lift(["Get-PreflightRefusal", "Get-InstallerDisplayName", "Get-DisplayNameHolders"])
+        + f"""
+$ServicesKey = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services'
+function Get-Service {{
+  @([pscustomobject]@{{ Name = 'MessageFoundry'; DisplayName = 'MessageFoundry Engine' }},
+    [pscustomobject]@{{ Name = 'MefW0Test'; DisplayName = 'MessageFoundry Engine' }},
+    [pscustomobject]@{{ Name = 'Other'; DisplayName = 'Something Else' }})
+}}
+$data = {_psq(str(tmp_path / "data"))}
+$res = [ordered]@{{}}
+$res['name'] = Get-InstallerDisplayName {_psq(str(installer))}
+try {{ $res['none'] = 'OK ' + (Get-InstallerDisplayName {_psq(str(none))}) }} catch {{ $res['none'] = 'THROW ' + $_.Exception.Message }}
+$res['holders'] = @(Get-DisplayNameHolders 'MessageFoundry Engine')
+$res['held'] = Get-PreflightRefusal -Path $data -Folders @() -Registration 'absent' `
+  -DisplayName 'MessageFoundry Engine' -DisplayNameHolders $res['holders']
+$res['free'] = Get-PreflightRefusal -Path $data -Folders @() -Registration 'absent' `
+  -DisplayName 'MessageFoundry Engine' -DisplayNameHolders @()
+$res | ConvertTo-Json -Compress
+"""
+    )
+    res = _run(host, tmp_path, script)
+    # Read from the installer's own DisplayName line, not copied.
+    assert res["name"] == "MessageFoundry Engine"
+    assert res["none"].startswith("THROW ") and "on 0 lines" in res["none"], res
+    # The run's own -ServiceName is not counted as a holder; any other service is.
+    assert res["holders"] == ["MessageFoundry"], res
+    held = str(res["held"])
+    assert "'MessageFoundry Engine'" in held and "'MessageFoundry'" in held, held
+    assert "whatever -ServiceName is" in held and "another -ServiceName" not in held, held
+    assert res["free"] == ""
+
+
+def test_the_preflight_call_passes_the_display_name_check() -> None:
+    text = _SCRIPT.read_text(encoding="utf-8")
+    call = text[text.index("$preflight = try {") : text.index("if ($preflight) {")]
+    assert 'Get-InstallerDisplayName "$PSScriptRoot\\install-service.ps1"' in call
+    assert "-DisplayNameHolders (Get-DisplayNameHolders $InstallerDisplayName)" in call
+    # A preflight that cannot run is reported as a refusal, not a bare exception.
+    assert "} catch {" in call and "the preflight could not run" in call
+
+
+@pytest.mark.parametrize("host", _HOSTS)
 def test_a_folder_that_appeared_after_the_preflight_is_not_adopted(
     host: str, tmp_path: Path
 ) -> None:
@@ -192,7 +241,7 @@ $top = @($ast.EndBlock.Statements | Where-Object {{
 # call (& or a bare executable), and any .NET call whose name writes, counts as a writer.
 $readers = 'Join-Path', 'Resolve-Path', 'Get-Command', 'Test-Path', 'Get-Location', 'Split-Path',
   'Get-Acl', 'Get-ItemProperty', 'Get-RegistrationState', 'Get-PreflightRefusal', 'New-Object',
-  'Select-Object'
+  'Select-Object', 'Get-InstallerDisplayName', 'Get-DisplayNameHolders'
 $dotnetWrite = '^(Write|Append|Delete|Create|Move|Copy|Replace|Set)'
 $res = [ordered]@{{ statements = $top.Count; preflight = -1; first_writer = -1; datadir_removals = @(); preflight_text = '' }}
 # The controls: a line of each kind the search below must count as a writer or a removal.
