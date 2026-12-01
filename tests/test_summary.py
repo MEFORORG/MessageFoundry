@@ -56,38 +56,52 @@ def test_a_hex_escaped_control_character_stays_escaped_in_the_summary(code: str)
     ), summary
 
 
-def test_escaping_millions_of_control_characters_stays_linear() -> None:
+def test_escaping_millions_of_control_characters_stays_linear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The first review of the #2823 build: ``str.translate`` with multi-character replacements
-    took about 15 s on 4 million control characters, on the pre-ACK path. Linear work takes well
-    under a second; the bound leaves room for a slow runner."""
+    took about 15 s on 4 million control characters, on the pre-ACK path. The growth cap is raised
+    here so all 4 million are escaped, not cut short first, which would hide a quadratic escape.
+    Linear work takes well under a second; the bound leaves room for a slow runner."""
     import time
 
-    from messagefoundry.parsing.summary import _escape_controls
+    from messagefoundry.parsing import summary
 
+    monkeypatch.setattr(summary, "_ESCAPED_GROWTH", 10**9)
     text = "A" + "\x00\x0b" * 2_000_000 + "Z"
     started = time.perf_counter()
-    escaped = _escape_controls(text)
+    escaped = summary._escape_controls(text)
     elapsed = time.perf_counter() - started
-    assert escaped.startswith("A" + "\\X00\\\\X0B\\" * 1000)
+    assert escaped == "A" + "\\X00\\\\X0B\\" * 2_000_000 + "Z", "the input was cut, not escaped"
     assert elapsed < 3.0, f"escaping took {elapsed:.1f} s"
 
 
-def test_an_escaped_summary_is_never_longer_than_its_source_past_the_floor() -> None:
-    """Round two of the #2823 review: each escape is five characters for one, so a field of
-    control characters the peek's growth budget admitted grew five times past it on the pre-ACK
-    path. Past the floor, the escaped summary is never longer than the unescaped one, holds no
-    control character, and ends on a whole escape."""
-    from messagefoundry.parsing.summary import _ESCAPED_FLOOR, _escape_controls
+def test_the_escaped_summary_is_cut_only_past_the_growth_cap_and_at_an_exact_boundary() -> None:
+    """Rounds two and three of the #2823 review: each escape is five characters for one, so the
+    escapes' growth is capped, and the first cap cut a long summary to a fifth at its first control
+    character. Now nothing is cut below the cap, and past it the summary holds exactly as many
+    whole escapes and characters as fit."""
+    from messagefoundry.parsing.summary import _ESCAPED_GROWTH, _escape_controls
 
-    text = "\r" * 1_000_000
-    escaped = _escape_controls(text)
-    assert 0 < len(escaped) <= len(text)
-    assert escaped == "\\X0D\\" * (len(text) // 5)
+    long_text = "x" * 5000 + "\t" + "y" * 5000
+    assert _escape_controls(long_text) == "x" * 5000 + "\\X09\\" + "y" * 5000
+    sparse = ("\x00" + "z" * 10) * 300
+    assert _escape_controls(sparse) == ("\\X00\\" + "z" * 10) * 300
     small = "MRN 1\x002 · ROE, ANN"
-    assert _escape_controls(small) == "MRN 1\\X00\\2 · ROE, ANN", "a short summary is not cut"
-    near_floor = "\x00" * 1000
-    assert _escape_controls(near_floor) == "\\X00\\" * 819, "cut to fit the floor"
-    assert len(_escape_controls(near_floor)) <= _ESCAPED_FLOOR
+    assert _escape_controls(small) == "MRN 1\\X00\\2 · ROE, ANN"
+
+    # Past the cap: 300,000 CRs would add 1.2M characters; the cut keeps whole escapes only,
+    # exactly as many as fit, crossing a chunk boundary.
+    dense = "\r" * 300_000
+    limit = len(dense) + _ESCAPED_GROWTH
+    escaped = _escape_controls(dense)
+    assert escaped == "\\X0D\\" * (limit // 5)
+    assert len(escaped) <= limit < len(escaped) + 5
+    # A cut can fall between a plain character and the next escape.
+    mixed = "a" + "\r" * 300_000
+    escaped = _escape_controls(mixed)
+    assert escaped.startswith("a\\X0D\\") and escaped.endswith("\\X0D\\")
+    assert len(escaped) <= len(mixed) + _ESCAPED_GROWTH < len(escaped) + 5
 
 
 def test_printable_text_and_other_escapes_are_unchanged() -> None:

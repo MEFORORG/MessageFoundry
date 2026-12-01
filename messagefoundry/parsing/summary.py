@@ -19,8 +19,9 @@ _ORDER_TYPES = {"ORM", "ORU"}
 #: Every character of the :mod:`messagefoundry.controlchars` alphabet, paired with a hex escape
 #: (BACKLOG #2823). ``Peek.field`` unescapes, so a sender's ``\X00\``, ``\X0B\`` or ``\X1C\``
 #: would otherwise reach the stored summary as a raw NUL, which PostgreSQL refuses in a text
-#: column, or as an MLLP frame byte. Scanned to U+00FF, the most ``\Xhh\`` can carry, so a widening
-#: of that alphabet reaches here too.
+#: column, or as an MLLP frame byte. Scanned to U+00FF only, the most ``\Xhh\`` can carry: a
+#: widening of that alphabet past U+00FF (to line separators or bidi controls, say) would NOT
+#: reach here, and a raw such character a sender sent unescaped would reach the summary.
 #:
 #: The escape is always written with a backslash, whatever escape character the message's MSH-2
 #: names, and one per character. So the summary is display text, not the sender's bytes: a field
@@ -30,35 +31,53 @@ _SUMMARY_ESCAPES: tuple[tuple[str, str], ...] = tuple(
     (chr(code), f"\\X{code:02X}\\") for code in range(0x100) if has_control_char(chr(code))
 )
 
-#: The length an escaped summary may always reach, however short the summary it came from.
-_ESCAPED_FLOOR = 4096
+_ESCAPE_OF: dict[str, str] = dict(_SUMMARY_ESCAPES)
 
-#: How many characters one escape writes for one control character.
-_ESCAPE_WIDTH = 5
+#: How many characters the escapes may add to a summary, whatever its length (BACKLOG #2823).
+#: Each escape is five characters for one, and the summary is built on the pre-ACK path from
+#: fields the peek's growth budget bounds as unescaped, so an unbounded re-escape would let one
+#: small message cost up to five times what that budget allows. A constant keeps the extra cost
+#: fixed: 262,144 control characters escape whole, which no real summary nears.
+_ESCAPED_GROWTH = 1024 * 1024
+
+#: How much of the summary each step of the pass escapes at once.
+_CHUNK = 64 * 1024
 
 
 def _escape_controls(text: str) -> str:
     """``text`` with each control character written as its escape.
 
-    **Never longer than ``text`` or :data:`_ESCAPED_FLOOR`, whichever is more.** Each escape is five
-    characters for one, and the summary is built on the pre-ACK path from fields the peek's growth
-    budget bounds as unescaped, so an unbounded re-escape would let one small message cost five
-    times what that budget allows. A summary whose escaped form would pass the limit keeps only
-    the prefix whose escaped form is sure to fit, which is cut short; that happens only for a
-    summary made mostly of control characters.
+    **At most :data:`_ESCAPED_GROWTH` characters longer than ``text``.** Past that the summary is
+    cut, at the end of the last whole escape or character that fits, with no marker; only a
+    summary holding more than 262,144 control characters reaches it. Below it nothing is cut.
 
-    One ``str.replace`` per character present, each linear: ``str.translate`` with
-    multi-character replacements ran in quadratic time on a field of millions of them."""
-    present = [(char, escape) for char, escape in _SUMMARY_ESCAPES if char in text]
-    if not present:
+    One linear pass, a chunk at a time: each chunk is escaped with one ``str.replace`` per control
+    character it holds, and only the chunk where the cap falls is walked a character at a time.
+    ``str.translate`` with multi-character replacements ran in quadratic time on a field of
+    millions of them. The peak is the output plus one chunk."""
+    if not any(char in text for char, _ in _SUMMARY_ESCAPES):
         return text
-    limit = max(len(text), _ESCAPED_FLOOR)
-    growth = (_ESCAPE_WIDTH - 1) * sum(text.count(char) for char, _ in present)
-    if len(text) + growth > limit:
-        text = text[: limit // _ESCAPE_WIDTH]
-    for char, escape in present:
-        text = text.replace(char, escape)
-    return text
+    limit = len(text) + _ESCAPED_GROWTH
+    pieces: list[str] = []
+    size = 0
+    for start in range(0, len(text), _CHUNK):
+        chunk = text[start : start + _CHUNK]
+        escaped = chunk
+        for char, escape in _SUMMARY_ESCAPES:
+            if char in escaped:
+                escaped = escaped.replace(char, escape)
+        if size + len(escaped) <= limit:
+            pieces.append(escaped)
+            size += len(escaped)
+            continue
+        for char in chunk:
+            piece = _ESCAPE_OF.get(char, char)
+            if size + len(piece) > limit:
+                break
+            pieces.append(piece)
+            size += len(piece)
+        break
+    return "".join(pieces)
 
 
 def _patient_name(peek: Peek) -> str | None:
