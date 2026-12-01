@@ -423,11 +423,16 @@ def test_json_output_and_truncation_warning(capsys: pytest.CaptureFixture[str]) 
     source = Truncating(runs, {1: [_job(10, "test")]}, {10: _log(f"FAILED {_FLAKY}")}, {})
     census = mod.run_census(source, "x", frozenset())
     payload = census.as_json()
-    assert payload["truncated"] == {"merge_group": {"returned": 1, "total": 6}}
+    assert payload["truncated"] == {"merge_group": {"kept": 1, "total": 6}}
     assert payload["rows"][0]["key"] == _FLAKY
     json.dumps(payload)
     text = mod.render(census, 10)
     assert "TRUNCATED" in text
+    assert (
+        "WARNING: TRUNCATED -- merge_group: the first page's total was 6, but 1 entry(ies) were "
+        "kept; narrow --since"
+    ) in text
+    assert "1 event query(ies) are marked TRUNCATED" in text
     assert census.incomplete_check_failed is True
     assert payload["incomplete_check_failed"] is True
     assert "INCOMPLETE:" in text
@@ -557,6 +562,13 @@ def test_runs_are_paged_deduplicated_by_id_and_stop_at_the_total() -> None:
     assert (len(runs), total, len(gh.calls)) == (101, 101, 2)
     assert {r["id"]: r["status"] for r in runs}[99] == "completed"  # the newer copy is kept
     assert "event=push&branch=main" in gh.calls[0]
+
+    # One page of three runs with no id and a total of 3: all three share one entry.
+    no_ids = FakeGh(
+        {"repos/o/r/actions/": {"total_count": 3, "workflow_runs": [{}, {}, {"status": "x"}]}}
+    )
+    kept, no_id_total = no_ids.runs("push", "2026-11-27T00:00:00Z")
+    assert (len(kept), no_id_total) == (1, 3)
 
 
 def test_the_change_is_a_compare_in_the_queue_and_a_commit_otherwise_read_once() -> None:

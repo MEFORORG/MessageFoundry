@@ -10,12 +10,7 @@ leads; it does NOT measure #4773's merge-queue flake rate. It only REPORTS: it n
 
 WHAT IT READS. The ``CI`` workflow (``ci.yml``) runs created in the window (default 7 days,
 ``--since``) on three events: ``push`` to ``main``, ``schedule`` and ``merge_group``. Each event is
-queried separately, because the runs API caps a ``created`` query at 1000 results. In a report,
-each query's runs are those kept in a dictionary keyed by ``run.get("id")``, so all runs with no id
-share one entry. If the first page's total is more than the number of entries, the text report
-prints TRUNCATED and INCOMPLETE, and the JSON lists the query under ``truncated`` and sets
-``incomplete_check_failed`` to true. Later pages' totals are not compared with the number of
-entries.
+queried separately, because the runs API caps a ``created`` query at 1000 results.
 
 FOR EACH FAILED RUN, each job whose conclusion is ``failure`` that is not a roll-up
 (``report_ci_red._ROLLUP_JOBS``; ``CI gate`` mirrors only the jobs it needs, and names no test) and
@@ -119,7 +114,7 @@ KNOWN LIMITS. At least these can still misread:
     setting INCOMPLETE.
 
 THE RATE is the red-run rate (JSON ``red_run_rate``), ``failed / (succeeded + failed)``, over the
-window's completed runs on all three events, real regressions included. It is NOT a flake rate, and
+succeeded and failed runs it counted on all three events, real regressions included. It is NOT a flake rate, and
 not #4773's merge-queue flake rate; the rows are leads, not a measurement. The per-event totals the
 header prints include cancelled and other runs. The ``untouched`` and ``fails`` columns count RUNS,
 each test at most once per run. A cancelled run is counted and printed but not in the
@@ -804,7 +799,7 @@ class Census:
             "incomplete_check_failed": self.incomplete_check_failed,
             "quar_rule": QUAR_RULE,
             "count_rule": COUNT_RULE,
-            "truncated": {k: {"returned": a, "total": b} for k, (a, b) in self.truncated.items()},
+            "truncated": {k: {"kept": a, "total": b} for k, (a, b) in self.truncated.items()},
             "rows": [r.as_json() for r in self.rows],
         }
 
@@ -890,7 +885,7 @@ def render(census: Census, limit: int) -> str:
             f"INCOMPLETE: {c.runs_unread} red run(s) where a check that sets INCOMPLETE failed "
             "(causes include an unread or empty log, an empty jobs list or an id that cannot be "
             f"used) and {len(census.truncated)} event "
-            f"query(ies) were truncated{empty}; the rows below may not cover the whole window, and "
+            f"query(ies) are marked TRUNCATED{empty}; the rows below may not cover the whole window, and "
             "a zero below does not show a clean window"
         )
     if c.logs_unread:
@@ -918,7 +913,8 @@ def render(census: Census, limit: int) -> str:
         )
     for event, (got, total) in census.truncated.items():
         lines.append(
-            f"WARNING: TRUNCATED -- {event} returned {got} of {total} runs; narrow --since"
+            f"WARNING: TRUNCATED -- {event}: the first page's total was {total}, but {got} "
+            "entry(ies) were kept; narrow --since"
         )
     lines.append("untouched  fails  changes  quar  cand  legs  last_seen             key")
     for row in census.rows[:limit]:
