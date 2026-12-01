@@ -4,9 +4,12 @@
 client build convert a ``ValueError``, ``OSError`` or ``re.error`` into their own fail-closed
 type, as ``VaultKeyProvider.active_key`` does (BACKLOG #3471).
 
-Before, each called ``_build_client`` outside any conversion, so such an error left raw and a
-command with an arm for the provider's type and none for those would have reached the dispatch
-floor on a deploying site. Hosts and tokens here are synthetic.
+Before, each called ``_build_client`` outside any conversion, so such an error left raw. For the
+secret provider that reached its callers as a ValueError, OSError or re.error. For the Transit
+cipher, ``build_store_cipher`` already turned such an error into ``StoreCipherConfigError`` with
+its generic fixed text, so every store-opening command refused it either way; what changes there
+is that a direct caller of ``build_transit_cipher`` sees the provider's type, and the store open
+now names the Transit settings in its fixed text. Hosts and tokens here are synthetic.
 """
 
 from __future__ import annotations
@@ -128,6 +131,23 @@ def test_a_codec_error_from_the_transit_build_names_no_byte(
     with pytest.raises(KeyProviderError) as caught:
         _build_cipher()
     assert "\\xd7" not in _whole(caught.value) and "0xd7" not in _whole(caught.value)
+
+
+def test_the_store_open_names_the_transit_settings_for_a_build_that_raised(
+    transit_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through ``build_store_cipher``, as every store open builds the cipher: the refusal is the
+    seam's fixed Transit text, with no chain, and quotes nothing from the error."""
+    from messagefoundry.store import base as store_base
+    from messagefoundry.store import crypto_transit
+
+    error = ValueError(f"synthetic TLS suite refusal naming {_HOST}")
+    monkeypatch.setattr(crypto_transit, "_build_client", _raising(error))
+    with pytest.raises(KeyProviderError) as caught:
+        store_base.build_store_cipher(StoreSettings(cipher_provider="vault_transit"))
+    assert str(caught.value) == store_base._TRANSIT_BUILD_TEXTS[4], str(caught.value)
+    assert _HOST not in _whole(caught.value)
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
 
 
 def test_a_key_provider_error_from_the_transit_build_passes_through(

@@ -39,11 +39,11 @@ from messagefoundry.config.secretprovider import log_import_failure
 from messagefoundry.config.tls_policy import (
     InsecureHopRefused,
     assert_hvac_tls_suites,
+    vault_client_build_text,
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
 from messagefoundry.engine_secrets import SecretsDirectoryError, secret_setting
-from messagefoundry.redaction import codec_safe_str, safe_exc
 from messagefoundry.store.keyprovider import KeyProviderError, _split_retired
 
 if TYPE_CHECKING:
@@ -304,23 +304,12 @@ def _build_client(
 
 
 def _client_build_refusal(exc: BaseException, *, cell: str | None = None) -> str:
-    """How :meth:`VaultKeyProvider.active_key` words a client build that failed (BACKLOG #3471).
-
-    A hop refusal keeps its text only when it is the hop's marked one, as the mount's handler keeps
-    it. Any other ``ValueError`` keeps its text through ``codec_safe_str``, subclasses too: the
-    engine's own refusals (the length bound, the TLS suite assertion) are that type, the store open
-    printed every one whole before, and ``rotate-key`` prints any one whole (vault BACKLOG #3247).
-    An ``OSError`` or ``re.error`` is rendered by ``safe_exc``, redacted and bounded, as the
-    dispatch floor rendered it for the commands that had no key arm.
+    """How :meth:`VaultKeyProvider.active_key` words a client build that failed (BACKLOG #3471),
+    rendered by :func:`~messagefoundry.config.tls_policy.vault_client_build_text`.
 
     ``cell`` names the setting that selected the hop, the key provider's when ``None``. The Transit
     cipher's startup build passes its own (BACKLOG #4881)."""
-    if isinstance(exc, InsecureHopRefused):
-        text = vault_hop_refusal_text(exc, _VAULT_TRANSIT_CONNECTOR)
-    elif isinstance(exc, ValueError):
-        text = codec_safe_str(exc)
-    else:
-        text = safe_exc(exc)
+    text = vault_client_build_text(exc, _VAULT_TRANSIT_CONNECTOR)
     if cell is None:
         cell = f"[store].key_provider={_EXTRA!r}"
     return f"{cell}: the Vault client could not be built: {text}"

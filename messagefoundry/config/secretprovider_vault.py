@@ -39,11 +39,11 @@ from messagefoundry.config.secretprovider import SecretProviderError, log_import
 from messagefoundry.config.tls_policy import (
     InsecureHopRefused,
     assert_hvac_tls_suites,
+    vault_client_build_text,
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
 from messagefoundry.engine_secrets import SecretsDirectoryError, secret_setting
-from messagefoundry.redaction import codec_safe_str, safe_exc
 
 if TYPE_CHECKING:
     from messagefoundry.config.settings import SecretsSettings
@@ -242,16 +242,9 @@ def _build_client(
 
 def _client_build_refusal(exc: BaseException) -> str:
     """How :meth:`VaultSecretProvider.resolve` words a client build that failed (BACKLOG #4881),
-    rendered as the store twin's ``_client_build_refusal`` renders it: a hop refusal keeps its text
-    only when it is the hop's marked one, any other ``ValueError`` keeps its text through
-    ``codec_safe_str``, and an ``OSError`` or ``re.error`` is rendered by ``safe_exc``, redacted
-    and bounded."""
-    if isinstance(exc, InsecureHopRefused):
-        text = vault_hop_refusal_text(exc, _VAULT_KV_CONNECTOR)
-    elif isinstance(exc, ValueError):
-        text = codec_safe_str(exc)
-    else:
-        text = safe_exc(exc)
+    rendered by :func:`~messagefoundry.config.tls_policy.vault_client_build_text`, as the store
+    twin's is."""
+    text = vault_client_build_text(exc, _VAULT_KV_CONNECTOR)
     return f"[secrets].provider={_EXTRA!r}: the Vault client could not be built: {text}"
 
 
@@ -312,8 +305,9 @@ class VaultSecretProvider:
         #
         # Its own try, as the store's `VaultKeyProvider.active_key` has (BACKLOG #4881). At least
         # the TLS suite assertion refuses with a bare ValueError, and an OSError or re.error can
-        # come out of the build too; each left as itself, not as this provider's fail-closed type.
-        # A SecretProviderError from the build is not caught.
+        # come out of the build too. Each used to leave as itself; each is now raised as
+        # SecretProviderError, so it still reads as a configuration refusal. A
+        # SecretProviderError from the build is not caught.
         refusal: str | None = None
         try:
             client = _build_client(

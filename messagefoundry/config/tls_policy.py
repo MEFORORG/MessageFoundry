@@ -2433,6 +2433,24 @@ def vault_hop_refusal_text(exc: InsecureHopRefused, connector: str) -> str:
     return f"{connector}: the hop was refused ({type(exc).__name__})"
 
 
+def vault_client_build_text(exc: BaseException, connector: str) -> str:
+    """How a Vault client build that raised ``exc`` is worded, for the store key provider, the
+    Transit cipher and the connector-secret provider alike (BACKLOG #3471, #4881).
+
+    A hop refusal keeps its text only when it is the hop's marked one, as
+    :func:`vault_hop_refusal_text` says. Any other ``ValueError`` keeps its text through
+    ``codec_safe_str``, subclasses too: the engine's own refusals (the length bound, the TLS suite
+    assertion) are that type, and ``rotate-key`` prints any one whole (vault BACKLOG #3247). An
+    ``OSError`` or ``re.error`` is rendered by ``safe_exc``, redacted and bounded."""
+    from messagefoundry.redaction import codec_safe_str, safe_exc
+
+    if isinstance(exc, InsecureHopRefused):
+        return vault_hop_refusal_text(exc, connector)
+    if isinstance(exc, ValueError):
+        return codec_safe_str(exc)
+    return safe_exc(exc)
+
+
 @dataclass(frozen=True, slots=True)
 class HopPosture:
     """The instance security posture an insecure-hop decision is keyed on (#200).

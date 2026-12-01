@@ -1669,8 +1669,10 @@ def build_transit_cipher(
     #
     # Its own try, as `VaultKeyProvider.active_key` has (BACKLOG #4881). At least the TLS suite
     # assertion and the outbound length bound refuse with a bare ValueError, and an OSError or
-    # re.error can come out of the build too; each left as itself, not as this module's
-    # KeyProviderError. A KeyProviderError from the build is not caught. Only this startup build
+    # re.error can come out of the build too. Each used to leave as itself; each is now raised as
+    # KeyProviderError, this module's fail-closed type. `build_store_cipher` replaces that with its
+    # fixed Transit text, as it does the key provider's, so the cell-named text reaches a direct
+    # caller only. A KeyProviderError from the build is not caught. Only this startup build
     # converts: a thread's later build keeps its own handling (`TransitCipher._thread_client`).
     refusal: str | None = None
     try:
