@@ -60,6 +60,11 @@ param(
     # so the service runs it too. Defaults to the first python on PATH. Get-EngineBuildProblem
     # says what it refuses.
     [string]$BasePython,
+    # A folder of wheels -EngineWheel installs the dependencies from, with no index (vault BACKLOG
+    # #4597 item 2), for a host with no route to pypi.org. Its *.whl files are copied into the
+    # root's administrator-only stage first, and pip reads only those, with --no-index and
+    # --require-hashes, so each must match the hash -RequirementsLock pins for it.
+    [string]$Wheelhouse,
     # The config directory the service loads. Required: it used to default to the checkout's
     # samples\config, a demo graph in a folder its developers can write (vault BACKLOG #2626).
     [string]$Config,
@@ -3183,7 +3188,9 @@ function Build-EngineInstall {
            where only administrators can write too, not in the operator's own temp folder.
         5. Make the venv, and refuse unless its pyvenv.cfg names $BasePython's folder as home.
         6. Install the lock with --require-hashes and --only-binary :all:, so no source
-           distribution is built, then the wheel with --no-deps, then run pip check. pip reads no
+           distribution is built, then the wheel with --no-deps, then run pip check. With
+           -Wheelhouse, its *.whl files are copied into the stage after step 3, and both installs
+           add --no-index --find-links <that copy>, so pip reads no index. pip reads no
            configuration file or PIP_ variable meanwhile: PIP_CONFIG_FILE is the null device, as
            ensurepip sets it, and the operator's PIP_ variables, TEMP and TMP are put back after.
         7. Make Administrators the owner of everything in the root.
@@ -3198,7 +3205,9 @@ function Build-EngineInstall {
         [Parameter(Mandatory)][string]$WheelSha256,
         [Parameter(Mandatory)][string]$RequirementsLock,
         [Parameter(Mandatory)][string]$LockSha256,
-        [Parameter(Mandatory)][string]$BasePython
+        [Parameter(Mandatory)][string]$BasePython,
+        # The operator's wheelhouse, or "" to use the index (vault BACKLOG #4597 item 2).
+        [string]$Wheelhouse = ""
     )
     if (Test-Path -LiteralPath $InstallRoot) {
         throw "'$InstallRoot' already exists, so it is not built over. Nothing was installed."
@@ -3232,6 +3241,17 @@ function Build-EngineInstall {
             $problem = Get-FilePinProblem -Path $copy[0] -Expected $copy[1]
             if ($problem) { throw "Refusing the $($copy[2]): $problem. Nothing was installed." }
         }
+        # Copied first, like the wheel and the lock, so pip reads files only an administrator can
+        # change; the lock's hashes, under --require-hashes, are the check on each.
+        $indexOptions = @()
+        if ($Wheelhouse) {
+            $stagedDeps = Join-Path $stage "deps"
+            New-Item -ItemType Directory -Path $stagedDeps | Out-Null
+            $wheels = @(Get-ChildItem -LiteralPath $Wheelhouse -Filter '*.whl' -File -Force -ErrorAction Stop)
+            if ($wheels.Count -eq 0) { throw "-Wheelhouse '$Wheelhouse' holds no .whl file. Nothing was installed." }
+            foreach ($one in $wheels) { Copy-Item -LiteralPath $one.FullName -Destination $stagedDeps }
+            $indexOptions = @("--no-index", "--find-links", $stagedDeps)
+        }
         New-Item -ItemType Directory -Path $buildTemp | Out-Null
         # Saved together and before any is changed, so the finally below puts back exactly these.
         # TMPDIR too: Python's tempfile reads it before TEMP and TMP, so it is cleared.
@@ -3255,7 +3275,7 @@ function Build-EngineInstall {
         }
         $venvPython = Join-Path $InstallRoot "Scripts\python.exe"
         $pipOptions = @("--isolated", "--no-input", "--disable-pip-version-check", "--no-cache-dir")
-        $pip = @("-I", "-m", "pip", "install") + $pipOptions
+        $pip = @("-I", "-m", "pip", "install") + $pipOptions + $indexOptions
         Invoke-EngineBuildStep -What "installing the dependencies requirements.lock pins" `
             -Exe $venvPython -Arguments ($pip + @("--require-hashes", "--only-binary", ":all:", "-r", $stagedLock))
         Invoke-EngineBuildStep -What "installing the engine wheel" -Exe $venvPython `
@@ -3526,9 +3546,15 @@ if ($BuildsInstall) {
         -WheelSha256 $EngineWheelSha256 -RequirementsLock $RequirementsLock `
         -LockSha256 $RequirementsLockSha256 -BasePython $BasePython
     if ($buildProblem) { throw "Not building the engine install '$DefaultInstallRoot': $buildProblem." }
-} elseif ($EngineWheelSha256 -or $RequirementsLock -or $RequirementsLockSha256 -or $BasePython) {
-    throw ("-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256 and -BasePython go only " +
-        "with -EngineWheel.")
+    if ($Wheelhouse) {
+        $Wheelhouse = Resolve-AbsolutePath $Wheelhouse
+        if (-not (Test-Path -LiteralPath $Wheelhouse -PathType Container)) {
+            throw "Not building the engine install '$DefaultInstallRoot': -Wheelhouse '$Wheelhouse' is not a folder."
+        }
+    }
+} elseif ($EngineWheelSha256 -or $RequirementsLock -or $RequirementsLockSha256 -or $BasePython -or $Wheelhouse) {
+    throw ("-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256, -BasePython and " +
+        "-Wheelhouse go only with -EngineWheel.")
 }
 # With -PythonExe alone there is no launcher to name, and nothing below reads one.
 if ($UsesDefaultInstall) { $AppExe = Join-Path $DefaultInstallRoot "Scripts\messagefoundry.exe" }
@@ -3892,7 +3918,8 @@ if ($BuildsInstall) {
     # AFTER the normalization, as the call below says.
     $NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir
     Build-EngineInstall -InstallRoot $DefaultInstallRoot -Wheel $EngineWheel -WheelSha256 $EngineWheelSha256 `
-        -RequirementsLock $RequirementsLock -LockSha256 $RequirementsLockSha256 -BasePython $BasePython
+        -RequirementsLock $RequirementsLock -LockSha256 $RequirementsLockSha256 -BasePython $BasePython `
+        -Wheelhouse $Wheelhouse
     foreach ($built in @($PythonExe, $AppExe)) {
         if (-not (Test-Path -LiteralPath $built -PathType Leaf)) {
             throw "The build of '$DefaultInstallRoot' left no '$built'."

@@ -749,8 +749,8 @@ def test_building_the_install_root_is_opt_in_and_never_editable() -> None:
     assert "$BuildsInstall = [bool]$EngineWheel" in text
     assert 'throw ("-EngineWheel builds the default install root' in text
     assert (
-        'throw ("-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256 and -BasePython '
-        'go only " +'
+        'throw ("-EngineWheelSha256, -RequirementsLock, -RequirementsLockSha256, -BasePython and " +\n'
+        '        "-Wheelhouse go only with -EngineWheel.")'
     ) in text
     preflight = text.index(
         "$buildProblem = Get-EngineBuildProblem -InstallRoot $DefaultInstallRoot"

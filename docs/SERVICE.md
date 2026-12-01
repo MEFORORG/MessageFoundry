@@ -80,6 +80,14 @@ reading no configuration file or `PIP_` variable. So pip needs `pypi.org` for th
 it reads no mirror or proxy a `pip.ini` names. `Build-EngineInstall` in the script is the source
 of record for the steps and their order.
 
+**On a host with no route to `pypi.org`, pass `-Wheelhouse <folder>`** (vault BACKLOG #4597
+item 2): a folder holding a wheel for every package the lock names, for this Windows and Python.
+One way to fill it is on another machine with the same Windows and Python version:
+`python -m pip download --only-binary :all: --require-hashes -r requirements.lock -d <folder>`.
+The installer copies its `*.whl` files into the root's administrator-only stage and installs from
+that copy alone, with `--no-index`, so each wheel must match the hash the lock pins for it; a
+wheel the lock does not name is not installed. It refuses a folder holding no wheel.
+
 It refuses to build into a root that already exists, so it never upgrades in place; see
 [Update to a new build](#update-to-a-new-build-restart-vs-reinstall). An unfinished build deletes
 the root. NSSM is fetched and checked before the build, so a refused `-NssmPath` or `-NssmDir`, or
@@ -493,8 +501,22 @@ the copied pair, as step 5 says.
 
 The service runs `<install>\Scripts\python.exe -I -X disable-remote-debug -m messagefoundry
 serve ...`. The default install is a **non-editable** wheel, as
-[INSTALL-GUIDE.md](INSTALL-GUIDE.md) says, so a restart runs the same build. To update, install the
-new wheel into the install root, then **restart** (elevated):
+[INSTALL-GUIDE.md](INSTALL-GUIDE.md) says, so a restart runs the same build.
+
+**The update that keeps every control of the build is a rebuild** (vault BACKLOG #4597 item 3):
+stop the service, delete the install root, and re-run the installer with `-EngineWheel` and the new
+release's wheel, lock and hashes, as
+[Install the engine where only administrators can write](#install-the-engine-where-only-administrators-can-write)
+shows. The build refuses a root that exists, so the delete comes first.
+
+The manual update below is quicker, and **skips at least these of the build's controls**: no
+SHA-256 pin is checked on the wheel or the lock; pip reads your `pip.ini`, `PIP_` variables and
+your own temp folder, and may read an index or a mirror they name; the dependencies are not
+installed with `--require-hashes` or `--only-binary :all:` unless you pass them; nothing copies
+the inputs into an administrator-only folder before pip reads them; `pip check` does not run; and
+the owner is not reset unless you reset it as below. The installer reads the root again at the
+next install, not at the update. To update that way, install the new wheel into the install root,
+then **restart** (elevated):
 
 ```powershell
 & "$env:ProgramFiles\MessageFoundry\engine\Scripts\python.exe" -m pip install --no-deps `

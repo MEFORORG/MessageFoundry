@@ -4723,6 +4723,78 @@ def test_the_at_or_inside_test_reads_other_spellings_of_the_install_root(
     assert got["volume"]["new"] == "null", got
 
 
+def _build_with_wheelhouse(tmp_path: Path, wheels: list[str], use: bool) -> dict[str, Any]:
+    """Run Build-EngineInstall with every step it calls stubbed but the copies, and return the pip
+    arguments it passed and what the folder named after --find-links held at that moment."""
+    assert _SCRIPT is not None
+    work = tmp_path / f"wh-{uuid.uuid4().hex[:8]}"
+    house = work / "house"
+    house.mkdir(parents=True)
+    for name in wheels:
+        (house / name).write_bytes(b"w")
+    (house / "notes.txt").write_text("not a wheel", encoding="utf-8")
+    wheel = work / "messagefoundry-0.0.0-py3-none-any.whl"
+    wheel.write_bytes(b"e")
+    lock = work / "requirements.lock"
+    lock.write_text("x==1 --hash=sha256:00\n", encoding="utf-8")
+    root = work / "root"
+    house_arg = _psq(str(house)) if use else "''"
+    body = rf"""
+  $root = {_psq(str(root))}
+  $calls = New-Object System.Collections.Generic.List[object]
+  function New-AdminOnlyFolder {{ param($Path) New-Item -ItemType Directory -Path $Path -Force }}
+  function Get-NssmHomeProblem {{ param($File) "" }}
+  function Get-FilePinProblem {{ param($Path, $Expected) "" }}
+  function Invoke-EngineBuildStep {{
+    param($What, $Exe, $Arguments)
+    $seen = @()
+    if ($Arguments -contains 'venv') {{ Set-Content -LiteralPath (Join-Path $root 'pyvenv.cfg') -Value 'home = C:\fake' }}
+    $i = [array]::IndexOf($Arguments, '--find-links')
+    if ($i -ge 0) {{ $seen = @(Get-ChildItem -LiteralPath $Arguments[$i + 1] -Name) }}
+    $calls.Add([pscustomobject]@{{ what = $What; args = @($Arguments); seen = $seen }})
+  }}
+  $refusal = ''
+  try {{
+    Build-EngineInstall -InstallRoot $root -Wheel {_psq(str(wheel))} -WheelSha256 ('a' * 64) `
+      -RequirementsLock {_psq(str(lock))} -LockSha256 ('b' * 64) -BasePython 'C:\fake\python.exe' `
+      -Wheelhouse {house_arg} 6>$null
+  }} catch {{ $refusal = $_.Exception.Message }}
+  $rootLeft = Test-Path -LiteralPath $root
+  [pscustomobject]@{{ calls = [object[]]$calls.ToArray(); refusal = $refusal; rootLeft = $rootLeft }} |
+    ConvertTo-Json -Depth 5 -Compress
+"""
+    got: dict[str, Any] = json.loads(
+        _ok(_extract(_SCRIPT, ["Build-EngineInstall"], body), tmp_path).strip().splitlines()[-1]
+    )
+    return got
+
+
+@_windows_only
+def test_a_wheelhouse_build_installs_from_its_copies_with_no_index(tmp_path: Path) -> None:
+    """vault BACKLOG #4597 item 2. With -Wheelhouse both pip installs add --no-index and
+    --find-links naming the copy in the root's stage, which holds the folder's wheels and nothing
+    else. The control is the same build without it, which names no such option; a wheelhouse
+    with no wheel refuses and leaves no root."""
+    got = _build_with_wheelhouse(tmp_path, ["a-1-py3-none-any.whl", "b-2-py3-none-any.whl"], True)
+    assert got["refusal"] == "", got
+    installs = [c for c in got["calls"] if "install" in c["args"]]
+    assert len(installs) == 2, got
+    for call in installs:
+        args = call["args"]
+        assert "--no-index" in args, call
+        assert args[args.index("--find-links") + 1].endswith("wheelhouse\\deps"), call
+        assert sorted(call["seen"]) == ["a-1-py3-none-any.whl", "b-2-py3-none-any.whl"], call
+    plain = _build_with_wheelhouse(tmp_path, [], False)
+    assert plain["refusal"] == "", plain
+    plain_installs = [c for c in plain["calls"] if "install" in c["args"]]
+    assert len(plain_installs) == 2, plain
+    assert all("--no-index" not in c["args"] for c in plain_installs), (
+        f"CONTROL FAILED: a build without -Wheelhouse read no index: {plain}"
+    )
+    empty = _build_with_wheelhouse(tmp_path, [], True)
+    assert "holds no .whl file" in empty["refusal"] and empty["rootLeft"] is False, empty
+
+
 def test_nssm_dir_and_data_dir_are_checked_against_the_install_root_before_anything_acts() -> None:
     """vault BACKLOG #4594 steps 2 and 3. The -NssmDir guard goes through Test-PathAtOrInside and
     refuses an uncompared pair; -DataDir is refused at, inside or around the install root, both
