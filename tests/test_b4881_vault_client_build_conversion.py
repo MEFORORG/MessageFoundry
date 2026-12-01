@@ -327,6 +327,50 @@ def test_a_log_call_that_fails_carries_no_library_error_as_context(
     assert "s3cret" not in _whole(caught.value)
 
 
+@pytest.mark.parametrize("site", ["transit", "secrets", "key-provider"])
+def test_the_refusals_traceback_frames_hold_no_reference_to_the_build_error(
+    site: str, transit_env: None, secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding 3 of the follow-up round: each site kept the caught build error in a frame
+    local, and the refusal's traceback holds that frame, so a renderer that prints locals would
+    print the library's text. No engine frame on the traceback may hold the error now."""
+    from messagefoundry.config import secretprovider_vault
+    from messagefoundry.store import crypto_transit, keyprovider_vault
+
+    error = ValueError(_LIBRARY_TEXT)
+    run: Callable[[], object]
+    expected: type[Exception]
+    if site == "transit":
+        monkeypatch.setattr(crypto_transit, "_build_client", _raising(error))
+        run, expected = _build_cipher, KeyProviderError
+    elif site == "secrets":
+        monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
+        run, expected = _resolve, SecretProviderError
+    else:
+        monkeypatch.setenv("MEFOR_STORE_VAULT_TRANSIT_KEY", "synthetic-kek")
+        monkeypatch.setenv("MEFOR_STORE_VAULT_WRAPPED_DEK", "vault:v1:synthetic")
+        monkeypatch.setattr(keyprovider_vault, "_build_client", _raising(error))
+
+        def run() -> object:
+            return keyprovider_vault.VaultKeyProvider(StoreSettings()).active_key()
+
+        expected = KeyProviderError
+    with pytest.raises(expected) as caught:
+        run()
+    # The first entry is this test's own frame, which holds `error` itself; every later one is
+    # the code that raised the refusal.
+    tb = caught.value.__traceback__
+    assert tb is not None and tb.tb_next is not None
+    tb = tb.tb_next
+    frames = 0
+    while tb is not None:
+        frames += 1
+        held = list(tb.tb_frame.f_locals.values())
+        assert not any(value is error for value in held), tb.tb_frame.f_code.co_name
+        tb = tb.tb_next
+    assert frames > 0
+
+
 def test_an_engine_raised_value_error_keeps_its_text_through_the_secret_provider(
     secrets_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

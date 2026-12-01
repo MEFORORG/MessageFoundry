@@ -323,7 +323,11 @@ class VaultSecretProvider:
         if failure is not None:
             # Worded and raised outside the handler, so neither a codec error's bytes nor a
             # library's text rides along as context, even if the wording's log fails.
-            raise SecretProviderError(_client_build_refusal(failure))
+            # The local is dropped before the raise, so this frame, which the refusal's traceback
+            # holds, keeps no reference to the build error or a library's text in it.
+            refusal = _client_build_refusal(failure)
+            del failure
+            raise SecretProviderError(refusal)
         try:
             # read_secret_version returns {'data': {'data': {<field>: <value>, ...}, 'metadata': {...}}}.
             response: Any = client.secrets.kv.v2.read_secret_version(path=path, mount_point=mount)

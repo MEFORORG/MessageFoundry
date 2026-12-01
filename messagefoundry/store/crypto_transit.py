@@ -1685,8 +1685,11 @@ def build_transit_cipher(
     if failure is not None:
         # Worded and raised outside the handler, so neither a codec error's bytes nor a library's
         # text rides along as context, even if the wording's log fails.
-        cell = f"[store].cipher_provider={PROVIDER_NAME!r}"
-        raise KeyProviderError(_client_build_refusal(failure, cell=cell))
+        # The local is dropped before the raise, so this frame, which the refusal's traceback
+        # holds, keeps no reference to the build error or a library's text in it.
+        refusal = _client_build_refusal(failure, cell=f"[store].cipher_provider={PROVIDER_NAME!r}")
+        del failure
+        raise KeyProviderError(refusal)
     try:
         # Startup connectivity + key-existence + key-TYPE check: read the key metadata (no crypto, no
         # secrets). This turns a mis-provisioned Vault into a refuse-to-start rather than a first-write

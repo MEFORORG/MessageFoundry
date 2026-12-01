@@ -648,7 +648,11 @@ class VaultKeyProvider:
         if failure is not None:
             # Worded and raised outside the handler (BACKLOG #4881), so neither a codec error's
             # bytes nor a library's text rides along as context, even if the wording's log fails.
-            raise KeyProviderError(_client_build_refusal(failure))
+            # The local is dropped before the raise, so this frame, which the refusal's traceback
+            # holds, keeps no reference to the build error or a library's text in it.
+            refusal = _client_build_refusal(failure)
+            del failure
+            raise KeyProviderError(refusal)
         try:
             # BACKLOG #1166. Check the KEK's TYPE before unwrapping under it. Unlike the Transit
             # cipher, this path paid for NO metadata round trip -- measured zero read_key calls at
