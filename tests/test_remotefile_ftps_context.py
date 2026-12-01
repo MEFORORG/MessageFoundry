@@ -170,25 +170,89 @@ def test_the_ftps_connector_build_fails_on_a_refused_tls_ciphers(direction: str)
     assert "FTPS_HOP" in str(info.value)
 
 
-def test_a_build_refused_for_its_cipher_string_logs_no_loosening(
-    caplog: pytest.LogCaptureFixture,
+def test_unset_tls_ciphers_still_narrows_to_the_approved_default() -> None:
+    reference = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    narrow_to_approved_suites(reference)
+    assert _suites(_ftps_ssl_context({"host": "ftps.example.invalid"})) == _suites(reference)
+
+
+# --- the order: assert last, every loosening WARNING after every refusal -------------------------
+
+
+def test_the_cipher_assertion_runs_after_the_cert_chain_load_and_the_verify_flags(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The cipher string is checked before the hostname-off WARNING is logged, so a build it
-    refuses records no loosening that never took effect."""
-    settings = {"host": "ftps.example.invalid", "tls_check_hostname": False}
+    """``tls_policy.apply_connection_tls_ciphers`` states the seams' contract: narrow first, assert
+    last, on the context the hop will use. Patched in remotefile's namespace, where the names are
+    bound at import."""
+    calls: list[str] = []
+
+    def _record(attr: str, *, call_real: bool) -> None:
+        real = getattr(remotefile, attr)
+
+        def _wrapper(*args: Any, **kwargs: Any) -> Any:
+            calls.append(attr)
+            return real(*args, **kwargs) if call_real else None
+
+        monkeypatch.setattr(remotefile, attr, _wrapper)
+
+    # The chain load is recorded, not run, so the test needs no certificate on disk.
+    _record("load_connection_cert_chain", call_real=False)
+    for attr in ("harden_verify_flags", "apply_connection_tls_ciphers", "harden_cipher_suites"):
+        _record(attr, call_real=True)
+    _ftps_ssl_context(
+        {"host": "ftps.example.invalid", "tls_cert_file": "client.pem", "tls_key_file": "k.pem"}
+    )
+    assert calls == [
+        "load_connection_cert_chain",
+        "harden_verify_flags",
+        "apply_connection_tls_ciphers",
+        "harden_cipher_suites",
+    ]
+
+
+@pytest.mark.parametrize(
+    "loosening",
+    [
+        pytest.param({"tls_check_hostname": False}, id="hostname-check-off"),
+        pytest.param({"tls_verify": False}, id="verify-off"),
+        pytest.param({"tls_allow_expired": True}, id="expiry-relaxed"),
+    ],
+)
+@pytest.mark.usefixtures("_verify_off_permitted")
+def test_no_loosening_warning_is_logged_before_a_cipher_refusal(
+    caplog: pytest.LogCaptureFixture, loosening: dict[str, Any]
+) -> None:
+    """A build refused for its cipher string records no loosening that never took effect."""
+    settings = {"host": "ftps.example.invalid", **loosening}
     with (
         caplog.at_level(logging.WARNING),
         pytest.raises(ValueError, match="tls_ciphers rejected"),
     ):
         _ftps_ssl_context({**settings, "tls_ciphers": "AES256-SHA"}, name="OB_FTPS")
-    assert not caplog.records
+    assert not caplog.records, [r.getMessage() for r in caplog.records]
     # Control: the same settings with no cipher string do log the loosening.
     with caplog.at_level(logging.WARNING):
         _ftps_ssl_context(settings, name="OB_FTPS")
     assert caplog.records
 
 
-def test_unset_tls_ciphers_still_narrows_to_the_approved_default() -> None:
-    reference = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    narrow_to_approved_suites(reference)
-    assert _suites(_ftps_ssl_context({"host": "ftps.example.invalid"})) == _suites(reference)
+@pytest.mark.parametrize(
+    "loosening",
+    [
+        pytest.param({"tls_check_hostname": False}, id="hostname-check-off"),
+        pytest.param({"tls_verify": False}, id="verify-off"),
+    ],
+)
+@pytest.mark.usefixtures("_verify_off_permitted")
+def test_no_loosening_warning_is_logged_before_a_cert_chain_refusal(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path, loosening: dict[str, Any]
+) -> None:
+    settings = {
+        "host": "ftps.example.invalid",
+        "tls_cert_file": str(tmp_path / "missing-client.pem"),
+        **loosening,
+    }
+    with caplog.at_level(logging.WARNING), pytest.raises((ValueError, OSError)):
+        _ftps_ssl_context(settings, name="OB_FTPS")
+    assert not caplog.records, [r.getMessage() for r in caplog.records]

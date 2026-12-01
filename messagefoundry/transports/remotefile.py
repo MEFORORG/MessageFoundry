@@ -895,29 +895,9 @@ def _ftps_ssl_context(
     )
     ctx = build_verifying_client_context(anchor)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    # One label for every refusal this context raises, naming the connection (BACKLOG #6102).
-    label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
-    # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
-    # and DICOM builders do (BACKLOG #6102); then the assertion, on the next line, as they keep it.
-    # Before the loosening WARNINGs below, so a build refused for its suites has logged none.
-    apply_connection_tls_ciphers(ctx, settings, connector=label)
-    harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
     if verify:
         ctx.check_hostname = check_hostname
-        if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
-            warn_hostname_check_off(
-                connector="remote-file (FTPS) connection",
-                name=name,
-                host=str(settings.get("host", "")),
-            )
     else:
-        logger.warning(
-            "REMOTEFILE ftps TLS certificate verification is DISABLED (tls_verify=false, permitted "
-            "by %s at [security].enforcement = warn) — MITM-able; for a trusted-network dev/test "
-            "bind only.",
-            INSECURE_TLS_ESCAPE_ENV,
-        )
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     cert = settings.get("tls_cert_file")
@@ -930,13 +910,41 @@ def _ftps_ssl_context(
         )
     if verify:  # nothing to strict-validate on the CERT_NONE path (ASVS 12.1.4)
         harden_verify_flags(ctx)
+    # The label the two cipher calls below pass, naming the connection (BACKLOG #6102). Not every
+    # refusal here uses it: at least the credential and escape refusals above, the trust-anchor load
+    # and the cert-chain load word their own.
+    label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
+    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
+    # and DICOM builders do (BACKLOG #6102). Narrow first and assert last, on the context the hop
+    # will use, as tls_policy.apply_connection_tls_ciphers states: after the cert-chain load and the
+    # verify flags. Do NOT fold the two calls into one; that docstring says why.
+    apply_connection_tls_ciphers(ctx, settings, connector=label)
+    harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
+    # Every loosening WARNING comes after every refusal above, so a build that is refused (for its
+    # suites, its certificate chain or anything else) has logged no loosening that never took effect.
+    if verify:
+        if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
+            warn_hostname_check_off(
+                connector="remote-file (FTPS) connection",
+                name=name,
+                host=str(settings.get("host", "")),
+            )
         # #129 (ADR 0094): opt-in granular expiry-only relaxation — accept an expired server cert while
         # STILL validating the chain's signatures and key usage, and the hostname unless
         # tls_check_hostname=false. At least the intermediates' and the trust anchor's validity periods,
         # and a CRL's own window, go unchecked too (vault BACKLOG #5089). Verify path only; default off
-        # = byte-identical.
+        # = byte-identical. It logs its own WARNING, so it sits here with the others; it changes only
+        # the verify flags, never the suites the assertion above checked.
         if allow_expired:
             relax_verify_expiry(ctx, host=str(settings.get("host", "")))
+    else:
+        logger.warning(
+            "REMOTEFILE ftps TLS certificate verification is DISABLED (tls_verify=false, permitted "
+            "by %s at [security].enforcement = warn) — MITM-able; for a trusted-network dev/test "
+            "bind only.",
+            INSECURE_TLS_ESCAPE_ENV,
+        )
     return ctx
 
 
