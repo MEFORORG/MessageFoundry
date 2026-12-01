@@ -1286,7 +1286,8 @@ async def _validate_strictly(ic: InboundConnection, text: str) -> ValidationResu
     # than read fresh, so it can read behind time.monotonic(), and the timer is set from it;
     # time.monotonic() + timeout there could be later than the timer. That the two share a base on
     # uvloop, and libuv's sub-millisecond timer rounding, are read from the libraries' design, not
-    # measured: uvloop was not installed on the machine this was built on.
+    # measured: uvloop was not installed on the machine this was built on (where uvloop is installed:
+    # see mllp._upgrades_tls_itself).
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     run = _StrictValidateRun(deadline)
     try:
