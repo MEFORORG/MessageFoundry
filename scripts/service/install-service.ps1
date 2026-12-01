@@ -156,6 +156,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Every native call here reads $LASTEXITCODE itself, so a non-zero exit must not throw first (vault
+# BACKLOG #7215). Off by default on PowerShell 7.4 and later, but a caller's session or profile
+# that turns it on would pass it into this script's scope; Windows PowerShell 5.1 ignores it.
+$PSNativeCommandUseErrorActionPreference = $false
 
 # Pinned NSSM release, auto-downloaded if not already present (so end users need no manual setup).
 # $NssmSha256 is the hash of the ARCHIVE, so it can check a download and nothing else. The hash of the

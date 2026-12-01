@@ -156,6 +156,54 @@ def test_nssm_sha_pin_is_present_and_well_formed() -> None:
     )
 
 
+_PREFERENCE_LINES = r"""
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile($src, [ref]$null, [ref]$null)
+  $top = @($ast.EndBlock.Statements | Where-Object {
+      $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+      "$($_.Left)" -in @('$ErrorActionPreference', '$PSNativeCommandUseErrorActionPreference') })
+"""
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_a_callers_native_error_preference_does_not_reach_the_script(
+    tmp_path: Path, keep: bool
+) -> None:
+    """vault BACKLOG #7215. Every native call in the script reads $LASTEXITCODE itself. A caller
+    whose session sets $PSNativeCommandUseErrorActionPreference passes it into the script's
+    scope, where, beside $ErrorActionPreference = 'Stop', a non-zero exit would throw before
+    that read. The script's own two top-level preference lines run in a child scope of a caller
+    that set it, then a native call exits 3. Kept, the exit code is read; without the second
+    line (the control), the call throws, which shows the caller's setting does reach the
+    script. pwsh only: Windows PowerShell 5.1 has no such preference."""
+    assert _SCRIPT is not None
+    pick = "$top" if keep else "@($top | Select-Object -First 1)"
+    body = (
+        _PREFERENCE_LINES
+        + rf"""
+  $out = [ordered]@{{ count = $top.Count; names = @($top | ForEach-Object {{ "$($_.Left)" }}) }}
+  $PSNativeCommandUseErrorActionPreference = $true
+  try {{
+    & {{
+      foreach ($s in {pick}) {{ . ([scriptblock]::Create($s.Extent.Text)) }}
+      & cmd /c exit 3
+      $out['exit'] = $LASTEXITCODE
+    }}
+    $out['threw'] = $false
+  }} catch {{ $out['threw'] = $true }}
+  $out | ConvertTo-Json -Compress
+"""
+    )
+    got = json.loads(_ok(_extract(_SCRIPT, [], body), tmp_path).strip().splitlines()[-1])
+    assert got["names"] == [
+        "$ErrorActionPreference",
+        "$PSNativeCommandUseErrorActionPreference",
+    ], f"the script's top-level preference lines are not the pair, in order: {got}"
+    if keep:
+        assert got["threw"] is False and got["exit"] == 3, got
+    else:
+        assert got["threw"] is True, f"CONTROL FAILED: the caller's preference did not reach: {got}"
+
+
 def test_integrity_branch_is_fail_closed() -> None:
     """A download that fails the pin is never opened, and no matching download means a throw.
 
