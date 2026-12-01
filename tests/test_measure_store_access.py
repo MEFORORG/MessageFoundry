@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""``measure-store-access.ps1`` takes over nothing it did not make, and its probe stays on loopback.
+"""``measure-store-access.ps1`` refuses a host that already holds what it would take over, and its probe stays on loopback.
+
+What it still touches that it did not make: the installer it runs re-owns and locks this checkout's
+existing environments folder, and the script deletes its temp work folder w0-store-access-<Order>
+whoever made it. A folder created between its checks and its creates can still be adopted.
 
 NOTHING HERE RUNS THE SCRIPT: it installs a service and must run elevated, which only the hosted
 windows-service-smoke leg does. The PowerShell cases lift the functions and assignments they need

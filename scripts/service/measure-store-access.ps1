@@ -85,9 +85,14 @@
         existing: the folders beside -DataDir with -settings or -secrets after its name, and the
         config folder under the temp directory, w0-store-access-config-<Order>.
       - a -DataDir that is a volume root, which has no folder beside it for the settings file.
-    It never deletes -DataDir or those folders, so every run leaves them behind, and a second run
-    with the same -DataDir and -Order is refused until they are removed by hand. It does delete
-    and recreate its own work folder under the temp directory, w0-store-access-<Order>.
+    It never deletes -DataDir or those folders, so every run leaves them behind. A second run is
+    refused until they are removed by hand if it reuses the same -DataDir (its folder, -settings
+    or -secrets is left) OR the same -Order (its w0-store-access-config-<Order> is left), even with
+    the other changed. It does delete and recreate its work folder under the temp directory,
+    w0-store-access-<Order>, whoever made it, without checking it.
+    The preflight narrows the window but does not close it: the folders and -DataDir are created
+    without -Force just before use, which refuses one that is already there by then, but a folder
+    created between that check and the create can still be adopted.
     The cleanup at the end uninstalls a registration of -ServiceName only when this run reached its
     install. It does not prove the run's install made that registration: one registered by
     something else after the second read above, or after an install that failed before it
@@ -97,10 +102,14 @@
 
     IT RE-OWNS AND LOCKS FOLDERS OUTSIDE -DataDir, and does not undo that. It runs
     install-service.ps1 with -LockConfigDir and with -ProjectRoot set to this checkout, so the
-    installer re-owns and locks, to SYSTEM and Administrators plus read for the service account, at
-    least the config folder this script writes under the temp directory, the settings folder beside
-    -DataDir, and this checkout's environments folder. The installer also makes and locks the
-    secrets folder beside -DataDir. This script has no host check of its own, so nothing but this
+    installer re-owns, removes inheritance from, and grants SYSTEM and Administrators full control
+    and the service account read on, at least the config folder this script writes under the temp
+    directory, the settings folder beside -DataDir, and this checkout's existing environments
+    folder. That grant replaces entries only for the principals it names, so an explicit read entry
+    an earlier run left for another service account (an earlier arm's, or the smoke's
+    NT SERVICE\MessageFoundry) can remain on the environments folder, and the installer then warns
+    that it did not finish locking the config. The installer also makes and locks the secrets
+    folder beside -DataDir. This script has no host check of its own, so nothing but this
     text keeps it off a workstation.
 
 .PARAMETER Order
@@ -657,8 +666,10 @@ function Get-PreflightRefusal {
 function New-OwnDirectory([string]$Path) {
     <#
       Create a folder the installer will re-own and lock, and fail if it is already there. Without
-      -Force the create itself is the claim, so a folder that appeared after the preflight read it
-      as absent is refused here rather than adopted (BACKLOG #7216).
+      -Force, a folder that appeared after the preflight read it as absent, and is there by the time
+      New-Item checks, is refused here rather than adopted (BACKLOG #7216). It narrows the window
+      and does not close it: New-Item checks for the folder and then creates it, and the create
+      succeeds on a folder made between the two, which is then adopted.
     #>
     try {
         New-Item -ItemType Directory -Path $Path -ErrorAction Stop | Out-Null
@@ -1243,8 +1254,9 @@ try {
             "over it. Find what registered it, and run again once it is gone.")
     }
     # The installer creates -DataDir with -Force and re-owns it, so it would adopt one that appeared
-    # since the preflight. Creating it here, without -Force, makes the create the claim: one that
-    # appeared in between is refused, not adopted (BACKLOG #7216). Nothing before this writes it.
+    # since the preflight. Creating it here, without -Force, refuses one that is already there by
+    # now (BACKLOG #7216). It narrows the window and does not close it: New-OwnDirectory says why.
+    # Nothing before this writes it.
     New-OwnDirectory $DataDir
     $InstallAttempted = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
