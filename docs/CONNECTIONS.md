@@ -1004,12 +1004,18 @@ refusals come before the TLS handshake, so the socket is closed with no answer i
 
 **No `Content-Encoding` is decoded, by design** (BACKLOG #5660). The listener reads the body as
 sent and neither inflates nor refuses a `Content-Encoding` such as `gzip`, so a compressed body
-reaches the engine compressed and the inbound's `content_type` decides what follows. A `binary`
-inbound commits the compressed bytes and answers `202`; a Handler that wants the payload inflates
-it. At least `hl7v2`, `json`, `xml` and `text` refuse it at ingress with `422` and one `ERROR` row:
-the bytes are not UTF-8, and even under a single-byte `encoding` the NUL bytes in a gzip header
-are refused. A partner that compresses its POST bodies has to stop, or send to a `binary` inbound.
-`tests/test_inbound_http_content_encoding.py` pins each of these outcomes.
+reaches the engine compressed, and the inbound's `content_type` and `encoding` decide what follows,
+as for any other body. For a gzipped body, at least: under UTF-8, `hl7v2`, `json`, `xml`, `text`
+and `fhir` refuse it at ingress with `422` and one `ERROR` row, as a body that does not decode;
+`text` under a single-byte `encoding` decodes it and then refuses it `422` for the NUL bytes a gzip
+header carries; `dicom` refuses it `422`, since it carries no DICOM magic; and `binary` commits the
+compressed bytes as an accepted body. **The refusals are not a rule about compression.** A coding
+whose bytes hold no NUL, such as many short `deflate` streams, is committed as its bytes on a `text`
+inbound under a single-byte `encoding`, and routed as if it were the payload. So a partner that
+compresses its POST bodies should stop, or send to a `binary` inbound whose Handler inflates them
+with the bounded `gzip_decompress` (`parsing/compression.py`, ADR 0123), never a bare
+`gzip.decompress`, which sets no bound on what a partner-sized body inflates to.
+`tests/test_inbound_http_content_encoding.py` pins the gzip outcomes above.
 
 **Synchronous captured-downstream reply (`reply_from`, ADR 0154 increment B).** Naming `reply_from` makes
 the HTTP turn **block** until the named outbound's reply has been captured **and committed to the store**,
