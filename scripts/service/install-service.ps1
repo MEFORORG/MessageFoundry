@@ -1114,23 +1114,32 @@ function Reset-LogTreeAcl {
             if ($LASTEXITCODE -ne 0) { $linkType = "Unread:$LASTEXITCODE" }
             elseif (@($names | Where-Object { "$_".Trim() }).Count -gt 1) { $linkType = "HardLink" }
         }
-        if (-not $entry.PSIsContainer -and $linkType -eq "HardLink") {
-            & $note "'$item' has a hard link, so its entries, which every name of it shares, were not changed"
-            continue
-        }
         # One read per item, and a change only where one is due. An item whose every entry it
         # inherits from the data directory was judged there, so it is not named again here. On a
-        # protected list nothing is inherited, whatever an entry's flag says.
+        # protected list nothing is inherited, whatever an entry's flag says. Read before the
+        # hard-link test, so a list nobody can read refuses whatever its link count.
         $acl = $null
         try { $acl = Get-Acl -LiteralPath $item -ErrorAction Stop } catch { }
         $entries = @()
         if ($acl) { try { $entries = @(Get-DaclEntry -Acl $acl) } catch { $acl = $null } }
-        if (-not $acl) {
-            & $note "the access list of '$item' could not be read, so nothing showed who else it lets in" $true
+        $linked = ""
+        if ($linkType -eq "HardLink") {
+            $linked = "'$item' has a hard link, so its entries, which every name of it shares, were not changed"
         } elseif ($linkType -like "Unread:*") {
-            & $note ("the hard links of '$item' could not be read (fsutil exit $($linkType.Substring(7))), " +
+            $linked = ("the hard links of '$item' could not be read (fsutil exit $($linkType.Substring(7))), " +
                 "so its entries, which every name of it would share, were not changed. fsutil cannot " +
                 "read them on a network share")
+        }
+        if (-not $acl) {
+            & $note "the access list of '$item' could not be read, so nothing showed who else it lets in" $true
+        } elseif ($linked) {
+            # Left unchanged, but still judged: an entry nothing can judge refuses here too.
+            & $note $linked
+            $unjudged = @($entries | Where-Object { $_.Allow -and -not $_.Plain } |
+                ForEach-Object { "$($_.Name) ($($_.Type) entry)" } | Select-Object -Unique)
+            if ($unjudged) {
+                & $note "'$item' holds entries this installer cannot judge or remove: $($unjudged -join ', ')" $true
+            }
         } else {
             $own = if ($acl.AreAccessRulesProtected) { $entries } else { @($entries | Where-Object { -not $_.Inherited }) }
             $owner = $null
@@ -3261,7 +3270,7 @@ function Build-EngineInstall {
             New-Item -ItemType Directory -Path $stagedDeps | Out-Null
             # By extension, not -Filter, whose pattern also matches an 8.3 short name ending .WHL.
             $wheels = @(Get-ChildItem -LiteralPath $Wheelhouse -File -Force -ErrorAction Stop |
-                Where-Object { $_.Extension -eq '.whl' })
+                Where-Object { $_.Extension -ceq '.whl' })
             if ($wheels.Count -eq 0) { throw "-Wheelhouse '$Wheelhouse' holds no .whl file. Nothing was installed." }
             foreach ($one in $wheels) { Copy-Item -LiteralPath $one.FullName -Destination $stagedDeps }
             $indexOptions = @("--no-index", "--find-links", $stagedDeps)
@@ -3495,6 +3504,10 @@ function ConvertTo-ComparablePath {
     elseif ($spelled -match '^[\\/]{2}[?.][\\/]([A-Za-z]:([\\/].*)?)$') { $spelled = $Matches[1] }
     elseif ($spelled -match '^[\\/]{2}[?.][\\/]') { return $null }
     else { $device = $false }
+    # 'C:' alone, or 'C:x', is relative to that drive's current folder, which is no fixed folder;
+    # behind a device prefix 'C:' is the volume itself.
+    if ($device -and $spelled -match '^[A-Za-z]:$') { $spelled += '\' }
+    if ($spelled -match '^[A-Za-z]:([^\\/]|$)') { return $null }
     # Behind a device prefix a name is taken as written, so 'x.' and 'x' are two folders there,
     # and '.' and '..' are names; resolving them would merge folders Windows keeps apart.
     if ($device -and $spelled -match '[ .]([\\/]|$)') { return $null }
@@ -3550,8 +3563,9 @@ function Test-PathAtOrInside {
 function Test-SamePath {
     <# $true when $Path and $Other name one folder, as Test-PathAtOrInside compares them, $false when they do not, and $null when either has no comparable spelling. #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Other)
-    # One string is one folder, whether or not it can be compared otherwise.
-    if ($Path.TrimEnd('\') -eq $Other.TrimEnd('\')) { return $true }
+    # One string is one folder, whether or not it can be compared otherwise. Ordinal: -eq compares
+    # by culture, which reads a soft hyphen or a zero-width space as nothing.
+    if ([string]::Equals($Path.TrimEnd('\'), $Other.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { return $true }
     $one = Test-PathAtOrInside -Path $Path -Root $Other
     $two = Test-PathAtOrInside -Path $Other -Root $Path
     if ($null -eq $one -or $null -eq $two) { return $null }
@@ -3584,6 +3598,11 @@ if ($BuildsInstall) {
         $Wheelhouse = Resolve-AbsolutePath $Wheelhouse
         if (-not (Test-Path -LiteralPath $Wheelhouse -PathType Container)) {
             throw "Not building the engine install '$DefaultInstallRoot': -Wheelhouse '$Wheelhouse' is not a folder."
+        }
+        # Read here too, before anything acts; the build reads it again as it copies.
+        if (-not @(Get-ChildItem -LiteralPath $Wheelhouse -File -Force -ErrorAction Stop |
+                    Where-Object { $_.Extension -ceq '.whl' }).Count) {
+            throw "Not building the engine install '$DefaultInstallRoot': -Wheelhouse '$Wheelhouse' holds no .whl file."
         }
     }
 } elseif ($EngineWheelSha256 -or $RequirementsLock -or $RequirementsLockSha256 -or $BasePython -or $Wheelhouse) {
@@ -3656,6 +3675,16 @@ if (-not $ServiceConfig) {
 # Derived from the ALREADY-absolute $DataDir, so the default is absolute without a second pass.
 if (-not $DbPath) { $DbPath = Join-Path $DataDir "messagefoundry.db" }
 else { $DbPath = Resolve-AbsolutePath $DbPath }
+# The store's own folder too, for -DataDir's reason: the installer tells the operator to grant the
+# service account Modify there when it lies outside -DataDir (vault BACKLOG #4594).
+$storeFolder = Split-Path -Parent $DbPath
+foreach ($pair in @(@($storeFolder, $AppDirectory), @($AppDirectory, $storeFolder))) {
+    if ((Test-PathAtOrInside -Path $pair[0] -Root $pair[1]) -ne $false) {
+        throw ("-DbPath '$DbPath' is in the install root '$AppDirectory', in a folder inside it or " +
+            "in a folder around it, or could not be compared with it. The service writes its store " +
+            "folder, so pass -DbPath outside the install root.")
+    }
+}
 # --- a rerun's environment entries (BACKLOG #6310) -----------------------------------------------------
 # Before anything acts, and before anything below reads a value from the service's environment,
 # since a refusal there prints the value it read and this one prints names only. With
@@ -4506,8 +4535,10 @@ if ($ServiceAccount) {
     # A pair that cannot be compared is read, never skipped.
     $underData = (Test-PathAtOrInside -Path $storeDir -Root $DataDir) -eq $true
     # A share by its comparable spelling, so \\?\D:\ and \\localhost\D$\ are local here.
+    # One with no comparable spelling is judged as written.
     $storeSpelled = ConvertTo-ComparablePath $storeDir
-    $onShare = [bool]$storeSpelled -and $storeSpelled.StartsWith('\\')
+    if (-not $storeSpelled) { $storeSpelled = $storeDir }
+    $onShare = $storeSpelled.StartsWith('\\')
     if (($SidChoice.SidType -eq "restricted") -and -not $underData -and -not $onShare) {
         $writeDirs += $storeDir
     }

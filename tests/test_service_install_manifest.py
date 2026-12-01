@@ -4717,8 +4717,11 @@ def test_the_at_or_inside_test_reads_other_spellings_of_the_install_root(
     spaceAbove = "$pf \MessageFoundry\engine\nssm"
     deviceDot = "\\?\$pf.\MessageFoundry\engine\nssm"
   }
+  $soft = "$pf\MF-sec$([char]0xAD)rets"
   $out = [ordered]@{ shortDiffers = ($short -ne $pf)
-    sameUncompared = "$(Test-SamePath -Path $cases.volume -Other $cases.volume)" }
+    sameUncompared = "$(Test-SamePath -Path $cases.volume -Other $cases.volume)"
+    softHyphen = "$(Test-SamePath -Path "$pf\MF-secrets" -Other $soft)"
+    bareDevice = "$(Test-PathAtOrInside -Path "$pf\x" -Root "\\?\$($drive):")" }
   foreach ($k in $cases.Keys) {
     $p = $cases[$k]
     $new = Test-PathAtOrInside -Path $p -Root $root
@@ -4743,6 +4746,10 @@ def test_the_at_or_inside_test_reads_other_spellings_of_the_install_root(
     for k in ("volume", "spaceAbove", "deviceDot"):
         assert got[k]["new"] == "null", f"{k}: {got}"
     assert got["sameUncompared"] == "True", f"one string is one folder: {got}"
+    # By ordinal, not by culture, which reads a soft hyphen as nothing.
+    assert got["softHyphen"] == "False", f"two folders read as one: {got}"
+    # \\?\C: is the volume, not C:'s current folder.
+    assert got["bareDevice"] == "True", f"a bare device drive was read drive-relative: {got}"
 
 
 def _build_with_wheelhouse(tmp_path: Path, wheels: list[str], use: bool) -> dict[str, Any]:
@@ -4830,6 +4837,14 @@ def test_nssm_dir_and_data_dir_are_checked_against_the_install_root_before_anyth
     assert text.index("$AppDirectory = Get-EngineInstallRoot -PythonExe $PythonExe") < pairs
     made = text.index("New-Item -ItemType Directory -Force -Path $DataDir")
     assert nssm < made and data < made
+    # The store's folder gets the same check, once -DbPath is absolute.
+    store = text.index(
+        "foreach ($pair in @(@($storeFolder, $AppDirectory), @($AppDirectory, $storeFolder)))"
+    )
+    assert text.index("else { $DbPath = Resolve-AbsolutePath $DbPath }") < store < made
+    # -Wheelhouse is read for a wheel before anything acts too (vault BACKLOG #4597).
+    wheel_check = text.index("-Wheelhouse '$Wheelhouse' holds no .whl file.\"")
+    assert wheel_check < text.index("$NssmPath = Resolve-Nssm")
     # No at-or-inside test is written out as text any more.
     assert ".TrimEnd('\\') + '\\').StartsWith(" not in text
 

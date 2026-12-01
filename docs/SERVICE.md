@@ -126,8 +126,9 @@ imports the engine from a checkout. **A service can no longer run from a checkou
 engine from one, run `python -P -X disable-remote-debug -m messagefoundry serve` from a prompt.
 
 **It refuses a `-DataDir` that is the install root, a folder inside it or a folder around it**
-(vault BACKLOG #4594), since the service account gets Modify on the data directory, and it
-refuses an `-NssmDir` inside a root `-EngineWheel` builds. Both compare paths, not text: an 8.3
+(vault BACKLOG #4594), since the service account gets Modify on the data directory, and the same
+for the folder `-DbPath` names, which the service writes. It refuses an `-NssmDir` inside a root
+`-EngineWheel` builds. Both compare paths, not text: an 8.3
 short name, a `\\?\` or `\\.\` prefix, a trailing dot and `\\localhost\C$` are read as the folder
 they name, and a pair it cannot compare, such as a volume GUID path, is refused. A substituted or
 mapped drive, and a junction, are at least what it still reads as a folder of its own.
@@ -570,22 +571,33 @@ Set-ItemProperty -LiteralPath $key -Name AppEnvironmentExtra -Type MultiString -
 ```
 
 A string the refusal counts without showing may be part of a value, a secret included, so find it
-without printing any string. List each one's position and length, test a position against a name
-you expect, which prints only `True` or `False`, and drop the string by its position. For example,
-elevated, for NSSM's `AppEnvironment` (use `AppEnvironmentExtra` the same way, and for the SCM's
-list the service's own key, `HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry`, with
-`Environment`):
+without printing any string. First, elevated, list each string's position and length only, and
+test a position against a name you expect, which prints only `True` or `False`. For example, for
+NSSM's `AppEnvironment` (use `AppEnvironmentExtra` the same way, and for the SCM's list the
+service's own key, `HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry`, with `Environment`):
 
 ```powershell
 $key = "HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry\Parameters"
 $list = @((Get-Item -LiteralPath $key).GetValue('AppEnvironment'))
 for ($i = 0; $i -lt $list.Count; $i++) { "{0}: {1} characters" -f $i, $list[$i].Length }
 $list[2].StartsWith('PATH=', [StringComparison]::OrdinalIgnoreCase)   # True or False only
-$kept = @(for ($i = 0; $i -lt $list.Count; $i++) { if ($i -ne 2) { $list[$i] } })
-Set-ItemProperty -LiteralPath $key -Name AppEnvironment -Type MultiString -Value $kept
 ```
 
-When nothing is left, remove the value with `Remove-ItemProperty` instead.
+Then drop the string at the position you chose. Put this host's name for `<HOST>`, and the count,
+position and length the listing printed for `<COUNT>`, `<AT>` and `<LENGTH>`: the block changes
+nothing unless all four still hold, so it cannot drop another string, on this host or another.
+When nothing would be left, remove the value with `Remove-ItemProperty` instead.
+
+```powershell
+if ([Environment]::MachineName -ne '<HOST>') { Write-Host "STOP     this must run on <HOST>, but this is $([Environment]::MachineName); nothing ran" } else {
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry\Parameters"
+    $list = @((Get-Item -LiteralPath $key).GetValue('AppEnvironment'))
+    if ($list.Count -ne <COUNT> -or $list[<AT>].Length -ne <LENGTH>) { Write-Host "STOP     the list changed since you read it; nothing ran" } else {
+        $kept = @(for ($i = 0; $i -lt $list.Count; $i++) { if ($i -ne <AT>) { $list[$i] } })
+        Set-ItemProperty -LiteralPath $key -Name AppEnvironment -Type MultiString -Value $kept
+    }
+}
+```
 
 Do not clear the whole of `AppEnvironmentExtra` with `nssm reset`: the rerun reads the secrets
 directory the service names from it. Without that entry it falls back to `-SecretsDir` or the
@@ -1490,10 +1502,16 @@ access list; and a file whose link count `fsutil hardlink list` cannot read, whi
 directory on a network share is every log file, since fsutil cannot read one there (measured over
 `\\localhost\D$`). A plain grant it could not remove is a warning: remove it by hand.
 
-**It refuses, disabling the service, when the data directory, or an item in `logs` with entries
-of its own, has an access list it cannot read, or keeps an object, conditional (callback) or
-compound allow entry, or a folder in `logs` cannot be listed**, whoever that entry names, the service account and the two administrator
-ones included (vault BACKLOG #8387 item 1, as the secrets and custody directories already refuse).
+**It refuses, disabling the service, when the data directory, or a file or folder in `logs` it
+reads with entries of its own, has an access list it cannot read, or keeps an object, conditional
+(callback) or compound allow entry, or a folder in `logs` cannot be listed**. A hard-linked file,
+and one whose link count it cannot read, is still read and refused on those grounds, though left
+unchanged. At least these are not judged: a link or reparse point it leaves alone, as above; and
+the whole `logs` folder when `icacls` could not change the data directory's own list, which is a
+warning. So a clean install does not show that no log file carries such an entry; check the
+items it names. The refusal covers such an entry whoever it names, the service account and the
+two administrator ones included (vault BACKLOG #8387 item 1, as the secrets and custody
+directories already refuse).
 `icacls` and `Get-Acl`'s `.Access` do not list an object entry, and nothing in the script can tell
 who a conditional one lets in. The refusal names each entry. Remove it by hand with
 `Get-Acl` / `Set-Acl` or the folder's Security tab, then re-run; or point `-DataDir` at a folder
