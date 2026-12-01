@@ -645,6 +645,11 @@ def _ninth_sweep_problems(config_text: str, connections_text: str) -> list[str]:
             "CONNECTIONS.md intake_auth_health does not say `allow` exempts nothing under "
             "mtls_subject, where the certificate is checked at accept"
         )
+    if "is refused when the configuration loads and when the connection is built" not in health:
+        problems.append(
+            "CONNECTIONS.md intake_auth_health does not say `allow` is refused under mtls_subject "
+            "(BACKLOG #6979)"
+        )
     return problems
 
 
