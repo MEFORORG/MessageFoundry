@@ -44,7 +44,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cache, partial, wraps
 from types import MappingProxyType
-from typing import Any, Concatenate, Final, Literal, NamedTuple, NoReturn, TypeVar
+from typing import Any, Concatenate, Final, Literal, NamedTuple, NoReturn, TypeVar, overload
 from uuid import uuid4
 
 from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS, write_audit_soft
@@ -286,14 +286,27 @@ def _is_held_write_error(exc: BaseException) -> bool:
     raised once the write's own steps have run, rather than sorted as a store refusal (BACKLOG
     #2221, #3018 step 4): a defect (:data:`~messagefoundry.audit_write.AUDIT_WRITE_DEFECTS`), or
     any error :func:`~messagefoundry.store.base.audit_write_errors` does not name, such as a
-    ``TypeError`` or a ``RowSealError``. This is the one statement of the rule."""
+    ``TypeError`` or a ``RowSealError``. This is the one statement of the rule.
+
+    Unlike :func:`_is_revoke_defect`, it does not consult
+    :func:`~messagefoundry.store.base.is_store_shape_error`, on purpose (BACKLOG #8221 item 22).
+    That check takes all of SQLSTATE class 42, a denied INSERT on ``audit_log`` included, and a held
+    error raises out of the reconciler's revocation, which would end the pass at its first account.
+    Sorted as a refusal, a refused row pages ``audit_write_failed``, and where the retry without
+    the row lands, the pass goes on to its next account.
+    ``tests/test_held_write_classifier_8221.py`` pins this."""
     return isinstance(exc, AUDIT_WRITE_DEFECTS) or not isinstance(exc, audit_write_errors())
 
 
+@overload
+def _hold(held: Exception | None, more: Exception) -> Exception: ...
+@overload
+def _hold(held: Exception | None, more: Exception | None) -> Exception | None: ...
 def _hold(held: Exception | None, more: Exception | None) -> Exception | None:
     """The error to raise once a write's own steps have run: the first one held, or ``more`` when
     none was. A second error is named in the first's notes rather than dropped; each is logged
-    with its traceback where it is raised."""
+    with its traceback where it is raised. Given a ``more``, it never returns ``None`` (BACKLOG
+    #8221 item 10)."""
     if held is None:
         return more
     if more is not None and more is not held:
@@ -12448,7 +12461,12 @@ class AuthService:
         ``on_refused``, which reports its action for a page, and returned. A row that lands on its
         own is logged at WARNING. A held error, the first or one from the row written on its own,
         is returned for the caller to raise once its own steps have run: the revoke, the user's
-        notice and the pages. Every ``Exception`` is caught at those two points, so an error
+        notice and the pages. On the reconciler, raising it still ends the pass: the accounts
+        after this one go unapplied, and the pass returns no plan, so its alerts and its
+        ``audit_refused`` notes are lost too, as :meth:`_audit_reconciler_row` says (BACKLOG
+        #8221 item 4; #4739 item 20 holds the case of a Transit error raised this way).
+
+        Every ``Exception`` is caught at those two points, so an error
         :func:`~messagefoundry.store.base.audit_write_errors` does not name still gets the retry
         without the row; :func:`_is_held_write_error` decides only how it is logged and paged.
 
@@ -12830,7 +12848,8 @@ class AuthService:
             # so it carries its own row: a crash or a refused revoke after it cannot leave the new
             # roles unrecorded. The login sync's action, marked with this path. A defect in that
             # write comes back as `pending`, raised only once the change is reported, the sessions
-            # have ended and the user is told.
+            # have ended and the user is told. Raising it still ends the pass, with what that
+            # loses, as `_write_with_row` says (BACKLOG #8221 item 4).
             try:
                 roles = await self._write_reconciled_roles(
                     revocation, revocation.role_ids, user.role_ids
@@ -12926,7 +12945,7 @@ class AuthService:
                     email=user.notify_email,
                     detail={"reason": revocation.reason, "source": "directory", **notice_evidence},
                 )
-            raise _hold(pending, revoke_error) or revoke_error
+            raise _hold(pending, revoke_error)
         revoked, written, retried = ended.result, ended.written, ended.retried
         pending = _hold(pending, ended.held)
         quiet = (
