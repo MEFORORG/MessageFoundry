@@ -1793,7 +1793,15 @@ class _FakeSSHClient:
     def get_transport(self) -> Any:
         # A host-key rejection arrives on a negotiated transport; why that matters to the connector
         # is stated in remotefile._sftp_slow_peer's docstring (BACKLOG #1999).
-        return SimpleNamespace(initial_kex_done=True, is_active=lambda: True)
+        # The server key is an approved one, for the host-key floor's backstop in _dial (BACKLOG
+        # #4648); tests/test_sftp_host_key_floor.py drives a weak one.
+        return SimpleNamespace(
+            initial_kex_done=True,
+            is_active=lambda: True,
+            get_remote_server_key=lambda: SimpleNamespace(
+                get_name=lambda: "ssh-ed25519", get_bits=lambda: 256
+            ),
+        )
 
     def close(self) -> None:
         pass
@@ -1849,6 +1857,17 @@ class _FakeTransport:
         "3des-cbc",
         "aes128-gcm@openssh.com",
         "aes256-gcm@openssh.com",
+    )
+
+    # paramiko 5.1.0's host-key list (BACKLOG #4648): all six approved, so the derived deny list is
+    # empty against it. tests/test_sftp_host_key_floor.py drives a list with names to deny.
+    _preferred_keys = (
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
     )
 
 
@@ -2178,6 +2197,7 @@ def test_fake_paramiko_algorithm_lists_match_the_installed_library() -> None:
 
     assert tuple(paramiko.Transport._preferred_macs) == _FakeTransport._preferred_macs
     assert tuple(paramiko.Transport._preferred_ciphers) == _FakeTransport._preferred_ciphers
+    assert tuple(paramiko.Transport._preferred_keys) == _FakeTransport._preferred_keys
 
 
 def test_sftp_proposes_no_ctr_or_aes128_cipher(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3223,15 +3243,18 @@ def test_disabled_algorithms_uses_plural_keys_and_this_test_runs_without_paramik
 ) -> None:
     """The regression guard for an inert control. Asserts the EXACT key set the connector passes."""
     passed = _sftp_connect_kwargs(monkeypatch)["disabled_algorithms"]
-    assert set(passed) == {"macs", "ciphers"}, (
+    assert set(passed) == {"macs", "ciphers", "keys"}, (
         f"the connector passed {sorted(passed)}. paramiko reads {sorted(_PARAMIKO_DISABLED_ALGORITHM_KEYS)}; "
         "a key outside that set disables NOTHING and the weak algorithms stay on the wire."
     )
     # Belt and braces: every key must be one paramiko actually consults, so a future third arm
     # ("kex", say) cannot be added under a singular name and go quietly inert the same way.
     assert set(passed) <= _PARAMIKO_DISABLED_ALGORITHM_KEYS
-    # CONTROL: the deny lists must be non-empty, or the right key would be carrying nothing.
+    # CONTROL: the deny lists must be non-empty, or the right key would be carrying nothing. The
+    # host-key list is empty against paramiko 5.1.0, which offers only approved names (BACKLOG
+    # #4648); tests/test_sftp_host_key_floor.py shows it non-empty against a list that is not.
     assert passed["macs"] and passed["ciphers"]
+    assert passed["keys"] == []
 
 
 def test_the_pinned_key_names_match_the_installed_paramiko() -> None:
@@ -3247,7 +3270,7 @@ def test_the_pinned_key_names_match_the_installed_paramiko() -> None:
     src = inspect.getsource(paramiko.transport)
     called_with = set(re.findall(r"""_filter_algorithm\(\s*["']([a-z]+)["']""", src))
     assert called_with, "control: found no _filter_algorithm call sites, so this proves nothing"
-    assert {"macs", "ciphers"} <= called_with, (
+    assert {"macs", "ciphers", "keys"} <= called_with, (
         f"installed paramiko {paramiko.__version__} filters on {sorted(called_with)}; the connector's "
         "keys are no longer the ones it reads, so the control is inert again."
     )
