@@ -31,7 +31,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import sys
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -42,7 +41,11 @@ from messagefoundry.config.tls_policy import (
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
-from messagefoundry.engine_secrets import SecretsDirectoryError, secret_setting
+from messagefoundry.engine_secrets import (
+    SecretsDirectoryError,
+    secret_setting,
+    vault_token_unset,
+)
 from messagefoundry.redaction import codec_safe_str, safe_exc
 from messagefoundry.store.keyprovider import KeyProviderError, _split_retired
 
@@ -92,27 +95,12 @@ _ADDR_UNSET = (
     f"token only to the address named there, never to VAULT_ADDR. Set it in the service's "
     f"environment, and run check-privileges with that environment"
 )
-_TOKEN_UNSET = (
-    f"{_ENV_TOKEN} is not set or is empty, in the secrets directory or the environment, so the "
-    f"store token is not known. The engine reads only the token named there, never VAULT_TOKEN "
-    f"or ~/.vault-token. Supply it to the service in one of those two places, and run "
-    f"check-privileges with the service's environment"
-)
-#: The Windows twin. On Windows the token goes in the secrets directory only, never in the
-#: service's environment (owner ruling 2026-10-01; ``serviceenv`` refuses it in the service's own
-#: environment lists), so the refusal never points a Windows operator there.
-_TOKEN_UNSET_WINDOWS = (
-    f"{_ENV_TOKEN} is not set or is empty, so the store token is not known. On Windows, supply "
-    f"it only as the file named {_ENV_TOKEN} in the secrets directory MEFOR_SECRETS_DIRECTORY "
-    f"names, never in the service's environment. The engine never reads VAULT_TOKEN or "
-    f"~/.vault-token in its place. Run check-privileges with MEFOR_SECRETS_DIRECTORY set as the "
-    f"service has it"
-)
 
 
 def _token_unset(platform: str | None = None) -> str:
-    """The unset-token refusal for ``platform``, this process's when ``None``. Fixed text."""
-    return _TOKEN_UNSET_WINDOWS if (platform or sys.platform) == "win32" else _TOKEN_UNSET
+    """The unset-token refusal for ``platform``, this process's when ``None``. Fixed text, from
+    the builder both Vault hops share (BACKLOG #4800)."""
+    return vault_token_unset(_ENV_TOKEN, "store token", platform)
 
 
 def _import_hvac() -> Any:

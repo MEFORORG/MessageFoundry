@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
@@ -41,7 +40,11 @@ from messagefoundry.config.tls_policy import (
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
-from messagefoundry.engine_secrets import SecretsDirectoryError, secret_setting
+from messagefoundry.engine_secrets import (
+    SecretsDirectoryError,
+    secret_setting,
+    vault_token_unset,
+)
 
 if TYPE_CHECKING:
     from messagefoundry.config.settings import SecretsSettings
@@ -83,26 +86,12 @@ _ADDR_UNSET = (
     f"sends its token only to the address named there, never to VAULT_ADDR. Set it in the "
     f"service's environment, and run check-privileges with that environment"
 )
-_TOKEN_UNSET = (
-    f"{_ENV_TOKEN} is not set or is empty, in the secrets directory or the environment, so the "
-    f"connector-secret token is not known. The engine reads only the token named there, never "
-    f"VAULT_TOKEN or ~/.vault-token. Supply it to the service in one of those two places, and "
-    f"run check-privileges with the service's environment"
-)
-#: The Windows twin, as in ``store/keyprovider_vault.py``: on Windows the token goes in the
-#: secrets directory only, never in the service's environment (owner ruling 2026-10-01).
-_TOKEN_UNSET_WINDOWS = (
-    f"{_ENV_TOKEN} is not set or is empty, so the connector-secret token is not known. On "
-    f"Windows, supply it only as the file named {_ENV_TOKEN} in the secrets directory "
-    f"MEFOR_SECRETS_DIRECTORY names, never in the service's environment. The engine never reads "
-    f"VAULT_TOKEN or ~/.vault-token in its place. Run check-privileges with "
-    f"MEFOR_SECRETS_DIRECTORY set as the service has it"
-)
 
 
 def _token_unset(platform: str | None = None) -> str:
-    """The unset-token refusal for ``platform``, this process's when ``None``. Fixed text."""
-    return _TOKEN_UNSET_WINDOWS if (platform or sys.platform) == "win32" else _TOKEN_UNSET
+    """The unset-token refusal for ``platform``, this process's when ``None``. Fixed text, from
+    the builder both Vault hops share (BACKLOG #4800)."""
+    return vault_token_unset(_ENV_TOKEN, "connector-secret token", platform)
 
 
 #: Default field read from a KV secret when a reference omits ``#<field>``.

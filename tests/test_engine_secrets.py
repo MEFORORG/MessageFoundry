@@ -417,6 +417,41 @@ def test_the_windows_token_refusal_never_points_at_the_environment(
     assert str(caught.value) == windows
 
 
+@pytest.mark.parametrize(
+    ("hop", "variable", "subject"),
+    [
+        ("store", "MEFOR_STORE_VAULT_TOKEN", "store token"),
+        ("secrets", "MEFOR_SECRETS_VAULT_TOKEN", "connector-secret token"),
+    ],
+)
+def test_both_vault_hops_take_the_unset_token_text_from_one_builder(
+    hop: str, variable: str, subject: str
+) -> None:
+    """BACKLOG #4800: the two Vault modules held twin copies of the unset-token refusal, one per
+    platform each. Both now come from ``engine_secrets.vault_token_unset``, and the text each
+    gave before is unchanged, pinned here whole for both platforms."""
+    from messagefoundry.config import secretprovider_vault
+    from messagefoundry.engine_secrets import vault_token_unset
+    from messagefoundry.store import keyprovider_vault
+
+    module: Any = keyprovider_vault if hop == "store" else secretprovider_vault
+    for platform in ("win32", "linux"):
+        assert module._token_unset(platform) == vault_token_unset(variable, subject, platform)
+    assert module._token_unset("linux") == (
+        f"{variable} is not set or is empty, in the secrets directory or the environment, so the "
+        f"{subject} is not known. The engine reads only the token named there, never VAULT_TOKEN "
+        f"or ~/.vault-token. Supply it to the service in one of those two places, and run "
+        f"check-privileges with the service's environment"
+    )
+    assert module._token_unset("win32") == (
+        f"{variable} is not set or is empty, so the {subject} is not known. On Windows, supply "
+        f"it only as the file named {variable} in the secrets directory MEFOR_SECRETS_DIRECTORY "
+        f"names, never in the service's environment. The engine never reads VAULT_TOKEN or "
+        f"~/.vault-token in its place. Run check-privileges with MEFOR_SECRETS_DIRECTORY set as the "
+        f"service has it"
+    )
+
+
 def test_an_unusable_directory_and_an_unset_address_are_refused_together(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
