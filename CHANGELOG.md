@@ -9,18 +9,21 @@ All notable changes to MessageFoundry are documented here. The format follows
 ### Security
 - **On the traceback line and in the DATABASE connector, only pyodbc's error names a SQLSTATE
   from its first argument.** Which drivers hold their message there, rather than a state, was a
-  list naming asyncpg alone. So the message of any other driver's error, at least psycopg's,
-  psycopg2's and duckdb's, printed as a SQLSTATE when it was five letters or digits, such as an
-  identifier: on the traceback line, and in the DATABASE connector's log lines and stored error.
-  It is now a list of the drivers whose first argument IS a state: pyodbc alone. Any other
-  driver's error names a state only from its own `sqlstate` attribute, as asyncpg's and psycopg's
-  carry; otherwise it names none, for example `[SQLSTATE withheld]` or
-  `<type> [driver message withheld]`. The store's own SQLSTATE reader, which the store CLI and its
-  close log print from, is unchanged and still reads asyncpg's first argument. The error is still
-  classified by that shape, so its disposition is unchanged, and the stored error and the log
-  lines that follow from a disposition still differ by whether the message had that shape. The
-  connector's one-line rendering of a withheld driver message no longer does: it read
-  `[message withheld]` for a shaped message and `[driver message withheld]` for any other.
+  list naming asyncpg alone. So the message of any other DB-API driver's error, at least
+  psycopg's, psycopg2's and duckdb's, would have printed as a SQLSTATE on a logged traceback line
+  when it was five digits or uppercase letters, such as an identifier. The DATABASE connector
+  itself loads only pyodbc, through aioodbc, so those drivers' errors never reached its log lines
+  or stored error. The list is now of the drivers whose first argument IS a state: pyodbc alone.
+  Any other driver's error names a state only from its own `sqlstate` attribute, as asyncpg's and
+  psycopg's carry; otherwise it names none, for example `<type> [driver message withheld]`. The
+  store's own SQLSTATE reader, which the store CLI and its close log print from, is unchanged and
+  still reads the first argument of an asyncpg error with no `sqlstate`. The connector still
+  classifies an error by that shape, so its disposition is unchanged. Two of the connector's
+  one-line renderings no longer show whether a withheld message had that shape: a driver error's
+  log line read `[message withheld]` for a shaped message and `[driver message withheld]` for any
+  other, and now reads the latter; and the detail at least a `db_lookup` connect failure and the
+  login-role probe's WARNING carry read `KeyError [message withheld]` for an error such as `KeyError('MRN42')`
+  and `KeyError` for one with no such shape, and now reads `KeyError` for both.
   (vault `BACKLOG #1661`)
 - **A strict X12 error keeps no segment id for a segment pyx12 found no map node for.** A sender
   value standing where a segment id goes, equal to an id some bundled map defines (for example

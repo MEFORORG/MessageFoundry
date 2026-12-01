@@ -172,6 +172,30 @@ class _UnreadableState(Exception):
         raise RuntimeError("unreadable")
 
 
+class _FlakyState(Exception):
+    """An error whose ``sqlstate`` raises on its first read and is None after that."""
+
+    def __init__(self, *args: object) -> None:
+        super().__init__(*args)
+        self.reads = 0
+
+    @property
+    def sqlstate(self) -> None:
+        self.reads += 1
+        if self.reads == 1:
+            raise RuntimeError("first read")
+
+
+def test_the_credential_free_detail_fallback_never_renders_the_text_again() -> None:
+    """Review round 3, finding 1: the fallback re-ran ``_safe_db_error``, whose second read of the
+    attribute found None and fell through to ``safe_exc``, which printed the DSN text."""
+    dsn = "Driver={ODBC};Server=db.example.test;UID=svc;PWD=synthetic-secret"
+    detail = database._credential_free_detail(_FlakyState(dsn))
+    assert detail == "_FlakyState [message withheld: RuntimeError while rendering it]"
+    assert "synthetic-secret" not in detail
+    assert "db.example.test" not in detail
+
+
 def test_the_credential_free_detail_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     """Its callers are error arms; an attribute that raises takes the fixed note."""
     _driver_module(monkeypatch, "pyodbc")

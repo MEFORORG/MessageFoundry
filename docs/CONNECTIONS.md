@@ -2032,13 +2032,13 @@ deadlock, timeout — SQLSTATE class `08`/`40` or `HYTxx`) → `DeliveryError`, 
 
 **What an error's text names (vault BACKLOG #1661).** The error a failed delivery stores names a
 driver error's SQLSTATE and native error number, and the log line adds its type; neither quotes
-its message. A SQLSTATE is named only where the driver gives it as one: pyodbc's first argument,
-which is what this connector's ODBC drivers raise, or a driver's own `sqlstate` attribute, such
-as asyncpg's or psycopg's. Any other driver's error names no SQLSTATE, even when its message is
-five letters or digits, because that message can be a value. Such an error names no state: for
-example its log line reads `<type> [driver message withheld]`, and a stored error the connector
-classified reads `[SQLSTATE withheld]`. It is still classified as before, so its disposition does not change. To
-see the state, read the server's own log.
+its message. This connector loads only pyodbc, through aioodbc, and a SQLSTATE is named from the
+first argument of pyodbc's error alone; pyodbc puts the ODBC driver's SQLSTATE there. A logged
+traceback line, wherever the engine writes one, follows the same rule: any other driver's error
+names a SQLSTATE only from its own `sqlstate` attribute, such as asyncpg's or psycopg's, and
+otherwise names none, even when its message is five digits or uppercase letters, because that
+message can be a value; its line then reads `<type> [driver message withheld]`. To see the state,
+read the server's own log.
 
 **Connection faults (BACKLOG #5713).** Some permanent failures are the connection's, not the
 message's. These stop the lane and keep the queue under the default `credential_fault_policy`

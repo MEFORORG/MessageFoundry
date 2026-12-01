@@ -3886,6 +3886,7 @@ jobs:
         run: >-
           bash scripts/ci/retry-native-crash.sh
           pytest -v tests/test_sqlserver_store.py tests/test_store_pin_connect_refusal.py
+          tests/test_database_sqlstate_allow_list.py
 
       - name: Run the SQL Server coordinator suite (active-passive HA leader election)
         env:

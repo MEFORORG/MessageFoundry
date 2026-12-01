@@ -297,7 +297,12 @@ def _grep(
 #: have. Each list admits its own file, as every arm admitted ci.yml, where it used to live. The
 #: tooling list's new line is unanchored at the end like its siblings, so `_ci_paths.pyx` rides too.
 _ADMITTED_SINCE_THE_PIN: dict[str, tuple[str, str]] = {
-    "serverdb": (".github/ci-paths/serverdb.txt", r"^\.github/ci-paths/serverdb\.txt$"),
+    # The allow-list test joined the sqlserver-store leg so its real-pyodbc check runs (vault
+    # BACKLOG #1661), so an edit to it pulls that leg.
+    "serverdb": (
+        ".github/ci-paths/serverdb.txt",
+        r"^(\.github/ci-paths/serverdb\.txt$|tests/test_database_sqlstate_allow_list)",
+    ),
     "docker": (".github/ci-paths/docker.txt", r"^\.github/ci-paths/docker\.txt$"),
     "packaging": (".github/ci-paths/packaging.txt", r"^\.github/ci-paths/packaging\.txt$"),
     "ide": (".github/ci-paths/ide.txt", r"^\.github/ci-paths/ide\.txt$"),

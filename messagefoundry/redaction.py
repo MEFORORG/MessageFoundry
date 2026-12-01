@@ -3629,12 +3629,15 @@ def _a_driver_class(kind: type) -> bool:
 #: for a call it refuses, carries ``(message, sqlstate)``, and its message is one of pyodbc's fixed
 #: sentences, which reads as no SQLSTATE. aioodbc is not listed: it raises pyodbc's errors and
 #: declares none of its own. An ALLOW-list (vault BACKLOG #1661, #8353 item 2): every other
-#: driver's ``args[0]`` is read as its message, which can be five letters or digits of a value, so
-#: no state is named from it. This is the one statement of which drivers those are; at least
-#: asyncpg's, psycopg's, psycopg2's and duckdb's errors hold their message there. A driver that
-#: names its state in a ``sqlstate`` attribute, as asyncpg and psycopg do, still names it
-#: (:func:`driver_sqlstate_of`); one that does neither, psycopg2 among them, whose state is
-#: ``pgcode``, names no SQLSTATE in text.
+#: driver's ``args[0]`` is read as its message, which can be five digits or uppercase letters of a
+#: value, so no state is named from it. At least asyncpg's, psycopg's, psycopg2's and duckdb's
+#: errors hold their message there. A driver that names its state in a ``sqlstate`` attribute, as
+#: asyncpg and psycopg do, still names it (:func:`driver_sqlstate_of`); one that does neither,
+#: psycopg2 among them, whose state is ``pgcode``, names no SQLSTATE in text. This list governs
+#: the traceback line and the DATABASE connector only. The store's own reader,
+#: ``store.base.driver_sqlstate``, does not consult it, and still reads ``args[0]`` as a SQLSTATE
+#: for a server driver's error whose ``sqlstate`` is absent or None, at least asyncpg's
+#: ``InterfaceError`` (vault BACKLOG #8353, item 3).
 _SQLSTATE_IN_ARGS_DRIVERS = frozenset({"pyodbc"})
 
 
