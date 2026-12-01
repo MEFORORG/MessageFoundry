@@ -83,19 +83,20 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
   hop is **plaintext** and not encrypted by the engine; when `serve` accepts that is
   [SECURITY.md, Plaintext proxy hop](SECURITY.md#plaintext-proxy-hop).
 - **MLLP data plane:** **MLLP-over-TLS** (`tls=True` per connection). A non-loopback MLLP listener without
-  TLS is **refused** (`check_mllp_tls_exposure`; what the refusal stops is in
-  [`DEPLOYMENT.md`](DEPLOYMENT.md#bind-guard-behavior-summary)). For partners that cross a WAN, prefer the
+  TLS meets the bind guard (`check_mllp_tls_exposure`);
+  [`DEPLOYMENT.md`, Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary) says what it
+  refuses, what crosses it and what a refusal stops. For partners that cross a WAN, prefer the
   **edge-relay** topology ([`CLOUD-DEPLOYMENT.md`](CLOUD-DEPLOYMENT.md) §5), so the sender's MLLP ends on
-  the LAN, at the relay. The relay's own hop to the cloud engine is MLLP or TCP over a private link, and
-  it is encrypted only where it is MLLP with `tls=True` on both the relay's outbound and the cloud
-  engine's listener, or the link itself encrypts it (`Tcp()` has no TLS option); that section says how
-  the engine judges it.
+  the LAN, at the relay. Run the relay's hop to the cloud engine as `MLLP()` with `tls=True` on both
+  ends, with a certificate on the cloud listener; that section says why a private link alone does not
+  do, and what to do with `Tcp()`, which has no TLS option.
 - **raw-TCP / X12:** **plaintext-only** (no TLS option), and **exposed-gated** since PR #558 —
-  `check_tcp_tls_exposure` **refuses** a non-loopback raw-TCP/X12 bind, with the same effect as the
-  MLLP/DICOM/HTTP guards. Keep them loopback-bound, with a TLS-terminating TCP proxy on the same host
-  in front where the senders are remote. An off-loopback listener crosses the gate only with
-  [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested), in the cases that
-  section names. Firewalling and segmenting them is still worth doing, but it clears no gate.
+  `check_tcp_tls_exposure` is their bind guard, as
+  [`DEPLOYMENT.md`, Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary) says. Keep them
+  loopback-bound, with a TLS-terminating TCP proxy on the same host in front where the senders are
+  remote. Do not attest a hop that is not secure
+  ([Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested)). Firewalling and
+  segmenting them is still worth doing; the engine cannot see either.
   **Do not** publish them publicly.
 - **Store DB connection:** `[store].encrypt = true` (default) + `[store].trust_server_certificate = false`
   (default) — TLS-verified to the managed Postgres. Give the DB a CA-trusted cert; **never** set
@@ -125,10 +126,10 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
 - **PrivateLink / private endpoints** for the managed-DB and secret-manager connections, so that traffic
   never traverses the public internet even within the provider.
 - **No public MLLP ingress.** MLLP is never exposed on a public load balancer. Partners reach it via:
-  - the **edge-relay** topology (MLLP terminated on-prem near the EHR, forwarded over a private link,
-    encrypted only as the *MLLP data plane* bullet in
-    [section 3](#3-encryption-in-transit--no-phi-on-the-wire-in-cleartext) says — the recommended
-    path), or
+  - the **edge-relay** topology (MLLP terminated on-prem near the EHR, forwarded over a private link;
+    the *MLLP data plane* bullet in
+    [section 3](#3-encryption-in-transit--no-phi-on-the-wire-in-cleartext) says what that hop needs —
+    the recommended path), or
   - an **internal** L4 NLB reachable only from your private network / VPN (`aws-load-balancer-scheme:
     internal`), never `internet-facing`.
 - **Segment the management plane** (console/IDE → API) from the data plane; keep the API off general-user
@@ -189,10 +190,11 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
 - [ ] Engine at-rest key: `MEFOR_STORE_ENCRYPTION_KEY` (or `[store].encryption_key_file`) supplied from
       the secret manager, **and** `MEFOR_STORE_REQUIRE_ENCRYPTION=true` so the audited opt-out cannot
       start the engine keyless ([PHI.md](PHI.md#3-encryption-at-rest) §3).
-- [ ] **TLS in transit** everywhere: API TLS, MLLP-over-TLS (an edge relay's WAN hop is TLS only with
-      `tls=True` on its outbound), DB `encrypt=true` /
+- [ ] **TLS in transit** everywhere: API TLS, MLLP-over-TLS (an edge relay's WAN hop with `tls=True` on
+      both ends, [CLOUD-DEPLOYMENT.md](CLOUD-DEPLOYMENT.md) §5), DB `encrypt=true` /
       `trust_server_certificate=false`; **`MEFOR_ALLOW_INSECURE_TLS` is NOT set**.
-- [ ] raw-TCP/X12 are loopback/segmented (the gate refuses a public bind) — none published publicly.
+- [ ] raw-TCP/X12 are loopback-bound, behind a TLS-terminating proxy on the same host where senders are
+      remote ([bind guard](DEPLOYMENT.md#bind-guard-behavior-summary)) — none published publicly.
 - [ ] **Private subnets + PrivateLink**; DB not publicly reachable; **no public MLLP ingress** (edge-relay
       or internal NLB only).
 - [ ] **Region-pinned**: DB, compute, KMS keys, backups, secrets all in the approved region.
