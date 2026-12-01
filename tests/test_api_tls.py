@@ -3780,8 +3780,8 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
     assertion would pass for the wrong reason) and that *some* non-approved group gets in (proving the
     approved list is not enforced). The measured table is printed on failure either way.
 
-    Mutation: make ``_kex_group_accepted`` return True unconditionally. Red — the "genuinely weak curves
-    stay out" assertions fail, so a probe that cannot distinguish anything is caught.
+    Mutation: make ``_kex_group_accepted`` return True unconditionally. Red — the ``secp224r1`` and
+    ``sect571r1`` assertions fail, so a probe that cannot distinguish anything is caught.
     """
     ca, cert, key = _strict_ca_and_leaf(tmp_path)
     server_ctx = build_api_ssl_context(
@@ -3806,8 +3806,11 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
         f"11.6.2, update docs/PHI.md §4 and the register, then tighten this test. {table}"
     )
 
-    # ...and the genuinely weak curves stay out, so the residual is "wider than policy", not "insecure".
-    # If either of these fails it is a real finding on that OpenSSL build, not a flake.
+    # These two do NOT measure the server. Measured on Python 3.14 / OpenSSL 3.5.7, a client pinned to
+    # either curve cannot offer it and fails locally with NO_SUITABLE_GROUPS before the server's group
+    # selection runs, so they pass whatever the server would do. Do not cite them as a server-side
+    # refusal of these curves; that is unmeasured. If either fails, the client did offer the curve and
+    # the server took it, which is a real finding on that OpenSSL build, not a flake.
     assert not non_approved["secp224r1"], f"a 112-bit-strength curve was accepted — {table}"
     assert not non_approved["sect571r1"], f"a binary-field curve was accepted — {table}"
 

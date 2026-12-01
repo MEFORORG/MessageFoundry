@@ -1694,8 +1694,12 @@ only the second of them actually takes effect on today's interpreters:
   (measured: 3.14.6 / OpenSSL 3.5.7) the helper pins **nothing** and every built context inherits
   OpenSSL's default group list. That default *is* forward-secret — the property the TLS 1.2+ floor
   above exists to guarantee — but it is **wider than the approved list**: measured against the real API
-  context, it also accepts `ffdhe2048`, `ffdhe3072` and `secp521r1`. It refuses `secp224r1` and
-  `sect571r1`, so the gap is *wider than policy*, not *weak*. `harden_kex_groups` now **returns the
+  context, it also accepts `ffdhe2048`, `ffdhe3072` and `secp521r1`, so the gap is at least *wider
+  than policy*. The same measurement did **not** test `secp224r1` or `sect571r1` against the server:
+  a client pinned to either one could not offer it and failed with `NO_SUITABLE_GROUPS` before the
+  server's group selection ran. Whether the built context refuses those two curves is unmeasured.
+  (Corrected 2026-11-30: this bullet said the context refuses them, and called the gap "not weak" on
+  that basis.) `harden_kex_groups` now **returns the
   list it actually pinned** — `None` today — and `tests/test_tls_policy.py` asserts that `None`
   unconditionally, so the first interpreter with the API turns the test red instead of letting the
   claim drift back.
