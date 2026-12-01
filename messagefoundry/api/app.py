@@ -1247,7 +1247,8 @@ async def _alert_control_action(
             # pages while held, so a rule firing on that page would read the CA again each time.
             _log.info(
                 "alert control_action restart_outbound for %r not run: the store stopped its CA "
-                "check; a reload or an operator start builds it again",
+                "check; the engine re-checks it about once a minute, and a reload or an operator "
+                "start builds it too",
                 target,
             )
             return
@@ -4828,8 +4829,9 @@ _ANCHOR_STORE_DETAIL = (
 )
 
 #: :data:`_ANCHOR_STORE_DETAIL` for a restart, whose stop half already ran (vault BACKLOG #3746).
-#: An outbound stays held until a start or a reload builds it; its schedule does not start it
-#: (vault BACKLOG #5147). An inbound's next start may also be its schedule's or a rule's.
+#: An outbound stays held until a build succeeds: the engine's own CA re-check, about once a
+#: minute (a scheduled one started only inside its window), an operator start or a reload (vault
+#: BACKLOG #5147). An inbound's next start may also be its schedule's or a rule's.
 _ANCHOR_STORE_RESTART_DETAIL = (
     "the engine could not reach its store to check a trust anchor, so this restart left the "
     "connection stopped until a start or a reload succeeds; see the engine log"
