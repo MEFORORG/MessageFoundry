@@ -111,7 +111,7 @@ that is not there yet resolves to nothing rather than to an error:
     git -C <korus clone> show origin/main:roles/SPECIAL.md
 
 Read korus `roles/COMMON.md` first, whichever seat you hold. CLAUDE.md section 5 governs where the
-two disagree about this repository, and the push authority above is that divergence.
+two disagree about this repository, and the push authority above is that divergence. Before a stub-listed act, read `docs/roles/GOVERNANCE.md`.
 
 This card carries only what does not expire. Live state -- the current instruction, what it blocks
 on, item numbers -- belongs in a dated note, never here.

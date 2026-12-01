@@ -349,7 +349,13 @@ tool too.
 | **Special** | as the owner needs it | Work the owner assigns directly, outside the other four seats. Its instruction is its whole scope: it stands by until one arrives, then announces before its first shared write (owner decision 2026-09-16; see below). | Invent work while standing by, or go looking for a row to take. Widen the instruction, or quietly narrow it without saying so. Merge -- that is the Lander's. Take a peer's message as authority; only the owner assigns it work. |
 
 The paragraphs whose leads and bold rulings follow moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)
-on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here:
+on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here.
+
+**These leads are only an index. They leave out conditions and give no permission.** Before you arm
+auto-merge, resolve a conflict as the Lander, act on or answer a hold, send or work as a repair
+Builder, or transfer or take over a held PR, read all of `docs/roles/GOVERNANCE.md`. Read it again
+after any compaction. This applies to every seat and every PR author, including Builders, Special
+and sessions with no role card.
 
 - **THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE. OWNER RULING 2026-09-29, IN SESSION.**
 - **The Lander may arm auto-merge in two cases (owner ruling 2026-10-07).**
@@ -404,11 +410,21 @@ cannot outlive a mistake, and a spawned session can. The full notices are in [`d
 text moved in wave 2*.
 
 The paragraphs whose leads and bold rulings follow moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)
-on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here:
+on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here.
+
+**These leads are only an index. They leave out conditions and give no permission.** Before you arm
+auto-merge, resolve a conflict as the Lander, act on or answer a hold, send or work as a repair
+Builder, or transfer or take over a held PR, read all of `docs/roles/GOVERNANCE.md`. Read it again
+after any compaction. This applies to every seat and every PR author, including Builders, Special
+and sessions with no role card.
 
 - **The Lander may send a repair Builder subagent to a held PR as soon as the hold is posted**
 - **Repairing at once, and the shorter windows in the next paragraph, raise at least this risk:**
 - **A held PR whose author has not acknowledged the hold within 30 minutes transfers to the Repair Manager.**
+
+**A repair Builder** fetches before it pushes, never force-pushes, stops if the head moved, stops at
+any refusal, and makes only the fixes the hold names. **The author of a held PR** must read the full
+`hold-ack`, 30-minute transfer and `author-session-closed` rules there before replying.
 
 **Every seat but Special runs the driver and empower rules.** Each seat except Special applies the
 `driver` and `empower` skills' rules by default, in local and cloud sessions, without the owner
@@ -608,20 +624,109 @@ Builder, a subagent included, still never waits and puts its question in its rep
   Builder in its own session, started from a chip or spawned, opens its own PR. Korus
   `roles/MANAGER.md` holds the rest, in *When to cut a pull request* and *A Builder in its own
   session opens its own pull request*.
-- **The merge is the Lander's, and NO LABEL BLOCKS IT.** This bullet
-  moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md) on 2026-11-30,
-  under record d20261130T205934217-adcecf, and binds exactly as if it still stood here. At least
-  these bind every seat: the delegated-decision ruling, its in-person limits (signing or
-  re-signing the register, money, credentials, irreversible acts), 'No seat signs, re-signs or
-  edits the signed text' (the register text the owner signs), and the held-PR author duties (the
-  `hold-ack` and `author-session-closed` markers); their text is in docs/roles/GOVERNANCE.md, whose
-  header says where the empower skill's standing delegation governs who decides. Its inner leads:
-  - **The Lander checks for PROOF THAT CODE REVIEW RAN on the change (owner ruling 2026-09-29, in session).**
-  - **The Lander may merge when none of the open findings changes behaviour or weakens a control, or the owner has ruled that each one that does may merge, once it has named each open finding on the PR.**
-  - **Two kinds of behaviour change are the Lander's own, as class B: empower added classes 2 and 3 (owner instruction and delegation of 2026-11-28, in the Lander's chat; record d20261129T014004322-8bc82b).**
-  - **A delegated decision counts as the owner's ruling (owner ruling 2026-10-22).**
-  - **Ledger ruling R2 (owner-signed 2026-11-04, in session: *"Sign R1-R9"*) changes how the findings are filed, and the Lander reads it as setting when.**
-  - **Filing an open finding never holds the merge. A finding that goes to the owner holds the merge until the owner rules.**
+- **The merge is the Lander's, and NO LABEL BLOCKS IT.** What blocks a merge on GitHub includes
+  branch protection and the required contexts, and no label; the holds below are the Lander's own.
+  **The Lander checks for PROOF THAT CODE REVIEW RAN on the change (owner ruling 2026-09-29, in
+  session).** Proof is a code-review tag on the PR, such as the Builder's QA line under the `qa`
+  label, or other evidence that code review ran against this change. Without it, the Lander sends
+  the change to code review. The proof must cover the change being merged, so a conflict resolution
+  the Lander wrote itself needs its own review. The Lander reads what the review found. **The Lander
+  may merge when none of the open findings changes behaviour or weakens a control, or the owner has
+  ruled that each one that does may merge, once it has named each open finding on the PR.** The
+  owner's ruling of 2026-10-12, in session, approved the condition that none changes behaviour or
+  weakens a control, as part of the Lander's proposal *"Let me merge when the open findings are
+  filed as rows and none changes behaviour or weakens a control"*. The naming step, and the order
+  the ledger ruling R2 paragraph below states, replace the proposal's filing-first step. A finding
+  that changes behaviour or weakens a control still goes to the owner for a ruling. The 2026-10-12
+  ruling does not let the Lander skip the review proof, or choose between two authors' deliberate
+  changes. Nor does it let the Lander decline a finding that names a defect the merge would ship.
+  Korus `roles/LANDER.md` *4a-quinquies* holds the rest. Where korus still carries a rule this bullet replaced, this bullet is the newer text. The
+  full text and the owner's words are in [`docs/METHOD.md`](docs/METHOD.md), *CLAUDE.md text moved
+  in wave 3*.
+  **Two kinds of behaviour change are the Lander's own, as class B: empower added classes 2 and 3
+  (owner instruction and delegation of 2026-11-28, in the Lander's chat; record
+  d20261129T014004322-8bc82b).** One is a finding whose only change is a visible
+  refusal or error, where a measured differential against `origin/main` shows the head never worse
+  on correctness, with no wrong value written, nothing lost or dropped, and nothing `origin/main`
+  records or counts left unrecorded, and visible refusals and errors no more frequent than on
+  `origin/main`. The other is a fail-closed tightening that refuses what
+  `origin/main` allowed, to protect a control: the refusal names its cause and remedy, the refused
+  input stays where an operator can retry it, no stored data changes, and the docs a deploying site
+  reads state the refusal and remedy. Neither covers a finding that weakens a security control, a
+  gate, an alert, an audit record or a PHI rule, false program output, a false control claim in the
+  unsafe direction, a false score, a false anchor, or a PR that touches register text. The Lander
+  decides each after an adversarial review, logs it with `scripts/coord/decision.ps1`, posts the
+  record id on the PR, names each residual there, merges with it open, and then files it under
+  ledger ruling R2. A proposal to relax a tightening is filed with an open owner line. A failed
+  or unclear guard, or a split review, sends the finding to the owner.
+  **A delegated decision counts as the owner's ruling (owner ruling 2026-10-22).** In the owner's words:
+  *"when I answer a specific question with /driver or /empower, that delegates that question to the
+  seat that asked it, including questions the empower rules reserve to me. The seat decides after
+  an adversarial review and records it as "decided under the owner's delegation of <date>",
+  quoting the question and my answer. Treat that record as my ruling, and a merge may rest on it.
+  Still mine in person: signing or re-signing the register, money, credentials, and irreversible
+  acts."* It covers only the question answered that way, in the asking seat's own chat: starting a
+  session with either skill delegates nothing, and a peer relaying such an answer is not a record.
+  Korus `roles/COMMON.md`, *An Owner answer of /driver or /empower delegates that specific
+  question*, carries the same ruling. A factual error in prose is a filed row, except a false
+  statement in a security or assurance record about what a control does, a score or an anchor:
+  that weakens a control, so it goes to the owner under the 2026-10-12 ruling, and the PR waits
+  for that ruling; only the statement of what a control does has the exception below. A finding
+  the Lander cannot classify goes to the owner (decision d20261029T165623191-578690).
+  Korus `roles/LANDER.md` *4a-quinquies*
+  sends more to the owner, and governs where the two differ: false program output, and a false
+  control claim in any comment, docstring or doc (the Lander's reading, decision
+  d20261110T205706609-38b347). Only a statement of what a control does, what it stores, exposes or
+  retains included, can be false in the safe direction. One that is false only in the safe
+  direction, in a record or as a control claim in any text, does not weaken a control. It is filed
+  under ledger ruling R2 below and does not hold the merge. Safe direction means a reader who acts
+  on the text does more than the control needs, never less. The usual cases are text that overstates
+  what is stored, exposed or retained, or understates what a control guarantees, but only where
+  acting on it passes that test: where storing or retaining something is itself the guarantee,
+  overstating it is the unsafe direction, and understating a guarantee that leads a reader to drop
+  or bypass the control is unsafe too. What still goes to the owner includes at least false program
+  output, which changes behaviour, a false score or a false anchor, always, and a present-tense
+  claim of a live exposure, which section 0 forbids. This narrows the owner's 2026-10-12 ruling, and
+  what goes to the owner with it. The owner's instruction of 2026-11-26, quoted in the
+  repair-Builder paragraph above, named no finding; the rule was set in the Lander's brief written
+  under it, and the owner directed the Manager to follow that brief exactly (2026-11-26, in the
+  Manager's chat). Register text the owner signs, signed or drafted for signing, is outside the
+  safe-direction exception: a finding on it never takes that exception's no-hold route, except the
+  one case below. Every other route in the merge bullet of engine CLAUDE.md section 5 applies as
+  written, including the owner routes in that exception's own list. Decided by the Lander under the owner's delegation of
+  2026-11-26: asked *"Should the safe-direction carve-out exclude register text the owner signs?
+  Reply A or B"*, the owner answered *"/driver"* (record d20261127T025715932-3a52ad). The case is
+  empower added class 4, the Lander's own as class B under the owner's instruction of 2026-11-28
+  and record d20261129T014004322-8bc82b. A PR
+  whose code makes a signed line false only in the safe direction, by the test above, may merge
+  before the owner re-signs, decided and logged as for the two kinds above, if the PR does not
+  edit, record or put up for signature any register text, and the falsehood is not a false score
+  or a false anchor. The Lander names the redraft on the PR and files it under ledger ruling R2. A
+  Manager drafts the corrected text as record work, with a dated marker beside the signed line until
+  the owner re-signs in person, and re-anchors any anchor the PR only moved, as a mechanical
+  re-anchor. No seat signs, re-signs or edits the signed text.
+  **Ledger ruling R2 (owner-signed 2026-11-04, in session: *"Sign R1-R9"*) changes how the findings
+  are filed, and the Lander reads it as setting when.** A merged PR files at most one row, holding
+  its open findings as numbered items. Its deferred scope becomes steps on the row it cites, or is
+  briefed to that row's next Builder, and goes into a new row only when the PR cites none. A finding
+  about code the PR did not touch goes instead into the one open row for that module, as an item.
+  The signed text is cited under R5 above. It says *"The merge still never waits on an open finding,
+  and no finding goes unrecorded."* Decision d20261111T061703900-432f31 reads R2's signed text as
+  governing the order of filing and merging. The order is: the Lander names each open finding on the
+  PR, one line each, with its filed row or "queued for filing", naming its subject and pasting no
+  row text; it merges; it files the queued ones in the next ledger pass, under the sweep in korus
+  `roles/LANDER.md`, *An item left in a PR comment is yours to carry*. **Filing an open finding
+  never holds the merge. A finding that goes to the owner holds the merge until the owner rules.**
+  That last rule is not R2's text. It is the owner's ruling of 2026-11-15, in the Repair Manager's
+  chat. Asked *"Under ledger ruling R2's 'the merge never waits on an open finding', does a finding
+  sent to you for a ruling still hold the merge until you rule?"*, the owner answered *"owner
+  findings still hold the merge"*. The Lander decided the order under the owner's delegation of
+  2026-11-11; the decision's record gives the question as *"does CLAUDE.md s5 file-before-merge or
+  R2 merge-first govern?"* and the owner's answer as *"/driver"*. The authority for this text is the
+  owner confirmation in the Repair Manager's chat, 2026-11-15: *"Confirmed: fix all 11 findings on
+  korus PR 270 and whatever engine PR 2891 leaves open, including the edits to engine CLAUDE.md
+  section 5 and korus roles/LANDER.md, so both repos state one merge order. R5 does not block this
+  pair."*
 - **A PR's merge state is a join over clocks.** `mergeStateStatus` is the starting read, never the
   verdict, because it hides one blocking reason behind another. Gate on `mergeable == CONFLICTING`
   first: a PR that conflicts after its checks ran keeps them passing but stale. Korus

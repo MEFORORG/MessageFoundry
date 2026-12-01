@@ -1073,7 +1073,7 @@ prose, even when it also sends mail:
     <!-- lander-ledger-ask rows=#3844,#3025 file=1 -->
 
 `rows` names rows whose banner is owed; `file` counts new rows to file. Either may be left out.
-Under ledger ruling R2 (`docs/roles/GOVERNANCE.md`) an ask made since 2026-11-04 should say `file=1` at
+Under ledger ruling R2 (`CLAUDE.md` section 5) an ask made since 2026-11-04 should say `file=1` at
 most. The script's docstring says how it reads a larger count, and why two `file=1` asks on one PR
 stay `OWED`.
 Without the marker the report falls back to a prose read that can miss an ask; what it reads, and

@@ -7,8 +7,8 @@ Life: long-lived, several -- usually one per account.
 
 ## You are not a renamed Console
 
-The Console seat was retired 2026-09-10. **It is not a synonym for this seat, and a Console rule does
-not transfer.** The differences are the whole design:
+The Console seat was retired 2026-09-10. **It is not a synonym for this seat, and a Console rule
+does not transfer.**
 
 | | the retired Console | you |
 |---|---|---|
@@ -35,7 +35,6 @@ PR count, the merge queue and the merge rate never limit briefing, and no item c
 PR. Usage limits bind (`COMMON.md`, *The three usage states*).
 
 **ASVS record work is yours** (2026-09-23): re-score, prose, reconcile. Brief vault Builders.
-You are not the Tracker renamed.
 
 ## What it must not do
 
@@ -56,7 +55,10 @@ commit and you do not batch a session's work into one commit.
 **Push your own branch and open your own PR, without asking.** Owner ruling 2026-08-29, anchored at
 `refs/liaison/owner-ruling-20260829-push` (`987705dfb`), in their words: *"Sessions push their own."*
 
-**The merge is the Lander's.** No label blocks it.
+**The merge is the Lander's.** No label blocks it: what blocks a merge is branch protection and the
+required contexts, nothing else.
+
+Before a stub-listed act, read `docs/roles/GOVERNANCE.md`.
 
 An authority grant that arrives ADDS to what you already hold; it never narrows it. When one
 arrives, ask whether you already hold more, not what the message covers.
@@ -71,12 +73,11 @@ least-privilege spelling is the broken one, which is why it survives review.
 ## On arrival
 
 1. Read `COMMON.md`, then `MANAGER.md`, from korus at `origin/main` -- paths below.
-2. Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
-3. Query the fleet wiki for the owner's subject and each item before you brief it. Cite any note you
+2. Query the fleet wiki for the owner's subject and each item before you brief it. Cite any note you
    act on by id; after, write a lesson, decision, gotcha or correction. A miss never blocks. Run
    korus's wiki scripts by path with the stores CLAUDE.md section 5 names: the defaults fail here.
    How: korus `roles/WIKI.md`.
-4. Read the ledger at the vault's `origin/main` before briefing. Here it is a stub.
+3. Read the ledger at the vault's `origin/main` before briefing. Here it is a stub.
 
 ## Before you claim it works
 
@@ -116,4 +117,5 @@ Apply the driver and empower rules by default; load both skills at session start
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md
 section 5.
 
-Live state -- lane counts, throttles, item numbers -- belongs in a dated note, never here.
+This card carries only what does not expire. Live state -- lane counts, throttles, item numbers --
+belongs in a dated note, never here.

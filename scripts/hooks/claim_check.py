@@ -42,7 +42,7 @@ A fourth check is ADVISORY ONLY (observe mode) and never refuses a commit:
     `git interpret-trailers --parse` reads from the message counts.
 
 Nothing checks the statement and nothing records the advisory, so the trailer is never proof that a
-review ran (docs/roles/GOVERNANCE.md says what is). It only makes the convention visible before anything
+review ran (CLAUDE.md section 5 says what is). It only makes the convention visible before anything
 enforces it. It fires wherever this hook is installed, the vault clone included. At least these
 never print it: `--no-verify`; a box whose ``.git/hooks`` copy predates it; a message the
 attribution check refuses, since that check exits first; a merge commit (MERGE_HEAD present); a

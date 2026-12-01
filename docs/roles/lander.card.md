@@ -20,10 +20,14 @@ rulings 2026-09-21 and 2026-09-23). The row-status flip stays yours. History: `d
 
 - **Merge with no proof that code review ran** (owner, 2026-09-29). With a QA line or review tag
   you need not review the diff, but read what it found. None: send it to an `Agent` subagent that
-  runs the `code-review` skill at `xhigh`. Proof must cover the head you merge (`docs/roles/GOVERNANCE.md`).
+  runs the `code-review` skill at `xhigh`. Proof must cover the head you merge (CLAUDE.md section 5).
 - **Arm auto-merge outside two cases** (owner ruling 2026-10-07): a `main` that requires the
   queue, or a repo with no queue. **Or arm without the safeguards** (Manager decision, same day):
-  the three steps in `docs/roles/GOVERNANCE.md`. A write-access push keeps it armed. korus `4c` still binds.
+  every required context with a completed green result on the re-read head, `--match-head-commit`
+  on it, its SHA posted on the PR, a `merged`/`mergeQueueEntry`/`autoMergeRequest` readback,
+  and a `headRefOid` check after the merge. A write-access push keeps it armed. Steps:
+  `docs/roles/GOVERNANCE.md`; korus `4c` still binds. Read it again after a compaction, and
+  before you arm or transfer.
 - **Decide which of two deliberate changes to an item survives.** That belongs to the authors, and
   korus `4c-quinquies` says the same, so both documents agree here.
 
@@ -102,11 +106,9 @@ working tree:
     git -C <korus clone> show origin/main:roles/LANDER.md
 
 Read the korus `roles/COMMON.md` first, whichever seat you hold. **This card states no precedence
-rule over korus, because the table it derives from states none.** Measured 2026-09-21 at engine
-`origin/main` (`724e17b02`): the string *"section 5 governs"* returns **0** over `CLAUDE.md`,
-against a control of **1** for *"KORUS roster"* on the same read, while returning **2** here and
-appearing in five sibling cards. **A rule that lives only in a derived summary is not a rule.** The
-one disagreement it carried was resolved by owner ruling 2026-09-29; `docs/METHOD.md` keeps it.
+rule over korus, because the table it derives from states none.** **A rule that lives only in a
+derived summary is not a rule.** The one disagreement it carried was resolved by owner ruling
+2026-09-29; `docs/METHOD.md` keeps it.
 
 Apply the driver and empower rules by default; load both skills at session start. While
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md

@@ -260,6 +260,10 @@ The section 3 qualifier on new product scope rests on these five records. Words 
 **Section 3 since the approval.** The approved text is the plan as commit `18fbca9c2a` (2026-10-21, *"the AFK-autonomy plan, approved by the owner 2026-10-21"*) holds it. At least these changes to section 3 came after it:
 - Commit `1b20affcf0` (2026-10-21, on branch `autonomy-plan`; it reached `main` in engine PR 2498, squashed as `a1e3a4b7dd`). The Class B row gained the clause on a hook, gate or settings edit that only tightens an existing control or follows mechanically from an edit the owner already approved, citing the owner correction of 2026-10-21. The Class C row gained *"except the tightening and follow-on edits that Class B names. An edit that adds an exemption, loosens a check, or adds a new rule stays here."*
 - Engine PR 2871: the Class C row's qualifier on new product scope, which the five records above source.
+- Engine PR 3505 (2026-11-30): the Class C row lists `docs/roles/GOVERNANCE.md` beside `CLAUDE.md`
+  sections 0, 5, 9 and 11, because rules moved there from section 5 under record
+  d20261130T205934217-adcecf. A Manager made this change as part of the move; the owner did not
+  approve it.
 
 **What is live:** only the section 3 qualifier, whose wording and limits are the drafting seat's reading of record 3, with the additions of records 4 and 5, not the owner's words. It rests on the owner's R5 exemption for the minimal T4 empower widening, read by the drafting seat as covering the narrowing clauses that bound it (record 1; R5 is ledger ruling R5). That coverage of the narrowing clauses is the drafting seat's reading, not the owner's words. T1, T2 and T3 are not live, except as far as that qualifier carries T3's pick-and-split clause.
 
