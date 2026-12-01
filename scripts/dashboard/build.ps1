@@ -17,10 +17,12 @@ stops the run before anything is collected. The collector's own work directory i
 script's temporary directory, and leftover mf-dashboard-build-* directories older than two hours, from a
 run that was killed, are swept first.
 
-Exit status: 0 when every metric was read; 3 when the page was written but a metric or part could
-not be read (the collector's own 3), or the temporary directory, or a stale one from a killed run,
-could not be removed; any other
-non-zero when no page was written. A failed render
+Exit status: 0 when the page was written and the collector found no metric error, no partial_error
+and no cleanup failure, which does not prove that every figure is right; 3 when the page was
+written but the collector exited 3, because something was missing, unreadable, inconsistent or in
+doubt, so a figure may be missing or incomplete, or a directory could not be removed, or when this
+script's own temporary directory, or a stale one from a killed run, could not be removed. So 3 does
+not always mean an outage. Any other non-zero when no page was written. A failed render
 leaves the previous index.html in place, because render_html.py replaces it atomically.
 
 .EXAMPLE

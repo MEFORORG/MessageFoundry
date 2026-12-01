@@ -487,8 +487,9 @@ def test_batch_facts_count_an_unlisted_state_as_other() -> None:
 def test_batch_facts_give_taken_and_pr_open_their_own_line(
     state: str, key: str, label: str
 ) -> None:
-    # Reason on the old code: the runbook hooks record TAKEN and PR OPEN, which the state list
-    # did not name, so those batches were counted under "Other state" and had no line.
+    # Reason on the old code: the runbook hooks tell a session to record TAKEN and PR OPEN, which
+    # the state list did not name, so those batches were counted under "Other state" and had no
+    # line.
     data = {
         "metrics": [
             {
@@ -511,6 +512,25 @@ def test_batch_note_names_the_ledger_it_counts_against() -> None:
     note = _rows(data)["batch_progress"]["note"]
     assert "vault ledger at origin/main" in note
     assert "last ledger sync" not in note
+
+
+def test_batch_facts_label_rows_by_what_they_count() -> None:
+    # Reason on 65eebeaa5: "Rows in batches" counted only rows with a known status, and the
+    # rows listed under live batches had no line.
+    detail = {"rows_closed": 3, "rows_total": 4, "rows_listed": 6}
+    data = {"metrics": [{"id": "batch_progress", "value": 75.0, "detail": detail}]}
+    rows = _rows(data)
+    assert rows["batch_progress.rows_closed"]["label"] == "Known rows closed"
+    assert rows["batch_progress.rows_total"]["label"] == "Rows with a known status"
+    assert (
+        rows["batch_progress.rows_listed"]["label"],
+        rows["batch_progress.rows_listed"]["value"],
+    ) == (
+        "Rows listed",
+        6,
+    )
+    note = rows["batch_progress"]["note"]
+    assert "covers only readable rows under live batches with a known status" in note
 
 
 def test_series_rows_carry_the_ledger_history() -> None:

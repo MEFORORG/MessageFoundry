@@ -232,8 +232,8 @@ def batch_note(snap: Snapshot) -> str:
     saved = central(snap.detail("batch_progress").get("runbook_saved"))
     return (
         "Ledger rows closed across the runbook's batches: the rows its Rows tab lists, closed as "
-        "the vault ledger at origin/main reads them"
-        + (f"; workbook saved {saved}." if saved else ".")
+        "the vault ledger at origin/main reads them. The percentage covers only readable rows "
+        "under live batches with a known status" + (f"; workbook saved {saved}." if saved else ".")
     )
 
 
@@ -439,8 +439,9 @@ def facts(weeks: int) -> list[Fact]:
             "If filing stopped",
             _finish_or_never("no_filing_finish", "pace"),
         ),
-        ("batch_progress", "rows_closed", "Rows closed", _key("rows_closed")),
-        ("batch_progress", "rows_total", "Rows in batches", _key("rows_total")),
+        ("batch_progress", "rows_closed", "Known rows closed", _key("rows_closed")),
+        ("batch_progress", "rows_total", "Rows with a known status", _key("rows_total")),
+        ("batch_progress", "rows_listed", "Rows listed", _key("rows_listed")),
         ("batch_progress", "batches_total", "Batches", _key("batches_total")),
         *[
             (
@@ -459,7 +460,8 @@ def metric_rows(snap: Snapshot) -> list[dict[str, Any]]:
     note = notes(snap)
 
     def error(m: dict[str, Any]) -> Any:
-        # A part that could not be read reaches the dashboard with its reason, never as a bare null.
+        # A part that could not be read, or data that is inconsistent or in doubt, reaches the
+        # dashboard with its reason, never as a bare null.
         partial = _dict(m.get("detail")).get("partial_error")
         return m.get("error") or (f"partial: {partial}" if partial else None)
 
