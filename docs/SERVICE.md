@@ -1480,17 +1480,19 @@ follows a junction to its target. After the data directory's own lockdown it wal
 without `icacls /T`, which follows a junction: an owner other than SYSTEM, Administrators or the
 service account becomes Administrators, the broad principals and every other account's own
 grant are removed by SID, and each item is read back. An entry marked inherited on an item that
-does not inherit counts as the item's own. It leaves a deny entry where it is, and leaves alone,
+does not inherit counts as the item's own: its removal is tried, and the read-back names it if it
+is left. It leaves a deny entry where it is, and leaves alone,
 and names in a warning, at least: a folder that is a junction, a link or a mounted folder; a file
 that is a symbolic link, or any file reparse point whose link type reads empty or cannot be read,
 since an item's own access list can hide a link's type, which names a file Data Deduplication or
 a tiering filter has optimized too; a file it reads as hard-linked, whose other names share its
-access list; and a file whose link count `fsutil hardlink list` cannot read. A plain grant it could
-not remove is a warning: remove it by hand.
+access list; and a file whose link count `fsutil hardlink list` cannot read, which on a data
+directory on a network share is every log file, since fsutil cannot read one there (measured over
+`\\localhost\D$`). A plain grant it could not remove is a warning: remove it by hand.
 
 **It refuses, disabling the service, when the data directory, or an item in `logs` with entries
 of its own, has an access list it cannot read, or keeps an object, conditional (callback) or
-compound allow entry**, whoever that entry names, the service account and the two administrator
+compound allow entry, or a folder in `logs` cannot be listed**, whoever that entry names, the service account and the two administrator
 ones included (vault BACKLOG #8387 item 1, as the secrets and custody directories already refuse).
 `icacls` and `Get-Acl`'s `.Access` do not list an object entry, and nothing in the script can tell
 who a conditional one lets in. The refusal names each entry. Remove it by hand with

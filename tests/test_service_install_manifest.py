@@ -164,6 +164,7 @@ _PREFERENCE_LINES = r"""
 """
 
 
+@pytest.mark.skipif(not sys.platform.startswith("win"), reason="runs cmd.exe")
 @pytest.mark.parametrize("keep", [True, False])
 def test_a_callers_native_error_preference_does_not_reach_the_script(
     tmp_path: Path, keep: bool
@@ -1765,8 +1766,10 @@ def _data_dir_run(tmp_path: Path, prepare: str, act: str, host: str = "pwsh") ->
   $warnings = @(); $refusal = ''
   try {{
     $emitted = & {{ {act} }} 3>&1
+    # Set-SecureDataDirAcl returns its refusal as a string, so a returned one counts too.
     foreach ($o in @($emitted)) {{
-      if ($o -is [System.Management.Automation.WarningRecord]) {{ $warnings += "$o" }} }}
+      if ($o -is [System.Management.Automation.WarningRecord]) {{ $warnings += "$o" }}
+      elseif ($o -is [string] -and $o) {{ $refusal = $o }} }}
   }} catch {{ $refusal = $_.Exception.Message }}
   $sids = {{ param($p) @((Get-Acl -LiteralPath $p).Access | ForEach-Object {{
     try {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }}
@@ -1993,10 +1996,12 @@ def test_a_log_file_link_or_hard_link_whose_type_is_hidden_is_named_not_locked(
     tmp_path: Path,
 ) -> None:
     """A1 review repair, Reset-LogTreeAcl. LinkType opens the item, and the item's own list can
-    refuse that, which empties it. A hard-linked log whose list denies the reads then read as one
-    name, and was locked, changing its list under its other name too. It is now named, because
-    fsutil cannot read its link count. A symbolic link whose type is hidden the same way is named
-    as a reparse point, where it was locked as a file, when this account can make one.
+    refuse that, which empties it. A hard-linked log whose list denies SYNCHRONIZE then read as one
+    name, and was locked, changing its list under its other name too. It is now named as a hard
+    link, or as one whose link count fsutil cannot read. One whose list also denies the read is a
+    refusal, since its list cannot be read either. A symbolic link whose type is hidden the same
+    way is named as a reparse point, where it was locked as a file, when this account can make
+    one.
 
     THE HARNESS STARTS WITH THE BACKUP AND RESTORE PRIVILEGES OFF, as the config-tree test does,
     since either lets the reads pass the deny entry."""
@@ -2017,8 +2022,12 @@ def test_a_log_file_link_or_hard_link_whose_type_is_hidden_is_named_not_locked(
   $linked = Join-Path $logs 'linked.log'
   [IO.File]::WriteAllText($linked, 'x')
   New-Item -ItemType HardLink -Path (Join-Path $root 'other-name.log') -Target $linked | Out-Null
-  & icacls $linked /deny "${me}:(R,S)" | Out-Null
+  & icacls $linked /deny "${me}:(S)" | Out-Null
   $extra['hardType'] = "$((Get-Item -LiteralPath $linked -Force).LinkType)"
+  $unread = Join-Path $logs 'unread.log'
+  [IO.File]::WriteAllText($unread, 'x')
+  New-Item -ItemType HardLink -Path (Join-Path $root 'unread-name.log') -Target $unread | Out-Null
+  & icacls $unread /deny "${me}:(R,S)" | Out-Null
   if ($canLink) {
     $hidden = Join-Path $logs 'hidden.log'
     New-Item -ItemType SymbolicLink -Path $hidden -Target $outside | Out-Null
@@ -2044,8 +2053,12 @@ def test_a_log_file_link_or_hard_link_whose_type_is_hidden_is_named_not_locked(
         f"switched off: {were_on}): {got}"
     )
     warnings = " | ".join(got["warnings"])
-    assert "linked.log" in warnings and "fsutil" in warnings, (
+    linked = [w for w in got["warnings"] if "linked.log" in w]
+    assert linked and "hard link" in linked[0], (
         f"a hard-linked log whose type is hidden was not named: {got}"
+    )
+    assert "unread.log" in got["refusal"] and "could not be read" in got["refusal"], (
+        f"a log whose list cannot be read was not a refusal: {got}"
     )
     if can_link:
         assert got["extra"]["linkType"] == "", f"CONTROL FAILED: the link's type still reads: {got}"
@@ -4701,8 +4714,11 @@ def test_the_at_or_inside_test_reads_other_spellings_of_the_install_root(
     sibling = "$pf\MessageFoundry\engine2\nssm"
     above = "$pf\MessageFoundry"
     volume = "\\?\Volume{00000000-0000-0000-0000-000000000000}\x"
+    spaceAbove = "$pf \MessageFoundry\engine\nssm"
+    deviceDot = "\\?\$pf.\MessageFoundry\engine\nssm"
   }
-  $out = [ordered]@{ shortDiffers = ($short -ne $pf) }
+  $out = [ordered]@{ shortDiffers = ($short -ne $pf)
+    sameUncompared = "$(Test-SamePath -Path $cases.volume -Other $cases.volume)" }
   foreach ($k in $cases.Keys) {
     $p = $cases[$k]
     $new = Test-PathAtOrInside -Path $p -Root $root
@@ -4712,7 +4728,9 @@ def test_the_at_or_inside_test_reads_other_spellings_of_the_install_root(
   $out | ConvertTo-Json -Compress -Depth 4
 """
     got = json.loads(
-        _ok(_extract(_SCRIPT, _PATH_FUNCTIONS, body), tmp_path, host).strip().splitlines()[-1]
+        _ok(_extract(_SCRIPT, [*_PATH_FUNCTIONS, "Test-SamePath"], body), tmp_path, host)
+        .strip()
+        .splitlines()[-1]
     )
     spellings = ["device", "dot", "share"] + (["short"] if got["shortDiffers"] else [])
     assert len(spellings) >= 3, got
@@ -4720,7 +4738,11 @@ def test_the_at_or_inside_test_reads_other_spellings_of_the_install_root(
         assert got[k]["old"] == "False", f"CONTROL FAILED: the text compare caught {k}: {got}"
         assert got[k]["new"] == "True", f"{k} spelling of a path inside the root was missed: {got}"
     assert got["sibling"]["new"] == "False" and got["above"]["new"] == "False", got
-    assert got["volume"]["new"] == "null", got
+    # A folder name ending in a space above the last, and a dot behind a device prefix, name
+    # other folders Windows keeps apart, so they cannot be compared rather than being merged.
+    for k in ("volume", "spaceAbove", "deviceDot"):
+        assert got[k]["new"] == "null", f"{k}: {got}"
+    assert got["sameUncompared"] == "True", f"one string is one folder: {got}"
 
 
 def _build_with_wheelhouse(tmp_path: Path, wheels: list[str], use: bool) -> dict[str, Any]:

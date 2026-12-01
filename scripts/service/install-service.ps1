@@ -928,11 +928,14 @@ function Set-SecureDataDirAcl {
     # by the files/dirs beneath $Path (the logs, db, and bin).
     $grants = @("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
     if ($Account) { $grants += "${Account}:(OI)(CI)M" }  # service account: read/write its data + logs
+    # A failed icacls call warns and skips the rest of the changes, but never the read-back below: a
+    # list icacls could not change is often one nobody here can read, and that refuses.
+    $changed = $true
     & icacls $Path /inheritance:r /grant:r @grants | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Write-Warning ("Could not restrict ACLs on '$Path' (icacls exit $LASTEXITCODE); ensure it is " +
             "not world-readable - the captured logs can contain operational/PHI detail (docs/PHI.md).")
-        return
+        $changed = $false
     }
     # Drop any EXPLICIT broad ACE the grant above left standing. Removing a SID that is not present
     # is a no-op and still exits 0, so the whole set goes in one call. Well-known SIDs, so this works
@@ -949,12 +952,14 @@ function Set-SecureDataDirAcl {
     # Removing the ACE does not lock the owner out: with no S-1-3-4 ACE constraining them, Windows
     # falls back to the owner's implicit READ_CONTROL + WRITE_DAC.
     $broad = Get-WellKnownBroadSids
-    & icacls $Path /remove:g @broad | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning ("Could not remove broad-principal ACEs from '$Path' (icacls exit " +
-            "$LASTEXITCODE); check it by hand with 'icacls $Path' - the captured logs are a PHI sink " +
-            "(docs/PHI.md).")
-        return
+    if ($changed) {
+        & icacls $Path /remove:g @broad | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning ("Could not remove broad-principal ACEs from '$Path' (icacls exit " +
+                "$LASTEXITCODE); check it by hand with 'icacls $Path' - the captured logs are a PHI sink " +
+                "(docs/PHI.md).")
+            $changed = $false
+        }
     }
     # A list that cannot be read, and an entry nothing here can judge or remove, refuse, as on the
     # secrets and custody directories (vault BACKLOG #8387 item 1); a plain grant left over warns.
@@ -970,8 +975,11 @@ function Set-SecureDataDirAcl {
             "or point -DataDir at a directory only SYSTEM and Administrators can reach.")
     }
     # The log directory and the files in it carry their own entries, which the lockdown above does
-    # not reach (BACKLOG #6309).
-    foreach ($problem in @(Reset-LogTreeAcl -Path (Join-Path $Path "logs") -Account $Account)) {
+    # not reach (BACKLOG #6309). Not walked when the lockdown itself failed: what they inherit was
+    # not set.
+    $logProblems = @()
+    if ($changed) { $logProblems = @(Reset-LogTreeAcl -Path (Join-Path $Path "logs") -Account $Account) }
+    foreach ($problem in $logProblems) {
         if ($problem.Refuse) { $refusals += $problem.Text; continue }
         Write-Warning ("$($problem.Text). The engine's logs can contain operational/PHI detail " +
             "(docs/PHI.md); fix it by hand.")
@@ -1028,14 +1036,16 @@ function Reset-LogTreeAcl {
       deny.
 
       ONE OBJECT PER PROBLEM: Text, and Refuse, which is true for an access list that could not be
-      read and for an object, conditional (callback) or compound allow entry left on an item
-      (vault BACKLOG #8387 item 1). Set-SecureDataDirAcl refuses on those, as the secrets and
-      custody lockdowns do, and warns on the rest.
+      read, for an object, conditional (callback) or compound allow entry left on an item (vault
+      BACKLOG #8387 item 1), and for a folder that could not be listed or changed while it was
+      walked, since what it holds was never judged. Set-SecureDataDirAcl refuses on those, as the
+      secrets and custody lockdowns do, and warns on the rest.
 
       AN ENTRY MARKED INHERITED ON A PROTECTED LIST IS AN ENTRY OF ITS OWN. Nothing above the item
       reaches a list that does not inherit, so the flag says nothing about where the entry came
       from, and the data directory's lockdown never judged it. Such an item is changed and read
-      back like one with explicit entries.
+      back like one with explicit entries: the removal is tried, and the read-back names whatever
+      it left. Whether icacls removes an entry carrying that flag is not measured.
 
       NO icacls /T, WHICH FOLLOWS A JUNCTION OUT OF THE TREE (measured, Reset-ConfigTreeAcl). The
       walk is done here, and each change is made with /L. These are left alone and named, at least:
@@ -1076,7 +1086,7 @@ function Reset-LogTreeAcl {
         if ($entry.PSIsContainer) {
             $entry = Get-Item -LiteralPath $item -Force -ErrorAction SilentlyContinue
             if (-not $entry) {
-                & $note "'$item' changed while it was being locked, so nothing in it was"
+                & $note "'$item' changed while it was being locked, so nothing in it was" $true
                 continue
             }
         }
@@ -1097,14 +1107,12 @@ function Reset-LogTreeAcl {
         if (-not $entry.PSIsContainer -and $linkType -ne "HardLink") {
             # LinkType also reads empty for a hard-linked file it could not open, such as one whose
             # own list refuses the read or SYNCHRONIZE (measured 2026-11-30 on PowerShell 7.6 and
-            # 5.1), so the count is read again with fsutil, and a count it cannot read fails closed.
+            # 5.1), so the count is read again with fsutil, and a count it cannot read fails closed:
+            # the item is named and left, once its list is read, so an unread list still refuses.
             # By exit code and line count only: fsutil's text is translated on other languages.
             $names = @(& fsutil hardlink list $item)
-            if ($LASTEXITCODE -ne 0) {
-                & $note "the hard links of '$item' could not be read (fsutil exit $LASTEXITCODE), so its entries, which every name of it would share, were not changed"
-                continue
-            }
-            if (@($names | Where-Object { "$_".Trim() }).Count -gt 1) { $linkType = "HardLink" }
+            if ($LASTEXITCODE -ne 0) { $linkType = "Unread:$LASTEXITCODE" }
+            elseif (@($names | Where-Object { "$_".Trim() }).Count -gt 1) { $linkType = "HardLink" }
         }
         if (-not $entry.PSIsContainer -and $linkType -eq "HardLink") {
             & $note "'$item' has a hard link, so its entries, which every name of it shares, were not changed"
@@ -1119,6 +1127,10 @@ function Reset-LogTreeAcl {
         if ($acl) { try { $entries = @(Get-DaclEntry -Acl $acl) } catch { $acl = $null } }
         if (-not $acl) {
             & $note "the access list of '$item' could not be read, so nothing showed who else it lets in" $true
+        } elseif ($linkType -like "Unread:*") {
+            & $note ("the hard links of '$item' could not be read (fsutil exit $($linkType.Substring(7))), " +
+                "so its entries, which every name of it would share, were not changed. fsutil cannot " +
+                "read them on a network share")
         } else {
             $own = if ($acl.AreAccessRulesProtected) { $entries } else { @($entries | Where-Object { -not $_.Inherited }) }
             $owner = $null
@@ -1149,7 +1161,7 @@ function Reset-LogTreeAcl {
             try {
                 foreach ($child in @(Get-ChildItem -LiteralPath $item -Force -ErrorAction Stop)) { $pending.Enqueue($child) }
             } catch {
-                & $note "the contents of '$item' could not be listed ($($_.Exception.Message))"
+                & $note "the contents of '$item' could not be listed ($($_.Exception.Message)), so none of them was judged" $true
             }
         }
     }
@@ -3247,7 +3259,9 @@ function Build-EngineInstall {
         if ($Wheelhouse) {
             $stagedDeps = Join-Path $stage "deps"
             New-Item -ItemType Directory -Path $stagedDeps | Out-Null
-            $wheels = @(Get-ChildItem -LiteralPath $Wheelhouse -Filter '*.whl' -File -Force -ErrorAction Stop)
+            # By extension, not -Filter, whose pattern also matches an 8.3 short name ending .WHL.
+            $wheels = @(Get-ChildItem -LiteralPath $Wheelhouse -File -Force -ErrorAction Stop |
+                Where-Object { $_.Extension -eq '.whl' })
             if ($wheels.Count -eq 0) { throw "-Wheelhouse '$Wheelhouse' holds no .whl file. Nothing was installed." }
             foreach ($one in $wheels) { Copy-Item -LiteralPath $one.FullName -Destination $stagedDeps }
             $indexOptions = @("--no-index", "--find-links", $stagedDeps)
@@ -3468,20 +3482,31 @@ function ConvertTo-ComparablePath {
           PowerShell 7.6 and 5.1: Get-Item 'C:\PROGRA~1\COMMON~1' reads back 'C:\Program
           Files\Common Files').
       NOT RESOLVED, at least: a junction, a symbolic link or a mounted folder, each a path of its
-      own; a substituted or mapped drive; another share of this machine. A folder on the path that
-      cannot be read gives $null, so the caller decides what an uncompared path means.
+      own; a substituted or mapped drive; another share of this machine. $null, so the caller
+      decides what an uncompared path means, at least for: a folder on the path that cannot be
+      read; a part kept as written below a folder that cannot be listed; a name above the last that
+      ends in a space; and a name behind a device prefix that ends in a dot or a space or is '.'
+      or '..', which Windows takes as written there.
     #>
     param([Parameter(Mandatory)][string]$Path)
     $spelled = $Path
+    $device = $true
     if ($spelled -match '^[\\/]{2}[?.][\\/]UNC[\\/](.+)$') { $spelled = '\\' + $Matches[1] }
     elseif ($spelled -match '^[\\/]{2}[?.][\\/]([A-Za-z]:([\\/].*)?)$') { $spelled = $Matches[1] }
     elseif ($spelled -match '^[\\/]{2}[?.][\\/]') { return $null }
+    else { $device = $false }
+    # Behind a device prefix a name is taken as written, so 'x.' and 'x' are two folders there,
+    # and '.' and '..' are names; resolving them would merge folders Windows keeps apart.
+    if ($device -and $spelled -match '[ .]([\\/]|$)') { return $null }
     if ($spelled -match '^[\\/]{2}([^\\/]+)[\\/]([A-Za-z])\$(?:[\\/](.*))?$' -and
             $Matches[1] -in @('localhost', '127.0.0.1', [Environment]::MachineName)) {
         $spelled = "$($Matches[2]):\$($Matches[3])"
     }
     $full = ConvertTo-NormalPath $spelled
     if (-not $full) { return $null }
+    # GetFullPath keeps a space that ends a folder name above the last, and Get-Item, reading that
+    # folder as the last name, would drop it and merge it with another folder.
+    if ($full -match ' \\') { return $null }
     $top = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
     $tail = @()
     $probe = $full
@@ -3493,6 +3518,13 @@ function ConvertTo-ComparablePath {
             $tail = @(Split-Path -Leaf $probe) + $tail
             $probe = Split-Path -Parent $probe
         }
+        catch { return $null }
+    }
+    # Get-Item reads a name in a folder it cannot list as absent, so the part kept as written is
+    # trusted only below a folder that lists (measured: 'C:\System Volume Information\x' read as
+    # absent, unelevated).
+    if ($tail) {
+        try { $null = @(Get-ChildItem -LiteralPath $long -Force -ErrorAction Stop | Select-Object -First 1) }
         catch { return $null }
     }
     $joined = $long.TrimEnd('\')
@@ -3518,6 +3550,8 @@ function Test-PathAtOrInside {
 function Test-SamePath {
     <# $true when $Path and $Other name one folder, as Test-PathAtOrInside compares them, $false when they do not, and $null when either has no comparable spelling. #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Other)
+    # One string is one folder, whether or not it can be compared otherwise.
+    if ($Path.TrimEnd('\') -eq $Other.TrimEnd('\')) { return $true }
     $one = Test-PathAtOrInside -Path $Path -Root $Other
     $two = Test-PathAtOrInside -Path $Other -Root $Path
     if ($null -eq $one -or $null -eq $two) { return $null }
@@ -4471,7 +4505,10 @@ if ($ServiceAccount) {
     $storeDir = Split-Path -Parent $DbPath
     # A pair that cannot be compared is read, never skipped.
     $underData = (Test-PathAtOrInside -Path $storeDir -Root $DataDir) -eq $true
-    if (($SidChoice.SidType -eq "restricted") -and -not $underData -and -not $storeDir.StartsWith('\\')) {
+    # A share by its comparable spelling, so \\?\D:\ and \\localhost\D$\ are local here.
+    $storeSpelled = ConvertTo-ComparablePath $storeDir
+    $onShare = [bool]$storeSpelled -and $storeSpelled.StartsWith('\\')
+    if (($SidChoice.SidType -eq "restricted") -and -not $underData -and -not $onShare) {
         $writeDirs += $storeDir
     }
     foreach ($dir in $writeDirs) {
