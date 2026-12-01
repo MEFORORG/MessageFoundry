@@ -4510,9 +4510,8 @@ an operator declaring it on every destination, and the engine does not try to.
 ## Attesting a hop secure (`tls_hop_attested`)
 
 `tls_hop_attested = true` with a mandatory `tls_hop_attested_reason` says a hop **is** secure, by means
-the engine cannot see. The means that make a hop secure this way include at least a TLS-terminating
-proxy or sidecar in front of the connection, and an isolated segment with its own link-layer
-encryption. An enforcing refusal of a
+the engine cannot see. A TLS-terminating proxy or sidecar in front of the connection is the usual case.
+An isolated segment with its own link-layer encryption is the other. An enforcing refusal of a
 cleartext or verify-off hop then **ALLOWs** it
 ([ADR 0092](adr/0092-posture-keyed-transport-hop-refusal-refuse-the-insecure-phi-hop.md), owner ruling
 2026-09-24). That covers at least a non-loopback inbound bind without TLS, a cleartext egress hop, a

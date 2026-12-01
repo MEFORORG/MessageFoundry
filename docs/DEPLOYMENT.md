@@ -1084,10 +1084,10 @@ a PHI instance with **no** allow-list populated, and `block_unlisted_outbound` n
   shipped in PR #558) — each refuses a non-loopback bind without TLS, on the same paths and with the
   same effect as the MLLP guard: all four run through one function, `check_inbound_tls_exposure`.
   All four treat a bind host as loopback by matching it, as written, against the literal set
-  `_LOOPBACK_HOSTS` in that module, which holds at least `127.0.0.1`, `localhost`, `::1` and
-  `::ffff:127.0.0.1`. So, for example, an MLLP or HTTP bind on `127.0.0.2` is judged off loopback,
-  and a bind on `localhost` passes whatever that name resolves to. HTTP's separate peer-control
-  gate, `check_http_intake_auth`, uses the CIDR-aware `is_loopback_hop_host` instead. raw-TCP/X12 are
+  `_LOOPBACK_HOSTS` in that module, not against an address range. So, for example, an MLLP or HTTP
+  bind on `127.0.0.2` is judged off loopback, and a bind on `localhost`, which the set holds, passes
+  whatever that name resolves to. HTTP's separate peer-control gate, `check_http_intake_auth`, uses
+  the CIDR-aware `is_loopback_hop_host` instead. raw-TCP/X12 are
   plaintext-only, so for them the supported passes include loopback and `--allow-insecure-bind` (or its
   config twin `[security].require_encryption_for_remote = false`) under the clamp below. OS
   firewall/segmentation is still worth doing, but it clears none of these gates. So every inbound
