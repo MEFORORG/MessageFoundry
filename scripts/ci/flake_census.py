@@ -11,22 +11,23 @@ leads; it does NOT measure #4773's merge-queue flake rate. It only REPORTS: it n
 WHAT IT READS. The ``CI`` workflow (``ci.yml``) runs created in the window (default 7 days,
 ``--since``) on three events: ``push`` to ``main``, ``schedule`` and ``merge_group``. Each event is
 queried separately, because the runs API caps a ``created`` query at 1000 results; a query that
-reports more than it returned is printed as TRUNCATED rather than read as complete. A run seen on
+reports more than it returned is printed as TRUNCATED and makes the report INCOMPLETE. A run seen on
 two pages, because the list moved while it was paged, is counted once.
 
-FOR EACH FAILED RUN, each failed job that is not a roll-up (``report_ci_red._ROLLUP_JOBS``; ``CI
-gate`` mirrors only the jobs it needs, and names no test) and not advisory (:data:`_ADVISORY_JOBS`, which
-cannot fail a run) has its log read for the ``FAILED <node id>`` and ``ERROR <node id>`` lines of
-pytest's short test summary (a collection error's node id is its file), and for xdist's unindented
-``crashed while running '<node id>'`` line. ``FAILED``/``ERROR`` lines outside the summary block
-are not read. The log is the job's own record, so a failure is tied to the job that ran it.
+FOR EACH FAILED RUN, each job whose conclusion is ``failure`` that is not a roll-up
+(``report_ci_red._ROLLUP_JOBS``; ``CI gate`` mirrors only the jobs it needs, and names no test) and
+not advisory (:data:`_ADVISORY_JOBS`, which cannot fail a run) is checked for a readable log, which
+is searched for the ``FAILED <node id>`` and ``ERROR <node id>`` lines of pytest's short test summary
+(a collection error's node id is its file), and for xdist's unindented ``crashed while running
+'<node id>'`` line. ``FAILED``/``ERROR`` lines outside the summary block are not read. Some logs
+may not be read; see EXIT and KNOWN LIMITS. The log is the job's own record, so a failure is tied to the job that ran it.
 ``ci.yml`` also uploads junit artifacts, but their names carry the CI test shard and runner, not the
 job name, so tying one to a job would take a name heuristic; and a step killed by its timeout writes
 no junit at all.
 
 THE HEADER gives counts for some of what the census could not see: job logs it could not read, red
-runs where its checks found a gap (an INCOMPLETE verdict, exit 3; see EXIT), logs where pytest reported failures that the
-parser could not read (format drift), and pytest steps that ended with no summary. The cause of a
+runs where a check that sets INCOMPLETE failed (an INCOMPLETE verdict, exit 3; see EXIT), logs where
+pytest reported failures that the parser could not read (format drift), and pytest steps that ended with no summary. The cause of a
 missing summary is not known: a kill, a hang, a crash, an early stop, or a format change (a new
 banner or log prefix looks the same), so it is counted apart from drift but does not rule drift out.
 
@@ -101,18 +102,19 @@ KNOWN LIMITS. At least these can still misread:
     than read as TRUNCATED. Not measured.
   * A cancelled job whose log could not be read is keyed ``(job cancelled)`` only, not
     ``(log unreadable)``.
-  * Jobs are not read if their conclusion is neither ``failure`` nor ``cancelled``, if they are
-    advisory, or if they are roll-ups and another job is blamed.
-  * If a red run has no failed job outside its roll-ups and one cancelled job's log is readable,
-    another cancelled job's unread log is not a gap. A cancelled job with no usable id adds no
-    WARNING.
+  * Jobs are not read if their conclusion is neither ``failure`` nor ``cancelled``, or if they are
+    advisory. Roll-ups are read only if they failed and no other job is blamed. A run can therefore
+    have no row.
+  * If any job log in a run is readable, an unread log from a cancelled job does not set
+    INCOMPLETE. A cancelled job with no usable id adds no WARNING.
   * The jobs check compares the number of items read with the first page's total, so repeated jobs
-    or a total that changes can hide a missing job.
+    or a total that changes can hide a missing job. A repeated job can also raise the unread-log and
+    pytest counts.
   * A log with only whitespace or a byte-order mark counts as read. A malformed run can be skipped
     without being counted.
   * The check for an empty window covers all three events together, and cancelled runs count. So
-    one event can have no runs, or the window can have no runs that passed or failed, without being
-    a gap.
+    one event can have no runs, or the window can have no runs that passed or failed, without
+    setting INCOMPLETE.
 
 THE RATE is the red-run rate (JSON ``red_run_rate``), ``failed / (succeeded + failed)``, over the
 window's completed runs on all three events, real regressions included. It is NOT a flake rate, and
@@ -129,17 +131,18 @@ USAGE
 
 EXIT
     The report is LEADS ONLY, and says so in a printed notice and the JSON ``notice`` field: it can
-    miss failures or blame the wrong change. Exit 0 and ``no_known_gap`` mean only that this
-    script's own checks found no gap. They do NOT show that every failed job or failure was read;
-    see KNOWN LIMITS.
+    miss failures or blame the wrong change. Exit 0 and ``incomplete_check_failed: false`` mean
+    only that no check that sets INCOMPLETE failed. WARNING and NOTE counts do not change either
+    one. They do NOT show that every failed job or failure was read; see KNOWN LIMITS.
 
-    0  the report was produced and this script's checks found no gap. Some logs may still be
-       unread: see the header's WARNING lines and KNOWN LIMITS
-    3  the report was produced but is INCOMPLETE: one of this script's checks found a gap. The
-       header gives counts, but not always the run or the exact cause
+    0  the report was produced, and no check that sets INCOMPLETE failed. WARNING and NOTE counts
+       (``logs_unread``, ``pytest_unparsed``, ``pytest_unreported`` and ``change_unread`` in the
+       JSON) can still show gaps; see KNOWN LIMITS
+    3  the report was produced but is INCOMPLETE: a check that sets INCOMPLETE failed. Neither
+       output always gives the run or the exact cause
     2  a query for runs or jobs failed (a jobs list shorter than its first page's total counts as
-       failed), the quarantine list could not be read, or --since did not parse; nothing is
-       printed as though it were the whole window
+       failed), the quarantine list could not be read, or --since did not parse; no report is
+       printed
 """
 
 from __future__ import annotations
@@ -208,24 +211,28 @@ _CANCELLED = "cancelled"
 ATTRIBUTION_RULE = (
     "touched = the failing test's own file is in the run's change (push/schedule: the head "
     "commit's files; merge_group: <base>...<head>, read now); covered code is not considered; "
-    "an unreadable or possibly cut-off change counts as touched"
+    "where the change is unknown (causes include a file list unavailable, empty, malformed or "
+    "possibly cut off, or merge-queue ref not parsed), failures with a test id all read touched"
 )
 #: Printed in the text report and carried in the JSON, so no output reads as proof.
 NOTICE = (
     "Leads only. This report can miss failures or blame the wrong change. Check each candidate's "
-    "run logs before acting. `no_known_gap` and exit 0 mean only that this script's own checks "
-    "found no gap. They don't show that every failed job or failure was read. Being a candidate does not let a test into the "
+    "run logs before acting. Exit 0 and `incomplete_check_failed: false` mean only that no check "
+    "that sets INCOMPLETE failed. WARNING and NOTE counts do not change either one. They don't "
+    "show that every failed job or failure was read. Being a candidate does not let a test into the "
     "quarantine: only the rules in tests/timing_quarantine.txt decide that. The census does not "
     "read the advisory job that runs quarantined tests, so no rows, or only old ones, never show "
     "that a quarantined test is fixed or meets THE EXIT RULE."
 )
-#: What the ``quar`` column reads, printed with every text report.
+#: What the ``quar`` column (JSON ``quarantined``) reads: a rule line in the text report, and the
+#: JSON ``quar_rule``.
 QUAR_RULE = (
-    "quar = listed in THIS checkout's tests/timing_quarantine.txt, even with --repo; it may "
-    "differ from that repository's main"
+    "quar (JSON: quarantined) = listed in THIS checkout's tests/timing_quarantine.txt, even with "
+    "--repo; it may differ from that repository's main"
 )
-#: What the ``untouched`` and ``fails`` columns count, in both outputs.
-COUNT_RULE = "untouched and fails count RUNS, each test at most once per run"
+#: What the ``untouched`` and ``fails`` columns (JSON ``untouched`` and ``failures``) count: a rule
+#: line in the text report, and the JSON ``count_rule``.
+COUNT_RULE = "untouched, and fails (JSON: failures), count RUNS, each test at most once per run"
 CANDIDATE_RULE = (
     "candidate = failed untouched on >= 2 distinct changes in the window (a change is a PR where "
     "one can be read, else a head commit)"
@@ -423,7 +430,8 @@ def failures_for_run(
     ids_by_job: Mapping[int, list[str] | None],
     changed: frozenset[str] | None,
 ) -> list[Failure]:
-    """Every failure record one run holds: one per (job, node id), or one per job with no test id.
+    """The failure records built from this run's blamed jobs and parsed ids: one per (job, node id),
+    or one per job with no test id.
 
     These are records, not counts: :func:`aggregate` counts each key at most once per run, so a
     test that failed in two jobs or under two parameters of one run is one failed run. ``ids_by_job``
@@ -544,7 +552,9 @@ class Counts:
     #: Any other conclusion (``timed_out``, ``startup_failure``, ...): counted, shown, not in the
     #: rate, and not read for failures.
     other: dict[str, int] = field(default_factory=dict)
-    #: Red runs that named a test but whose change could not be read, so all read touched.
+    #: Red runs that named a test but whose change is unknown (causes include a file list
+    #: unavailable, empty, malformed or possibly cut off, or merge-queue ref not parsed), so their
+    #: failures with a test id all read touched.
     change_unread: int = 0
     #: Logs that showed pytest reporting failures yet yielded no id: the parser's positive floor.
     pytest_unparsed: int = 0
@@ -553,8 +563,9 @@ class Counts:
     pytest_unreported: int = 0
     #: Job logs that could not be read.
     logs_unread: int = 0
-    #: Red runs the census did not fully look at: a FAILED job's log could not be read, no job
-    #: log at all could be read, the jobs list was empty, or a run or failed job had no usable id.
+    #: Red runs where a check that sets INCOMPLETE failed. Zero does not mean the other runs were
+    #: fully read. Causes: a FAILED job's log could not be read, no job log at all could be read,
+    #: the jobs list was empty, or a run or failed job had no usable id.
     runs_unread: int = 0
 
     def add(self, run: Mapping[str, object]) -> None:
@@ -627,7 +638,7 @@ def _page(payload: object, key: str, path: str) -> tuple[list[dict[str, object]]
 
     A reply that is not an object, lacks either, or holds an item that is not an object RAISES
     rather than reading as a short or empty page: "no runs", or a dropped job, from a malformed
-    reply would print a window with no known gap and exit 0. A valid empty list is an empty page.
+    reply could give exit 0. A valid empty list is an empty page.
     """
     if not isinstance(payload, dict):
         raise RuntimeError(f"malformed {key} reply from {path}: not an object")
@@ -702,7 +713,7 @@ class Gh:
             found += jobs
             if len(jobs) < PAGE or len(found) >= total:
                 break
-        # A list cut short could drop the failed leg with no known gap: fail the query.
+        # A list cut short could drop the failed leg without setting INCOMPLETE: fail the query.
         if len(found) < first_total:
             raise RuntimeError(
                 f"jobs of run {run_id}: read {len(found)} of the {first_total} the first page named"
@@ -761,10 +772,10 @@ class Census:
     truncated: dict[str, tuple[int, int]]
 
     @property
-    def no_known_gap(self) -> bool:
-        """False when a check in this script found a gap. True does not show that every failed job
-        or failure was read."""
-        return not self.counts.runs_unread and not self.truncated and bool(self.counts.total)
+    def incomplete_check_failed(self) -> bool:
+        """True when a check that sets INCOMPLETE failed. False does not mean that every failed job
+        or failure was read; WARNING and NOTE counts do not change it."""
+        return bool(self.counts.runs_unread) or bool(self.truncated) or not self.counts.total
 
     def as_json(self) -> dict[str, object]:
         return {
@@ -786,7 +797,7 @@ class Census:
                 "runs_unread": self.counts.runs_unread,
             },
             "notice": NOTICE,
-            "no_known_gap": self.no_known_gap,
+            "incomplete_check_failed": self.incomplete_check_failed,
             "quar_rule": QUAR_RULE,
             "count_rule": COUNT_RULE,
             "truncated": {k: {"returned": a, "total": b} for k, (a, b) in self.truncated.items()},
@@ -839,7 +850,7 @@ def run_census(source: Source, since: str, quarantined: frozenset[str]) -> Censu
                         counts.pytest_unreported += 1
             # A failed job this census tried to read had no usable id or readable log, or no job
             # log was readable at all. If only some cancelled jobs' logs are unread, this does
-            # not count as a gap.
+            # not set INCOMPLETE.
             if failed_unread or all(ids is None for ids in ids_by_job.values()):
                 counts.runs_unread += 1
             # The change is read only when some log named a test: nothing else consults it.
@@ -869,17 +880,18 @@ def render(census: Census, limit: int) -> str:
         f"rule: {QUAR_RULE}",
         f"rule: {COUNT_RULE}",
     ]
-    if not census.no_known_gap:
+    if census.incomplete_check_failed:
         empty = "; the window held no completed runs" if not c.total else ""
         lines.append(
-            f"INCOMPLETE: {c.runs_unread} red run(s) were not fully read (causes include a "
-            f"missing log, jobs list or id) and {len(census.truncated)} event "
+            f"INCOMPLETE: {c.runs_unread} red run(s) where a check that sets INCOMPLETE failed "
+            f"(causes include a missing log, jobs list or id) and {len(census.truncated)} event "
             f"query(ies) were truncated{empty}; the rows below do not cover the whole window, and "
             "a zero below is not a clean window"
         )
     if c.logs_unread:
         lines.append(
-            f"WARNING: {c.logs_unread} job log(s) could not be read (missing or empty; stderr may give the reason)"
+            f"WARNING: {c.logs_unread} job log(s) could not be read, or were empty (stderr may "
+            "give the reason)"
         )
     if c.pytest_unparsed:
         lines.append(
@@ -895,8 +907,9 @@ def render(census: Census, limit: int) -> str:
         )
     if c.change_unread:
         lines.append(
-            f"WARNING: {c.change_unread} red run(s) had an unreadable or possibly cut-off change; "
-            "their failures all read touched"
+            f"WARNING: {c.change_unread} red run(s) had an unknown change (causes include a file "
+            "list unavailable, empty, malformed or possibly cut off, or merge-queue ref not "
+            "parsed); their failures with a test id all read touched"
         )
     for event, (got, total) in census.truncated.items():
         lines.append(
@@ -961,11 +974,11 @@ def main(argv: list[str] | None = None, source: Source | None = None) -> int:
     try:
         census = run_census(source or Gh(args.repo), since, quarantined)
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-        # Fail closed: a census missing part of its window must not print as the whole window.
+        # A failed query prints no report and exits 2.
         print(f"flake census: a query failed ({exc!r}); no report.", file=sys.stderr)
         return 2
     print(json.dumps(census.as_json(), indent=2) if args.json else render(census, args.limit))
-    return 0 if census.no_known_gap else 3
+    return 3 if census.incomplete_check_failed else 0
 
 
 if __name__ == "__main__":

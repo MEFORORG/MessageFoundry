@@ -247,7 +247,7 @@ def test_a_skipped_only_summary_before_a_non_pytest_failure_is_neither_drift_nor
 
 def test_a_red_run_with_no_jobs_makes_the_census_incomplete() -> None:
     census = mod.run_census(FakeSource([_run(1)], {1: []}, {}, {}), "x", frozenset())
-    assert (census.counts.runs_unread, census.no_known_gap) == (1, False)
+    assert (census.counts.runs_unread, census.incomplete_check_failed) == (1, True)
 
 
 def test_text_inside_a_summary_entry_does_not_close_the_block() -> None:
@@ -263,7 +263,7 @@ def test_a_red_run_with_no_readable_log_makes_the_census_incomplete(
     source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: None}, {})
     assert mod.main(["--since", "1d"], source=source) == 3
     out = capsys.readouterr().out
-    assert "INCOMPLETE: 1 red run(s) were not fully read" in out
+    assert "INCOMPLETE: 1 red run(s) where a check that sets INCOMPLETE failed" in out
     assert "WARNING: 1 job log(s) could not be read" in out
 
 
@@ -446,7 +446,7 @@ def test_the_text_report_prints_the_leads_only_notice(capsys: pytest.CaptureFixt
     assert "They don't show that every failed job or failure was read." in out
     assert "only the rules in tests/timing_quarantine.txt decide that" in out
     assert f"rule: {mod.QUAR_RULE}" in out
-    assert "untouched and fails count RUNS" in out
+    assert "untouched, and fails (JSON: failures), count RUNS" in out
     assert "totals include cancelled and other runs" in out
 
 
@@ -531,7 +531,7 @@ def test_an_unread_change_is_counted_and_warned() -> None:
     census = mod.run_census(source, "x", frozenset())
     assert census.counts.change_unread == 1
     assert census.rows[0].untouched == 0
-    assert "1 red run(s) had an unreadable" in mod.render(census, 10)
+    assert "1 red run(s) had an unknown change" in mod.render(census, 10)
 
 
 def test_runs_are_paged_deduplicated_by_id_and_stop_at_the_total() -> None:
@@ -669,7 +669,7 @@ def test_an_unreadable_failed_leg_makes_the_census_incomplete() -> None:
     cancelled = _job(11, "test shard 2 (ubuntu-latest, py3.14)") | {"conclusion": "cancelled"}
     source = FakeSource([_run(1)], {1: [failed, cancelled]}, {10: None, 11: _raw("ok")}, {})
     census = mod.run_census(source, "x", frozenset())
-    assert census.no_known_gap is False
+    assert census.incomplete_check_failed is True
 
 
 def test_an_unreadable_cancelled_leg_alone_is_only_a_warning() -> None:
@@ -679,25 +679,60 @@ def test_an_unreadable_cancelled_leg_alone_is_only_a_warning() -> None:
     census = mod.run_census(
         FakeSource([_run(1)], {1: [failed, cancelled]}, logs, {}), "x", frozenset()
     )
-    assert (census.no_known_gap, census.counts.logs_unread) == (True, 1)
+    assert (census.incomplete_check_failed, census.counts.logs_unread) == (False, 1)
 
 
 def test_an_empty_log_is_unreadable() -> None:
     source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: ""}, {})
     census = mod.run_census(source, "x", frozenset())
-    assert (census.counts.logs_unread, census.no_known_gap) == (1, False)
+    assert (census.counts.logs_unread, census.incomplete_check_failed) == (1, True)
 
 
-def test_the_json_says_no_known_gap_and_its_rules_not_complete(
+def _json_main(
+    capsys: pytest.CaptureFixture[str], source: FakeSource, *extra: str
+) -> tuple[int, dict[str, Any]]:
+    code = mod.main(["--since", "1d", "--json", *extra], source=source)
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_json_no_incomplete_check_failing_is_false_and_exit_zero(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: _log(f"FAILED {_FLAKY}")}, {})
-    assert mod.main(["--since", "1d", "--json"], source=source) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["no_known_gap"] is True
-    assert "complete" not in payload
+    code, payload = _json_main(capsys, source)
+    assert (code, payload["incomplete_check_failed"]) == (0, False)
+
+
+def test_json_one_incomplete_check_failing_is_true_and_exit_three(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: None}, {})
+    code, payload = _json_main(capsys, source)
+    assert (code, payload["incomplete_check_failed"]) == (3, True)
+
+
+def test_only_pytest_unparsed_leaves_it_false_with_the_count_and_warning(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    log = _raw("=== short test summary info ===", "FAILED: tests/test_x.py::t (a new format)")
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: log}, {})
+    code, payload = _json_main(capsys, source)
+    assert (code, payload["incomplete_check_failed"]) == (0, False)
+    assert payload["runs"]["pytest_unparsed"] == 1
+    assert mod.main(["--since", "1d"], source=source) == 0
+    assert "moved past the parser" in capsys.readouterr().out
+
+
+def test_the_json_drops_both_old_names_and_its_rules_name_the_json_keys(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: _log(f"FAILED {_FLAKY}")}, {})
+    _, payload = _json_main(capsys, source)
+    assert "complete" not in payload and "no_known_gap" not in payload
     assert payload["quar_rule"] == mod.QUAR_RULE
+    assert payload["quar_rule"].startswith("quar (JSON: quarantined) = listed in")
     assert payload["count_rule"] == mod.COUNT_RULE
+    assert "fails (JSON: failures)" in payload["count_rule"]
 
 
 def test_a_window_with_no_completed_runs_is_incomplete(capsys: pytest.CaptureFixture[str]) -> None:
