@@ -1782,12 +1782,19 @@ def test_a_data_directory_under_a_junction_is_refused_before_anything_changes(
   New-Item -ItemType Junction -Path $jdata -Target $target | Out-Null
   $extra['above'] = Get-DataDirLinkProblem -Path (Join-Path $jdata 'MessageFoundry')
   $extra['plain'] = Get-DataDirLinkProblem -Path $data
+  $ldata = Join-Path $root 'ldata'
+  New-Item -ItemType Directory -Path $ldata | Out-Null
+  New-Item -ItemType Junction -Path (Join-Path $ldata 'logs') -Target $target | Out-Null
+  $extra['logs'] = Get-DataDirLinkProblem -Path $ldata
 """,
         act="Set-SecureDataDirAcl -Path $jdata -Account $me",
     )
     assert "junction" in got["refusal"] and "was not locked down" in got["refusal"], got
     assert "jdata" in got["extra"]["above"] and "junction" in got["extra"]["above"], got
     assert got["extra"]["plain"] == "", f"CONTROL FAILED: a plain data directory was refused: {got}"
+    assert "logs" in got["extra"]["logs"] and "junction" in got["extra"]["logs"], (
+        f"a junctioned logs folder under a plain data directory was not refused: {got}"
+    )
 
 
 # --- the -LockConfigDir lockdown is READ BACK too (BACKLOG #5562) ----------------------------------
@@ -4776,13 +4783,15 @@ def test_a_rerun_names_stale_environment_entries_by_name_only(tmp_path: Path, ho
     got = _env_run(
         tmp_path,
         r"""
-    New-Svc 'Stale' @('MEFOR_VALUE_SCM=synthetic-scm-value') `
-      @('MEFOR_STORE_KEY=synthetic-key=tail-part', 'continued-value-text') `
+    New-Svc 'Stale' @('MEFOR_LOG_SCM=synthetic-scm-value', 'MEFOR_VALUE_SCM=synthetic-env-value') `
+      @('MEFOR_STORE_KEY=', 'SyntheticKeyPartTwo0123456789abcdef=', 'continued-value-text') `
       @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets', 'MEFOR_ALLOW_X=synthetic-extra', '=C:=C:\x')
     New-Svc 'Clean' $null $null @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets', 'mefor_custody_directory=C:\PD\c')
     New-Svc 'Bare' $null $null $null -NoParams
     $res['stale'] = @(Get-StaleServiceEnvironment -ServiceName 'Stale' -ServicesKey $root)
     $res['clean'] = @(Get-StaleServiceEnvironment -ServiceName 'Clean' -ServicesKey $root)
+    $res['notHost'] = @(Get-StaleServiceEnvironment -ServiceName 'Clean' -ServicesKey $root `
+      -Owned @('MEFOR_SECRETS_DIRECTORY'))
     $res['bare'] = @(Get-StaleServiceEnvironment -ServiceName 'Bare' -ServicesKey $root)
     $res['absent'] = @(Get-StaleServiceEnvironment -ServiceName 'Absent' -ServicesKey $root)
 """,
@@ -4790,14 +4799,22 @@ def test_a_rerun_names_stale_environment_entries_by_name_only(tmp_path: Path, ho
     )
     stale = " | ".join(got["stale"])
     assert len(got["stale"]) == 3, f"one line per list holding a stale entry: {got['stale']}"
-    for name in ("MEFOR_VALUE_SCM", "MEFOR_STORE_KEY", "MEFOR_ALLOW_X"):
+    for name in ("MEFOR_LOG_SCM", "MEFOR_STORE_KEY", "MEFOR_ALLOW_X"):
         assert name in stale, f"{name} is not named: {stale}"
-    for secret in ("synthetic", "tail-part", "continued", "C:\\PD"):
-        assert secret not in stale, f"part of a value was printed ({secret!r}): {stale}"
-    assert "1 string(s) not shown" in stale, f"a string with no name was not counted: {stale}"
+    # A key's second string, an env() value's name, and a string with no name are counted.
+    for secret in ("Synthetic", "synthetic", "continued", "C:\\PD", "MEFOR_VALUE_SCM"):
+        assert secret not in stale, (
+            f"part of a value, or a value's name, was shown ({secret!r}): {stale}"
+        )
+    assert "SCM Environment: MEFOR_LOG_SCM; 1 string(s) not shown" in stale, stale
+    assert "AppEnvironment: MEFOR_STORE_KEY; 2 string(s) not shown" in stale, stale
     assert "MEFOR_SECRETS_DIRECTORY" not in stale, f"the installer's own entry is stale: {stale}"
     assert got["clean"] == [] and got["bare"] == [] and got["absent"] == [], (
         f"CONTROL FAILED: a service with nothing stale was named: {got}"
+    )
+    # Spelled in lower case here, so it is counted rather than named; either way it is stale.
+    assert len(got["notHost"]) == 1 and "AppEnvironmentExtra" in got["notHost"][0], (
+        f"a custody entry is not this run's own when it does not read the host provider: {got}"
     )
 
 

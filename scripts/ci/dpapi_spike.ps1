@@ -88,7 +88,7 @@ if (-not (Test-Path -LiteralPath $PythonExe)) { throw "No interpreter at $Python
 
 # --- the installer's own definitions ---------------------------------------------------------------
 $lifted = @(
-    "Get-FilePinProblem", "Get-BroadWriteHolders", "Set-AdminOnlyAcl", "New-AdminOnlyFolder",
+    "Get-FilePinProblem", "Get-DaclEntry", "Get-BroadWriteHolders", "Set-AdminOnlyAcl", "New-AdminOnlyFolder",
     "Get-NssmHomeProblem",
     "Save-PinnedNssm", "Resolve-Nssm", "Get-ServiceImageProblem", "Set-ServiceImage",
     "Set-ServiceAccount", "Disable-RefusedService", "Set-ServiceLogonRight", "New-SeceditWorkDirectory",

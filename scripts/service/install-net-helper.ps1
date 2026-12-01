@@ -148,6 +148,12 @@ function Get-DaclEntry {
       callback (conditional) and compound entries come back with Plain false, so a caller can
       refuse what it cannot judge.
 
+      WHAT "RAW" MEANS HERE: the binary form of the descriptor Get-Acl returns, which .NET builds
+      from the stored one and may already have normalized. At least a null DACL comes back from
+      Get-Acl as an allow for Everyone, which is read as one. The two branches below for a kind
+      this does not know and for a missing DACL fail closed for a descriptor that reaches them;
+      nothing here shows that one from Get-Acl can.
+
       AN ENTRY OF A KIND THIS DOES NOT KNOW, such as a custom entry or an audit type in a DACL,
       comes back as an allow with an empty Sid and every access bit set: a grant until shown
       otherwise. A NULL DACL, which lets everyone in, comes back as one such allow for Everyone.
@@ -701,7 +707,8 @@ function Invoke-HelperNssm {
       the service would use a path other than the one this script checked (Assert-NoNssmExpansion).
       And each argument is escaped for this host (ConvertTo-NativeArgument), so a quote or a
       trailing backslash in a path with a space in it reaches nssm as it is on Windows PowerShell
-      5.1 too. Every value passed here derives from -InstallDir, which is operator input.
+      5.1 too. Both apply to every argument, the service name, display name and description
+      included; the paths passed here derive from -InstallDir, which is operator input.
     #>
     param([Parameter(Position = 0, ValueFromRemainingArguments = $true)]$NssmArgs)
     foreach ($arg in @($NssmArgs)) { Assert-NoNssmExpansion "$arg" }

@@ -512,13 +512,17 @@ Service Control Manager's `Environment` value on the service's own key. So a rei
 reset the service would keep a stale `MEFOR_` override, or a secret, in force (BACKLOG #6310).
 The install script therefore **refuses**, before anything acts, when the service already exists
 and any of those lists holds an entry it did not write, and it refuses when it cannot read one.
-The entries it writes are `MEFOR_SECRETS_DIRECTORY` and `MEFOR_CUSTODY_DIRECTORY` in
-`AppEnvironmentExtra`. The refusal names each other entry by its name only, the text before its
-first `=` when that is a variable name, and counts any other string without showing it, so no
-part of a value reaches the console.
+The entries it writes are `MEFOR_SECRETS_DIRECTORY` in `AppEnvironmentExtra`, and
+`MEFOR_CUSTODY_DIRECTORY` there when it reads `[store].key_provider = 'host'`. The refusal names
+an entry by the text before its first `=` only when that text is an engine setting's name,
+`MEFOR_` then capitals, digits and `_`, and not an `env()` value's `MEFOR_VALUE_` name; it counts
+every other string without showing it. A value written across several strings puts its later
+part in a string of its own, and only a part that happens to start with `MEFOR_` could be shown,
+which is the residual. An entry you set on purpose, such as one another guide in `docs/` tells
+you to add, is named like any other.
 
-Remove each named entry, keeping the installer's two, and re-run. For example, elevated, to drop
-`MEFOR_EXAMPLE` from `AppEnvironmentExtra`:
+Remove each named entry you did not set on purpose, keeping the installer's own, and re-run. For
+example, elevated, to drop `MEFOR_EXAMPLE` from `AppEnvironmentExtra`:
 
 ```powershell
 $key = "HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry\Parameters"
@@ -527,15 +531,23 @@ $kept = @((Get-Item -LiteralPath $key).GetValue('AppEnvironmentExtra') |
 Set-ItemProperty -LiteralPath $key -Name AppEnvironmentExtra -Type MultiString -Value $kept
 ```
 
+A string the refusal counts without showing has to be found by reading the list yourself, on
+the console of the host, where nothing is logged: `(Get-Item -LiteralPath $key).GetValue('AppEnvironment')`
+for NSSM's lists, and the same on `HKLM:\SYSTEM\CurrentControlSet\Services\MessageFoundry` with
+`'Environment'` for the SCM's. Remove it the same way, by what it starts with.
+
 Do not clear the whole of `AppEnvironmentExtra` with `nssm reset`: the rerun reads the secrets
 directory the service names from it. Without that entry it falls back to `-SecretsDir` or the
 default directory, and it refuses a directory that already exists and that the service does not
 name, as the default is after an earlier install made it.
 
-To keep the entries instead, pass **`-KeepServiceEnvironment`**. The install goes on with a
-warning naming them, and they stay in force. The script then reads its own inputs from those
-lists as the service would: `AppEnvironmentExtra` wins, else a non-empty `AppEnvironment`
-replaces the environment, else the SCM's `Environment` value counts. That covers at least
+To keep the entries instead, pass **`-KeepServiceEnvironment`**. It keeps all of them; there is
+no choice per entry. The install goes on with a warning naming them, and they stay in force. The
+script then reads its own inputs from those three lists in the order NSSM builds the service's
+environment from them: `AppEnvironmentExtra` wins, else a non-empty `AppEnvironment` replaces the
+environment, else the SCM's `Environment` value counts. It does not read the machine-wide
+environment, which the service also inherits when `AppEnvironment` is empty, so a setting made
+only there is not seen by the script. That covers at least
 `MEFOR_STORE_KEY_PROVIDER`, `MEFOR_SECRETS_DIRECTORY` and `MEFOR_CUSTODY_DIRECTORY`. The engine
 applies its own refusals to those lists at every start whatever the script did (see [Protect the
 store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)).
@@ -1411,9 +1423,9 @@ icacls "C:\ProgramData\MessageFoundry\logs" /inheritance:r `
 ```
 
 The install script does part of this itself (BACKLOG #6309). It refuses a `-DataDir` that is, or
-sits under, a junction, a link or a mounted volume, before anything acts, again just before it
-makes the folder, and again just before it locks it, since icacls follows a junction to its
-target. After the data directory's own lockdown it walks the `logs` folder and every file in it
+sits under, a junction, a link or a mounted volume, or whose `logs` folder is one, before anything
+acts, again just before it makes the folder, and again just before it locks it, since icacls
+follows a junction to its target. After the data directory's own lockdown it walks the `logs` folder and every file in it
 without `icacls /T`, which follows a junction: an owner other than SYSTEM, Administrators or the
 service account becomes Administrators, the broad principals and every other account's own
 grant are removed by SID, and each item is read back. It leaves a deny entry where it is, and
