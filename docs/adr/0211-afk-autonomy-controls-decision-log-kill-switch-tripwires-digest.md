@@ -648,8 +648,8 @@ the rest.
 
 | Section 4.4 tripwire | Since this amendment |
 |---|---|
-| A diff touching Class C paths | **Stopped for a `git commit` the hook can read, with known gaps.** The hook stops a `git commit` whose diff, as the index and work tree stand BEFORE the call runs, includes a Class C path. During a merge, a cherry-pick or a revert, the diff is taken against the tree git produces by itself (`git merge-tree`), so what git merged cleanly is not the commit's own change, and a resolution or an added edit is. It does not stop at least: a Class C change staged or written by an earlier command in the same call (`git add <path> && git commit`, `git add -A; git commit`), which is the commonest way a session commits; a commit made any other way (an alias, `commit-tree`, a rebase, merge, cherry-pick, revert or `am` that commits itself, a script, or `git commit` run through `xargs`, `timeout`, `eval`, `Invoke-Expression` and the like); a commit whose repository or index the text moves or does not name (`--git-dir`, `GIT_DIR`, `GIT_INDEX_FILE`, a variable), which is not judged at all; paths outside plan section 3's text as a path can say it, such as `.github/actions/` and plugin hook files (review finding 7); and, in a clone whose origin URL is not in a GitHub form, the engine-only and korus-only paths (finding 5, not confirmed for the cloud proxy). A stopped rebase is judged against HEAD, so a replayed change is stopped again (finding 10). |
-| The same permission denial twice | **Stopped from the next attempt on**, for a Bash or PowerShell call whose exact text the session's transcript shows denied twice in a row since the last owner turn. The two denials are not stopped; nothing sees a denial before it happens. Not stopped: a denial of another tool, a denial by a hook, and a retry with different text. |
+| A diff touching Class C paths | **Stopped for a `git commit` the hook can read, with known gaps.** The hook stops a `git commit` whose diff, as the index and work tree stand BEFORE the call runs, includes a Class C path. During a merge, a cherry-pick or a revert, the diff is taken against the tree git produces by itself (`git merge-tree`), so what git merged cleanly is not the commit's own change, and a resolution or an added edit is. A file that an earlier `git add`, `git rm` or `git mv` in the same call names as a literal path is judged by its name too. **`git add <paths> && git commit` is the commonest way a session here commits, and only that literal-path form is covered.** A commit in a repository, work tree or index the call moves (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR given a value, or `--git-dir`, `--work-tree` or `--bare`) is stopped whatever it touches, with an approval code taken from the command's text; a mention that sets no value (`export GIT_DIR`, `declare -p`, a read, `= $null`) leaves the commit judged. It does not stop at least: a Class C change staged by a broad form earlier in the same call (`git add -A`, `git add .`, a directory, a glob, a variable) or written and committed with `-a`, which a check at the pre-commit stage would see, but `--no-verify` skips that stage, and the check is owed, not built; a commit made any other way (an alias, `commit-tree`, a rebase, merge, cherry-pick, revert or `am` that commits itself, a script, or `git commit` run through `xargs`, `timeout`, `eval`, `Invoke-Expression` and the like); a commit whose directory or paths the text does not tell (a variable), and a repository or index moved in a way the hook does not read (a variable sourced from a file, an inherited environment); paths outside plan section 3's text as a path can say it, such as `.github/actions/` and plugin hook files (review finding 7); and, in a clone whose origin URL is not in a GitHub form, the engine-only and korus-only paths (finding 5, not confirmed for the cloud proxy). A stopped rebase is judged against HEAD, so a replayed change is stopped again (finding 10). PowerShell reads a `#` after any `)` or `}` as a comment and the hook reads on, so a commit PowerShell never runs can be stopped: a false stop, never a hidden act. |
+| The same permission denial twice | **Stopped from the next attempt on**, for a Bash or PowerShell call whose exact text the session's transcript shows denied twice in a row since the last owner turn. The two denials are not stopped; nothing sees a denial before it happens. The stop takes no approval code: an owner turn already starts the count again. Not stopped: a denial of another tool, a denial by a hook, and a retry with different text. |
 | `main` red for more than two hours | **Inert: stops nothing until a writer for `data.mainRedSince` exists.** The hook would stop `gh pr merge` and a REST merge when the PR-state cache's `data.mainRedSince` is over two hours old, but `scripts/coord/pr_state.py` does not write that field, and no writer is built. |
 | Two seats on one item | **Not built.** Claiming an item another worktree holds is already refused by `claim.ps1`, and a code commit citing it by `claim_check.py`; the takeover, `claim.ps1 -Release -Force`, is BACKLOG #3998's act; unclaimed work leaves nothing local to read. |
 
@@ -658,16 +658,20 @@ hook spools a `tripwire` record with outcome `stopped`, which the digest lists u
 tripwire hits*. The digest's *Class C questions for you, bundled* lists `decision` records only, so
 the deny reason tells the session to take the act to the owner itself.
 
-**Only the owner's own turn approves a stopped act, one act at a time.** Each stopped act gets an
-approval code, a hash of the act: for a commit, the repository, HEAD and the full diff of its Class C
-paths. The act runs only when the session's most recent owner turn in its transcript names that
-code after `MEFOR-CLASS-C-OWNER-OK`, and a call with several stopped acts needs every code. The
+**Only the owner's own turn approves a stopped commit or merge, one act at a time.** Each gets an
+approval code, a hash of the act: for a commit, the repository, HEAD, the full diff of its Class C
+paths, the content of each Class C file an earlier add in the call named, and every word of the
+commit's own command in order, so `--no-verify`, `--amend` or another message on the same content is
+another act. The act runs only when the session's most recent owner turn in its transcript names
+that code after `MEFOR-CLASS-C-OWNER-OK`, and a call with several stopped acts needs every code. The
 hook reads owner turns as the same-denial tripwire does, so a peer's message, a subagent's brief,
 a meta or injected entry, an AskUserQuestion answer and anything the session writes, its command
-included, approve nothing; a Builder subagent's transcript holds no owner turn, so nothing approves
-a Builder's stopped act. Other content, or another HEAD, is another act. An approved run is
-recorded with outcome `owner-approved`. At least one gap is known: an app notice with no origin
-field passes the owner-turn test.
+included, approve nothing. **Nothing approves a subagent's stopped act, at least when the payload
+carries `agent_id`:** the approval then reads no transcript at all, never the session's own, which
+holds the parent's turns. Whether a subagent's payload always carries `agent_id` is not measured.
+Other content, or another HEAD, is another act. An approved run is recorded with outcome
+`owner-approved`. At least one gap is known: an app notice with no origin field passes the
+owner-turn test.
 
 **Class B tightenings under a Class C path are stopped too.** Plan section 3 keeps "the tightening and
 follow-on edits that Class B names" out of Class C. A path cannot say whether an edit tightens, so
@@ -676,5 +680,8 @@ every commit touching one is stopped, and goes to the owner.
 **Unreadable input fails open**, as the rest of the hook does, **except for the approval**: a
 transcript that is missing or cannot be read approves nothing, so a stop decided from git or the
 cache stays, and the hook says so on stderr. An unexpected error anywhere still ends the hook with
-no answer, which lets the call run. Reading the transcript tail runs on every shell call; it cost
-about 140 ms in a fresh process over a 4.5 MB transcript holding denials.
+no answer, which lets the call run. Generic read failures and dialect disagreement stay
+record-only, at least: a git call that fails or runs past its time budget, a transcript or cache
+that cannot be read, a stop that only a reading other than the running shell's own would see, and
+an unexpected error. Reading the transcript tail runs on every shell call; it cost about 140 ms in
+a fresh process over a 4.5 MB transcript holding denials.
