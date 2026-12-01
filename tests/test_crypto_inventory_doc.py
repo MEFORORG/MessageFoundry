@@ -269,15 +269,18 @@ def test_review_cadence_ties_to_this_guard() -> None:
 # class is gone (BACKLOG #1279, ADR 0186) and that spelling is refused at load (ADR 0118).
 _AT_REST_ROW_PREFIX = "| Store-at-rest cipher — in-process"
 
-# Two words the retired rule's text used that §4 does not otherwise use, matched case-folded over all
-# of §4. This catches those two spellings only, not every restatement of the rule. If an accurate new
-# sentence needs one of them, narrow the match rather than reword true prose.
-_RETIRED_DATA_CLASS_WORDS = ("data_class", "non-phi")
+# Three phrasings the retired rule's text used that §4 does not otherwise use, matched case-folded over
+# all of §4. This catches those spellings only, not every restatement of the rule. If an accurate new
+# sentence needs one of them, narrow the match rather than reword true prose. "synthetic instance" is
+# the TOTP row's old wording; a bare "synthetic" would match true prose, at least ADR 0186's title.
+_RETIRED_DATA_CLASS_WORDS = ("data_class", "non-phi", "synthetic instance")
 
-# The false phrasings the row carried before BACKLOG #5270, plus two planted variants: the opt-out's
-# refused environment spelling and a key no settings model has. The negative control below feeds each
-# back through the checker, so every arm of the guard is shown to fire.
+# The false phrasings the at-rest row carried before BACKLOG #5270, the TOTP row's sentence on the
+# same rule, and two planted variants: the opt-out's refused environment spelling and a key no settings
+# model has. The negative control below feeds each back through the checker, so every arm of the guard
+# is shown to fire.
 _RETIRED_AT_REST_TEXT = (
+    "An unkeyed synthetic instance runs the identity cipher, so there it is plaintext.",
     "every built-in environment (`dev`/`staging`/`prod`) derives `data_class=phi`",
     "The identity/plaintext cipher runs only on a **synthetic / non-PHI** instance",
     "via the loud, audited `[store].allow_unencrypted_phi` opt-out",
