@@ -465,20 +465,14 @@ def test_end_to_end_a_logged_decision_is_sampled_and_rated(sb: Sandbox) -> None:
 
 
 # --- Refusal-affected work (decision.ps1's header, TAGS, cites the rule) -----------------------
+#
+# Lander hold on PR 3508 at 2166a4553b1: every tagged decision is listed the same way, with no
+# outcome, undo, reason or link hint; other tagged records are only counted.
 
 REFUSAL = "## Refusal-affected work"
 REFUSAL_NONE = "None: no record read in the window carries the tag `refusal-affected-work`."
 REFUSAL_UNREAD = "The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list."
-HIDDEN = (
-    "its outcome and undo are hidden, because it may still be blind, is linked to a decision "
-    "that may be, or has a link that could not be checked"
-)
-# A hidden record that is not a decision names nothing of itself, and no line says when a hidden
-# record will show (Lander holds on PR 3508).
-HIDDEN_OTHER = (
-    "- a tagged record, hidden because it is linked to a decision that may still be blind, "
-    "or a link could not be checked"
-)
+NOT_SHOWN = "outcome and undo are not shown in this section"
 NOT_C = "[Class B, not C as the ruling requires]"
 NOTE_ONLY = (
     "[Class B; tag appears in the note only; check whether this is a tagged record, because "
@@ -497,73 +491,66 @@ def refusal_section(out: str) -> list[str]:
     return lines[1:]
 
 
-def test_refusal_affected_work_lists_each_tagged_record_and_no_other(sb: Sandbox) -> None:
-    """The positive control is the tagged records themselves: a filter that matched nothing would
-    leave the section at its none line, and the equality below would fail on it."""
-    tagged = rec(item="4100", seat="builder", undo="withdraw it", tags=[TAG], **C)
-    # The window's first day is in; the day before it is not.
+def line(r: dict[str, Any], warn: str = "", flag: str = "") -> str:
+    """The one form every tagged decision takes."""
+    return (
+        f"- `{r['id']}` decision, seat {r['seat']}, item {r['item']}"
+        f"{' ' + warn if warn else ''}{flag}: {NOT_SHOWN}"
+    )
+
+
+def counted(n: int) -> str:
+    return f"{n} tagged record(s) that are not decisions are not listed here."
+
+
+def test_refusal_affected_work_lists_every_tagged_decision_the_same_way(sb: Sandbox) -> None:
+    """Linked to a blind decision, unlinked, or linked to a record the digest cannot read: the
+    same form, and no outcome, undo, reason or link hint. The tagged decisions themselves are the
+    positive control: a filter that matched nothing would leave only the None line."""
+    blind = rec(item="8", recommendation="go", undo="blind-undo")
+    plain = rec(item="1", undo="u-plain", tags=[TAG], **C)
+    answer = rec("outcome", item="1", ref=plain["id"], outcome="answered-secret", **C)
+    linked = rec(item="2", undo="u-linked", buildsOn=[blind["id"]], tags=[TAG], **C)
+    unread_ref = f"d{days_before(3).replace('-', '')}T120000000-abcdef"
+    unread = rec(item="3", undo="u-unread", ref=unread_ref, tags=[TAG], **C)
+    seed_vault(sb, [blind, plain, answer, linked, unread])
+    lines = refusal_section(digest(sb, "-Sample", "0"))
+    assert lines == [line(plain), line(linked), line(unread)], lines
+    text = "\n".join(lines)
+    for leak in ("u-", "answered", "blind", "linked to", "may still", "could not be checked"):
+        assert leak not in text, leak
+
+
+def test_refusal_affected_work_reads_the_window_and_skips_untagged_records(sb: Sandbox) -> None:
     first = rec(day=days_before(59), item="4101", tags=["other", TAG], **C)
     outside = rec(day=days_before(60), item="4104", tags=[TAG], **C)
-    # The section shows a later outcome record's outcome, as the decision list does.
-    later = rec("outcome", ref=tagged["id"], outcome="answered", seat="lander", **C)
-    untagged = rec(item="4102", undo="untagged undo", tags=["other"], **C)
-    old_schema = rec(item="4103", undo="old-schema undo", **C)  # no `tags` field at all
-    seed_vault(sb, [tagged, first, outside, later, untagged, old_schema])
+    untagged = rec(item="4102", tags=["other"], **C)
+    old_schema = rec(item="4103", **C)  # no `tags` field at all
+    seed_vault(sb, [first, outside, untagged, old_schema])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [line(first)]
+
+
+def test_refusal_affected_work_counts_other_tagged_records_without_ids(sb: Sandbox) -> None:
+    """Linked to a blind decision or not, a tagged record that is not a decision is only counted,
+    and no id, seat or item of it appears in the section."""
+    blind = rec(item="8", recommendation="go")
+    reversal = rec(
+        "outcome", item="81", ref=blind["id"], outcome="reversed", seat="lander", tags=[TAG]
+    )
+    loose = rec("outcome", item="82", outcome="done", seat="lander", tags=[TAG], **C)
+    trip = rec("tripwire", item="83", note=f"{TAG}: git push", seat="lander", **C)
+    decided = rec(item="1", tags=[TAG], **C)
+    seed_vault(sb, [blind, reversal, loose, trip, decided])
     lines = refusal_section(digest(sb, "-Sample", "0"))
-    assert lines == [
-        f"- `{first['id']}` decision, seat manager, item 4101: outcome pending; undo: none named",
-        f"- `{tagged['id']}` decision, seat builder, item 4100: outcome answered; "
-        "undo: withdraw it",
-    ], lines
+    assert lines == [line(decided), counted(3)], lines
+    text = "\n".join(lines)
+    for leak in (reversal["id"], loose["id"], trip["id"], blind["id"], "81", "82", "83", "lander"):
+        assert leak not in text, leak
 
 
-def test_refusal_affected_work_reads_hand_posted_and_interim_forms(sb: Sandbox) -> None:
-    """Another case, a bare string, and the tag as a bare word in the note (the interim form
-    decision.ps1's header names) are all listed; the tag joined to other characters is not."""
-    upper = rec(item="1", tags=["Refusal-Affected-Work"], **C)
-    bare = rec(item="2", tags=TAG, **C)
-    noted = rec(item="3", note=f"{TAG}: the push was refused", **C)
-    # Punctuation around the word still counts, as korus writes it in backticks.
-    wrapped = [
-        rec(item=str(n), note=note, **C)
-        for n, note in enumerate((f"logged as {TAG}.", f"({TAG})", f"`{TAG}`", f"tag={TAG}"), 4)
-    ]
-    joined = [
-        rec(item=str(n), note=note, **C)
-        for n, note in enumerate((f"not-{TAG}-x", f"{TAG}_followup", f"x_{TAG}"), 8)
-    ]
-    seed_vault(sb, [upper, bare, noted, *wrapped, *joined])
-    lines = refusal_section(digest(sb, "-Sample", "0"))
-    listed = [ln.split("`")[1] for ln in lines]
-    assert listed == [r["id"] for r in (upper, bare, noted, *wrapped)], lines
-
-
-def test_refusal_affected_work_flags_a_tagged_decision_that_is_not_class_c(sb: Sandbox) -> None:
-    """A hand-posted record with the tag in its tags does not pass decision.ps1's Class C check, so
-    the digest names the breach. One with the tag only in its note may merely mention it, so it
-    gets a question instead, and is still listed. Both are rated, so outcome and undo show."""
-    tagged = rec(item="8", tags=[TAG], undo="t")
-    noted = rec(item="9", note=TAG, undo="u")
-    rated = [
-        rec("rating", item=r["item"], ref=r["id"], rating="agree", seat="owner")
-        for r in (tagged, noted)
-    ]
-    seed_vault(sb, [tagged, noted, *rated])
-    assert refusal_section(digest(sb, "-Sample", "0")) == [
-        f"- `{tagged['id']}` decision, seat manager, item 8 {NOT_C}: outcome pending; undo: t",
-        f"- `{noted['id']}` decision, seat manager, item 9 {NOTE_ONLY}: outcome pending; undo: u",
-    ]
-
-
-def test_refusal_affected_work_splits_a_hand_posted_tags_string(sb: Sandbox) -> None:
-    """A hand-posted `tags` string holding several tags, split at commas and whitespace, newlines
-    included, still matches whole tags; a longer tag that contains this one does not."""
-    pair = rec(item="1", tags=f"other, {TAG}", **C)
-    lines_ = rec(item="2", tags=f"other\n{TAG}", **C)
-    longer = rec(item="3", tags=f"other {TAG}-extra", **C)
-    seed_vault(sb, [pair, lines_, longer])
-    lines = refusal_section(digest(sb, "-Sample", "0"))
-    assert [ln.split("`")[1] for ln in lines] == [pair["id"], lines_["id"]], lines
+def test_refusal_affected_work_counts_others_alone_without_the_none_line(sb: Sandbox) -> None:
+    seed_vault(sb, [rec("outcome", item="5", outcome="done", tags=[TAG], **C)])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [counted(1)]
 
 
 def test_refusal_affected_work_prints_none_when_nothing_is_tagged(sb: Sandbox) -> None:
@@ -577,141 +564,65 @@ def test_refusal_affected_work_shows_with_the_kill_switch_on(sb: Sandbox) -> Non
     seed_vault(sb, [tagged])
     out = digest(sb, "-Sample", "0")
     assert "Kill switch: **ON**" in out
-    assert refusal_section(out) == [
-        f"- `{tagged['id']}` decision, seat manager, item 7: outcome pending; undo: revert it"
-    ]
+    assert refusal_section(out) == [line(tagged)]
 
 
-@pytest.mark.parametrize("sample", ["0", "1"])
-def test_refusal_affected_work_hides_an_unrated_class_b_decisions_give_aways(
-    sb: Sandbox, sample: str
-) -> None:
-    """Drawn or not, an unrated Class B decision may still be drawn blind by a later run, so its
-    outcome and undo stay hidden, and so does a tagged record about it."""
-    tagged = rec(item="8", recommendation="go", undo="secret undo", tags=[TAG])
-    reversal = rec("outcome", item="8", ref=tagged["id"], outcome="reversed", tags=[TAG])
-    seed_vault(sb, [tagged, reversal])
-    out = digest(sb, "-Sample", sample)
-    assert refusal_section(out) == [
-        f"- `{tagged['id']}` decision, seat manager, item 8 {NOT_C}: {HIDDEN}",
-        HIDDEN_OTHER,
-    ]
-    # The day's decision list shows an undrawn decision's outcome, as it did before this section,
-    # so with no draw only the section is checked; with one, the whole digest is.
-    shown = out if sample == "1" else "\n".join(refusal_section(out))
-    assert "secret undo" not in shown and "outcome reversed" not in shown
-
-
-def test_refusal_affected_work_shows_a_rated_class_b_decisions_outcome_and_undo(
-    sb: Sandbox,
-) -> None:
-    """The negative control for the hiding above: once the owner has rated it, a Class B
-    decision is no longer blind, so its outcome and undo show."""
-    tagged = rec(item="8", recommendation="go", undo="shown undo", tags=[TAG])
-    rating = rec("rating", item="8", ref=tagged["id"], rating="agree", seat="owner")
-    seed_vault(sb, [tagged, rating])
+def test_refusal_affected_work_flags_a_tagged_decision_that_is_not_class_c(sb: Sandbox) -> None:
+    """In its tags, a Class B decision is named as a breach; in its note only, it gets the
+    question; Class C gets neither. The class is printed in full, so B and C read apart."""
+    tagged = rec(item="8", tags=[TAG])
+    noted = rec(item="9", note=TAG)
+    fine = rec(item="10", tags=[TAG], **C)
+    seed_vault(sb, [tagged, noted, fine])
     assert refusal_section(digest(sb, "-Sample", "0")) == [
-        f"- `{tagged['id']}` decision, seat manager, item 8 {NOT_C}: outcome pending; "
-        "undo: shown undo"
+        line(tagged, NOT_C),
+        line(noted, NOTE_ONLY),
+        line(fine),
     ]
 
 
-def test_refusal_affected_work_hides_a_record_about_a_decision_it_did_not_read(
-    sb: Sandbox,
-) -> None:
-    """The review probe's shape: the decision a tagged record refers to was not read (its day's
-    read failed, it sits in another machine's spool, or it is older than the window), so it may
-    be blind, and the record's outcome stays hidden."""
-    unread = f"d{days_before(3).replace('-', '')}T120000000-abcdef"
-    about = rec("outcome", item="8", ref=unread, outcome="answered-secret", tags=[TAG], **C)
-    seed_vault(sb, [about])
-    out = digest(sb, "-Sample", "0")
-    assert refusal_section(out) == [HIDDEN_OTHER]
-    assert "answered-secret" not in out
-
-
-def test_refusal_affected_work_names_nothing_of_a_hidden_reversal(sb: Sandbox) -> None:
-    """A tagged reversal of an unrated Class B decision shows no id, kind, seat or item: read
-    beside the reversals section's line, any of them could say which blind decision was
-    reversed."""
-    blind = rec(item="8", recommendation="go", undo="u")
-    reversal = rec(
-        "outcome", item="81", ref=blind["id"], outcome="reversed", seat="lander", tags=[TAG]
-    )
-    seed_vault(sb, [blind, reversal])
-    # Drawn, so the reversals section hides it too, and the whole digest is checked.
-    out = digest(sb, "-Sample", "1")
-    assert f"### `{blind['id']}`" in out, "the blind decision was not drawn"
-    lines = refusal_section(out)
-    assert lines == [HIDDEN_OTHER]
-    for leak in (reversal["id"], blind["id"], "81", "lander", "outcome"):
-        assert leak not in "\n".join(lines), leak
-    assert reversal["id"] not in out and "item 81" not in out
-
-
-def test_refusal_affected_work_follows_builds_on_and_ref_chains_to_a_blind_decision(
-    sb: Sandbox,
-) -> None:
-    """A Class C decision whose undo could show a blind choice is hidden when it reaches an
-    unrated Class B decision through buildsOn directly, or through a chain of ref and buildsOn."""
-    blind = rec(item="8", recommendation="go")
-    direct = rec(item="1", undo="secret one", buildsOn=[blind["id"]], tags=[TAG], **C)
-    middle = rec("outcome", item="2", ref=blind["id"], outcome="noted", **C)
-    chained = rec(item="3", undo="secret two", ref=middle["id"], tags=[TAG], **C)
-    # ref, then buildsOn past the first hop.
-    step = rec(item="4", buildsOn=[blind["id"]], **C)
-    mixed = rec(item="5", undo="secret three", ref=step["id"], tags=[TAG], **C)
-    # The outcome this section prints comes from a later outcome record, which builds on it.
-    told = rec(item="6", undo="secret four", tags=[TAG], **C)
-    told_out = rec("outcome", item="6", ref=told["id"], buildsOn=[blind["id"]], outcome="go")
-    seed_vault(sb, [blind, direct, middle, chained, step, mixed, told, told_out])
-    lines = refusal_section(digest(sb, "-Sample", "0"))
-    assert lines == [
-        f"- `{r['id']}` decision, seat manager, item {r['item']}: {HIDDEN}"
-        for r in (direct, chained, mixed, told)
-    ], lines
-    assert "secret" not in "\n".join(lines)
-
-
-def test_refusal_affected_work_ends_on_a_link_loop(sb: Sandbox) -> None:
-    """Two read Class C decisions that build on each other are a loop with nothing blind in it:
-    the walk ends, and both show."""
-    first = rec(item="1", undo="u1", tags=[TAG], **C)
-    second = rec(item="2", undo="u2", buildsOn=[first["id"]], tags=[TAG], **C)
-    first["buildsOn"] = [second["id"]]
-    seed_vault(sb, [first, second])
-    assert refusal_section(digest(sb, "-Sample", "0")) == [
-        f"- `{first['id']}` decision, seat manager, item 1: outcome pending; undo: u1",
-        f"- `{second['id']}` decision, seat manager, item 2: outcome pending; undo: u2",
+def test_refusal_affected_work_reads_every_accepted_tags_form(sb: Sandbox) -> None:
+    """A list in any case, a bare string, and strings split at commas, semicolons or newlines, with
+    quotes, backticks or brackets around a piece, all match whole. Prose, a space-separated pair
+    and a longer tag do not."""
+    accepted = [
+        ["Refusal-Affected-Work"],
+        TAG,
+        f"other, {TAG}",
+        f"other;{TAG}",
+        f"other\n{TAG}",
+        f'"{TAG}"',
+        f"`{TAG}`",
+        f"[{TAG}]",
+        f"('{TAG}')",
     ]
+    rejected = [f"not {TAG}", f"other {TAG}", f"{TAG}-extra", f"x{TAG}"]
+    good = [rec(item=str(n), tags=t, **C) for n, t in enumerate(accepted, 1)]
+    bad = [rec(item=str(n), tags=t, **C) for n, t in enumerate(rejected, 50)]
+    seed_vault(sb, [*good, *bad])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [line(r) for r in good]
 
 
-def test_refusal_affected_work_shows_a_decision_about_a_record_it_read(sb: Sandbox) -> None:
-    """The negative control: a Class C decision whose ref is a tripwire the digest read is about
-    nothing blind, so its outcome and undo show."""
-    trip = rec("tripwire", note="Bash command carried: git push", **C)
-    decided = rec(item="8", ref=trip["id"], undo="revert", tags=[TAG], **C)
-    seed_vault(sb, [trip, decided])
-    assert refusal_section(digest(sb, "-Sample", "0")) == [
-        f"- `{decided['id']}` decision, seat manager, item 8: outcome pending; undo: revert"
+def test_refusal_affected_work_reads_the_tag_as_a_bare_word_in_the_note(sb: Sandbox) -> None:
+    noted = rec(item="3", note=f"{TAG}: the push was refused", **C)
+    wrapped = [
+        rec(item=str(n), note=note, **C)
+        for n, note in enumerate((f"logged as {TAG}.", f"({TAG})", f"`{TAG}`", f"tag={TAG}"), 4)
     ]
-
-
-def test_refusal_affected_work_shows_a_hand_posted_other_kind_as_itself(sb: Sandbox) -> None:
-    decided = rec(item="5", undo="u", **C)
-    other = rec("outcome", item="5", ref=decided["id"], outcome="done", tags=[TAG])
-    seed_vault(sb, [decided, other])
-    assert refusal_section(digest(sb, "-Sample", "0")) == [
-        f"- `{other['id']}` outcome, seat manager, item 5: not a decision on `{decided['id']}`, "
-        "outcome done"
+    joined = [
+        rec(item=str(n), note=note, **C)
+        for n, note in enumerate((f"not-{TAG}-x", f"{TAG}_followup", f"x_{TAG}"), 8)
     ]
+    seed_vault(sb, [noted, *wrapped, *joined])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [line(r) for r in (noted, *wrapped)]
 
 
 def test_refusal_affected_work_keeps_one_line_per_record(sb: Sandbox) -> None:
-    forged = rec("outcome", item="5", outcome=f"done\n{REFUSAL_NONE}", tags=[TAG], seat="a\nb")
+    forged = rec(item="5", seat=f"a\n{REFUSAL_NONE}", tags=[TAG], **C)
     seed_vault(sb, [forged])
-    (line,) = refusal_section(digest(sb, "-Sample", "0"))
-    assert line.startswith(f"- `{forged['id']}` outcome, seat a b, item 5: not a decision"), line
+    (only,) = refusal_section(digest(sb, "-Sample", "0"))
+    assert only.startswith(f"- `{forged['id']}` decision, seat a None: no record"), only
+    assert only.endswith(NOT_SHOWN), only
 
 
 def test_refusal_affected_work_says_a_none_may_be_an_unread_log(sb: Sandbox) -> None:
@@ -728,10 +639,10 @@ def test_refusal_affected_work_flags_a_spooled_record_and_an_unread_list(sb: San
     assert logged.returncode == 0, logged.stderr
     did = next(ln for ln in logged.stdout.splitlines() if ln.startswith("LOGGED ")).split()[1]
     sb.set_state(fail=True)
+    record = {"id": did, "seat": "manager", "item": "6"}
     assert refusal_section(digest(sb, "-Day", id_day(did), "-Sample", "0", code=4)) == [
         REFUSAL_UNREAD,
-        f"- `{did}` decision, seat manager, item 6: outcome pending; undo: none named"
-        " (spooled, not yet posted)",
+        line(record, flag=" (spooled, not yet posted)"),
     ]
 
 
@@ -745,6 +656,4 @@ def test_end_to_end_a_record_logged_with_the_tag_is_in_the_digest(sb: Sandbox) -
     assert plain.returncode == 0, plain.stderr
     did = next(ln for ln in tagged.stdout.splitlines() if ln.startswith("LOGGED ")).split()[1]
     lines = refusal_section(digest(sb, "-Day", day, "-Sample", "0"))
-    assert lines == [
-        f"- `{did}` decision, seat manager, item 9: outcome pending; undo: close the PR"
-    ]
+    assert lines == [line({"id": did, "seat": "manager", "item": "9"})]

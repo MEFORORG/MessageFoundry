@@ -164,14 +164,20 @@ so a missing record proves nothing about an act the hook cannot see (SDS-3.7, SD
 committed, and prints it. It holds plan section 4.8's list: decisions by class; the blind sample;
 reversals and tripwire hits; the bundled open Class C questions; spend (not in the log, so the
 section says so and points at `scripts/coord/usage.ps1`: designed, not built); collisions; Class D
-commands; and a calibration table. Added 2026-11-30: a section "Refusal-affected work" lists
-every record in the `-Window` days ending the digest's day tagged `refusal-affected-work`, in its
-`tags` or as a bare word in its `note`; `decision.ps1`'s header, TAGS, cites the rule it serves.
-It hides the outcome and undo of a record linked to a decision that may still be blind, or with a
-link it could not check. A hidden decision keeps its id, seat and item, so every tagged record can
-be found (Lander decision on PR 3508). That leaves a small risk to blind rating: a reader can tell
-the decision is linked to a drawn one, and its item or seat can match the drawn decision's heading,
-though nothing in the section states the option chosen.
+commands; and a calibration table. Added 2026-11-30: a section "Refusal-affected work", for the
+rule `decision.ps1`'s header (TAGS) cites. It reads the `-Window` days ending the digest's day.
+
+- It lists the id, seat and item of each tagged **decision** the digest reads and recognises, a
+  decision whose `tags` or `note` carries `refusal-affected-work` in a form the digest accepts,
+  with a warning where its class is not C. It gives only a count of the other tagged records.
+- It shows no outcome, undo or link for any of them, in one form for all, so no line in this
+  section singles out a decision as linked to one in the blind sample.
+- Other sections can still show a tagged decision's recommendation or outcome, as they did before
+  this section existed: at least "Decisions by class", for each of the day's decisions outside the
+  blind sample, and "Class C questions", for every open Class C decision. That text can give away a
+  related blind choice, and this section does nothing to prevent it.
+- A tag written in a form the digest does not recognise is missed, and the section can then read
+  "None" while such a record exists.
 
 **The blind sample.** Class B decisions from the day, drawn at random and saved locally, so a
 rerun shows the same sample. The target is 5 or 10 percent of the day's Class B decisions,
@@ -303,12 +309,14 @@ owner's 2026-10-21 approval of the plan, and the owner may overrule it at review
 `scripts/coord/decision.ps1 -Gate -Item <item> [-Seat <seat>] [-BuildsOn <id>]` answers which path
 a Class B act may take, as one word: **NO-REVIEW** (exit 10), **REVIEW** (exit 11) or **HALT**
 (exit 12). None is 0 or 4, so a crash (1), a usage error (2), the cloud refusal (3) or "spooled"
-(4) never reads as permission. Except in-process: any failure in PowerShell's binder, a rejected
-value or an ambiguous name such as `-T` (both `-Tag` and `-ThresholdsFile`), and a crash the caller
-catches, sets no exit code for an `& decision.ps1` caller, whose earlier `$LASTEXITCODE`, 10
-included, stands. `$?` cannot tell
-that from a real exit 10, so such a caller sets `$global:LASTEXITCODE = 1` before each call and
-reads only 10 afterwards as NO-REVIEW (the script's header, IT FAILS CLOSED). NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
+(4) never reads as permission. Except in-process: a call that ends without reaching `exit`, by any
+failure in PowerShell's binder (a rejected value, or an ambiguous name such as `-T`, both `-Tag`
+and `-ThresholdsFile`) or a crash the caller catches, sets no exit code of its own. The caller's
+`$LASTEXITCODE` can then hold an earlier value, 10 included, or one left by a command the script
+ran, so it proves nothing, and `$?` cannot tell such a failure from a real exit 10. Such a caller
+sets `$global:LASTEXITCODE = 1` before each call and reads only 10 afterwards as NO-REVIEW. An
+in-process `-Log` caller does not take 0 as proof the record was logged: it checks for the printed
+`LOGGED <id>` line (the script's header, IT FAILS CLOSED). NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
 revert or PR close to undo the act, no Class C path touched, and live state read this turn, which
 the gate cannot see, so the session still checks those. The script's header lists the gate's own
 conditions; in short, NO-REVIEW needs all of them:

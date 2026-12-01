@@ -244,100 +244,45 @@ foreach ($r in $trip) {
 }
 $md.Add('')
 
-# REFUSAL-AFFECTED WORK: every record tagged refusal-affected-work, under the rule decision.ps1's
-# header (TAGS) states. Unconditional, so it shows with the kill switch on, and it reads the whole
-# window, so a record from an earlier day is not missed by a day with no digest. A record in, or
-# referring to, a decision that may still be blind keeps its outcome and undo out of this section
-# (Manager decisions, 2026-11-30): an unrated Class B decision whatever today's sample holds, since
-# a later run may draw it; and any record it reaches through `ref` and `buildsOn` that is one, or
-# that this digest did not read. A hidden record that is not a decision also loses its id, kind,
-# seat and item, which beside the reversals section could name the blind decision (Lander hold on
-# PR 3508). A hidden DECISION keeps its id, seat and item, so every tagged record can be found
-# (Lander decision on PR 3508). THE RISK LEFT: a reader can tell that decision is linked to one in
-# the blind sample, and its item or seat can match a drawn decision's heading, though nothing here
-# states the option chosen. One that can never be drawn
-# stays hidden here too, and the day's decision list shows what it shows. This check is this
-# section's; the sections above keep their own. Every printed field goes through Get-Short, so a
-# newline in a hand-posted record cannot forge a line.
+# REFUSAL-AFFECTED WORK: the id, seat and item of each decision tagged refusal-affected-work that
+# the digest reads and recognises, all in one form with no outcome, undo or link, and a count of
+# the other tagged records; ADR 0211 section 5 says what that does and does not protect. The rule
+# is decision.ps1's header (TAGS). Unconditional, so it shows with the kill switch on, and it reads
+# the whole window. Every printed field goes through Get-Short, so a newline in a hand-posted
+# record cannot forge a line.
 $md.Add('## Refusal-affected work')
 $md.Add('')
 $md.Add("Every record tagged ``$script:DecisionRefusalTag``, in its tags or as a bare word in its note, in the $Window days ending $Day (the rule is cited in ``scripts/coord/decision.ps1``, TAGS).")
 $md.Add('')
 $refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag -AlsoNote })
-# A saved draw adds nothing here: a drawn id is a Class B decision, so it is either read, unrated
-# and already in $stillBlind, or not read and caught by Test-RefusalTouchesBlind below.
-$stillBlind = [System.Collections.Generic.HashSet[string]]::new()
-$readById = @{}
-foreach ($d in $joined) {
-    $readById[[string]$d.id] = $d
-    if ($d.kind -eq 'decision' -and [string]$d.class -eq 'B' -and -not $ratings.ContainsKey([string]$d.id)) { $null = $stillBlind.Add([string]$d.id) }
-}
-function Test-RefusalTouchesBlind($Record) {
-    # True when the record, or any record it reaches through `ref` and `buildsOn`, followed all the
-    # way, may still be blind or was not read: its undo or outcome can show the blind choice. A
-    # decision's latest outcome record is reached too, since this section prints its outcome. Each
-    # id is visited once, so a loop ends.
-    $seen = [System.Collections.Generic.HashSet[string]]::new()
-    $todo = [System.Collections.Generic.Queue[object]]::new()
-    $todo.Enqueue($Record)
-    while ($todo.Count) {
-        $r = $todo.Dequeue()
-        if ($stillBlind.Contains([string]$r.id)) { return $true }
-        $later = if ($r.kind -eq 'decision' -and $outcomes.ContainsKey([string]$r.id)) { [string]$outcomes[[string]$r.id].id } else { '' }
-        foreach ($link in @(@([string]$r.ref, $later) + @($r.buildsOn | ForEach-Object { [string]$_ }) | Where-Object { $_ })) {
-            if (-not $seen.Add($link)) { continue }
-            if (-not $readById.ContainsKey($link)) { return $true }
-            $todo.Enqueue($readById[$link])
-        }
-    }
-    return $false
-}
+$refusalDecisions = @($refusal | Where-Object { $_.kind -eq 'decision' })
 if (-not $res.Complete) {
     $md.Add('The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list.')
 }
 if (-not $refusal.Count) {
     $md.Add("None: no record read in the window carries the tag ``$script:DecisionRefusalTag``.")
 }
-foreach ($r in $refusal) {
+foreach ($r in $refusalDecisions) {
     $who = if ($r.seat) { "seat $(Get-Short ([string]$r.seat) 40)" } else { 'unknown seat' }
     $item = if ($r.item) { Get-Short ([string]$r.item) 40 } else { '(none)' }
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
-    $head = "- ``$(Get-Short ([string]$r.id) 40)`` $(Get-Short ([string]$r.kind) 20), $who, item $item"
+    $head = "- ``$(Get-Short ([string]$r.id) 40)`` decision, $who, item $item"
     # The ruling puts the tag on Class C decisions only; decision.ps1 -Tag enforces it, but a
     # hand-posted record does not pass through that check, so a breach is named here. A note that
     # only mentions the tag is no breach, so it gets a question rather than the charge.
     $class = ([string]$r.class).Trim()
-    if ($r.kind -eq 'decision' -and $class -ne 'C') {
-        $shown = if ($class) { Get-Short $class 4 } else { '(none)' }
+    if ($class -ne 'C') {
+        $shown = if ($class) { Get-Short $class 40 } else { '(none)' }
         $head += if (Test-DecisionTagged $r $script:DecisionRefusalTag) {
             " [Class $shown, not C as the ruling requires]"
         } else {
             " [Class $shown; tag appears in the note only; check whether this is a tagged record, because tagged decisions must be Class C]"
         }
     }
-    if (Test-RefusalTouchesBlind $r) {
-        if ($r.kind -ne 'decision') {
-            # No id, kind, seat or item: beside the reversals section's line, any of them could
-            # say which blind decision was reversed.
-            $md.Add("- a tagged record, hidden because it is linked to a decision that may still be blind, or a link could not be checked$flag")
-            continue
-        }
-        # A decision keeps its id, seat and item, so the owner can find every tagged record, as the
-        # ruling requires (Lander decision on PR 3508); the comment above names what that risks.
-        $md.Add("${head}: its outcome and undo are hidden, because it may still be blind, is linked to a decision that may be, or has a link that could not be checked$flag")
-        continue
-    }
-    if ($r.kind -ne 'decision') {
-        # decision.ps1 -Tag writes the tag on a decision only, so this one was posted by hand or
-        # carries it in its note.
-        $on = if ($r.ref) { ' on `' + (Get-Short ([string]$r.ref) 40) + '`' } else { '' }
-        $said = if ($r.outcome) { Get-Short ([string]$r.outcome) 40 } else { 'none' }
-        $md.Add("${head}: not a decision$on, outcome $said$flag")
-        continue
-    }
-    $undo = if ([string]$r.undo) { Get-Short ([string]$r.undo) 160 } else { 'none named' }
-    $md.Add("${head}: outcome $(Get-Short (Get-Outcome $r) 40); undo: $undo$flag")
+    $md.Add("$head${flag}: outcome and undo are not shown in this section")
 }
+$others = $refusal.Count - $refusalDecisions.Count
+if ($others) { $md.Add("$others tagged record(s) that are not decisions are not listed here.") }
 $md.Add('')
 
 $md.Add('## Class C questions for you, bundled')
