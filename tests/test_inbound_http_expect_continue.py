@@ -11,7 +11,7 @@ The interim answer is sent only once the request is authorised and its declared 
 gets its refusal and never a ``100``, and its client is never invited to send the body. The refusal
 arms pinned here are at least a wrong or missing credential, a repeated credential header, a spent
 failed-attempt budget and an over-size declaration. No ``100`` is sent to an HTTP/1.0 client, which
-RFC 9110 section 10.1.1 forbids, nor for a request with no content or once ``stop()`` has begun.
+RFC 9110 section 15.2 forbids, nor for a request with no content or once ``stop()`` has begun.
 Synthetic, PHI-free payloads only."""
 
 from __future__ import annotations
@@ -20,11 +20,12 @@ import asyncio
 from typing import Any
 
 from messagefoundry.config.models import ConnectorType, Source
-from messagefoundry.transports.http_listener import HttpSource
+from messagefoundry.transports.http_listener import _BASELINE_RESPONSE_HEADERS, HttpSource
+from messagefoundry.transports.http_listener import _CONTINUE as _LISTENER_CONTINUE
 from messagefoundry.transports.receipt import IngressReceipt, receipt_handler
 
 _KEY = "synthetic-intake-key"
-_CONTINUE = b"HTTP/1.1 100 Continue\r\n\r\n"
+_CONTINUE = _LISTENER_CONTINUE
 #: Long enough for a loopback answer, short enough that a listener that never answers the
 #: expectation fails the test quickly rather than at the client's own timeout.
 _INTERIM_WAIT = 5.0
@@ -112,6 +113,16 @@ async def _exchange(
 
 def _status(head: bytes) -> int:
     return int(head.split(b" ", 2)[1]) if head else 0
+
+
+def test_the_interim_answer_is_a_bare_100_with_the_baseline_headers() -> None:
+    """A 1xx carries no Content-Length and no Connection: close, but it does carry the same
+    browser-safety baseline as every final answer from this listener."""
+    head, sep, rest = _CONTINUE.partition(b"\r\n\r\n")
+    assert sep and rest == b""
+    lines = head.decode("ascii").split("\r\n")
+    assert lines[0] == "HTTP/1.1 100 Continue"
+    assert lines[1:] == [f"{name}: {value}" for name, value in _BASELINE_RESPONSE_HEADERS]
 
 
 async def test_an_authorised_request_is_answered_100_continue_before_its_body() -> None:
@@ -298,7 +309,7 @@ async def test_a_health_probe_with_the_expectation_gets_no_100_continue() -> Non
 
 
 async def test_no_100_continue_is_sent_without_the_expectation_or_for_http_1_0() -> None:
-    """RFC 9110 section 10.1.1: a server MUST NOT send ``100 Continue`` to an HTTP/1.0 client, and
+    """RFC 9110 section 15.2: a server MUST NOT send ``100 Continue`` to an HTTP/1.0 client, and
     there is nothing to send it for without the expectation. The body is read as before."""
     started = await _start()
     try:

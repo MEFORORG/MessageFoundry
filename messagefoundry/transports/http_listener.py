@@ -228,6 +228,7 @@ class HttpRequest:
 
 def _status_line(status: int) -> str:
     reason = {
+        100: "Continue",
         200: "OK",
         202: "Accepted",
         204: "No Content",
@@ -280,10 +281,6 @@ _HEALTH_PROBE_METHODS = frozenset({"GET", "HEAD"})
 #: refused, because those are the declared bytes this listener would never read.
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 
-#: The interim answer to ``Expect: 100-continue`` (RFC 9110 section 15.2.1, BACKLOG #6476). It is a
-#: bare status line: a 1xx carries no content, and :func:`build_response` writes final answers only.
-_CONTINUE = b"HTTP/1.1 100 Continue\r\n\r\n"
-
 
 def _expects_continue(version: str, expect: str | None, lines: int) -> bool:
     """Whether a request asks for ``100 Continue`` before its body: one ``Expect`` line, on a
@@ -291,8 +288,8 @@ def _expects_continue(version: str, expect: str | None, lines: int) -> bool:
     10.1.1).
 
     Anything else is not answered, and its body is read as before BACKLOG #6476: an HTTP/1.0
-    request, since a server MUST NOT send a 1xx to an HTTP/1.0 client; any other expectation,
-    rather than a ``417``, which that section allows but does not require; and, deliberately, an
+    request, which a server MUST NOT send a 1xx to (section 15.2); any other expectation,
+    rather than a ``417``, which section 10.1.1 allows but does not require; and, deliberately, an
     ``Expect`` sent on two lines or holding a list. A front end may read only the first line, or
     not parse the list, and then not anticipate an interim answer this listener would send, which
     is the shape the duplicate ``Host`` and credential refusals exist to prevent (BACKLOG #1972,
@@ -408,6 +405,19 @@ _BASELINE_RESPONSE_HEADERS: tuple[tuple[str, str], ...] = (
     ("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'"),
 )
 
+#: The interim answer to ``Expect: 100-continue`` (RFC 9110 section 15.2.1, BACKLOG #6476). Built
+#: here rather than by :func:`build_response`, which writes final answers with ``Content-Length``
+#: and ``Connection: close``; a 1xx carries neither. It still carries the baseline above, as the
+#: harness sink's interim answer does, so every response this listener writes has it.
+_CONTINUE = "\r\n".join(
+    [
+        _status_line(100),
+        *(_validated_header(name, value) for name, value in _BASELINE_RESPONSE_HEADERS),
+        "",
+        "",
+    ]
+).encode("ascii")
+
 
 def build_response(
     status: int,
@@ -424,8 +434,9 @@ def build_response(
     ``WWW-Authenticate`` on a ``401``, ``Retry-After`` on a ``429``.
 
     **Every response also carries :data:`_BASELINE_RESPONSE_HEADERS`** (ASVS 3.4.4 / 3.4.6). This
-    function is the chokepoint all twelve call sites feed, so the baseline is a property of the
-    serializer rather than a list of remembered call sites. It matters most on the ADR 0154 sync-reply
+    function is the chokepoint every final answer feeds, so the baseline is a property of the
+    serializer rather than a list of remembered call sites. The one other response, the interim
+    :data:`_CONTINUE`, is built beside the baseline from the same tuple. It matters most on the ADR 0154 sync-reply
     path below, which echoes a DOWNSTREAM PARTNER'S ``Content-Type`` verbatim beside partner-supplied
     bytes: without ``nosniff`` and a framing decision that response can serve a partner-derived
     ``text/html`` document over this listener's own TLS. ``extra_headers`` still wins on a name
