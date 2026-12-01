@@ -839,6 +839,34 @@ def test_a_release_whose_delete_keeps_failing_says_so_and_does_not_throw(repo: P
         _lock_file(repo).unlink()
 
 
+def test_a_release_call_that_throws_keeps_the_record_and_warns(repo: Path) -> None:
+    """If the release call itself throws, the lock may still exist, so the record must survive.
+
+    Without it a later release of the same lock has no saved text and gets no checked retry. The
+    failure must be visible, whether the caller silences warnings or stops on them, must not throw,
+    and, since the file may already be another session's, must not tell anyone to remove it.
+    """
+    for preference in ("SilentlyContinue", "Stop"):
+        script = (
+            f". '{LOCK}'\n"
+            f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}'\n"
+            f"$WarningPreference = '{preference}'\n"
+            "function Remove-CoordLockFile { throw 'simulated release failure' }\n"
+            "Exit-CoordLock $l 3>&1\n"
+            "Write-Output 'RETURNED'\n"
+            "if ($script:CoordLockHeldText.ContainsKey((ConvertTo-CoordLockKey $l))) "
+            "{ Write-Output 'RECORD-KEPT' }\n"
+        )
+        proc = _pwsh(script)
+        out = f"{preference}: {proc.stdout}{proc.stderr}"
+        assert "RETURNED" in proc.stdout, out
+        assert "RECORD-KEPT" in proc.stdout, out
+        assert "simulated release failure" in proc.stdout, out
+        assert "could not confirm" in proc.stdout, out
+        assert "by hand" not in proc.stdout, out
+        _lock_file(repo).unlink()
+
+
 def test_a_release_whose_delete_fails_for_a_moment_still_frees_the_lock(
     repo: Path, tmp_path: Path
 ) -> None:

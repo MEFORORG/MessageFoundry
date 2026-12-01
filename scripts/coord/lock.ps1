@@ -372,11 +372,18 @@ function Exit-CoordLock {
         $expected = $null
         Write-CoordLockNote "lock record lookup failed: $_"
     }
-    $outcome = 'unclear'
+    $outcome = $null
     try { $outcome = Remove-CoordLockFile $LockPath "the lock" $expected }
-    catch { Write-CoordLockNote "lock release failed: $_" }
-    # Kept only while this session's lock is still there, so a later release can still prove it.
-    if ($outcome -ne 'owned' -and $null -ne $key) {
+    catch {
+        # The lock may still exist, so the record stays: a later release can then still prove it.
+        $err = $_
+        $outcome = 'threw'
+        $kept = if ($null -ne $expected) { ' This session keeps its record of the text it wrote.' } else { '' }
+        try { Write-Warning -WarningAction Continue "Releasing the lock at $LockPath failed ($err), and the release could not confirm whether the file is gone or who holds it now. It may be another session's live lock, so check its text before doing anything with it.$kept" }
+        catch { Write-CoordLockNote "lock release failed: $err" }
+    }
+    # Kept only while this session's lock may still be there, so a later release can still prove it.
+    if ($outcome -notin 'owned', 'threw' -and $null -ne $key) {
         try { $null = $script:CoordLockHeldText.Remove($key) }
         catch { Write-CoordLockNote "lock record not removed: $_" }
     }
