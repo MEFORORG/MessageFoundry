@@ -411,9 +411,10 @@ meets what any empty body meets. What each source does with a non-empty one, at 
   and one that declares a text type is refused when the config loads. Should a configuration
   refusal reach the SCP all the same, it records the row and answers Cannot Understand (`0xC000`),
   the final class, since a text type refuses every Part-10 object even once the name is fixed.
-- **A `File()` or remote-file source** records the row, which stores its input whole, and consumes
-  the input; it does not hold the file for the fix.
-- **A `DatabasePoll()` or `Timer()` source** fails to build on such a name, so it never starts.
+- **A `File()` source** records the row, which stores its input whole, and consumes the input; it
+  does not hold the file for the fix.
+- **A `DatabasePoll()`, `Timer()` or remote-file source** fails to build on such a name, so it
+  never starts (BACKLOG #6400 for the remote-file source).
 
 Bytes invalid in a usable charset are the body's own fault and final: `AR`, or `422`. So are
 bytes that decode to a UTF-16 surrogate code point, which at least `utf-7` decodes `+2D8-` to and
@@ -1634,7 +1635,7 @@ poll/write shape against a remote server, selected by an internal `protocol` set
 | `processed_subdir` / `error_subdir` | in | `.processed` / `.error` | where read / failed files go. A `processed_subdir` that is empty, or whose spelling names `remote_dir` itself or a directory above it (at least `.`, `..`, `a/..`), is refused at build (BACKLOG #5682); the check reads the path's spelling only, so another name for the same directory is not caught. `error_subdir` is not checked at build. |
 | `filename` | out | `{MSH-10}.hl7` | upload name (supports `{HL7-path}` placeholders, sanitized to a **single safe filename** exactly as `File(...)`) |
 | `overwrite` | out | `false` | overwrite vs. uniquify a name collision (never a silent clobber). Left `false`, each upload first **lists** `remote_dir` to find a free name, so the account needs list permission there, and `POST /connections/{name}/test` checks it. A listing that fails writes nothing and is retried; `RemoteFileDestination._unique` states the rule (BACKLOG #1936). Any entry of the same name counts as a collision, a symlink or a directory as well as a file (BACKLOG #2082). On a write-only drop directory, only `true` delivers. It replaces any file of the same name, so pair it with a `filename` that is unique per message. |
-| `encoding` | both | `utf-8` | **Out:** the charset the payload is encoded with before upload. **In:** the source decodes a retrieved HL7 file with it to split a batch file into messages, and the engine decodes each received message with it, by the [one rule](#an-inbound-encoding-follows-one-rule-on-every-source). A payload that cannot be encoded in it is a permanent `encoding` refusal. On a live send it dead-letters on the first attempt, before anything is sent, and is never retried. That holds under either `internal_error` policy: `stop` does not stop the lane for it, and no alert fires. The error names the charset and a position, never the content. |
+| `encoding` | both | `utf-8` | **Out:** the charset the payload is encoded with before upload. **In:** the source decodes a retrieved HL7 file with it to split a batch file into messages, and the engine decodes each received message with it, by the [one rule](#an-inbound-encoding-follows-one-rule-on-every-source). A payload that cannot be encoded in it is a permanent `encoding` refusal. On a live send it dead-letters on the first attempt, before anything is sent, and is never retried. That holds under either `internal_error` policy: `stop` does not stop the lane for it, and no alert fires. The error names the charset and a position, never the content. A spec built past config load gets the same check when the connector is built, in either direction, except that the connector reads a `None` or empty value as `utf-8` (BACKLOG #6400). |
 
 - **Unencrypted, RSA-2048 or larger (BACKLOG #1352).** An encrypted `private_key`, or any
   `key_password`, is refused at construction: paramiko opens an encrypted key only through MD5
