@@ -231,10 +231,10 @@ def forecast_note(snap: Snapshot) -> str:
 def batch_note(snap: Snapshot) -> str:
     saved = central(snap.detail("batch_progress").get("runbook_saved"))
     return (
-        "Ledger rows closed across the runbook's batches: the rows its Rows tab lists under live "
-        "batches, closed as the vault ledger at origin/main reads them. The percentage covers "
-        "only readable rows under live batches with a known status"
-        + (f"; workbook saved {saved}." if saved else ".")
+        "Ledger rows closed, of the rows the runbook's Rows tab lists under a Batch value that "
+        "exactly matches a live batch, as the vault ledger at origin/main reads them. A row under "
+        "a value such as '7, 8' is in no count. The percentage covers only those readable rows "
+        "with a known status" + (f"; workbook saved {saved}." if saved else ".")
     )
 
 
@@ -440,14 +440,25 @@ def facts(weeks: int) -> list[Fact]:
             "If filing stopped",
             _finish_or_never("no_filing_finish", "pace"),
         ),
-        ("batch_progress", "rows_closed", "Known live-batch rows closed", _key("rows_closed")),
+        # "Exact" because a row under a Batch value such as "7, 8" is in none of these counts.
+        (
+            "batch_progress",
+            "rows_closed",
+            "Known rows closed, exact live-batch match",
+            _key("rows_closed"),
+        ),
         (
             "batch_progress",
             "rows_total",
-            "Live-batch rows with a known status",
+            "Rows with a known status, exact live-batch match",
             _key("rows_total"),
         ),
-        ("batch_progress", "rows_listed", "Rows listed in live batches", _key("rows_listed")),
+        (
+            "batch_progress",
+            "rows_listed",
+            "Rows listed, exact live-batch match",
+            _key("rows_listed"),
+        ),
         ("batch_progress", "batches_total", "Batches", _key("batches_total")),
         *[
             (

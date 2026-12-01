@@ -18,8 +18,9 @@ script's temporary directory, and leftover mf-dashboard-build-* directories olde
 run that was killed, are swept first.
 
 Exit status: 0 when the page was written, the collector found no metric error, no partial_error
-and no cleanup failure, and this script removed its own temporary directories; this does not
-prove that every figure is right; 3 when the page was written but the collector exited 3, because
+and no cleanup failure, and the temporary directory this run made, which holds the collector's
+work directory, was removed; directories from other runs may remain, at least any under two hours
+old and any the sweep could not list; this does not prove that every figure is right; 3 when the page was written but the collector exited 3, because
 something was missing, unreadable, inconsistent or in doubt, so a figure may be missing,
 incomplete or wrong, or a directory could not be removed, or when this
 script's own temporary directory, or a stale one from a killed run, could not be removed. So 3 does
