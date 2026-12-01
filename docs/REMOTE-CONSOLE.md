@@ -32,13 +32,14 @@ configure TLS. (`[api].host` was the old spelling; [ADR
 0118](adr/0118-secure-by-default-security-configuration-section.md) moved the bind/console/origin
 switches to `[security]` and setting them in `[api]` is now **refused at config load**.)
 
-**On a Windows service, the bind address is the installer's `-ListenHost`, not `listen_address`.**
-`install-service.ps1` registers the service with `serve --host <ListenHost>`, and `-ListenHost`
-defaults to `127.0.0.1`. `serve --host` overrides `[security].local_access_only` and
-`listen_address`, so on a service a `listen_address` in the TOML changes nothing. Re-run the
-installer with the arguments you installed with, plus `-ListenHost` set to the bind address, such as
-`-ListenHost 10.0.0.12`; it reconfigures the existing service ([`SERVICE.md`](SERVICE.md#install)). The engine still reports an off-box `--host`
-as a posture loosening, and every TLS rule below applies to it as it does to `listen_address`.
+**On a Windows service, the address and port it binds are the installer's `-ListenHost` and
+`-Port`.** `install-service.ps1` registers the service with `serve --host <ListenHost> --port
+<Port>`, defaults `127.0.0.1` and `8765`, and those flags override `[security].listen_address` and
+`[api].port`, so editing the TOML does not move the bind. Re-run `install-service.ps1` with the
+arguments you installed with, plus `-ListenHost` set to the bind address, such as
+`-ListenHost 10.0.0.12` ([`SERVICE.md`](SERVICE.md#install)). The re-run stops the service and
+does not start it again, so start it afterwards. Every TLS rule below applies to an off-box
+`--host` as it does to `listen_address`.
 
 ### How hard is the TLS requirement?
 

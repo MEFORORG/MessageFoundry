@@ -326,25 +326,27 @@ MLLP/TCP connectors** verbatim.
 **Why the staged store is the selling point.** The relay's **at-least-once staged store** ([ADR
 0001](adr/0001-staged-pipeline-architecture.md)) is the **WAN buffer**: a WAN blip queues outbound rows in
 the relay's durable store, and they drain on reconnect while each row still has retry attempts left.
-A row that uses them up during a long outage is dead-lettered, not dropped, and an operator replays it,
-as the retry-budget paragraph above says. Either way the count-and-log invariant holds end to end. The
-same property protects the cloud engine's inbound. This sidesteps the real cloud objection (a
-WAN-crossing, TLS-less MLLP feed) **without changing the engine**:
+A row that uses them up during a long outage is dead-lettered, not dropped, and an operator can replay
+it, as the retry-budget paragraph above says, until `[retention].dead_letter_days` purges its body.
+Either way the count-and-log invariant holds end to end. The same property protects the cloud
+engine's inbound. This sidesteps the real cloud objection (a WAN-crossing, TLS-less MLLP feed)
+**without changing the engine**:
 
-- MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in cleartext.
-- The relay→cloud hop rides the **private encrypted link** (VPN / Direct Connect / ExpressRoute). The
-  engine cannot see that link, so it judges the outbound hop on its own settings. Under the default
-  `[security].enforcement = enforce`, an outbound to a host off the relay's loopback is refused at
-  build unless it runs TLS or carries a per-hop declaration, and a refused outbound is recorded failed
-  while the rest of the graph starts. An outbound `MLLP()` takes `tls=True` (MLLP-over-TLS), and a
-  TLS hop off loopback must then pass the
-  [revocation guard](DEPLOYMENT.md#revocation-guard-behavior) too. `Tcp()` has no TLS option, so it needs
-  [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested), with its reason, to
-  claim the private link secures the hop, or
-  [`cleartext_accepted`](CONNECTIONS.md#declaring-a-cleartext-hop-cleartext_accepted), which crosses
-  with a warning and an audit row at every build.
-- A WAN outage is a **buffered queue**, not lost messages: what outlasts the retry budget waits in the
-  dead-letter queue for a replay.
+- MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in
+  cleartext. The relay's inbound listener, bound off loopback so the EHR can reach it, meets the
+  bind guard like any other listener.
+- The relay→cloud hop rides a **private link** (VPN / Direct Connect / ExpressRoute). The engine
+  cannot see that link, so it judges the outbound hop on the outbound's own settings, and a hop with
+  no TLS to a host off the relay is refused under the default enforcement.
+  [`DEPLOYMENT.md`](DEPLOYMENT.md#channel--tls-posture-matrix) and
+  [`CONNECTIONS.md`](CONNECTIONS.md#declaring-a-cleartext-hop-cleartext_accepted) state that rule
+  once. In short: an outbound `MLLP()` can take `tls=True`; `Tcp()` has no TLS option, so it crosses
+  only on a per-hop declaration.
+  [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested) fits only a link that
+  encrypts the whole hop. Direct Connect and ExpressRoute do not encrypt by themselves, so over
+  either without an encrypting layer the honest declaration is `cleartext_accepted`. The cloud host
+  must also be on the [`[egress]`](CONFIGURATION.md#egress) allow-list.
+- A WAN outage is a **buffered queue**, not lost messages, within the bounds above.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA
 lives at the cloud engine), or itself an HA pair on-prem if the edge must survive a node loss. Its
