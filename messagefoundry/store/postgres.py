@@ -209,6 +209,7 @@ from messagefoundry.store.queue_tag import (
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
+    release_failed_claim,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
@@ -5617,10 +5618,12 @@ class PostgresStore(ServerCipherWalk):
         refused for its own content is dead-lettered (its own txn) and dropped; one that could not
         be opened for a reason that is not the row is set aside, with every later row when
         ``fifo``. An ``Exception`` that escapes sends every claimed row through
-        :func:`~messagefoundry.store.queue_tag.release_unreturned` before it is re-raised."""
+        :func:`~messagefoundry.store.queue_tag.release_failed_claim` before it is re-raised."""
         items: list[OutboxItem] = []
+        at = 0  # the row being opened when an error escapes
         try:
             for i, row in enumerate(rows):
+                at = i
                 try:
                     items.append(await cipher_call(self._cipher, self._outbox_item, row))
                 except CipherError as exc:
@@ -5632,7 +5635,7 @@ class PostgresStore(ServerCipherWalk):
                     await self._set_aside_claimed([row], now)
         except Exception:
             items.clear()  # no opened body stays reachable from the re-raised error's frames
-            await release_unreturned(self, [rows], until=set_aside_deadline(now))
+            await release_failed_claim(self, rows, at, fifo=fifo, now=now)
             raise
         return items
 

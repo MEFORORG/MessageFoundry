@@ -204,6 +204,7 @@ from messagefoundry.store.queue_tag import (
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
+    release_failed_claim,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
@@ -11978,13 +11979,16 @@ class SqlServerStore(ServerCipherWalk):
         refused for its own content is dead-lettered and dropped; one that could not be opened for
         a reason that is not the row is set aside, with every later row when ``fifo``. An
         ``Exception`` that escapes sends every claimed row through
-        :func:`~messagefoundry.store.queue_tag.release_unreturned` before it is re-raised. Only
+        :func:`~messagefoundry.store.queue_tag.release_failed_claim` before it is re-raised. Only
         the single FIFO claim's OUTPUT projects ``created_at``, which ADR 0082's batch window and
         BHS-7 read, so it passes ``with_created_at`` and a missing column fails loudly; the other
         claims' items carry ``None``."""
         items: list[OutboxItem] = []
+        payload = ""
+        at = 0  # the row being opened when an error escapes
         try:
             for i, d in enumerate(claimed):
+                at = i
                 try:
                     payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
                 except CipherError as exc:
@@ -12009,8 +12013,10 @@ class SqlServerStore(ServerCipherWalk):
                     )
                 )
         except Exception:
-            items.clear()  # no opened body stays reachable from the re-raised error's frames
-            await release_unreturned(self, [claimed], until=set_aside_deadline(now))
+            # No opened body stays reachable from the re-raised error's frames.
+            items.clear()
+            payload = ""  # noqa: F841 -- drops the last opened body this frame still holds
+            await release_failed_claim(self, claimed, at, fifo=fifo, now=now)
             raise
         return items
 

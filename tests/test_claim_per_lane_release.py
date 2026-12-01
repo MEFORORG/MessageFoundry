@@ -39,6 +39,7 @@ from tests.test_claim_transient_open import (
     Claim,
     _broken_dead_letter,
     _claim_next_fifo,
+    _claim_ready,
     _OutageCipher,
     _side,
     _tamper_head,
@@ -96,8 +97,8 @@ async def test_a_failed_set_aside_write_re_pends_every_claimed_row(
 ) -> None:
     """The first claimed row opens; the key service gives no verdict on the next, so the claim sets
     it aside, and that write fails. The claim re-raises the write's error, and every row it claimed,
-    the one it already opened included, is back to ``pending`` with its attempts undone once and a
-    durable backoff, so the next pass does not re-claim the same rows at once."""
+    the one it already opened included, is back to ``pending`` with its attempts undone once. Only
+    the row the error escaped at (with every later row, in a FIFO batch) takes the backoff."""
     store, cipher = await _open(tmp_path)
     try:
         _start_at_two_attempts(tmp_path)
@@ -115,8 +116,13 @@ async def test_a_failed_set_aside_write_re_pends_every_claimed_row(
         with pytest.raises(OSError, match="disk I/O error"):
             await claim(store)
         assert _rows(tmp_path) == [("pending", 2)] * 3
-        claimed = 1 if claim is _claim_next_fifo else 3
-        assert _deferred(tmp_path)[:claimed] == [True] * claimed
+        deferred = _deferred(tmp_path)
+        if claim is _claim_ready:  # rows tie on due time, so which one failed is not fixed
+            assert sorted(deferred) == [False, False, True]
+        elif claim is _claim_next_fifo:
+            assert deferred == [True, False, False]
+        else:  # row one opened and is due again; row two and the row behind it are held
+            assert deferred == [False, True, True]
     finally:
         await store.close()
 
@@ -126,7 +132,7 @@ async def test_an_engine_error_in_the_dead_letter_path_re_pends_every_claimed_ro
     tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The head fails its tag and its dead-letter write hits an engine bug, which stays loud. No
-    claimed row is left ``inflight`` behind it, and none is due again at once."""
+    claimed row is left ``inflight`` behind it; the head is not due again at once."""
     store, _cipher = await _open(tmp_path)
     try:
         _start_at_two_attempts(tmp_path)
@@ -135,28 +141,49 @@ async def test_an_engine_error_in_the_dead_letter_path_re_pends_every_claimed_ro
         with pytest.raises(TypeError):
             await claim(store)
         assert _rows(tmp_path) == [("pending", 2)] * 3
-        assert _deferred(tmp_path)[0]
+        deferred = _deferred(tmp_path)
+        assert deferred[0]
+        if claim is _claim_ready:  # the rows claimed with the bad head are due again at once
+            assert deferred[1:] == [False, False]
     finally:
         await store.close()
 
 
-async def test_an_unordered_lane_drains_past_a_row_whose_handling_always_raises(
+async def test_an_unordered_lane_drains_the_rows_claimed_with_a_row_that_always_raises(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A row whose dead-letter path always raises must not stall an unordered lane: it is re-pended
-    with a backoff, so the next ``claim_ready`` takes the rows behind it."""
+    """A row whose dead-letter path always raises must not trap the rows claimed with it: the next
+    ``claim_ready`` of the same size takes and returns them."""
     store, _cipher = await _open(tmp_path)
     try:
         _tamper_head(tmp_path / "claim.db")
-        _side(  # the bad head falls due first, so a one-row claim takes it
+        monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
+        with pytest.raises(TypeError):
+            await store.claim_ready(10, destination_name=_DEST)  # takes all three
+        items = await store.claim_ready(10, destination_name=_DEST)
+        assert sorted(i.payload for i in items) == ["B1", "B2"]
+    finally:
+        await store.close()
+
+
+async def test_a_fifo_batch_delivers_the_rows_ahead_of_a_row_that_always_raises(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bad row is the batch's second. The row ahead of it is due again at once and the next
+    batch returns it; the bad row then holds the lane, as any set-aside head does."""
+    store, _cipher = await _open(tmp_path)
+    try:
+        _side(
             tmp_path / "claim.db",
-            "UPDATE queue SET next_attempt_at=0 WHERE rowid=(SELECT MIN(rowid) FROM queue)",
+            "UPDATE queue SET handler_name='MOVED' WHERE rowid=(SELECT MIN(rowid)+1 FROM queue"
+            " WHERE destination_name=?)",
+            (_DEST,),
         )
         monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
         with pytest.raises(TypeError):
-            await store.claim_ready(1, destination_name=_DEST)  # takes only the bad head
-        items = await store.claim_ready(10, destination_name=_DEST)
-        assert sorted(i.payload for i in items) == ["B1", "B2"]
+            await store.claim_next_fifo_batch(_DEST, stage="outbound", limit=10)
+        items = await store.claim_next_fifo_batch(_DEST, stage="outbound", limit=10)
+        assert [i.payload for i in items] == ["B0"]
     finally:
         await store.close()
 
@@ -344,7 +371,7 @@ class _MsConn:
         return None
 
 
-def _server_store(backend: str, released: list[str]) -> Any:
+def _server_store(backend: str, released: list[tuple[str, str]]) -> Any:
     """A server store with no pool, whose claim statements return three claimed ingress rows and
     whose ``release_claimed`` records the ids it is handed."""
     rows = [_server_row(k, payload=backend == "sqlserver") for k in range(1, 4)]
@@ -382,14 +409,15 @@ def _server_store(backend: str, released: list[str]) -> Any:
     store._lease_key = None
     store._cipher = make_cipher(generate_key(), write_v2=True)
 
+    # Recorded, never asserted here: release_unreturned swallows an error its write raises.
     async def release_claimed(ids: Any, now: float | None = None) -> None:
-        raise AssertionError("a per-lane claim re-pends with a backoff, never an immediate release")
+        released.extend(("now", i) for i in ids)
 
     async def reschedule_claimed(
         ids: Any, next_attempt_at: float, now: float | None = None
     ) -> None:
-        assert next_attempt_at > time.time()  # a durable backoff, not due at once
-        released.extend(ids)
+        when = "later" if next_attempt_at > time.time() else "past"
+        released.extend((when, i) for i in ids)
 
     store.release_claimed = release_claimed
     store.reschedule_claimed = reschedule_claimed
@@ -442,9 +470,12 @@ def _prepare(backend: str, which: str, store: Any) -> list[str]:
 async def test_a_server_per_lane_claim_releases_every_row_on_an_escaping_error(
     backend: str, which: str, fault: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    released: list[str] = []
+    """The error escapes at row two (at row one, for the single FIFO claim). That row, and in a
+    FIFO batch the row behind it, is re-pended with the backoff; every other claimed row is
+    released due at once, the opened row one included."""
+    released: list[tuple[str, str]] = []
     store = _server_store(backend, released)
-    claimed = _prepare(backend, which, store)
+    _prepare(backend, which, store)
     # Row one opens and row two is refused; the single FIFO claim takes only row one, refused.
     first = "row-0" if which == "claim_next_fifo" else "row-1"
     monkeypatch.setattr(store, _open_attr(backend), _opener(backend, refuse=lambda i: i != first))
@@ -476,7 +507,12 @@ async def test_a_server_per_lane_claim_releases_every_row_on_an_escaping_error(
     with pytest.raises(type(error)) as raised:
         await _server_claim(which, store)
     assert raised.value is error
-    assert sorted(released) == claimed
+    expected = {
+        "claim_ready": [("later", "row-2"), ("now", "row-1"), ("now", "row-3")],
+        "claim_next_fifo": [("later", "row-1")],
+        "claim_next_fifo_batch": [("later", "row-2"), ("later", "row-3"), ("now", "row-1")],
+    }[which]
+    assert released == expected
 
 
 @_SERVER
@@ -484,7 +520,7 @@ async def test_a_server_per_lane_claim_releases_every_row_on_an_escaping_error(
 async def test_a_cancelled_server_per_lane_claim_releases_nothing(
     backend: str, which: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    released: list[str] = []
+    released: list[tuple[str, str]] = []
     store = _server_store(backend, released)
     _prepare(backend, which, store)
     monkeypatch.setattr(store, _open_attr(backend), _opener(backend, refuse=lambda _i: True))
@@ -504,7 +540,7 @@ async def test_a_server_claim_that_opens_every_row_releases_nothing(
     backend: str, which: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The control: with no error, nothing is released and every claimed row is returned."""
-    released: list[str] = []
+    released: list[tuple[str, str]] = []
     store = _server_store(backend, released)
     claimed = _prepare(backend, which, store)
     monkeypatch.setattr(store, _open_attr(backend), _opener(backend, refuse=lambda _i: False))

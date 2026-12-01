@@ -205,6 +205,7 @@ from messagefoundry.store.queue_tag import (
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
+    release_failed_claim,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
@@ -16172,8 +16173,9 @@ class MessageStore:
                 f"SELECT * FROM queue WHERE id IN ({placeholders})", tuple(chunk)
             )
             rows.extend(await cur.fetchall())
+        # An id another writer removed between the id SELECT and the UPDATE is simply not claimed.
         by_id = {r["id"]: r for r in rows}
-        return [by_id[rid] for rid in ids]
+        return [by_id[rid] for rid in ids if rid in by_id]
 
     async def _open_per_lane(
         self, rows: Sequence[aiosqlite.Row], now: float, *, fifo: bool
@@ -16188,11 +16190,13 @@ class MessageStore:
 
         An ``Exception`` that escapes, a failed set-aside write or an engine error included,
         returns nothing, so every claimed row, those already opened among them, goes through
-        :func:`~messagefoundry.store.queue_tag.release_unreturned` before it is re-raised; that
+        :func:`~messagefoundry.store.queue_tag.release_failed_claim` before it is re-raised; that
         function states what is released and what a cancellation leaves."""
         items: list[OutboxItem] = []
+        at = 0  # the row being opened when an error escapes
         try:
             for i, row in enumerate(rows):
+                at = i
                 try:
                     items.append(await self._outbox_item_from_row(row))
                 except Exception as exc:
@@ -16204,7 +16208,7 @@ class MessageStore:
                     await self._set_aside_claimed([row], now)
         except Exception:
             items.clear()  # no opened body stays reachable from the re-raised error's frames
-            await release_unreturned(self, [rows], until=set_aside_deadline(now))
+            await release_failed_claim(self, rows, at, fifo=fifo, now=now)
             raise
         return items
 

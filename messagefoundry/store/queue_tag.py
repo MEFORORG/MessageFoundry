@@ -69,6 +69,7 @@ __all__ = [
     "fault_text",
     "no_verdict_fault",
     "queue_open_fault",
+    "release_failed_claim",
     "release_unreturned",
     "set_aside_deadline",
     "CorruptQueueCellError",
@@ -215,15 +216,10 @@ async def release_unreturned(
 ) -> None:
     """Return every row of ``lanes`` that a claim committed but will not return to ``pending``
     before the claim re-raises an ``Exception`` that escaped its decode, with the claim's
-    ``attempts`` increment undone. ``claim_fifo_heads`` (BACKLOG #5735) releases them through
-    ``store.release_claimed``, due at once. The per-lane claims ``claim_ready``,
-    ``claim_next_fifo`` and ``claim_next_fifo_batch``, on every backend, pass ``until``
-    (:func:`set_aside_deadline`) and re-pend them through ``store.reschedule_claimed`` (BACKLOG
-    #5723): their escaping error may be a failed set-aside write, or an engine error that recurs
-    on every pass, and a durable backoff keeps a lane from re-claiming the same rows at once while
-    an unordered claim drains the rows behind them. Neither caps the retries: a row whose handling
-    always raises is re-pended for as long as it does, and the error re-raised each pass is the
-    only signal. The claim committed before it decoded, so without
+    ``attempts`` increment undone: through ``store.release_claimed``, due at once, or with
+    ``until`` through ``store.reschedule_claimed``, not due before ``until``.
+    ``claim_fifo_heads`` (BACKLOG #5735) releases every row due at once; the per-lane claims call
+    it through :func:`release_failed_claim` (BACKLOG #5723). The claim committed before it decoded, so without
     this every lane's rows stay ``inflight`` and the next claim delivers past them. A cancellation,
     or any other ``BaseException`` that is not an ``Exception``, that escapes the decode never
     reaches this: the claim leaves its rows ``inflight`` then, as the pooled dispatcher's teardown
@@ -253,6 +249,25 @@ async def release_unreturned(
             len(ids),
             type(failed).__name__,
         )
+
+
+async def release_failed_claim(
+    store: _Releaser, rows: Sequence[Any], at: int, *, fifo: bool, now: float | None
+) -> None:
+    """Put back the rows of a per-lane claim (``claim_ready``, ``claim_next_fifo``,
+    ``claim_next_fifo_batch``) whose open step an ``Exception`` escaped at ``rows[at]``, before
+    the claim re-raises it (BACKLOG #5723), through :func:`release_unreturned`. The row the error
+    escaped at, and in a FIFO claim every later row, is re-pended with the set-aside backoff
+    (:func:`set_aside_deadline`), so a lane does not re-claim it at once; a FIFO lane stays held
+    behind it, as for any set-aside head. Every other row, the rows ahead of it in a FIFO claim and
+    an unordered claim's other rows, is released due at once, so a row whose handling always
+    raises never traps the rows claimed with it. Nothing caps the retries of that row: it is
+    re-pended with its ``attempts`` undone for as long as its error recurs, and the error
+    re-raised each pass is the only signal."""
+    held = list(rows[at:] if fifo else rows[at : at + 1])
+    rest = list(rows[:at] if fifo else [*rows[:at], *rows[at + 1 :]])
+    await release_unreturned(store, [held], until=set_aside_deadline(now))
+    await release_unreturned(store, [rest])
 
 
 #: The audit action written when a claimed queue row is refused by :func:`open_queue_cell` or a

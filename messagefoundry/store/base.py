@@ -672,9 +672,11 @@ class QueueStore(StoreLifecycle, Protocol):
         ``CipherError``, any other error propagates; the SQLite claims dead-letter it as an
         unopenable row. :meth:`claim_ready` and :meth:`claim_next_fifo_batch` settle a row the
         same way. An ``Exception`` that escapes the open step, a failed set-aside write or an
-        engine error included, re-pends every row the claim took with that same backoff and
-        ``attempts`` undone before it is re-raised (BACKLOG #5723); a cancellation leaves them
-        ``inflight``. ``queue_tag.release_unreturned`` says what each leaves where.
+        engine error included, puts back every row the claim took that is still ``inflight``,
+        with ``attempts`` undone, before it is re-raised (BACKLOG #5723): the row it escaped at,
+        with every later row in a FIFO claim, takes that same backoff, and the others are due at
+        once. A cancellation leaves them ``inflight``. ``queue_tag.release_failed_claim`` says
+        what each leaves where.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before
@@ -817,7 +819,8 @@ class QueueStore(StoreLifecycle, Protocol):
         self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
     ) -> None:
         """Re-pend never-dispatched INFLIGHT rows to ``pending`` with a **durable backoff** — the
-        pooled T17 machinery-fault head path (ADR 0070 fix A). Identical to :meth:`release_claimed`'s
+        pooled T17 machinery-fault head path (ADR 0070 fix A), and the per-lane claims' set-aside
+        and failed-open paths (BACKLOG #5735, #5723). Identical to :meth:`release_claimed`'s
         claim-increment undo (``attempts = MAX(attempts - 1, 0)``, ``status`` inflight→pending,
         owner/lease cleared, ``updated_at = now``) but sets ``next_attempt_at`` to the supplied
         **backoff deadline** instead of leaving it unchanged. This is the whole point of fix A: a plain
