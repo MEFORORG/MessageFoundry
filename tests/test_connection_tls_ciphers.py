@@ -2,9 +2,11 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """ADR 0188 — the per-connection ``tls_ciphers`` opt-in on the MLLP and DICOM seams.
 
-Four seams carry it: the MLLP listener, the MLLP destination, the DICOM SCP listener and the DICOM
-SCU destination. Every test below runs against all four, because a setting wired into three of four
-is the failure this shape invites and a spot check on one cannot see it.
+Five seams carry it: the MLLP listener, the MLLP destination, the DICOM SCP listener, the DICOM
+SCU destination, and since BACKLOG #6102 the remote-file FTPS context, which only a hand-built spec
+reaches (``Ftp()`` takes no such parameter). Every seam test below runs against all five, because a
+setting wired into four of five is the failure this shape invites and a spot check on one cannot
+see it.
 
 **The unset boundary is the point of this file, and BACKLOG #300 moved it.** Until then a connection
 that left ``tls_ciphers`` unset built the interpreter's inherited suite list, **six CBC-SHA2 suites
@@ -45,6 +47,7 @@ from messagefoundry.config.tls_policy import (
 from messagefoundry.config.wiring import DICOM, MLLP, Registry
 from messagefoundry.transports import dicom as dicom_transport
 from messagefoundry.transports import mllp as mllp_transport
+from messagefoundry.transports import remotefile as remotefile_transport
 
 #: An operator string every property check and the approved allow-list accept, resolving to a set
 #: STRICTLY NARROWER than the shipped default. Two suites rather than one so a test cannot pass by
@@ -114,6 +117,8 @@ def _build(seam: str, tmp_path: Path, ciphers: str | None) -> ssl.SSLContext:
             ctx = dicom_transport._server_ssl_context(settings)
         case "DICOM destination":
             ctx = dicom_transport._client_ssl_context(settings)
+        case "remote-file (FTPS) connection":
+            ctx = remotefile_transport._ftps_ssl_context(settings)
         case _:  # pragma: no cover - a typo in a parametrisation, not a runtime path
             raise AssertionError(f"unknown seam {seam!r}")
     assert ctx is not None, f"{seam}: tls=true must build a context"
@@ -132,7 +137,13 @@ def _reference(seam: str) -> ssl.SSLContext:
     return ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
 
 
-SEAMS = ["MLLP listener", "MLLP destination", "DICOM listener", "DICOM destination"]
+SEAMS = [
+    "MLLP listener",
+    "MLLP destination",
+    "DICOM listener",
+    "DICOM destination",
+    "remote-file (FTPS) connection",
+]
 
 
 def _suites(ctx: ssl.SSLContext) -> set[str]:
@@ -356,7 +367,13 @@ def test_the_assertion_runs_on_the_post_set_ciphers_context(
     Patched in EACH TRANSPORT's namespace, not in ``tls_policy``: the transports bind the name at
     import, so a patch on the definition module would record nothing and report a pass.
     """
-    module = mllp_transport if seam.startswith("MLLP") else dicom_transport
+    module = (
+        mllp_transport
+        if seam.startswith("MLLP")
+        else dicom_transport
+        if seam.startswith("DICOM")
+        else remotefile_transport
+    )
     seen: list[set[str]] = []
     real = module.harden_cipher_suites
 

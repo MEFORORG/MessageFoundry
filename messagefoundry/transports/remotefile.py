@@ -102,12 +102,12 @@ from messagefoundry.config.settings import (
 from messagefoundry.config.tls_policy import (
     RevocationHopGuard,
     TrustAnchorPolicy,
+    apply_connection_tls_ciphers,
     build_verifying_client_context,
     harden_cipher_suites,
     harden_kex_groups,
     harden_verify_flags,
     hop_name_prefix,
-    narrow_to_approved_suites,
     relax_verify_expiry,
     resolve_trust_anchor,
     warn_hostname_check_off,
@@ -833,6 +833,12 @@ def _ftps_ssl_context(
     does not take that key, so ``connections.toml`` cannot set it either, but a hand-built
     ``ConnectionSpec`` can, and this context honours it, so the warning lives here.
 
+    ``tls_ciphers`` is the same kind of key: ``Ftp()`` does not take it, and a hand-built spec's
+    value is applied through :func:`apply_connection_tls_ciphers`, as on MLLP and DICOM. A string
+    the shared validator refuses raises :class:`ValueError` naming the connection, before any
+    loosening WARNING below is logged (BACKLOG #6102). Unset, the context narrows to the approved
+    AEAD default.
+
     A ``username`` or ``password`` with either check off is refused (vault BACKLOG #2636). The rule
     is stated once, in docs/SECURITY-LOOSENING.md, *No escape sends a credential to an unverified
     peer*."""
@@ -889,6 +895,14 @@ def _ftps_ssl_context(
     )
     ctx = build_verifying_client_context(anchor)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    # One label for every refusal this context raises, naming the connection (BACKLOG #6102).
+    label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
+    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
+    # and DICOM builders do (BACKLOG #6102); then the assertion, on the next line, as they keep it.
+    # Before the loosening WARNINGs below, so a build refused for its suites has logged none.
+    apply_connection_tls_ciphers(ctx, settings, connector=label)
+    harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
     if verify:
         ctx.check_hostname = check_hostname
         if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
@@ -914,11 +928,6 @@ def _ftps_ssl_context(
         load_connection_cert_chain(
             ctx, cert, settings.get("tls_key_file"), settings.get("tls_key_password")
         )
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
-    narrow_to_approved_suites(ctx)  # approved AEAD default (BACKLOG #300)
-    harden_cipher_suites(
-        ctx, connector="remote-file (FTPS) connection"
-    )  # assert forward secrecy (ASVS 12.1.2)
     if verify:  # nothing to strict-validate on the CERT_NONE path (ASVS 12.1.4)
         harden_verify_flags(ctx)
         # #129 (ADR 0094): opt-in granular expiry-only relaxation — accept an expired server cert while
