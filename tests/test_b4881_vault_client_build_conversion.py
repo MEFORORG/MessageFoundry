@@ -168,6 +168,109 @@ def test_a_library_value_error_shows_its_type_only_and_is_logged_at_debug(
     assert any("the Vault client build raised" in line for line in debug), debug
 
 
+def _engine_raised_ca_refusal() -> Callable[..., Any]:
+    """A client build stand-in whose refusal the ENGINE raises: the real ``CaFileUnreadable``
+    wrapper in ``tls_policy`` turns an unreadable file into it, so its innermost frame is engine
+    code, with no monkeypatch of the origin check."""
+    from types import SimpleNamespace
+
+    from messagefoundry.config import tls_policy
+
+    def _build(*args: object, **kwargs: object) -> Any:
+        anchor: Any = SimpleNamespace(cafile_setting="MEFOR_SECRETS_VAULT_CA_FILE")
+        with tls_policy._naming_the_ca_setting(anchor):
+            raise FileNotFoundError(2, "No such file or directory")
+
+    return _build
+
+
+def test_an_engine_raised_os_error_subclass_keeps_its_text(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Manager's last pass, Q1: ``CaFileUnreadable`` (an OSError and a ValueError) raised by
+    the engine keeps its setting-naming text, where the exact-ValueError rule stripped it."""
+    from messagefoundry.config import secretprovider_vault
+
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _engine_raised_ca_refusal())
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    text = str(caught.value)
+    assert text.endswith(
+        "MEFOR_SECRETS_VAULT_CA_FILE names a CA file that cannot be read: No such file or directory"
+    ), text
+
+
+def test_an_engine_raised_value_error_subclass_keeps_its_text(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``EngineTlsListRefused``, a ValueError subclass, keeps its text when the engine raised it.
+    Forced by marking the test's raise as the engine's; a test-raised one is the library case."""
+    from messagefoundry import exception_origin
+    from messagefoundry.config import secretprovider_vault
+    from messagefoundry.config.tls_policy import EngineTlsListRefused
+
+    error = EngineTlsListRefused("Vault KV secret provider: synthetic suites cannot be narrowed")
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    assert str(caught.value).endswith("EngineTlsListRefused"), "a library-raised one is named only"
+    monkeypatch.setattr(exception_origin, "raised_by_the_engine", lambda exc: True)
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    assert str(caught.value).endswith("synthetic suites cannot be narrowed"), str(caught.value)
+
+
+def test_a_failed_build_logs_its_class_at_warning_and_no_text(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review finding 4: the store open replaces the refusal with fixed text, so the build logs
+    the root class, by type alone, at WARNING."""
+    from messagefoundry.config import secretprovider_vault
+
+    caplog.set_level(logging.WARNING, logger="messagefoundry.config.tls_policy")
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(ValueError(_LIBRARY_TEXT)))
+    with pytest.raises(SecretProviderError):
+        _resolve()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(line.endswith("could not be built (ValueError)") for line in warnings), warnings
+    assert "s3cret" not in caplog.text
+
+
+@pytest.mark.parametrize("site", ["transit", "secrets", "key-provider"])
+def test_a_log_call_that_fails_carries_no_library_error_as_context(
+    site: str, transit_env: None, secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding 3: the refusal is worded outside the handler, so an error from its log call
+    has no context, and the library's text cannot reach a traceback through it."""
+    from messagefoundry.config import secretprovider_vault, tls_policy
+    from messagefoundry.store import crypto_transit, keyprovider_vault
+
+    def _failing_log(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("synthetic log handler failure")
+
+    monkeypatch.setattr(tls_policy.logger, "warning", _failing_log)
+    error = ValueError(_LIBRARY_TEXT)
+    run: Callable[[], object]
+    if site == "transit":
+        monkeypatch.setattr(crypto_transit, "_build_client", _raising(error))
+        run = _build_cipher
+    elif site == "secrets":
+        monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
+        run = _resolve
+    else:
+        monkeypatch.setenv("MEFOR_STORE_VAULT_TRANSIT_KEY", "synthetic-kek")
+        monkeypatch.setenv("MEFOR_STORE_VAULT_WRAPPED_DEK", "vault:v1:synthetic")
+        monkeypatch.setattr(keyprovider_vault, "_build_client", _raising(error))
+
+        def run() -> object:
+            return keyprovider_vault.VaultKeyProvider(StoreSettings()).active_key()
+
+    with pytest.raises(RuntimeError, match="synthetic log handler failure") as caught:
+        run()
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+    assert "s3cret" not in _whole(caught.value)
+
+
 def test_an_engine_raised_value_error_keeps_its_text_through_the_secret_provider(
     secrets_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

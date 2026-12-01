@@ -308,7 +308,7 @@ class VaultSecretProvider:
         # come out of the build too. Each used to leave as itself; each is now raised as
         # SecretProviderError, so it still reads as a configuration refusal. A
         # SecretProviderError from the build is not caught.
-        refusal: str | None = None
+        failure: BaseException | None = None
         try:
             client = _build_client(
                 addr,
@@ -318,10 +318,11 @@ class VaultSecretProvider:
                 revocation_reason=self._settings.vault_revocation_attested_reason,
             )
         except (ValueError, OSError, re.error) as exc:
-            refusal = _client_build_refusal(exc)
-        if refusal is not None:
-            # Raised outside the handler, so a codec error's bytes do not ride along as context.
-            raise SecretProviderError(refusal)
+            failure = exc
+        if failure is not None:
+            # Worded and raised outside the handler, so neither a codec error's bytes nor a
+            # library's text rides along as context, even if the wording's log fails.
+            raise SecretProviderError(_client_build_refusal(failure))
         try:
             # read_secret_version returns {'data': {'data': {<field>: <value>, ...}, 'metadata': {...}}}.
             response: Any = client.secrets.kv.v2.read_secret_version(path=path, mount_point=mount)

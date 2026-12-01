@@ -633,7 +633,7 @@ class VaultKeyProvider:
         # module's type and none for those reached the dispatch floor. Raised as KeyProviderError,
         # so it still reads as a configuration refusal. A KeyProviderError from the build is not
         # caught. How each is worded is `_client_build_refusal`'s.
-        refusal: str | None = None
+        failure: BaseException | None = None
         try:
             client = _build_client(
                 addr,
@@ -643,10 +643,11 @@ class VaultKeyProvider:
                 revocation_reason=self._settings.vault_revocation_attested_reason,
             )
         except (ValueError, OSError, re.error) as exc:
-            refusal = _client_build_refusal(exc)
-        if refusal is not None:
-            # Raised outside the handler, so a codec error's bytes do not ride along as context.
-            raise KeyProviderError(refusal)
+            failure = exc
+        if failure is not None:
+            # Worded and raised outside the handler (BACKLOG #4881), so neither a codec error's
+            # bytes nor a library's text rides along as context, even if the wording's log fails.
+            raise KeyProviderError(_client_build_refusal(failure))
         try:
             # BACKLOG #1166. Check the KEK's TYPE before unwrapping under it. Unlike the Transit
             # cipher, this path paid for NO metadata round trip -- measured zero read_key calls at

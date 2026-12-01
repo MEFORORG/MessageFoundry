@@ -1675,15 +1675,17 @@ def build_transit_cipher(
     # fixed Transit text, as it does the key provider's, so the cell-named text reaches a direct
     # caller only. A KeyProviderError from the build is not caught. Only this startup build
     # converts: a thread's later build keeps its own handling (`TransitCipher._thread_client`).
-    refusal: str | None = None
+    failure: BaseException | None = None
     try:
         ca_kwargs.update(_vault_ca_kwargs(addr))
         client = build_client()
     except (ValueError, OSError, re.error) as exc:
-        refusal = _client_build_refusal(exc, cell=f"[store].cipher_provider={PROVIDER_NAME!r}")
-    if refusal is not None:
-        # Raised outside the handler, so a codec error's bytes do not ride along as context.
-        raise KeyProviderError(refusal)
+        failure = exc
+    if failure is not None:
+        # Worded and raised outside the handler, so neither a codec error's bytes nor a library's
+        # text rides along as context, even if the wording's log fails.
+        cell = f"[store].cipher_provider={PROVIDER_NAME!r}"
+        raise KeyProviderError(_client_build_refusal(failure, cell=cell))
     try:
         # Startup connectivity + key-existence + key-TYPE check: read the key metadata (no crypto, no
         # secrets). This turns a mis-provisioned Vault into a refuse-to-start rather than a first-write
