@@ -23,7 +23,11 @@ import pytest
 
 from messagefoundry.redaction import safe_exc
 from messagefoundry.transports.base import DeliveryError
-from messagefoundry.transports.http_auth import OAuth2ClientCredentialsProvider
+from messagefoundry.transports.http_auth import (
+    _BASIC_ENCODING_HINT,
+    HttpAuthError,
+    OAuth2ClientCredentialsProvider,
+)
 
 _TOKEN_URL = "https://auth.example.invalid/token"
 # What an encoded half may hold: the characters left as written, and percent escapes.
@@ -167,7 +171,7 @@ def test_a_refused_encoded_credential_names_the_encoding_and_post(
     message = _refusal(client_id, client_secret, status)
     assert f"returned HTTP {status}" in message
     assert "basic encoding changed the id or secret" in message
-    assert 'oauth2_auth_style="post"' in message
+    assert 'set auth_style (oauth2_auth_style) to "post"' in message
     # Neither value is named, as written or encoded.
     for value in (client_id, client_secret):
         assert value not in message
@@ -193,14 +197,33 @@ def test_no_hint_where_the_encoding_changed_nothing_or_cannot_be_the_cause(
     assert "oauth2_auth_style" not in message
 
 
-def test_the_remedy_survives_the_stored_error_bound() -> None:
+@pytest.mark.parametrize(
+    "token_url",
+    [
+        "https://login.partner.example.invalid/oauth2/v2.0/token",
+        # A long, B2C-style path: the URL is the part the bound may cut, never the hint.
+        "https://partnertenant.b2clogin.example.invalid/partnertenant.onmicrosoft.example.invalid/"
+        "b2c_1a_signup_signin_policy/oauth2/v2.0/token",
+    ],
+)
+def test_the_status_and_the_whole_hint_survive_the_stored_error_bound(token_url: str) -> None:
     # The stored last_error, the connection_lost alert and the test-connection detail all go through
-    # safe_exc, which cuts at 200 characters; the remedy must land inside that, after a realistic
-    # token endpoint prefix.
-    refused = _refused(
-        "tenant:client",
-        "synthetic-secret",
-        401,
-        token_url="https://login.partner.example.invalid/oauth2/v2.0/token",
+    # safe_exc, which cuts at 200 characters. The status and the hint, condition before remedy, must
+    # land inside that whatever the token URL's length.
+    shown = safe_exc(_refused("tenant:client", "synthetic-secret", 401, token_url=token_url))
+    assert "returned HTTP 401" in shown
+    assert _BASIC_ENCODING_HINT in shown
+
+
+def test_the_encoded_halves_count_against_the_header_length_limit() -> None:
+    # 1500 two-byte characters: the raw Basic header would fit under the 8192-character limit, the
+    # percent-encoded one (six characters a character, then base64) does not, so the build refuses.
+    secret = "é" * 1500
+    raw = base64.b64encode(f"cid:{secret}".encode()).decode("ascii")
+    assert len("Basic " + raw) < 8192
+    with pytest.raises(HttpAuthError, match=r"grant headers\): .*'Authorization'"):
+        OAuth2ClientCredentialsProvider(token_url=_TOKEN_URL, client_id="cid", client_secret=secret)
+    # The post style sends no Authorization header, so the same secret builds.
+    OAuth2ClientCredentialsProvider(
+        token_url=_TOKEN_URL, client_id="cid", client_secret=secret, auth_style="post"
     )
-    assert 'oauth2_auth_style="post"' in safe_exc(refused)

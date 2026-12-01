@@ -23,6 +23,9 @@ redaction; Digest is pure stdlib ``urllib``.
 (both are in ``_SECRET_SETTING_KEYS``, redacted in ``/metadata``), never logged, and the minted bearer /
 digest response are runtime-only (never persisted). A token-endpoint or auth failure surfaces only the
 redacted host + HTTP status — never the credential or the response body (which may echo the token).
+One exception, vault BACKLOG #7015: an OAuth2 ``basic`` refusal also says when the percent-encoding
+changed the id or the secret, which tells a reader that one of them holds a character outside ASCII
+letters, digits and ``-._~``. It names neither value.
 
 **NTLM / Negotiate (deferred).** NTLM's handshake is **connection-bound** (the type1/type2/type3 legs
 must ride one keep-alive TCP connection), which ``urllib.request`` — a new connection per ``open()`` —
@@ -62,6 +65,7 @@ from messagefoundry.transports.rest import (
     HttpAuthError,
     ProxyConfig,
     _ApprovedDigestMixin,
+    _redact_url,
     digest_proxy_meets_the_token_connect,
     enforce_outbound_length_limits,
     hop_declarations_from_settings,
@@ -191,12 +195,13 @@ class BearerTokenProvider(Protocol):
 # Vault BACKLOG #7015: the token endpoint statuses that can mean the server refused the client
 # credentials, and the fixed hint a refusal of an encoded ``basic`` credential carries. RFC 6749
 # section 5.2 sends invalid_client as a 401 or a 400; 403 is included because a server may answer a
-# refused client with it. The remedy leads the hint and the hint is short, because safe_exc cuts a
-# stored last_error, an alert and a test result at 200 characters, after the endpoint prefix.
+# refused client with it. safe_exc cuts a stored last_error, an alert and a test result at 200
+# characters, so the refusal that carries the hint puts the status and the hint before the token URL,
+# whose length the operator chooses, and the hint puts its condition before its remedy.
 _CLIENT_REFUSED_STATUSES = frozenset({400, 401, 403})
 _BASIC_ENCODING_HINT = (
-    '; try oauth2_auth_style="post" if the endpoint does not percent-decode Basic'
-    " (basic encoding changed the id or secret)"
+    'if it does not percent-decode Basic, set auth_style (oauth2_auth_style) to "post"; '
+    "basic encoding changed the id or secret"
 )
 
 
@@ -295,13 +300,16 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
         self.scope = scope or None
         self.audience = audience or None
         self.auth_style = auth_style
-        # Vault BACKLOG #7015: the Basic halves as the header carries them; the rule, and why not
-        # quote_plus, is on with_oauth2_client_credentials. Fixed here, since both values are.
-        self._basic_user = urllib.parse.quote(client_id, safe="")
-        self._basic_password = urllib.parse.quote(client_secret, safe="")
-        self._basic_encoding_changed = auth_style == "basic" and (
-            self._basic_user != client_id or self._basic_password != client_secret
-        )
+        # Vault BACKLOG #7015: the encoding rule, and why not quote_plus, is on
+        # with_oauth2_client_credentials. Both values are fixed, so the header is built once.
+        self._basic_authorization: str | None = None
+        self._basic_encoding_changed = False
+        if auth_style == "basic":
+            user = urllib.parse.quote(client_id, safe="")
+            password = urllib.parse.quote(client_secret, safe="")
+            raw = f"{user}:{password}".encode("ascii")
+            self._basic_authorization = "Basic " + base64.b64encode(raw).decode("ascii")
+            self._basic_encoding_changed = user != client_id or password != client_secret
         self._open_token_hop(
             scheme,
             token_url,
@@ -343,9 +351,8 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
             "Accept": "application/json",
             **self._proxy_auth,  # ADR 0126: pre-emptive Proxy-Authorization when behind an auth proxy
         }
-        if self.auth_style == "basic":
-            raw = f"{self._basic_user}:{self._basic_password}".encode("ascii")
-            headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
+        if self._basic_authorization is not None:
+            headers["Authorization"] = self._basic_authorization
         else:  # client_secret_post
             form["client_id"] = self.client_id
             form["client_secret"] = self._client_secret
@@ -353,13 +360,14 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
 
     def _fetch_token(self) -> tuple[str, float]:
         """POST the ``client_credentials`` grant and return ``(access_token, ttl)``. PHI/secret-safe: a
-        failure names only the redacted token host + HTTP status — never the secret or the response body
+        failure names the redacted token host + HTTP status, never the secret or the response body
         (which carries the bearer). The grant's encode and length were checked at construction.
 
         Vault BACKLOG #7015: when the ``basic`` style's encoding changed the id or the secret, a
         refusal at one of ``_CLIENT_REFUSED_STATUSES`` also carries ``_BASIC_ENCODING_HINT``, which
-        names the style and that fact, never either value. It sits here rather than in the shared
-        ``request_token``, which the SMART provider uses too."""
+        names the style and that fact, never either value; the module docstring says what that fact
+        tells a reader. It sits here rather than in the shared ``request_token``, which the SMART
+        provider uses too, and reads the status from the ``HTTPError`` that function chains."""
         data, headers = self._grant()
         try:
             return self._post_token(data, headers)
@@ -371,8 +379,10 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
                 and cause.code in _CLIENT_REFUSED_STATUSES
             ):
                 raise
-            refused = exc
-        raise DeliveryError(f"{refused}{_BASIC_ENCODING_HINT}") from refused
+            raise DeliveryError(
+                f"{self._LABEL} token endpoint returned HTTP {cause.code}; "
+                f"{_BASIC_ENCODING_HINT}; endpoint {_redact_url(self.token_url)}"
+            ) from exc
 
 
 def refuse_a_digest_proxy_on_the_token_hop(s: Mapping[str, Any], *, connection: str | None) -> None:
@@ -764,8 +774,9 @@ def with_oauth2_client_credentials(
     stronger option is therefore a choice you make, named in the paragraph above.
 
     **How the ``basic`` header encodes the id and secret** (vault BACKLOG #7015). The same section
-    asks for each to be form-encoded before the Basic join. ``_grant`` encodes the client id and the
-    secret so a form decoder reads them back: it percent-encodes every byte of their UTF-8 except
+    asks for each to be form-encoded before the Basic join. The provider's constructor encodes the
+    client id and the secret so a form decoder reads them back: it percent-encodes every byte of
+    their UTF-8 except
     ASCII letters, digits and ``-._~``. That differs from the form algorithm in at least ``~``,
     ``*`` and the space, which that algorithm writes as ``+``; ``%20`` is used instead, because a
     form decoder and a plain percent decoder both read it back as a space. So a ``:`` in the id
@@ -776,7 +787,8 @@ def with_oauth2_client_credentials(
 
     **What this does not cover.** A token endpoint that does not decode the halves reads any other
     value as its encoded form, and refuses the client. When encoding changed either half, a refusal
-    at HTTP 400, 401 or 403 says so and names ``auth_style="post"``, which sends the two in the form
+    at a status that can mean a refused client (``_CLIENT_REFUSED_STATUSES``) says so and names
+    ``auth_style="post"`` (the ``oauth2_auth_style`` setting), which sends the two in the form
     body, where a server reads them as form data. That is a remedy only for an endpoint that accepts
     ``client_secret_post``. No setting sends the halves unencoded, so a Basic-only endpoint that
     does not decode them cannot be reached by a client whose id or secret holds any other
