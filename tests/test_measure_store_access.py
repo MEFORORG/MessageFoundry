@@ -15,9 +15,9 @@ What is pinned, by row:
   The cleanup uninstalls only a registration this run's install made, waits out a removal that is
   still finishing, and reds the run on one still there at its deadline.
 - BACKLOG #8198 item 12 (this script's half). The secrets directory the installer named is read
-  back from the registered list, exactly one entry naming a folder that is there, before the
-  `nssm set` that replaces the list, and that set names it again. Whether the engine then starts
-  with it is read only on the hosted leg.
+  back from the registered list, exactly one entry naming a folder that is there, and the arm's
+  settings are merged over that list rather than replacing it, which keeps every entry the
+  installer registered. Whether the engine then starts with it is read only on the hosted leg.
 - BACKLOG #6185. Each value reaches a child as one argument, with the old quoting as the control.
 - BACKLOG #6186. The probe follows no redirect and takes no proxy from the environment, each with a
   stock opener as the control that the server or proxy would have been reached. A reply longer than
@@ -106,23 +106,25 @@ def test_the_preflight_refuses_what_the_run_would_take_over(host: str, tmp_path:
 $data = {_psq(str(data))}
 $settings = {_psq(str(settings))}
 $secrets = {_psq(str(secrets))}
+$ServicesKey = 'HKLM:\\SYSTEM\\CurrentControlSet\\Services'
 $sib = @($settings, $secrets)
 $res = [ordered]@{{}}
-$res['clean'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'absent'
-$res['registered'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'registered'
-$res['marked'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'marked for deletion'
+$res['clean'] = Get-PreflightRefusal -Path $data -Folders $sib -Registration 'absent'
+$res['registered'] = Get-PreflightRefusal -Path $data -Folders $sib -Registration 'registered'
+$res['marked'] = Get-PreflightRefusal -Path $data -Folders $sib -Registration 'marked for deletion'
+$res['unreadable'] = Get-PreflightRefusal -Path $data -Folders $sib -Registration 'unreadable'
 $root = [System.IO.Path]::GetPathRoot((Get-Location -PSProvider FileSystem).ProviderPath)
-$res['root'] = Get-PreflightRefusal -Path $root -Siblings @(($settings + '-unused')) -Registration 'absent'
+$res['root'] = Get-PreflightRefusal -Path $root -Folders @(($settings + '-unused')) -Registration 'absent'
 New-Item -ItemType Directory -Path $data | Out-Null
 Set-Content -LiteralPath (Join-Path $data 'keep.txt') -Value 'keep'
-$res['data'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'absent'
+$res['data'] = Get-PreflightRefusal -Path $data -Folders $sib -Registration 'absent'
 $res['data_kept'] = Test-Path -LiteralPath (Join-Path $data 'keep.txt')
 Remove-Item -LiteralPath $data -Recurse -Force
 New-Item -ItemType Directory -Path $settings | Out-Null
-$res['settings'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'absent'
+$res['settings'] = Get-PreflightRefusal -Path $data -Folders $sib -Registration 'absent'
 Remove-Item -LiteralPath $settings -Recurse -Force
 New-Item -ItemType Directory -Path $secrets | Out-Null
-$res['secrets'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'absent'
+$res['secrets'] = Get-PreflightRefusal -Path $data -Folders $sib -Registration 'absent'
 $res | ConvertTo-Json -Compress
 """
     )
@@ -136,6 +138,10 @@ $res | ConvertTo-Json -Compress
     marked = str(res["marked"])
     assert "marked for deletion" in marked
     assert "registered" not in marked and "running" not in marked
+    # A key whose values cannot be read is said to be that, and is called neither.
+    unreadable = str(res["unreadable"])
+    assert "could not be read" in unreadable and "is unknown" in unreadable, unreadable
+    assert "already registered" not in unreadable
     assert "volume root" in str(res["root"])
     assert "already exists" in str(res["data"]) and str(data) in str(res["data"])
     assert res["data_kept"] is True
@@ -155,7 +161,8 @@ $top = @($ast.EndBlock.Statements | Where-Object {{
 # Read-only commands the statements ahead of the preflight may run. Any other command, any native
 # call (& or a bare executable), and any .NET call whose name writes, counts as a writer.
 $readers = 'Join-Path', 'Resolve-Path', 'Get-Command', 'Test-Path', 'Get-Location', 'Split-Path',
-  'Get-Acl', 'Get-ItemProperty', 'Get-RegistrationState', 'Get-PreflightRefusal', 'New-Object'
+  'Get-Acl', 'Get-ItemProperty', 'Get-RegistrationState', 'Get-PreflightRefusal', 'New-Object',
+  'Select-Object'
 $dotnetWrite = '^(Write|Append|Delete|Create|Move|Copy|Replace|Set)'
 $res = [ordered]@{{ statements = $top.Count; preflight = -1; first_writer = -1; datadir_removals = @(); preflight_text = '' }}
 # The controls: a line of each kind the search below must count as a writer or a removal.
@@ -174,12 +181,20 @@ for ($i = 0; $i -lt $top.Count; $i++) {{
     $res.preflight = $i; $res.preflight_text = $top[$i].Extent.Text }}
   if ($res.first_writer -lt 0 -and (Test-Writer $top[$i])) {{ $res.first_writer = $i }}
 }}
-$res.datadir_removals = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.StatementAst] -and
-    $args[0] -isnot [System.Management.Automation.Language.NamedBlockAst] }}, $true) |
-  Where-Object {{ $_.Extent.Text -notmatch '\\n' -and $_.Extent.Text -match '\\$DataDir\\b' -and
-    $_.Extent.Text -match 'Remove-Item|\\bDelete\\(|\\brd\\b|\\brmdir\\b' }} |
-  ForEach-Object {{ $_.Extent.Text }})
-$res.control_removal = 'Remove-Item -LiteralPath $DataDir -Recurse -Force' -match 'Remove-Item|\\bDelete\\(|\\brd\\b|\\brmdir\\b'
+# Each removing command or .NET Delete call, whole, however many lines it spans.
+$removers = 'Remove-Item', 'rd', 'rmdir', 'del', 'erase', 'ri', 'rm'
+function Get-DataDirRemovals($tree) {{
+  @($tree.FindAll({{ ($args[0] -is [System.Management.Automation.Language.CommandAst] -and
+        $removers -contains $args[0].GetCommandName()) -or
+      ($args[0] -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+        $args[0].Member.Extent.Text -match '^Delete$') }}, $true) |
+    Where-Object {{ $_.Extent.Text -match '\\$DataDir\\b' }} | ForEach-Object {{ $_.Extent.Text }})
+}}
+$res.datadir_removals = @(Get-DataDirRemovals $ast)
+$control = [System.Management.Automation.Language.Parser]::ParseInput(
+  "Remove-Item -LiteralPath `$DataDir ``" + [char]10 + "  -Recurse -Force`n[IO.Directory]::Delete(`$DataDir, `$true)",
+  [ref]$null, [ref]$null)
+$res.control_removal = @(Get-DataDirRemovals $control).Count -eq 2
 $res | ConvertTo-Json -Compress
 """
     res = _run(host, tmp_path, script)
@@ -188,8 +203,9 @@ $res | ConvertTo-Json -Compress
     assert res["control_writers"] == 3, res
     assert res["preflight"] >= 0, "the script no longer calls Get-PreflightRefusal"
     assert res["first_writer"] > res["preflight"], res
-    # Both folders beside -DataDir that the run or the installer writes are checked.
-    assert "$SettingsDir" in res["preflight_text"] and "-secrets" in res["preflight_text"], res
+    # Each folder that the run or the installer writes and re-owns is checked.
+    for folder in ("$SettingsDir", "-secrets", "$ConfigDir"):
+        assert folder in res["preflight_text"], res
     assert res["datadir_removals"] in ([], None), res
 
 
@@ -231,7 +247,7 @@ def test_the_cleanup_removes_only_its_own_registration_and_reds_one_left_behind(
     host: str, tmp_path: Path
 ) -> None:
     script = (
-        _lift(["Wait-RegistrationGone", "Remove-RunRegistration"])
+        _lift(["Wait-RegistrationGone", "Remove-RunRegistration", "Format-RegistrationState"])
         + _CLEANUP_STUBS
         + """
 $res = [ordered]@{}
@@ -244,11 +260,13 @@ $res['grace'] = Invoke-Case $true @('marked for deletion', 'marked for deletion'
 $res['pending'] = Invoke-Case $true @('marked for deletion') $false 1
 # The uninstall failed and the service stayed registered.
 $res['failed'] = Invoke-Case $true @('registered') $true 1
+# A key left whose values cannot be read.
+$res['unreadable'] = Invoke-Case $true @('unreadable') $false 1
 $res | ConvertTo-Json -Compress -Depth 4
 """
     )
     case: dict[str, Any] = _run(host, tmp_path, script)
-    assert len(case) == 5, case
+    assert len(case) == 6, case
     assert case["not_attempted"]["uninstalls"] == 0
     assert case["not_attempted"]["failures"] in ([], None)
     assert case["gone"]["uninstalls"] == 1
@@ -262,8 +280,13 @@ $res | ConvertTo-Json -Compress -Depth 4
     assert "registered" not in pending[0]
     # The poll waited out its deadline rather than reading once.
     assert case["pending"]["ms"] >= 900, case["pending"]
+    # A failed uninstall that left the service registered reds at once, with the uninstall's error.
     failed = [str(f) for f in case["failed"]["failures"] or []]
     assert len(failed) == 1 and "still registered" in failed[0], case["failed"]
+    assert "exit 1072" in failed[0], failed[0]
+    assert case["failed"]["ms"] < 900, case["failed"]
+    unreadable = [str(f) for f in case["unreadable"]["failures"] or []]
+    assert len(unreadable) == 1 and "could not be read" in unreadable[0], case["unreadable"]
 
 
 # --- BACKLOG #8198 item 12: the secrets directory survives the environment rewrite ---------------
@@ -308,8 +331,9 @@ def test_the_environment_rewrite_names_the_secrets_directory_it_read(
 $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile({_psq(str(_SCRIPT))}, [ref]$null, [ref]$null)
 $cmds = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true))
-$sets = @($cmds | Where-Object {{ $_.CommandElements[0].Extent.Text -eq '$Nssm' -and
-    $_.Extent.Text -match 'AppEnvironmentExtra' }})
+# Every write of the list, by nssm or to the registry.
+$sets = @($cmds | Where-Object {{ $_.Extent.Text -match 'AppEnvironmentExtra' -and
+    ($_.CommandElements[0].Extent.Text -eq '$Nssm' -or $_.GetCommandName() -eq 'Set-ItemProperty') }})
 $reads = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and
     $args[0].Left.Extent.Text -eq '$SecretsDir' }}, $true))
 $merges = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and
@@ -317,6 +341,7 @@ $merges = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.
 $res = [ordered]@{{
   sets = $sets.Count
   set_text = @($sets | ForEach-Object {{ $_.Extent.Text }}) -join ' '
+  readback = ($ast.Extent.Text -match '-cne \\(@\\(\\$serviceEnvironment\\) -join')
   reads = $reads.Count
   merges = $merges.Count
   in_order = ($reads.Count -eq 1 -and $merges.Count -eq 1 -and $sets.Count -eq 1 -and
@@ -329,16 +354,30 @@ $res | ConvertTo-Json -Compress
 """
     res = _run(host, tmp_path, script)
     assert res["sets"] == 1, res
-    # The set passes the merged list and nothing else, so no entry is written past the merge.
+    # The one write passes the merged list and nothing else, straight to the registry, so no entry
+    # is added past the merge or goes through a native command line; it is read back after.
     assert res["set_text"].split() == [
-        "&",
-        "$Nssm",
-        "set",
-        "$ServiceName",
+        "Set-ItemProperty",
+        "-LiteralPath",
+        "$parametersKey",
+        "-Name",
         "AppEnvironmentExtra",
-        "@serviceEnvironment",
+        "-Type",
+        "MultiString",
+        "`",
+        "-Value",
+        "([string[]]$serviceEnvironment)",
     ], res
+    assert res["readback"] is True, res
     assert res["reads"] == 1 and res["merges"] == 1 and res["in_order"] is True, res
+
+
+def test_the_install_reads_the_registration_again_first() -> None:
+    text = _SCRIPT.read_text(encoding="utf-8")
+    at = text.index("$InstallAttempted = $true")
+    before = text[max(0, at - 900) : at]
+    assert "$late = Get-RegistrationState" in before
+    assert 'if ($late -ne "absent")' in before and "throw" in before
 
 
 @pytest.mark.parametrize("host", _HOSTS)
@@ -534,6 +573,10 @@ def test_the_probe_does_not_follow_a_redirect(probe: ModuleType, server: _Server
     ) as resp:
         resp.read()
     assert server.hits.get("/elsewhere", 0) == 1
+    # A GET carrying the session token is not followed either.
+    server.routes["/auth/me"] = (302, {"Location": server.base + "/token-sink"}, b"")
+    assert probe._call("GET", server.base + "/auth/me", None, token="synthetic")[0] == 302
+    assert server.hits.get("/token-sink", 0) == 0
 
 
 def test_the_probe_ignores_a_proxy_in_the_environment(

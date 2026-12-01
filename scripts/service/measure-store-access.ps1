@@ -78,14 +78,16 @@
 
     IT REFUSES TO START, BEFORE IT DELETES OR WRITES ANYTHING, when the host already holds what it
     would take over (BACKLOG #7216). At least these refuse, each naming its cause and remedy:
-      - a service named -ServiceName that is registered, or that Windows has marked for deletion
-        and not yet removed. This script would reconfigure the one and uninstall it at the end.
-      - -DataDir, or a folder beside it that this run or the installer writes (-DataDir with
-        -settings or -secrets after it), already existing. It deletes no -DataDir it did not
-        create in this run: remove a leftover of an earlier run yourself, or pass a new -DataDir.
-        (It does still delete and recreate its own work folder under the temp directory,
-        w0-store-access-<Order>.)
+      - a service named -ServiceName that is registered, that Windows has marked for deletion and
+        not yet removed, or whose registry key cannot be read. It is read again just before the
+        install, so one registered in between is refused too.
+      - -DataDir, or a folder that this run or the installer writes into and re-owns, already
+        existing: the folders beside -DataDir with -settings or -secrets after its name, and the
+        config folder under the temp directory, w0-store-access-config-<Order>.
       - a -DataDir that is a volume root, which has no folder beside it for the settings file.
+    It never deletes -DataDir or those folders, so every run leaves them behind, and a second run
+    with the same -DataDir and -Order is refused until they are removed by hand. It does delete
+    and recreate its own work folder under the temp directory, w0-store-access-<Order>.
     The cleanup at the end uninstalls only a registration this run's install made. It then waits
     for the registration to be gone, and one still there, registered or only marked for deletion,
     reds THIS run, so the next run on the host is not the first to find it.
@@ -102,12 +104,12 @@
     ProvisionFirst, StartFirst or StartFirstEndToEnd.
 
 .PARAMETER DataDir
-    A data directory this run creates and owns. It must not exist, and must not be a volume root;
-    see the refusals above.
+    A data directory this run creates. It must not exist, and must not be a volume root; see the
+    refusals above.
 
 .PARAMETER ServiceName
     The service to install, measure and uninstall. No service of that name may be registered, or
-    marked for deletion, when the run starts.
+    marked for deletion, when the run starts or when the install begins.
 
 .EXAMPLE
     .\measure-store-access.ps1 -Order ProvisionFirst -DataDir C:\ProgramData\MessageFoundry-w0-provision-first
@@ -575,17 +577,28 @@ function Stop-TheService {
 
 function Get-RegistrationState {
     <#
-      "absent", "marked for deletion" or "registered", for the service named exactly $ServiceName.
-      A registration Windows has only MARKED for deletion keeps its registry key, with DeleteFlag
-      set, until the last handle to it closes, and is not a live service: nothing here calls it one.
+      "absent", "marked for deletion", "registered" or "unreadable", for the service named exactly
+      $ServiceName. A registration Windows has only MARKED for deletion keeps its registry key, with
+      DeleteFlag set, until the last handle to it closes, and is not a live service: nothing here
+      calls it one. A key whose values cannot be read is "unreadable", never guessed as either.
       The SCM keeps every service it knows under this key, so the key alone answers; the ci.yml
       step that confirms the smoke's uninstall reads the same key.
     #>
     $key = "$ServicesKey\$ServiceName"
     if (-not (Test-Path -LiteralPath $key)) { return "absent" }
-    $flag = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).DeleteFlag
+    try {
+        $flag = (Get-ItemProperty -LiteralPath $key -ErrorAction Stop).DeleteFlag
+    } catch {
+        return "unreadable"
+    }
     if ("$flag" -eq "1") { return "marked for deletion" }
     return "registered"
+}
+
+function Format-RegistrationState([string]$State) {
+    # The state as a sentence reads it: "still <this>".
+    if ($State -eq "unreadable") { return "present, with a registry key whose values could not be read," }
+    return $State
 }
 
 function Get-PreflightRefusal {
@@ -593,10 +606,10 @@ function Get-PreflightRefusal {
       Why this run must not start, or "" when it may (BACKLOG #7216). It is read before anything is
       deleted or written, so a refusal leaves the host as it was. Each text names its cause and its
       remedy. $Registration is Get-RegistrationState's answer, passed in so the order of the checks
-      does not depend on reading the SCM. $Siblings are the folders beside -DataDir that this run
+      does not depend on reading the SCM. $Folders are the folders besides -DataDir that this run
       or the installer it runs would write into and re-own.
     #>
-    param([string]$Path, [string[]]$Siblings, [string]$Registration)
+    param([string]$Path, [string[]]$Folders, [string]$Registration)
     $root = [System.IO.Path]::GetPathRoot($Path)
     if ($root -and $Path.TrimEnd('\', '/') -eq $root.TrimEnd('\', '/')) {
         return ("-DataDir '$Path' is a volume root. This script writes a settings folder beside " +
@@ -608,6 +621,12 @@ function Get-PreflightRefusal {
             "installing that name again would fail. Close whatever still holds it open (a " +
             "services.msc window, for example) or restart the host, then run again; or pass " +
             "another -ServiceName.")
+    }
+    if ($Registration -eq "unreadable") {
+        return ("a registry key for a service named '$ServiceName' exists under $ServicesKey, but " +
+            "its values could not be read, so whether it is registered or only marked for " +
+            "deletion is unknown. Check it with 'sc.exe query $ServiceName' and remove it if it is " +
+            "a leftover; otherwise pass another -ServiceName.")
     }
     if ($Registration -ne "absent") {
         return ("a service named '$ServiceName' is already registered, and this run did not " +
@@ -621,12 +640,12 @@ function Get-PreflightRefusal {
             "deletes no data directory it did not create. If it is a leftover of an earlier run, " +
             "delete it yourself; otherwise pass a new -DataDir.")
     }
-    foreach ($sibling in $Siblings) {
-        if (Test-Path -LiteralPath $sibling) {
-            return ("the folder '$sibling' beside -DataDir already exists, and this run did not " +
-                "create it. This run, or the installer it runs, would write into it and re-own and " +
-                "lock it. If it is a leftover of an earlier run, delete it yourself; otherwise pass " +
-                "a new -DataDir.")
+    foreach ($folder in $Folders) {
+        if (Test-Path -LiteralPath $folder) {
+            return ("the folder '$folder' already exists, and this run did not create it. This " +
+                "run, or the installer it runs, would write into it and re-own and lock it. If it " +
+                "is a leftover of an earlier run, delete it yourself; otherwise pass a new -DataDir " +
+                "(or, for the config folder under the temp directory, run another -Order).")
         }
     }
     return ""
@@ -670,8 +689,8 @@ function Merge-EnvironmentList {
     <#
       $Registered with $Settings merged over it: an entry of $Registered whose name a setting also
       names is dropped, and every other entry is kept, in order, ahead of the settings. Names
-      compare without regard to case, as Windows environment names do. `nssm set
-      AppEnvironmentExtra` replaces the whole list, so passing it only this arm's settings dropped
+      compare without regard to case, as Windows environment names do. The list written is the
+      whole list, so writing only this arm's settings, as an `nssm set` of them once did, dropped
       what the installer registered, at least MEFOR_SECRETS_DIRECTORY (BACKLOG #8198 item 12).
     #>
     param([string[]]$Registered, [string[]]$Settings)
@@ -695,16 +714,21 @@ function Remove-RunRegistration {
     param([bool]$InstallAttempted, [int]$Seconds = 30)
     if (-not $InstallAttempted) { return }
     if ((Get-RegistrationState) -eq "absent") { return }
+    $uninstallError = $null
     try {
         Invoke-UninstallService
     } catch {
-        Write-Host "::warning title=ADR 0183 Wave 0 ($Order)::$(Format-Annotation "uninstall after the arm failed: $($_.Exception.Message)")"
+        $uninstallError = $_.Exception.Message
     }
-    $left = Wait-RegistrationGone -Seconds $Seconds
+    # An uninstall that failed and left the service registered will not finish by waiting.
+    $left = if ($uninstallError -and (Get-RegistrationState) -eq "registered") { "registered" }
+            else { Wait-RegistrationGone -Seconds $Seconds }
     if ($left -ne "absent") {
-        Add-Failure ("the service '$ServiceName' this run installed is still $left $Seconds s after " +
-            "the uninstall, so the next run on this host would be refused on it. Remove it by hand, " +
-            "or restart the host if it is only marked for deletion.")
+        $when = if ($uninstallError) { "after the uninstall failed ($uninstallError)" }
+                else { "$Seconds s after the uninstall" }
+        Add-Failure ("the service '$ServiceName' this run installed is still " +
+            "$(Format-RegistrationState $left) $when, so the next run on this host would be " +
+            "refused on it. Remove it by hand, or restart the host if it is only marked for deletion.")
     }
 }
 
@@ -778,8 +802,8 @@ function ConvertTo-ArgvString {
       value is quoted, each quote in it is escaped, and a run of backslashes is doubled where a quote
       follows it, the closing quote included. Wrapping each value in quotes and nothing more let a
       quote, or a trailing backslash such as a folder's 'C:\data\', merge one value with the next.
-      install-service.ps1's ConvertTo-NativeArgument applies the same rules; keep the two in step.
-      \z and not $, which .NET also matches before a final newline.
+      It is not a copy of install-service.ps1's ConvertTo-NativeArgument, which escapes for nssm
+      under different rules. \z and not $, which .NET also matches before a final newline.
     #>
     param([string[]]$Values)
     $parts = foreach ($v in $Values) {
@@ -928,13 +952,6 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "measure-store-access.ps1 installs a service and must run elevated."
 }
-# Before anything below deletes or writes (BACKLOG #7216).
-# The secrets folder is install-service.ps1's default for a run that names none, as this one does.
-$preflight = Get-PreflightRefusal -Path $DataDir -Registration (Get-RegistrationState) `
-    -Siblings @($SettingsDir, "$($DataDir.TrimEnd('\'))-secrets")
-if ($preflight) { throw "measure-store-access.ps1 refused to run and changed nothing: $preflight" }
-# Set just before install-service.ps1 runs. The cleanup uninstalls nothing while it is false.
-$InstallAttempted = $false
 if (-not $AppExe) { $AppExe = (Get-Command messagefoundry).Source }
 # $AppExe stays as passed for gen-key and the installer. protect-key gets the file Start-Process ran:
 # a bare name from PATH, never $PWD (measured on 5.1 and 7.6, as & does for gen-key), and a path
@@ -945,8 +962,17 @@ $Python = (Get-Command python).Source
 $Nssm = Join-Path $NssmDir "nssm.exe"
 $TempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
 $Work = Join-Path $TempRoot "w0-store-access-$Order"
-$ConfigDir = Join-Path $TempRoot "w0-store-access-config"
+# One per order, as the installer re-owns and locks it: a folder an earlier arm left is refused below.
+$ConfigDir = Join-Path $TempRoot "w0-store-access-config-$Order"
 $Probe = Join-Path $Work "probe.py"
+
+# Before anything below deletes or writes (BACKLOG #7216). The secrets folder is
+# install-service.ps1's default for a run that names none, as this one does.
+$preflight = Get-PreflightRefusal -Path $DataDir -Registration (Get-RegistrationState) `
+    -Folders @($SettingsDir, "$($DataDir.TrimEnd('\'))-secrets", $ConfigDir)
+if ($preflight) { throw "measure-store-access.ps1 refused to run and changed nothing: $preflight" }
+# Set just before install-service.ps1 runs. The cleanup uninstalls nothing while it is false.
+$InstallAttempted = $false
 
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
@@ -975,6 +1001,7 @@ Set-Content -LiteralPath (Join-Path $ConfigDir "IB_W0_STORE_ACCESS.py") -Encodin
 # exit 4 on a reply longer than the probe reads, which is its own failure and not "unreachable".
 # They use no proxy and follow no redirect (BACKLOG #6186).
 $ProbeSource = @'
+import http.client
 import json
 import os
 import ssl
@@ -1024,8 +1051,9 @@ class _ReplyTooLarge(Exception):
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # A redirect comes back as its own status and is never followed: the sign-in posts the
-    # password, and the probe talks to the loopback engine alone (BACKLOG #6186).
+    # A redirect comes back as its own status and is never followed, for every request: a
+    # followed redirect would copy the Authorization header, with the session token, to the new
+    # URL. The probe talks to the loopback engine alone (BACKLOG #6186).
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
@@ -1083,6 +1111,8 @@ def _health(base, cafile, seconds):
             return 4
         except (OSError, ssl.SSLError) as exc:
             last = f"unreachable: {exc}"
+        except http.client.HTTPException as exc:
+            last = f"a malformed or cut-short reply: {exc!r}"
         else:
             if status == 200:
                 print("health status=200")
@@ -1099,8 +1129,8 @@ def _login(base, cafile, username):
     except _ReplyTooLarge as exc:
         print(f"login reply refused: {exc}, which is not the engine's answer")
         return 4
-    except (OSError, ssl.SSLError, ValueError) as exc:
-        print(f"login failed: {exc}")
+    except (OSError, ssl.SSLError, ValueError, http.client.HTTPException) as exc:
+        print(f"login failed: {exc!r}")
         return 1
 
 
@@ -1177,6 +1207,14 @@ try {
     # service ran from the checkout.
     $installArgs = @{}
     if ($PSBoundParameters.ContainsKey('AppExe')) { $installArgs['AppExe'] = $AppExe }
+    # Read again: install-service.ps1 takes an existing registration as a rerun, so one made since
+    # the preflight would be reconfigured here and uninstalled by the cleanup (BACKLOG #7216).
+    $late = Get-RegistrationState
+    if ($late -ne "absent") {
+        throw ("a service named '$ServiceName' is $(Format-RegistrationState $late) now, and was " +
+            "absent when this run started, so this run did not register it and will not install " +
+            "over it. Find what registered it, and run again once it is gone.")
+    }
     $InstallAttempted = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
         -NssmDir $NssmDir -Config $ConfigDir -ServiceConfig $ServiceConfig -ProjectRoot $RepoRoot `
@@ -1212,10 +1250,13 @@ try {
     # fine. The CA+CRL goes in the data directory, whose inherited ACL lets the service account read it.
     $syslogCa = (& python (Join-Path $PSScriptRoot "..\ci\make_syslog_ca_crl.py") (Join-Path $DataDir "syslog-ca")).Trim()
     if (-not (Test-Path -LiteralPath $syslogCa)) { throw "make_syslog_ca_crl.py produced no CA+CRL bundle" }
-    # `nssm set AppEnvironmentExtra` REPLACES the list, so the list set is the installer's, read back
-    # here, with this arm's settings merged over it (BACKLOG #8198 item 12). The secrets directory it
-    # names is checked first, so a list that names none, or a folder that is not there, stops here.
-    $registered = (Get-ItemProperty -LiteralPath "$ServicesKey\$ServiceName\Parameters" -Name AppEnvironmentExtra).AppEnvironmentExtra
+    # The service's environment list is written whole, so the list written is the installer's, read
+    # back here, with this arm's settings merged over it (BACKLOG #8198 item 12). The secrets
+    # directory it names is checked first, so a list that names none, or a folder that is not there,
+    # stops here. It is written to the Parameters key as a multi-string, as install-service.ps1's
+    # Set-ServiceEnvironmentValue writes it, so no entry passes through a native command line.
+    $parametersKey = "$ServicesKey\$ServiceName\Parameters"
+    $registered = (Get-ItemProperty -LiteralPath $parametersKey -Name AppEnvironmentExtra).AppEnvironmentExtra
     $SecretsDir = Get-NamedSecretsDirectory -List @($registered)
     $serviceEnvironment = Merge-EnvironmentList -Registered @($registered) -Settings @(
         "MEFOR_STORE_ENCRYPTION_KEY_FILE=$StoreKeyFile",
@@ -1234,12 +1275,12 @@ try {
         "MEFOR_LOGGING_FORWARD_TLS_CRL_FILE=$syslogCa",
         "MEFOR_SECURITY_BLOCK_UNLISTED_OUTBOUND=true",
         "MEFOR_SECURITY_REQUIRE_MFA=false")
-    if ($serviceEnvironment -notcontains "MEFOR_SECRETS_DIRECTORY=$SecretsDir") {
-        throw "the service environment about to be set no longer names the secrets directory '$SecretsDir'"
+    Set-ItemProperty -LiteralPath $parametersKey -Name AppEnvironmentExtra -Type MultiString `
+        -Value ([string[]]$serviceEnvironment)
+    $stored = @((Get-ItemProperty -LiteralPath $parametersKey -Name AppEnvironmentExtra).AppEnvironmentExtra)
+    if (($stored -join "`n") -cne (@($serviceEnvironment) -join "`n")) {
+        throw "the service's environment list read back differs from the list written"
     }
-    $global:LASTEXITCODE = $null
-    & $Nssm set $ServiceName AppEnvironmentExtra @serviceEnvironment | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "nssm set AppEnvironmentExtra failed (exit $LASTEXITCODE)" }
 
     # ADR 0197 Amendment A: under [security].require_mfa, provision-admin enrols an authenticator app
     # at an interactive console, which this unattended smoke does not have, and the product offers no
