@@ -577,7 +577,9 @@ Two other shapes were weighed and not built:
    says why the certificate is needed off loopback). Sign-in is always on: `serve` refuses to
    start without it, and no flag covers that (vault BACKLOG #2719). The legacy `[api].host` key is
    **rejected at load**, since it moved to `[security]` (ADR 0118). `[auth].enabled` and
-   `[security].require_sign_in` are rejected at load too, as removed.
+   `[security].require_sign_in` are rejected at load too, as removed. A Windows service from
+   `install-service.ps1` binds what its `-ListenHost` names instead, as
+   [REMOTE-CONSOLE.md](REMOTE-CONSOLE.md#1-engine-side--bind-off-loopback-with-tls) says.
 
    **Neither branch alone starts a stock instance.** Each carries a second, *fail-closed*
    precondition — a refusal (exit 2), not an advisory, and not covered by `--allow-insecure-bind`:

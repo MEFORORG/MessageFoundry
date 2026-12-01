@@ -539,11 +539,14 @@ two hospital engines and the DR engine. Give each an **identical config dir** an
   `[Environment]::MachineName` prints on the DR VM in place of `<DR-HOST>`, and your `-ServiceName`
   in place of `MessageFoundry` if you passed one; on any other machine the line prints STOP and
   changes nothing, since on a hospital engine it would stop a live service. A manual service still
-  starts when anything starts it, at least a `Restart-Service` such as the update steps in
-  [SERVICE.md](SERVICE.md) run, so update the DR engine with its service stopped and leave it
-  stopped. Step 5 of the §6 *Full-site-loss runbook* starts it by hand; while it then runs as the
-  site's only engine, a reboot leaves it stopped, so set it back to automatic start for that time if
-  it must come back by itself, and to manual again after failback.
+  starts when anything starts it, at least the `Restart-Service` in
+  [SERVICE.md, *Update to a new build*](SERVICE.md#update-to-a-new-build-restart-vs-reinstall), so
+  on the DR VM skip that restart, leave the service stopped, and run `messagefoundry check` against
+  the DR config instead, since its first start on the new build is otherwise step 5 of the §6
+  *Full-site-loss runbook*. That step starts it by hand; while it then runs as the site's only
+  engine, a reboot leaves it stopped, so set it back to automatic start for that time if it must
+  come back by itself. After failback, run the line below again, which sets it to manual and stops
+  it.
 
   ```powershell
   if ([Environment]::MachineName -ne '<DR-HOST>') { Write-Host "STOP     this must run on <DR-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { Set-Service -Name MessageFoundry -StartupType Manual -ErrorAction Stop; Stop-Service -Name MessageFoundry -ErrorAction Stop }

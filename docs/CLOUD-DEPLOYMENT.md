@@ -327,16 +327,23 @@ MLLP/TCP connectors** verbatim.
 0001](adr/0001-staged-pipeline-architecture.md)) is the **WAN buffer**: a WAN blip queues outbound rows in
 the relay's durable store, and they drain on reconnect, except a row that spent its retry budget
 first, which waits in the dead-letter queue for replay, as the retry paragraph above says, until
-[`[retention].dead_letter_days`](CONFIGURATION.md#retention) purges its body. The count-and-log
-invariant holds end to end. The same property protects the cloud engine's inbound. This sidesteps the real cloud
+dead-letter retention purges its body ([`[retention]`](CONFIGURATION.md#retention)). That holds
+for a hop that counts a send as delivered only on the peer's reply, such as `MLLP()` waiting for
+its ACK; a `Tcp()` outbound that expects no reply counts a send as delivered once it is written,
+so a frame the WAN loses then is not retried. [`CONNECTIONS.md`](CONNECTIONS.md) says when each
+counts a send as delivered. The same property protects the cloud engine's inbound. This sidesteps the real cloud
 objection (a WAN-crossing, TLS-less MLLP feed) **without changing the engine**:
 
 - MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in cleartext.
+  A relay listener that binds the LAN segment rather than loopback is off loopback, so it is
+  refused without TLS or an attestation, as the next bullet says.
 - The relay→cloud hop rides the **private encrypted link** (VPN / Direct Connect / ExpressRoute). The
-  engine cannot see that link, so under `[security].enforcement = enforce`, the default, a plaintext
-  hop off loopback is refused, on the relay's outbound and on the cloud engine's inbound alike.
-  Either run the hop as MLLP-over-TLS, `tls=True` on both ends, which on the relay's outbound also
-  takes the [revocation gate](DEPLOYMENT.md#revocation-guard-behavior); or declare
+  engine cannot see that link, so it treats the hop as plaintext. A plaintext listener off loopback
+  is refused, the cloud engine's included, and so, under `[security].enforcement = enforce`, the
+  default, is the relay's plaintext outbound off loopback; the posture matrix in
+  [`DEPLOYMENT.md`](DEPLOYMENT.md#channel--tls-posture-matrix) gives the gates. Either run the hop
+  as MLLP-over-TLS, `tls=True` on both ends, where each end may also take a
+  [revocation gate](DEPLOYMENT.md#revocation-guard-behavior); or declare
   [`tls_hop_attested`](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested), with its reason, on
   both connections, to say the link secures the hop. `Tcp()` has no TLS (BACKLOG #311), so a `Tcp()`
   hop takes the attestation.

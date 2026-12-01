@@ -47,9 +47,9 @@ levels:
   `[security].enforcement = enforce`, without an effective peer control. **CORRECTED 2026-10-03:** this
   said the listener was not built.
 
-The security controls that only become material off-loopback, such as mTLS on a listener, lean on
-the org's environment, and so do two that matter whatever the engine binds: certificate
-revocation, whose CRL files the org's PKI issues for the hops the engine dials, and off-box log
+The security controls that only become material off-loopback lean on the org's environment, and
+so do two that matter whatever the engine binds: certificate revocation, whose CRL files the org's
+PKI issues for the TLS hops the engine dials and the mTLS listeners it serves, and off-box log
 forwarding, whose collector is the org's SIEM. The org's PKI also issues the certificates, and its
 network controls stay its own. Whether each control is in the engine, and what turns it on, is in
 the
