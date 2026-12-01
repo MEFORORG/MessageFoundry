@@ -4530,9 +4530,11 @@ def _without_the_quoted_token_head(module: ModuleType) -> dict[str, re.Pattern[s
     head = module._LABEL_HEAD
     if module is scrub_mod:
         token = scrub_mod._alternation(scrub_mod._TOKEN_WORDS) + ")"
+        # Since BACKLOG #3038 step 5 this module's head takes the quote before "=" too.
+        quoted = token + r"\b" + scrub_mod._QUOTED_KEY_HEAD
     else:
         token = "bearer|authorization|token|session|api[_-]?key)"
-    quoted = token + r"\b(?:['\"]\s*+:|\s*+[:=])"
+        quoted = token + r"\b(?:['\"]\s*+:|\s*+[:=])"
     assert head.count(quoted) == 1, f"{module.__name__}: the token alternate moved"
     old_head = head.replace(quoted, token + r"\b\s*+[:=]")
     patterns: dict[str, re.Pattern[str]] = {}

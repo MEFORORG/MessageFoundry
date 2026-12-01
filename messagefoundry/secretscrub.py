@@ -819,13 +819,20 @@ _RUN_UNIT = r"(?:(?-i:[A-Z]++)" + _LOWER_RUN + r"*+|" + _LOWER_RUN + r"++)"
 #: The first letters of every label keyword. A one-character gate in front of the keyword alternation:
 #: a case-folded alternation is tried branch by branch, and most runs start with none of these.
 _KEYWORD_INITIALS = _CAMEL_INITIALS.lower()
+#: What follows a token word in :data:`_LABEL_HEAD` and ``_BEARER``: an optional quote and the ":" or
+#: "=". A quote before "=" (``'token'=v``) is read only since BACKLOG #3038 step 5, and only through
+#: :func:`_union`, which this pair's entry in :data:`_CAMEL_FRAGMENTS` puts it under; ``_BEARER`` says
+#: why. Each ``_BEFORE`` form is what the pattern held before, a quote before ":" alone.
+_QUOTED_KEY_HEAD = r"(?:['\"]\s*+[:=]|\s*+[:=])"
+_QUOTED_KEY_HEAD_BEFORE = r"(?:['\"]\s*+:|\s*+[:=])"
+_QUOTED_KEY_SEPARATOR = r"(?:['\"]\s*[:=]|\s*[:=])"
+_QUOTED_KEY_SEPARATOR_BEFORE = r"(?:['\"]\s*:|\s*[:=])"
 #: A label up to where its value starts: the keyword, an optional quote, the ":" or "=", and an auth
-#: scheme word after a token label. A token label takes the quote only before ":"; ``_BEARER`` says
-#: why.
+#: scheme word after a token label.
 _LABEL_HEAD = (
     r"(?=(?i:[" + _KEYWORD_INITIALS + r"]))"
     r"(?:(?i:" + _alternation(_CREDENTIAL_WORDS + _KEY_LABEL_WORDS) + r")\b['\"]?\s*+[:=]\s*+"
-    r"|(?i:" + _alternation(_TOKEN_WORDS) + r")\b(?:['\"]\s*+:|\s*+[:=])\s*+"
+    r"|(?i:" + _alternation(_TOKEN_WORDS) + r")\b" + _QUOTED_KEY_HEAD + r"\s*+"
     r"(?:(?i:bearer|basic|digest)\s++)?"
     r")"
 )
@@ -1365,17 +1372,32 @@ _KEY_BLOCK_HINT = ("private key-----",)
 #
 # A QUOTED KEY IS A LABEL (BACKLOG #3038). A quote after the label, then a colon, reads a JSON or dict
 # key, ``{"access_token": "v"}``; without it the closing quote stopped the match and the value
-# printed. ONLY BEFORE A COLON, unlike the other families, which take a quote before "=" too. Taking
-# ``'=`` here as well printed 147 value atoms the patterns before it hid, in
-# ``test_the_change_prints_no_value_the_pre_change_patterns_hid``: a token label in a ``'label'=``
-# echo then ran its plain value over a later key-material label. JSON and dict keys end in a colon,
-# so the colon form is the whole of #3038. :data:`_LABEL_HEAD` takes the same form, so a later quoted
-# token key still stops a plain value. The match is rewritten as ``label=<placeholder>``, as every
-# family's is, so the JSON shape is not kept. It takes no braced value: ``{"session": {"u": 1}}``
-# loses only its "{", exactly as ``session={"u": 1}`` does.
+# printed. :data:`_LABEL_HEAD` takes the same form, so a later quoted token key still stops a plain
+# value. The match is rewritten as ``label=<placeholder>``, as every family's is, so the JSON shape is
+# not kept. It takes no braced value: ``{"session": {"u": 1}}`` loses only its "{", exactly as
+# ``session={"u": 1}`` does.
+#
+# A QUOTE BEFORE "=" TOO, AS IN ``'token'=v`` OR ``token"=v``, BUT ONLY UNDER THE UNION (BACKLOG #3038
+# step 5). Read here alone, as the other families read it, it printed 147 value atoms the patterns
+# before it hid, in ``test_the_change_prints_no_value_the_pre_change_patterns_hid``: a token label in
+# a ``'label'=`` echo then ran its plain value over a later key-material label. So
+# :data:`_QUOTED_KEY_SEPARATOR` and :data:`_QUOTED_KEY_HEAD` are entries of :data:`_CAMEL_FRAGMENTS`,
+# and :func:`_reads_camel` sends every line holding a token word, a quote and an "=" to
+# :func:`_union`, which keeps a character only where the reading without them printed it too. So on
+# this function's own output the "=" form hides more and prints nothing the reading before it hid.
+# A later pass reads that output, as on the installed chain and in the support bundle; the
+# differential ``tests/test_secretscrub_quoted_token_key.py`` measures those two surfaces against
+# the reading before. Where the union returns its reading before whole, a member key's ";" or an
+# untraceable replacement, the value prints as it did before.
 _BEARER = re.compile(
-    r"(?i)(" + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + r"(?:" + _alternation(_TOKEN_WORDS) + r"))\b"
-    r"(?:['\"]\s*:|\s*[:=])\s*"
+    r"(?i)("
+    + _LABEL_OR_CAMEL_START
+    + _LABEL_PREFIX
+    + r"(?:"
+    + _alternation(_TOKEN_WORDS)
+    + r"))\b"
+    + _QUOTED_KEY_SEPARATOR
+    + r"\s*"
     + _MARKED_SCHEME_WORDS
     + _BYTES_PROBE
     + r"(?:"
@@ -2743,8 +2765,12 @@ def _one_reading(
     new_dsn_readings: bool = True,
 ) -> str:
     """One reading of ``text``: each pattern through ``read``, applied by ``sub``, and through
-    :func:`_union` on a line the camelCase reading could change. ``new_dsn_readings`` as
-    :func:`_run`."""
+    :func:`_union` on a line the camelCase reading could change, or :func:`_token_key_union` on a
+    line a token word's quote before "=" could. ``new_dsn_readings`` as :func:`_run`."""
+    if _reads_token_key(text):
+        return _token_key_union(
+            text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
+        )
     if _reads_camel(text, folded, placeholder):
         return _union(text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings)
     return _run(text, placeholder, folded, sub, new_dsn_readings=new_dsn_readings)
@@ -3211,6 +3237,10 @@ _CAMEL_FRAGMENTS = (
         + "".join(sorted({w[0] for w in _CREDENTIAL_WORDS + _KEY_MATERIAL_WORDS + _TOKEN_WORDS}))
         + "]",
     ),
+    # Not a camelCase fragment: a token word's quote before "=" (BACKLOG #3038 step 5), which reads
+    # under the union for the reason ``_BEARER`` gives.
+    (_QUOTED_KEY_HEAD, _QUOTED_KEY_HEAD_BEFORE),
+    (_QUOTED_KEY_SEPARATOR, _QUOTED_KEY_SEPARATOR_BEFORE),
 )
 
 #: The tail fragments each shipped pattern holds, by its id, for :func:`_pre_camel`'s check.
@@ -3459,6 +3489,20 @@ _DIGEST_TRIGGER = re.compile(r"[:=]\s*+digest\s")
 _BYTES_TRIGGER = re.compile(r"[:=\s]b['\"]")
 
 
+#: A token word followed by a quote and an "=", the one shape :data:`_QUOTED_KEY_HEAD` and
+#: :data:`_QUOTED_KEY_SEPARATOR` read that the forms before them did not (BACKLOG #3038 step 5), for
+#: :func:`_reads_camel`. Folded as the label patterns are, so a fold character in the word is found.
+_QUOTED_TOKEN_KEY_PROBE = re.compile(
+    r"(?:" + _alternation(_TOKEN_WORDS) + r")['\"]\s*+=", re.IGNORECASE
+)
+
+
+def _reads_token_key(text: str) -> bool:
+    """Whether a token word's quote before "=" (BACKLOG #3038 step 5) could change anything on
+    ``text``: :data:`_QUOTED_TOKEN_KEY_PROBE` reads the one shape it adds."""
+    return ("'" in text or '"' in text) and _QUOTED_TOKEN_KEY_PROBE.search(text) is not None
+
+
 def _reads_camel(text: str, folded: str | None, placeholder: str) -> bool:
     """Whether the camelCase reading could change anything on ``text``: the comment above says why
     these tests are enough."""
@@ -3556,35 +3600,70 @@ def _union(
     except _Untraceable:
         return _run(text, placeholder, folded, _pre_camel_sub, new_dsn_readings=new_dsn_readings)
     # What the reading before did with each character of the line: printed it, masked it, or hid it.
-    state = bytearray(len(text))  # _HIDDEN
-    old_masks: dict[int, str] = {}
-    for start, end, origin, masked in before.runs:
+    state, old_masks = _states(len(text), before, old)
+    # A ";" opens a connection-string member, whose key a pass AFTER this module reads: the
+    # support bundle's member mask runs over the joined line. Where the shipped reading hid a
+    # member key's ";" the reading before printed, that pass would lose the key and print the
+    # value it masked on origin/main (found by code review), so the line keeps the reading
+    # before. Only a member key: any other ";" a value holds costs the line nothing. The key is
+    # the one :data:`_NARROW_MEMBER` reads: read with the shapes BACKLOG #5030 added item 4
+    # admits, a ";" inside a camelCase value (``userPwd='Abc9; PWD=Zz7'``) or a first member a
+    # camelCase value took (``accessToken=Abc9,pwd=Zz7;Server=h``) returned the reading before
+    # whole, which reads no camelCase label, so ``Abc9`` printed (found by code review). Those
+    # shapes masked nothing before item 4, so the bundle reading their key on the shipped
+    # reading or not prints nothing ``origin/main`` hid.
+    if fallback and ";" in text and _hides_a_member_key(text, state, shipped):
+        return old
+    return _kept(new, shipped, state, old_masks, placeholder)
+
+
+def _states(length: int, trace: _Trace, out: str) -> tuple[bytearray, dict[int, str]]:
+    """What the reading ``trace`` followed, whose output is ``out``, did with each character of a
+    line ``length`` long: :data:`_PRINTED`, :data:`_MASKED` or :data:`_HIDDEN`, and each masked
+    character's mask."""
+    state = bytearray(length)  # _HIDDEN
+    masks: dict[int, str] = {}
+    for start, end, origin, masked in trace.runs:
         if masked:
             state[origin : origin + end - start] = _MASKED * (end - start)
             for k in range(end - start):
-                old_masks[origin + k] = old[start + k]
+                masks[origin + k] = out[start + k]
         else:
             state[origin : origin + end - start] = _PRINTED * (end - start)
-    if fallback and ";" in text:
-        # A ";" opens a connection-string member, whose key a pass AFTER this module reads: the
-        # support bundle's member mask runs over the joined line. Where the shipped reading hid a
-        # member key's ";" the reading before printed, that pass would lose the key and print the
-        # value it masked on origin/main (found by code review), so the line keeps the reading
-        # before. Only a member key: any other ";" a value holds costs the line nothing. The key is
-        # the one :data:`_NARROW_MEMBER` reads: read with the shapes BACKLOG #5030 added item 4
-        # admits, a ";" inside a camelCase value (``userPwd='Abc9; PWD=Zz7'``) or a first member a
-        # camelCase value took (``accessToken=Abc9,pwd=Zz7;Server=h``) returned the reading before
-        # whole, which reads no camelCase label, so ``Abc9`` printed (found by code review). Those
-        # shapes masked nothing before item 4, so the bundle reading their key on the shipped
-        # reading or not prints nothing ``origin/main`` hid.
-        carried = bytearray(len(text))
-        for start, end, origin, _masked in shipped.runs:
-            carried[origin : origin + end - start] = b"\x01" * (end - start)
-        at = text.find(";")
-        while at != -1:
-            if state[at] == _PRINTED[0] and not carried[at] and _MEMBER_KEY.match(text, at):
-                return old
-            at = text.find(";", at + 1)
+    return state, masks
+
+
+def _hides_a_member_key(
+    text: str, state: bytearray, shipped: _Trace, key: re.Pattern[str] | None = _MEMBER_KEY
+) -> bool:
+    """Whether ``shipped`` hid a ";" that ``state`` printed and that opens what ``key`` reads, a
+    connection-string member key by default: the member-key fallback :func:`_union` states. With
+    ``key`` None, any ";"."""
+    carried = bytearray(len(text))
+    for start, end, origin, _masked in shipped.runs:
+        carried[origin : origin + end - start] = b"\x01" * (end - start)
+    at = text.find(";")
+    while at != -1:
+        if (
+            state[at] == _PRINTED[0]
+            and not carried[at]
+            and (key is None or key.match(text, at) is not None)
+        ):
+            return True
+        at = text.find(";", at + 1)
+    return False
+
+
+def _kept(
+    new: str,
+    shipped: _Trace,
+    state: bytearray,
+    old_masks: dict[int, str],
+    placeholder: str,
+) -> str:
+    """``new``, the output of the reading ``shipped`` followed, keeping a character of the line only
+    where ``state`` printed it too: where ``state`` masked it, its mask from ``old_masks``, and where
+    it hid it, one ``placeholder`` for the run."""
     out: list[str] = []
     pos = 0
     hiding = False
@@ -3622,3 +3701,113 @@ def _union(
         return new
     out.append(new[pos:])
     return "".join(out)
+
+
+# --- A TOKEN WORD'S QUOTE BEFORE "=", APPLIED AS A UNION (BACKLOG #3038 step 5) -------------------
+#
+# The reading :data:`_QUOTED_KEY_HEAD` and :data:`_QUOTED_KEY_SEPARATOR` add was a trade alone, as the
+# camelCase reading was, and ``_BEARER`` gives the measurement. Its reading before is not one run of
+# patterns but what :func:`_one_reading` printed without it, which on a camelCase line is itself
+# :func:`_union` of two readings. So on a line it could change, :func:`_token_key_union` traces three
+# readings: the shipped one, the one before it (``_BEARER``'s and :data:`_LABEL_HEAD`'s token forms
+# swapped back by :func:`_pre_token_key`, camelCase reading and all) and :func:`_pre_camel`'s, and keeps
+# a character only where all three printed it. Whatever :func:`_one_reading` printed without the new
+# reading, :func:`_reading_before_token_key`, printed at most what those two readings before both
+# printed: it is the first alone, or the second alone, or :func:`_union` of the two. Where it would
+# return a reading whole rather than trace one, at an untraceable replacement or where the shipped
+# reading would hide a member key's ";" the readings before printed, the line takes
+# :func:`_reading_before_token_key` instead, which is the code before this step.
+#
+# THAT HOLDS FOR THIS FUNCTION'S OUTPUT, as the camelCase union's guarantee does, and for the same
+# reason a pass that reads that output afterwards can differ. ``tests/test_secretscrub_quoted_token_key.py``
+# measures the installed chain and the support bundle against the code before this step.
+
+#: :func:`_pre_token_key`'s compiled readings, keyed as :data:`_PRE_CAMEL` is.
+_PRE_TOKEN_KEY: dict[int, tuple[re.Pattern[str], re.Pattern[str]]] = {}
+
+
+def _pre_token_key(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    """``pattern`` with a token word's separator as it read before BACKLOG #3038 step 5, a quote
+    before ":" alone; a pattern holding neither form, as it is, so an identity check on a pattern
+    still holds. Derived from the live pattern, as :func:`_pre_camel` is. Compiled once."""
+    found = _PRE_TOKEN_KEY.get(id(pattern))
+    if found is not None and found[0] is pattern:
+        return found[1]
+    source = pattern.pattern.replace(_QUOTED_KEY_HEAD, _QUOTED_KEY_HEAD_BEFORE).replace(
+        _QUOTED_KEY_SEPARATOR, _QUOTED_KEY_SEPARATOR_BEFORE
+    )
+    compiled = pattern if source == pattern.pattern else re.compile(source, pattern.flags)
+    if len(_PRE_TOKEN_KEY) >= 64:  # only patched test patterns get here
+        _PRE_TOKEN_KEY.clear()
+    _PRE_TOKEN_KEY[id(pattern)] = (pattern, compiled)
+    return compiled
+
+
+def _reading_before_token_key(
+    text: str,
+    placeholder: str,
+    folded: str | None,
+    read: Callable[[re.Pattern[str]], re.Pattern[str]] | None,
+    sub: _Sub | None,
+    *,
+    new_dsn_readings: bool,
+) -> str:
+    """What :func:`_one_reading` printed before BACKLOG #3038 step 5: its code, with each pattern
+    through :func:`_pre_token_key` first."""
+    shipped_read = _same if read is None else read
+    apply = _plain_sub if sub is None else sub
+
+    def before_read(pattern: re.Pattern[str]) -> re.Pattern[str]:
+        return shipped_read(_pre_token_key(pattern))
+
+    def before_sub(pattern: re.Pattern[str], repl: _Repl, t: str, tail: str | int | None) -> str:
+        return apply(_pre_token_key(pattern), repl, t, tail)
+
+    if _reads_camel(text, folded, placeholder):
+        return _union(
+            text, placeholder, folded, before_read, before_sub, new_dsn_readings=new_dsn_readings
+        )
+    return _run(text, placeholder, folded, before_sub, new_dsn_readings=new_dsn_readings)
+
+
+def _token_key_union(
+    text: str,
+    placeholder: str,
+    folded: str | None,
+    read: Callable[[re.Pattern[str]], re.Pattern[str]] | None,
+    sub: _Sub | None,
+    *,
+    new_dsn_readings: bool,
+) -> str:
+    """``text`` scrubbed with the shipped patterns, keeping a character of the line only where the
+    reading before BACKLOG #3038 step 5 and :func:`_pre_camel`'s both printed it too; the comment
+    above says why that is enough. ``read``, ``sub`` and ``new_dsn_readings`` as :func:`_union`."""
+    shipped_read = _same if read is None else read
+    before = _Trace(len(text), lambda pattern: shipped_read(_pre_token_key(pattern)))
+    pre_camel = _Trace(len(text), _pre_camel)
+    # Without the two widened DSN readings batch 20010 added, as in :func:`_union`, which says why.
+    shipped = _Trace(len(text), lambda pattern: shipped_read(_without_new_dsn_readings(pattern)))
+    try:
+        old = _run(text, placeholder, folded, before.sub, new_dsn_readings=new_dsn_readings)
+        older = _run(text, placeholder, folded, pre_camel.sub, new_dsn_readings=new_dsn_readings)
+        new = _run(text, placeholder, folded, shipped.sub, new_dsn_readings=new_dsn_readings)
+    except _Untraceable:
+        return _reading_before_token_key(
+            text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
+        )
+    state, masks = _states(len(text), before, old)
+    older_state, older_masks = _states(len(text), pre_camel, older)
+    for at, kind in enumerate(older_state):
+        # A character either reading hid is hidden, and one either masked is masked with that mask.
+        if kind == _HIDDEN[0] or (kind == _MASKED[0] and state[at] == _PRINTED[0]):
+            state[at] = kind
+            if kind == _MASKED[0]:
+                masks[at] = older_masks[at]
+    # ANY ";", not only :data:`_MEMBER_KEY`'s: the support bundle's member mask reads a key after its
+    # own first layer rewrote the label, so ``; password: 'v w`` is a member there, and with its ";"
+    # hidden here that mask printed ``w`` (measured on this step's differential).
+    if ";" in text and _hides_a_member_key(text, state, shipped, None):
+        return _reading_before_token_key(
+            text, placeholder, folded, read, sub, new_dsn_readings=new_dsn_readings
+        )
+    return _kept(new, shipped, state, masks, placeholder)

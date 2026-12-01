@@ -343,8 +343,13 @@ _PLAIN_SCHEME_VALUE = (
 # "Bearer" and emitted <tok> verbatim. Making the group optional keeps the plain "token=<tok>" shape
 # working. A QUOTED value is taken whole when ``_GUARDED_QUOTED_VALUE`` allows it, and a BRACED one
 # never (the reason is at ``_CREDENTIAL_KV``); otherwise the plain class stops at the first quote. A
-# QUOTED KEY is a label when a colon follows the quote, here and in ``_LABEL_HEAD`` (BACKLOG #3038);
-# why the colon only is on the same pattern in ``messagefoundry/secretscrub.py``.
+# QUOTED KEY is a label when a colon follows the quote, here and in ``_LABEL_HEAD`` (BACKLOG #3038).
+# A quote before "=" (``'token'=v``) is read by the second layer alone, ``scrub_credentials``, under
+# its union (BACKLOG #3038 step 5); the reason is on the same pattern in
+# ``messagefoundry/secretscrub.py``. This copy has no union, and taking the "=" form in this
+# ``_LABEL_HEAD`` printed an underscored run before a later label that the code before it hid, so
+# ``token=a;token'="v w"``, whose first value this copy runs over the later label, still prints
+# ``v w`` in the bundle, as before.
 #: This copy's scheme words with a marker on ``digest``, which the Digest tail reads (BACKLOG
 #: #5548). The tails themselves are secretscrub's fragments, imported, and the contract they hold
 #: is stated once, on ``_NO_LABEL_BEFORE`` there. This copy has no union behind it; the control on

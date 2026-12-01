@@ -602,12 +602,16 @@ def test_the_differential_finds_the_trade_without_the_union(
 def test_a_line_the_probe_refuses_reads_the_same_both_ways() -> None:
     """``scrub_credentials`` runs one reading on a line ``_reads_camel`` refuses, which is safe only if
     both readings agree there. The comment above ``_CAMEL_FRAGMENTS`` argues it; this checks it on
-    every refused line of the corpus, which holds mixed-case values that are no label."""
+    every refused line of the corpus, which holds mixed-case values that are no label. A line
+    ``_reads_token_key`` admits never reaches that test, since ``_one_reading`` sends it to the
+    token-key union first (BACKLOG #3038 step 5); ``tests/test_secretscrub_quoted_token_key.py``
+    checks that union's own refusal the same way."""
     corpus = _dense_lines(4000, 1)
     refused = [
         line
         for line in corpus
-        if not secretscrub._reads_camel(line, secretscrub._gate_fold(line), CREDENTIAL_PLACEHOLDER)
+        if not secretscrub._reads_token_key(line)
+        and not secretscrub._reads_camel(line, secretscrub._gate_fold(line), CREDENTIAL_PLACEHOLDER)
     ]
     assert len(refused) > 200, len(refused)
     for line in refused:
