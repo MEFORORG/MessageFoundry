@@ -382,7 +382,9 @@ function Exit-CoordLock {
         try { Write-Warning -WarningAction Continue "Releasing the lock at $LockPath failed ($err), and the release could not confirm whether the file is gone or who holds it now. It may be another session's live lock, so check its text before doing anything with it.$kept" }
         catch { Write-CoordLockNote "lock release failed: $err" }
     }
-    # Kept only while this session's lock may still be there, so a later release can still prove it.
+    # The record is kept only when the outcome is 'owned' or the release threw, so a later release can
+    # still prove the lock. Every other outcome drops it, 'unclear' included, although the lock may then
+    # still be this session's (for example when the ownership read failed); no checked retry follows then.
     if ($outcome -notin 'owned', 'threw' -and $null -ne $key) {
         try { $null = $script:CoordLockHeldText.Remove($key) }
         catch { Write-CoordLockNote "lock record not removed: $_" }
