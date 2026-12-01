@@ -161,7 +161,8 @@ $report['release'] = @{{ defined = $defined; calls = $calls.Count; guarded = $gu
 $helper = [System.Management.Automation.Language.Parser]::ParseFile(
     {_psq(str(_INSTALL))}, [ref]$null, [ref]$null)
 $pathCalls = @('Test-Path', 'Copy-Item', 'Get-Item', 'Remove-Item', 'Get-Acl', 'New-Item',
-    'Get-AuthenticodeSignature', 'Get-FileHash', 'Get-Content', 'Set-Content', 'Get-ChildItem')
+    'Get-AuthenticodeSignature', 'Get-FileHash', 'Get-Content', 'Set-Content', 'Get-ChildItem',
+    'Resolve-Path')
 $report['path_calls'] = @($helper.FindAll({{ $args[0] -is
     [System.Management.Automation.Language.CommandAst] }}, $true) |
   Where-Object {{ $pathCalls -contains $_.GetCommandName() }} |

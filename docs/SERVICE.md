@@ -512,8 +512,9 @@ Service Control Manager's `Environment` value on the service's own key. So a rei
 reset the service would keep a stale `MEFOR_` override, or a secret, in force (BACKLOG #6310).
 The install script therefore **refuses**, before anything acts, when the service already exists
 and any of those lists holds an entry it did not write, and it refuses when it cannot read one.
-The entries it writes are `MEFOR_SECRETS_DIRECTORY` in `AppEnvironmentExtra`, and
-`MEFOR_CUSTODY_DIRECTORY` there when it reads `[store].key_provider = 'host'`. The refusal names
+The entries it counts as its own are `MEFOR_SECRETS_DIRECTORY` and `MEFOR_CUSTODY_DIRECTORY` in
+`AppEnvironmentExtra`, the second whatever key provider it reads, so a stale custody entry under
+another provider is not refused here; remove it as the custody section above says. The refusal names
 an entry by the text before its first `=` only when that text is an engine setting's name,
 `MEFOR_` then capitals, digits and `_`, and not an `env()` value's `MEFOR_VALUE_` name; it counts
 every other string without showing it. A value written across several strings puts its later

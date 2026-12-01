@@ -1659,7 +1659,7 @@ def test_the_secrets_lockdown_refuses_an_object_entry_and_a_deny_that_takes_away
         + rf"""
   $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   $dir = {_psq(str(secrets))}
-  Add-Sddl $dir '(OA;;FA;{_GUID};;BU)(A;OICI;FR;;;S-1-15-2-1)(D;;GW;;;S-1-5-32-551)(D;;0x40;;;S-1-5-32-550)'
+  Add-Sddl $dir '(OA;;FA;{_GUID};;BU)(A;OICI;FR;;;S-1-15-2-1)(D;;GW;;;S-1-5-32-551)(D;;0x40;;;S-1-5-32-550)(D;CIIO;GR;;;S-1-5-32-548)'
   $before = (Get-Acl -LiteralPath $dir).Sddl
   $refusal = ''
   try {{ Set-SecretsDirAcl -Path $dir -Account $me }} catch {{ $refusal = $_.Exception.Message }}
@@ -1689,6 +1689,9 @@ def test_the_secrets_lockdown_refuses_an_object_entry_and_a_deny_that_takes_away
     assert "deny entry takes away read" in refusal and "Backup Operators" in refusal, refusal
     assert "Print Operators" not in refusal, (
         f"a deny that takes away no read was refused: {refusal}"
+    )
+    assert "Account Operators" not in refusal, (
+        f"an inherit-only deny that no file inherits was refused: {refusal}"
     )
     assert ";;;AC)" not in got["after"], (
         f"the ALL APPLICATION PACKAGES grant was not removed by SID: {got['after']}"
@@ -1762,8 +1765,9 @@ def test_the_log_directory_and_its_files_lose_their_own_broad_grants(
     assert "S-1-5-32-545" not in got["file"], f"Users still reads a log file: {got}"
     linked = [w for w in got["warnings"] if "linked.log" in w]
     assert linked and "hard link" in linked[0], f"the hard-linked log was not named: {got}"
+    assert len(got["warnings"]) >= 1, f"CONTROL FAILED: no warning was read at all: {got}"
     others = [w for w in got["warnings"] if "linked.log" not in w]
-    assert others == [], f"a clean log tree was warned about: {others}"
+    assert len(others) == 0, f"a clean log tree was warned about: {others}"
 
 
 @_windows_only
@@ -1771,8 +1775,9 @@ def test_a_data_directory_under_a_junction_is_refused_before_anything_changes(
     tmp_path: Path,
 ) -> None:
     """BACKLOG #6309. icacls follows a junction, so the lockdown would lock whatever a junctioned
-    data directory points at. The lockdown re-reads the path and refuses one that is a junction,
-    and Get-DataDirLinkProblem names a folder above that is one."""
+    data directory points at. The lockdown re-reads the path and changes nothing on one that is a
+    junction, and Get-DataDirLinkProblem, which the installer refuses on before and after the
+    lockdown, names a folder above that is one, and a junctioned logs folder."""
     got = _data_dir_run(
         tmp_path,
         prepare=r"""
@@ -1789,7 +1794,9 @@ def test_a_data_directory_under_a_junction_is_refused_before_anything_changes(
 """,
         act="Set-SecureDataDirAcl -Path $jdata -Account $me",
     )
-    assert "junction" in got["refusal"] and "was not locked down" in got["refusal"], got
+    # The lockdown changes nothing and warns; the installer's own reads around it refuse.
+    assert got["refusal"] == "", got
+    assert any("junction" in w and "was not locked down" in w for w in got["warnings"]), got
     assert "jdata" in got["extra"]["above"] and "junction" in got["extra"]["above"], got
     assert got["extra"]["plain"] == "", f"CONTROL FAILED: a plain data directory was refused: {got}"
     assert "logs" in got["extra"]["logs"] and "junction" in got["extra"]["logs"], (

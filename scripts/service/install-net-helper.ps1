@@ -138,7 +138,7 @@ function Get-FilePinProblem {
 function Get-DaclEntry {
     <#
       Every entry of the DACL of $Acl, read from its raw security descriptor, one object each:
-      Sid, Name, Allow, Deny, Plain, Mask, InheritOnly, Inherited and Type. Throws when the
+      Sid, Name, Allow, Deny, Plain, Mask, InheritOnly, ObjectInherit, Inherited and Type. Throws when the
       descriptor cannot be read, so each caller decides what an unread list means.
 
       NOT Get-Acl's .Access (vault BACKLOG #8387 item 1). That list holds only the entries its rule
@@ -166,12 +166,13 @@ function Get-DaclEntry {
     if ($null -eq $dacl) {
         return [pscustomobject]@{ Sid = "S-1-1-0"; Name = "Everyone (there is no DACL, which lets everyone in)"
             Allow = $true; Deny = $false; Plain = $false; Mask = $all; InheritOnly = $false
-            Inherited = $false; Type = "NullDacl" }
+            ObjectInherit = $true; Inherited = $false; Type = "NullDacl" }
     }
     # As numbers: on Windows PowerShell 5.1, -band on two AceFlags values throws "Specified cast is
     # not valid" (measured 2026-11-30), since the enum is a byte.
     $inheritOnly = [int][System.Security.AccessControl.AceFlags]::InheritOnly
     $inherited = [int][System.Security.AccessControl.AceFlags]::Inherited
+    $objectInherit = [int][System.Security.AccessControl.AceFlags]::ObjectInherit
     foreach ($ace in $dacl) {
         # By number, so a kind a later .NET names differently still sorts: the allow kinds are
         # plain (0), compound (4), object (5), callback (9) and callback object (11); the deny
@@ -200,6 +201,7 @@ function Get-DaclEntry {
             Plain = $graded -and ($type -in @(0, 1))
             Mask = $mask
             InheritOnly = ($aceFlags -band $inheritOnly) -ne 0
+            ObjectInherit = ($aceFlags -band $objectInherit) -ne 0
             Inherited = ($aceFlags -band $inherited) -ne 0
             Type = "$($ace.AceType)"
         }
@@ -529,6 +531,30 @@ function ConvertTo-NativeArgument {
     if ($escaped -match '\s') { $escaped = $escaped -replace '(\\+)$', '$1$1' }
     return $escaped
 }
+
+function Set-AdminOnlyAcl {
+    <#
+      Make a folder or file this script created administrator-only: inheritance off, SYSTEM and
+      Administrators full control, Users and Authenticated Users read and execute, and Administrators
+      as the owner.
+
+      A NEW FOLDER IS NOT ADMINISTRATOR-ONLY BY DEFAULT on every host. Under the "Object creator"
+      default-owner policy its owner is the individual operator, and Program Files' inheritable
+      CREATOR OWNER entry gives that operator full control of it. Measured by the 2026-09-29 review
+      of this change: a child of a folder carrying CREATOR OWNER:(OI)(CI)(IO)F gets
+      '<creator>:(I)(F)'. Either one is a write path Get-BroadWriteHolders refuses. So the ACL is set
+      rather than inherited. Best-effort: the check that follows reads the result either way. In the
+      shared block since BACKLOG #6308, for the helper installer's folder and files too.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $grants = @("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX",
+        "*S-1-5-11:(OI)(CI)RX")
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $grants = @("*S-1-5-18:F", "*S-1-5-32-544:F", "*S-1-5-32-545:RX", "*S-1-5-11:RX")
+    }
+    & icacls $Path /inheritance:r /grant:r @grants | Out-Null
+    & icacls $Path /setowner "*S-1-5-32-544" | Out-Null
+}
 # END pinned-hash check
 
 $principal = [Security.Principal.WindowsPrincipal]::new(
@@ -546,7 +572,7 @@ function Resolve-AbsolutePath {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
 $HelperSource = Resolve-AbsolutePath $HelperSource
 $InstallDir = Resolve-AbsolutePath $InstallDir
 # No trailing backslash, so -InstallDir reaches AppDirectory as the folder the checks read
@@ -702,10 +728,12 @@ function Invoke-HelperNssm {
       LAUNCH never writes it, so a check written after one otherwise reads the PREVIOUS command's
       code. install-service.ps1's Invoke-Nssm records the per-host measurements behind that rule.
 
-      INVOKE-NSSM'S TWO ARGUMENT GUARDS (BACKLOG #6308). An argument holding '%' is refused, before
-      nssm runs: nssm stores Application, AppDirectory and the log paths as expandable strings, so
-      the service would use a path other than the one this script checked (Assert-NoNssmExpansion).
-      And each argument is escaped for this host (ConvertTo-NativeArgument), so a quote or a
+      INSTALL-SERVICE.PS1'S TWO ARGUMENT GUARDS (BACKLOG #6308). An argument holding '%' is refused,
+      before nssm runs: nssm stores Application, AppDirectory and the log paths as expandable
+      strings, so the service would use a path other than the one this script checked
+      (Assert-NoNssmExpansion; the engine installer applies it to each path before it registers
+      one, not inside its Invoke-Nssm). And each argument is escaped for this host
+      (ConvertTo-NativeArgument, as Invoke-Nssm does), so a quote or a
       trailing backslash in a path with a space in it reaches nssm as it is on Windows PowerShell
       5.1 too. Both apply to every argument, the service name, display name and description
       included; the paths passed here derive from -InstallDir, which is operator input.
@@ -853,15 +881,10 @@ Write-Host "Installing the helper into '$InstallDir'..."
 $MadeInstallDir = -not (Test-Path -LiteralPath $InstallDir)
 [void][System.IO.Directory]::CreateDirectory($InstallDir)
 # A HOST WHOSE DEFAULT OWNER IS THE OBJECT CREATOR gives a folder this run makes to the operator's
-# own account, not Administrators, and the folder check below would refuse it for that owner. The
-# folder is this run's own, so its owner is set; one that was there before keeps its owner and is
-# judged as it is.
-if ($MadeInstallDir) {
-    & icacls $InstallDir /setowner "*S-1-5-32-544" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Could not make Administrators the owner of '$InstallDir' (icacls exit $LASTEXITCODE)."
-    }
-}
+# own account, and Program Files' CREATOR OWNER entry gives that account full control of it; the
+# folder check below would refuse both. The folder is this run's own, so its access list and owner
+# are set (Set-AdminOnlyAcl); one that was there before keeps its own and is judged as it is.
+if ($MadeInstallDir) { Set-AdminOnlyAcl -Path $InstallDir }
 
 # The folder, and every file this install overwrites or appends to, before anything is stopped.
 $broad = @(Get-BroadWriteHolders -Path $InstallDir) + @(Get-InstalledFileHolders -Paths (@($Written) + $LogPath))
@@ -985,16 +1008,12 @@ $confLines = @(
 [IO.File]::WriteAllLines($ConfPath, $confLines, [Text.UTF8Encoding]::new($false))
 
 # THE WRITTEN FILES ARE READ BACK, as the folder was (BACKLOG #6308). One this run created is its
-# own, so its owner is set to Administrators first: on a host whose default owner is the object
-# creator it would otherwise be the operator's account, and refused for that. One that was there
-# before keeps its owner; it was judged before anything was stopped, and is judged again here, in
-# case it changed since. Refused under the same -AllowBroadAcl decision as the folder.
-foreach ($made in @($Written | Where-Object { $WrittenExisted -notcontains $_ })) {
-    & icacls $made /L /setowner "*S-1-5-32-544" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Could not make Administrators the owner of '$made' (icacls exit $LASTEXITCODE)."
-    }
-}
+# own, so its access list and owner are set first (Set-AdminOnlyAcl): on a host whose default
+# owner is the object creator it would otherwise be the operator's, with a CREATOR OWNER grant,
+# and refused for that. One that was there before keeps its own list; it was judged before
+# anything was stopped, and is judged again here, in case it changed since. Refused under the
+# same -AllowBroadAcl decision as the folder.
+foreach ($made in @($Written | Where-Object { $WrittenExisted -notcontains $_ })) { Set-AdminOnlyAcl -Path $made }
 $writtenBroad = @(Get-InstalledFileHolders -Paths $Written)
 if ($writtenBroad.Count -gt 0) {
     $message = ("A file this install wrote did not come back administrator-only: " +
