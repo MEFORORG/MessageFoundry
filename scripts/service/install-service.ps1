@@ -2052,9 +2052,9 @@ function Set-ServiceEnvironmentValue {
       Set one variable in the service's NSSM environment (AppEnvironmentExtra under its Parameters
       key), keeping the others. `nssm set ... AppEnvironmentExtra` replaces the whole list, which on
       a rerun would drop what an operator set there. The value is read back. Returns the value it
-      replaced, as the service read it from any of its three lists (Get-RegisteredEnvironmentValue),
-      or $null when there was none or it named the same path, case aside. Throws when the
-      read-back differs.
+      replaced, as the service read it from any of its three lists (Get-RegisteredEnvironmentValue)
+      and stripped as the engine strips it, or $null when there was none, it was blank, or
+      Test-SamePath reads it as the same folder. Throws when the read-back differs.
 
       Only a path goes through here: the Parameters key is readable by local users, which is why the
       secrets this directory holds must not be in it (vault BACKLOG #2595).
@@ -2073,7 +2073,12 @@ function Set-ServiceEnvironmentValue {
     if ($stored -cnotcontains "$Name=$Value") {
         throw "The service's environment does not hold $Name=$Value after it was written."
     }
-    if ($previous -and ($previous.TrimEnd('\') -ne $Value.TrimEnd('\'))) { return $previous }
+    # Stripped as the engine strips it, so a value of spaces alone named nothing, and compared as
+    # paths, so another spelling of the same folder is not reported as replaced (vault BACKLOG
+    # #8198 items 20 and 31). A pair that cannot be compared is reported: the warning it leads to
+    # is the safe side.
+    if ($null -ne $previous) { $previous = ConvertTo-EngineStripped $previous }
+    if ($previous -and ((Test-SamePath -Path $previous -Other $Value) -ne $true)) { return $previous }
     return $null
 }
 
@@ -3628,11 +3633,14 @@ if ($RegisteredSecretsDir) { $RegisteredSecretsDir = ConvertTo-EngineStripped $R
 # resolved: Get-LockPathProblem's rules and the named and sharer checks compare paths as written.
 if ($RegisteredSecretsDir -and ($RegisteredSecretsDir -match '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) {
     $normal = ConvertTo-NormalPath $RegisteredSecretsDir
-    if (-not $normal) {
+    # Refused only when nothing else names a directory: -SecretsDir is the remedy this names, so
+    # it must get past here (vault BACKLOG #8198 items 13 and 29). The value is then a directory
+    # this install does not take as its own, and the replace warning names it.
+    if ($normal) { $RegisteredSecretsDir = $normal }
+    elseif (-not $SecretsDir) {
         throw ("The service's MEFOR_SECRETS_DIRECTORY, '$RegisteredSecretsDir', is not a usable path. " +
             "Pass -SecretsDir with the directory to use.")
     }
-    $RegisteredSecretsDir = $normal
 }
 if ($SecretsDir) {
     $normal = ConvertTo-NormalPath (Resolve-AbsolutePath $SecretsDir)
@@ -3719,7 +3727,9 @@ if (-not $secretsProblem) {
 # where anyone may, can hold a handle opened before a lockdown, and a handle keeps the WRITE_DAC it
 # was granted; owning the folder is only one way to have it. Restricting the folder afterwards
 # shuts nobody out, so the installer makes the directory itself, restricted from the start.
-$SecretsDirNamed = [bool]$RegisteredSecretsDir -and ($RegisteredSecretsDir.TrimEnd('\') -eq $SecretsDir.TrimEnd('\'))
+# Compared as paths, so an 8.3 or \\?\ spelling of the named directory is still it (vault BACKLOG
+# #8198 item 8); one that cannot be compared is not, and is refused below if it exists.
+$SecretsDirNamed = [bool]$RegisteredSecretsDir -and ((Test-SamePath -Path $RegisteredSecretsDir -Other $SecretsDir) -eq $true)
 if (-not $secretsProblem -and (Test-Path -LiteralPath $SecretsDir)) {
     if (-not $SecretsDirNamed) {
         # A key file there, or a listing that fails, may be a store's only key (vault BACKLOG
@@ -3834,11 +3844,12 @@ if (-not $HostCustody) {
     if ($RegisteredCustodyDir) { $RegisteredCustodyDir = ConvertTo-EngineStripped $RegisteredCustodyDir }
     if ($RegisteredCustodyDir -and ($RegisteredCustodyDir -match '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) {
         $normal = ConvertTo-NormalPath $RegisteredCustodyDir
-        if (-not $normal) {
+        # As for the secrets directory: -CustodyDir, the remedy named, gets past here.
+        if ($normal) { $RegisteredCustodyDir = $normal }
+        elseif (-not $CustodyDir) {
             throw ("The service's MEFOR_CUSTODY_DIRECTORY, '$RegisteredCustodyDir', is not a usable path. " +
                 "Pass -CustodyDir with the directory to use.")
         }
-        $RegisteredCustodyDir = $normal
     }
     if ($CustodyDir) {
         $normal = ConvertTo-NormalPath (Resolve-AbsolutePath $CustodyDir)
@@ -3860,7 +3871,9 @@ if (-not $HostCustody) {
     }
     Assert-NoNssmExpansion $CustodyDir
     # The secrets directory's rules, with that directory added to what it must not be, hold or sit in.
-    $CustodyDirNamed = [bool]$RegisteredCustodyDir -and ($RegisteredCustodyDir.TrimEnd('\') -eq $CustodyDir.TrimEnd('\'))
+    # Compared as paths, so an 8.3 or \\?\ spelling of the named directory is still it (vault
+    # BACKLOG #8198 item 8); one that cannot be compared is not.
+    $CustodyDirNamed = [bool]$RegisteredCustodyDir -and ((Test-SamePath -Path $RegisteredCustodyDir -Other $CustodyDir) -eq $true)
     $custodyProblem = Get-CustodyDirProblem -Path $CustodyDir -ServiceName $ServiceName `
         -Named:$CustodyDirNamed -Holds (@($SecretsHolds) + $SecretsDir) `
         -NotWithin (@($SecretsNotWithin) + $SecretsDir)

@@ -810,13 +810,17 @@ try {
     $secretsEntry = @($params.AppEnvironmentExtra | Where-Object {
             $_ -and ([string]$_).StartsWith("MEFOR_SECRETS_DIRECTORY=", [StringComparison]::OrdinalIgnoreCase) }) |
         Select-Object -Last 1
-    if ($secretsEntry) { $secretsDir = $secretsEntry.Substring("MEFOR_SECRETS_DIRECTORY=".Length) }
+    # Each value stripped as the engine strips it with Python's str.strip(), which also takes off
+    # U+001C to U+001F that String.Trim() keeps, so this script and install-service.ps1's
+    # ConvertTo-EngineStripped read one padded value as the same directory (vault BACKLOG #8198
+    # item 35).
+    $engineStrip = '^[\s\x1c-\x1f]+|[\s\x1c-\x1f]+$'
+    if ($secretsEntry) { $secretsDir = $secretsEntry.Substring("MEFOR_SECRETS_DIRECTORY=".Length) -replace $engineStrip, '' }
     # The custody directory it names under the host key provider (vault BACKLOG #3411), the same way.
     $custodyEntry = @($params.AppEnvironmentExtra | Where-Object {
             $_ -and ([string]$_).StartsWith("MEFOR_CUSTODY_DIRECTORY=", [StringComparison]::OrdinalIgnoreCase) }) |
         Select-Object -Last 1
-    # Trimmed, as the engine strips it before reading it.
-    if ($custodyEntry) { $custodyDir = $custodyEntry.Substring("MEFOR_CUSTODY_DIRECTORY=".Length).Trim() }
+    if ($custodyEntry) { $custodyDir = $custodyEntry.Substring("MEFOR_CUSTODY_DIRECTORY=".Length) -replace $engineStrip, '' }
 } catch {
     $unreadable += ("the registered command line of '$ServiceName' ($($_.Exception.Message)) - so " +
         "the config directory and the data directory below could not be checked against it")

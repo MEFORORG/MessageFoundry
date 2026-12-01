@@ -4761,8 +4761,9 @@ def _sharer_hits(
     root = f"HKCU:\\Software\\MeforTest-{uuid.uuid4().hex[:8]}"
     # One row per line, each with a unary comma, so a single row stays one pair rather than
     # flattening into its two strings.
+    # A value holding '=' is the whole entry, so a test can spell the name another way.
     rows = "\n".join(
-        f"      ,@({_psq(name)}, {_psq('MEFOR_SECRETS_DIRECTORY=' + value)})"
+        f"      ,@({_psq(name)}, {_psq(value if '=' in value else 'MEFOR_SECRETS_DIRECTORY=' + value)})"
         for name, value in services
     )
     body = rf"""
@@ -4804,9 +4805,23 @@ def test_a_secrets_directory_another_service_names_is_found(tmp_path: Path) -> N
             ("Around", "C:\\PD"),
             ("Sibling", "C:\\PD\\MF-secrets-two"),
             ("Other", "C:\\PD\\elsewhere"),
+            # Names ignore case on Windows (vault BACKLOG #8198 item 32).
+            ("Lower", "mefor_secrets_directory=C:\\PD\\MF-secrets"),
+            # A device spelling of the same directory (vault BACKLOG #8198 item 27, #4594).
+            ("Device", "\\\\?\\C:\\PD\\MF-secrets"),
+            # A volume GUID path has no comparable spelling on any host, so it counts.
+            ("Volume", "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\x"),
         ],
     )
-    assert sorted(got["hits"]) == ["Around", "Dots", "First", "Inside"], got
+    assert sorted(got["hits"]) == [
+        "Around",
+        "Device",
+        "Dots",
+        "First",
+        "Inside",
+        "Lower",
+        "Volume",
+    ], got
 
 
 @_windows_only
@@ -4817,8 +4832,9 @@ def test_a_secrets_directory_value_that_cannot_be_compared_counts_as_a_sharer(
     PowerShell 5.1 a path over 260 characters, which the engine may still read. It names no folder
     that overlaps C:\\PD\\MF-secrets as written, so only the fail-closed rule reports it. A host
     that can read it measures nothing here, so it skips. The control: a readable value naming
-    another directory is still not returned."""
-    long_value = "C:\\PD\\other\\" + "a" * 300
+    another directory is still not returned. Several folders of 60 characters, not one of 300,
+    which NTFS's 255-character limit on a name would rule out (vault BACKLOG #8198 item 37)."""
+    long_value = "C:\\PD\\other\\" + "\\".join(["a" * 60] * 5)
     got = _sharer_hits(
         tmp_path,
         [("Long", long_value), ("Other", "C:\\PD\\elsewhere")],
@@ -4842,11 +4858,131 @@ def test_a_secrets_directory_value_with_a_leading_space_is_a_sharer(tmp_path: Pa
             ("Spaced", " C:\\PD\\MF-secrets"),
             ("Sep", "\x1cC:\\PD\\MF-secrets"),
             ("Other", " C:\\PD\\elsewhere"),
+            # Trailing too (vault BACKLOG #8198 item 34). GetFullPath keeps a trailing tab, so
+            # unstripped the first names another folder; the second is the control.
+            ("Tail", "C:\\PD\\MF-secrets\t\x1f "),
+            ("TailOther", "C:\\PD\\elsewhere\t\x1f "),
         ],
     )
-    assert sorted(got["hits"]) == ["Sep", "Spaced"], got
+    assert sorted(got["hits"]) == ["Sep", "Spaced", "Tail"], got
     single = _sharer_hits(tmp_path, [("Only", " C:\\PD\\MF-secrets")])
     assert single["hits"] == ["Only"], single
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_engine_strip_matches_python_str_strip_on_every_bmp_character(
+    tmp_path: Path, host: str
+) -> None:
+    """vault BACKLOG #8198 item 34: only the leading strip was pinned. ConvertTo-EngineStripped
+    must take off exactly what Python's str.strip() does, at both ends, for every character of the
+    Basic Multilingual Plane outside the surrogates. The control is Python's own set, which is not
+    empty and holds U+001C, the character String.Trim() keeps."""
+    assert _SCRIPT is not None
+    body = r"""
+  $hits = New-Object System.Collections.Generic.List[int]
+  for ($c = 0; $c -le 0xFFFF; $c++) {
+    if ($c -ge 0xD800 -and $c -le 0xDFFF) { continue }
+    $ch = [string][char]$c
+    # Ordinal: -ceq compares by culture, which reads an ignorable character as nothing.
+    if ([string]::Equals((ConvertTo-EngineStripped ($ch + 'x' + $ch)), 'x', [StringComparison]::Ordinal)) { $hits.Add($c) }
+  }
+  ConvertTo-Json -InputObject @($hits) -Compress
+"""
+    got = set(
+        json.loads(
+            _ok(_extract(_SCRIPT, ["ConvertTo-EngineStripped"], body), tmp_path, host)
+            .strip()
+            .splitlines()[-1]
+        )
+    )
+    want = {c for c in range(0x10000) if not 0xD800 <= c <= 0xDFFF and chr(c).isspace()}
+    assert 0x1C in want and len(want) > 20, f"CONTROL FAILED: {sorted(want)}"
+    assert got == want, (
+        f"stripped but not by str.strip: {sorted(got - want)}; "
+        f"kept but str.strip takes: {sorted(want - got)}"
+    )
+
+
+def test_the_uninstaller_strips_a_registered_directory_as_the_installer_does() -> None:
+    """vault BACKLOG #8198 item 35: uninstall-service.ps1 read MEFOR_SECRETS_DIRECTORY raw, and
+    MEFOR_CUSTODY_DIRECTORY with String.Trim(), so it disagreed with the installer on a padded
+    value. Both now take off what ConvertTo-EngineStripped takes off, with the same pattern."""
+    assert _UNINSTALL is not None
+    m = re.search(r"\$Value -replace '([^']+)', ''", _script_text())
+    assert m is not None, "ConvertTo-EngineStripped's pattern is missing"
+    text = _UNINSTALL.read_text(encoding="utf-8")
+    assert f"$engineStrip = '{m.group(1)}'" in text, "the uninstaller strips with another pattern"
+    for name in ("MEFOR_SECRETS_DIRECTORY", "MEFOR_CUSTODY_DIRECTORY"):
+        assert re.search(rf'Substring\("{name}=".Length\) -replace \$engineStrip', text), name
+    assert '"MEFOR_CUSTODY_DIRECTORY=".Length).Trim()' not in text
+
+
+def test_a_registered_directory_is_stripped_before_it_is_read_and_its_remedy_gets_through() -> None:
+    """vault BACKLOG #8198 items 13, 29 and 33. The service's own registered value is stripped
+    before any check reads it; an unusable one refuses only when no -SecretsDir or -CustodyDir,
+    the remedy the refusal names, was passed; and whether the service already names the directory
+    is a path comparison, so an 8.3 or \\\\?\\ spelling of it is still it (item 8)."""
+    text = _script_text()
+    for kind, flag in (("Secrets", "$SecretsDir"), ("Custody", "$CustodyDir")):
+        reg = f"$Registered{kind}Dir"
+        strip = text.index(f"if ({reg}) {{ {reg} = ConvertTo-EngineStripped {reg} }}")
+        first_check = text.index(f"if ({reg} -and ({reg} -match ")
+        assert strip < first_check, kind
+        block = text[first_check : text.index("is not a usable path", first_check)]
+        assert f"elseif (-not {flag}) {{" in block, f"{kind}: an unusable value blocks {flag}"
+        assert f"Test-SamePath -Path {reg} -Other {flag}) -eq $true" in text, kind
+
+
+@_windows_only
+def test_a_replaced_directory_is_compared_as_a_path_and_a_blank_one_names_nothing(
+    tmp_path: Path,
+) -> None:
+    """vault BACKLOG #8198 items 20 and 31. Set-ServiceEnvironmentValue said a directory was
+    replaced when the old value was the same folder in another spelling, or only spaces, so a
+    false "copy each file" warning printed. The registry is stubbed. The control is the old text
+    comparison, which reports both, and a real other folder is still reported."""
+    assert _SCRIPT is not None
+    body = r"""
+  $store = @{ list = @('MEFOR_X=1'); previous = $null }
+  function Get-Item {
+    param($LiteralPath, [switch]$Force, $ErrorAction)
+    if ("$LiteralPath" -like 'HKLM:*') {
+      $o = [pscustomobject]@{}
+      $o | Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($n, $d) $store.list }
+      return $o
+    }
+    Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath -Force:$Force -ErrorAction $ErrorAction
+  }
+  function Set-ItemProperty { param($LiteralPath, $Name, $Value, $Type, $ErrorAction) $store.list = @($Value) }
+  function Get-RegisteredEnvironmentValue { param($ServiceName, $Name) $store.previous }
+  $pf = $env:ProgramFiles
+  $short = (& cmd /c "for %I in (""$pf"") do @echo %~sI" | Select-Object -First 1).Trim()
+  $out = [ordered]@{ shortDiffers = ($short -ne $pf) }
+  foreach ($case in @(@('short', $short), @('blank', '   '), @('other', $env:SystemRoot))) {
+    $store.previous = $case[1]
+    $new = Set-ServiceEnvironmentValue -ServiceName 'Svc' -Name 'MEFOR_SECRETS_DIRECTORY' -Value $pf
+    $old = $case[1] -and ($case[1].TrimEnd('\') -ne $pf.TrimEnd('\'))
+    $out[$case[0]] = [pscustomobject]@{ new = [string]$new; old = [bool]$old }
+  }
+  $out | ConvertTo-Json -Compress -Depth 3
+"""
+    names = [
+        "Set-ServiceEnvironmentValue",
+        "Get-MergedEnvironmentList",
+        "Test-EnvironmentEntryNames",
+        "ConvertTo-EngineStripped",
+        "Test-SamePath",
+        *_PATH_FUNCTIONS,
+    ]
+    got = json.loads(_ok(_extract(_SCRIPT, names, body), tmp_path).strip().splitlines()[-1])
+    cases = ["blank"] + (["short"] if got["shortDiffers"] else [])
+    for k in cases:
+        assert got[k]["old"] is True, f"CONTROL FAILED: the text compare did not report {k}: {got}"
+        assert got[k]["new"] == "", (
+            f"{k}: the same folder, or nothing, was reported replaced: {got}"
+        )
+    assert got["other"]["new"] != "", f"a real other folder was not reported: {got}"
 
 
 @_windows_only
