@@ -247,7 +247,7 @@ def test_a_skipped_only_summary_before_a_non_pytest_failure_is_neither_drift_nor
 
 def test_a_red_run_with_no_jobs_makes_the_census_incomplete() -> None:
     census = mod.run_census(FakeSource([_run(1)], {1: []}, {}, {}), "x", frozenset())
-    assert (census.counts.runs_unread, census.complete) == (1, False)
+    assert (census.counts.runs_unread, census.no_known_gap) == (1, False)
 
 
 def test_text_inside_a_summary_entry_does_not_close_the_block() -> None:
@@ -443,7 +443,7 @@ def test_the_text_report_prints_the_leads_only_notice(capsys: pytest.CaptureFixt
     assert mod.main(["--since", "2026-11-27"], source=source) == 0
     out = capsys.readouterr().out
     assert f"NOTICE: {mod.NOTICE}" in out
-    assert "It doesn't mean every failure was found." in out
+    assert "They don't show that every failed job or failure was read." in out
     assert "only the rules in tests/timing_quarantine.txt decide that" in out
     assert f"rule: {mod.QUAR_RULE}" in out
     assert "untouched and fails count RUNS" in out
@@ -669,7 +669,7 @@ def test_an_unreadable_failed_leg_makes_the_census_incomplete() -> None:
     cancelled = _job(11, "test shard 2 (ubuntu-latest, py3.14)") | {"conclusion": "cancelled"}
     source = FakeSource([_run(1)], {1: [failed, cancelled]}, {10: None, 11: _raw("ok")}, {})
     census = mod.run_census(source, "x", frozenset())
-    assert census.complete is False
+    assert census.no_known_gap is False
 
 
 def test_an_unreadable_cancelled_leg_alone_is_only_a_warning() -> None:
@@ -679,13 +679,25 @@ def test_an_unreadable_cancelled_leg_alone_is_only_a_warning() -> None:
     census = mod.run_census(
         FakeSource([_run(1)], {1: [failed, cancelled]}, logs, {}), "x", frozenset()
     )
-    assert (census.complete, census.counts.logs_unread) == (True, 1)
+    assert (census.no_known_gap, census.counts.logs_unread) == (True, 1)
 
 
 def test_an_empty_log_is_unreadable() -> None:
     source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: ""}, {})
     census = mod.run_census(source, "x", frozenset())
-    assert (census.counts.logs_unread, census.complete) == (1, False)
+    assert (census.counts.logs_unread, census.no_known_gap) == (1, False)
+
+
+def test_the_json_says_no_known_gap_and_its_rules_not_complete(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: _log(f"FAILED {_FLAKY}")}, {})
+    assert mod.main(["--since", "1d", "--json"], source=source) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["no_known_gap"] is True
+    assert "complete" not in payload
+    assert payload["quar_rule"] == mod.QUAR_RULE
+    assert payload["count_rule"] == mod.COUNT_RULE
 
 
 def test_a_window_with_no_completed_runs_is_incomplete(capsys: pytest.CaptureFixture[str]) -> None:
