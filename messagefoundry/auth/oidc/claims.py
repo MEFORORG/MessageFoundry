@@ -4,7 +4,8 @@
 
 Given a compact ``id_token``, the pinned config, and a :class:`~messagefoundry.auth.oidc.jwks.JwksCache`,
 this verifies the signature (via ``transports.signing.verify_compact_jws``) and then walks the OIDC
-core claim checks — ``iss``, ``aud``/``azp``, ``exp``/``iat``/``nbf`` within a bounded skew,
+core claim checks — ``iss``, ``aud``/``azp``, the shape of ``amr`` (checked whether or not the MFA
+gate is on), ``exp``/``iat``/``nbf`` within a bounded skew,
 ``auth_time`` against the requested ``max_age``, ``nonce`` — and finally the optional MFA-claim
 gate (``amr``/``acr``), which is BACKLOG #99(g)'s real control.
 
@@ -75,6 +76,10 @@ REASONS: frozenset[str] = frozenset(
         "auth_time_stale",
         "nonce_mismatch",
         "mfa_claim_missing",
+        # An ``amr`` that is not an array of strings (OIDC Core section 2), refused at the core
+        # claims rung with the MFA gate on or off. Its own slug, not ``mfa_claim_missing``: it says
+        # the IdP sent a malformed claim rather than no MFA indication.
+        "claim_amr_malformed",
         "username_claim_missing",
         "username_domain_not_allowed",
     }
@@ -300,36 +305,44 @@ def _check_core_claims(
         raise ClaimsError("claim_iss", "iss does not match the pinned issuer")
 
     aud = claims.get("aud")
-    # RFC 7519 section 4.1.3: ``aud`` is a string or an array of strings, so an array carrying a
-    # non-string element is malformed. The RFC allows an empty string; this engine refuses an empty
-    # audience too, by choice. Either is refused even when the claim also names our client_id,
-    # rather than the stray element being silently ignored (BACKLOG #5339). Checking the elements
+    # RFC 7519 section 4.1.3: ``aud`` is a string or an array of strings. A present claim of any
+    # other shape (a number, null, an object), an array carrying a non-string element, and an empty
+    # array are malformed, and are refused even when the claim also names our client_id, rather than
+    # the stray value being read as no audience or silently ignored (BACKLOG #5339). The RFC allows
+    # an empty string; this engine refuses an empty audience too, by choice. Checking the elements
     # first also keeps an unhashable one (a nested list or a dict) away from ``set()``, whose
-    # TypeError would otherwise escape as a 500 with no closed-set audit row.
-    # Any other shape (absent, a number, an object) reads as no audience and meets the membership
-    # refusal below.
+    # TypeError would otherwise escape as a 500 with no closed-set audit row. Only an ABSENT claim
+    # reads as no audience, and meets the membership refusal below.
     entries: list[object] = [aud] if isinstance(aud, str) else aud if isinstance(aud, list) else []
-    if not all(isinstance(entry, str) and entry for entry in entries):
+    if "aud" in claims and not (
+        entries and all(isinstance(entry, str) and entry for entry in entries)
+    ):
         raise ClaimsError("claim_aud", "aud is malformed")
     audiences = set(entries)
     if policy.client_id not in audiences:
         raise ClaimsError("claim_aud", "aud does not contain the client_id")
-    # OIDC core 3.1.3.7/4 and /5 (ID Token Validation) are the azp items, neither a MUST.
-    # Under errata set 2, item 4 covers an azp that extensions produce, and item 5 says validation
-    # MAY include checking that a present azp is our client_id; the azp claim's own definition
-    # encourages a client not using extensions to ignore it. This engine instead refuses a present
-    # azp that is not exactly our client_id (at least another client, null, an empty string or any
-    # non-string), whatever the audience count (BACKLOG #5339). ``in`` rather than ``get``, so an
-    # azp present as null is refused rather than read as absent. A token with more than one
-    # distinct audience and no azp is refused too, as before that row. Known limit: item 3 of the
-    # same section, a MUST, says to reject a token carrying an extra audience the client does not
-    # trust. The engine has no trusted-audience list, so it still accepts an aud of
-    # [client_id, other] when azp is our client_id.
+    # OpenID Connect Core, ID Token Validation: items 4 and 5 are the azp items, and neither is a
+    # MUST. Under errata set 2, item 4 covers an azp that extensions produce, and item 5 says
+    # validation MAY include checking that a present azp is our client_id; the azp claim's own
+    # definition encourages a client not using extensions to ignore it. This engine instead refuses a
+    # present azp that is not exactly our client_id, whatever the audience count (BACKLOG #5339).
+    # ``in`` rather than ``get``, so an azp present as null is refused rather than read as absent.
+    # The rule as an operator reads it, and the trusted-audience gap item 3 of the same list leaves
+    # open, are stated once, in the ``oidc_client_id`` row of docs/CONFIGURATION.md.
     if "azp" in claims:
         if claims["azp"] != policy.client_id:
             raise ClaimsError("claim_azp", "azp does not match the client_id")
     elif len(audiences) > 1:
-        raise ClaimsError("claim_azp", "multi-aud token without a matching azp")
+        raise ClaimsError("claim_azp", "multi-aud token without an azp")
+
+    # ``amr`` is an array of strings (OIDC Core section 2). Its shape is checked here, with aud's,
+    # rather than in the MFA gate, because it holds whether or not that gate is on: dropping a
+    # non-string element and judging the rest would pass ["pwd", 7, "mfa"] on "mfa", and would
+    # record an amr the token did not carry in the audit, which reads amr with the gate off too.
+    # Only an ABSENT amr defaults to the empty array; one present as null is refused.
+    raw_amr = claims.get("amr", [])
+    if not (isinstance(raw_amr, list) and all(isinstance(v, str) for v in raw_amr)):
+        raise ClaimsError("claim_amr_malformed", "amr is malformed")
 
     skew = policy.clock_skew_seconds
     exp = _require_number(claims, "exp", "expired")
@@ -448,6 +461,8 @@ def _check_mfa_gate(
 ) -> tuple[tuple[str, ...], str | None]:
     """Enforce the amr/acr MFA gate (BACKLOG #99(g)); return the observed ``(amr, acr)``."""
     raw_amr = claims.get("amr")
+    # On the validate_id_token path _check_core_claims has already refused an amr that is not an
+    # array of strings, so this filter drops nothing there; it narrows the type.
     amr = tuple(v for v in raw_amr if isinstance(v, str)) if isinstance(raw_amr, list) else ()
     acr = claims.get("acr")
     acr_str = acr if isinstance(acr, str) else None

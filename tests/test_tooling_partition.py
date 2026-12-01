@@ -396,9 +396,9 @@ _STAYS_WITHOUT_IMPORTING = frozenset(
         # test that reads messagefoundry/api/** through the sweep (BACKLOG #5443). A change to
         # those helpers arrives as a test diff the tooling path gate does not see.
         "test_dast_policy_shape_5443.py",
-        # Reads messagefoundry/auth/oidc/claims.py off disk: the one comment line the leak gate's
-        # OIDC core allowlist entry excuses, as the control that the line stays clean (BACKLOG
-        # #5445). A reworded comment arrives as an ENGINE diff the tooling path gate does not see.
+        # Scans messagefoundry/auth/oidc/claims.py off disk, as the control that the file passes the
+        # leak gate with no allowlist entry for its spec citation (BACKLOG #5445). A reworded
+        # comment arrives as an ENGINE diff the tooling path gate does not see.
         "test_scan_allowlist_whole_line_5445.py",
         # NOT engine source, but it meets the criterion above, as
         # test_windows_lock_install.py above does and for the same reason (the path gate).

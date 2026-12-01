@@ -529,6 +529,23 @@ def test_a_malformed_aud_is_refused_even_when_it_names_our_client(
     assert str(exc.value) == "aud is malformed"
 
 
+@pytest.mark.parametrize("require_mfa", [True, False], ids=["gate-on", "gate-off"])
+def test_a_signed_token_with_a_malformed_amr_is_refused_with_the_gate_on_or_off(
+    rsa_key: rsa.RSAPrivateKey, require_mfa: bool
+) -> None:
+    """The signed-token path: ``mfa`` beside a non-string element would pass the gate if the stray
+    element were dropped, and with the gate off nothing else would look at the claim."""
+    jws = _mint(rsa_key, "k1", _good_claims(amr=["pwd", 7, "mfa"]))
+    with pytest.raises(oidc.ClaimsError) as exc:
+        oidc.validate_id_token(
+            jws,
+            _policy(require_mfa_claim=require_mfa),
+            _cache_for(rsa_key),
+            clock=lambda: 1_000_100,
+        )
+    assert exc.value.reason == "claim_amr_malformed"
+
+
 # --- claims: a malformed nonce rejects as an audited ClaimsError, not a 500 (BACKLOG #1016) ---------
 #
 # The malformed-aud half of #1016 is test_a_malformed_aud_is_refused_even_when_it_names_our_client

@@ -69,7 +69,7 @@ _RUNGS: tuple[tuple[str, str, frozenset[str]], ...] = (
     ),
     (
         "fed.replay.claims",
-        "token class (events) / iss / aud / azp / exp / iat / nbf / auth_time / sub",
+        "token class (events) / iss / aud / azp / amr shape / exp / iat / nbf / auth_time / sub",
         frozenset(
             {
                 # An ``events`` claim means an RFC 8417 SET, not an id_token. Checked at the TOP of
@@ -79,6 +79,8 @@ _RUNGS: tuple[tuple[str, str, frozenset[str]], ...] = (
                 "claim_iss",
                 "claim_aud",
                 "claim_azp",
+                # The amr shape check runs in this rung, after azp, with the MFA gate on or off.
+                "claim_amr_malformed",
                 "expired",
                 "claim_not_numeric",
                 "claim_sub_missing",

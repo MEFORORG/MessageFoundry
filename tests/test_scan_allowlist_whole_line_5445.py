@@ -26,7 +26,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SECURITY_DIR = _REPO_ROOT / "scripts" / "security"
 _SCANNER_PATH = _SECURITY_DIR / "scan_forbidden.py"
 _ALLOWLIST_PATH = _SECURITY_DIR / "scan-allowlist.txt"
-#: The one tracked line the OIDC core entry exists to excuse.
+#: The file whose spec citation the OIDC core entry used to excuse. The citation is now written
+#: without the dotted section number, so the file scans clean with no entry.
 _CLAIMS = _REPO_ROOT / "messagefoundry" / "auth" / "oidc" / "claims.py"
 
 
@@ -47,25 +48,25 @@ def _section() -> str:
     return ".".join(("3", "1", "3", "7"))
 
 
-def _citation_line() -> str:
-    """The tracked comment line the OIDC core entry was written for, read from the tree."""
-    marker = f"OIDC core {_section()}/4"
-    lines = [ln for ln in _CLAIMS.read_text(encoding="utf-8").splitlines() if marker in ln]
-    assert len(lines) == 1, "claims.py must carry the citation the allowlist entry excuses"
-    return lines[0]
-
-
 @pytest.fixture
 def mod():
     return _load_scanner()
 
 
-def test_the_excused_citation_line_itself_stays_clean(mod, tmp_path: Path) -> None:
-    """Control: the line the entry exists for still passes, so the tree stays green."""
+def test_no_allowlist_entry_excuses_a_prose_citation(mod) -> None:
+    """An entry that pins a comment line verbatim makes every rewording of that comment an allowlist
+    edit, and a citation can be written without the shape the scan reads as an address. So prose
+    is reworded, never allowlisted: no loaded entry names the OIDC citation, or opens with a
+    ``#`` comment, which is the shape that entry had. Other comment syntaxes are not detected."""
     assert mod.ALLOWLIST, "the committed allowlist must load"
-    p = tmp_path / "claims.py"
-    p.write_text(_citation_line() + "\n", encoding="utf-8")
-    assert mod.scan_file(p) == []
+    patterns = [p.pattern for p in mod.ALLOWLIST]
+    assert [p for p in patterns if "OIDC" in p] == []
+    assert [p for p in patterns if p.startswith((r"^\s*#", "^#"))] == []
+
+
+def test_the_claim_ladder_scans_clean_as_tracked(mod) -> None:
+    """Control: the file whose citation the entry excused passes the scan as a whole."""
+    assert mod.scan_file(_CLAIMS) == []
 
 
 def test_a_leak_beside_the_citation_shape_still_trips(mod, tmp_path: Path) -> None:
@@ -75,7 +76,7 @@ def test_a_leak_beside_the_citation_shape_still_trips(mod, tmp_path: Path) -> No
     ip = _routable_ip()
     variants = (
         f"# OIDC core {_section()}/4 host {ip}",
-        f"{_citation_line()} {ip}",
+        f"# OIDC core {_section()}/4 and /5 (ID Token Validation) are the azp items {ip}",
         f"connect({ip!r})  # OIDC core {_section()}/4",
     )
     for i, line in enumerate(variants):
@@ -115,8 +116,6 @@ def test_every_allowlist_entry_excuses_only_a_whole_line(mod) -> None:
     for pat in mod.ALLOWLIST:
         if pat.pattern.startswith("^openssl "):
             probe = re.sub(r"\[0\]\{3\}", "000", pat.pattern[1:-1])
-        elif "OIDC core" in pat.pattern:
-            probe = _citation_line()
         else:
             assert pat.pattern in probes, f"no probe for allowlist entry {pat.pattern!r}"
             probe = probes[pat.pattern]
