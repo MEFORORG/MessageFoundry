@@ -3563,7 +3563,11 @@ class _Handshake(NamedTuple):
     client_err: OSError | None
     server_err: OSError | None
     #: False when the server thread was still running after the join, so ``server_err`` is unread.
+    #: Read BEFORE ``server_err``, so a thread that finishes between the two reads is not mistaken
+    #: for one that finished with no error.
     server_done: bool
+    #: True only once the server's ``wrap_socket`` returned: the server COMPLETED the handshake.
+    server_completed: bool
 
 
 def _drive_handshake(
@@ -3572,12 +3576,13 @@ def _drive_handshake(
     *,
     client_cert: tuple[Path, Path] | None,
     server_hostname: str = "localhost",
+    label: str = "",
 ) -> _Handshake:
     """Drive a REAL TLS handshake over a loopback socket using ``server_ctx`` (the exact context the serve
     path builds via :func:`build_api_ssl_context`), and return both sides' view of it.
     ``client_cert`` presents a client cert (mTLS). ``server_hostname`` is the name the client verifies
     against -- it must be a SAN of the server's certificate, so the minted-pair arms pass ``[api].host``
-    rather than the ``localhost`` default.
+    rather than the ``localhost`` default. ``label`` names the probe in a failure.
 
     A CLIENT TIMEOUT FAILS THE TEST HERE, and is never returned as an error. ``TimeoutError``
     subclasses ``OSError``, so a caller that read any ``OSError`` as a refusal would pass a negative
@@ -3594,6 +3599,7 @@ def _drive_handshake(
     lsock.listen(1)
     host, port = lsock.getsockname()
     server_err: list[OSError] = []
+    server_completed: list[bool] = []
 
     def _serve_once() -> None:
         try:
@@ -3608,6 +3614,7 @@ def _drive_handshake(
             server_err.append(exc)
             raw.close()
             return
+        server_completed.append(True)
         # Handshake OK: a one-byte ping-pong so the client does not RST-close before the server finishes
         # the handshake (a Windows race that would masquerade as a handshake failure). Post-handshake
         # teardown aborts are ignored — only a handshake refusal is the signal.
@@ -3643,13 +3650,19 @@ def _drive_handshake(
     finally:
         t.join(timeout=timeout)
         lsock.close()
+    server_done = not t.is_alive()  # first, before the reads it vouches for
     if isinstance(client_err, TimeoutError):
         pytest.fail(
-            f"the TLS handshake timed out on the client side ({client_err!r}), which is a stall "
-            "and not a refusal: nothing here shows the peer was refused"
+            f"{label + ': ' if label else ''}the TLS handshake timed out on the client side "
+            f"({client_err!r}), which is a stall and not a refusal: nothing here shows the peer "
+            "was refused"
         )
     return _Handshake(
-        client_cipher, client_err, server_err[0] if server_err else None, not t.is_alive()
+        client_cipher,
+        client_err,
+        server_err[0] if server_err else None,
+        server_done,
+        bool(server_completed),
     )
 
 
@@ -3675,6 +3688,15 @@ def _handshake(
     return seen.cipher
 
 
+def _require_the_server_view(seen: _Handshake) -> None:
+    """Fail unless the server thread finished, either refusing or completing, so a caller reading
+    ``server_err`` reads the server's actual verdict and not an empty slot."""
+    if not seen.server_done:
+        pytest.fail(f"the server thread was still running, so its view is unread ({seen!r})")
+    if seen.server_err is None and not seen.server_completed:
+        pytest.fail(f"the server thread ended with neither a refusal nor a handshake ({seen!r})")
+
+
 def _refused_handshake(
     server_ctx: ssl.SSLContext,
     client_ctx: ssl.SSLContext,
@@ -3691,9 +3713,8 @@ def _refused_handshake(
     server's alert or a bare ``ConnectionResetError``, while the server's error held one reason
     across runs. So the client's error is only reported, never asserted on."""
     seen = _drive_handshake(server_ctx, client_ctx, client_cert=client_cert)
-    if not seen.server_done:
-        pytest.fail(f"the server thread was still running, so its view is unread ({seen!r})")
-    if seen.server_err is None:
+    _require_the_server_view(seen)
+    if seen.server_completed:
         pytest.fail(f"the server completed the handshake it had to refuse ({seen!r})")
     kind, reason = expect
     assert isinstance(seen.server_err, kind), seen
@@ -3790,8 +3811,8 @@ def _verifying_client_ctx(ca: Path) -> ssl.SSLContext:
     # WHY THAT MATTERS HERE: CodeQL's `py/insecure-protocol` model hardcodes the PRE-3.10 answer.
     # `SslDefaultContextCreation.getProtocol` in the query's own Ssl.qll returns TLSv1 and TLSv1_1
     # among the versions `create_default_context` allows, and a static analyser cannot read the
-    # runtime default -- so the single `wrap_socket` call these client contexts reach inside
-    # `_handshake` was reported HIGH, naming all three of them as sources.
+    # runtime default -- so the single `wrap_socket` call these client contexts reach (then inside
+    # `_handshake`, now inside `_drive_handshake`) was reported HIGH, naming all three as sources.
     # `ContextSetVersion` in that same model makes
     # `ctx.minimum_version = ssl.TLSVersion.TLSv1_2` a ProtocolRestriction over every version
     # `lessThan` it, clearing exactly those two bits, and it is the remediation the rule's own help
@@ -3817,13 +3838,15 @@ _APPROVED_KEX_PROBES = ("X25519", "secp384r1", "prime256v1")
 
 #: OpenSSL ``verify_code`` values a refusal is pinned to: ``X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT``
 #: (a self-signed certificate no anchor names) and ``X509_V_ERR_IP_ADDRESS_MISMATCH`` (an IP literal
-#: the certificate does not carry). ``_X509_V_ERR_HOSTNAME_MISMATCH`` is the DNS-name sibling, below.
+#: the certificate does not carry), and ``X509_V_ERR_HOSTNAME_MISMATCH`` (a DNS name it does not).
 _X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT = 18
+_X509_V_ERR_HOSTNAME_MISMATCH = 62
 _X509_V_ERR_IP_ADDRESS_MISMATCH = 64
 
-#: The server's reasons for refusing a client's key-exchange group (measured: ``NO_SUITABLE_KEY_SHARE``
-#: from a server pinned to one curve against a client pinned to another).
-_SERVER_GROUP_REFUSALS = frozenset({"NO_SUITABLE_KEY_SHARE", "NO_SHARED_GROUPS"})
+#: The server's reasons for refusing a client's key-exchange group. Only measured reasons belong
+#: here (``NO_SUITABLE_KEY_SHARE``: a TLS 1.3 server pinned to one curve, a client pinned to another),
+#: because each one turns a server error into "the group policy refused it".
+_SERVER_GROUP_REFUSALS = frozenset({"NO_SUITABLE_KEY_SHARE"})
 
 _KEX_ACCEPTED = "accepted"
 #: The client's own OpenSSL refused to offer the group, so the server's policy never ran.
@@ -3840,7 +3863,8 @@ def _kex_group_verdict(server_ctx: ssl.SSLContext, ca: Path, group: str) -> str:
     # A ValueError here is a bug in this test's group table, not a finding — let it raise loudly rather
     # than degrade into "not accepted", which would silently manufacture the result we want.
     client.set_ecdh_curve(group)
-    seen = _drive_handshake(server_ctx, client, client_cert=None)
+    seen = _drive_handshake(server_ctx, client, client_cert=None, label=group)
+    _require_the_server_view(seen)
     if seen.client_err is None and seen.server_err is None and seen.cipher:
         return _KEX_ACCEPTED
     server_reason = getattr(seen.server_err, "reason", None)
@@ -3867,7 +3891,9 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
     ``set_ecdh_curve`` is the API that does exist, and it genuinely constrains the TLS 1.3
     ``supported_groups``: verified separately that a server pinned to ``prime256v1`` refuses a client
     pinned to ``secp384r1`` (``NO_SUITABLE_KEY_SHARE``) while the unpinned control accepts it. One group
-    per handshake is enough to enumerate what the server will take.
+    per handshake enumerates what the server will take OF THE GROUPS A TLS 1.3 CLIENT CAN OFFER; a
+    group the client's own OpenSSL will not offer is read as "client cannot offer", never as the
+    server's refusal (see the weak-curve arms below).
 
     Asserted as INVARIANTS, not as an exact table: the accepted set comes from the linked OpenSSL's
     default group list and a CI leg may link a different build. What must hold is that *every* approved
@@ -3903,8 +3929,8 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
         f"11.6.2, update docs/PHI.md §4 and the register, then tighten this test. {table}"
     )
 
-    # ...and the genuinely weak curves stay out, so the residual is "wider than policy", not "insecure".
-    # If either of these fails it is a real finding on that OpenSSL build, not a flake.
+    # ...and the genuinely weak curves stay out of the handshakes an OpenSSL client can make with this
+    # context. If either of these fails it is a real finding on that OpenSSL build, not a flake.
     #
     # WHAT THESE TWO ARMS DO NOT SHOW. Measured on CPython 3.14 / OpenSSL 3.5, both verdicts are
     # "client cannot offer": the curves are TLS 1.2-only groups there, so a TLS 1.3 client never
@@ -3921,16 +3947,37 @@ def test_the_kex_probe_reads_a_server_group_refusal_by_its_reason(tmp_path: Path
     """The control for ``_kex_group_verdict``'s server-refusal branch: a server pinned to one curve,
     probed with another, is read as the server's refusal for that reason, and probed with its own
     curve, as accepted. Without this, the branch the probe exists for is never shown to fire."""
-    _, cert, key = _strict_ca_and_leaf(tmp_path)
+    ca, cert, key = _strict_ca_and_leaf(tmp_path)
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.load_cert_chain(cert, key)
     server_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     server_ctx.set_ecdh_curve("prime256v1")
-    ca = tmp_path / "ca.pem"
     assert _kex_group_verdict(server_ctx, ca, "prime256v1") == _KEX_ACCEPTED
     assert _kex_group_verdict(server_ctx, ca, "secp384r1") in {
         f"server refused: {reason}" for reason in _SERVER_GROUP_REFUSALS
     }
+
+
+@pytest.mark.parametrize(
+    ("seen", "message"),
+    [
+        (_Handshake(None, None, None, False, False), "still running"),
+        (_Handshake(None, ConnectionResetError(), None, True, False), "neither a refusal"),
+        (_Handshake("TLS_AES_128_GCM_SHA256", None, None, True, True), "completed the handshake"),
+    ],
+)
+def test_a_refusal_helper_fails_unless_the_server_refused(
+    seen: _Handshake, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The branches no stall reaches: a server whose view was never read, a server that ended with
+    neither verdict, and a server that completed the handshake. None may pass a refusal arm.
+
+    Mutation: delete either check in ``_require_the_server_view``, or the completed check in
+    ``_refused_handshake``. Red: that row, which then reaches the type assertion instead."""
+    monkeypatch.setattr(sys.modules[__name__], "_drive_handshake", lambda *_a, **_k: seen)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with pytest.raises(pytest.fail.Exception, match=message):
+        _refused_handshake(ctx, ctx, client_cert=None, expect=(ssl.SSLError, "ANY"))
 
 
 @pytest.mark.parametrize("helper", ["_handshake", "_refused_handshake", "_kex_group_verdict"])
@@ -3947,19 +3994,19 @@ def test_a_stalled_handshake_fails_the_test_rather_than_reading_as_a_refusal(
     RAISE or as a failure that does not name the timeout."""
     import socket
 
-    _, cert, key = _strict_ca_and_leaf(tmp_path)
+    ca, cert, key = _strict_ca_and_leaf(tmp_path)
     server_ctx = build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
-    ca = tmp_path / "ca.pem"
 
     def _never_answers(raw: socket.socket, **_kw: object) -> ssl.SSLSocket:
-        try:
-            while raw.recv(
-                4096
-            ):  # reads the ClientHello, writes nothing, until the client hangs up
+        # Read the ClientHello and write nothing until the client hangs up. A Windows hang-up can
+        # arrive as a reset rather than EOF; either way the client has gone, which is all this waits for.
+        with contextlib.suppress(ConnectionError):
+            while raw.recv(4096):
                 pass
-        except OSError:
-            pass
-        raise ssl.SSLEOFError("EOF occurred in violation of protocol")  # what a real server raises
+        # The shape a real server raises on that hang-up, reason included.
+        eof = ssl.SSLEOFError("EOF occurred in violation of protocol")
+        eof.reason = "UNEXPECTED_EOF_WHILE_READING"
+        raise eof
 
     monkeypatch.setattr(server_ctx, "wrap_socket", _never_answers)
     monkeypatch.setattr(sys.modules[__name__], "_HANDSHAKE_TIMEOUT", 0.5)
@@ -4617,10 +4664,6 @@ def _plant_engine_shaped_pair(state_dir: Path, names: list[str]) -> tuple[Path, 
     cert.write_bytes(cert_pem)
     write_restricted_file(key, key_pem)
     return cert, key
-
-
-#: OpenSSL's ``X509_V_ERR_HOSTNAME_MISMATCH``, the ``verify_code`` of a refusal for the name.
-_X509_V_ERR_HOSTNAME_MISMATCH = 62
 
 
 @pytest.mark.parametrize(
