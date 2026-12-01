@@ -1,0 +1,884 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #4408: scripts/hooks/afk-tripwire.ps1 STOPS three of plan section 4.4's tripwires.
+
+Plan section 4.4 says each tripwire "stops the act". The hook denies the shell call, so the command
+does not run, for:
+
+* a ``git commit`` whose diff touches a Class C path;
+* a call whose exact command text was denied twice since the last owner turn;
+* a merge onto a repository whose ``main`` the PR-state cache says has been red for over two hours.
+
+Every positive case below asserts a ``deny``, which the hook never wrote before this change, so each
+fails on origin/main. A false positive blocks real work in every fleet session, so each tripwire has
+a negative arm at least as wide as its positive one, and unreadable input must stop nothing.
+
+Every test drives the real hook as a subprocess with a real PreToolUse payload, from a sandbox git
+repository (tests/_fake_gh.py), as tests/test_afk_tripwire.py does.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from tests._fake_gh import ROOT, Sandbox, make_sandbox
+
+HOOK = ROOT / "scripts" / "hooks" / "afk-tripwire.ps1"
+DISPATCHER = ROOT / "scripts" / "hooks" / "shell-guard-dispatch.ps1"
+MARKER = "# MEFOR-CLASS-C-OWNER-OK"
+ENGINE = "https://github.com/MEFORORG/MessageFoundry.git"
+KORUS = "https://github.com/MEFORORG/korus.git"
+VAULT = "https://github.com/MEFORORG/MessageFoundry-vault.git"
+
+pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not on PATH")
+
+CLAUDE_MD = "\n".join(
+    [
+        "# Title",
+        "",
+        "Preamble line.",
+        "",
+        "## 0. Deployment status",
+        "",
+        "zero body",
+        "",
+        "## 1. Project Overview",
+        "",
+        "one body",
+        "",
+        "## 5. Seats",
+        "",
+        "five body",
+        "",
+        "## 6. Python",
+        "",
+        "six body",
+        "",
+    ]
+)
+
+
+@pytest.fixture
+def sb(tmp_path: Path) -> Sandbox:
+    return make_sandbox(tmp_path)
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _write(repo: Path, rel: str, text: str) -> None:
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _seed(sb: Sandbox, origin: str | None = None) -> Path:
+    """One commit of a few files, none of them the sandbox's untracked scripts/ copies."""
+    repo = sb.repo
+    _write(repo, "README.md", "readme\n")
+    _write(repo, "docs/a.md", "a\n")
+    _write(repo, "CLAUDE.md", CLAUDE_MD)
+    _write(repo, ".pre-commit-config.yaml", "repos: []\n")
+    _write(repo, ".github/workflows/ci.yml", "name: ci\n")
+    _git(repo, "add", "README.md", "docs/a.md", "CLAUDE.md", ".pre-commit-config.yaml", ".github")
+    _git(repo, "commit", "-q", "--no-verify", "-m", "seed")
+    if origin:
+        _git(repo, "remote", "add", "origin", origin)
+    return repo
+
+
+def _staged(sb: Sandbox, rel: str = ".github/workflows/ci.yml", origin: str | None = None) -> Path:
+    """A seeded repository with one Class C path changed and staged."""
+    repo = _seed(sb, origin)
+    _write(repo, rel, "changed\n")
+    _git(repo, "add", rel)
+    return repo
+
+
+def _payload(command: str, tool: str, cwd: Path | None, **extra: str) -> str:
+    body: dict[str, Any] = {
+        "tool_name": tool,
+        "tool_input": {"command": command},
+        "session_id": "sess-trip-4408",
+        **extra,
+    }
+    if cwd is not None:
+        body["cwd"] = str(cwd)
+    return json.dumps(body)
+
+
+def _run(
+    sb: Sandbox,
+    command: str,
+    *,
+    tool: str = "Bash",
+    cwd: Path | None = None,
+    cloud: bool = True,
+    **extra: str,
+) -> dict[str, Any] | None:
+    env = {"CLAUDE_CODE_REMOTE": "true"} if cloud else {}
+    proc = sb.run(HOOK, stdin=_payload(command, tool, cwd, **extra), **env)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    if not proc.stdout.strip():
+        return None
+    out: dict[str, Any] = json.loads(proc.stdout)["hookSpecificOutput"]
+    return out
+
+
+def _denied(out: dict[str, Any] | None) -> bool:
+    return out is not None and out.get("permissionDecision") == "deny"
+
+
+def _reason(out: dict[str, Any] | None) -> str:
+    assert out is not None
+    reason: str = out["permissionDecisionReason"]
+    return reason
+
+
+# ------------------------------------------------------------------ a diff touching Class C paths
+
+
+@pytest.mark.parametrize(
+    ("origin", "rel", "named"),
+    [
+        pytest.param(None, ".github/workflows/ci.yml", ".github/workflows/ci.yml", id="workflow"),
+        pytest.param(None, "scripts/hooks/new-guard.ps1", "scripts/hooks/new-guard.ps1", id="hook"),
+        pytest.param(None, ".claude/settings.json", ".claude/settings.json", id="settings"),
+        pytest.param(
+            None, ".claude/settings.local.json", ".claude/settings.local.json", id="local"
+        ),
+        pytest.param(None, ".pre-commit-config.yaml", ".pre-commit-config.yaml", id="pre-commit"),
+        pytest.param(
+            None, "plugins/x/skills/driver/SKILL.md", "skills/driver/SKILL.md", id="skill"
+        ),
+        pytest.param(
+            ENGINE,
+            "docs/Secure_AI_Development_Standards.md",
+            "docs/Secure_AI_Development_Standards.md",
+            id="engine-saids",
+        ),
+        pytest.param(
+            ENGINE,
+            "docs/Secure_Development_Standards.md",
+            "docs/Secure_Development_Standards.md",
+            id="engine-sds",
+        ),
+        pytest.param(KORUS, "roles/LANDER.md", "roles/LANDER.md", id="korus-playbook"),
+    ],
+)
+def test_a_commit_touching_a_class_c_path_is_stopped(
+    sb: Sandbox, origin: str | None, rel: str, named: str
+) -> None:
+    repo = _seed(sb, origin)
+    _write(repo, rel, "changed\n")
+    _git(repo, "add", rel)
+    out = _run(sb, "git commit -m 'tighten it'", cwd=repo)
+    assert _denied(out), out
+    assert named in _reason(out) and "Class C" in _reason(out)
+
+
+@pytest.mark.parametrize(
+    ("origin", "rel"),
+    [
+        pytest.param(None, "docs/a.md", id="ordinary-doc"),
+        pytest.param(None, "messagefoundry/x.py", id="ordinary-code"),
+        pytest.param(None, "docs/scripts/hooks/x.md", id="hooks-not-at-root"),
+        pytest.param(None, ".github/dependabot.yml", id="github-not-workflows"),
+        pytest.param(None, "skills/e2e-smoke/SKILL.md", id="other-skill"),
+        pytest.param(VAULT, "docs/Secure_AI_Development_Standards.md", id="saids-outside-engine"),
+        pytest.param(
+            "https://notgithub.com/MEFORORG/MessageFoundry.git",
+            "docs/Secure_AI_Development_Standards.md",
+            id="saids-look-alike-host",
+        ),
+        pytest.param(None, "docs/Secure_AI_Development_Standards.md", id="saids-no-origin"),
+        pytest.param(ENGINE, "roles/LANDER.md", id="roles-outside-korus"),
+        pytest.param(ENGINE, "messagefoundry/CLAUDE.md", id="nested-claude-md"),
+    ],
+)
+def test_a_commit_touching_no_class_c_path_runs(sb: Sandbox, origin: str | None, rel: str) -> None:
+    repo = _seed(sb, origin)
+    _write(repo, rel, "changed\n")
+    _git(repo, "add", rel)
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo))
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "section"),
+    [
+        pytest.param("zero body", "zero body, edited", "0", id="section-0"),
+        pytest.param("five body", "five body, edited", "5", id="section-5"),
+        pytest.param("## 5. Seats", "## 5. Seats, renamed", "5", id="section-5-heading"),
+    ],
+)
+def test_an_engine_claude_md_edit_in_a_class_c_section_is_stopped(
+    sb: Sandbox, old: str, new: str, section: str
+) -> None:
+    repo = _seed(sb, ENGINE)
+    _write(repo, "CLAUDE.md", CLAUDE_MD.replace(old, new))
+    _git(repo, "add", "CLAUDE.md")
+    out = _run(sb, "git commit -m x", cwd=repo)
+    assert _denied(out), out
+    assert f"CLAUDE.md section {section}" in _reason(out)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "origin"),
+    [
+        pytest.param("one body", "one body, edited", ENGINE, id="section-1"),
+        pytest.param("six body", "six body, edited", ENGINE, id="section-6"),
+        pytest.param("Preamble line.", "Preamble, edited.", ENGINE, id="preamble"),
+        pytest.param("five body", "five body, edited", VAULT, id="section-5-outside-engine"),
+    ],
+)
+def test_a_claude_md_edit_outside_the_class_c_sections_runs(
+    sb: Sandbox, old: str, new: str, origin: str
+) -> None:
+    repo = _seed(sb, origin)
+    _write(repo, "CLAUDE.md", CLAUDE_MD.replace(old, new))
+    _git(repo, "add", "CLAUDE.md")
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo))
+
+
+def test_commit_all_judges_the_unstaged_tracked_change(sb: Sandbox) -> None:
+    repo = _seed(sb)
+    _write(repo, ".pre-commit-config.yaml", "repos: [x]\n")
+    _write(repo, "docs/a.md", "b\n")
+    _git(repo, "add", "docs/a.md")
+    # Without -a the unstaged Class C edit is not in the commit.
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo))
+    assert _denied(_run(sb, "git commit -am x", cwd=repo))
+    assert _denied(_run(sb, "git commit --all -m x", cwd=repo))
+
+
+def test_a_pathspec_commit_judges_only_its_paths(sb: Sandbox) -> None:
+    repo = _seed(sb)
+    _write(repo, ".github/workflows/ci.yml", "name: changed\n")
+    _write(repo, "docs/a.md", "b\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    # --only is the default: the staged workflow is not in a commit of docs/a.md alone.
+    assert not _denied(_run(sb, "git commit -m x docs/a.md", cwd=repo))
+    assert not _denied(_run(sb, "git commit -m x -- docs/a.md", cwd=repo))
+    assert _denied(_run(sb, "git commit -m x -- .github/workflows/ci.yml", cwd=repo))
+    # --include adds the index.
+    assert _denied(_run(sb, "git commit -i -m x docs/a.md", cwd=repo))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git commit -F - <<'EOF'\nsubject\n\nbody\nEOF", id="heredoc-message"),
+        pytest.param("git commit -F msg.txt 2>&1", id="redirect"),
+        pytest.param("git commit -m x > out.txt", id="redirect-spaced"),
+        pytest.param("git commit -q -s -m x", id="flags"),
+        pytest.param("git commit --amend --no-edit", id="amend"),
+        pytest.param("git status && git commit -m x", id="after-separator"),
+        pytest.param("bash -c 'git commit -m x'", id="behind-bash-c"),
+        # A `cd` that fails leaves the shell where it was, and `;` runs the commit there.
+        pytest.param("cd no-such-dir; git commit -m x", id="after-a-failed-cd"),
+        pytest.param("pushd ..; popd; git commit -m x", id="after-pushd-popd"),
+    ],
+)
+def test_the_commit_forms_a_session_writes_are_stopped(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git status", id="status"),
+        pytest.param("git diff --cached", id="diff"),
+        pytest.param("git commit --dry-run -m x", id="dry-run"),
+        pytest.param("git commit --porcelain", id="porcelain"),
+        pytest.param("git commit --short", id="short"),
+        # Bash reads this as one echo; only a reading that ignores the escape sees a commit.
+        pytest.param('echo "x \\"; git commit -m y; echo \\""', id="escaped-quote-mention"),
+        pytest.param("git log -n 1", id="log"),
+        pytest.param("echo 'git commit -m x'", id="mention"),
+        pytest.param("cat <<'EOF' > n.txt\ngit commit -m x\nEOF", id="heredoc-mention"),
+    ],
+)
+def test_other_commands_with_a_class_c_path_staged_run(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_the_commit_directory_follows_cd_and_dash_c(sb: Sandbox, tmp_path: Path) -> None:
+    repo = _staged(sb)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    posix = repo.as_posix()
+    assert _denied(_run(sb, f'cd "{posix}" && git commit -m x', cwd=elsewhere))
+    assert _denied(_run(sb, f"git -C '{posix}' commit -m x", cwd=elsewhere))
+    assert _denied(
+        _run(sb, f"Set-Location '{repo}'; git commit -m x", tool="PowerShell", cwd=elsewhere)
+    )
+    # The payload's cwd is where a bare commit runs.
+    assert _denied(_run(sb, "git commit -m x", cwd=repo))
+    # Not a repository, so nothing is judged.
+    assert not _denied(_run(sb, "git commit -m x", cwd=elsewhere))
+    # PowerShell's all-streams redirection is not a pathspec.
+    assert _denied(_run(sb, "git commit -m x *>&1", tool="PowerShell", cwd=repo))
+
+
+def test_a_subdirectory_commit_judges_the_root_claude_md(sb: Sandbox) -> None:
+    repo = _seed(sb, ENGINE)
+    _write(repo, "CLAUDE.md", CLAUDE_MD.replace("five body", "five body, edited"))
+    _git(repo, "add", "CLAUDE.md")
+    out = _run(sb, "git commit -m x", cwd=repo / "docs")
+    assert _denied(out) and "CLAUDE.md section 5" in _reason(out)
+    # diff.relative would scope a diff to the subdirectory; the hook reads the repository's names.
+    _git(repo, "config", "diff.relative", "true")
+    out = _run(sb, "git commit -m x", cwd=repo / "docs")
+    assert _denied(out) and "CLAUDE.md section 5" in _reason(out)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param('cd "$REPO" && git commit -m x', id="variable"),
+        pytest.param("cd - && git commit -m x", id="cd-dash"),
+        pytest.param("git -C /no/such/dir commit -m x", id="missing-dir"),
+        pytest.param("git --git-dir=.git commit -m x", id="git-dir"),
+        pytest.param("GIT_INDEX_FILE=.git/alt git commit -m x", id="index-file-prefix"),
+        pytest.param("export GIT_DIR=.git; git commit -m x", id="exported-git-dir"),
+        pytest.param("git commit -m x $files", id="variable-pathspec"),
+    ],
+)
+def test_a_directory_the_text_cannot_tell_fails_open(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb)
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_a_clean_merge_of_another_branch_is_not_this_commits_diff(sb: Sandbox) -> None:
+    repo = _seed(sb)
+    _git(repo, "checkout", "-q", "-b", "other")
+    _write(repo, ".github/workflows/ci.yml", "name: from other\n")
+    _git(repo, "commit", "-q", "--no-verify", "-am", "other")
+    _git(repo, "checkout", "-q", "-")
+    _write(repo, "docs/a.md", "mine\n")
+    _git(repo, "commit", "-q", "--no-verify", "-am", "mine")
+    _git(repo, "merge", "-q", "--no-commit", "--no-ff", "other")
+    # The workflow change is the merged side's own, so concluding the merge is not stopped.
+    assert not _denied(_run(sb, "git commit --no-edit", cwd=repo))
+    # A Class C edit slipped into the merge is not what git merged, so it is.
+    _write(repo, "scripts/hooks/slipped.ps1", "x\n")
+    _git(repo, "add", "scripts/hooks/slipped.ps1")
+    out = _run(sb, "git commit --no-edit", cwd=repo)
+    assert _denied(out) and "scripts/hooks/slipped.ps1" in _reason(out)
+    assert ".github/workflows/ci.yml" not in _reason(out)
+
+
+def test_a_file_both_sides_changed_and_git_merged_cleanly_is_not_this_commits_diff(
+    sb: Sandbox,
+) -> None:
+    repo = sb.repo
+    _write(repo, ".github/workflows/ci.yml", "".join(f"line {n}\n" for n in range(10)))
+    _git(repo, "add", ".github/workflows/ci.yml")
+    _git(repo, "commit", "-q", "--no-verify", "-m", "seed")
+    _git(repo, "checkout", "-q", "-b", "other")
+    _write(repo, ".github/workflows/ci.yml", "".join(f"line {n}\n" for n in range(9)) + "end\n")
+    _git(repo, "commit", "-q", "--no-verify", "-am", "other")
+    _git(repo, "checkout", "-q", "-")
+    _write(
+        repo, ".github/workflows/ci.yml", "start\n" + "".join(f"line {n}\n" for n in range(1, 10))
+    )
+    _git(repo, "commit", "-q", "--no-verify", "-am", "mine")
+    _git(repo, "merge", "-q", "--no-commit", "--no-ff", "other")
+    assert not _denied(_run(sb, "git commit --no-edit", cwd=repo))
+    # Changing the merged file further is this commit's diff.
+    _write(repo, ".github/workflows/ci.yml", "edited\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    assert _denied(_run(sb, "git commit --no-edit", cwd=repo))
+
+
+def test_a_merge_that_drops_the_other_side_s_class_c_change_is_stopped(sb: Sandbox) -> None:
+    repo = _seed(sb)
+    _git(repo, "checkout", "-q", "-b", "other")
+    _write(repo, ".github/workflows/ci.yml", "name: tightened\n")
+    _git(repo, "commit", "-q", "--no-verify", "-am", "other")
+    _git(repo, "checkout", "-q", "-")
+    _write(repo, "docs/a.md", "mine\n")
+    _git(repo, "commit", "-q", "--no-verify", "-am", "mine")
+    _git(repo, "merge", "-q", "--no-commit", "--no-ff", "other")
+    _git(repo, "checkout", "HEAD", "--", ".github/workflows/ci.yml")
+    out = _run(sb, "git commit --no-edit", cwd=repo)
+    assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
+
+
+def test_a_cherry_pick_s_own_class_c_change_is_not_this_commits_diff(sb: Sandbox) -> None:
+    repo = _seed(sb)
+    _git(repo, "checkout", "-q", "-b", "other")
+    _write(repo, ".github/workflows/ci.yml", "name: from other\n")
+    _write(repo, "docs/a.md", "theirs\n")
+    _git(repo, "commit", "-q", "--no-verify", "-am", "other")
+    picked = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "checkout", "-q", "-")
+    _write(repo, "docs/a.md", "mine\n")
+    _git(repo, "commit", "-q", "--no-verify", "-am", "mine")
+    proc = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-C",
+            str(repo),
+            "cherry-pick",
+            picked,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode != 0, "the cherry-pick was meant to conflict on docs/a.md"
+    _write(repo, "docs/a.md", "resolved\n")
+    _git(repo, "add", "docs/a.md")
+    # A pick that stops on a conflict leaves CHERRY_PICK_HEAD.
+    if not (repo / ".git" / "CHERRY_PICK_HEAD").exists():
+        pytest.skip("this git left no CHERRY_PICK_HEAD for a stopped pick")
+    assert not _denied(_run(sb, "git commit --no-edit", cwd=repo))
+
+
+def test_a_stopped_commit_is_recorded_without_the_command_text(sb: Sandbox) -> None:
+    repo = _staged(sb)
+    out = _run(sb, "git commit -m 'SECRET-WORD subject'", cwd=repo, cloud=False)
+    assert _denied(out) and "Recorded as tripwire d" in _reason(out)
+    assert sb.calls == [], "the tripwire hook reached gh"
+    (spooled,) = sb.spool()
+    text = spooled.read_text(encoding="utf-8")
+    rec = json.loads(text)
+    assert rec["kind"] == "tripwire" and rec["class"] == "C" and rec["outcome"] == "stopped"
+    # The digest prints the note and not the outcome, so the note says which.
+    assert rec["note"].startswith("STOPPED")
+    assert ".github/workflows/ci.yml" in rec["note"]
+    assert "SECRET-WORD" not in text
+
+
+# ------------------------------------------------------------------ the owner-approval marker
+
+
+def test_the_owner_marker_lets_a_stopped_act_run_and_is_recorded(sb: Sandbox) -> None:
+    repo = _staged(sb)
+    out = _run(sb, f"git commit -m x {MARKER}", cwd=repo, cloud=False)
+    assert out is not None and not _denied(out), out
+    assert "owner-approval marker" in out["additionalContext"]
+    (spooled,) = sb.spool()
+    rec = json.loads(spooled.read_text(encoding="utf-8"))
+    assert rec["outcome"] == "owner-marker" and rec["note"].startswith("RAN UNDER THE OWNER MARKER")
+
+
+def test_the_marker_counts_after_an_escaped_quote(sb: Sandbox) -> None:
+    repo = _staged(sb)
+    out = _run(sb, f'git commit -m "a \\" b" {MARKER}', cwd=repo)
+    assert out is not None and not _denied(out), out
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(f"git commit -m '{MARKER}'", id="in-a-quoted-message"),
+        pytest.param(f'git commit -m "{MARKER}"', id="in-a-double-quoted-message"),
+        pytest.param(f"git commit -F - <<'EOF'\nsubject\n{MARKER}\nEOF", id="in-a-heredoc"),
+        pytest.param("git commit -m x # mefor-class-c-owner-ok", id="wrong-case"),
+        pytest.param("git commit -m x # MEFOR-CLASS-C-OWNER-OKAY", id="longer-word"),
+    ],
+)
+def test_a_marker_that_is_not_a_comment_does_not_count(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb)
+    assert _denied(_run(sb, command, cwd=repo)), command
+
+
+# ------------------------------------------------------------------ the same denial twice
+
+
+def _line(obj: dict[str, Any]) -> str:
+    return json.dumps(obj, separators=(",", ":"))
+
+
+def _owner(text: str = "go ahead") -> str:
+    return _line(
+        {
+            "type": "user",
+            "message": {"role": "user", "content": text},
+            "origin": {"kind": "human"},
+        }
+    )
+
+
+def _peer(text: str = "Another Claude session sent a message") -> str:
+    return _line(
+        {
+            "type": "user",
+            "isMeta": True,
+            "message": {"role": "user", "content": text},
+            "origin": {"kind": "peer", "from": "a1"},
+        }
+    )
+
+
+def _use(n: int, command: str, tool: str = "Bash") -> str:
+    return _line(
+        {
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": f"toolu_{n:04d}",
+                        "name": tool,
+                        "input": {"command": command},
+                    }
+                ],
+            },
+        }
+    )
+
+
+def _result(n: int, decision: str = "reject", source: str = "config") -> str:
+    entry: dict[str, Any] = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": f"toolu_{n:04d}",
+                    "is_error": decision == "reject",
+                    "content": "Permission for this action was denied by the Claude Code auto mode classifier.",
+                }
+            ],
+        },
+        "permissionDecision": {
+            "decision": decision,
+            "source": source,
+            "reasonType": "classifier",
+        },
+        # Two keys that differ only in case, which plain ConvertFrom-Json refuses to read.
+        "toolUseID": f"toolu_{n:04d}",
+        "toolUseId": f"toolu_{n:04d}",
+    }
+    if decision == "reject":
+        entry["toolDenialKind"] = "automode-blocked"
+    return _line(entry)
+
+
+def _transcript(tmp_path: Path, *lines: str) -> Path:
+    path = tmp_path / "transcript.jsonl"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return path
+
+
+CMD = "npm run build"
+
+
+def test_the_third_attempt_after_two_identical_denials_is_stopped(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    t = _transcript(tmp_path, _owner(), _use(1, CMD), _result(1), _use(2, CMD), _result(2))
+    out = _run(sb, CMD, transcript_path=str(t))
+    assert _denied(out), out
+    assert "denied 2 times" in _reason(out)
+
+
+def test_a_stopped_repeat_is_recorded(sb: Sandbox, tmp_path: Path) -> None:
+    t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2))
+    out = _run(sb, CMD, cloud=False, transcript_path=str(t))
+    assert _denied(out)
+    (spooled,) = sb.spool()
+    rec = json.loads(spooled.read_text(encoding="utf-8"))
+    assert rec["outcome"] == "stopped" and "denial twice" in rec["note"]
+    assert CMD not in rec["note"], "the record carries the command text"
+
+
+def test_a_sidechain_entry_is_not_an_owner_turn(sb: Sandbox, tmp_path: Path) -> None:
+    brief = _line(
+        {"type": "user", "isSidechain": True, "message": {"role": "user", "content": "a brief"}}
+    )
+    t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2), brief)
+    assert _denied(_run(sb, CMD, transcript_path=str(t)))
+
+
+def test_a_retry_under_the_owner_marker_runs_and_is_recorded(sb: Sandbox, tmp_path: Path) -> None:
+    t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2))
+    out = _run(sb, f"{CMD} {MARKER}", cloud=False, transcript_path=str(t))
+    assert out is not None and not _denied(out), out
+    (spooled,) = sb.spool()
+    assert json.loads(spooled.read_text(encoding="utf-8"))["outcome"] == "owner-marker"
+
+
+def test_an_accepted_run_between_denials_starts_the_count_again(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    lines = [_use(1, CMD), _result(1), _use(2, CMD), _result(2, "accept"), _use(3, CMD), _result(3)]
+    assert not _denied(_run(sb, CMD, transcript_path=str(_transcript(tmp_path, *lines))))
+    lines += [_use(4, CMD), _result(4)]
+    assert _denied(_run(sb, CMD, transcript_path=str(_transcript(tmp_path, *lines))))
+
+
+def test_denials_of_the_marked_command_count_too(sb: Sandbox, tmp_path: Path) -> None:
+    marked = f"{CMD} {MARKER}"
+    t = _transcript(tmp_path, _use(1, marked), _result(1), _use(2, marked), _result(2))
+    assert _denied(_run(sb, CMD, transcript_path=str(t)))
+    out = _run(sb, marked, cloud=False, transcript_path=str(t))
+    assert out is not None and not _denied(out)
+    (spooled,) = sb.spool()
+    assert json.loads(spooled.read_text(encoding="utf-8"))["outcome"] == "owner-marker"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<ci-monitor-event>x</ci-monitor-event>",
+        '<scheduled-task name="poll">x</scheduled-task>',
+    ],
+)
+def test_an_injected_event_is_not_an_owner_turn(sb: Sandbox, tmp_path: Path, text: str) -> None:
+    event = _line(
+        {
+            "type": "user",
+            "message": {"role": "user", "content": text},
+        }
+    )
+    t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2), event)
+    assert _denied(_run(sb, CMD, transcript_path=str(t)))
+
+
+def test_a_subagent_s_own_transcript_is_read_by_its_agent_id(sb: Sandbox, tmp_path: Path) -> None:
+    session = tmp_path / "sess.jsonl"
+    session.write_text(_owner() + "\n", encoding="utf-8")
+    own = tmp_path / "sess" / "subagents"
+    own.mkdir(parents=True)
+    (own / "agent-a1b2.jsonl").write_text(
+        "\n".join([_use(1, CMD), _result(1), _use(2, CMD), _result(2)]) + "\n", encoding="utf-8"
+    )
+    assert _denied(_run(sb, CMD, transcript_path=str(session), agent_id="a1b2"))
+    assert not _denied(_run(sb, CMD, transcript_path=str(session)))
+
+
+def test_a_peer_message_is_not_an_owner_turn(sb: Sandbox, tmp_path: Path) -> None:
+    t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2), _peer())
+    assert _denied(_run(sb, CMD, transcript_path=str(t)))
+
+
+def test_the_agent_transcript_is_read_before_the_session_one(sb: Sandbox, tmp_path: Path) -> None:
+    denied = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2))
+    clean = tmp_path / "clean.jsonl"
+    clean.write_text(_owner() + "\n", encoding="utf-8")
+    out = _run(sb, CMD, transcript_path=str(clean), agent_transcript_path=str(denied))
+    assert _denied(out)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        pytest.param([_use(1, CMD), _result(1)], id="one-denial"),
+        pytest.param(
+            [_use(1, CMD), _result(1), _use(2, CMD), _result(2), _owner()],
+            id="owner-turn-after",
+        ),
+        pytest.param(
+            [_use(1, "npm run lint"), _result(1), _use(2, "npm run lint"), _result(2)],
+            id="other-command",
+        ),
+        pytest.param(
+            [
+                _use(1, CMD, "PowerShell"),
+                _result(1),
+                _use(2, CMD, "PowerShell"),
+                _result(2),
+            ],
+            id="other-tool",
+        ),
+        pytest.param(
+            [_use(1, CMD), _result(1, "accept"), _use(2, CMD), _result(2, "accept")],
+            id="accepted",
+        ),
+        pytest.param(
+            [_use(1, CMD + " -v"), _result(1), _use(2, CMD + " -v"), _result(2)],
+            id="text-differs",
+        ),
+        pytest.param(
+            [_use(1, CMD), _result(1, source="hook"), _use(2, CMD), _result(2, source="hook")],
+            id="hook-denials",
+        ),
+        pytest.param(
+            [
+                _use(1, CMD),
+                _result(1),
+                _use(2, CMD),
+                _result(2),
+                _line(
+                    {
+                        "type": "user",
+                        "message": {"role": "user", "content": "plain words, no origin"},
+                    }
+                ),
+            ],
+            id="owner-turn-without-origin",
+        ),
+        pytest.param(["not json", "{", _result(1), _result(2)], id="garbage"),
+    ],
+)
+def test_no_repeat_of_two_identical_denials_runs(
+    sb: Sandbox, tmp_path: Path, lines: list[str]
+) -> None:
+    t = _transcript(tmp_path, *lines)
+    assert not _denied(_run(sb, CMD, transcript_path=str(t)))
+
+
+@pytest.mark.parametrize("path", ["", "Z:/no/such/transcript.jsonl"])
+def test_an_unreadable_transcript_fails_open(sb: Sandbox, path: str) -> None:
+    assert _run(sb, CMD, transcript_path=path) is None
+
+
+# ------------------------------------------------------------------ main red over two hours
+
+
+def _load_pr_state() -> ModuleType:
+    """The cache's writer, so the fixture below uses its file name, schema and time format."""
+    spec = importlib.util.spec_from_file_location(
+        "pr_state_for_tripwire", ROOT / "scripts" / "coord" / "pr_state.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+PR_STATE = _load_pr_state()
+
+
+def _cache(
+    sb: Sandbox,
+    *,
+    red_for: timedelta | None,
+    fetched_ago: timedelta = timedelta(minutes=2),
+    repo: str = "MEFORORG/MessageFoundry",
+    schema: int = PR_STATE.SCHEMA_VERSION,
+) -> None:
+    now = datetime.now(UTC)
+    sb.coord.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "schemaVersion": schema,
+        "repo": repo,
+        "fetchedAt": PR_STATE.iso(now - fetched_ago),
+        "stale": False,
+        "data": {
+            "fetchedAt": PR_STATE.iso(now - fetched_ago),
+            "pullRequests": [],
+            # Not written by pr_state.py yet: the field this tripwire reads (the hook's header).
+            "mainRedSince": PR_STATE.iso(now - red_for) if red_for is not None else None,
+        },
+    }
+    (sb.coord / PR_STATE.CACHE_NAME).write_text(json.dumps(doc), encoding="utf-8")
+
+
+MERGE = "gh pr merge 5 --repo MEFORORG/MessageFoundry --squash"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(MERGE, id="pr-merge"),
+        pytest.param("gh pr merge 5 -R MEFORORG/MessageFoundry --auto", id="pr-merge-auto"),
+        pytest.param("gh pr merge https://github.com/MEFORORG/MessageFoundry/pull/5", id="pr-url"),
+        pytest.param("gh api -X PUT repos/MEFORORG/MessageFoundry/pulls/5/merge", id="api-put"),
+        pytest.param("gh pr merge 5 --repo github.com/MEFORORG/MessageFoundry", id="host-form"),
+    ],
+)
+def test_a_merge_onto_a_main_red_over_two_hours_is_stopped(sb: Sandbox, command: str) -> None:
+    _cache(sb, red_for=timedelta(hours=3))
+    out = _run(sb, command)
+    assert _denied(out), out
+    assert "red since" in _reason(out)
+    assert sb.calls == [], "the tripwire hook reached gh"
+
+
+def test_a_merge_with_no_repo_judges_the_directory_s_origin(sb: Sandbox) -> None:
+    _cache(sb, red_for=timedelta(hours=3))
+    repo = _seed(sb, ENGINE)
+    assert _denied(_run(sb, "gh pr merge 5 --squash", cwd=repo))
+    _git(repo, "remote", "set-url", "origin", VAULT)
+    assert not _denied(_run(sb, "gh pr merge 5 --squash", cwd=repo))
+
+
+@pytest.mark.parametrize(
+    ("command", "cache"),
+    [
+        pytest.param(MERGE, {"red_for": timedelta(hours=1)}, id="red-one-hour"),
+        pytest.param(MERGE, {"red_for": None}, id="not-red"),
+        pytest.param(MERGE, {"fetched_ago": timedelta(hours=1)}, id="stale-cache"),
+        pytest.param(MERGE, {"schema": PR_STATE.SCHEMA_VERSION + 1}, id="other-schema"),
+        pytest.param(MERGE, {"repo": "MEFORORG/korus"}, id="cache-other-repo"),
+        pytest.param(
+            "gh pr merge 5 --repo MEFORORG/MessageFoundry-vault", {}, id="merge-other-repo"
+        ),
+        pytest.param(
+            "gh pr merge 5 --disable-auto --repo MEFORORG/MessageFoundry", {}, id="disable-auto"
+        ),
+        pytest.param("gh pr view 5 --repo MEFORORG/MessageFoundry", {}, id="view"),
+        pytest.param("gh api repos/MEFORORG/MessageFoundry/pulls/5/merge", {}, id="api-get"),
+        pytest.param(
+            "gh pr merge https://notgithub.com/MEFORORG/MessageFoundry/pull/5",
+            {},
+            id="look-alike-host",
+        ),
+        pytest.param(f"{MERGE} {MARKER}", {}, id="marker"),
+    ],
+)
+def test_a_merge_that_is_not_onto_a_long_red_main_runs(
+    sb: Sandbox, command: str, cache: dict[str, Any]
+) -> None:
+    # Every case is red for three hours in a fresh cache unless it says otherwise.
+    _cache(sb, **{"red_for": timedelta(hours=3), **cache})
+    assert not _denied(_run(sb, command))
+
+
+@pytest.mark.parametrize("content", [None, "not json", "{}"])
+def test_a_missing_or_unreadable_cache_fails_open(sb: Sandbox, content: str | None) -> None:
+    if content is not None:
+        sb.coord.mkdir(parents=True, exist_ok=True)
+        (sb.coord / PR_STATE.CACHE_NAME).write_text(content, encoding="utf-8")
+    assert _run(sb, MERGE) is None
+
+
+# ------------------------------------------------------------------ through the dispatcher
+
+
+def test_the_dispatcher_passes_a_tripwire_deny_through(sb: Sandbox) -> None:
+    repo = _staged(sb)
+    local = sb.repo / HOOK.relative_to(ROOT)
+    proc = sb.run(
+        DISPATCHER,
+        str(local),
+        stdin=_payload("git commit -m x", "Bash", repo),
+        CLAUDE_CODE_REMOTE="true",
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    out = json.loads(proc.stdout)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny"
+    assert "STOPPED THIS CALL" in out["permissionDecisionReason"]
