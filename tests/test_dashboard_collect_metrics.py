@@ -1865,6 +1865,8 @@ def test_a_blank_state_never_overrides_a_live_or_empty_one(
     assert book.states == {"7": state, "8": "FREE"}
     assert book.repeated == ["7"]
     got = cm.batch_census(book, {101: "closed", 102: "open"})
+    # A blank line differs from a live or EMPTY one, so only an all-blank batch stands alone.
+    assert got["repeated"] == (["7"] if lines == ("", "") else [f"7 (read as {state})"])
     if state == "EMPTY":
         assert got["batches"] == {"FREE": 1}
         assert got["known"] == 1
@@ -1883,6 +1885,9 @@ def test_a_blank_state_never_overrides_a_live_or_empty_one(
         ("Empty(moved to 12)", True),
         ("EMPTYING", False),
         ("emptying", False),
+        # EMPTY must start the State, not only appear in it.
+        ("NOT EMPTY", False),
+        ("was empty", False),
     ],
 )
 def test_a_state_is_empty_when_it_starts_with_the_whole_word(state: str, retired: bool) -> None:

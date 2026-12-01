@@ -212,7 +212,7 @@ RUNBOOK_ROWS_SHEET = "Rows"
 RUNBOOK_EMPTY = "EMPTY"
 #: A State that starts with the whole word EMPTY, in any case, so "EMPTY (moved to 12)" is retired
 #: and "EMPTYING" is not. The runbook hooks name no EMPTY state, so this is the tile's own rule.
-_EMPTY_STATE = re.compile(rf"{RUNBOOK_EMPTY}\b", re.IGNORECASE)
+_EMPTY_STATE = re.compile(rf"{re.escape(RUNBOOK_EMPTY)}\b", re.IGNORECASE)
 
 
 class CollectError(Exception):
@@ -1494,7 +1494,7 @@ class Runbook:
     #: Batch numbers the queue tab holds more than once, read as ``_repeated_state`` says.
     repeated: list[str]
     #: The repeated batches whose lines carry different States, so the warning names the one read.
-    mixed: set[str] = field(default_factory=set)
+    mixed: set[str]
 
 
 def _is_empty(state: str) -> bool:
