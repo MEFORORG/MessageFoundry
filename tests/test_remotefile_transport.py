@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import errno
 import ftplib
 import inspect
 import ipaddress
@@ -1477,6 +1478,14 @@ def test_ftps_connect_passes_context(monkeypatch: pytest.MonkeyPatch) -> None:
 # exchange) and ``FTP.voidcmd`` (the PBSZ and PROT replies) are replaced; the TLS wrap is the code
 # under test.
 
+#: The bound on the socket waits in these loopback tests, on both ends, and on each server thread's
+#: join. It only bounds a hang, so it is sized for a stalled runner, not for the ~30 ms handshake.
+#: At 5 s a runner-wide stall timed out the control handshake, before any session reuse ran (vault
+#: BACKLOG #8687 holds the CI sightings). Measured on Windows: a 6 s stall injected before either
+#: end's wrap reproduced both CI errors at 5 s; at 20 s stalls up to 15 s pass, and a longer one
+#: still fails. A server thread held 25 s failed in 40 s, inside the 60 s Linux pytest-timeout.
+_LOOPBACK_IO_TIMEOUT = 20.0
+
 
 class _LoopbackTlsServer:
     """Accepts ``count`` connections on loopback, completes a TLS handshake on each (on a fresh
@@ -1486,8 +1495,9 @@ class _LoopbackTlsServer:
     the client closes it, so it never resets one with unread data.
 
     Used as a context manager. Leaving it closes every client socket the test appended to
-    ``clients``, so a failing assert does not leave the thread waiting. ``error`` holds whatever the
-    serving thread raised, and ``finished`` whether it ended."""
+    ``clients`` and wakes a blocked ``accept``, so a failing assert does not leave the thread
+    waiting. ``error`` holds whatever the serving thread raised, and ``finished`` whether it
+    ended."""
 
     def __init__(
         self,
@@ -1516,7 +1526,7 @@ class _LoopbackTlsServer:
         self.error: Exception | None = None
         self.finished = False
         self._listener = socket.create_server(("127.0.0.1", 0))
-        self._listener.settimeout(5)
+        self._listener.settimeout(_LOOPBACK_IO_TIMEOUT)
         self.address = self._listener.getsockname()[:2]
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -1527,8 +1537,16 @@ class _LoopbackTlsServer:
     def __exit__(self, *exc: object) -> None:
         for sock in self.clients:
             sock.close()
+        # On Linux, close() alone does not wake an accept() blocked in another thread; shutdown()
+        # does. Windows refuses shutdown() on a listener as not connected, and its close() wakes
+        # the accept. Any other refusal is raised rather than read as that one.
+        try:
+            self._listener.shutdown(socket.SHUT_RDWR)
+        except OSError as exc:
+            if exc.errno != errno.ENOTCONN:
+                raise
         self._listener.close()
-        self._thread.join(5)
+        self._thread.join(_LOOPBACK_IO_TIMEOUT)
         self.finished = not self._thread.is_alive()
 
     def _serve(self) -> None:
@@ -1536,7 +1554,7 @@ class _LoopbackTlsServer:
         try:
             for _ in range(self._count):
                 raw, _peer = self._listener.accept()
-                raw.settimeout(5)
+                raw.settimeout(_LOOPBACK_IO_TIMEOUT)
                 held.append(raw)
                 if self._garbage:
                     raw.sendall(b"421 not a TLS server\r\n" * 4)
@@ -1561,28 +1579,33 @@ def _ftps_over_loopback(
     server: _LoopbackTlsServer,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    data_address: tuple[str, int] | None = None,
+    data_server: _LoopbackTlsServer | None = None,
 ) -> tuple[ftplib.FTP_TLS, ssl.SSLSocket]:
     """A session object of ``cls`` whose control channel is a real TLS connection to ``server``,
     built from the connector's own verifying context and secured with the real ``prot_p``, and whose
-    data connections are raw loopback connects to ``data_address`` (default: ``server``), appended
-    to ``server.clients``."""
+    data connections are raw loopback connects to ``data_server`` (default: ``server``), appended
+    to that server's ``clients``. A PROT P wrap detaches each raw socket, so the caller appends the
+    wrapped socket it keeps; one a failed wrap left attached is closed by leaving that server."""
     context = _ftps_ssl_context({"host": "localhost", "tls_ca_file": str(server.ca_file)})
     control = context.wrap_socket(
-        socket.create_connection(server.address, timeout=5), server_hostname="localhost"
+        socket.create_connection(server.address, timeout=_LOOPBACK_IO_TIMEOUT),
+        server_hostname="localhost",
     )
     server.clients.append(control)
     assert control.recv(1) == b"x"  # a reply on the control channel, as the login's would be
 
+    dialled = server if data_server is None else data_server
+
     def _raw_transfer(
         self: ftplib.FTP, cmd: str, rest: int | str | None = None
     ) -> tuple[Any, None]:
-        server.clients.append(socket.create_connection(data_address or server.address, timeout=5))
-        return server.clients[-1], None
+        sock = socket.create_connection(dialled.address, timeout=_LOOPBACK_IO_TIMEOUT)
+        dialled.clients.append(sock)
+        return sock, None
 
     monkeypatch.setattr(ftplib.FTP, "voidcmd", lambda self, cmd: "200 ok")
     monkeypatch.setattr(ftplib.FTP, "ntransfercmd", _raw_transfer)
-    ftp = cls(context=context, timeout=5)
+    ftp = cls(context=context, timeout=_LOOPBACK_IO_TIMEOUT)
     ftp.sock = control
     ftp.host = "localhost"
     ftp.prot_p()
@@ -1680,12 +1703,12 @@ def test_a_failed_data_handshake_closes_the_raw_socket(
         ) as junk,
     ):
         ftp, _control = _ftps_over_loopback(
-            remotefile._SessionReusingFtpTls, tls, monkeypatch, data_address=junk.address
+            remotefile._SessionReusingFtpTls, tls, monkeypatch, data_server=junk
         )
         ftp.context.sslsocket_class = _RecordingSslSocket
         with pytest.raises(ssl.SSLError):
             ftp.ntransfercmd("RETR a.hl7")
-        assert tls.clients[-1].fileno() == -1  # detached: the SSLSocket owned the descriptor
+        assert junk.clients[-1].fileno() == -1  # detached: the SSLSocket owned the descriptor
         assert closed == [True]  # and closed it when the handshake failed
     assert tls.finished and tls.error is None
     assert junk.finished and junk.error is None
