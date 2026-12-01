@@ -27,6 +27,7 @@ from __future__ import annotations
 import gc
 import random
 import re
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -434,9 +435,9 @@ _ORDINARY_LINE = "delivered 3 rows to IB_ACME_ADT in 41ms\n"
 _ORDINARY_WINDOW = (_ORDINARY_LINE * (redaction._REDACT_WINDOW // len(_ORDINARY_LINE) + 1))[
     : redaction._REDACT_WINDOW
 ]
-#: Ordinary windows per call of the yardstick arm, so one call costs about what the costliest
-#: hostile windows do and their calls interleave; a cheap shape's arm still runs on alone.
-_ORDINARY_PER_CALL = 8
+#: Ordinary windows per call of the yardstick arm. One call then costs about 150 ms, long beside the
+#: 15.6 ms tick a Windows thread clock moves in, since each call's charge can be a tick off.
+_ORDINARY_PER_CALL = 24
 #: The most one hostile window may cost, as a multiple of one ordinary window.
 _WINDOW_RATIO_CEILING = 40
 #: The most one hostile window may cost, in CPU seconds. The ratio cannot see a slowdown the ordinary
@@ -451,38 +452,115 @@ def _ordinary_windows() -> None:
         redact(_ORDINARY_WINDOW)
 
 
-@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
-def test_a_full_window_of_hostile_structure_stays_affordable(shape: tuple[str, str]) -> None:
-    """One window (the most any clamped caller hands the redactor) of the worst shape must cost under
-    ``_WINDOW_RATIO_CEILING`` times a window of ordinary log text, in thread CPU time, and under
-    ``_WINDOW_CEILING_CPU_SECONDS``.
+#: The token pattern of the reference workload below: a word, or one punctuation character.
+_REFERENCE_TOKEN = re.compile(r"[^\s\"'\[\](){}<>,=:]+|\S")
+#: Ordinary windows per call of the reference arm, about 90 ms, for the same reason.
+_REFERENCE_PER_CALL = 24
+
+
+def _reference_work() -> None:
+    """A fixed workload that never calls the redactor: a regex token scan of the ordinary window and a
+    Python step per token, the mix the structured passes run. It is the yardstick the ratio to the
+    redactor's own ordinary path cannot be, because a slowdown the redactor shares does not move it."""
+    for _ in range(_REFERENCE_PER_CALL):
+        out = []
+        for token in _REFERENCE_TOKEN.finditer(_ORDINARY_WINDOW):
+            word = token.group()
+            out.append(word.upper() if word[0].isdigit() else word)
+        "".join(out)
+
+
+#: The most one hostile window may cost, as a multiple of one window of ``_reference_work``, per
+#: shape: ``_REFERENCE_MARGIN`` times ``_REFERENCE_HIGHEST``, the highest single reading of each in
+#: 800 runs (50 a shape) beside 32 CPU burners on the author's Windows box, 2026-11-30. The margin is
+#: thin on purpose: running the JSON pass twice reads about 1.6x on ``json-deep`` and must read red.
+#: How these readings move on a hosted runner is unmeasured.
+_REFERENCE_MARGIN = 1.05
+_REFERENCE_HIGHEST = {
+    "json-many-keys": 18.00,
+    "json-unterminated-keys": 38.12,
+    "json-deep": 58.50,
+    "xml-prose-placeholders": 9.08,
+    "xml-prefixed-placeholders": 8.91,
+    "xml-open-evidenced": 24.00,
+    "xml-closed-elements": 19.38,
+    "dicom-tags-one-line": 11.70,
+    "dicom-tags-beyond-00xx": 16.88,
+    "dicom-labels": 14.62,
+    "dicom-labels-unterminated-quote": 9.18,
+    "xml-attribute-run": 2.93,
+    "xml-unquoted-attribute-run": 3.12,
+    "xml-child-attribute-run": 2.79,
+    "xml-malformed-end-tags": 13.76,
+    "xml-stray-end-tags": 7.00,
+}
+_REFERENCE_CEILINGS = {
+    name: round(highest * _REFERENCE_MARGIN, 1) for name, highest in _REFERENCE_HIGHEST.items()
+}
+#: Readings taken of each window; the median is judged.
+_WINDOW_READINGS = 3
+
+
+def _window_reading(text: str) -> tuple[float, float, float]:
+    """``(hostile, ordinary, reference)``: CPU seconds for one window of each, from one interleaved
+    sample."""
+    per = interleaved_thread_cpu(
+        {
+            "hostile": lambda: redact(text),
+            "ordinary": _ordinary_windows,
+            "reference": _reference_work,
+        },
+        min_calls=2,
+    )
+    return (
+        per["hostile"],
+        per["ordinary"] / _ORDINARY_PER_CALL,
+        per["reference"] / _REFERENCE_PER_CALL,
+    )
+
+
+@pytest.mark.parametrize(("name", "shape"), list(_HOSTILE.items()), ids=list(_HOSTILE))
+def test_a_full_window_of_hostile_structure_stays_affordable(
+    name: str, shape: tuple[str, str]
+) -> None:
+    """One window (the most any clamped caller hands the redactor) of each hostile shape, in thread CPU
+    time and the median of ``_WINDOW_READINGS`` readings, must cost under:
+
+    * ``_REFERENCE_CEILINGS[name]`` times a window of ``_reference_work``, which does not call the
+      redactor, so a slowdown the whole redactor shares reads here;
+    * ``_WINDOW_RATIO_CEILING`` times a window of ordinary log text through the redactor;
+    * ``_WINDOW_CEILING_CPU_SECONDS``.
 
     It was an absolute 0.5 s of wall time, which hosted runners crossed on changes that did not touch
     the redactor (BACKLOG #4899). CPU time does not count the time the thread waits preempted, and
-    the ratio cancels most of a runner's speed; how far it cancels on a hosted runner is unmeasured.
-    On the author's box ``json-deep``, the worst shape, read 16x to 25x, idle and beside CPU burners,
-    and a quadratic key search about 540x. The yardstick is the redactor's own ordinary path: a
-    speedup there raises every ratio, and a slowdown there lowers every one, which only the ceiling
-    then bounds. ``test_each_pass_grows_linearly_in_its_input`` is the growth arm."""
+    the ratios cancel most of a runner's speed; how far they cancel on a hosted runner is unmeasured.
+    ``test_each_pass_grows_linearly_in_its_input`` is the growth arm."""
     text = _hostile(shape, redaction._REDACT_WINDOW)
-    # An untimed first call of each arm, so a cold cache is not charged to the few hostile calls. It
-    # is held to the ceiling, so a ruinous window fails here rather than four times over.
+    # A first call of each arm outside the samples, so a cold cache is not charged to the few hostile
+    # calls. The hostile one is held to the ceiling, so a ruinous window fails here at once.
     _ordinary_windows()
+    _reference_work()
     start = time.thread_time()
     redact(text)
     first = time.thread_time() - start
-    assert first < _WINDOW_CEILING_CPU_SECONDS, f"first call {first:.4f} CPU s on {shape!r}"
+    assert first < _WINDOW_CEILING_CPU_SECONDS, f"first call {first:.4f} CPU s on {name}"
     # Collected now, and left running, so a collection is unlikely to land in one hostile call while
     # the collections the redactor itself causes are still charged to it.
     gc.collect()
-    per = interleaved_thread_cpu(
-        {"ordinary": _ordinary_windows, "hostile": lambda: redact(text)}, min_calls=3
+    # The MEDIAN of _WINDOW_READINGS readings is judged, so one burst of load cannot red the test and
+    # one quiet reading cannot green a regression: either needs a majority of the readings.
+    readings = [_window_reading(text) for _ in range(_WINDOW_READINGS)]
+    shown = "; ".join(f"hostile {h:.4f} ordinary {o:.4f} reference {r:.4f}" for h, o, r in readings)
+    to_reference = statistics.median(h / r for h, _, r in readings)
+    to_ordinary = statistics.median(h / o for h, o, _ in readings)
+    hostile = statistics.median(h for h, _, _ in readings)
+    assert to_reference < _REFERENCE_CEILINGS[name], (
+        f"{name}: {to_reference:.1f}x the reference, over {_REFERENCE_CEILINGS[name]} ({shown} CPU s)"
     )
-    hostile, ordinary = per["hostile"], per["ordinary"] / _ORDINARY_PER_CALL
-    ratio = hostile / ordinary
-    reading = f"hostile {hostile:.4f} CPU s, ordinary {ordinary:.4f} CPU s, on {shape!r}"
-    assert ratio < _WINDOW_RATIO_CEILING, f"{ratio:.1f}x an ordinary window: {reading}"
-    assert hostile < _WINDOW_CEILING_CPU_SECONDS, reading
+    assert to_ordinary < _WINDOW_RATIO_CEILING, (
+        f"{name}: {to_ordinary:.1f}x an ordinary window ({shown} CPU s)"
+    )
+    assert hostile < _WINDOW_CEILING_CPU_SECONDS, f"{name}: {shown} CPU s"
 
 
 def _alternation(pattern: re.Pattern[str]) -> set[str]:

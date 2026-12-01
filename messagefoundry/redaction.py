@@ -732,19 +732,20 @@ _USERINFO_SPAN = len(_USERINFO_OPENER) + _USERINFO_TAIL_MAX + 1
 
 #: How much of an over-long string :func:`clamp_untrusted` lets the scan see. Three orders of magnitude
 #: above :data:`_DEFAULT_LIMIT`, so no diagnostic anybody writes on purpose is ever cut, and small
-#: enough that the worst-shaped input costs the event loop single-digit milliseconds: measured on this
-#: module's own patterns, 64 KiB is 1.6 ms of segment-shaped text and about 3 ms of delimiter-free
-#: prose, against 0.29 s and 0.78 s for the same shapes at a 16 MiB MLLP frame cap.
+#: enough that, when this was written, the worst-shaped input cost the event loop single-digit
+#: milliseconds: measured on this module's own patterns, 64 KiB was 1.6 ms of segment-shaped text and
+#: about 3 ms of delimiter-free prose, against 0.29 s and 0.78 s for the same shapes at a 16 MiB MLLP
+#: frame cap.
 #:
 #: **Those figures predate the structured passes of BACKLOG #1711, which walk tokens in Python and
-#: cost more.** Measured when they landed: about 30 ms on a realistic 64 KiB FHIR Bundle and 50 to
-#: 65 ms on the worst shapes in ``tests/test_redaction_structured_shapes.py`` (which pins a linear-
-#: growth ratio, and per window a cost ratio and a CPU-time ceiling), against about 5 ms for the HL7
-#: passes alone. A line carrying no structured shape pays a few microseconds for their prefilters and
-#: nothing more.
+#: cost more.** Measured 2026-11-30 on one Windows box (BACKLOG #4899): a 64 KiB window of the worst
+#: shape in ``tests/test_redaction_structured_shapes.py``, ``json-deep``, costs 0.1 s to 0.2 s of CPU
+#: time, and a window of ordinary log text 5 ms to 10 ms. Hosted CI runners read ``json-deep`` at
+#: 0.51 s to 0.59 s of wall time. That file pins a linear-growth ratio, and per window three cost
+#: bounds. A line carrying no structured shape pays a few microseconds for their prefilters.
 #:
-#: **BACKLOG #2079 added a second stage (:func:`redact`), which roughly doubles these on text that
-#: carries one of its triggers** (:func:`_needs_widened_stage`: an ``mrn``, a ``0010``, a ``name`` or
+#: **BACKLOG #2079 added a second stage (:func:`redact`), included in the 2026-11-30 figures, which
+#: roughly doubled the cost of text that carries one of its triggers** (:func:`_needs_widened_stage`: an ``mrn``, a ``0010``, a ``name`` or
 #: ``address``, a DICOM keyword word). A review measured 1.45x to 1.87x before the trigger screen; text
 #: without a trigger pays the screen and nothing more.
 #:
