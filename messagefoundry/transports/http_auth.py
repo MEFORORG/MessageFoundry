@@ -574,7 +574,8 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
 
     The connectors call this at the top of construction, so a connection this refuses logs no
     insecure-hop crossing or warning first. A refusal later in construction, after the hop gates
-    have run, still can (#5529). :func:`digest_handler_from_settings` calls it again.
+    have run, still can (#5529). :func:`digest_handler_from_settings` runs the same screen again
+    and builds its handler from the values it passed.
     Refuses an unrecognised ``http_auth`` (:func:`http_digest_selected`), and with Digest selected,
     a static ``bearer_token``, ``basic_user``, ``basic_password`` or ``Authorization`` entry in
     ``headers``: beside Digest, a connection configures exactly one HTTP credential. Where such a
@@ -584,8 +585,10 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
     provider beside Digest and a missing or blank Digest user or a missing password.
 
     Also refuses (vault BACKLOG #7016) an ``http_auth_user`` or ``http_auth_password`` that is
-    not a string, a user holding anything but printable ASCII (a tab or any other control
-    included) or holding a ``"`` or ending in ``\\``, and a password holding anything but ASCII.
+    not a string, a TOML number or boolean included: quote the value in TOML, or read it with
+    ``env("...", cast=str)``. It refuses a user holding anything but printable ASCII (a tab or any
+    other control included) or holding a ``"`` or ending in ``\\``, and a password holding anything
+    but ASCII.
     urllib writes the user into ``username="..."`` unescaped and hashes the user and the password
     as ASCII. Among what that does: a ``"``, or a ``\\`` before the closing quote, changes the
     response's parameters; a CR or LF reaches the ``Authorization`` value; and a non-ASCII user or
@@ -596,8 +599,14 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
     challenge, and the user's length. Names settings, never a value.
     A signing header named ``Authorization`` is refused later, once the signer is built, by
     :func:`refuse_authorization_signer_beside_credential`."""
+    return _screened_digest_credentials(s) is not None
+
+
+def _screened_digest_credentials(s: Mapping[str, Any]) -> tuple[str, str] | None:
+    """:func:`refuse_http_digest_conflicts`'s screen, returning the Digest user and password it
+    passed, or ``None`` when Digest is not selected."""
     if not http_digest_selected(s):
-        return False
+        return None
     # Read strictly: a non-bool flag raises HttpAuthError naming the connection (#2232).
     _, (_, _, conn), _ = hop_declarations_from_settings(s, HttpAuthError)
     prefix = hop_name_prefix(conn)
@@ -624,7 +633,10 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
     # raised can carry a value.
     for name, value in (("http_auth_user", user), ("http_auth_password", password)):
         if not isinstance(value, str):
-            raise HttpAuthError(f"{prefix}{name} must be a string, not {type(value).__name__}")
+            raise HttpAuthError(
+                f"{prefix}{name} must be a string, not {type(value).__name__}; quote the value "
+                'in TOML, or use env("...", cast=str)'
+            )
     if not (user.isascii() and user.isprintable()) or '"' in user or user.endswith("\\"):
         raise HttpAuthError(
             f"{prefix}http_auth_user cannot be written into an HTTP Digest response as "
@@ -636,7 +648,7 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
             f"{prefix}http_auth_password holds a character that is not ASCII, which urllib's "
             "HTTP Digest answer cannot hash"
         )
-    return True
+    return user, password
 
 
 def authorization_credential(s: Mapping[str, Any], *, digest: bool) -> str | None:
@@ -707,7 +719,8 @@ def digest_handler_from_settings(
     a loopback host lifts it, never ``tls_hop_attested`` or ``cleartext_accepted`` (vault BACKLOG #3533
     item 4). A missing user/password is a loud :class:`HttpAuthError` (fail-closed, never a silent
     no-auth request)."""
-    if not refuse_http_digest_conflicts(s):
+    screened = _screened_digest_credentials(s)
+    if screened is None:
         return None
     # The declarations are read strictly: a non-bool flag raises HttpAuthError naming the connection
     # (vault BACKLOG #2232), and the mirrored connection name heads the refusal below.
@@ -729,9 +742,7 @@ def digest_handler_from_settings(
             f"{hop_name_prefix(accept_conn)}HTTP Digest over cleartext http would expose the digest "
             f"credential; refused ({CREDENTIAL_HOP_WAYS_ACROSS})"
         ) from exc
-    # Both are non-empty: refuse_http_digest_conflicts refused a missing one above.
-    user = str(s.get("http_auth_user") or "")
-    password = str(s.get("http_auth_password") or "")
+    user, password = screened
     pwmgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
     # A default-realm entry keyed on the endpoint URL: urllib matches by URL prefix, so the same
     # credential answers whatever realm the server names in its 401 challenge.

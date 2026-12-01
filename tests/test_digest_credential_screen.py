@@ -65,11 +65,28 @@ def test_a_password_urllib_cannot_hash_is_refused_by_name(password: str) -> None
     assert password not in message
 
 
-@pytest.mark.parametrize(("user", "password"), [(b"svc", "pw"), ("svc", 1234), (["svc"], "pw")])
-def test_a_value_that_is_not_a_string_is_refused_by_type(user: object, password: object) -> None:
+@pytest.mark.parametrize(
+    ("user", "password", "refused"),
+    [
+        (b"svc", "pw", "http_auth_user must be a string, not bytes"),
+        ("svc", 1234, "http_auth_password must be a string, not int"),
+        (["svc"], "pw", "http_auth_user must be a string, not list"),
+        # A TOML boolean or number is not coerced: 1234 is refused, not sent as "1234".
+        (True, "pw", "http_auth_user must be a string, not bool"),
+        (1234, "pw", "http_auth_user must be a string, not int"),
+    ],
+)
+def test_a_value_that_is_not_a_string_is_refused_by_setting_type_and_remedy(
+    user: object, password: object, refused: str
+) -> None:
     s = {"http_auth": "digest", "http_auth_user": user, "http_auth_password": password}
-    with pytest.raises(HttpAuthError, match="must be a string, not"):
+    with pytest.raises(HttpAuthError) as ei:
         refuse_http_digest_conflicts(s)
+    message = str(ei.value)
+    # The refusal names the setting and its type, and the remedy, never the value.
+    assert refused in message
+    assert 'quote the value in TOML, or use env("...", cast=str)' in message
+    assert "1234" not in message and "svc" not in message
 
 
 def test_a_blank_user_is_refused_as_missing() -> None:
