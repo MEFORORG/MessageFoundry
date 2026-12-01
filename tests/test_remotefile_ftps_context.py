@@ -177,6 +177,22 @@ def test_unset_tls_ciphers_still_narrows_to_the_approved_default() -> None:
 
 
 # --- the order: assert last, every loosening WARNING after every refusal -------------------------
+#: The opening of each loosening WARNING the FTPS context can log. Only these are counted, so an
+#: unrelated once-per-process WARNING (a kex-group pin or signature-algorithm note) neither reds
+#: the negative arm nor satisfies the control.
+_LOOSENING_MARKERS = (
+    "TLS hostname checking is OFF",
+    "TLS certificate verification is DISABLED",
+    "TLS certificate expiry validation is RELAXED",
+)
+
+
+def _loosenings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if any(marker in r.getMessage() for marker in _LOOSENING_MARKERS)
+    ]
 
 
 def test_the_cipher_assertion_runs_after_the_cert_chain_load_and_the_verify_flags(
@@ -230,11 +246,12 @@ def test_no_loosening_warning_is_logged_before_a_cipher_refusal(
         pytest.raises(ValueError, match="tls_ciphers rejected"),
     ):
         _ftps_ssl_context({**settings, "tls_ciphers": "AES256-SHA"}, name="OB_FTPS")
-    assert not caplog.records, [r.getMessage() for r in caplog.records]
+    assert _loosenings(caplog) == []
     # Control: the same settings with no cipher string do log the loosening.
+    caplog.clear()
     with caplog.at_level(logging.WARNING):
         _ftps_ssl_context(settings, name="OB_FTPS")
-    assert caplog.records
+    assert len(_loosenings(caplog)) == 1
 
 
 @pytest.mark.parametrize(
@@ -246,13 +263,25 @@ def test_no_loosening_warning_is_logged_before_a_cipher_refusal(
 )
 @pytest.mark.usefixtures("_verify_off_permitted")
 def test_no_loosening_warning_is_logged_before_a_cert_chain_refusal(
-    caplog: pytest.LogCaptureFixture, tmp_path: Path, loosening: dict[str, Any]
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, loosening: dict[str, Any]
 ) -> None:
-    settings = {
-        "host": "ftps.example.invalid",
-        "tls_cert_file": str(tmp_path / "missing-client.pem"),
-        **loosening,
-    }
-    with caplog.at_level(logging.WARNING), pytest.raises((ValueError, OSError)):
+    """The chain load is patched to refuse with a marker, so the refusal the test sees is that load
+    and no earlier step."""
+
+    class _ChainRefused(ValueError):
+        pass
+
+    def _refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise _ChainRefused("chain load refused")
+
+    settings = {"host": "ftps.example.invalid", "tls_cert_file": "client.pem", **loosening}
+    monkeypatch.setattr(remotefile, "load_connection_cert_chain", _refuse)
+    with caplog.at_level(logging.WARNING), pytest.raises(_ChainRefused):
         _ftps_ssl_context(settings, name="OB_FTPS")
-    assert not caplog.records, [r.getMessage() for r in caplog.records]
+    assert _loosenings(caplog) == []
+    # Control: with a chain load that succeeds, the same settings log the loosening.
+    monkeypatch.setattr(remotefile, "load_connection_cert_chain", lambda *_a, **_k: None)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        _ftps_ssl_context(settings, name="OB_FTPS")
+    assert len(_loosenings(caplog)) == 1

@@ -916,13 +916,17 @@ def _ftps_ssl_context(
     label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
     harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
     # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
-    # and DICOM builders do (BACKLOG #6102). Narrow first and assert last, on the context the hop
-    # will use, as tls_policy.apply_connection_tls_ciphers states: after the cert-chain load and the
-    # verify flags. Do NOT fold the two calls into one; that docstring says why.
+    # and DICOM builders do (BACKLOG #6102). Narrow first and assert last, on the post-set_ciphers
+    # context the hop will use, as tls_policy.apply_connection_tls_ciphers states. Here the pair also
+    # runs after the cert-chain load and the strict verify flags; only the expiry relaxation below,
+    # which ORs one verify flag and logs, comes after it. Do NOT fold the two calls into one; that
+    # docstring says why.
     apply_connection_tls_ciphers(ctx, settings, connector=label)
     harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
-    # Every loosening WARNING comes after every refusal above, so a build that is refused (for its
-    # suites, its certificate chain or anything else) has logged no loosening that never took effect.
+    # Every loosening WARNING this function logs comes after every refusal it raises, so a context
+    # it refuses (for its suites, its certificate chain or anything above) has logged no loosening.
+    # A connector can still refuse the hop after this returns, at least the revocation guard, so a
+    # logged loosening does not prove the connector was built.
     if verify:
         if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
             warn_hostname_check_off(

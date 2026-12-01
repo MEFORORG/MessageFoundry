@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""ADR 0188 — the per-connection ``tls_ciphers`` opt-in on the MLLP and DICOM seams.
+"""ADR 0188 — the per-connection ``tls_ciphers`` opt-in on the MLLP, DICOM and FTPS seams.
 
 Five seams carry it: the MLLP listener, the MLLP destination, the DICOM SCP listener, the DICOM
 SCU destination, and since BACKLOG #6102 the remote-file FTPS context, which only a hand-built spec
@@ -129,8 +129,8 @@ def _reference(seam: str) -> ssl.SSLContext:
     """The same context SHAPE, built by bare ``ssl`` with none of this module's code in the path.
 
     This is the control for the unset comparison. Comparing a seam against another seam would only
-    show the four agreeing with each other, which they would do just as readily if all four were
-    wrong together.
+    show the seams agreeing with each other, which they would do just as readily if all of them
+    were wrong together.
     """
     if seam.endswith("listener"):
         return ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -175,7 +175,7 @@ def set_ciphers_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return seen
 
 
-# --- AC-1 / AC-2: the opt-in applies, on all four seams -----------------------------------------
+# --- AC-1 / AC-2: the opt-in applies, on every seam in SEAMS -------------------------------------
 
 
 @pytest.mark.parametrize("seam", SEAMS)
