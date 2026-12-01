@@ -248,6 +248,12 @@ which *is* enforced, and the inherited default list is itself forward-secret —
 policy*. §4(a) (the `service_cert_auth` audit row) and §4(c) (the real mutual-TLS handshake
 against the built `CERT_REQUIRED` context) were re-confirmed and stand.
 
+> **Corrected 2026-12-01.** Two claims were removed from this amendment.
+> Removing a claim does not mean that its opposite is true.
+> Item 3 no longer says that `secp224r1` and `sect571r1` are refused.
+> The paragraph that begins "What this ADR relies on is unaffected" no longer says "not *weak*".
+> This correction changes no other wording in this amendment.
+
 **Fixed alongside this amendment:** `harden_kex_groups` now **returns the group list it actually pinned**
 (`None` today), so the inertness is observable rather than silent; a failed pin returns `None` too, where
 it previously fell through as if it had succeeded. The skipping test is replaced by one that *measures*
