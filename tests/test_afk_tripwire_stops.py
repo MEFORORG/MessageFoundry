@@ -933,11 +933,28 @@ def test_an_approval_covers_only_the_command_it_was_given_for(sb: Sandbox, tmp_p
 @pytest.mark.parametrize(
     "command",
     [
-        # The add names a Class C file that is as HEAD has it, so the commit records no change there.
+        # A Class C file as HEAD has it is still judged by its name: the same command may write it
+        # before the add runs, which the hook cannot see (review round c-2, finding 5). An over-stop.
         pytest.param(
             "echo more >> README.md && git add .github/workflows/ci.yml README.md && git commit -m y",
             id="unchanged-file",
         ),
+        pytest.param(
+            "echo changed > .github/workflows/ci.yml && git add .github/workflows/ci.yml && "
+            "git commit -m y",
+            id="written-then-added",
+        ),
+    ],
+)
+def test_a_class_c_file_added_as_head_has_it_is_still_judged(sb: Sandbox, command: str) -> None:
+    repo = _seed(sb)
+    _write(repo, "README.md", "readme, edited\n")
+    assert _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         # The commit names its own paths, so it records only README.md.
         pytest.param(
             "git add scripts/hooks/new.ps1 && git commit -m y -- README.md", id="pathspec-commit"
@@ -951,6 +968,99 @@ def test_a_staged_or_mentioned_name_that_changes_nothing_runs(sb: Sandbox, comma
     _write(repo, "scripts/hooks/new.ps1", "new\n")
     _write(repo, "README.md", "readme, edited\n")
     assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        # bash's `)` ends a word after a case pattern and after `f()`, so each `#` is a comment
+        # there; read as text, its quote would hide the commit (review round c-2, findings 1, 2).
+        pytest.param(
+            "case main in main)# don't stop\ngit commit -m x ;; esac", "Bash", id="case-pattern"
+        ),
+        pytest.param("case x in *)# don't\ngit commit -m x ;; esac", "Bash", id="case-star"),
+        pytest.param("f()# don't stop\n{ :; }\ngit commit -m x", "Bash", id="function-definition"),
+        # PowerShell strips a block comment, so a dry-run flag inside one is no dry run, and what
+        # follows its close runs (finding 3).
+        pytest.param("git commit -m x <# --dry-run #>", "PowerShell", id="dry-run-in-block"),
+        pytest.param("<# don't\n#> ; git commit -m x", "PowerShell", id="quote-in-block"),
+    ],
+)
+def test_a_comment_each_shell_honours_hides_no_commit(sb: Sandbox, command: str, tool: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, tool=tool, cwd=repo)), command
+
+
+def test_a_file_added_in_a_shell_c_body_counts_in_every_comment_reading(sb: Sandbox) -> None:
+    # Only the bash reading sees the commit; its own visit of the body must stage the file
+    # (review round c-2, finding 4).
+    repo = _seed(sb)
+    _write(repo, ".github/workflows/ci.yml", "changed\n")
+    command = 'bash -c "git add .github/workflows/ci.yml"\nx #> don\'t\ngit commit -m y'
+    assert _denied(_run(sb, command, cwd=repo))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a file system that folds case")
+def test_a_class_c_file_added_under_another_case_is_judged(sb: Sandbox) -> None:
+    repo = _seed(sb)
+    _write(repo, ".github/workflows/ci.yml", "changed\n")
+    out = _run(sb, "git add .GitHub/workflows/ci.yml && git commit -m x", cwd=repo)
+    assert _denied(out)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("GIT_INDEX_FILE=.git/index git commit --dry-run -m x", id="prefix-dry-run"),
+        pytest.param("git --git-dir=.git commit --porcelain", id="git-dir-porcelain"),
+    ],
+)
+def test_a_dry_run_in_a_moved_repository_runs(sb: Sandbox, command: str) -> None:
+    # A dry run records nothing (review round c-2, finding 8).
+    repo = _plain(sb)
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_a_commit_all_on_an_unborn_branch_keeps_what_the_index_read_found(sb: Sandbox) -> None:
+    # `git diff HEAD` fails with no HEAD; the index read before it found the Class C file
+    # (review round c-2, finding 9).
+    repo = sb.repo
+    _write(repo, ".github/workflows/x.yml", "new\n")
+    _git(repo, "add", ".github/workflows/x.yml")
+    assert _denied(_run(sb, "git commit -am x", cwd=repo))
+
+
+def test_a_repeat_with_the_marker_comment_keeps_the_approved_code(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # Review round c-2, finding 10: a trailing marker comment is not part of the act.
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    marked = f"git commit -m x # {OWNER_OK} {code}"
+    assert not _denied(_run(sb, marked, cwd=repo, transcript_path=str(t)))
+    assert not _denied(_run(sb, "git commit -m x  ", cwd=repo, transcript_path=str(t)))
+
+
+@pytest.mark.parametrize(
+    ("command", "moved"),
+    [
+        pytest.param(
+            "Set-Content -Path notes.txt -Value GIT_DIR; git commit -m x", False, id="value"
+        ),
+        pytest.param("Add-Content GIT_INDEX_FILE 'x'; git commit -m x", False, id="plain-file"),
+        pytest.param(
+            "New-Item -Path env: -Name GIT_DIR -Value .git; git commit -m x", True, id="new-item"
+        ),
+        pytest.param("Rename-Item env:SAVED GIT_DIR; git commit -m x", True, id="rename"),
+    ],
+)
+def test_only_the_item_a_powershell_command_writes_moves_the_repository(
+    sb: Sandbox, command: str, moved: bool
+) -> None:
+    # Review round c-2, finding 12.
+    repo = _plain(sb)
+    assert _denied(_run(sb, command, tool="PowerShell", cwd=repo)) is moved, command
 
 
 def test_a_copy_from_a_git_place_variable_moves_nothing(sb: Sandbox) -> None:

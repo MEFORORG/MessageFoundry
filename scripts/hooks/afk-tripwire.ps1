@@ -38,25 +38,28 @@
         A long option is resolved as git resolves it, at any length (`--m x` is `--message x`); one
         that is ambiguous, which git refuses, or that this hook's table lacks, has every tracked change
         judged instead, as the index and as the work tree, and so does an argument list holding a
-        PowerShell block comment's open or close.
-        WHERE A `#` MAY OR MAY NOT OPEN A COMMENT, THE TEXT IS READ BOTH WAYS and a stop either
-        reading finds is kept: text read as a comment can hide a command, and comment text read as
-        code can open a quote that hides the lines after it. The places are at least a `#` after a
-        `)` or `}` (bash reads `$(date)#tag`, `<(x)#y`, `{a,b}#x` and `}#x` as text, PowerShell reads
-        a comment) and a `#` then a `>` at a word start (a comment in both shells; the close of a
-        PowerShell block comment, after which PowerShell runs the rest of the line). The words after
-        such a close are also read as a command. PowerShell block comments are not modelled
-        otherwise, so their contents are read as code: a false stop, never a hidden act. A quoted
-        word shaped like an assignment at a command's head is read both as the program and as an
-        assignment skipped. A PowerShell assignment's value is read as the command it is
-        (`$env:X = git commit`).
+        PowerShell block comment's open or close, where a dry-run flag is then not believed either.
+        WHERE A `#` MAY OR MAY NOT OPEN A COMMENT, THE TEXT IS READ EACH WAY THE SHELL MAY READ IT,
+        and a stop any reading finds is kept: text read as a comment can hide a command, and comment
+        text read as code can open a quote that hides the lines after it. One reading reads the most
+        text; one reads comments as bash does (a `)` ends a word unless it closes a `$(`, `<(`, `>(`,
+        `=(` or an extglob's `(`, so a `#` after a case pattern's `)` or after `f()` is a comment, and
+        `$(date)#tag`, `<(x)#y`, `{a,b}#x` and `}#x` hold none); one reads them as PowerShell does (a
+        `#` right after any `)` or `}` is a comment, and a block comment is white space). The places
+        that differ are at least a `#` right after a `)` or `}`, and a block comment's open or close.
+        The words after a block comment's close are also read as a command. A quoted word shaped
+        like an assignment at a command's head is read both as the program and as an assignment
+        skipped. A PowerShell assignment's value is read as the command it is (`$env:X = git
+        commit`).
         THE ADD BEFORE THE COMMIT, IN PART: a file an earlier `git add`, `git rm` or `git mv` in the
         same command names literally (a path, not an option, a glob, a variable, pathspec magic or a
-        directory) is judged by its name, when the commit would record it: in the commit's
-        repository, within the commit's own paths where it names any, and, against HEAD, removed,
-        not yet there, or listed by `git status` as changed, untracked or ignored. A removed root
-        CLAUDE.md in the engine is judged as all of its sections, and an added one by the sections
-        its work-tree diff changes. Each such file's content goes into the commit's approval code.
+        directory) is judged by its name, in any case on Windows, where the commit may record it: in
+        the commit's repository, and within the commit's own paths where it names any. A file as
+        HEAD has it is judged too, because the same command may write it before the add runs, which
+        the hook cannot see (an over-stop where it does not). A removed root CLAUDE.md in the engine
+        is judged as all of its sections, and an added one by the sections its work-tree diff
+        changes when the hook runs, so a write to it earlier in the same command is not seen. Each
+        such file's content goes into the commit's approval code.
         A COMMIT IN A MOVED REPOSITORY IS STOPPED, whatever it touches: one after GIT_DIR,
         GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR is GIVEN A VALUE (in front of the command,
         quoted or not, exported or declared with a value, a bare assignment, `read`, `printf -v`,
@@ -65,7 +68,8 @@
         included, an over-stop), or that uses `--git-dir`, `--work-tree` or `--bare`. This hook
         cannot read that repository or index. A mention that sets no value (`export GIT_DIR`,
         `declare -p`, `unset`, a read of its value, `$env:X = $null`) leaves the commit judged as any
-        other. A merge after such a move is still judged against the directory's own origin.
+        other. A dry run in a moved repository is not stopped. A merge after such a move is still
+        judged against the directory's own origin.
         The plan also puts "the tightening and follow-on edits that Class B names" outside Class C;
         a path cannot say whether an edit tightens, so those commits are stopped too.
       * THE SAME PERMISSION DENIAL TWICE: a Bash or PowerShell call whose exact command text was
@@ -98,8 +102,9 @@
     approval code, which the deny reason names. The code is a hash of the act: for a commit, the
     repository, HEAD, the full diff of its Class C paths, the content of each Class C file an earlier
     add in the command named, every word of the commit's own command in order (its global options,
-    every flag and the message, and an assignment in front of it), and the whole command text; for
-    a commit in a moved repository, the whole command text; for a merge, the repository, the
+    every flag and the message, and an assignment in front of it), and the whole command text, less
+    a marker comment that ends it and trailing white space; for a commit in a moved repository, that
+    command text; for a merge, the repository, the
     merge's own words and when main went red. So `--no-verify`, `-n`, `--amend`, another message on
     the same content, or another command around the commit (one that writes a file before it is
     added) is another act with another code. The file content is read when the hook runs, before
@@ -271,13 +276,16 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [st
       for a close read the command after it as quoted text.
 
       $Comments is where a `#` opens a comment, where shells disagree. 'text' reads the most text:
-      a `#` after a `}`, after a `)` closing a `(` inside a word, after a close with no open, or as
-      the first character of a block comment's close (a `#` then a `>`) opens none. 'bash' differs
-      from it only there: a `#` then a `>` at a word start is a comment, as bash reads it. 'pwsh' also
-      reads a `#` right after any `)` or `}` as a comment, as PowerShell does; it does not model a
-      PowerShell block comment, which would hide text. Neither of the two readings is safe alone:
-      text read as code can open a quote that hides the next lines, and text read as a comment can
-      hide a command. Find-Tripwires runs the readings it needs and keeps every stop each finds.
+      a `#` after a `}`, after a `)` closing a `(` that did not open at a word start, after a close
+      with no open, or as the first character of a block comment's close (a `#` then a `>`) opens
+      none. 'bash' reads as bash does: a `)` ends a word unless it closes a `$(`, `<(`, `>(`, `=(` or
+      an extglob's `(`, so a `#` after a case pattern's `)` or after `f()` is a comment, as is a `#`
+      then a `>` at a word start; a `}` ends no word. 'pwsh' reads as PowerShell does: a `#` right
+      after any `)` or `}` is a comment, and a block comment (a `<#` at a word start, through the next
+      `#` then `>`) is white space. No one reading is safe alone: text read as code can open a quote
+      that hides the next lines, and text read as a comment can hide a command. Find-Tripwires runs
+      the readings it needs and keeps every stop each finds, so the 'text' reading still reads a
+      block comment's contents.
     #>
     $segs = [System.Collections.Generic.List[object]]::new()
     $toks = [System.Collections.Generic.List[object]]::new()
@@ -302,10 +310,11 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [st
     # a word start (a subshell). Inside a word it is text: `${#x}`, `$(date)#tag`, `<(x)#y`,
     # `{a,b}#x`, `}#x` and `a#b` hold no comment in bash (BACKLOG #4408). A `}` never ends a word
     # here, because bash's `}` is not a metacharacter, and a close with no open is read the same way.
-    # $Comments (above) changes this where shells disagree. $opens says, per open bracket, whether its
-    # close ends a word.
+    # $Comments (above) changes this where shells disagree. $opens says, per open bracket, what it
+    # followed: 0 a `{`; 1 a `(` at a word start; 2 a `(` after a word (`f(`); 3 a `(` that continues
+    # a word in bash (`$(`, `<(`, `>(`, `=(`, an extglob's `?(`, `*(`, `+(`, `@(`, `!(`).
     $commentMayOpen = $true
-    $opens = [System.Collections.Generic.Stack[bool]]::new()
+    $opens = [System.Collections.Generic.Stack[int]]::new()
     $i = 0
     $n = $Text.Length
     while ($i -lt $n) {
@@ -361,16 +370,29 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [st
             $i = if ($eol -lt 0) { $n } else { $eol }
             continue
         }
+        # PowerShell's block comment, in the 'pwsh' reading only: white space through its close.
+        if ($Comments -eq 'pwsh' -and $ch -eq '<' -and -not $inTok -and $i + 1 -lt $n -and $Text[$i + 1] -eq '#') {
+            $close = $Text.IndexOf('#>', $i + 2)
+            $i = if ($close -lt 0) { $n } else { $close + 2 }
+            $commentMayOpen = $true
+            continue
+        }
         if ($ch -eq ' ' -or $ch -eq "`t" -or $ch -eq "`r") { . $endToken; $commentMayOpen = $true; $i++; continue }
         if ($ch -eq ')' -or $ch -eq '}') {
-            # A close with no open ends no word, so the text after it is read.
-            $wordEnds = $opens.Count -gt 0 -and $opens.Pop() -and $ch -eq ')'
-            $commentMayOpen = $wordEnds -or $Comments -eq 'pwsh'
+            $open = if ($opens.Count) { $opens.Pop() } else { -1 }
+            $commentMayOpen = switch ($Comments) {
+                'pwsh' { $true }
+                # A close with no open is a metacharacter to bash, and ends a word.
+                'bash' { $ch -eq ')' -and $open -ne 3 }
+                default { $ch -eq ')' -and $open -eq 1 }
+            }
             . $endToken; $i++; continue
         }
-        if (($ch -eq '(' -or $ch -eq '{') -and $i -gt 0 -and $Text[$i - 1] -eq '$') { $opens.Push($false); . $endToken; $i++; continue }
-        # A `(` inside a word (`<(`, `>(`, `@(`) is part of that word, and so is its close.
-        if ($ch -eq '(' -or $ch -eq '{') { $opens.Push($ch -eq '(' -and -not $inTok) }
+        if (($ch -eq '(' -or $ch -eq '{') -and $i -gt 0 -and $Text[$i - 1] -eq '$') { $opens.Push(3); . $endToken; $i++; continue }
+        if ($ch -eq '{') { $opens.Push(0) }
+        elseif ($ch -eq '(') {
+            $opens.Push($(if (-not $inTok) { 1 } elseif ($i -gt 0 -and '<>=?*+@!'.Contains($Text[$i - 1])) { 3 } else { 2 }))
+        }
         if ($separators.Contains($ch)) { . $endSegment; $commentMayOpen = $true; $i++; continue }
         $null = $cur.Append($ch); $inTok = $true
         $i++
@@ -549,10 +571,11 @@ function Get-TripwireDialects([string]$Text, [string]$Shell) {
 
 function Get-TripwireCommentModes([string]$Text, [string]$Shell) {
     # The comment readings to run (Split-TripwireSegments' $Comments): 'text' always, and, where the
-    # text holds a `#` a shell could read either way (one after a `)` or `}`, or a `#` then a `>`),
-    # also the shell's own: 'bash' for bash, 'pwsh' for PowerShell, both for an unknown shell.
+    # text holds a `#` a shell could read otherwise (one right after a `)` or `}`, a line
+    # continuation between them included, or a block comment's open or close), also the shell's
+    # own: 'bash' for bash, 'pwsh' for PowerShell, both for an unknown shell.
     $modes = @('text')
-    if ($Text.Contains('#') -and ($Text.Contains('#>') -or $Text -match '[)}]')) {
+    if ($Text -match '#>|<#|[)}](?:[\\`]\r?\n)*#') {
         if ($Shell -in @('bash', '')) { $modes += 'bash' }
         if ($Shell -in @('pwsh', '')) { $modes += 'pwsh' }
     }
@@ -645,9 +668,9 @@ function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '
                         if ($isCmd) {
                             $body = (@($argv | Select-Object -Skip ($a + 1) | ForEach-Object { $_.T }) -join ' ')
                             $inner = if ($prog -in @('pwsh', 'powershell')) { 'pwsh' } elseif ($prog -eq 'cmd') { 'cmd' } else { 'bash' }
-                            # Two readings often give one body; read it once, but a stop reading's
-                            # visit always runs, because only that visit collects what the stops judge.
-                            $seen = "$inner|$segDir|$([bool]$collect)|$([bool]$segMoved)|$(@(if ($collect) { $collect.Staged.Count }))|$body"
+                            # Two readings often give one body; read it once, but each stop reading's
+                            # visit runs, because each collects its own staged files for its commits.
+                            $seen = "$inner|$segDir|$(if ($collect) { "$dialect|$comments" })|$([bool]$segMoved)|$body"
                             if ($scannedBodies.Add($seen)) { Find-Tripwires $body ($Depth + 1) $Hits $inner $segDir $collect ([bool]$segMoved) }
                             break
                         }
@@ -753,18 +776,33 @@ function Get-GitPlaceAssignment($Seg) {
     if ($prog -eq 'printf') {
         for ($p = 0; $p -lt $words.Count - 1; $p++) { if ($words[$p] -ceq '-v' -and $words[$p + 1] -match "^$v$") { return 'on' } }
     }
-    if ($prog -in $script:EnvSetCommands -and @($words | Where-Object { $_ -match $name }).Count) { return 'on' }
-    if ($prog -in $script:EnvCopyCommands) {
-        # The destination: -Destination or -NewName, or the second positional word.
-        $positional = [System.Collections.Generic.List[string]]::new()
-        for ($p = 0; $p -lt $words.Count; $p++) {
-            $w = $words[$p]
-            if ($w -match '^-(dest|new)' -and $p + 1 -lt $words.Count) { if ($words[$p + 1] -match $name) { return 'on' }; $p++; continue }
-            if ($w -match '^-(path|literalpath|filter|include|exclude|credential)' -and $p + 1 -lt $words.Count) { $p++; continue }
-            if (-not $w.StartsWith('-')) { $positional.Add($w) }
+    if ($prog -notin $script:EnvSetCommands -and $prog -notin $script:EnvCopyCommands) { return $null }
+    # A PowerShell command writing an item: only the item written counts, never a value or another
+    # file. Read: its -Path, -Name, -Destination and -NewName values and its positional words.
+    $env = "^env:[\\/]*$v$"
+    $given = @{}
+    $positional = [System.Collections.Generic.List[string]]::new()
+    for ($p = 0; $p -lt $words.Count; $p++) {
+        $w = $words[$p]
+        if ($w -match '^-(path|literalpath|pspath|lp|name|n|dest|destination|newname|value|filter|include|exclude|credential|itemtype|type|encoding)$') {
+            if ($p + 1 -lt $words.Count) { $given[$Matches[1].ToLowerInvariant()] = $words[$p + 1]; $p++ }
+            continue
         }
-        if ($positional.Count -ge 2 -and $positional[1] -match $name) { return 'on' }
+        if (-not $w.StartsWith('-')) { $positional.Add($w) }
     }
+    $path = @($given['path'], $given['literalpath'], $given['pspath'], $given['lp']) + @($positional | Select-Object -First 1) | Where-Object { $_ }
+    if ($prog -in $script:EnvSetCommands) {
+        if (@($path | Where-Object { $_ -match $env }).Count) { return 'on' }
+        # `New-Item -Path env: -Name GIT_DIR`.
+        $named = @($given['name'], $given['n']) | Where-Object { $_ }
+        if (@($path | Where-Object { $_ -match '^env:[\\/]*$' }).Count -and @($named | Where-Object { $_ -match "^$v$" }).Count) { return 'on' }
+        return $null
+    }
+    # A copy or move writes its destination; a rename names a new item in the source's drive.
+    $dest = @($given['dest'], $given['destination']) + @($positional | Select-Object -Skip 1 -First 1) | Where-Object { $_ }
+    if (@($dest | Where-Object { $_ -match $env }).Count) { return 'on' }
+    if ($prog -in @('rename-item', 'rni') -and @($path | Where-Object { $_ -match '^env:' }).Count -and
+        @(@($given['newname']) + $dest | Where-Object { $_ -match "^$v$" }).Count) { return 'on' }
     return $null
 }
 
@@ -877,17 +915,14 @@ function Resolve-TripwireDir([string]$Base, [string]$Path) {
     # not exist.
     if (-not $Path) { return $Base }
     if ($Path -match '[$%`*?]') { return $null }
-    $p = ConvertFrom-ShellPath $Path
-    if (-not [System.IO.Path]::IsPathRooted($p)) {
-        if (-not $Base) { return $null }
-        $p = [System.IO.Path]::Combine($Base, $p)
-    }
+    $p = Resolve-TripwirePath $Base $Path
+    if (-not $p) { return $null }
     if (-not [System.IO.Directory]::Exists($p)) {
         # A POSIX path .NET cannot resolve (Git Bash's /tmp) may exist for the shell, so it is unknown.
-        if ($p.StartsWith('/') -and [System.IO.Path]::DirectorySeparatorChar -eq '\') { return $null }
+        if ((ConvertFrom-ShellPath $Path).StartsWith('/') -and [System.IO.Path]::DirectorySeparatorChar -eq '\') { return $null }
         return $script:CdMissing
     }
-    return [System.IO.Path]::GetFullPath($p)
+    return $p
 }
 
 function Get-CdTarget($Argv, [string]$Dir) {
@@ -979,12 +1014,13 @@ function Get-CommitMode($CommitArgs) {
     # commit a dry run whatever the dry-run flag says.
     $dryRun = $false
     $format = $false
+    $block = $false
     $ended = $false
     for ($p = 0; $p -lt $CommitArgs.Count; $p++) {
         $t = $CommitArgs[$p].T
-        # A PowerShell block comment in the arguments: the words this hook would read as pathspecs
-        # may be inside it, so every tracked change is judged, the widest reading.
-        if (-not $CommitArgs[$p].Q -and ($t.StartsWith('<#') -or $t.EndsWith('#>'))) { $mode.All = $true; continue }
+        # A PowerShell block comment in the arguments: the words this hook would read as pathspecs,
+        # or as a dry run, may be inside it, so every tracked change is judged, the widest reading.
+        if (-not $CommitArgs[$p].Q -and ($t.StartsWith('<#') -or $t.EndsWith('#>'))) { $mode.All = $true; $block = $true; continue }
         if (-not $ended -and $t -match $script:RedirectPattern) {
             if (-not $Matches[3]) { $p++ }
             continue
@@ -1026,7 +1062,7 @@ function Get-CommitMode($CommitArgs) {
             elseif ('uS'.Contains($ch)) { break }
         }
     }
-    $mode.Dry = $dryRun -or $format
+    $mode.Dry = -not $block -and ($dryRun -or $format)
     return $mode
 }
 
@@ -1046,14 +1082,18 @@ function Get-DirRepoSlug([string]$Dir) {
     return Get-RepoSlug ([string]$r.Out).Trim()
 }
 
-function Test-ClassCPath([string]$Path, [string]$Slug) {
-    # Plan section 3's Class C row, as far as a path says it. Case-sensitive, as git paths are.
-    if ($Path -cmatch '^(scripts/hooks/|\.github/workflows/)' -or
-        $Path -cmatch '^(\.claude/settings[^/]*\.json|\.pre-commit-config\.yaml)$' -or
-        $Path -cmatch '(^|/)skills/(driver|empower|seat|manager|lander|builder|watchdog|special)/') { return $true }
+function Test-ClassCPath([string]$Path, [string]$Slug, [switch]$FoldCase) {
+    # Plan section 3's Class C row, as far as a path says it. Case-sensitive, as git paths are,
+    # unless $FoldCase: a name a command typed on a file system that folds case names the file in
+    # any case.
+    $opt = if ($FoldCase) { [System.Text.RegularExpressions.RegexOptions]::IgnoreCase } else { [System.Text.RegularExpressions.RegexOptions]::None }
+    $is = { param([string]$Pattern) [regex]::IsMatch($Path, $Pattern, $opt) }
+    if ((& $is '^(scripts/hooks/|\.github/workflows/)') -or
+        (& $is '^(\.claude/settings[^/]*\.json|\.pre-commit-config\.yaml)$') -or
+        (& $is '(^|/)skills/(driver|empower|seat|manager|lander|builder|watchdog|special)/')) { return $true }
     if ($Slug -eq 'mefororg/messagefoundry' -and
-        $Path -cmatch '^docs/(Secure_AI_Development_Standards|Secure_Development_Standards)\.md$') { return $true }
-    if ($Slug -eq 'mefororg/korus' -and $Path -cmatch '^roles/') { return $true }
+        (& $is '^docs/(Secure_AI_Development_Standards|Secure_Development_Standards)\.md$')) { return $true }
+    if ($Slug -eq 'mefororg/korus' -and (& $is '^roles/')) { return $true }
     return $false
 }
 
@@ -1102,10 +1142,12 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
     $repo = @{ Slug = $null; Read = $false }
     # Whether a repository path is Class C, adding what it finds to $items; a CLAUDE.md's sections
     # are read from its diff against $Rev. $null when git cannot say.
+    # $Fold: the name was typed by a command, on a file system that folds case.
     $judge = {
-        param([string]$Name, $Rev)
-        if (-not $repo.Read -and $Name -cmatch '^(CLAUDE\.md|docs/Secure_|roles/)') { $repo.Slug = Get-DirRepoSlug $Dir; $repo.Read = $true }
-        if ($Name -ceq 'CLAUDE.md' -and $repo.Slug -eq 'mefororg/messagefoundry') {
+        param([string]$Name, $Rev, [bool]$Fold = $false)
+        $opt = if ($Fold) { [System.Text.RegularExpressions.RegexOptions]::IgnoreCase } else { [System.Text.RegularExpressions.RegexOptions]::None }
+        if (-not $repo.Read -and [regex]::IsMatch($Name, '^(CLAUDE\.md|docs/Secure_|roles/)', $opt)) { $repo.Slug = Get-DirRepoSlug $Dir; $repo.Read = $true }
+        if ([regex]::IsMatch($Name, '^CLAUDE\.md$', $opt) -and $repo.Slug -eq 'mefororg/messagefoundry') {
             $sections = Get-ClaudeMdSections $Dir $Rev
             if ($null -eq $sections) { return $null }
             $hit = $false
@@ -1114,7 +1156,7 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
             }
             return $hit
         }
-        if (Test-ClassCPath $Name ([string]$repo.Slug)) { $null = $items.Add($Name); return $true }
+        if (Test-ClassCPath $Name ([string]$repo.Slug) -FoldCase:$Fold) { $null = $items.Add($Name); return $true }
         return $false
     }
     foreach ($spec in $specs) {
@@ -1122,25 +1164,31 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
         $mine = [System.Collections.Generic.List[string]]::new()
         # --no-relative: the names are the repository's, whatever diff.relative says.
         $names = Invoke-TripwireGit $Dir (@('diff') + $rev + @('--name-only', '-z', '--no-renames', '--no-relative') + $(if ($paths.Count) { @('--') + $paths } else { @() }))
-        if (-not $names -or $names.Code -ne 0) { return $null }
-        foreach ($path in @(([string]$names.Out).Split([char]0) | Where-Object { $_ })) {
-            $hit = & $judge $path $rev
-            if ($null -eq $hit) { return $null }
-            if ($hit) { $mine.Add($path) }
+        $failed = -not $names -or $names.Code -ne 0
+        if (-not $failed) {
+            foreach ($path in @(([string]$names.Out).Split([char]0) | Where-Object { $_ })) {
+                $hit = & $judge $path $rev
+                if ($null -eq $hit) { $failed = $true; break }
+                if ($hit) { $mine.Add($path) }
+            }
         }
         if ($mine.Count) { $touched.Add([pscustomobject]@{ Rev = $rev; Paths = @($mine | Select-Object -Unique) }) }
+        # A read that fails after an earlier one found Class C items keeps them: the commit is
+        # stopped on what was read, and the fingerprint, which reads again, gives no code.
+        if ($failed) { if ($items.Count) { break }; return $null }
     }
-    $staged = @(Get-StagedChanges $Dir $Mode $Base @($Staged | Where-Object { $_ }))
+    $fold = [System.IO.Path]::DirectorySeparatorChar -eq '\'
+    $staged = @(Get-StagedChanges $Dir $Mode @($Staged | Where-Object { $_ }))
     if ($staged.Count) {
         $mine = [System.Collections.Generic.List[string]]::new()
         foreach ($s in $staged) {
             # A removed CLAUDE.md takes every section with it, and an added one is judged by its
             # sections as the work tree holds them; one whose sections cannot be read is judged by
             # its name. Every other file is judged by its name.
-            $hit = if ($s.Rel -ceq 'CLAUDE.md' -and $s.Gone) {
+            $hit = if ($s.Gone -and [regex]::IsMatch($s.Rel, '^CLAUDE\.md$', $(if ($fold) { 'IgnoreCase' } else { 'None' }))) {
                 if (-not $repo.Read) { $repo.Slug = Get-DirRepoSlug $Dir; $repo.Read = $true }
                 if ($repo.Slug -eq 'mefororg/messagefoundry') { $null = $items.Add('CLAUDE.md (removed whole)'); $true } else { $false }
-            } else { & $judge $s.Rel @($Base) }
+            } else { & $judge $s.Rel @($Base) $fold }
             if ($null -eq $hit) { $null = $items.Add("$($s.Rel) (sections not read)"); $hit = $true }
             if ($hit) { $mine.Add($s.Rel); $files.Add($s.Full) }
         }
@@ -1149,13 +1197,12 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
     return [pscustomobject]@{ Items = $items; Touched = $touched; Files = $files }
 }
 
-function Get-StagedChanges([string]$Dir, $Mode, [string]$Base, $Staged) {
-    # Of the files an earlier add, rm or mv named, those the commit in $Dir would record as a
-    # change: in its repository, named by the commit's own paths where it names any (git commits
-    # only those), and, against HEAD, removed, not yet existing, or listed by `git status` as
-    # changed, untracked or ignored. Each is @{ Full; Rel; Gone }. A git call that fails keeps every
-    # file it would have filtered, the wider reading; none is returned when the repository root
-    # cannot be read.
+function Get-StagedChanges([string]$Dir, $Mode, $Staged) {
+    # Of the files an earlier add, rm or mv named, those the commit in $Dir may record: in its
+    # repository, and named by the commit's own paths where it names any (git commits only those).
+    # Each is @{ Full; Rel; Gone }. A file as HEAD has it is kept too, because the same command may
+    # write it before the add runs, which the hook cannot see. None is returned when the repository
+    # root cannot be read.
     if (-not @($Staged).Count) { return @() }
     $top = Invoke-TripwireGit $Dir @('rev-parse', '--show-toplevel')
     if (-not $top -or $top.Code -ne 0) {
@@ -1176,16 +1223,7 @@ function Get-StagedChanges([string]$Dir, $Mode, [string]$Base, $Staged) {
         if ($limits -and -not @($limits | Where-Object { $_ -eq '*' -or ($_ -and ($s.Full.Equals($_, $cmp) -or $s.Full.StartsWith($_.TrimEnd('\', '/') + $sep, $cmp))) }).Count) { continue }
         $kept.Add([pscustomobject]@{ Full = $s.Full; Rel = $s.Full.Substring($root.Length).Replace('\', '/'); Gone = [bool]$s.Gone })
     }
-    if ($Base -ne 'HEAD') { return $kept.ToArray() }
-    # A file the add leaves as HEAD has it is no change: `git status` lists the rest.
-    $ask = @($kept | Where-Object { -not $_.Gone -and [System.IO.File]::Exists($_.Full) })
-    if (-not $ask.Count) { return $kept.ToArray() }
-    $st = Invoke-TripwireGit $Dir (@('status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignored=matching', '--') +
-        @($ask | ForEach-Object { ":(top,literal)$($_.Rel)" }))
-    if (-not $st -or $st.Code -ne 0) { return $kept.ToArray() }
-    $listed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($e in @(([string]$st.Out).Split([char]0) | Where-Object { $_.Length -gt 3 })) { $null = $listed.Add($e.Substring(3)) }
-    return @($kept | Where-Object { $_.Gone -or -not [System.IO.File]::Exists($_.Full) -or $listed.Contains($_.Rel) })
+    return $kept.ToArray()
 }
 
 function Get-ClassCFingerprint([string]$Dir, [string]$GitDir, $Touched, $Files) {
@@ -1511,6 +1549,13 @@ function Get-StopDialect([string]$Text, [string]$Shell) {
     return 'literal'
 }
 
+function Remove-TrailingOwnerMarker([string]$Command) {
+    # The command less a marker comment that ends it, and less trailing white space. Only the very
+    # end is cut, never text inside quotes or before another line, so two commands that differ
+    # anywhere else keep their own codes.
+    return ([regex]::Replace($Command, "[ \t]+#[ \t]*$($script:OwnerMarker)(?![\w-])[^\r\n'`"]*\s*\z", '')).TrimEnd()
+}
+
 function Remove-OwnerMarker([string]$Command) {
     # The command as it was before the marker was added, to match against its earlier denials.
     return ([regex]::Replace($Command, "(?m)[ \t]*#[ \t]*$($script:OwnerMarker)(?![\w-]).*$", '')).TrimEnd()
@@ -1579,7 +1624,12 @@ try {
 
         # A diff touching Class C paths, judged once per commit the readings found.
         $judged = [System.Collections.Generic.HashSet[string]]::new()
+        # The command as the act's code reads it: less a trailing marker comment and trailing white
+        # space, so a session that repeats the approved command with the marker still matches it.
+        $actText = Remove-TrailingOwnerMarker $command
         foreach ($c in $found.Commits) {
+            # A dry run records nothing, in a moved repository too.
+            if ($c.Moved -and (Get-CommitMode $c.Args).Dry) { continue }
             if ($c.Moved) {
                 # The repository, work tree or index the commit uses is one this hook cannot read,
                 # so it cannot tell whether the diff touches a Class C path. The code is the
@@ -1587,7 +1637,7 @@ try {
                 & $addStop ('a commit whose repository, work tree or index the command moves (GIT_DIR, GIT_WORK_TREE, ' +
                     'GIT_INDEX_FILE or GIT_COMMON_DIR given a value, or --git-dir, --work-tree or --bare), where this ' +
                     'hook cannot read whether its diff touches a Class C path, so the commit did not run') `
-                    'git commit in a moved repository, work tree or index' "moved|$command"
+                    'git commit in a moved repository, work tree or index' "moved|$actText"
                 continue
             }
             $key = "$($c.Dir)|$($c.Words)|$(@($c.Staged | ForEach-Object { "$($_.Full)>$($_.Gone)" }) -join [char]1)"
@@ -1602,7 +1652,7 @@ try {
                 # own words and the whole command text are in the act, so another flag (--no-verify,
                 # --amend, another message, a global option), or another command around the commit
                 # (one that writes a file before it is added), is another act.
-                $act = if ($change.Fingerprint) { "commit|$list|$($change.Fingerprint)|$($c.Words)|$command" } else { '' }
+                $act = if ($change.Fingerprint) { "commit|$list|$($change.Fingerprint)|$($c.Words)|$actText" } else { '' }
                 & $addStop ("a commit whose diff touches Class C paths: $list. A diff touching a Class C path is a Class C " +
                     'tripwire, so the commit did not run') "git commit touching Class C paths: $list" $act
             }
