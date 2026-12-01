@@ -133,14 +133,23 @@ def test_settings_bad_mode_rejected() -> None:
 
 
 def test_settings_bad_interval_rejected() -> None:
-    with pytest.raises(ValueError, match="must be a finite number > 0"):
+    with pytest.raises(ValueError, match="must be > 0"):
         UpdateCheckSettings(check_interval_seconds=0)
 
 
-@pytest.mark.parametrize("interval", [float("nan"), float("inf"), float("-inf")])
-def test_settings_non_finite_interval_rejected(interval: float) -> None:
-    # BACKLOG #6836: NaN passed the old `v <= 0` test; [cert_monitor]'s validator refuses it too.
-    with pytest.raises(ValueError, match="must be a finite number > 0"):
+@pytest.mark.parametrize(
+    ("interval", "refusal"),
+    [
+        # NaN and +inf pass the field's own `v <= 0` test; _Section's model-wide non-finite refusal
+        # (BACKLOG #5769) is what refuses them. -inf is refused by the field's own test first.
+        (float("nan"), "check_interval_seconds must be a finite number"),
+        (float("inf"), "check_interval_seconds must be a finite number"),
+        (float("-inf"), "check_interval_seconds must be > 0"),
+    ],
+)
+def test_settings_non_finite_interval_rejected(interval: float, refusal: str) -> None:
+    # BACKLOG #6836: a NaN or infinite interval would break the loop's sleep.
+    with pytest.raises(ValueError, match=refusal):
         UpdateCheckSettings(check_interval_seconds=interval)
 
 
@@ -385,14 +394,15 @@ async def test_an_abandoned_read_that_fails_is_logged_through_the_redactor(
     assert "never retrieved" not in caplog.text
 
 
-async def test_a_cancelled_stop_passes_the_cancel_on(
+async def test_a_cancel_while_stop_awaits_the_loop_is_absorbed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A cancel of stop() itself, while it awaits the loop's task, reaches its caller rather than
-    being absorbed with the loop's own cancel."""
+    """A cancel of stop() itself, while it awaits the loop's task, is absorbed as it was before the
+    read moved off the loop, so Engine.stop, which awaits this stop outside its guarded teardown,
+    still goes on to close the store."""
     from messagefoundry.pipeline import update_check
 
-    monkeypatch.setattr(update_check, "_STOP_WAIT_SECONDS", 2.0)
+    monkeypatch.setattr(update_check, "_STOP_WAIT_SECONDS", 0.05)
     read = _HungRead()
     runner = UpdateCheckRunner(
         UpdateCheckSettings(check_interval_seconds=3600.0),
@@ -405,8 +415,48 @@ async def test_a_cancelled_stop_passes_the_cancel_on(
         stopping = asyncio.create_task(runner.stop())
         await asyncio.sleep(0)  # stop() is now awaiting the loop's task
         stopping.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(stopping, timeout=5)
+        await asyncio.wait_for(stopping, timeout=5)
+        assert not stopping.cancelled()
+    finally:
+        read.release.set()
+        await runner.stop()
+
+
+async def test_a_cancel_during_stops_read_wait_is_absorbed_and_the_pool_shut_down(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cancel of stop() while it waits for a running read does not leave stop(), so Engine.stop's
+    teardown still runs, and the runner's pool is still shut down. The log gives the time stop()
+    actually waited, not the full bound the cancel cut short."""
+    from messagefoundry.pipeline import update_check
+
+    # Long enough that stop() is certainly still in its read wait when the cancel lands.
+    monkeypatch.setattr(update_check, "_STOP_WAIT_SECONDS", 30.0)
+    read = _HungRead()
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=read,
+    )
+    runner.start()
+    loop_task = runner._task
+    try:
+        await read.wait_entered()
+        pool = runner._executor
+        assert pool is not None and loop_task is not None
+        stopping = asyncio.create_task(runner.stop())
+        # The loop's task ends first; stop() then waits on the still-running read.
+        await asyncio.wait_for(_until(loop_task.done), timeout=5)
+        await asyncio.sleep(0.05)
+        assert not stopping.done()  # still in the read wait
+        with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.update_check"):
+            stopping.cancel()
+            await asyncio.wait_for(stopping, timeout=5)  # raised CancelledError before the fix
+        assert not stopping.cancelled()
+        assert pool._shutdown
+        assert runner._executor is None
+        assert "still reading the installed version metadata" in caplog.text
+        assert "30s after stop" not in caplog.text
     finally:
         read.release.set()
         await runner.stop()

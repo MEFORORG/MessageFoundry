@@ -12,9 +12,10 @@ content, no dependency list, no host data.
 :class:`UpdateCheckRunner` clones the established background-monitor pattern of
 :class:`~messagefoundry.pipeline.cert_expiry.CertExpiryRunner` /
 :class:`~messagefoundry.pipeline.retention.RetentionRunner`: a small, engine-owned, cooperatively-
-cancellable task whose ``run_once`` is a deterministic test seam (the loop only governs cadence). On a
-diff it raises one advisory ``update_available`` AlertSink event and stores the latest result so the
-``/status`` field can read it. The live-egress path (ADR 0026 §2) is **not** built here.
+cancellable task whose loop awaits ``run_once``, one async pass, on each interval (the loop only
+governs cadence); tests await the same pass with an injected ``pinned_source``. On a diff it raises
+one advisory ``update_available`` AlertSink event and stores the latest result so the ``/status``
+field can read it. The live-egress path (ADR 0026 §2) is **not** built here.
 
 The metadata read is file I/O, so ``run_once`` runs it in the runner's own one-thread pool, never on
 the event loop, and a read that fails keeps the previous result (BACKLOG #6836).
@@ -133,8 +134,9 @@ def installed_pinned_version() -> str | None:
 class UpdateCheckRunner:
     """Periodically runs the no-network version diff and raises an ``update_available`` alert when the
     running build is older than the installed/pinned one. Construct with the ``[update_check]`` settings;
-    call :meth:`start`/:meth:`stop` for the supervised loop, or :meth:`run_once` for a single
-    deterministic pass (tests). :attr:`latest` exposes the most recent result for the ``/status`` field."""
+    call :meth:`start`/:meth:`stop` for the supervised loop, or await :meth:`run_once` for one pass,
+    the same async pass the loop runs, its metadata read in the runner's own thread (tests inject
+    ``pinned_source``). :attr:`latest` exposes the most recent result for the ``/status`` field."""
 
     def __init__(
         self,
@@ -202,12 +204,12 @@ class UpdateCheckRunner:
         logs it and returns, as :meth:`CertExpiryRunner.stop
         <messagefoundry.pipeline.cert_expiry.CertExpiryRunner.stop>` does. That thread is a pool
         worker, which the interpreter joins at exit, so a read that never returns holds the process's
-        exit, not this stop."""
+        exit, not this stop.
+
+        A cancel of this stop is absorbed, in both waits, as it was before the read moved off the
+        loop: Engine.stop awaits this stop outside its guarded teardown, so a cancel passed on here
+        would skip the store close that follows."""
         self._stop.set()
-        # A caller may already hold a cancel it caught on purpose (Engine.stop does, for retention's
-        # stop, BACKLOG #6526), so only a cancel that arrives during this stop is passed on.
-        current = asyncio.current_task()
-        held = current.cancelling() if current is not None else 0
         task, self._task = self._task, None
         work, self._work = self._work, None
         # Taken now, so a start() during the wait below makes a fresh pool rather than queue behind
@@ -216,20 +218,22 @@ class UpdateCheckRunner:
         try:
             if task is not None:
                 task.cancel()
-                try:
+                try:  # noqa: SIM105
                     await task
                 except asyncio.CancelledError:
-                    # The loop's own cancel ends here; a cancel of this stop() is the caller's,
-                    # so it goes on to the caller rather than be absorbed.
-                    if current is not None and current.cancelling() > held:
-                        raise
+                    pass  # the loop's own cancel, or this stop's, absorbed as the docstring says
             if work is not None and not work.done():
-                await asyncio.wait({work}, timeout=_STOP_WAIT_SECONDS)
+                started = asyncio.get_running_loop().time()
+                try:  # noqa: SIM105
+                    await asyncio.wait({work}, timeout=_STOP_WAIT_SECONDS)
+                except asyncio.CancelledError:
+                    pass  # absorbed as the docstring says; the pool is still shut down below
                 if not work.done():
+                    # The time actually waited, which a cancel cuts short of _STOP_WAIT_SECONDS.
                     log.warning(
-                        "update check still reading the installed version metadata %gs after "
+                        "update check still reading the installed version metadata %.3gs after "
                         "stop; it ends with that read",
-                        _STOP_WAIT_SECONDS,
+                        asyncio.get_running_loop().time() - started,
                     )
         finally:
             if executor is not None:
