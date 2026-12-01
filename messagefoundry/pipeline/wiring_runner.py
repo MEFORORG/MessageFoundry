@@ -2341,10 +2341,12 @@ class RegistryRunner:
         # Required, with no fallback (vault BACKLOG #2605): an embedder that omitted it used to get
         # allow-all. Every connector this runner builds goes through a seam that checks this policy.
         self._egress = egress
-        # #200 (ADR 0092): the instance's derived security posture (PHI? production?), stamped as the
-        # active hop posture for the whole connector-construction block in build_check so each cell keys
-        # its posture-keyed insecure-hop refusal on this config's posture. None (a test/embedding that
-        # derives none) leaves it unstamped → a cell fail-closes (treats the hop as prod-PHI).
+        # #200 (ADR 0092): the instance's derived security posture, stamped as the active hop posture
+        # around every connector this runner builds (build_check and the live builds), so each cell
+        # keys its posture-keyed insecure-hop refusal on this config's posture. None (a test/embedding
+        # that derives none; serve always passes one, see create_managed_app) leaves it unstamped. The
+        # cleartext-hop guard (InsecureHopGuard) then judges the hop as enforcing (BACKLOG #4527), but
+        # not every cell fails closed: at least RevocationHopGuard does nothing with no posture.
         self._hop_posture = hop_posture
         # #190 (ADR 0093): the instance-wide [tls] client trust-anchor policy, threaded onto every
         # outbound Destination by _dest_config so the internal-outbound TLS context builders (MLLP/DICOM/
@@ -7246,12 +7248,13 @@ class RegistryRunner:
             await self._check_lane_anchor("outbound", name, dest.settings)
             # #200 (ADR 0092): stamp the derived instance posture for the connector build so each cell's
             # posture-keyed insecure-hop refusal decides against THIS config's posture — NOT the unstamped
-            # fail-closed/no-op default. engine.start() never calls build_check (add_registry has already
-            # set the runner), so without this the raw/MLLP/DB guards no-op (a prod-PHI plaintext outbound
-            # would ship cleartext) and the HTTP guards fail-closed (a legit non-prod cleartext lane would
-            # wrongly refuse) on the primary serve path. Mirrors _start_inbound_unsafe threading posture
-            # into the exposure checks. None in a test/embedding that derives no posture: the guards no-op
-            # there, and a weakened-TLS escape is refused (vault BACKLOG #2354). Off the event loop
+            # fail-closed default. engine.start() never calls build_check (add_registry has already set
+            # the runner), so without this the cleartext-hop guards would judge every hop as enforcing (a
+            # legit non-prod cleartext lane would wrongly refuse) on the primary serve path. Mirrors
+            # _start_inbound_unsafe threading posture into the exposure checks. None in a test/embedding
+            # that derives no posture: see self._hop_posture in __init__ for what then fails closed and
+            # what does not (at least RevocationHopGuard does nothing), and a weakened-TLS escape is
+            # refused (vault BACKLOG #2354). Off the event loop
             # (engine PR 2815, hold F2). The step above has logged the warning, so the egress check
             # does not repeat it.
             connector = await _build_off_loop(

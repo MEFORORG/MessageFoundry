@@ -828,7 +828,8 @@ class SyslogForward:
     outside the connectors' ``active_hop_posture`` construction scope, so the posture cannot be read
     ambiently here and must arrive explicitly — the same reason ``auth/ldap.py`` takes one. ``None`` (a
     direct test construction, or any caller that resolves no posture) leaves the guard a no-op, which is
-    the shipped ``posture is None`` semantics of every other hop guard rather than a new relaxation."""
+    ``RevocationHopGuard``'s ``posture is None`` semantics. The cleartext-hop guard
+    (``transports.mllp.InsecureHopGuard``) judges ``None`` as enforcing instead (BACKLOG #4527)."""
 
     host: str
     port: int = 514

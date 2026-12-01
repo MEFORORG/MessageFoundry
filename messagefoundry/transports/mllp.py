@@ -49,6 +49,7 @@ from messagefoundry.config.settings import (
     weakened_tls_escape_permitted_here,
 )
 from messagefoundry.config.tls_policy import (
+    HOP_ATTESTATION_LEVER,
     HopDisposition,
     HopPosture,
     InsecureHopRefused,
@@ -429,6 +430,17 @@ def _outgoing_control_id(payload: str) -> str | None:
 # imported by dicom.py/remotefile.py too, so the gradient is applied in exactly one place, never re-forked.
 
 
+#: The cause and remedy an :class:`InsecureHopGuard` refusal carries when no hop posture was stamped
+#: for the build (BACKLOG #4527). Only remedies every guarded cell offers are named: not every one has
+#: a TLS setting, and an inbound cannot declare ``cleartext_accepted``.
+_UNSTAMPED_HOP_REFUSAL = (
+    "no hop posture was stamped for this build (it ran outside the engine's connector-construction "
+    "gate), so the hop is judged as at [security].enforcement = enforce. Build it through the engine "
+    "or inside tls_policy.active_hop_posture with the instance's posture, or declare "
+    f"{HOP_ATTESTATION_LEVER} on the connection"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class InsecureHopGuard:
     """A captured cleartext-hop refusal decision for one outbound connector (#200, ADR 0092).
@@ -440,10 +452,10 @@ class InsecureHopGuard:
     live builds when ``serve`` starts the graph, which stamp the same posture (there a refusal fails
     that connection alone, ADR 0031). ``serve`` runs no ``build_check`` pre-flight of its own; the live
     build is the check (vault BACKLOG #3514). :meth:`assert_send` is the zero-I/O send-time backstop at
-    the byte crossing. Both **no-op when the posture is unstamped** (``None``, such as a direct test
-    build or an embedding that stamps none), so such a build crosses a cleartext hop with no refusal
-    and no warning. That is an open path, not a checked one: the runner's live builds are covered
-    only because they stamp."""
+    the byte crossing. **Both fail closed when the posture is unstamped** (``None``, such as a direct
+    test build or an embedding that stamps none): the hop is judged as at ``[security].enforcement =
+    enforce``, so an off-box cleartext hop with no attestation or acceptance is refused, and the
+    refusal names the missing posture and the remedy (BACKLOG #4527)."""
 
     host: str
     port: int
@@ -492,6 +504,18 @@ class InsecureHopGuard:
             posture=current_hop_posture(),
         )
 
+    def _posture(self) -> HopPosture:
+        """The captured posture, or the fail-closed enforcing one when none was stamped (BACKLOG
+        #4527), as the HTTP family's guard and this module's other posture-keyed cells already do."""
+        return HopPosture.fail_closed(enforcing=None) if self.posture is None else self.posture
+
+    def _refusal_detail(self) -> str:
+        """:meth:`_detail`, plus the cause and the remedy where the refusal comes from a missing
+        posture rather than from this instance's own enforcement level (BACKLOG #4527)."""
+        if self.posture is not None:
+            return self._detail()
+        return f"{self._detail()}; {_UNSTAMPED_HOP_REFUSAL}"
+
     def _disposition(self, posture: HopPosture) -> HopDisposition:
         return insecure_hop_disposition(
             enforcing=posture.enforcing,
@@ -510,10 +534,9 @@ class InsecureHopGuard:
         """The ENFORCED construction gate: raise
         :class:`~messagefoundry.config.tls_policy.InsecureHopRefused` on an unattested, unaccepted
         enforcing cleartext hop, loud-log (+ audit the attestation / the acceptance) on a warned hop,
-        allow the rest. No-op when the posture is unstamped (``None``); see the class docstring."""
-        posture = self.posture
-        if posture is None:
-            return
+        allow the rest. An unstamped posture (``None``) is judged as enforcing; see the class
+        docstring."""
+        posture = self._posture()
         disposition = self._disposition(posture)
         # Audit an attestation that SUPPRESSED a would-be enforcing refusal (ADR 0092 decision 3): the
         # disposition is ALLOW only because `tls_hop_attested` fired before the REFUSE arm. The
@@ -536,7 +559,9 @@ class InsecureHopGuard:
             )
         enforce_insecure_hop(
             disposition,
-            message=self._detail(),
+            message=self._refusal_detail()
+            if disposition is HopDisposition.REFUSE
+            else self._detail(),
             cell=self.cell,
             connection=self.connection,
             # ADR 0153 decision 2: an ACCEPTED cleartext hop is recorded at EVERY construction, not just
@@ -554,14 +579,11 @@ class InsecureHopGuard:
         """Zero-I/O send-time backstop: re-assert the captured decision at the byte crossing (defense in
         depth against a reload / per-message routing PHI around the construction-only gate). Raises
         :class:`~messagefoundry.config.tls_policy.InsecureHopRefused` on REFUSE; silent otherwise (the
-        construction gate already logged any WARN, so re-warning per message would flood the log). No-op
-        when the posture is unstamped (``None``)."""
-        posture = self.posture
-        if posture is None:
-            return
-        if self._disposition(posture) is HopDisposition.REFUSE:
+        construction gate already logged any WARN, so re-warning per message would flood the log). An
+        unstamped posture (``None``) is judged as enforcing, as at construction."""
+        if self._disposition(self._posture()) is HopDisposition.REFUSE:
             raise InsecureHopRefused(
-                f"{hop_name_prefix(self.connection)}{self.cell}: {self._detail()}"
+                f"{hop_name_prefix(self.connection)}{self.cell}: {self._refusal_detail()}"
             )
 
     def assert_delivery(self, *, connector: str) -> None:

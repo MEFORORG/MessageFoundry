@@ -18,7 +18,8 @@ NOT carved out any more — it refuses exactly like a PHI one. Loopback and per-
 still ALLOW (byte-identical); a non-enforcing instance WARNs (crosses, loud-logged); a per-connection
 ``cleartext_accepted`` declaration WARNs + audits even under ENFORCE; and ``MEFOR_ALLOW_INSECURE_TLS``
 can no longer influence the decision at all. A hop built with the posture unstamped (a direct
-test/embedding; the runner stamps its live serve builds) is still a no-op.
+test/embedding; the runner stamps its live serve builds) is judged as enforcing since BACKLOG #4527;
+it used to be a no-op.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import pytest
 from messagefoundry.config.models import ConnectorType, Destination
 from messagefoundry.config.settings import INSECURE_TLS_ESCAPE_ENV
 from messagefoundry.config.tls_policy import (
+    HOP_ATTESTATION_LEVER,
     HopDisposition,
     HopPosture,
     InsecureHopRefused,
@@ -245,15 +247,41 @@ def test_construction_attested_allows_prod_phi(build_cfg, connector, caplog) -> 
     assert any("operator attestation" in r.message for r in caplog.records)
 
 
-# --- unstamped posture (live serve build / direct test) is a byte-identical no-op ---
+# --- unstamped posture (a direct test / embedding build) fails closed (BACKLOG #4527) ---
 
 
 @pytest.mark.parametrize(("build_cfg", "connector"), PLAINTEXT_BUILDERS)
-def test_construction_unstamped_is_noop(build_cfg, connector) -> None:
-    # No active_hop_posture: current_hop_posture() is None. The enforced gate (build_check) already
-    # validated the config before serve, so the live-build connector must NOT re-refuse — otherwise
-    # every legitimate non-prod cleartext lane would fail at serve. Constructs without raising.
-    connector(build_cfg(REMOTE))
+def test_construction_unstamped_fails_closed(build_cfg, connector) -> None:
+    """No active_hop_posture: current_hop_posture() is None. The guard used to no-op here, so such a
+    build crossed an off-box cleartext hop with no refusal and no warning. It is now judged as
+    enforcing, and the refusal names the missing posture and the remedy. ``serve`` never builds this
+    way: the runner stamps every live build with the instance's posture."""
+    with pytest.raises(InsecureHopRefused) as refused:
+        connector(build_cfg(REMOTE))
+    message = str(refused.value)
+    assert "no hop posture was stamped" in message
+    assert "active_hop_posture" in message  # the remedy
+    assert HOP_ATTESTATION_LEVER in message
+
+
+@pytest.mark.parametrize(("build_cfg", "connector"), PLAINTEXT_BUILDERS)
+def test_control_a_stamped_refusal_does_not_claim_a_missing_posture(build_cfg, connector) -> None:
+    """THE CONTROL for the text above: an enforcing posture that WAS stamped refuses the same hop
+    without the missing-posture cause, so the cause is only claimed when it holds."""
+    with active_hop_posture(PROD_PHI), pytest.raises(InsecureHopRefused) as refused:
+        connector(build_cfg(REMOTE))
+    assert "no hop posture was stamped" not in str(refused.value)
+
+
+@pytest.mark.parametrize(("build_cfg", "connector"), PLAINTEXT_BUILDERS)
+def test_control_unstamped_still_crosses_what_an_enforcing_instance_crosses(
+    build_cfg, connector
+) -> None:
+    """THE CONTROL: unstamped is judged as enforcing, not refused outright. A loopback hop, an
+    attested hop and an accepted hop still construct, as they do under an enforcing posture."""
+    connector(build_cfg(LOOPBACK))
+    connector(build_cfg(REMOTE, attested=True, reason="proxy-terminated trusted segment"))
+    connector(build_cfg(REMOTE, accepted=True))
 
 
 # --- TLS-on connectors carry no cleartext guard ------------------------------
@@ -449,16 +477,18 @@ def test_assert_send_matrix() -> None:
         posture=STAGING_PHI,
     ).assert_send()
 
-    # Unstamped posture (None) → no-op (never refuses a live serve delivery).
-    InsecureHopGuard(
-        host=REMOTE,
-        port=1,
-        cell="t",
-        description="d",
-        attested=False,
-        attested_reason=None,
-        posture=None,
-    ).assert_send()
+    # Unstamped posture (None) → judged as enforcing, so it refuses (BACKLOG #4527); it used to
+    # no-op. The runner stamps every live serve delivery's guard, so serve never reaches this arm.
+    with pytest.raises(InsecureHopRefused, match="no hop posture was stamped"):
+        InsecureHopGuard(
+            host=REMOTE,
+            port=1,
+            cell="t",
+            description="d",
+            attested=False,
+            attested_reason=None,
+            posture=None,
+        ).assert_send()
 
 
 # --- pure-disposition sanity (the shared authority, keyed identically) --------

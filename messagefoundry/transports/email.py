@@ -598,8 +598,8 @@ class EmailDestination(DestinationConnector):
             # authority every other cleartext-egress transport consumes (raw TCP / X12 / plaintext DIMSE /
             # anonymous FTP), so SMTP decides identically: REFUSE an enforcing production-PHI hop
             # off-loopback, WARN a non-enforcing PHI hop, ALLOW loopback / synthetic / per-connection-
-            # attested. No-op off the enforced construction gate (posture unstamped), so no existing
-            # dev/lab lane that already carried the escape breaks.
+            # attested. Off the construction gate (posture unstamped) the hop is judged as enforcing
+            # (BACKLOG #4527).
             self._hop_guard = InsecureHopGuard.capture(
                 host=self.host,
                 port=self.port,

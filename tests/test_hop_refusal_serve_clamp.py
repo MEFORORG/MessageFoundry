@@ -76,6 +76,28 @@ async def test_serve_refuses_prod_phi_cleartext_tcp_outbound(store: MessageStore
         await runner.stop()
 
 
+async def test_serve_crosses_a_non_enforcing_cleartext_tcp_outbound(store: MessageStore) -> None:
+    """The NEGATIVE CONTROL for the arm above (BACKLOG #4527). An unstamped raw guard judges a hop as
+    enforcing now, so a refusal there no longer shows the live build stamped. A non-enforcing
+    instance's off-box plaintext raw-TCP lane must come up: that holds only if the live build stamps
+    the runner's posture, since an unstamped build would refuse it."""
+    reg = Registry()
+    reg.add_outbound(build_outbound_connection("OB_TCP", Tcp(host=REMOTE, port=5000)))
+    runner = RegistryRunner(
+        reg,
+        store,
+        poll_interval=0.02,
+        hop_posture=STAGING_PHI,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    await runner.start()
+    try:
+        assert runner.outbound_failed("OB_TCP") is None  # built and live, not refused
+        assert "OB_TCP" not in runner.degraded_outbound()
+    finally:
+        await runner.stop()
+
+
 async def test_serve_allows_declared_cleartext_http_outbound(store: MessageStore) -> None:
     # Finding 6: a cleartext http egress that PASSES build_check must also come up at serve. Before the
     # fix the HTTP cell fail-closed to prod-PHI when unstamped and wrongly degraded the lane at serve.

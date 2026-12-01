@@ -205,15 +205,16 @@ def test_dest_config_surfaces_raw_separators_from_settings() -> None:
 
 
 def test_destination_reads_raw_separators_flag() -> None:
+    # Loopback hosts: an unstamped off-box cleartext hop is refused at construction (BACKLOG #4527).
     on = MLLPDestination(
-        Destination(name="o", type=ConnectorType.MLLP, settings={"host": "h", "port": 1})
+        Destination(name="o", type=ConnectorType.MLLP, settings={"host": "127.0.0.1", "port": 1})
     )
     assert on.hl7_raw_separators is False
     dest = MLLPDestination(
         Destination(
             name="o",
             type=ConnectorType.MLLP,
-            settings={"host": "h", "port": 1},
+            settings={"host": "127.0.0.1", "port": 1},
             hl7_raw_separators=True,
         )
     )
