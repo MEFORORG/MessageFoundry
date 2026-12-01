@@ -662,7 +662,7 @@ def _shared_openers_built_before_any_test() -> None:
 @pytest.fixture(scope="session", autouse=True)
 def _fake_drivers_read_as_pyodbc() -> Iterator[None]:
     """Add the tests' pyodbc stand-ins to the drivers whose ``args[0]`` is a SQLSTATE, an
-    allow-list of pyodbc and aioodbc alone (vault BACKLOG #8353 item 2), so a fake shaped like
+    allow-list of pyodbc alone (vault BACKLOG #8353 item 2), so a fake shaped like
     pyodbc's error names its state as pyodbc's does. ``tests._fake_dbapi_driver`` says which."""
     from messagefoundry import redaction
     from tests._fake_dbapi_driver import PYODBC_STAND_INS

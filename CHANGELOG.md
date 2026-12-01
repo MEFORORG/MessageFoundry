@@ -12,12 +12,14 @@ All notable changes to MessageFoundry are documented here. The format follows
   driver's error, at least psycopg's, psycopg2's and duckdb's, printed as a SQLSTATE when it was
   five letters or digits, such as an identifier: on the traceback line, and in the DATABASE
   connector's log lines and stored error. It is now a list of the drivers whose first argument IS
-  a state, pyodbc and aioodbc. Any other driver's error names a state only from its own `sqlstate`
+  a state: pyodbc alone. Any other driver's error names a state only from its own `sqlstate`
   attribute, as asyncpg's and psycopg's carry; otherwise it reads `[SQLSTATE withheld]` or
   `<type> [driver message withheld]`. The error is still classified by that shape, so its
-  disposition is unchanged. A withheld driver message also reads the same whether or not it had a
-  SQLSTATE's shape, where it read `[message withheld]` for one and `[driver message withheld]` for
-  the other. (vault `BACKLOG #1661`)
+  disposition is unchanged, and a stored error still differs by whether the message had that
+  shape, since only a shaped one is classified. On a log line, a withheld
+  driver message also reads the same whether or not it had a SQLSTATE's shape, where it read
+  `[message withheld]` for one and `[driver message withheld]` for the other.
+  (vault `BACKLOG #1661`)
 - **A strict X12 error keeps no segment id for a segment pyx12 found no map node for.** A sender
   value standing where a segment id goes, equal to an id some bundled map defines (for example
   `LIN` or `PAT` in a 270), was kept in `X12SegmentError.segment_id` and `message`, as the 0.5.3

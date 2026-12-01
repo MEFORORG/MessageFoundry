@@ -3,7 +3,8 @@
 """Only an allow-listed driver's ``args[0]`` names a SQLSTATE in text (vault BACKLOG #1661, #8353
 items 2 and 4).
 
-pyodbc's error holds ``(sqlstate, message)``; aioodbc raises pyodbc's. Every other driver's
+pyodbc's error holds ``(sqlstate, message)``; aioodbc raises pyodbc's and has none of its own,
+so it is not listed. Every other driver's
 ``args[0]`` may be its message: asyncpg's, psycopg's, psycopg2's and duckdb's are. The list was a
 deny-list naming asyncpg alone, so a psycopg message of five letters or digits, such as an
 identifier, printed as a SQLSTATE on the traceback line and in the connector's text. It is an
@@ -17,8 +18,10 @@ The tests marked red were red on origin/main 78963cedfe1. All values are synthet
 
 from __future__ import annotations
 
+import ast
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -83,38 +86,57 @@ def test_an_unlisted_drivers_message_is_never_named_as_a_sqlstate(
     assert refused.code == "db"
 
 
-@pytest.mark.parametrize(("module", "package"), _MESSAGE_IN_ARGS)
-def test_an_unlisted_drivers_sqlstate_attribute_still_names_it(
-    monkeypatch: pytest.MonkeyPatch, module: str, package: str
-) -> None:
-    """Control: psycopg's ``sqlstate`` attribute, as asyncpg's, still names the state."""
-    _driver_module(monkeypatch, package)
-    exc = _error_class(module)(f"duplicate key ({_VALUE})")
+def test_a_sqlstate_attribute_still_names_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Control: psycopg's ``sqlstate`` attribute, as asyncpg's, still names the state. psycopg2
+    has no such attribute (its state is ``pgcode``), so its errors name none."""
+    _driver_module(monkeypatch, "psycopg")
+    exc = _error_class("psycopg.errors")(f"duplicate key ({_VALUE})")
     exc.sqlstate = "23505"  # type: ignore[attr-defined]
     assert driver_sqlstate_of(exc) == "23505"
     assert "[23505] [driver message withheld]" in _line(exc)
     assert database._safe_db_error(exc) == "DriverError [23505]"
 
 
-@pytest.mark.parametrize("package", ["pyodbc", "aioodbc"])
-def test_an_allow_listed_drivers_args_still_name_its_sqlstate(
-    monkeypatch: pytest.MonkeyPatch, package: str
-) -> None:
+def test_pyodbcs_args_still_name_its_sqlstate(monkeypatch: pytest.MonkeyPatch) -> None:
     """Control: pyodbc's ``(sqlstate, message)`` still names its state, and never its message."""
-    _driver_module(monkeypatch, package)
-    exc = _error_class(package)("23000", f"duplicate key ({_VALUE}) (2627) (SQLExecDirectW)")
+    _driver_module(monkeypatch, "pyodbc")
+    exc = _error_class("pyodbc")("23000", f"duplicate key ({_VALUE}) (2627) (SQLExecDirectW)")
     assert driver_sqlstate_of(exc) == "23000"
     assert "[23000] [driver message withheld]" in _line(exc)
     assert _VALUE not in _line(exc)
     assert database._safe_db_error(exc) == "DriverError [23000] driver error 2627"
 
 
-def test_the_allow_list_is_pyodbc_and_aioodbc() -> None:
-    """Pin: each member has a shape test above, and the tests' stand-ins are the conftest's only
-    addition. A new member needs evidence that its ``args[0]`` is a SQLSTATE."""
-    listed = redaction._SQLSTATE_IN_ARGS_DRIVERS - PYODBC_STAND_INS
-    assert len(listed) == 2
-    assert listed == {"pyodbc", "aioodbc"}
+def test_the_real_pyodbc_error_is_on_the_allow_list() -> None:
+    """Every test above builds a class named for pyodbc; this reads the installed driver's own,
+    so a pyodbc whose classes report another module fails here, not as every SQLSTATE withheld.
+    Runs where the ``sqlserver`` extra is installed."""
+    pyodbc = pytest.importorskip("pyodbc")
+    exc = pyodbc.IntegrityError("23000", f"duplicate key ({_VALUE})")
+    assert redaction.args_hold_a_sqlstate(exc)
+    assert driver_sqlstate_of(exc) == "23000"
+
+
+def _shipped_allow_list() -> set[str]:
+    """``_SQLSTATE_IN_ARGS_DRIVERS`` as ``redaction.py`` assigns it, not as the conftest's session
+    fixture has widened it for the tests' stand-ins."""
+    tree = ast.parse(Path(redaction.__file__).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and [getattr(t, "id", None) for t in node.targets] == ["_SQLSTATE_IN_ARGS_DRIVERS"]
+            and isinstance(node.value, ast.Call)
+        ):
+            return set(ast.literal_eval(node.value.args[0]))
+    raise AssertionError("_SQLSTATE_IN_ARGS_DRIVERS is not assigned in redaction.py")
+
+
+def test_the_shipped_allow_list_is_pyodbc_alone() -> None:
+    """Pin: the member has a shape test above. A new member needs evidence that its ``args[0]``
+    is a SQLSTATE; the conftest adds only the tests' stand-ins."""
+    assert _shipped_allow_list() == {"pyodbc"}
+    widened = redaction._SQLSTATE_IN_ARGS_DRIVERS
+    assert widened - PYODBC_STAND_INS == {"pyodbc"}
 
 
 def test_a_class_that_cannot_be_read_names_no_sqlstate_from_args() -> None:

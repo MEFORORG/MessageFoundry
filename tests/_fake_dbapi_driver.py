@@ -20,11 +20,11 @@ from __future__ import annotations
 apilevel = "2.0"
 
 #: Top-level package names whose driver errors the tests read as pyodbc's, ``args[0]`` a SQLSTATE:
-#: this module's package, and the modules ``tests/test_database_driver_error_text.py``,
-#: ``tests/test_b611_database_connector.py`` and ``tests/test_database_transport.py`` build.
-PYODBC_STAND_INS = frozenset(
-    {"tests", "synthetic_w5_dbapi_driver", "b611_fake_driver", "synthetic_dbapi_driver"}
-)
+#: this module's package, and the modules ``tests/test_database_driver_error_text.py`` and
+#: ``tests/test_b611_database_connector.py`` build. Matching is by top-level package, so the whole
+#: ``tests`` package counts; this module is the only one in it that declares ``apilevel``, so it
+#: is the only one whose classes are a driver's. A fake of any other driver lives outside it.
+PYODBC_STAND_INS = frozenset({"tests", "synthetic_w5_dbapi_driver", "b611_fake_driver"})
 
 
 class DriverError(Exception):
