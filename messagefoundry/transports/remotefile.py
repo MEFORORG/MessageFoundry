@@ -112,6 +112,7 @@ from messagefoundry.config.tls_policy import (
     resolve_trust_anchor,
     warn_hostname_check_off,
 )
+from messagefoundry.config.wiring import _is_text_codec
 from messagefoundry.connection_names import inbound_record_name
 from messagefoundry.controlchars import has_control_char
 from messagefoundry.keywrap import load_connection_cert_chain, ssh_key_encrypted
@@ -2516,6 +2517,37 @@ def _validate_common(
     return protocol
 
 
+def _usable_encoding(s: Mapping[str, Any], *, direction: str, connection: str | None) -> str:
+    """The codec name the ``encoding`` setting declares, refused if it is unusable (BACKLOG #6400).
+
+    The backstop for a spec built past config load (``Registry.encoding_problems``). Unchecked, the
+    outbound raised on every send and the inbound recorded each file as an ERROR row and consumed
+    it. It refuses what load refuses, with one difference: ``None`` and empty read as ``utf-8``
+    here, in either direction, as they did before (vault BACKLOG #3044), where load refuses both on
+    an outbound and an empty name on an inbound.
+
+    Every other non-``str`` is refused, falsy ones included, as load refuses them: its ``str()``
+    names a codec only by accident (``1252`` reads as ``cp1252``). That is stricter than
+    :func:`declared_encoding`, which the database and timer sources and the ingress decode read
+    past load, and which takes the ``str()``; for a ``str`` the two agree. The value is withheld, as
+    the load-time refusal withholds it. Called before anything that can log a hop crossing, so a
+    build refused here has logged none."""
+    declared = s.get("encoding")
+    label = f"{hop_name_prefix(connection)}REMOTEFILE {direction} connection's 'encoding'"
+    if declared is not None and not isinstance(declared, str):
+        raise ValueError(
+            f"{label} has type {type(declared).__name__}, not a codec name string; write the name "
+            "quoted, such as 'utf-8', 'latin-1' or 'cp1252'"
+        )
+    name = declared_encoding(declared)
+    if not _is_text_codec(name):
+        raise ValueError(
+            f"{label} names no usable text codec (value withheld); use a codec name such as "
+            "'utf-8', 'latin-1' or 'cp1252'"
+        )
+    return name
+
+
 class RemoteFileDestination(DestinationConnector):
     """Upload each payload to ``remote_dir``/``filename`` over SFTP/FTP/FTPS (temp-then-rename)."""
 
@@ -2524,6 +2556,8 @@ class RemoteFileDestination(DestinationConnector):
         # Read strictly, and before the hop guard below can log a crossing for a build this refuses
         # (vault BACKLOG #3234): bool("false") is True.
         overwrite = flag_from_settings(s, "overwrite")
+        # Before the hop guard below; _usable_encoding says why (BACKLOG #6400, #3044).
+        self._encoding: str = _usable_encoding(s, direction="outbound", connection=config.name)
         _validate_common(
             s,
             cleartext_accepted=config.cleartext_accepted,
@@ -2553,10 +2587,6 @@ class RemoteFileDestination(DestinationConnector):
         # the fallback, so it is refused here.
         _check_template_fits(self._filename_template, "", FILENAME_MAX_BYTES)
         self._overwrite = overwrite
-        # An explicit None is "not declared": utf-8, as the source's batch split reads it. Left
-        # None, .encode(None) raised a TypeError that reached the internal-error arm (vault
-        # BACKLOG #3044).
-        self._encoding: str = s.get("encoding") or "utf-8"
         # Opt-in at-start directory validation (#114, ADR 0031 amendment). Default off = the historical
         # run-time deferral (ensure_dir creates the upload dir on the first send). When on, remote_dir
         # must be listable at start AND _upload never creates it.
@@ -2836,6 +2866,12 @@ class RemoteFileSource(SourceConnector):
         # The connection's record name (inbound:<name>), or "" for an unnamed source. BACKLOG #1130
         # also names it in the other-listing-form WARNING (see _log_other_form).
         self._connection = "" if config.name is None else inbound_record_name(config.name)
+        # The declared charset, by the rule ingress_guards.ingress_encoding reads (BACKLOG #2431):
+        # the batch split decodes with it to find the MSH boundaries (ADR 0206 rule 5). Read before
+        # the hop guard below; _usable_encoding says why (BACKLOG #6400).
+        self._encoding: str = _usable_encoding(
+            s, direction="inbound", connection=self._connection or None
+        )
         _validate_common(s, connection=self._connection or None)
         # Vault BACKLOG #2370: the poller verifies its FTPS server under [tls], as the outbound does,
         # and its warnings and refusals spell it inbound:<name>, as _validate_common above does.
@@ -2845,10 +2881,6 @@ class RemoteFileSource(SourceConnector):
         self._host = str(s["host"])
         self._remote_dir = str(s["remote_dir"])
         self._pattern: str = s.get("pattern", "*.hl7")
-        # The declared charset, by the rule ingress_guards.ingress_encoding reads (BACKLOG #2431):
-        # the batch split decodes with it to find the MSH boundaries (ADR 0206 rule 5). A name the
-        # codec registry lacks makes the split hand the file over whole.
-        self._encoding: str = declared_encoding(s.get("encoding"))
         self._poll_seconds: float = poll_interval(s, default=5.0, transport="REMOTEFILE source")
         self._after_read: str = s.get("after_read", "move")  # "move" | "delete" | "leave" (#142)
         if self._after_read not in ("move", "delete", "leave"):
