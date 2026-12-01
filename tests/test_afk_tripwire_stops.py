@@ -872,6 +872,120 @@ def test_an_add_that_stages_no_class_c_file_before_the_commit_runs(
     assert not _denied(_run(sb, command, cwd=repo)), command
 
 
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        # Each shell reads the `#` as a comment. Read as text, the quote in the comment would hide
+        # the next line, so the hook reads the text both ways (review round c-1, findings 1-3).
+        pytest.param(
+            "echo hi #> it's fine\ngit commit -m x\necho 'done'", "Bash", id="bash-hash-gt"
+        ),
+        pytest.param(
+            "echo hi #> it's fine\ngit commit -m x\necho 'done'", "PowerShell", id="pwsh-hash-gt"
+        ),
+        pytest.param(
+            "ls C:\\x; echo hi #> note \\\ngit commit -m x", "Bash", id="bash-continuation"
+        ),
+        pytest.param(
+            "if ($true) { echo a }# it's\ngit commit -m x\necho 'z'", "PowerShell", id="after-block"
+        ),
+        pytest.param(
+            "$a = 'b'.Trim()# it's\ngit commit -m x\necho 'z'", "PowerShell", id="after-method"
+        ),
+        pytest.param(
+            "$a = @(1,2)# it's\ngit commit -m x\necho 'z'", "PowerShell", id="after-array"
+        ),
+        # A `cd` the shell never runs, because it is in a comment, does not move the commit.
+        pytest.param("echo hi #> cd -\ngit commit -m x", "PowerShell", id="cd-in-a-comment"),
+        pytest.param("echo hi #> popd\ngit commit -m x", "Bash", id="popd-in-a-comment"),
+        pytest.param(
+            "if ($true) { echo a }#; cd -\ngit commit -m x", "PowerShell", id="cd-after-block"
+        ),
+    ],
+)
+def test_a_comment_either_way_hides_no_commit(sb: Sandbox, command: str, tool: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, tool=tool, cwd=repo)), command
+
+
+def test_a_block_comment_in_the_arguments_still_reads_the_index(sb: Sandbox) -> None:
+    # Staged, then undone in the work tree: the index still holds the change, and PowerShell
+    # commits it, since its `#>` is a comment (review round c-1, finding 5).
+    repo = _staged(sb, ".github/workflows/ci.yml")
+    _write(repo, ".github/workflows/ci.yml", "name: ci\n")
+    assert _denied(_run(sb, "git commit -m x #>", tool="PowerShell", cwd=repo))
+
+
+def test_an_approval_covers_only_the_command_it_was_given_for(sb: Sandbox, tmp_path: Path) -> None:
+    # A write before the add changes what is committed though the hook hashed the file before it
+    # (review round c-1, finding 7); the whole command text is in the code.
+    repo = _seed(sb)
+    _write(repo, "scripts/hooks/new.ps1", "new\n")
+    command = "git add scripts/hooks/new.ps1 && git commit -m y"
+    code = _stopped_commit_code(sb, repo, command)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    assert not _denied(_run(sb, command, cwd=repo, transcript_path=str(t)))
+    evil = f"echo evil > scripts/hooks/new.ps1 && {command}"
+    out = _run(sb, evil, cwd=repo, transcript_path=str(t))
+    assert _denied(out) and code not in _codes(out)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # The add names a Class C file that is as HEAD has it, so the commit records no change there.
+        pytest.param(
+            "echo more >> README.md && git add .github/workflows/ci.yml README.md && git commit -m y",
+            id="unchanged-file",
+        ),
+        # The commit names its own paths, so it records only README.md.
+        pytest.param(
+            "git add scripts/hooks/new.ps1 && git commit -m y -- README.md", id="pathspec-commit"
+        ),
+        pytest.param("printf '%s\\n' GIT_DIR; git commit -m y", id="printf-mention"),
+    ],
+)
+def test_a_staged_or_mentioned_name_that_changes_nothing_runs(sb: Sandbox, command: str) -> None:
+    # Review round c-1, findings 8 and 11: no Class C change, and nothing moved.
+    repo = _seed(sb)
+    _write(repo, "scripts/hooks/new.ps1", "new\n")
+    _write(repo, "README.md", "readme, edited\n")
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_a_copy_from_a_git_place_variable_moves_nothing(sb: Sandbox) -> None:
+    repo = _plain(sb)
+    command = "Copy-Item env:GIT_DIR env:SAVED; git commit -m y"
+    assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo))
+    moved = "Copy-Item env:SAVED env:GIT_DIR; git commit -m y"
+    assert _denied(_run(sb, moved, tool="PowerShell", cwd=repo))
+
+
+def test_a_quoted_program_word_shaped_like_an_assignment_is_read_as_the_program(
+    sb: Sandbox,
+) -> None:
+    # bash runs `./tools=v2/git`; 4408b read its leaf as git, and so must this (finding 10).
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, '"tools=v2/git" commit -m x', cwd=repo))
+
+
+def test_removing_the_engine_claude_md_is_stopped(sb: Sandbox) -> None:
+    # Its sections go with it, though the work tree still holds them when the hook reads it
+    # (review round c-1, finding 12).
+    repo = _seed(sb, ENGINE)
+    out = _run(sb, "git rm -q CLAUDE.md && git commit -m y", cwd=repo)
+    assert _denied(out) and "CLAUDE.md" in _reason(out)
+
+
+def test_a_moved_repository_does_not_hide_a_merge_from_the_red_main_stop(sb: Sandbox) -> None:
+    # The merge is judged against the directory's own origin, as before the move was read
+    # (review round c-1, finding 9).
+    _cache(sb, red_for=timedelta(hours=3))
+    repo = _seed(sb, ENGINE)
+    for command in ["GIT_DIR=.git; gh pr merge 5 --squash", "export GIT_DIR=.git; gh pr merge 5"]:
+        assert _denied(_run(sb, command, cwd=repo)), command
+
+
 # ------------------------------------------------------------------ the same denial twice
 
 
