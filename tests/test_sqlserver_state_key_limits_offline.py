@@ -116,7 +116,8 @@ async def test_a_folding_reference_table_is_reported_on_its_own(
         assert await store._report_key_collations() is None
     (record,) = caplog.records
     text = record.getMessage()
-    assert "reference, reference_version" in text and "Latin1_General_CI_AS" in text
+    assert "reference.key" in text and "reference_version.name" in text
+    assert "reference_version.key" not in text and "Latin1_General_CI_AS" in text
     assert "does not repair" in text and "materializes each set from its source" in text
 
 

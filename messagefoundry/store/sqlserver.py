@@ -4606,7 +4606,9 @@ class SqlServerStore(ServerCipherWalk):
             store._read_only = read_only
             await store._ensure_schema(create=create, read_only=read_only)
             # Right after the schema, so a later open step that fails still leaves the report
-            # logged; read-only included, since it reads metadata only (BACKLOG #4917).
+            # logged; read-only included, since it reads metadata only (BACKLOG #4917). It warns and
+            # does not refuse: a refusal would refuse a store whose pre-#1588 state table opens
+            # today (BACKLOG #6613 item 3, not built).
             folded = await store._report_key_collations()
             if store._fifo_claim_proc:
                 # ADR 0114 sub-lever A startup gate (AC-7): verify the deployed procs (existence +
@@ -10544,11 +10546,13 @@ class SqlServerStore(ServerCipherWalk):
         )
         # Any binary collation compares code points, as the caches do; only a linguistic one folds.
         found: dict[str, set[str]] = {}  # table -> its folding collations
+        columns: dict[str, list[str]] = {}  # table -> its folding columns
         for r in rows:
             collation = str(r["collation_name"])
             # A token, not a suffix: Latin1_General_100_BIN2_UTF8 is binary too.
             if not {"BIN", "BIN2"} & set(collation.upper().split("_")):
                 found.setdefault(str(r["table_name"]), set()).add(collation)
+                columns.setdefault(str(r["table_name"]), []).append(str(r["name"]))
         state = ", ".join(sorted(found.pop("state"))) if "state" in found else None
         if state is not None:
             log.warning(
@@ -10563,15 +10567,15 @@ class SqlServerStore(ServerCipherWalk):
             )
         if found:
             log.warning(
-                "sqlserver: the %s table's name/version/key columns use collation %s, not a binary"
-                " one such as the %s the shipped DDL names. Values this collation compares as"
+                "sqlserver: reference set columns %s use collation %s, not a binary one such as"
+                " the %s the shipped DDL names. Values this collation compares as"
                 " equal, such as ones differing only in case under a case-insensitive collation,"
                 " are one value there: at least, two such keys fail a set's sync, and two such set"
                 " names share one stored set. The engine does not repair them. Remedy: drop the"
                 " reference and reference_version tables and delete the schema_meta row, so the"
                 " next open (or provision-schema) re-runs the DDL batch and creates them again;"
                 " the next sync then materializes each set from its source",
-                ", ".join(sorted(found)),
+                ", ".join(f"{t}.{c}" for t in sorted(found) for c in sorted(columns[t])),
                 ", ".join(sorted(set().union(*found.values()))),
                 _STATE_KEY_COLLATION,
             )

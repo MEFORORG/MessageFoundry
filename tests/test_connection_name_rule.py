@@ -430,6 +430,19 @@ def test_a_reference_twin_by_width_or_trailing_space_is_refused(
         load_config(tmp_path, allow_empty=True)
 
 
+def test_a_database_lookup_twin_by_a_trailing_space_is_refused(tmp_path: Path) -> None:
+    # A reference set name ending in a space is now refused on its own (BACKLOG #6613), so the
+    # trailing-space fold in case_twins is exercised here, by a database lookup name.
+    (tmp_path / "lookups.py").write_text(
+        "from messagefoundry import DatabaseLookup\n"
+        + "\n".join(_LOOKUP_CALL.format(name=name) for name in ("EPIC", "EPIC "))
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(WiringError, match="duplicate database lookup name: .*differs only in case"):
+        load_config(tmp_path, allow_empty=True)
+
+
 def test_the_twin_fold_keeps_a_no_break_space_and_a_superscript_apart(tmp_path: Path) -> None:
     # The fold adds width and trailing U+0020 to casefold, and no more: a no-break space and a
     # superscript are compared as written. Whether a given SQL Server collation also keeps these

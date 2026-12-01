@@ -145,7 +145,11 @@ from messagefoundry.connection_names import (
     is_connection_name,
     reference_record_name,
 )
-from messagefoundry.controlchars import scrub_control_chars, scrub_log_argument
+from messagefoundry.controlchars import (
+    has_lone_surrogate,
+    scrub_control_chars,
+    scrub_log_argument,
+)
 from messagefoundry.credential import QUALIFIED_CERT_NAME, unmatchable_san_reason
 from messagefoundry.exception_origin import (
     exception_chain,
@@ -7576,17 +7580,26 @@ class Registry:
 
     def add_reference(self, spec: ReferenceSpec) -> None:
         # BACKLOG #6613: SQL Server pads a trailing space when it compares a set name (the `state`
-        # comment in store/sqlserver.py's _SCHEMA says why). case_twins already refuses `npi` beside
-        # `npi ` in one graph, but not across reloads: a set renamed from one to the other would
-        # share the stored rows of the old one there, where SQLite and Postgres keep them apart.
-        # Postgres text cannot hold U+0000. Refused on every backend, as SetState refuses such a
-        # key. A name that is not a string is left to graph_problems, as before.
-        if isinstance(spec.name, str) and spec.name.endswith(" "):
-            raise WiringError(f"reference set {spec.name!r}: a set name must not end with a space")
-        if isinstance(spec.name, str) and "\x00" in spec.name:
-            raise WiringError(
-                f"reference set {spec.name!r}: a set name must not contain U+0000 (NUL)"
-            )
+        # comment in store/sqlserver.py's _SCHEMA says why), so a set renamed from `npi` to `npi `
+        # across a reload would share the old set's stored rows there, where SQLite and Postgres
+        # keep them apart. This refusal comes first, so case_twins' trailing-space fold no longer
+        # sees a reference set name. Postgres text cannot hold U+0000, and no backend stores a
+        # surrogate code point. Refused on every backend, as SetState refuses such a key. A name
+        # that is not a string is left to graph_problems, as before.
+        if isinstance(spec.name, str):
+            if spec.name.endswith(" "):
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not end with a space"
+                )
+            if "\x00" in spec.name:
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not contain U+0000 (NUL)"
+                )
+            if has_lone_surrogate(spec.name):
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not contain a surrogate code"
+                    " point (U+D800..U+DFFF)"
+                )
         self._add(self.references, spec.name, spec, "reference set")
 
     def add_lookup(self, spec: DatabaseLookupSpec) -> None:

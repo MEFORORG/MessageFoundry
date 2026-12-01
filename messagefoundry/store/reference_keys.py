@@ -15,6 +15,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from messagefoundry.controlchars import has_lone_surrogate
+
 __all__ = [
     "ReferenceKeyCollision",
     "ReferenceSnapshotRefused",
@@ -53,7 +55,7 @@ def refuse_unstorable_reference_keys(name: str, rows: Mapping[str, Any]) -> None
                 " text cannot store; refusing the snapshot (key value withheld: reference keys"
                 " may be PHI)"
             )
-        if not key.isascii() and any("\ud800" <= ch <= "\udfff" for ch in key):
+        if not key.isascii() and has_lone_surrogate(key):
             raise ReferenceSnapshotRefused(
                 f"reference set {name!r}: key #{ordinal} contains a surrogate code point"
                 " (U+D800..U+DFFF), which no backend stores; refusing the snapshot (key value"
