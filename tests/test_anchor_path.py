@@ -1061,11 +1061,17 @@ def test_posix_link_to_a_good_target_inside_a_writable_directory_refuses() -> No
 
 
 @pytest.mark.parametrize(
-    ("anchor", "kind"),
-    [("/tmp/ca.pem", FILE), ("/tmp/gone/ca.pem", DIRECTORY), ("/tmp/ca.pem/.", DIRECTORY)],
+    ("anchor", "entry", "kind"),
+    [
+        ("/tmp/ca.pem", "/tmp/ca.pem", FILE),
+        ("/tmp/gone/ca.pem", "/tmp/gone", DIRECTORY),
+        ("/tmp/ca.pem/.", "/tmp/ca.pem", DIRECTORY),
+    ],
     ids=["anchor", "folder", "anchor-slash-dot"],
 )
-def test_posix_a_missing_entry_in_a_sticky_shared_folder_refuses(anchor: str, kind: str) -> None:
+def test_posix_a_missing_entry_in_a_sticky_shared_folder_refuses(
+    anchor: str, entry: str, kind: str
+) -> None:
     """Vault BACKLOG #6063 (S12-13): an entry missing from a sticky folder others can write, such
     as ``/tmp``, can be created by any account that can write there, and that account then owns
     what the walk would reach. That is a definite finding naming the missing entry, never the
@@ -1073,7 +1079,6 @@ def test_posix_a_missing_entry_in_a_sticky_shared_folder_refuses(anchor: str, ki
     sees it as before. Red under the indeterminate answer the walk gave for every missing entry."""
     v = _posix(anchor, {})
     assert v.ok is False
-    entry = anchor.removesuffix("/.") if kind == FILE else "/tmp/" + anchor.split("/")[2]
     assert [(f.path, f.kind) for f in v.findings if f.insecure] == [(entry, kind)]
     assert any(f.kind == PATH and not f.insecure and f.path == entry for f in v.findings)
 

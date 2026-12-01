@@ -1288,12 +1288,15 @@ def posix_path_verdict(
             findings.append(ChainFinding(child, FILE, False, "the path continues past a file"))
         if not stat.S_ISREG(child_st.mode):
             findings.append(ChainFinding(child, FILE, True, "it is not a regular file"))
-        elif child_st.mode & 0o022:
-            findings.append(
-                ChainFinding(child, FILE, True, "group or others can write to it", writable=True)
-            )
-        if not todo and stat.S_ISREG(child_st.mode):
-            regular = child
+        else:
+            if child_st.mode & 0o022:
+                findings.append(
+                    ChainFinding(
+                        child, FILE, True, "group or others can write to it", writable=True
+                    )
+                )
+            if not todo:
+                regular = child
         break
     else:
         # The components ran out on a directory: the anchor is not a file.
