@@ -3376,7 +3376,9 @@ least these paths. The alert is keyed `approval:<id>` and carries the row's acti
 resolution's lost `approval.approver_provenance` row is keyed `approval:<id>:resolve` instead, so it
 cannot fold into a lost release flag on the same request (vault BACKLOG #3438). A lost
 `approval.standing_shown` row is keyed `approval:listing`, because it belongs to a listing rather
-than to one request.
+than to one request. A lost `approval.seal_check_unavailable` row is keyed
+`approval:<id>:seal-check`, so it cannot fold into a lost request or outcome row on the same
+request.
 
 - a refusal's row, or an outcome row written alone after its status. The log line carries the
   row's detail;
@@ -3391,7 +3393,19 @@ than to one request.
 - an outcome whose status write found the row moved, where the read-back does not find this
   write's row at its status and decision time, as below. The log line carries the row's detail;
   on an interrupted or failed outcome its `recorded` or `compensated` field reads `false` where
-  another caller moved the row, and `unknown` where the read-back cannot tell.
+  another caller moved the row, and `unknown` where the read-back cannot tell;
+- the best-effort `approval.seal_check_unavailable` row, below. The log line carries the row's
+  detail.
+
+**Under `vault_transit`, a request whose seal Vault transit cannot check writes a best-effort
+`approval.seal_check_unavailable` row (vault BACKLOG #8202 item 146).** The gate pages
+`authority-seal-transit` and writes the row with actor `system`, naming the request whose seal
+went unchecked, not who was refused, from where, or for which act. A route that meets it answers
+**503** with `Retry-After`; the gate's own read-back after a failed write, and the restart
+reconcile, meet the same check, write the row and answer nobody. The row is throttled, may fail
+to write during the Outage it records, and holds the store's writer lock while it waits;
+[ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md),
+*Open audit gaps*, states how, and what stays open.
 
 For some failed writes the gate logs at ERROR and pages nothing. At least this one: a restart
 cannot move a leftover `executing` row to `interrupted`.

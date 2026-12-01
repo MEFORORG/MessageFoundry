@@ -2,10 +2,12 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """The approval gate under the Transit row sealer (ADR 0217): an Unverifiable request is denied as a
 Forged one is, under its own audit action and page, and an Outage refuses the request with a 503,
-pages under the Outage subject and records no seal failure. Synthetic data only."""
+pages under the Outage subject, records no seal failure and writes a best-effort row of its own.
+Synthetic data only."""
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -20,6 +22,7 @@ from messagefoundry.auth.service import (
     AUTHORITY_SEAL_UNVERIFIABLE_ACTION,
 )
 from messagefoundry.config.settings import ApprovalsSettings
+from messagefoundry.pipeline.alerts import LoggingAlertSink
 from messagefoundry.store.crypto import generate_key, make_cipher
 from messagefoundry.store.row_seal import (
     TRANSIT_OUTAGE_SUBJECT,
@@ -27,6 +30,7 @@ from messagefoundry.store.row_seal import (
     TransitRowSealer,
 )
 from messagefoundry.store.store import MessageStore
+from messagefoundry.transports.http_listener import TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS
 from tests._pending_approval_store_contract import _resolve, _StandingStore
 from tests._transit_seal_fake import FakeBackend, with_version
 
@@ -136,7 +140,7 @@ async def test_an_unverifiable_executing_release_is_hidden_audited_and_paged(
 
 
 @pytest.mark.parametrize("route", ["list_executing", "interrupt_stranded"])
-async def test_an_outage_refuses_the_route_with_a_503_and_pages_without_an_audit_row(
+async def test_an_outage_refuses_the_route_with_a_503_and_pages_without_a_seal_failure_row(
     transit: tuple[MessageStore, FakeBackend, Path], route: str
 ) -> None:
     store, backend, path = transit
@@ -162,3 +166,150 @@ async def test_an_outage_refuses_the_route_with_a_503_and_pages_without_an_audit
     assert _sql(path, "SELECT status FROM pending_approvals WHERE id=?", ("a-1",)) == [
         ("executing",)
     ]
+
+
+#: The best-effort row a request met by a Vault transit Outage writes (ADR 0217, the Outage row:
+#: "the refused request itself is audited where the audit append still works"). Written out, not
+#: imported, so this file pins the action name the audit trail carries.
+_OUTAGE_ACTION = "approval.seal_check_unavailable"
+
+
+@pytest.mark.parametrize("route", ["list_executing", "interrupt_stranded"])
+async def test_an_outage_writes_one_best_effort_row_per_request_and_pages_each_time(
+    transit: tuple[MessageStore, FakeBackend, Path], route: str
+) -> None:
+    """Vault BACKLOG #8202 item 146: an Outage at the gate's seal check wrote no row, so a request
+    it refused went unaudited though this store's audit append still works. The row is throttled
+    per request, as the gate's other seal reports are; the page is not."""
+    store, backend, path = transit
+    await _executing(store, path, "a-1")
+    store._row_sealer = TransitRowSealer(backend)  # nothing cached
+    pages = _arm(store)
+    gate = _gate(store)
+
+    backend.down = True
+    try:
+        for _ in range(2):
+            with pytest.raises(ApprovalError) as refused:
+                if route == "list_executing":
+                    await gate.list_executing()
+                else:
+                    await gate.interrupt_stranded("a-1", actor="op", actor_user_id="op-id")
+            assert refused.value.status == 503
+            # The engine's one temporary-refusal interval (vault BACKLOG #8202 item 153).
+            assert refused.value.headers == {
+                "Retry-After": str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)
+            }
+    finally:
+        backend.down = False
+    audited = await _rows(store, _OUTAGE_ACTION, "a-1")
+    assert len(audited) == 1
+    assert audited[0]["actor"] == "system"
+    assert '"kind": "approval"' in str(audited[0]["detail"])
+    assert pages == [TRANSIT_OUTAGE_SUBJECT, TRANSIT_OUTAGE_SUBJECT]
+    # An Outage records no seal failure, under either cause.
+    assert await _rows(store, AUTHORITY_SEAL_UNVERIFIABLE_ACTION, "a-1") == []
+    assert await _rows(store, AUTHORITY_SEAL_FAILED_ACTION, "a-1") == []
+
+
+async def test_an_outage_row_is_throttled_per_request_not_once_for_all(
+    transit: tuple[MessageStore, FakeBackend, Path],
+) -> None:
+    """A second request refused inside the interval still writes its own row: the throttle is
+    keyed by request, so one request's row cannot hold back another's."""
+    store, backend, path = transit
+    await _executing(store, path, "a-1")
+    await _executing(store, path, "a-2")
+    store._row_sealer = TransitRowSealer(backend)  # nothing cached
+    gate = _gate(store)
+
+    backend.down = True
+    try:
+        for approval_id in ("a-1", "a-2"):
+            with pytest.raises(ApprovalError):
+                await gate.interrupt_stranded(approval_id, actor="op", actor_user_id="op-id")
+    finally:
+        backend.down = False
+    assert len(await _rows(store, _OUTAGE_ACTION, "a-1")) == 1
+    assert len(await _rows(store, _OUTAGE_ACTION, "a-2")) == 1
+
+
+async def test_an_outage_names_no_refusal_and_no_outcome(
+    transit: tuple[MessageStore, FakeBackend, Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vault BACKLOG #8202 item 145: ADR 0217 (c) item 4 says an Outage's text never says "the
+    request was refused", since there may be no request, nor that Vault did not answer, since it
+    may have; and the gate's own read-back after a write, or after a release ran, meets the same
+    check, where "nothing was done" would be false. The page, the WARNING and the 503 say only that
+    the seal could not be checked."""
+    store, backend, path = transit
+    await _executing(store, path, "a-1")
+    store._row_sealer = TransitRowSealer(backend)  # nothing cached
+    reasons: list[str] = []
+    store.seal_pager().arm(lambda _subject, reason: reasons.append(reason))
+    gate = _gate(store)
+
+    backend.down = True
+    try:
+        with (
+            caplog.at_level(logging.WARNING, logger="messagefoundry.api.approvals"),
+            pytest.raises(ApprovalError) as refused,
+        ):
+            await gate.list_executing()
+    finally:
+        backend.down = False
+    assert len(reasons) == 1
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "messagefoundry.api.approvals" and r.levelno == logging.WARNING
+    ]
+    assert warnings == [reasons[0]]
+    for text in (reasons[0], str(refused.value.detail)):
+        assert "Vault transit" in text
+        assert "refused" not in text
+        assert "nothing was done" not in text
+        assert "answer" not in text
+
+
+class _LostAuditSink(LoggingAlertSink):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lost: list[tuple[str, str]] = []
+
+    def audit_write_failed(self, name: str, *, action: str) -> None:
+        self.lost.append((name, action))
+
+
+async def test_an_outage_row_that_cannot_be_written_is_paged_under_its_own_key(
+    transit: tuple[MessageStore, FakeBackend, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row is best effort: during an Outage the append may fail too. The 503 still stands, the
+    loss is paged as ``audit_write_failed``, and under ``approval:<id>:seal-check``, so it cannot
+    fold into the page for a lost ``approval.requested`` or outcome row on the same request, which
+    is keyed ``approval:<id>``. The slot is spent either way, so a Vault that stays down is not
+    asked again on the next load."""
+    store, backend, path = transit
+    await _executing(store, path, "a-1")
+    store._row_sealer = TransitRowSealer(backend)  # nothing cached
+    sink = _LostAuditSink()
+    gate = ApprovalGate(
+        _StandingStore(store),
+        ApprovalsSettings(enabled=True, operations=["dead_letter_replay"], min_dwell_seconds=0.0),
+        resolve_identity=_resolve,
+        alert_sink=sink,
+    )
+
+    async def refuse(_action: str, **_kw: Any) -> None:
+        raise sqlite3.OperationalError("synthetic: the audit append is down too")
+
+    monkeypatch.setattr(gate._store, "record_audit", refuse)
+    backend.down = True
+    try:
+        for _ in range(2):
+            with pytest.raises(ApprovalError) as refused:
+                await gate.list_executing()
+            assert refused.value.status == 503
+    finally:
+        backend.down = False
+    assert sink.lost == [("approval:a-1:seal-check", _OUTAGE_ACTION)]
