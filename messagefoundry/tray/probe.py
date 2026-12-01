@@ -270,6 +270,13 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None, bo
         status = response.status_code
         coded = _carries_coding(response.headers)
         discarded = _has_encoded_body("GET", status, response.headers)
+        if discarded:
+            # The headers alone decide this reply, so it is logged and answered before the drain,
+            # which only returns the connection to the pool: a body that stalls or resets would
+            # otherwise raise out of here and read as DOWN, with no discard logged.
+            _note_reply(client, path, discarded=True, plain_whole=False)
+            _drain_raw(response)
+            return status, None, True
         chunks: list[bytes] = []
         total = 0
         whole = True
@@ -280,14 +287,27 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None, bo
             if total > MAX_PROBE_RESPONSE_BYTES:
                 whole = False
                 break
-            if not discarded:
-                chunks.append(chunk)
+            chunks.append(chunk)
     finally:
         response.close()
-    _note_reply(client, path, discarded=discarded, plain_whole=whole and not coded)
-    if discarded or not whole:
-        return status, None, discarded
+    _note_reply(client, path, discarded=False, plain_whole=whole and not coded)
+    if not whole:
+        return status, None, False
     return status, b"".join(chunks), False
+
+
+def _drain_raw(response: httpx.Response) -> None:
+    """Read a discarded reply's body raw, under :data:`MAX_PROBE_RESPONSE_BYTES`, so a clean one
+    returns its connection to the pool. A transport failure here is the end of a body nobody
+    reads, so it ends the drain and changes nothing; the caller closes the response."""
+    total = 0
+    try:
+        for chunk in response.iter_raw():
+            total += len(chunk)
+            if total > MAX_PROBE_RESPONSE_BYTES:
+                return
+    except httpx.HTTPError as exc:
+        log.debug("tray probe: the discarded body ended early (%s)", type(exc).__name__)
 
 
 def probe_health(client: httpx.Client) -> HealthProbe:

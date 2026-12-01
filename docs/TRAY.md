@@ -82,9 +82,9 @@ asks for an uncompressed reply and never inflates one, so it cannot read a compr
 the engine's, and it discards it unread. It reads that as `FOREIGN` on purpose: Start, Stop and
 Restart are greyed out, and a different program on the port is still flagged. Reading it as down
 instead would show a running service as `WEDGED` with Stop and Restart enabled on a healthy engine,
-and with the service stopped would hide a program squatting the port. `tray.log` records each
-discarded reply with a `WARNING` naming the path, at most on the 1st, 2nd, 4th, 8th and so on of a
-run, which is how you tell this case apart. The remedy is to stop the proxy compressing `/health`,
+and with the service stopped would hide a program squatting the port. `tray.log` records
+the 1st, 2nd, 4th, 8th and so on discarded reply of a run with a `WARNING` naming the path and the
+run's count so far, which is how you tell this case apart. The remedy is to stop the proxy compressing `/health`,
 or to point `engine_url` past it.
 
 Hover for a tooltip; the tray raises a brief balloon only on meaningful transitions (engine

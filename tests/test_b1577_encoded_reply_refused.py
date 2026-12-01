@@ -347,6 +347,57 @@ def test_an_encoded_health_reply_reads_foreign_never_down_or_ok(reply: _Reply) -
         assert tray_probe.probe_health(client) is HealthProbe.FOREIGN
 
 
+class _BreakingStream(httpx.SyncByteStream):
+    """A body that sends one chunk, then fails as a stalled or reset connection does."""
+
+    def __init__(self, error: httpx.HTTPError) -> None:
+        self._error = error
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield _BOMB[:512]
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout("synthetic stall"),
+        httpx.RemoteProtocolError("synthetic reset"),
+        httpx.ReadError("synthetic connection reset"),
+    ],
+    ids=["stall", "protocol-reset", "read-reset"],
+)
+def test_a_coded_health_that_breaks_mid_body_still_reads_foreign_and_logs(
+    error: httpx.HTTPError, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The Manager's follow-up brief, item 1: the headers alone decide a coded reply, so FOREIGN
+    and the discard line come before the drain. A body that stalls or resets used to raise out of
+    the drain and read DOWN, which shows a running service as WEDGED, with no discard logged."""
+    caplog.set_level(logging.WARNING, logger="messagefoundry.tray.probe")
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        headers = {"content-encoding": "gzip", "content-length": str(len(_BOMB))}
+        return httpx.Response(200, headers=headers, stream=_BreakingStream(error))
+
+    with httpx.Client(
+        base_url="http://127.0.0.1:8765", transport=httpx.MockTransport(_handle)
+    ) as client:
+        assert tray_probe.probe_health(client) is HealthProbe.FOREIGN
+    assert len(_lines(caplog, "/health", "discarded a reply")) == 1, caplog.text
+
+
+def test_a_plain_health_that_breaks_mid_body_still_reads_down() -> None:
+    """The control: a plain reply is still read, so a body that breaks off is a failed probe."""
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_BreakingStream(httpx.ReadTimeout("synthetic stall")))
+
+    with httpx.Client(
+        base_url="http://127.0.0.1:8765", transport=httpx.MockTransport(_handle)
+    ) as client:
+        assert tray_probe.probe_health(client) is HealthProbe.DOWN
+
+
 def test_the_same_engine_health_body_sent_plain_reads_ok() -> None:
     """The control: the body the gzipped case above carries reads OK when sent plain, so FOREIGN
     there comes from the coding alone."""
