@@ -214,9 +214,10 @@ RUNBOOK_NAME = "MEFOR-backlog-runbook.xlsx"
 RUNBOOK_SHEET = "Batch queue"
 #: The tab that lists each batch's ledger rows, one per line, under its Batch and Row headers.
 RUNBOOK_ROWS_SHEET = "Rows"
-#: A retired batch number. A row counts only under a Batch value that exactly matches a live batch,
-#: so a row listed only under EMPTY batches is not counted; one not read as closed is named in the
-#: EMPTY-only warning. Each warning shows up to ten row numbers.
+#: A retired batch number. A row counts only when one of its readable listings is under a Batch
+#: value that exactly matches a live batch, so a row whose readable listings are all under EMPTY
+#: batches is not counted; each such row not read as closed is in the EMPTY-only warning and its
+#: total. A warning that shows row numbers shows at most ten.
 RUNBOOK_EMPTY = "EMPTY"
 #: A State that starts with the whole word EMPTY, in any case, so "EMPTY (moved to 12)" is retired
 #: and "EMPTYING" is not. The runbook hooks name no EMPTY state, so this is the tile's own rule.
@@ -1496,8 +1497,9 @@ class Runbook:
 
     #: Batch number -> its State, upper-cased, as ``_repeated_state`` reads its lines, so
     #: "(blank)" only when every line's State cell is blank. EMPTY batches (``_is_empty``) stay in,
-    #: so a Rows tab value naming one matches it: its rows then go to the EMPTY-only warning, and
-    #: are not reported as under a value that matches no batch on the queue tab.
+    #: so a Rows tab value that exactly matches one is matched to it. A row not read as closed
+    #: whose readable listings are all under EMPTY batches then goes to the EMPTY-only warning,
+    #: and is not reported as under a value that matches no batch on the queue tab.
     states: dict[str, str]
     #: Batch number -> the ledger row numbers the Rows tab lists under it.
     members: dict[str, set[int]]
@@ -1555,15 +1557,17 @@ def runbook_batches(queue: Sequence[Sequence[str]], rows: Sequence[Sequence[str]
 
 def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
     """Batches by state, and their ledger rows, each counted once and closed as ``ledger`` reads
-    it. A row is counted only under a Rows tab Batch value that exactly matches a live batch on the
-    queue tab, a whole number such as 7.0 read as 7; a value such as "7, 8" or "Batch 7" matches
-    no batch, though it may name a live one. Retired EMPTY batches are left out. Of the rows not
-    counted, those ``ledger`` does not read as closed, including those with no status, are split
-    in two: ``empty_only``, listed only under EMPTY batches, and ``off_queue_rows``, under at least
-    one value that matches no batch on the queue tab. This covers only ``book.members``: a Rows
-    tab line with a blank Batch, or a Row that is not a whole number, is in no count or list here,
-    only in ``unreadable``. A row two batches share counts under each one's state, and once in
-    the totals."""
+    it. A row is counted when at least one of its readable listings is under a Rows tab Batch
+    value that exactly matches a live batch on the queue tab. A value matches a batch only when
+    the queue tab has a batch of that name, a whole number such as 7.0 read as 7, so "7, 8" or
+    "Batch 7" matches no batch unless the queue tab names one so, though it may name a live one.
+    Retired EMPTY batches are left out. Of the rows not counted, those ``ledger`` does not read as
+    closed, including those with no status, are split in two: ``empty_only``, whose readable
+    listings are all under EMPTY batches, and ``off_queue_rows``, with at least one readable
+    listing under a value that matches no batch on the queue tab. This covers only
+    ``book.members``: a Rows tab line with a blank Batch, or a Row that is not a whole number, is
+    in no count or list here, only in ``unreadable``, and a line with both blank is skipped and is
+    in neither. A row two batches share counts under each one's state, and once in the totals."""
     live = {b: s for b, s in book.states.items() if not _is_empty(s)}
     listed_by_state: dict[str, set[int]] = {}
     for b, s in live.items():
@@ -1609,8 +1613,9 @@ def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
 
 def _uncounted(got: Mapping[str, Any]) -> list[str]:
     """Warnings about unreadable Rows tab entries, off-queue batch values, and the uncounted rows
-    not read as closed: those listed only under EMPTY batches, and those under a value that
-    matches no batch. An empty list does not show that every row was counted."""
+    not read as closed: those whose readable listings are all under EMPTY batches, and those with
+    a readable listing under a value that matches no batch. An empty list does not show that
+    every row was counted."""
     return [
         f"{len(items)} {what}: {_some(items)}"
         for items, what in (
@@ -1622,15 +1627,16 @@ def _uncounted(got: Mapping[str, Any]) -> list[str]:
             ),
             (
                 got["empty_only"],
-                "rows are listed only under EMPTY batches and are not read as closed, so they "
-                "are not counted",
+                "rows not read as closed are not counted because none of their readable listings "
+                "exactly matches a live batch, and all of their readable listings are under "
+                "EMPTY batches",
             ),
             (
                 got["off_queue_rows"],
-                "rows are not read as closed, are under no Batch value that exactly matches a "
-                f"live batch on the {RUNBOOK_SHEET!r} tab, and are under a value that matches no "
-                "batch there, so they are not counted, though such a value may still name a live "
-                "batch",
+                "rows not read as closed are not counted because none of their readable listings "
+                f"exactly matches a live batch on the {RUNBOOK_SHEET!r} tab, and at least one "
+                "readable listing of each is under a value that matches no batch there, though "
+                "such a value may still name a live batch",
             ),
         )
         if items
@@ -1709,12 +1715,14 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
         "rows_closed": got["closed"],
         "rows_total": got["known"],
         "rows_listed": got["listed"],
-        "rows_total_is": "rows the Rows tab lists under a Batch value that exactly matches a live "
-        "batch, and that have a status in the vault census; rows_listed counts the distinct "
-        "readable rows under such a value, with or without a status. 7.0 matches batch 7, but a "
-        "value such as '7, 8' or 'Batch 7' matches no batch, so its rows are in neither count. A "
-        "row two batches share counts once here and under each one's state in rows_by_state, so "
-        "that breakdown can sum higher",
+        "rows_total_is": "distinct readable rows with at least one listing on the Rows tab under "
+        "a Batch value that exactly matches a live batch, and that have a status in the vault "
+        "census; rows_listed counts the same rows with or without a status. A value matches a "
+        f"batch only when the {RUNBOOK_SHEET!r} tab has a batch of that name, 7.0 read as 7. A "
+        "row whose readable listings are all under values that match no live batch, such as "
+        "'7, 8' or 'Batch 7' when the queue tab names no such batch, is in neither count, even if "
+        "the value names a live batch. A row two batches share counts once here and under each "
+        "one's state in rows_by_state, so that breakdown can sum higher",
         "closed_means": ROW_CLOSED_MEANS,
         "runbook_saved": saved.isoformat(timespec="seconds"),
         "vault_origin_main": v.sha,

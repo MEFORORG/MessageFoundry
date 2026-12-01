@@ -231,10 +231,12 @@ def forecast_note(snap: Snapshot) -> str:
 def batch_note(snap: Snapshot) -> str:
     saved = central(snap.detail("batch_progress").get("runbook_saved"))
     return (
-        "Ledger rows closed, of the rows the runbook's Rows tab lists under a Batch value that "
-        "exactly matches a live batch, as the vault ledger at origin/main reads them. A row under "
-        "a value such as '7, 8' is in no count. The percentage covers only those readable rows "
-        "with a known status" + (f"; workbook saved {saved}." if saved else ".")
+        "Share of ledger rows closed. The percentage covers only readable rows with at least one "
+        "listing on the runbook's Rows tab under a Batch value that exactly matches a live batch, "
+        "and only those with a known status. The vault ledger at origin/main gives only each "
+        "row's status. A row whose readable listings all match no live batch, such as '7, 8' "
+        "when the queue tab names no such batch, is in no count"
+        + (f"; workbook saved {saved}." if saved else ".")
     )
 
 
@@ -440,7 +442,9 @@ def facts(weeks: int) -> list[Fact]:
             "If filing stopped",
             _finish_or_never("no_filing_finish", "pace"),
         ),
-        # "Exact" because a row under a Batch value such as "7, 8" is in none of these counts.
+        # "Exact" because a row is in these counts only when one of its readable listings is under
+        # a Batch value that exactly matches a live batch; one listed only under values such as
+        # "7, 8", which the queue tab does not name, is in none of them.
         (
             "batch_progress",
             "rows_closed",

@@ -518,7 +518,9 @@ def test_batch_facts_label_rows_by_what_they_count() -> None:
     # Reason before this change to the PR: "Rows in batches" counted only rows with a known
     # status, and the rows listed under live batches had no line; then "Rows listed" did not say
     # it counts only rows under live batches. Reason at 8a62ebc5e: the labels and the note read
-    # as every row in the live batches, though a row under a value such as "7, 8" is in no count.
+    # as every row in the live batches, though a row listed only under values such as "7, 8",
+    # which match no batch on the queue tab, is in no count. Reason at 838122ff0: the note said a
+    # row under "7, 8" is in no count, though one also listed under batch 7 is counted.
     detail = {"rows_closed": 3, "rows_total": 4, "rows_listed": 6}
     data = {"metrics": [{"id": "batch_progress", "value": 75.0, "detail": detail}]}
     rows = _rows(data)
@@ -534,10 +536,11 @@ def test_batch_facts_label_rows_by_what_they_count() -> None:
     )
     note = rows["batch_progress"]["note"]
     assert note == (
-        "Ledger rows closed, of the rows the runbook's Rows tab lists under a Batch value that "
-        "exactly matches a live batch, as the vault ledger at origin/main reads them. A row under "
-        "a value such as '7, 8' is in no count. The percentage covers only those readable rows "
-        "with a known status."
+        "Share of ledger rows closed. The percentage covers only readable rows with at least one "
+        "listing on the runbook's Rows tab under a Batch value that exactly matches a live batch, "
+        "and only those with a known status. The vault ledger at origin/main gives only each "
+        "row's status. A row whose readable listings all match no live batch, such as '7, 8' "
+        "when the queue tab names no such batch, is in no count."
     )
 
 

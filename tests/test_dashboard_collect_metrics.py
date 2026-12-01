@@ -1777,12 +1777,45 @@ def test_batch_progress_counts_the_rows_tab_against_the_ledger(tmp_path: Path) -
 
 
 _ROWS_TOTAL_IS = (
-    "rows the Rows tab lists under a Batch value that exactly matches a live batch, and that have "
-    "a status in the vault census; rows_listed counts the distinct readable rows under such a "
-    "value, with or without a status. 7.0 matches batch 7, but a value such as '7, 8' or "
-    "'Batch 7' matches no batch, so its rows are in neither count. A row two batches share counts "
-    "once here and under each one's state in rows_by_state, so that breakdown can sum higher"
+    "distinct readable rows with at least one listing on the Rows tab under a Batch value that "
+    "exactly matches a live batch, and that have a status in the vault census; rows_listed counts "
+    "the same rows with or without a status. A value matches a batch only when the 'Batch queue' "
+    "tab has a batch of that name, 7.0 read as 7. A row whose readable listings are all under "
+    "values that match no live batch, such as '7, 8' or 'Batch 7' when the queue tab names no "
+    "such batch, is in neither count, even if the value names a live batch. A row two batches "
+    "share counts once here and under each one's state in rows_by_state, so that breakdown can "
+    "sum higher"
 )
+
+
+@pytest.mark.parametrize("value", ["7, 8", "Batch 7"])
+def test_a_row_also_listed_under_an_exact_live_batch_is_counted(tmp_path: Path, value: str) -> None:
+    # Reason at 838122ff0: rows_total_is said a row under "7, 8" was in neither count, though 101,
+    # also listed under batch 7, is in rows_listed and rows_total.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "FREE")),
+            "Rows": _sheet([("Batch", "Row"), (7, 101), (value, 101), (8, 102)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (50.0, 2, 2)
+    # Only the value is warned of; 101 is counted, so no uncounted-row warning names it.
+    assert m.detail["partial_error"] == f"1 {_OFF_QUEUE_VALUES}: {value}"
+    assert m.detail["rows_total_is"] == _ROWS_TOTAL_IS
+
+
+def test_a_queue_batch_named_like_a_list_is_an_exact_match(tmp_path: Path) -> None:
+    # Control for the text: when the queue tab has a batch named "7, 8", that value matches it.
+    book = _book(
+        {
+            "Batch queue": _sheet([("Batch", "State"), (7, "FREE"), ("7, 8", "FREE")]),
+            "Rows": _sheet([("Batch", "Row"), (7, 102), ("7, 8", 101)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (50.0, 2, 2)
+    assert "partial_error" not in m.detail
 
 
 def test_batch_progress_says_which_rows_and_batches_it_could_not_read(tmp_path: Path) -> None:
@@ -1996,15 +2029,45 @@ def test_a_broken_workbook_is_named_before_the_vault_is_read(tmp_path: Path) -> 
 
 #: 616c9ed73's warning, kept: every row it named is still named here.
 _EMPTY_ONLY = (
-    "rows are listed only under EMPTY batches and are not read as closed, so they are not counted"
+    "rows not read as closed are not counted because none of their readable listings exactly "
+    "matches a live batch, and all of their readable listings are under EMPTY batches"
 )
-#: Rows under a Batch value that matches no batch on the queue tab, and under no value that
-#: exactly matches a live batch. Such a value may still name a live batch, as "7, 8" does.
+#: Rows with a readable listing under a Batch value that matches no batch on the queue tab, and
+#: none that exactly matches a live batch. Such a value may still name a live batch, as "7, 8" does.
 _OFF_QUEUE_ROWS = (
-    "rows are not read as closed, are under no Batch value that exactly matches a live batch on "
-    "the 'Batch queue' tab, and are under a value that matches no batch there, so they are not "
-    "counted, though such a value may still name a live batch"
+    "rows not read as closed are not counted because none of their readable listings exactly "
+    "matches a live batch on the 'Batch queue' tab, and at least one readable listing of each is "
+    "under a value that matches no batch there, though such a value may still name a live batch"
 )
+
+
+@pytest.mark.parametrize(
+    ("rows", "warning"),
+    [
+        # 101 is listed under EMPTY batch 8 and, unreadably, under live batch 7.
+        ([(7, 102), (8, 101), (7, "#101")], f"1 {_EMPTY_ONLY}: 101"),
+        # 101 is listed under off-queue value 8a and, unreadably, under live batch 7.
+        ([(7, 102), ("8a", 101), (7, "#101")], f"1 {_OFF_QUEUE_ROWS}: 101"),
+    ],
+)
+def test_uncounted_row_warnings_speak_only_of_readable_listings(
+    tmp_path: Path, rows: list[tuple[str | int, str | int]], warning: str
+) -> None:
+    # Reason at 838122ff0: the warnings said where a row is listed, and that it is not counted
+    # because it is not closed, though an unreadable listing of 101 under live batch 7 exists.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "EMPTY")),
+            "Rows": _sheet([("Batch", "Row"), *rows]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.detail["rows_total"], m.detail["rows_listed"]) == (1, 1)
+    warnings = m.detail["partial_error"].split("; ")
+    assert "1 'Rows' tab entries are unreadable: batch 7 row #101" in warnings
+    assert warning in warnings
+
+
 _OFF_QUEUE_VALUES = (
     "batch values on the 'Rows' tab do not match the 'Batch queue' tab; a value may name more "
     "than one batch"
@@ -2308,7 +2371,7 @@ def test_rowless_warning_and_rows_listed_count_only_exact_matches(
         "matches them: 8"
     ) in warnings
     assert f"1 {_OFF_QUEUE_ROWS}: 101" in warnings
-    assert "all" not in m.detail["rows_total_is"].split()
+    assert "counts all" not in m.detail["rows_total_is"]
     assert m.detail["rows_total_is"] == _ROWS_TOTAL_IS
 
 
@@ -2466,12 +2529,15 @@ def test_exit_text_says_a_figure_may_be_wrong() -> None:
     # Reason at 8a62ebc5e: "removed its own temporary directories" could be read as every run's,
     # though the sweep keeps any under two hours old and ignores an error listing them.
     assert "removed its own temporary directories" not in build
+    # Reason at 838122ff0: the text left out that exit 0 also needs the sweep to find no folder
+    # over two hours old that it could not remove.
     assert (
         "0 when the page was written, the collector found no metric error, no partial_error and "
-        "no cleanup failure, and the temporary directory this run made, which holds the "
-        "collector's work directory, was removed; directories from other runs may remain, at "
-        "least any under two hours old and any the sweep could not list; this does not prove "
-        "that every figure is right;"
+        "no cleanup failure, the temporary directory this run made, which holds the collector's "
+        "work directory, was removed, and the sweep found no directory older than two hours that "
+        "it could not remove; directories from other runs may remain, at least any under two "
+        "hours old and any the sweep could not list; this does not prove that every figure is "
+        "right;"
     ) in build
 
 
