@@ -83,6 +83,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from operator import itemgetter
 from pathlib import PurePath
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, TypeVar
 
 from messagefoundry.config.models import (
@@ -1591,10 +1592,12 @@ def _not_approved(paramiko: Any, attribute: str, approved: frozenset[str]) -> li
     Reads the library's own preferred list rather than a hardcoded one, so the subtraction stays
     correct across paramiko versions. If that attribute ever disappears the result is an EMPTY deny
     list, which would silently restore the weak proposals -- so the negotiation tests in
-    ``tests/test_remotefile_transport.py`` assert the derived deny list is NON-EMPTY, for each arm,
-    rather than trusting this to have found something.
+    ``tests/test_remotefile_transport.py`` assert the derived deny list is NON-EMPTY for the MAC and
+    cipher arms, rather than trusting this to have found something. The host-key arm's list is empty
+    against paramiko 5.1.0, which offers only approved names, so ``tests/test_sftp_host_key_floor.py``
+    checks it against a list with names to deny instead (BACKLOG #4648).
 
-    One body serves both arms (MAC and cipher) deliberately: a second copy would drift, and the copy
+    One body serves every arm (MAC, cipher, host key) deliberately: a second copy would drift, and the copy
     that drifted would be the one asserting safety.
     """
     offered = getattr(paramiko.Transport, attribute, None)
@@ -1840,7 +1843,8 @@ def _sftp_slow_peer(
 
     paramiko also waits at most ``Transport.handshake_timeout``, 15 s, for the server's first
     key-exchange message. ``SSHClient.connect`` has no keyword for it; only a custom
-    ``transport_factory`` could change it, and this connector passes none. Past it the thread
+    ``transport_factory`` could change it. This connector passes one since BACKLOG #4648, for the
+    host-key floor, and it leaves ``handshake_timeout`` at paramiko's default. Past it the thread
     raises a bare ``EOFError``, which is transient as a dropped connection.
     """
     if isinstance(exc, paramiko.AuthenticationException):
@@ -1867,6 +1871,81 @@ def _sftp_slow_peer(
 #: Smallest RSA modulus the SFTP connector authenticates with (BACKLOG #1352). 2048, matching owner
 #: rulings R2 and R6 for keys that face a counterparty; not the 3072 the JWS signer uses.
 _SFTP_MIN_RSA_BITS = 2048
+
+#: Server host-key algorithms this connector will ACCEPT (BACKLOG #4648). Same shape as
+#: :data:`_APPROVED_SFTP_MACS`: an allow-list, subtracted by :func:`_disabled_sftp_host_keys` from
+#: whatever the installed paramiko offers, so a name a future release adds stays out until it is
+#: approved here. Measured against paramiko 5.1.0, whose ``_preferred_keys`` offers exactly these
+#: six, the derived deny list is empty today. It is passed on every connect all the same, so a
+#: release that offers ``ssh-rsa`` (an RSA signature over SHA-1) or ``ssh-dss`` again has it refused
+#: rather than proposed. paramiko also proposes the ``-cert-v01@openssh.com`` form of each name
+#: that survives this list, which the list cannot name. The size of the key the server then
+#: presents, in either form, is checked apart, against :data:`_SFTP_HOST_KEY_MIN_BITS`, because an
+#: algorithm name does not bound a key's size; a type that table does not name is refused.
+_APPROVED_SFTP_HOST_KEYS = frozenset(
+    {
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+    }
+)
+
+#: The smallest server host key accepted, in bits, by the key type paramiko reports for it
+#: (BACKLOG #4648). An RSA host key is reported as ``ssh-rsa`` whichever ``rsa-sha2-*`` signature
+#: it made, and is held to the floor the connector's own RSA key meets. An ECDSA key's size is its
+#: curve's, and Ed25519 has one size, so those entries only state what the allow-list admits. A key
+#: type with no entry here is refused: nothing can pass the floor by being unknown to it.
+_SFTP_HOST_KEY_MIN_BITS: Mapping[str, int] = MappingProxyType(
+    {
+        "ssh-rsa": _SFTP_MIN_RSA_BITS,
+        "ssh-ed25519": 256,
+        "ecdsa-sha2-nistp256": 256,
+        "ecdsa-sha2-nistp384": 384,
+        "ecdsa-sha2-nistp521": 521,
+    }
+)
+
+
+def _disabled_sftp_host_keys(paramiko: Any) -> list[str]:
+    """Every host-key algorithm the installed paramiko would offer that is NOT in
+    :data:`_APPROVED_SFTP_HOST_KEYS`."""
+    return _not_approved(paramiko, "_preferred_keys", _APPROVED_SFTP_HOST_KEYS)
+
+
+def _refuse_weak_host_key(key: Any, *, connection: str, after_login: bool = False) -> None:
+    """Raise a permanent :class:`_RemoteError` if the server's host ``key`` is under
+    :data:`_SFTP_HOST_KEY_MIN_BITS` for its type, or of a type that table does not name
+    (BACKLOG #4648). The text names the cause and the fix, and no host or path. ``after_login``
+    is the backstop's case in :meth:`_SftpClient._dial`: the credential has been sent by then, and
+    the text says so, so the operator knows to rotate it."""
+    kind = str(key.get_name())
+    bits = int(key.get_bits())
+    floor = _SFTP_HOST_KEY_MIN_BITS.get(kind)
+    if floor is not None and bits >= floor:
+        return
+    shown = f"RSA-{bits}" if kind == "ssh-rsa" else f"{kind} ({bits}-bit)"
+    why = (
+        f"below the {floor}-bit floor for a server host key"
+        if floor is not None
+        else "a type the connector does not accept"
+    )
+    when = (
+        "refused only after login, so the credential WAS sent to this server; rotate it"
+        if after_login
+        else "refused after the key exchange and before login, so no credential was sent"
+    )
+    raise _RemoteError(
+        f"{hop_name_prefix(connection)}SFTP server presented an {shown} host key, {why}; {when} "
+        "(BACKLOG #4648). Have the server's operator install an Ed25519 or ECDSA host key, or an "
+        f"RSA host key of at least {_SFTP_MIN_RSA_BITS} bits, then update known_hosts with it.",
+        permanent=True,
+        # Every queued row would meet the same server key, so the lane stops on it rather than
+        # dead-lettering the backlog one row at a time (BACKLOG #2083).
+        config_fault=True,
+    )
 
 
 def _refuse_sftp_key_wrap(private_key: object, key_password: object) -> None:
@@ -2125,12 +2204,19 @@ class _SftpClient(_RemoteClient):
         # one. This shipped as ``{"mac": ...}`` and was therefore INERT from the day it landed: a
         # real handshake against a server pinned to 3des-cbc and hmac-md5 COMPLETED through it.
         # Do not "tidy" these to the singular names that read more naturally beside the helpers.
+        # "keys" is the server host-key allow-list (BACKLOG #4648); the factory below checks the
+        # size of the key the server then presents, before any credential is sent.
         disabled = {
             "macs": _disabled_sftp_macs(paramiko),
             "ciphers": _disabled_sftp_ciphers(paramiko),
+            "keys": _disabled_sftp_host_keys(paramiko),
         }
+        floored: list[bool] = []
         client.connect(
             disabled_algorithms=disabled,
+            transport_factory=self._floored_transport(
+                paramiko, floored, lambda: self._known_keys(client)
+            ),
             hostname=self._host,
             port=self._port,
             username=str(self._user) if self._user else None,
@@ -2147,6 +2233,75 @@ class _SftpClient(_RemoteClient):
             allow_agent=False,
             look_for_keys=False,
         )
+        if not floored:
+            # A backstop, so the floor cannot fail open: a paramiko that started the key exchange
+            # some other way never ran the check in the factory's start_client. The login has
+            # happened by now, so the refusal says the credential was sent. A client with no
+            # transport to read is refused too, rather than passed unchecked.
+            transport = client.get_transport()
+            if transport is None:
+                raise _RemoteError(
+                    f"{hop_name_prefix(self._name)}SFTP connected with no transport whose host key "
+                    "could be checked against the floor (BACKLOG #4648); refused",
+                    permanent=True,
+                )
+            _refuse_weak_host_key(
+                transport.get_remote_server_key(), connection=self._name, after_login=True
+            )
+
+    def _known_keys(self, client: Any) -> Any:
+        """The host keys known for this server, read the way ``SSHClient.connect`` reads them:
+        the system file first, then the client's own (the ``known_hosts`` file and the escape's
+        pin). ``None`` when neither names the server. ``_system_host_keys`` is paramiko's private
+        attribute, read only to mirror ``connect``'s own lookup."""
+        name = self._host if self._port == 22 else f"[{self._host}]:{self._port}"
+        for keys in (getattr(client, "_system_host_keys", None), client.get_host_keys()):
+            found = keys.get(name) if keys is not None else None
+            if found is not None:
+                return found
+        return None
+
+    def _floored_transport(
+        self, paramiko: Any, floored: list[bool], known_keys: Callable[[], Any]
+    ) -> Callable[..., Any]:
+        """A ``transport_factory`` for ``SSHClient.connect`` whose transport refuses a weak server
+        host key (BACKLOG #4648).
+
+        ``connect`` runs the key exchange in ``start_client``, then checks the host key against
+        known_hosts or the missing-key policy, then authenticates. Neither check sees the key's
+        size, and a key known_hosts names passes no policy at all. So the floor is checked here,
+        when ``start_client`` returns: after the server has proved it holds the key, and before
+        any credential is sent. The refusal propagates out of ``connect`` unmapped, and
+        :meth:`_connect` closes the client, which closes this transport. A check that ran appends
+        to ``floored``, so :meth:`_dial` can run its backstop when none did.
+
+        With an ``event``, ``start_client`` returns before the key exchange has run, so there is
+        no key to read yet; that call is left to the backstop. ``connect`` passes none.
+
+        A key that differs from the one ``known_hosts`` names for the server is not judged here:
+        ``connect`` refuses it next, before login, as a mismatch, which is what it may be, an
+        impersonation. Judging its size first would report it as a weak key and send the operator
+        to edit ``known_hosts``."""
+        connection = self._name
+
+        def factory(sock: Any, **kwargs: Any) -> Any:
+            transport = paramiko.Transport(sock, **kwargs)
+            start_client = transport.start_client
+
+            def start_client_with_floor(event: Any = None, timeout: Any = None) -> None:
+                start_client(event=event, timeout=timeout)
+                if event is None:
+                    key = transport.get_remote_server_key()
+                    known = known_keys()
+                    if known is not None and known.get(key.get_name()) != key:
+                        return  # a mismatch: connect refuses it next, before login
+                    _refuse_weak_host_key(key, connection=connection)
+                    floored.append(True)
+
+            transport.start_client = start_client_with_floor
+            return transport
+
+        return factory
 
     def _pin_escape_key(self, hostname: str, key: Any) -> None:
         """Keep the first key the escape accepts. Two first logins racing in worker threads may
