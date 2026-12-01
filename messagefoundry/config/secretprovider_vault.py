@@ -65,7 +65,8 @@ _VAULT_KV_CONNECTOR = "Vault KV secret provider"
 #
 # BACKLOG #2851: both are REQUIRED and always handed to hvac. Given None, hvac reads VAULT_ADDR,
 # VAULT_TOKEN and then ~/.vault-token, which in an operator's shell are the operator's own Vault and
-# token. So an unset or empty variable refuses, with the fixed text below, rather than fall back.
+# token. So an unset or empty variable refuses, with fixed text (the address's below, the
+# token's from engine_secrets.vault_token_unset), rather than fall back.
 # The twin of store/keyprovider_vault.py's.
 _ENV_ADDR = "MEFOR_SECRETS_VAULT_ADDR"
 _ENV_TOKEN = "MEFOR_SECRETS_VAULT_TOKEN"  # nosec B105 — the env-var NAME, not a token value
@@ -79,8 +80,8 @@ _ENV_KV_MOUNT = "MEFOR_SECRETS_VAULT_KV_MOUNT"
 #: not reach this hop yet.)
 _ENV_CA_FILE = "MEFOR_SECRETS_VAULT_CA_FILE"
 
-#: The refusals for an unset address or token: fixed text naming the variable, never a value. One
-#: text each, for the provider and ``check-privileges`` alike (BACKLOG #2851).
+#: The refusal for an unset address: fixed text naming the variable, never a value, for the
+#: provider and ``check-privileges`` alike (BACKLOG #2851). The token's is :func:`_token_unset`.
 _ADDR_UNSET = (
     f"{_ENV_ADDR} is not set or is empty, so the connector-secret Vault is not known. The engine "
     f"sends its token only to the address named there, never to VAULT_ADDR. Set it in the "
