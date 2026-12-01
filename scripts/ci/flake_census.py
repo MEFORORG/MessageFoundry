@@ -57,11 +57,10 @@ because the web console suite runs with its own rootdir and reports ``tests/...`
 A CANDIDATE is a test that failed UNTOUCHED on at least two distinct changes in the window. A change
 is a pull request where one can be read (the queue ref, or the ``(#<n>)`` squash suffix of a
 ``push`` or ``schedule`` run's head commit), else the head commit. Being a candidate is a lead to
-read, NOT a way into the quarantine. The rulings ``tests/timing_quarantine.txt`` records (its THE
-SELECTION RULE paragraph holds the full wording) admit only the tests they cover: the first, tests
-that failed in its fixed window of 2026-10-27 16Z to 2026-10-29 15Z, plus tests #4773 names; the
-second, only the two tests it names. Any other test needs a new owner ruling, which this script
-cannot give.
+read, NOT a way into the quarantine. Only the rules in ``tests/timing_quarantine.txt`` (*THE
+SELECTION RULE*) decide what may enter. This census is wider: it also counts runs on ``main`` and
+other time windows, so being a candidate does not show that a test meets them. A test those rules
+do not already admit needs a new owner ruling, which this script cannot give.
 
 KNOWN LIMITS. At least these can still misread:
 
