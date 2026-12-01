@@ -12,11 +12,10 @@ provider, unlike the live :func:`~messagefoundry.config.db_lookup.db_lookup` exc
 
 **Value + caveats.** Epoch seconds. In a **Router** it is the message's ingress receipt time; in a
 **Handler** it is when the message was handed to the transform stage (within the router's processing time
-of receipt — sub-second on a healthy pipeline). At least these claims carry the row's ``created_at``
-into the run on SQLite, Postgres and SQL Server: the single FIFO claim, the batched FIFO claim and the
-pooled ``claim_fifo_heads`` (SQL Server's batched claim since BACKLOG #7167). It is ``None`` **outside
-a run** (no active value, e.g. a helper called directly or a test), and would be ``None`` inside one
-on any claim path that left the column out. A Handler or helper that uses it **must tolerate
+of receipt — sub-second on a healthy pipeline). The value is the claimed row's ``created_at``; which
+claims carry it is stated once, on ``OutboxItem.created_at`` in :mod:`messagefoundry.store.store`. It
+is ``None`` **outside a run** (no active value, e.g. a helper called directly or a test), and inside
+one wherever the claim left the column out. A Handler or helper that uses it **must tolerate
 ``None``** without reading a clock (leave the field empty, or use a value already in the message).
 
 **Layering (CLAUDE.md §4).** This config-layer module owns only the active-value holder + the accessor +
@@ -75,7 +74,7 @@ def current_ingest_time() -> float | None:
         if ts is not None and not msg["OBR-7"]:
             msg["OBR-7"] = time.strftime("%Y%m%d%H%M%S", time.gmtime(ts))
 
-    ``None`` outside a router/transform run (the module docstring says where else). Re-run-stable — the
+    ``None`` outside a router/transform run, and where the module docstring says. Re-run-stable — the
     same message re-derives the same value (it's the persisted enqueue time, not a live clock read), so
     using it keeps a transform pure for at-least-once (unlike :func:`db_lookup`).
 

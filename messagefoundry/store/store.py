@@ -1404,7 +1404,7 @@ class OutboxItem:
     # is outbound-only (it runs the full ingress -> routed -> outbound pipeline, store/sqlserver.py
     # header). SQLite and Postgres surface it everywhere; the SS single FIFO claim now projects it too
     # (ADR 0082 #134 — the batch delivery body needs the head's created_at for BHS-7 / the coalescing
-    # deadline).
+    # deadline), and so does the SS batched FIFO claim (BACKLOG #7167).
     created_at: float | None = None
     # Set only by ``claim_fifo_heads``, on a row whose body could not be opened for a reason that
     # is not the row (a key service that gave no verdict, a failed store read, a failed dead-letter

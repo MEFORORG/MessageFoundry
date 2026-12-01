@@ -76,6 +76,11 @@ commit, off the lock; an undecryptable row is dead-lettered standalone and dropp
 > no transforms") was a leftover from before the SQL Server store promotion and is **fixed by this ADR**:
 > `created_at` is `None` on SQL Server only because the single claim's OUTPUT omits that column, *not*
 > because SQL Server is outbound-only.
+>
+> *Note, 2026-11-30: the `created_at` statements in this ADR record the design at the time and are
+> superseded. The single FIFO claim later projected `created_at`, and BACKLOG #7167 made the batch
+> claim's OUTPUT below project it too. `OutboxItem.created_at` in `store/store.py` states which claims
+> carry it now.*
 
 SQL Server uses **SELECT-then-UPDATE in ONE transaction** — the same shape the SQLite impl already uses,
 with the single claim's `UPDLOCK, ROWLOCK` **no-READPAST** lock providing the head-of-line *blocking* that
@@ -110,10 +115,8 @@ Why this is correct:
 * STEP 3's `UPDATE … WHERE id IN (…)` claims exactly that due prefix; the `AND status=@pending` is a
   belt-and-suspenders guard (the held U-locks already prevent another claimer). OUTPUT projects the **same
   fields as the single claim** (NO `created_at` — its OUTPUT omits it; the worker's ingest-time is
-  therefore `None` on SQL Server, consistent with the single claim. *Note, 2026-11-30: superseded. The
-  single claim later projected `created_at`, and BACKLOG #7167 made this OUTPUT project it too, so the
-  batched claim's items carry it and the worker's ingest time is set on SQL Server as elsewhere.*),
-  **plus `inserted.seq`** — the
+  therefore `None` on SQL Server, consistent with the single claim; superseded, see the 2026-11-30
+  note above), **plus `inserted.seq`** — the
   plaintext FIFO tiebreak (never PHI) used only to re-establish the lane's oldest-first order in memory
   (the OUTPUT clause does not guarantee row order). The H1 `epoch_guard` is appended verbatim so a fenced
   ex-leader claims 0 rows.

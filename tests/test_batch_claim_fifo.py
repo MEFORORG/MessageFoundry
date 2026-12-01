@@ -382,16 +382,20 @@ async def test_batch_items_carry_created_at_like_the_single_claim(store: Any) ->
     assert len(items) == len(times)
     assert [it.created_at for it in items] == pytest.approx(times)
     # The ROUTED stage feeds the transform worker that Handlers run in. Its rows are written by the
-    # route handoff, so compare against the single claim's value for the same row.
+    # route handoff, so compare each item against the single claim's value for the same row: release
+    # the batch, then single-claim each head in turn and take it out of the lane.
     routed = "IB_CREATED_AT_ROUTED"
     await _seed_routed(store, routed, times)
     batch = await store.claim_next_fifo_batch(routed, now=200.0, stage=Stage.ROUTED.value, limit=8)
     assert len(batch) == len(times)
     assert all(it.created_at is not None for it in batch)
     await store.release_claimed([it.id for it in batch])
-    single = await store.claim_next_fifo(routed, now=200.0, stage=Stage.ROUTED.value)
-    assert single is not None and single.id == batch[0].id
-    assert single.created_at == pytest.approx(batch[0].created_at)
+    for item in batch:
+        single = await store.claim_next_fifo(routed, now=200.0, stage=Stage.ROUTED.value)
+        assert single is not None and single.id == item.id
+        assert single.created_at is not None
+        assert item.created_at == pytest.approx(single.created_at)
+        await store.dead_letter_now(single.id, "test: next head")
 
 
 async def test_empty_lane_returns_empty(store: Any) -> None:

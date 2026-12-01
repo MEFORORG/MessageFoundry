@@ -210,7 +210,9 @@ not a boundary) and recorded here rather than chased into diminishing-returns pr
   justification for the decorated-scope gate; widening `impure-transform` would re-introduce that false
   positive and red the samples gate. (Note, 2026-11-30: BACKLOG #7167 removed that fallback from the
   sample, which now leaves the timestamp empty when there is no ingest time, so the sample no longer
-  supplies this reason. The rule's scope is not changed here; whether to widen it is open.)
+  supplies this reason, and the narrow scope is now a known miss of that shape rather than a false
+  positive avoided. The rule's scope is not changed here; whether to widen it is an open finding of
+  the #7167 change, named on its pull request for filing.)
 - **Non-recursive** (`glob("*.py")`, no subdirs) — mirrors the existing `_check_raise_fstring` convention.
 - **Trusted-identifier concat** (`"select … from " + TABLE`, PHI parameterized) still nudges — SQL cannot
   parameterize an identifier, so the concatenation reminder is intentional (silence it with a literal
