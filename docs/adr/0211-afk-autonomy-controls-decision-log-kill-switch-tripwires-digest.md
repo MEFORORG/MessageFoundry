@@ -169,15 +169,14 @@ rule `decision.ps1`'s header (TAGS) cites. It reads the `-Window` days ending th
 
 - It lists, in one form, the id, seat and item of each **decision** whose `tags` or note
   contains the word `refusal-affected-work`, with one warning where its class is not `C`, ignoring
-  case and surrounding spaces.
-  Other records with the word are only counted, since their kind is not `decision`; they may be
+  case. Other records with the word are only counted, since their kind is not `decision`; they may be
   mentions, or decisions with a missing or wrong kind. A record that only mentions the word also
   matches.
 - It prints no outcome, undo, `ref` or `buildsOn` field, and the line's form never depends on
   links. But the id, seat, item and class it prints can still let a reader match a decision to one
   in the blind sample, or can contain link text someone typed. This section does not prevent that.
-  Opening log records before rating can show a blind choice. The section says to rate first, but
-  nothing enforces that.
+  Log records can show a blind choice from this day or another. The section always says so, but
+  nothing prevents it.
 - Other sections can still show a tagged decision's recommendation or outcome, as they did before
   this section existed: at least "Decisions by class", for each of the day's decisions outside the
   blind sample, and "Class C questions", for every open Class C decision. That text can give away a
@@ -323,7 +322,8 @@ failure in PowerShell's binder (a rejected value, or an ambiguous name such as `
 and `-ThresholdsFile`) or a crash the caller catches, sets no exit code of its own. The caller's
 `$LASTEXITCODE` can then hold an earlier value, 10 included, or one left by a command the script
 ran, so it proves nothing, and `$?` cannot tell such a failure from a real exit 10. The rules for
-an in-process caller (the script's header, IT FAILS CLOSED): read that header for the full rules. NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
+an in-process caller are in the script's header, under IT FAILS CLOSED. Follow them there.
+NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
 revert or PR close to undo the act, no Class C path touched, and live state read this turn, which
 the gate cannot see, so the session still checks those. The script's header lists the gate's own
 conditions; in short, NO-REVIEW needs all of them:

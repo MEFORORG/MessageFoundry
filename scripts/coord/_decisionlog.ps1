@@ -179,8 +179,9 @@ function Test-DecisionTagged($Record, [string]$Tag) {
     # dictionaries (their keys and values), and matches each string, number or boolean on its own;
     # null is skipped. Bare means no ASCII letter, digit, hyphen or underscore on either side, so
     # `<tag>-extra` or `x_<tag>` does not match, while any space, comma, semicolon, quote, bracket
-    # or backtick beside it does. A dictionary is walked through .Keys and .Values, never by
-    # foreach over it, and each object is walked once, so a structure that holds itself ends. The
+    # or backtick beside it does. A dictionary is walked through its GetEnumerator() method, which a
+    # key named Keys, Values or GetEnumerator cannot shadow as it shadows a property, pushing each
+    # entry's key and value. Each object is walked once, so a structure that holds itself ends. The
     # data is never turned into JSON text first: that would write a newline before the word as `\n`,
     # and the `n` would stop the match. A record that only mentions the word still matches, because
     # an extra line is safer than a missed record (decision.ps1's header, TAGS).
@@ -198,8 +199,7 @@ function Test-DecisionTagged($Record, [string]$Tag) {
         }
         if (-not $seen.Add($t)) { continue }
         if ($t -is [System.Collections.IDictionary]) {
-            foreach ($k in @($t.Keys)) { $todo.Push($k) }
-            foreach ($v in @($t.Values)) { $todo.Push($v) }
+            foreach ($e in $t.GetEnumerator()) { $todo.Push($e.Key); $todo.Push($e.Value) }
         } elseif ($t -is [System.Management.Automation.PSCustomObject]) {
             foreach ($p in $t.PSObject.Properties) { $todo.Push($p.Name); $todo.Push($p.Value) }
         } elseif ($t -is [System.Collections.IEnumerable]) {

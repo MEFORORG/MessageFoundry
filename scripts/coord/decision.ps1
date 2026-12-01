@@ -52,15 +52,16 @@
       -Gate: A caller must set `$global:LASTEXITCODE = 1` immediately before each call, and must
         treat the result as NO-REVIEW only if the call did not throw, the code is 10, and the last
         line this call printed to its output is exactly `NO-REVIEW`. Use a fresh output variable
-        for each call. This rule is for `-Gate` without `-Json`, because JSON output does not end
-        with the bare word.
+        for each call. With `-Json`, the output does not end with the bare word, so an in-process
+        caller must never treat the result as NO-REVIEW.
       -Log: A caller must not take 0 as proof that the record was logged. It must check that this
         call printed `LOGGED <id>`. If that line is missing, the record may still have been logged,
-        so the caller must check the log before trying again. A record in the log is not a gate
-        answer. For an unreviewed Class B decision, if this call printed no `GATE <word>`, treat
-        the answer as REVIEW. At least two callers do not follow this rule: `digest.ps1 -Rate` does
-        not check for that line, and `afk-tripwire.ps1` treats a missing line as proof that nothing
-        was recorded, which may be wrong.
+        so the caller must check the log before trying again. A saved gate answer is not permission
+        to act. For an unreviewed Class B decision, if this call printed no `GATE <word>`, do not
+        act on its result. A saved HALT still means do not act. At least two callers do not follow
+        the `LOGGED` rule: `digest.ps1 -Rate` does not check for `LOGGED <id>`, and
+        `afk-tripwire.ps1` treats a missing `LOGGED <id>` as proof that nothing was recorded, which
+        may be wrong.
     Under `pwsh -File` a binder failure exits 1. A read that fails, a seat that cannot be named, and a cost reading
     that is UNKNOWN all answer REVIEW. HALT comes from the cost rung only, and is checked first; the
     Lander is exempt from it (korus roles/COMMON.md, The three usage states). The gate stops at the
@@ -111,7 +112,7 @@
     covers records containing the word in `tags` or the note, where that text told seats to put it
     until this field existed: decisions listed, others counted. A record that only mentions the
     word matches too. ADR 0211 section 5 says what it prints and what it can miss. It reads only
-    the -Window days ending its -Day, 60 by default, and says so when a read was incomplete.
+    the -Window days ending its -Day, 60 by default, and says so when it knows a read was incomplete.
 
     AN UNKNOWN PARAMETER OR AN EXTRA VALUE IS REFUSED, exit 2, before anything is read or written.
     The script takes named parameters only, so a misspelt -Tags, or a second value after -Tag,

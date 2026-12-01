@@ -467,39 +467,47 @@ def test_end_to_end_a_logged_decision_is_sampled_and_rated(sb: Sandbox) -> None:
 
 # --- Refusal-affected work (decision.ps1's header, TAGS, cites the rule) -----------------------
 #
-# Lander holds on PR 3508 at 2166a4553b1, dfaf5f4cf4d and 1d7e9cf7e9a: every decision with the word
-# is listed in one form, with no outcome, undo, reason or link hint; other records with it are only
-# counted; nothing sends the owner to a record before the blind ratings are done.
+# Lander holds on PR 3508 at 2166a4553b1 through b1ba2ca5e72: every decision with the word is
+# listed in one form, with no outcome, undo, reason or link hint; other records with it are only
+# counted; the section never says when it is safe to open a log record.
 
 REFUSAL = "## Refusal-affected work"
 INTRO = "Decisions whose tags or note contain the word `refusal-affected-work`"
+ALWAYS = (
+    "Log records can show blind-sample choices you have not rated, from this day or another. "
+    "This section does not say when it is safe to open one."
+)
 REFUSAL_NONE = (
-    "None: no record this digest parsed in the window has the word `refusal-affected-work` in its "
-    "tags or note. Records it could not parse are not covered."
+    "None: no record this digest searched in the window has the word `refusal-affected-work` in "
+    "its tags or note. It does not cover records it could not read or parse, or copies replaced "
+    "by another record with the same id."
 )
 REFUSAL_UNREAD = "The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list."
-REMINDER = (
-    "Finish your blind ratings before you open any decision's log record: records can show the "
-    "choices you are rating."
-)
 NOT_SHOWN = "outcome and undo are not shown in this section"
 TAG = "refusal-affected-work"
 C: dict[str, Any] = {"class": "C"}
+# Wording no line of the section may carry: it must never tell the owner to check, open or finish
+# anything, or say when opening a record is safe.
+ADVICE = ("check this record", "check the decision", "finish your", "only after", "before you open")
 
 
 def refusal_section(out: str) -> list[str]:
-    """Every line of the section after its heading and intro, up to the next heading."""
+    """Every line of the section after its heading, intro and the always-printed line, up to the
+    next heading. Every digest run through it proves that line is there, right after the intro."""
     assert out.count(REFUSAL) == 1, out
     body = out.split(REFUSAL, 1)[1].split("\n## ", 1)[0]
     lines = [ln for ln in body.splitlines() if ln.strip()]
     assert lines[0].startswith(INTRO), lines
-    return lines[1:]
+    assert lines[1] == ALWAYS, lines
+    text = "\n".join(lines).lower()
+    for advice in ADVICE:
+        assert advice not in text, advice
+    return lines[2:]
 
 
 def warn(value: str) -> str:
     return (
-        f'[class "{value}": a tagged decision must be Class C; check this record only after you '
-        "finish your blind ratings]"
+        f'[class "{value}": not C, or C with extra spaces; this record may only mention the word]'
     )
 
 
@@ -512,8 +520,8 @@ def line(r: dict[str, Any], warning: str = "", flag: str = "") -> str:
 
 
 def listed(*records: dict[str, Any]) -> list[str]:
-    """The reminder, then one line per decision, as the section prints them when any is listed."""
-    return [REMINDER, *(line(r) for r in records)]
+    """One line per decision, as the section prints them."""
+    return [line(r) for r in records]
 
 
 def counted(n: int) -> str:
@@ -528,7 +536,7 @@ def counted(n: int) -> str:
 MATCHING: list[Any] = [
     f"other {TAG}",
     f"other\t{TAG}",
-    f"other {TAG}",
+    f"other\u00a0{TAG}",
     f"other,{TAG}",
     f"other;{TAG}",
     f"other\n{TAG}",
@@ -541,6 +549,7 @@ MATCHING: list[Any] = [
     {"list": ["other", TAG]},
     {"outer": {"inner": TAG}},
     {TAG: "a property name"},
+    [None, 3, True, TAG],
 ]
 NOT_MATCHING: list[Any] = [
     f"{TAG}-extra",
@@ -570,19 +579,27 @@ def test_refusal_affected_work_matches_the_word_anywhere_in_tags_and_note(sb: Sa
 
 @pytest.mark.timeout(GUARDED_TIMEOUT_S)
 def test_the_tag_search_reads_a_dictionarys_keys_and_values_and_ends(sb: Sandbox) -> None:
-    """A dictionary cannot come from JSON, so the function is called directly: the word as a key or
-    a value matches in tags and note, a longer word does not, and a dictionary that holds itself
-    ends rather than hangs."""
+    """A dictionary cannot come from JSON, so the function is called directly, under strict mode:
+    the word as a key or a value matches in tags and note, also in a dictionary with a key named
+    Keys, Values or GetEnumerator (the word in a different entry each time); a longer word does
+    not; and a dictionary, a list or an object that holds itself ends rather than hangs."""
     lib = sb.repo / "scripts" / "coord" / "_decisionlog.ps1"
     path = str(lib).replace("'", "''")
     command = (
+        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; "
         f". '{path}'; "
         "function T($tags, $note) { Test-DecisionTagged ([pscustomobject]@{ tags = $tags; note = $note }) "
         f"'{TAG}' }}; "
         f"$key = @{{ '{TAG}' = 'x' }}; $value = @{{ k = 'other {TAG}' }}; $longer = @{{ k = '{TAG}-extra' }}; "
+        "$named = foreach ($n in 'Keys', 'Values', 'GetEnumerator') { "
+        f"$k = @{{ $n = 'x'; '{TAG}' = 'y' }}; $v = @{{ $n = 'x'; other = '{TAG}' }}; "
+        "\"$n-key=$(T $k '') $n-value=$(T $v '') $n-note=$(T $null $k)\" }; "
         "$self = @{ k = 'x' }; $self['me'] = $self; "
+        "$list = [System.Collections.Generic.List[object]]::new(); $list.Add('x'); $list.Add($list); "
+        "$obj = [pscustomobject]@{ k = 'x' }; $obj | Add-Member -NotePropertyName me -NotePropertyValue $obj; "
         "\"key=$(T $key '') value=$(T $value '') note=$(T $null $value) "
-        'longer=$(T $longer $longer) self=$(T $self $self)"'
+        "longer=$(T $longer $longer) self=$(T $self $self) list=$(T $list $list) obj=$(T $obj $obj) "
+        "$($named -join ' ')\""
     )
     proc = subprocess.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
@@ -591,14 +608,15 @@ def test_the_tag_search_reads_a_dictionarys_keys_and_values_and_ends(sb: Sandbox
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=60,
+        timeout=120,
         check=False,
     )
     lines = proc.stdout.strip().splitlines()
-    assert lines and lines[-1] == "key=True value=True note=True longer=False self=False", (
-        proc.stdout,
-        proc.stderr,
+    named = " ".join(
+        f"{n}-key=True {n}-value=True {n}-note=True" for n in ("Keys", "Values", "GetEnumerator")
     )
+    expected = "key=True value=True note=True longer=False self=False list=False obj=False " + named
+    assert lines and lines[-1] == expected, (proc.stdout, proc.stderr)
 
 
 def test_refusal_affected_work_reads_the_window_and_skips_untagged_records(sb: Sandbox) -> None:
@@ -644,17 +662,18 @@ def test_refusal_affected_work_keeps_the_form_for_a_decision_linked_to_a_drawn_o
         assert leak not in text, leak
 
 
-def test_refusal_affected_work_never_sends_the_owner_to_a_drawn_record_before_rating(
+def test_refusal_affected_work_never_says_when_to_open_an_earlier_days_drawn_record(
     sb: Sandbox,
 ) -> None:
-    """An unrated Class B decision in today's sample that mentions the word is listed with the
-    rating reminder above it, and its own line tells the owner to look only after rating."""
-    drawn = rec(item="8", recommendation="go", note=f"mentions {TAG}")
+    """An unrated Class B decision drawn on an EARLIER day that mentions the word: today's digest
+    lists it under the always-printed line, with the class warning, and never tells the owner to
+    check, open or finish anything (refusal_section checks that wording on every run)."""
+    earlier = days_before(1)
+    drawn = rec(day=earlier, item="8", recommendation="go", note=f"mentions {TAG}")
     seed_vault(sb, [drawn])
-    out = digest(sb, "-Sample", "1")
-    assert f"### `{drawn['id']}`" in out, "the decision was not drawn"
-    assert refusal_section(out) == [REMINDER, line(drawn, warn("B"))]
-    assert "check the decision's log records" not in out
+    assert f"### `{drawn['id']}`" in digest(sb, "-Day", earlier, "-Sample", "1"), "not drawn"
+    out = digest(sb, "-Sample", "0")
+    assert refusal_section(out) == [line(drawn, warn("B"))]
 
 
 def test_refusal_affected_work_counts_other_records_with_the_word(sb: Sandbox) -> None:
@@ -669,8 +688,8 @@ def test_refusal_affected_work_counts_other_records_with_the_word(sb: Sandbox) -
     assert refusal_section(digest(sb, "-Sample", "0")) == [*listed(decided), counted(3)]
 
 
-def test_refusal_affected_work_counts_others_alone_without_reminder_or_none(sb: Sandbox) -> None:
-    """The rating reminder appears only when a decision is listed."""
+def test_refusal_affected_work_counts_others_alone_without_the_none_line(sb: Sandbox) -> None:
+    """Only other matches: the always-printed line, then the count."""
     seed_vault(sb, [rec("outcome", item="5", outcome="done", tags=[TAG], **C)])
     assert refusal_section(digest(sb, "-Sample", "0")) == [counted(1)]
 
@@ -690,11 +709,13 @@ def test_refusal_affected_work_shows_with_the_kill_switch_on(sb: Sandbox) -> Non
 
 
 def test_refusal_affected_work_warns_on_any_class_but_c(sb: Sandbox) -> None:
-    """No warning for `C`, ignoring case and surrounding spaces: `c` would fail a case-sensitive
-    comparison. One warning form for any other class, showing the trimmed value; values longer
-    than 40 characters are shortened, and no class shows as `(none)`."""
-    quiet = [rec(item=str(n), tags=[TAG], **{"class": v}) for n, v in enumerate(("C", "c", " C "))]
+    """No warning for exactly `C` or `c`, ignoring case: `c` would fail a case-sensitive
+    comparison. A padded `C` is not trimmed before the comparison, so it is warned about. One
+    warning form for any other class, showing the trimmed value; values longer than 40 characters
+    are shortened, and no class shows as `(none)`."""
+    quiet = [rec(item=str(n), tags=[TAG], **{"class": v}) for n, v in enumerate(("C", "c"))]
     loud_cases = [
+        (" C ", "C"),
         ("Class C", "Class C"),
         ("B", "B"),
         (" Class B ", "Class B"),
@@ -704,7 +725,6 @@ def test_refusal_affected_work_warns_on_any_class_but_c(sb: Sandbox) -> None:
     loud = [rec(item=str(n), tags=[TAG], **{"class": v}) for n, (v, _) in enumerate(loud_cases, 10)]
     seed_vault(sb, [*quiet, *loud])
     assert refusal_section(digest(sb, "-Sample", "0")) == [
-        REMINDER,
         *(line(r) for r in quiet),
         *(line(r, warn(shown)) for r, (_, shown) in zip(loud, loud_cases, strict=True)),
     ]
@@ -713,8 +733,7 @@ def test_refusal_affected_work_warns_on_any_class_but_c(sb: Sandbox) -> None:
 def test_refusal_affected_work_keeps_one_line_per_record(sb: Sandbox) -> None:
     forged = rec(item="5", seat=f"a\n{REFUSAL_NONE}", tags=[TAG], **C)
     seed_vault(sb, [forged])
-    reminder, only = refusal_section(digest(sb, "-Sample", "0"))
-    assert reminder == REMINDER
+    (only,) = refusal_section(digest(sb, "-Sample", "0"))
     assert only.startswith(f"- `{forged['id']}` decision, seat a None: no record"), only
     assert only.endswith(NOT_SHOWN), only
 
@@ -736,7 +755,6 @@ def test_refusal_affected_work_flags_a_spooled_record_and_an_unread_list(sb: San
     record = {"id": did, "seat": "manager", "item": "6"}
     assert refusal_section(digest(sb, "-Day", id_day(did), "-Sample", "0", code=4)) == [
         REFUSAL_UNREAD,
-        REMINDER,
         line(record, flag=" (spooled, not yet posted)"),
     ]
 
