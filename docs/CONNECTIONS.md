@@ -1002,20 +1002,21 @@ refusals come before the TLS handshake, so the socket is closed with no answer i
 `503`: a TLS client cannot read a plaintext one (BACKLOG #2479).
 `GET`/`HEAD` are static, non-PHI health probes and write **no** ingress row; any other method is `405`. A probe is held to the same head rules as any request, so an HTTP/1.1 probe must send one `Host` header. Methods are case-sensitive (RFC 9110), so a lowercase `get` or `post` is not a probe or an intake request.
 
-**No `Content-Encoding` is decoded, by design** (BACKLOG #5660). The listener reads the body as
-sent and neither inflates nor refuses a `Content-Encoding` such as `gzip`, so a compressed body
-reaches the engine compressed, and the inbound's `content_type` and `encoding` decide what follows,
-as for any other body. For a gzipped body, at least: under UTF-8, `hl7v2`, `json`, `xml`, `text`
-and `fhir` refuse it at ingress with `422` and one `ERROR` row, as a body that does not decode;
-`text` under a single-byte `encoding` decodes it and then refuses it `422` for the NUL bytes a gzip
-header carries; `dicom` refuses it `422`, since it carries no DICOM magic; and `binary` commits the
-compressed bytes as an accepted body. **The refusals are not a rule about compression.** A coding
-whose bytes hold no NUL, such as many short `deflate` streams, is committed as its bytes on a `text`
-inbound under a single-byte `encoding`, and routed as if it were the payload. So a partner that
-compresses its POST bodies should stop, or send to a `binary` inbound whose Handler inflates them
-with the bounded `gzip_decompress` (`parsing/compression.py`, ADR 0123), never a bare
-`gzip.decompress`, which sets no bound on what a partner-sized body inflates to.
-`tests/test_inbound_http_content_encoding.py` pins the gzip outcomes above.
+**No `Content-Encoding` is decoded.** This is intended behaviour, recorded under BACKLOG #5660; no
+ADR rules on it. The listener reads the body as sent and neither inflates nor refuses a
+`Content-Encoding` such as `gzip`, so a compressed body reaches the engine compressed, and the
+inbound's `content_type` and `encoding` decide what follows, as for any other body. For a gzipped
+body, at least: under UTF-8, `hl7v2`, `json`, `xml`, `text` and `fhir` refuse it at ingress with
+`422` and one `ERROR` row, as a body that does not decode; `text` under an `encoding` that maps
+every byte, such as `latin-1`, decodes it and then refuses it `422` for the NUL bytes a gzip header
+carries; `dicom` refuses it `422`, as it refuses any body without DICOM magic; and `binary` commits
+the compressed bytes as an accepted body. **The refusals are not a rule about compression.** A
+`deflate` body whose bytes hold no NUL is committed as its bytes on a `latin-1` `text` inbound, and
+routed as if it were the payload. **A partner that compresses its POST bodies should stop.** A
+`binary` inbound accepts them, but checks only their size, so a payload a Handler inflates there
+has met none of the text or HL7 ingress checks, and the Handler cannot see `Content-Encoding`, only
+the bytes. The bounded decompressors are listed under *Unpacking a payload* below.
+`tests/test_inbound_http_content_encoding.py` pins each outcome above.
 
 **Synchronous captured-downstream reply (`reply_from`, ADR 0154 increment B).** Naming `reply_from` makes
 the HTTP turn **block** until the named outbound's reply has been captured **and committed to the store**,
