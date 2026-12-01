@@ -9,17 +9,41 @@ note. Tolerant: any missing field is simply omitted.
 
 from __future__ import annotations
 
+import re
+
+from messagefoundry.controlchars import has_control_char
 from messagefoundry.parsing.peek import Peek
 
 __all__ = ["summarize"]
 
 _ORDER_TYPES = {"ORM", "ORU"}
 
-#: Every C0 control character and DEL, mapped to its HL7 hex escape (BACKLOG #2823). ``Peek.field``
-#: unescapes, so a sender's ``\X00\``, ``\X0B\`` or ``\X1C\`` would otherwise reach the stored
-#: summary as a raw NUL or MLLP frame byte, which PostgreSQL refuses in a text column. The escape
-#: is the form the sender wrote, so the summary still shows what arrived, on one line.
-_CONTROL_ESCAPES = {code: f"\\X{code:02X}\\" for code in (*range(0x20), 0x7F)}
+#: Every character of the :mod:`messagefoundry.controlchars` alphabet, paired with a hex escape
+#: (BACKLOG #2823). ``Peek.field`` unescapes, so a sender's ``\X00\``, ``\X0B\`` or ``\X1C\``
+#: would otherwise reach the stored summary as a raw NUL, which PostgreSQL refuses in a text
+#: column, or as an MLLP frame byte. Scanned to U+00FF, the most ``\Xhh\`` can carry, so a widening
+#: of that alphabet reaches here too.
+#:
+#: The escape is always written with a backslash, whatever escape character the message's MSH-2
+#: names, and one per character. So the summary is display text, not the sender's bytes: a field
+#: that held the literal text ``\X00\`` (sent as ``\E\X00\E\``) reads the same as one that held a
+#: NUL, and a raw TAB the sender sent unescaped reads as ``\X09\``.
+_SUMMARY_ESCAPES: tuple[tuple[str, str], ...] = tuple(
+    (chr(code), f"\\X{code:02X}\\") for code in range(0x100) if has_control_char(chr(code))
+)
+_ANY_CONTROL = re.compile("[" + "".join(re.escape(ch) for ch, _ in _SUMMARY_ESCAPES) + "]")
+
+
+def _escape_controls(text: str) -> str:
+    """``text`` with each control character written as its escape. One ``str.replace`` per
+    character present, each linear: ``str.translate`` with multi-character replacements ran in
+    quadratic time on a field of millions of them, on the pre-ACK path."""
+    if _ANY_CONTROL.search(text) is None:
+        return text
+    for char, escape in _SUMMARY_ESCAPES:
+        if char in text:
+            text = text.replace(char, escape)
+    return text
 
 
 def _patient_name(peek: Peek) -> str | None:
@@ -33,8 +57,8 @@ def _patient_name(peek: Peek) -> str | None:
 def summarize(peek: Peek) -> str:
     """e.g. ``MRN 100001 · DOE, JANE`` (+ ``· Order 12345 · Acc 67890`` for ORM/ORU).
 
-    A control character in a field is written as its HL7 hex escape, so the summary holds none
-    (BACKLOG #2823)."""
+    A control character in a field is written as a hex escape, so the summary holds none
+    (BACKLOG #2823); :data:`_SUMMARY_ESCAPES` says what that leaves ambiguous."""
     parts: list[str] = []
 
     mrn = peek.field("PID-3.1")
@@ -52,4 +76,4 @@ def summarize(peek: Peek) -> str:
         if accession:
             parts.append(f"Acc {accession}")
 
-    return " · ".join(parts).translate(_CONTROL_ESCAPES)
+    return _escape_controls(" · ".join(parts))

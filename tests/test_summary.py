@@ -56,6 +56,22 @@ def test_a_hex_escaped_control_character_stays_escaped_in_the_summary(code: str)
     ), summary
 
 
+def test_escaping_millions_of_control_characters_stays_linear() -> None:
+    """The first review of the #2823 build: ``str.translate`` with multi-character replacements
+    took about 15 s on 4 million control characters, on the pre-ACK path. Linear work takes well
+    under a second; the bound leaves room for a slow runner."""
+    import time
+
+    from messagefoundry.parsing.summary import _escape_controls
+
+    text = "A" + "\x00\x0b" * 2_000_000 + "Z"
+    started = time.perf_counter()
+    escaped = _escape_controls(text)
+    elapsed = time.perf_counter() - started
+    assert escaped == "A" + "\\X00\\\\X0B\\" * 2_000_000 + "Z"
+    assert elapsed < 3.0, f"escaping took {elapsed:.1f} s"
+
+
 def test_printable_text_and_other_escapes_are_unchanged() -> None:
     """The control: a field with no control character reads as before, and a non-control hex
     escape is still unescaped."""
