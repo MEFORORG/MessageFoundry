@@ -31,9 +31,9 @@ crashed; not drift).
 A FAILED JOB WITH NO TEST ID IS KEPT, NOT DROPPED. It is keyed by its first failing step, for
 example a step-margin watchdog or an IDE build, and a job whose log could not be read says so. Such a
 row is never counted as untouched, because it was never attributed. A cancelled leg in a red run is
-read too: every ci.yml matrix sets ``fail-fast: false``, so it is a job-level timeout, a hang. A red
-run with neither is keyed by the roll-up, the fallback ``report_ci_red.blame_job`` also takes. A red
-run whose jobs list is empty still leaves no row; the header's run counts still include it.
+read too, though why it was cancelled is not known (see :func:`blamed_jobs`). A red run with
+neither is keyed by the roll-up, the fallback ``report_ci_red.blame_job`` also takes. A red run
+whose jobs list is empty leaves no row and makes the census INCOMPLETE.
 
 THE ATTRIBUTION RULE, printed with every report. A failure is TOUCHED when the failing test's own
 file is among the files the run's change touched, and UNTOUCHED otherwise. Code the test covers is
@@ -73,6 +73,15 @@ KNOWN LIMITS. At least these can still misread:
   * A ``push`` that lands several commits is attributed to its head commit's files only.
   * A failing test whose captured stdout holds a nested pytest run's summary block, or an
     unindented xdist crash line, can still be misread: pytest prints captured stdout unindented.
+  * Inside the summary block, a line of a multi-line failure message that starts with ``=`` ends
+    the block, so later failures in it are missed; and a message line shaped like a summary entry
+    (``FAILED <file>.py::...``) adds a false one.
+  * The steps that run pytest with ``-rs`` (ci.yml's SQL Server and Postgres store suites, at
+    least) print a summary of skips only, with no ``FAILED`` or ``ERROR`` entries, so their failures
+    give no test ids and read as ``[no test id]`` rows.
+  * Those store-suite steps are named ``Run the ... suite`` and similar, not ``... (pytest)``, so the
+    drift WARNING and the summary-less NOTE, which judge only a step whose name ends in ``(pytest)``,
+    never count them.
 
 THE RATE is the red-run rate, ``failed / (succeeded + failed)``, over the window's completed runs on
 all three events, real regressions included. It is NOT a flake rate; the rows are what separate
@@ -235,7 +244,7 @@ def parse_log(log: str) -> ParsedLog:
             reported = True
         found = (_SUMMARY_LINE.match(line) if in_summary else None) or _CRASHED.match(line)
         if found:
-            seen.setdefault(found.group("node").strip(), None)
+            seen.setdefault(normalise_node(found.group("node").strip()), None)
     return ParsedLog(tuple(seen), reported)
 
 
@@ -250,8 +259,18 @@ def group_key(node_id: str) -> tuple[str, str]:
     return base, (bracket + rest if bracket else "")
 
 
+def normalise_node(node_id: str) -> str:
+    """``node_id`` with backslashes in its FILE part turned to ``/``; the rest is left alone.
+
+    pytest on Windows can print ``tests\\test_x.py::t``, and the changed-file list always uses
+    ``/``, so without this the two forms neither group together nor match a touched file.
+    """
+    path, sep, rest = node_id.partition("::")
+    return path.replace("\\", "/") + sep + rest
+
+
 def file_of(node_id: str) -> str:
-    return node_id.split("::", 1)[0]
+    return normalise_node(node_id).split("::", 1)[0]
 
 
 def touches(changed: frozenset[str], node_id: str) -> bool:
@@ -288,9 +307,10 @@ def _bare(job: Mapping[str, object]) -> str:
 def blamed_jobs(jobs: Iterable[Mapping[str, object]]) -> list[Mapping[str, object]]:
     """The jobs a red run's failures are read from.
 
-    The failed and the cancelled legs that are neither a roll-up nor advisory: every ci.yml matrix
-    sets ``fail-fast: false``, so inside a red run a cancelled leg is a job-level timeout, a hang,
-    not a sibling stopped by another leg's failure. Where there are none, the failed roll-up.
+    The failed and the cancelled legs that are neither a roll-up nor advisory. A cancelled leg is
+    included, but why it was cancelled is not known: ``fail-fast: false`` rules out one cause, a
+    sibling's failure, and leaves others, such as a job-level timeout. Where there are none, the
+    failed roll-up.
     """
     jobs = list(jobs)
 
@@ -505,7 +525,13 @@ def load_quarantine() -> frozenset[str]:
 
 
 def fallback_quarantine_ids(text: str) -> frozenset[str]:
-    """The node ids in the quarantine file's text: each non-blank, non-comment line's first word."""
+    """The node ids in the quarantine file's text: each non-blank, non-comment line's first word.
+
+    A second, LOOSER reader of tests/timing_quarantine.txt, used only where pytest is absent and
+    only for this report. It does not check the format strictly (no reason, ``#<row>``, duplicate,
+    BOM or NUL checks, as ``tests/_timing_quarantine.entries_from`` makes), and it has no effect on
+    which tests CI runs.
+    """
     return frozenset(
         line.split()[0]
         for line in (raw.strip() for raw in text.lstrip("\ufeff").splitlines())
@@ -520,6 +546,21 @@ class Source(Protocol):
     def jobs(self, run_id: int) -> list[dict[str, object]]: ...
     def log(self, job_id: int) -> str | None: ...
     def changed_files(self, run: Mapping[str, object]) -> frozenset[str] | None: ...
+
+
+def _page(payload: object, key: str) -> tuple[list[dict[str, object]], int]:
+    """One page of a list reply: its ``key`` list and its whole-number ``total_count``.
+
+    A reply that is not an object, or lacks either, RAISES rather than reading as an empty page:
+    "no runs" from a malformed reply would print a complete window and exit 0. A valid empty list
+    is an empty page.
+    """
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"malformed {key} reply: not an object")
+    batch, total = payload.get(key), payload.get("total_count")
+    if not isinstance(batch, list) or not isinstance(total, int) or isinstance(total, bool):
+        raise RuntimeError(f"malformed {key} reply: no {key} list or whole-number total_count")
+    return [item for item in batch if isinstance(item, dict)], total
 
 
 class Gh:
@@ -557,15 +598,12 @@ class Gh:
                 f"repos/{self.slug}/actions/workflows/{WORKFLOW}/runs?event={event}{branch}"
                 f"&created=%3E%3D{since}&per_page={PAGE}&page={page}"
             )
-            if not isinstance(payload, dict):
-                break
+            runs, count = _page(payload, "workflow_runs")
             if page == 1:
                 # The first page's count: a run created while later pages are read raises the
                 # count, but it sits on page one, already read, so a later count would read as
                 # truncation that narrowing --since cannot clear.
-                total = int(payload.get("total_count") or 0)
-            batch = payload.get("workflow_runs")
-            runs = [r for r in batch if isinstance(r, dict)] if isinstance(batch, list) else []
+                total = count
             # Keyed by id: the list is newest-first and keeps growing while it is paged, so a run
             # can come back on two pages. The later read is the newer state (in_progress on page
             # one can be completed by page two), so it replaces the earlier one.
@@ -581,11 +619,9 @@ class Gh:
             payload = self._call(
                 f"repos/{self.slug}/actions/runs/{run_id}/jobs?per_page={PAGE}&page={page}"
             )
-            batch = payload.get("jobs") if isinstance(payload, dict) else None
-            jobs = [j for j in batch if isinstance(j, dict)] if isinstance(batch, list) else []
+            jobs, total = _page(payload, "jobs")
             found += jobs
-            total = payload.get("total_count") if isinstance(payload, dict) else None
-            if len(jobs) < PAGE or not isinstance(total, int) or len(found) >= total:
+            if len(jobs) < PAGE or len(found) >= total:
                 break
         return found
 

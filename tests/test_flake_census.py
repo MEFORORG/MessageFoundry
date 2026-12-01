@@ -300,6 +300,23 @@ def test_touched_means_the_test_file_is_in_the_change() -> None:
     assert {f.key: f.touched for f in found} == {_FLAKY: True, "tests/test_other.py::test_o": False}
 
 
+def test_a_windows_node_id_groups_and_matches_with_its_linux_form() -> None:
+    windows = "tests\\test_x.py::test_p[a\\b]"
+    (parsed,) = mod.parse_failed_ids(_log(f"FAILED {windows} - boom"))
+    assert parsed == "tests/test_x.py::test_p[a\\b]"  # the parameter part is left alone
+    assert mod.touches(frozenset({"tests/test_x.py"}), windows)
+    assert mod.file_of(windows) == "tests/test_x.py"
+    runs = [_run(1, pr=1), _run(2, pr=2)]
+    jobs = {1: [_job(10, "test (windows-2025)")], 2: [_job(20, "test (ubuntu-latest)")]}
+    logs: dict[int, str | None] = {
+        10: _log(f"FAILED {windows} - boom"),
+        20: _log("FAILED tests/test_x.py::test_p[c] - boom"),
+    }
+    files: dict[int, frozenset[str] | None] = {1: frozenset({"tests/test_x.py"})}
+    (row,) = mod.run_census(FakeSource(runs, jobs, logs, files), "x", frozenset()).rows
+    assert (row.key, row.failures, row.untouched) == ("tests/test_x.py::test_p", 2, 1)
+
+
 def test_a_web_console_id_matches_its_file_under_the_package() -> None:
     changed = frozenset({"packaging/messagefoundry-webconsole/tests/test_authz.py"})
     assert mod.touches(changed, "tests/test_authz.py::test_a")
@@ -528,6 +545,36 @@ def test_the_change_is_a_compare_in_the_queue_and_a_commit_otherwise_read_once()
     assert gh.changed_files(queued | {"id": 2}) == frozenset({"tests/test_a.py"})
     assert gh.changed_files(_run(3, event="push", sha="e" * 40)) == frozenset({"tests/test_a.py"})
     assert gh.calls == [f"repos/o/r/compare/main...{'d' * 40}", f"repos/o/r/commits/{'e' * 40}"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        [],
+        "not json object",
+        {"total_count": 1},
+        {"jobs": [], "workflow_runs": [], "total_count": "1"},
+        {"jobs": {}, "workflow_runs": {}, "total_count": 1},
+        {"jobs": [], "workflow_runs": [], "total_count": True},
+    ],
+)
+def test_a_malformed_runs_or_jobs_reply_is_a_failed_query(reply: object) -> None:
+    gh = FakeGh({"repos/o/r/actions/": reply})
+    with pytest.raises(RuntimeError, match="malformed"):
+        gh.runs("push", "x")
+    with pytest.raises(RuntimeError, match="malformed"):
+        gh.jobs(1)
+
+
+def test_a_malformed_runs_reply_exits_two(capsys: pytest.CaptureFixture[str]) -> None:
+    assert mod.main(["--since", "1d"], source=FakeGh({"repos/o/r/actions/": {}})) == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_a_valid_empty_reply_is_an_empty_page() -> None:
+    gh = FakeGh({"repos/o/r/actions/": {"total_count": 0, "workflow_runs": [], "jobs": []}})
+    assert gh.runs("push", "x") == ([], 0)
+    assert gh.jobs(1) == []
 
 
 def test_jobs_are_paged_to_their_total() -> None:
