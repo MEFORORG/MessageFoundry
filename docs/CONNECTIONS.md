@@ -1002,6 +1002,15 @@ refusals come before the TLS handshake, so the socket is closed with no answer i
 `503`: a TLS client cannot read a plaintext one (BACKLOG #2479).
 `GET`/`HEAD` are static, non-PHI health probes and write **no** ingress row; any other method is `405`. A probe is held to the same head rules as any request, so an HTTP/1.1 probe must send one `Host` header. Methods are case-sensitive (RFC 9110), so a lowercase `get` or `post` is not a probe or an intake request.
 
+**No `Content-Encoding` is decoded, by design** (BACKLOG #5660). The listener reads the body as
+sent and neither inflates nor refuses a `Content-Encoding` such as `gzip`, so a compressed body
+reaches the engine compressed and the inbound's `content_type` decides what follows. A `binary`
+inbound commits the compressed bytes and answers `202`; a Handler that wants the payload inflates
+it. At least `hl7v2`, `json`, `xml` and `text` refuse it at ingress with `422` and one `ERROR` row:
+the bytes are not UTF-8, and even under a single-byte `encoding` the NUL bytes in a gzip header
+are refused. A partner that compresses its POST bodies has to stop, or send to a `binary` inbound.
+`tests/test_inbound_http_content_encoding.py` pins each of these outcomes.
+
 **Synchronous captured-downstream reply (`reply_from`, ADR 0154 increment B).** Naming `reply_from` makes
 the HTTP turn **block** until the named outbound's reply has been captured **and committed to the store**,
 then returns that reply as the response body — a proxy API rather than a receipt. The **committed row is
