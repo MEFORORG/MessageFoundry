@@ -178,7 +178,8 @@ _BODILESS_STATUSES = frozenset({204, 304})
 
 def _carries_coding(headers: httpx.Headers) -> bool:
     """Whether ``headers`` name a ``Content-Encoding`` other than ``identity``. A COPY of
-    ``apiclient/client.py``'s, which ``tray/`` may not import (ADR 0113);
+    ``apiclient/client.py``'s: ADR 0113 lets the tray import that package, but this module takes
+    no import of it, which would load ``api.models`` and pydantic here for one header test;
     ``tests/test_b1577_encoded_reply_refused.py`` pins the two to the same answers."""
     coding = headers.get("content-encoding")
     if coding is None:

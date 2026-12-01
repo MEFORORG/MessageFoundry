@@ -133,11 +133,13 @@ _BEARER_PREFIX = "Bearer "
 # package stays engine-free, so it must not import transports/ or parsing/ to share a number.
 MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
-# Reply headers that describe the ON-THE-WIRE framing of a body we have already read and decoded.
-# They must not ride onto the in-memory replacement response: httpx would try to gunzip an
-# already-gunzipped body (Content-Encoding), or advertise a length that is no longer the body's
-# (Content-Length, Transfer-Encoding). Every other header carries through -- Content-Type, and the
-# X-MFA-Required / X-Step-Up-Required / X-Step-Up-Action / X-Step-Up-Via headers _request reads.
+# Reply headers that describe the ON-THE-WIRE framing of a body we have already read. They must not
+# ride onto the in-memory replacement response: it holds the body as read, never in a content
+# coding (a reply whose body could be in one is refused, BACKLOG #1577, and the only kept reply
+# that names a coding is a bodiless one), so a Content-Encoding there would have httpx try to
+# decode it, and Content-Length or Transfer-Encoding would describe framing it no longer has.
+# Every other header carries through -- Content-Type, and the X-MFA-Required /
+# X-Step-Up-Required / X-Step-Up-Action / X-Step-Up-Via headers _request reads.
 _FRAMING_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 
 #: The ``Accept-Encoding`` this client sends on every request (BACKLOG #1577): the body as the
@@ -151,8 +153,10 @@ _BODILESS_STATUSES = frozenset({204, 304})
 def _carries_coding(headers: httpx.Headers) -> bool:
     """Whether ``headers`` name a ``Content-Encoding`` other than ``identity``.
 
-    A COPY lives in ``tray/probe.py``, which may not import this package (ADR 0113);
-    ``tests/test_b1577_encoded_reply_refused.py`` pins the two to the same answers."""
+    A COPY lives in ``tray/probe.py``. ADR 0113 lets the tray import this package, but the probe
+    takes no import of it, since that would load ``api.models`` and pydantic into a module that
+    otherwise needs only httpx; ``tests/test_b1577_encoded_reply_refused.py`` pins the two copies
+    to the same answers."""
     coding = headers.get("content-encoding")
     if coding is None:
         return False
@@ -314,10 +318,17 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     """
     try:
         if _has_encoded_body(streaming.request.method, streaming.status_code, streaming.headers):
-            # The coding's own name is the sender's text, so it is not quoted.
+            # The coding's own name is the sender's text, so it is not quoted. A success status
+            # means the request may have been carried out, which the caller must not read as a
+            # failure to retry blindly: a replay or a create would then run twice.
+            applied = (
+                "; the status says it succeeded, so the request may have been applied"
+                if 200 <= streaming.status_code < 300
+                else ""
+            )
             raise ApiError(
                 "engine reply is in a Content-Encoding other than identity, which this client did "
-                "not ask for and does not inflate; refusing it unread",
+                f"not ask for and does not inflate; refusing it unread{applied}",
                 status=streaming.status_code,
             )
         # A reply that names no coding reads through iter_bytes, whose decoder is then the identity

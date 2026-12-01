@@ -72,9 +72,9 @@ _CASES: list[tuple[str, int, dict[str, str], bool]] = [
 def test_both_copies_of_the_encoded_body_rule_agree(
     method: str, status: int, headers: dict[str, str], expected: bool
 ) -> None:
-    """The tray may not import the apiclient (ADR 0113), so the rule is kept twice; this pins the
-    copies together, the bypass and a 5000-digit zero length included (no int(), which refuses a
-    digit string past 4300 digits)."""
+    """The tray probe keeps its own copy rather than import the apiclient, which would load
+    ``api.models`` and pydantic into it; this pins the copies together, the bypass and a
+    5000-digit zero length included (no int(), which refuses a digit string past 4300 digits)."""
     parsed = httpx.Headers(headers)
     assert apiclient_module._has_encoded_body(method, status, parsed) is expected
     assert tray_probe._has_encoded_body(method, status, parsed) is expected
@@ -206,9 +206,16 @@ def test_a_gzip_reply_past_the_ceiling_once_inflated_is_refused_unread(
 
 
 def test_the_bypass_headers_are_refused_through_the_seam() -> None:
+    """A 2xx refused unread says the request may have been applied, so it is not retried as a
+    plain failure; a refusal of an error status does not say so."""
     client = _client_replying(200, _BYPASS_HEADERS, _BOMB)
-    with pytest.raises(ApiError, match="Content-Encoding other than identity"):
+    with pytest.raises(ApiError, match="Content-Encoding other than identity") as caught:
         client.health()
+    assert "may have been applied" in str(caught.value)
+    client = _client_replying(500, _BYPASS_HEADERS, _BOMB)
+    with pytest.raises(ApiError, match="Content-Encoding other than identity") as caught:
+        client.health()
+    assert "may have been applied" not in str(caught.value)
 
 
 def test_a_bodiless_reply_naming_a_coding_is_read_raw_not_refused() -> None:
