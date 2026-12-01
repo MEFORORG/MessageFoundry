@@ -213,8 +213,8 @@ RUNBOOK_NAME = "MEFOR-backlog-runbook.xlsx"
 RUNBOOK_SHEET = "Batch queue"
 #: The tab that lists each batch's ledger rows, one per line, under its Batch and Row headers.
 RUNBOOK_ROWS_SHEET = "Rows"
-#: A retired batch number: it is no batch to report, and its rows are not counted. The tile expects
-#: no uncounted open row under it, and warns about any it can read.
+#: A retired batch number: it is no batch to report, and a row listed only under such batches is
+#: not counted. The tile expects no uncounted open row under it, and warns about any it can read.
 RUNBOOK_EMPTY = "EMPTY"
 #: A State that starts with the whole word EMPTY, in any case, so "EMPTY (moved to 12)" is retired
 #: and "EMPTYING" is not. The runbook hooks name no EMPTY state, so this is the tile's own rule.
@@ -675,7 +675,8 @@ class Census:
     activity: list[str]
     #: Rows per priority per status (``_vault_census.row_census``).
     by_priority: dict[str, dict[str, int]] = field(default_factory=dict)
-    #: Each row's status by item number, in ``row_census``'s buckets; a row with no banner is absent.
+    #: Each row's status by item number, in ``row_census``'s buckets. A row with no status is
+    #: absent, and so is a number two ledger rows carry with different statuses, including none.
     row_status: dict[int, str] = field(default_factory=dict)
 
     @property
@@ -1551,8 +1552,8 @@ def runbook_batches(queue: Sequence[Sequence[str]], rows: Sequence[Sequence[str]
 
 def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
     """Batches by state, and their ledger rows, each counted once and closed as ``ledger`` reads
-    it. A retired EMPTY batch and its rows are left out, and a row listed only under EMPTY batches
-    that ``ledger`` does not read as closed, a row with no status included, is named in
+    it. A retired EMPTY batch is left out, and so is a row listed only under EMPTY batches; such a
+    row that ``ledger`` does not read as closed, a row with no status included, is named in
     ``empty_only``. A row two batches share counts under each one's state, and once in the
     totals."""
     live = {b: s for b, s in book.states.items() if not _is_empty(s)}
@@ -1562,10 +1563,12 @@ def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
     listed = set().union(*listed_by_state.values())
     known = listed & ledger.keys()
     closed = {n for n in known if ledger[n] in CLOSED_COLUMNS}
-    retired = set().union(
-        *(book.members.get(b, ()) for b, s in book.states.items() if _is_empty(s))
-    )
-    empty_only = {n for n in retired - listed if ledger.get(n) not in CLOSED_COLUMNS}
+    retired: set[int] = set()
+    elsewhere: set[int] = set()
+    for b, ns in book.members.items():
+        # A batch off the queue is not EMPTY, so a row under one is not listed only under EMPTY.
+        (retired if _is_empty(book.states.get(b, "")) else elsewhere).update(ns)
+    empty_only = {n for n in retired - elsewhere if ledger.get(n) not in CLOSED_COLUMNS}
     return {
         "batches": dict(Counter(live.values())),
         "rows": {s: len(ns & known) for s, ns in listed_by_state.items()},
@@ -1659,7 +1662,8 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
             f"the vault census reports row statuses this tile does not know: {unknown}"
         )
     got = batch_census(book, ledger)
-    left_out = "".join(f"; {w}" for w in _uncounted(got))
+    uncounted = _uncounted(got)
+    left_out = "".join(f"; {w}" for w in uncounted)
     if not got["listed"]:
         raise CollectError(
             f"no readable ledger row is under a live batch on the {RUNBOOK_SHEET!r} tab{left_out}"
@@ -1696,7 +1700,7 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
     ):
         if items:
             add_partial(m.detail, f"{len(items)} {what}: {_some(items)}")
-    for warning in _uncounted(got):
+    for warning in uncounted:
         add_partial(m.detail, warning)
 
 

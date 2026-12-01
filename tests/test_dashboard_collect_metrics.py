@@ -1989,7 +1989,7 @@ _EMPTY_ONLY = (
 def test_batch_progress_warns_of_open_rows_listed_only_under_empty_batches(
     tmp_path: Path,
 ) -> None:
-    # Reason on 65eebeaa5: an EMPTY batch's rows were dropped with no warning, so open work under
+    # Reason before this fix: an EMPTY batch's rows were dropped with no warning, so open work under
     # it could leave the tile at 100 percent.
     book = _book(
         {
@@ -2008,7 +2008,7 @@ def test_batch_progress_warns_of_open_rows_listed_only_under_empty_batches(
 
 
 def test_runbook_census_names_unreadable_lines_under_empty_batches() -> None:
-    # Reason on 65eebeaa5: an unreadable line under an EMPTY batch was dropped unreported.
+    # Reason before this fix: an unreadable line under an EMPTY batch was dropped unreported.
     queue = [["Batch", "State"], ["7", "FREE"], ["8", "EMPTY"], ["9", "EMPTY (moved to 12)"]]
     rows = [["Batch", "Row"], ["7", "101"], ["8", "x"], ["9", "7.5"]]
     book = cm.runbook_batches(queue, rows)
@@ -2017,10 +2017,19 @@ def test_runbook_census_names_unreadable_lines_under_empty_batches() -> None:
     assert got["empty_only"] == []
 
 
+def test_a_row_also_under_an_off_queue_batch_is_not_listed_only_under_empty() -> None:
+    queue = [["Batch", "State"], ["7", "FREE"], ["8", "EMPTY"]]
+    rows = [["Batch", "Row"], ["7", "102"], ["8", "101"], ["8a", "101"], ["8", "103"]]
+    got = cm.batch_census(cm.runbook_batches(queue, rows), {101: "open", 102: "open"})
+    # 101 is under batch 8a too, which has its own off-queue warning; 103 has no status.
+    assert got["off_queue"] == ["8a"]
+    assert got["empty_only"] == [103]
+
+
 def test_batch_progress_with_no_readable_live_row_names_what_it_left_out(
     tmp_path: Path,
 ) -> None:
-    # Reason on 65eebeaa5: the error said the tab lists no row and told the reader to add some,
+    # Reason before this fix: the error said the tab lists no row and told the reader to add some,
     # though rows were there, under an EMPTY batch, off the queue, or unreadable.
     book = _book(
         {
@@ -2042,7 +2051,7 @@ def test_batch_progress_with_no_readable_live_row_names_what_it_left_out(
 def test_batch_progress_with_no_known_row_says_why_a_status_may_be_missing(
     tmp_path: Path,
 ) -> None:
-    # Reason on 65eebeaa5: the error said the rows were not in the ledger, though a row with no
+    # Reason before this fix: the error said the rows were not in the ledger, though a row with no
     # status banner, or a number two rows carry, is in it.
     book = _book(
         {
@@ -2063,7 +2072,7 @@ def test_batch_progress_with_no_known_row_says_why_a_status_may_be_missing(
 
 
 def test_batch_warnings_brief_every_batch_name(tmp_path: Path) -> None:
-    # Reason on 65eebeaa5: an off-queue, rowless or plainly repeated batch was named in full.
+    # Reason before this fix: an off-queue, rowless or plainly repeated batch was named in full.
     long = "a batch name pasted at great length"
     other = "another batch name pasted at length"
     book = _book(
@@ -2112,7 +2121,7 @@ def test_row_census_leaves_out_numbers_it_cannot_trust() -> None:
 def test_row_census_leaves_out_a_number_one_of_whose_rows_has_no_status(
     first_has_status: bool,
 ) -> None:
-    # Reason on 65eebeaa5: a row with no status banner was skipped before its number was read, so
+    # Reason before this fix: a row with no status banner was skipped before its number was read, so
     # the other row's status was trusted for the number.
     vc = _load_driver()
 

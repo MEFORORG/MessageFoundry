@@ -515,7 +515,7 @@ def test_batch_note_names_the_ledger_it_counts_against() -> None:
 
 
 def test_batch_facts_label_rows_by_what_they_count() -> None:
-    # Reason on 65eebeaa5: "Rows in batches" counted only rows with a known status, and the
+    # Reason before this fix: "Rows in batches" counted only rows with a known status, and the
     # rows listed under live batches had no line.
     detail = {"rows_closed": 3, "rows_total": 4, "rows_listed": 6}
     data = {"metrics": [{"id": "batch_progress", "value": 75.0, "detail": detail}]}
