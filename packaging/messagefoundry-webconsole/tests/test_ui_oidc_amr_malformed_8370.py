@@ -10,9 +10,12 @@ with the MFA gate on and off, and with and without a returned ``acr`` that match
 
 - sign-in sends the browser to ``/ui/login?e=oidc_claim_malformed``, whose fixed message names no
   account; step-up keeps its own generic message;
-- one WARNING carries the fixed remedy, exactly once, and no text from the token;
-- one audit row is written, ``auth.login_failed`` or ``auth.reauth``, with that reason, and nothing
-  else stored changes;
+- one WARNING carries the fixed remedy, exactly once. The WARNING-or-higher records logged during
+  the refused return, and the redirect or page it answers with, are checked for four invented
+  values the token carries: the marker inside some malformed ``amr`` values, the ``sub``, the
+  username claim and the ``acr``. Those are the only checks for token text;
+- the only new audit row is one ``auth.login_failed`` or ``auth.reauth`` row with that reason, and
+  the user row and the user's active-session list are unchanged. No other stored state is checked;
 - a new attempt with a well-formed ``amr`` then succeeds.
 
 Absent, empty and well-formed ``amr`` values are the near neighbours: they keep their own outcomes.
@@ -61,7 +64,8 @@ STEP_UP_MESSAGE = "The identity provider could not confirm it's you."
 _SUB = "S-1-5-21-zz8370"
 _USERNAME_CLAIM = "jdoe@corp.example"
 _ACR = "urn:example:acr:zz8370-strong"
-#: A string that appears only inside the malformed amr, so any echo of the claim is caught.
+#: An invented string placed inside some of the malformed amr values below; not every one carries
+#: it (the number and null shapes cannot). Finding it where it is checked shows that value echoed.
 _MARK = "zz8370-amr-marker"
 _CROSS_SITE_NAV = {
     "Sec-Fetch-Site": "cross-site",

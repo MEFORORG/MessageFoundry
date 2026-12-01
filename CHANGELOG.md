@@ -14,11 +14,14 @@ All notable changes to MessageFoundry are documented here. The format follows
   accepts as a segment at that point is still kept. (`BACKLOG #5370`)
 - **OIDC sign-in and step-up refuse an id_token whose `amr` is not an array of strings, with the
   MFA gate on or off, and even when its `acr` matches `oidc_required_acr_values`.** In the shipped
-  code an `amr` element that was not a string was dropped and the rest judged, so
-  `["pwd", 7, "mfa"]` would have passed the gate on `mfa` and been audited as `["pwd", "mfa"]`; an
-  `amr` that was not an array read as no `amr`. Such tokens would have been accepted before. They
-  are now refused and audited as the new reason `claim_amr_malformed` (`auth.login_failed` on
-  sign-in, `auth.reauth` on step-up), at the claim rung that checks `aud`, so
+  code an `amr` element that was not a string was dropped and the rest judged, and an `amr` that
+  was not an array read as no `amr`. So some of these tokens would have been accepted: those whose
+  remaining `amr` or matching `acr` passed the gate, such as `["pwd", 7, "mfa"]`, which would also
+  have been audited as `["pwd", "mfa"]`, and any of them while the gate was off. Others, such as a
+  bare `"mfa"` with no matching `acr` and the gate on, were already refused, as
+  `mfa_claim_missing`. Every such token is now refused. Unless an earlier check refuses it first,
+  such as `iss` or `aud`, it is audited as the new reason `claim_amr_malformed` (`auth.login_failed`
+  on sign-in, `auth.reauth` on step-up), at the claim rung that checks `aud`, so
   `verify --section federation` reports it on that rung even without `--fed-nonce`. Sign-in shows
   a new message that sends the visitor to an administrator; step-up keeps its own. The remedy is
   at the identity provider: send `amr` as an array of strings, and leave it out only if
