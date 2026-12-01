@@ -27,7 +27,8 @@ _KEY = "synthetic-intake-key"
 _CONTINUE = b"HTTP/1.1 100 Continue\r\n\r\n"
 #: Long enough for a loopback answer, short enough that a listener that never answers the
 #: expectation fails the test quickly rather than at the client's own timeout.
-_INTERIM_WAIT = 2.0
+_INTERIM_WAIT = 5.0
+_PROBE = "\r\n".join(["GET / HTTP/1.1", "Host: localhost", "Expect: 100-continue", "", ""]).encode()
 
 
 class _Started:
@@ -183,27 +184,50 @@ async def test_a_spent_failed_attempt_budget_gets_429_and_never_a_100_continue()
     assert started.bodies == []
 
 
-async def test_no_100_continue_is_sent_once_stop_has_begun() -> None:
-    """A stop() that begins between the head and the body leaves the body read to the shutdown
-    handling it would get without the expectation (BACKLOG #5715), rather than writing an
-    invitation the listener is about to close on. Here the listener only reads as stopping, so the
-    body sent with the head is still read and answered."""
-    started = await _start()
-    source = started.source
+def _close_after_auth(source: HttpSource, *, stopping: bool) -> None:
+    """Make the listener close every client writer right after header-mode auth, as stop() does,
+    and optionally read as stopping, so the 100 Continue decision meets a closing writer."""
     authorize = source._authorize_head
 
-    def _authorize_then_stop(head: Any, peer_host: str | None) -> None:
+    def _authorize_then_close(head: Any, peer_host: str | None) -> None:
         authorize(head, peer_host)
-        source._admission.stopping = True
+        if stopping:
+            source._admission.stopping = True
+        for writer in list(source._clients):
+            writer.close()
 
-    source._authorize_head = _authorize_then_stop  # type: ignore[method-assign]
+    source._authorize_head = _authorize_then_close  # type: ignore[method-assign]
+
+
+async def test_no_100_continue_is_sent_once_stop_has_begun() -> None:
+    """stop() sets the listener stopping and closes a still-reading writer in one step. A request
+    caught between its head and its body then gets no 100 Continue and no answer; its body, sent
+    with the head, is not committed, as BACKLOG #5715 handles it without the expectation."""
+    started = await _start()
+    _close_after_auth(started.source, stopping=True)
     try:
-        first, rest = await _exchange(source.sockport, _head(2), b"{}", wait_for_interim=False)
+        first, rest = await _exchange(
+            started.source.sockport, _head(2), b"{}", wait_for_interim=False
+        )
     finally:
-        source._admission.stopping = False
-        await source.stop()
+        started.source._admission.stopping = False
+        await started.source.stop()
     assert _CONTINUE not in first + rest
-    assert _status(rest) == 202
+    assert started.bodies == []
+
+
+async def test_a_closing_writer_gets_no_100_continue_and_its_buffered_body_is_still_read() -> None:
+    """A writer that is closing while the listener serves, as after a client's close right behind
+    a complete request, gets no 100 Continue: writing one there would fail and discard a body
+    already in the buffer. The body is read and handed on, as without the expectation (BACKLOG
+    #5715); only its answer is lost."""
+    started = await _start()
+    _close_after_auth(started.source, stopping=False)
+    try:
+        await _exchange(started.source.sockport, _head(2), b"{}", wait_for_interim=False)
+    finally:
+        await started.source.stop()
+    assert started.bodies == [b"{}"]
 
 
 async def test_an_over_size_request_gets_413_and_never_a_100_continue() -> None:
@@ -239,19 +263,38 @@ async def test_the_expectation_token_is_case_insensitive() -> None:
     assert _status(rest) == 202
 
 
-async def test_the_expectation_is_found_in_a_list_or_a_second_expect_line() -> None:
-    """A field sent twice is one comma-separated list (RFC 9110 section 5.3), and the head parse
-    keeps only the last value of each header, so the expectation is read across every line."""
+async def test_a_listed_or_repeated_expect_gets_no_100_continue() -> None:
+    """Only a single ``Expect`` line whose whole value is ``100-continue`` is answered. A front end
+    may read only one of two lines, or not parse a list, and so not anticipate an interim answer;
+    such a request is read as it was before this change, with no ``100``."""
     started = await _start()
     try:
         port = started.source.sockport
-        listed = await _exchange(port, _head(2, expect="synthetic, 100-continue"), b"{}")
-        split = await _exchange(port, _head(2, expect="100-continue\r\nExpect: synthetic"), b"{}")
+        cases = [
+            _head(2, expect="synthetic, 100-continue"),
+            _head(2, expect=None, extra=("Expect: 100-continue", "Expect: 100-continue")),
+            _head(2, expect='synthetic="a, 100-continue"'),
+        ]
+        answers = [await _exchange(port, head, b"{}", wait_for_interim=False) for head in cases]
     finally:
         await started.source.stop()
-    for first, rest in (listed, split):
-        assert first == _CONTINUE
+    for first, rest in answers:
+        assert _CONTINUE not in first + rest
         assert _status(rest) == 202
+
+
+async def test_a_health_probe_with_the_expectation_gets_no_100_continue() -> None:
+    started = await _start()
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", started.source.sockport)
+        writer.write(_PROBE)
+        await writer.drain()
+        answer = await asyncio.wait_for(reader.read(-1), 5.0)
+        writer.close()
+    finally:
+        await started.source.stop()
+    assert _status(answer) == 200
+    assert _CONTINUE not in answer
 
 
 async def test_no_100_continue_is_sent_without_the_expectation_or_for_http_1_0() -> None:

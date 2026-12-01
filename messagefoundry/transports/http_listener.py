@@ -221,8 +221,8 @@ class HttpRequest:
         #: them. ``headers`` keeps only the last line, and the walk in
         #: ``HttpSource._forwarded_client`` must cross line boundaries (BACKLOG #5525).
         self.forwarded_header = forwarded_header
-        #: Whether the client holds its body back for a ``100 Continue`` (BACKLOG #6476): an
-        #: ``Expect`` naming ``100-continue`` on a version above HTTP/1.0. See :func:`_expects_continue`.
+        #: Whether the client holds its body back for a ``100 Continue`` (BACKLOG #6476): a
+        #: single ``Expect: 100-continue`` on a version above HTTP/1.0. See :func:`_expects_continue`.
         self.expects_continue = expects_continue
 
 
@@ -285,20 +285,23 @@ _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _CONTINUE = b"HTTP/1.1 100 Continue\r\n\r\n"
 
 
-def _expects_continue(version: str, expect_lines: list[str]) -> bool:
-    """Whether a request's ``Expect`` lines ask for ``100 Continue`` before its body.
+def _expects_continue(version: str, expect: str | None, lines: int) -> bool:
+    """Whether a request asks for ``100 Continue`` before its body: one ``Expect`` line, on a
+    version above HTTP/1.0, whose whole value is ``100-continue`` in any case (RFC 9110 section
+    10.1.1).
 
-    The expectation is matched case-insensitively among the comma-separated members of every
-    ``Expect`` line, since a field sent twice is one list (RFC 9110 sections 5.3 and 10.1.1). An
-    HTTP/1.0 request never gets one, since a server MUST NOT send a 1xx to an HTTP/1.0 client. Any
-    other expectation is ignored, as it was before BACKLOG #6476, rather than refused ``417``,
-    which that section allows but does not require."""
-    if version == "HTTP/1.0":
-        return False
-    return any(
-        member.strip(" \t").lower() == "100-continue"
-        for line in expect_lines
-        for member in line.split(",")
+    Anything else is not answered, and its body is read as before BACKLOG #6476: an HTTP/1.0
+    request, since a server MUST NOT send a 1xx to an HTTP/1.0 client; any other expectation,
+    rather than a ``417``, which that section allows but does not require; and, deliberately, an
+    ``Expect`` sent on two lines or holding a list. A front end may read only the first line, or
+    not parse the list, and then not anticipate an interim answer this listener would send, which
+    is the shape the duplicate ``Host`` and credential refusals exist to prevent (BACKLOG #1972,
+    #2051). Ignoring such a request costs its client only the wait it has without this answer."""
+    return (
+        version != "HTTP/1.0"
+        and lines == 1
+        and expect is not None
+        and expect.lower() == "100-continue"
     )
 
 
@@ -538,8 +541,6 @@ async def _read_head(
     # repeat hidden behind an underscore spelling is still a repeat (BACKLOG #2051).
     folded_counts: dict[str, int] = {}
     forwarded_lines: list[str] = []
-    # Every Expect line: `headers` keeps only the last, and `_expects_continue` reads them all.
-    expect_lines: list[str] = []
     for line in lines[1:]:
         if not line:
             continue
@@ -573,8 +574,6 @@ async def _read_head(
         headers[key] = value.strip(" \t")
         if key == _FORWARDED_FOR:
             forwarded_lines.append(headers[key])
-        elif key == "expect":
-            expect_lines.append(headers[key])
 
     # Reject AMBIGUOUS framing before any Content-Length is trusted — the HTTP request-smuggling
     # defense (RFC 7230 §3.3.3). A duplicate Content-Length / Transfer-Encoding, or the two present
@@ -661,7 +660,9 @@ async def _read_head(
         b"",
         repeated,
         ",".join(forwarded_lines),
-        expects_continue=_expects_continue(version, expect_lines),
+        expects_continue=_expects_continue(
+            version, headers.get("expect"), header_counts.get("expect", 0)
+        ),
     )
 
 
@@ -1993,19 +1994,17 @@ class HttpSource(SourceConnector):
                 # and the max_body_bytes check in _read_body, so a refused client is never invited
                 # to send its body. Not once stop() has begun or the writer is closing: the body
                 # read then fails or finds a buffered body as it would without the expectation, so
-                # the #5715 handling below still sees it.
-                if not head.expects_continue or self._admission.stopping or writer.is_closing():
+                # the #5715 handling below still sees it. A 25-byte first write does not wait on
+                # drain, so this adds no stall a peer could hold.
+                if self._admission.stopping or writer.is_closing():
                     return
-                try:
-                    await self._respond(writer, _CONTINUE, budget=_CLIENT_SHUTDOWN_GRACE)
-                except TimeoutError:
-                    # A peer that stops reading. Raised as a connection fault, not a timeout, so
-                    # it reads as `peer_reset`, as a stalled `_respond` does, rather than as the
-                    # 408 the receive_timeout arm below answers a slow request with.
-                    raise ConnectionError("the peer did not read the 100 Continue") from None
+                await self._respond(writer, _CONTINUE, budget=_CLIENT_SHUTDOWN_GRACE)
 
             head.body = await _read_body(
-                reader, head, max_body_bytes=self.max_body_bytes, before_read=_ready
+                reader,
+                head,
+                max_body_bytes=self.max_body_bytes,
+                before_read=_ready if head.expects_continue else None,
             )
             return head
 
