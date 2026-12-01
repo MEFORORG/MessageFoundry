@@ -289,8 +289,27 @@ def test_a_vault_client_that_cannot_be_built_is_a_key_provider_error(
     with pytest.raises(KeyProviderError) as caught:
         keyprovider_vault.VaultKeyProvider(StoreSettings()).active_key()
     text = str(caught.value)
-    assert "the Vault client could not be built" in text and str(error) in text, text
+    # Raised here by the test, not by the engine, so since vault BACKLOG #3454's rule reached the
+    # client build (BACKLOG #4881) it is named by its type alone.
+    assert "the Vault client could not be built" in text and type(error).__name__ in text, text
+    assert str(error) not in text, text
     assert "envelope-decrypt" not in text, "a configuration refusal read as a Vault-side failure"
+
+
+def test_an_engine_raised_value_error_from_the_build_keeps_its_text(
+    vault_key_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's own refusals (the TLS suite assertion, the length bound) are exact ValueErrors
+    the engine raised, and keep their text. Forced by marking the test's raise as the engine's."""
+    from messagefoundry import exception_origin
+    from messagefoundry.store import keyprovider_vault
+
+    monkeypatch.setattr(exception_origin, "raised_by_the_engine", lambda exc: True)
+    error = ValueError("synthetic TLS suite refusal")
+    monkeypatch.setattr(keyprovider_vault, "_build_client", _raising(error))
+    with pytest.raises(KeyProviderError) as caught:
+        keyprovider_vault.VaultKeyProvider(StoreSettings()).active_key()
+    assert "synthetic TLS suite refusal" in str(caught.value)
 
 
 def test_a_client_build_hop_refusal_or_library_error_keeps_no_raw_text(

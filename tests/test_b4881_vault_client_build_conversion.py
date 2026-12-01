@@ -14,6 +14,7 @@ now names the Transit settings in its fixed text. Hosts and tokens here are synt
 
 from __future__ import annotations
 
+import logging
 import re
 import traceback
 from collections.abc import Callable
@@ -100,7 +101,9 @@ def test_a_transit_client_that_cannot_be_built_is_a_key_provider_error(
         _build_cipher()
     text = str(caught.value)
     assert text.startswith("[store].cipher_provider='vault_transit'"), text
-    assert "the Vault client could not be built" in text and str(error) in text, text
+    # Raised by the test, not the engine, so named by its type alone (vault BACKLOG #3454).
+    assert "the Vault client could not be built" in text, text
+    assert text.endswith(type(error).__name__) and str(error) not in text, text
     assert "could not reach" not in text, "a configuration refusal read as a connectivity failure"
     assert caught.value.__context__ is None and caught.value.__cause__ is None
 
@@ -117,8 +120,68 @@ def test_a_transit_ca_anchor_error_converts_as_the_build_does(
     )
     with pytest.raises(KeyProviderError) as caught:
         _build_cipher()
-    assert "synthetic anchor refusal" in str(caught.value)
     assert str(caught.value).startswith("[store].cipher_provider='vault_transit'")
+    assert str(caught.value).endswith("ValueError"), str(caught.value)
+
+
+_LIBRARY_TEXT = "synthetic proxy http://user:s3cret@proxy.synthetic.test:8080 refused"
+
+
+@pytest.mark.parametrize("site", ["transit", "secrets", "key-provider"])
+def test_a_library_value_error_shows_its_type_only_and_is_logged_at_debug(
+    site: str,
+    transit_env: None,
+    secrets_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The Manager's repair of review finding 4: a library ValueError's text can quote what it was
+    given, and ``privilege_probes._why`` prints a provider error's text whole, so the refusal names
+    the type alone (vault BACKLOG #3454). The error stays available at DEBUG, through safe_exc."""
+    from messagefoundry.config import secretprovider_vault
+    from messagefoundry.store import crypto_transit, keyprovider_vault
+
+    caplog.set_level(logging.DEBUG, logger="messagefoundry.config.tls_policy")
+    error = ValueError(_LIBRARY_TEXT)
+    run: Callable[[], object]
+    expected: type[Exception]
+    if site == "transit":
+        monkeypatch.setattr(crypto_transit, "_build_client", _raising(error))
+        run, expected = _build_cipher, KeyProviderError
+    elif site == "secrets":
+        monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
+        run, expected = _resolve, SecretProviderError
+    else:
+        monkeypatch.setenv("MEFOR_STORE_VAULT_TRANSIT_KEY", "synthetic-kek")
+        monkeypatch.setenv("MEFOR_STORE_VAULT_WRAPPED_DEK", "vault:v1:synthetic")
+        monkeypatch.setattr(keyprovider_vault, "_build_client", _raising(error))
+
+        def run() -> object:
+            return keyprovider_vault.VaultKeyProvider(StoreSettings()).active_key()
+
+        expected = KeyProviderError
+    with pytest.raises(expected) as caught:
+        run()
+    assert "s3cret" not in _whole(caught.value) and "proxy.synthetic" not in str(caught.value)
+    assert str(caught.value).endswith("ValueError"), str(caught.value)
+    debug = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+    assert any("the Vault client build raised" in line for line in debug), debug
+
+
+def test_an_engine_raised_value_error_keeps_its_text_through_the_secret_provider(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's own refusals are exact ValueErrors it raised, and keep their text. Forced by
+    marking the test's raise as the engine's."""
+    from messagefoundry import exception_origin
+    from messagefoundry.config import secretprovider_vault
+
+    monkeypatch.setattr(exception_origin, "raised_by_the_engine", lambda exc: True)
+    error = ValueError("synthetic TLS suite refusal")
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
+    with pytest.raises(SecretProviderError) as caught:
+        _resolve()
+    assert str(caught.value).endswith("synthetic TLS suite refusal"), str(caught.value)
 
 
 def test_a_transit_build_hop_refusal_or_long_library_error_keeps_no_raw_text(
@@ -193,7 +256,8 @@ def test_a_secrets_client_that_cannot_be_built_is_a_secret_provider_error(
         _resolve()
     text = str(caught.value)
     assert text.startswith("[secrets].provider='vault'"), text
-    assert "the Vault client could not be built" in text and str(error) in text, text
+    assert "the Vault client could not be built" in text, text
+    assert text.endswith(type(error).__name__) and str(error) not in text, text
     assert "could not read secret" not in text, "a configuration refusal read as a KV failure"
     assert caught.value.__context__ is None and caught.value.__cause__ is None
 

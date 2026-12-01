@@ -2438,17 +2438,23 @@ def vault_client_build_text(exc: BaseException, connector: str) -> str:
     Transit cipher and the connector-secret provider alike (BACKLOG #3471, #4881).
 
     A hop refusal keeps its text only when it is the hop's marked one, as
-    :func:`vault_hop_refusal_text` says. Any other ``ValueError`` keeps its text through
-    ``codec_safe_str``, subclasses too: the engine's own refusals (the length bound, the TLS suite
-    assertion) are that type, and ``rotate-key`` prints any one whole (vault BACKLOG #3247). An
-    ``OSError`` or ``re.error`` is rendered by ``safe_exc``, redacted and bounded."""
+    :func:`vault_hop_refusal_text` says. A ``ValueError`` keeps its text, through
+    ``codec_safe_str``, only when it is exactly that class and the engine raised it: the engine's
+    own refusals (the length bound, the TLS suite assertion) are those. Any other error is named
+    by its type alone, by the rule ``privilege_probes._why`` applies (vault BACKLOG #3454): the
+    refusal is raised as a provider error, whose text ``_why`` and the store open print whole, and
+    a library's text can quote what it was given, a proxy URL's credentials included. That error
+    is logged at DEBUG, rendered by ``safe_exc``, redacted and bounded, so an operator who turns
+    the level down still sees it, and the refusal carries no chain."""
+    from messagefoundry.exception_origin import raised_by_the_engine
     from messagefoundry.redaction import codec_safe_str, safe_exc
 
     if isinstance(exc, InsecureHopRefused):
         return vault_hop_refusal_text(exc, connector)
-    if isinstance(exc, ValueError):
+    if type(exc) is ValueError and raised_by_the_engine(exc):
         return codec_safe_str(exc)
-    return safe_exc(exc)
+    logger.debug("%s: the Vault client build raised %s", connector, safe_exc(exc))
+    return type(exc).__name__
 
 
 @dataclass(frozen=True, slots=True)
