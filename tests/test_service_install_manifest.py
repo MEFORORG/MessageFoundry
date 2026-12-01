@@ -4586,7 +4586,9 @@ def test_the_secrets_directory_path_rule(tmp_path: Path) -> None:
   }} | ConvertTo-Json -Compress
 """
     got = json.loads(
-        _ok(_extract(_SCRIPT, ["Get-LockPathProblem"], body), tmp_path).strip().splitlines()[-1]
+        _ok(_extract(_SCRIPT, ["Get-LockPathProblem", *_PATH_FUNCTIONS], body), tmp_path)
+        .strip()
+        .splitlines()[-1]
     )
     assert got["absent"] == "", got
     assert got["absentStrict"], "CONTROL FAILED: without -AllowMissing an absent path passed"
@@ -4670,9 +4672,79 @@ def test_a_junction_above_the_secrets_directory_is_named(tmp_path: Path) -> None
     assert got["plain"] == "", f"CONTROL FAILED: a plain path was named: {got}"
 
 
+#: The path comparison every at-or-inside test calls (vault BACKLOG #4594).
+_PATH_FUNCTIONS = ["Test-PathAtOrInside", "ConvertTo-ComparablePath", "ConvertTo-NormalPath"]
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_at_or_inside_test_reads_other_spellings_of_the_install_root(
+    tmp_path: Path, host: str
+) -> None:
+    """vault BACKLOG #4594 steps 1 and 3. The -NssmDir guard compared path text, so a path inside
+    the default install root spelled with an 8.3 short name, a \\\\?\\ prefix, a trailing dot or
+    this machine's administrative share passed it. Each spelling is now read as inside, and for
+    each the old text compare is run too, as the control that it passed there. A sibling whose
+    name only starts the same, and the folder above, are not inside; a volume GUID path cannot
+    be compared, which each caller refuses."""
+    assert _SCRIPT is not None
+    body = r"""
+  $root = Join-Path $env:ProgramFiles 'MessageFoundry\engine'
+  $pf = $env:ProgramFiles
+  $short = (& cmd /c "for %I in (""$pf"") do @echo %~sI" | Select-Object -First 1).Trim()
+  $drive = $pf.Substring(0, 1)
+  $cases = [ordered]@{
+    short = "$short\MessageFoundry\engine\nssm"
+    device = "\\?\$pf\MessageFoundry\engine\nssm"
+    dot = "$pf.\MessageFoundry\engine.\nssm"
+    share = "\\localhost\$drive`$$($pf.Substring(2))\MessageFoundry\engine\nssm"
+    sibling = "$pf\MessageFoundry\engine2\nssm"
+    above = "$pf\MessageFoundry"
+    volume = "\\?\Volume{00000000-0000-0000-0000-000000000000}\x"
+  }
+  $out = [ordered]@{ shortDiffers = ($short -ne $pf) }
+  foreach ($k in $cases.Keys) {
+    $p = $cases[$k]
+    $new = Test-PathAtOrInside -Path $p -Root $root
+    $old = ($p.TrimEnd('\') + '\').StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+    $out[$k] = [pscustomobject]@{ new = $(if ($null -eq $new) { 'null' } else { "$new" }); old = "$old" }
+  }
+  $out | ConvertTo-Json -Compress -Depth 4
+"""
+    got = json.loads(
+        _ok(_extract(_SCRIPT, _PATH_FUNCTIONS, body), tmp_path, host).strip().splitlines()[-1]
+    )
+    spellings = ["device", "dot", "share"] + (["short"] if got["shortDiffers"] else [])
+    assert len(spellings) >= 3, got
+    for k in spellings:
+        assert got[k]["old"] == "False", f"CONTROL FAILED: the text compare caught {k}: {got}"
+        assert got[k]["new"] == "True", f"{k} spelling of a path inside the root was missed: {got}"
+    assert got["sibling"]["new"] == "False" and got["above"]["new"] == "False", got
+    assert got["volume"]["new"] == "null", got
+
+
+def test_nssm_dir_and_data_dir_are_checked_against_the_install_root_before_anything_acts() -> None:
+    """vault BACKLOG #4594 steps 2 and 3. The -NssmDir guard goes through Test-PathAtOrInside and
+    refuses an uncompared pair; -DataDir is refused at, inside or around the install root, both
+    before the data directory is made."""
+    text = _script_text()
+    nssm = text.index("(Test-PathAtOrInside -Path $NssmDir -Root $DefaultInstallRoot) -ne $false")
+    data = text.index("if ((Test-PathAtOrInside -Path $pair[0] -Root $pair[1]) -ne $false)")
+    pairs = text.rindex(
+        "foreach ($pair in @(@($DataDir, $AppDirectory), @($AppDirectory, $DataDir)))", 0, data
+    )
+    assert text.index("$AppDirectory = Get-EngineInstallRoot -PythonExe $PythonExe") < pairs
+    made = text.index("New-Item -ItemType Directory -Force -Path $DataDir")
+    assert nssm < made and data < made
+    # No at-or-inside test is written out as text any more.
+    assert ".TrimEnd('\\') + '\\').StartsWith(" not in text
+
+
 _SHARER_FUNCTIONS = [
     "Get-OtherServiceNamingPath",
     "ConvertTo-EngineStripped",
+    "Test-PathAtOrInside",
+    "ConvertTo-ComparablePath",
     "ConvertTo-NormalPath",
     "Get-EnvironmentListValue",
     "Test-EnvironmentEntryNames",

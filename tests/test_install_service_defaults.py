@@ -367,7 +367,8 @@ def _lock_problems(tmp_path: Path, cases: dict[str, str]) -> dict[str, str]:
         + "".join(f"    {key} = ({call})\n" for key, call in cases.items())
         + "  } | ConvertTo-Json -Compress\n"
     )
-    out = _ok(_extract(_SCRIPT, ["Get-LockPathProblem"], body), tmp_path)
+    names = ["Get-LockPathProblem", "Test-PathAtOrInside", "ConvertTo-ComparablePath"]
+    out = _ok(_extract(_SCRIPT, [*names, "ConvertTo-NormalPath"], body), tmp_path)
     got: dict[str, str] = json.loads(out.strip().splitlines()[-1])
     return got
 

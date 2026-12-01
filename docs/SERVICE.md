@@ -117,6 +117,13 @@ its `Lib\site-packages`, or with an `__editable__` file for it. That is an edita
 imports the engine from a checkout. **A service can no longer run from a checkout.** To try the
 engine from one, run `python -P -X disable-remote-debug -m messagefoundry serve` from a prompt.
 
+**It refuses a `-DataDir` that is the install root, a folder inside it or a folder around it**
+(vault BACKLOG #4594), since the service account gets Modify on the data directory, and it
+refuses an `-NssmDir` inside a root `-EngineWheel` builds. Both compare paths, not text: an 8.3
+short name, a `\\?\` or `\\.\` prefix, a trailing dot and `\\localhost\C$` are read as the folder
+they name, and a pair it cannot compare, such as a volume GUID path, is refused. A substituted or
+mapped drive, and a junction, are at least what it still reads as a folder of its own.
+
 ## Install
 
 ```powershell

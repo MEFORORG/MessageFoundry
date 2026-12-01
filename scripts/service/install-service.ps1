@@ -1337,11 +1337,11 @@ function Get-OtherServiceNamingPath {
     <#
       The names of the services, other than $ServiceName, that name as $Name, in any of the three
       environment lists, the directory $Path, a folder inside it, or a folder it sits inside,
-      compared by ConvertTo-NormalPath and ignoring case, or name an absolute value
-      ConvertTo-NormalPath cannot read, which cannot be compared. The three are NSSM's
-      AppEnvironmentExtra and AppEnvironment under the service's Parameters key and the SCM's
-      Environment value on its own key. Empty when none does. A spelling ConvertTo-NormalPath leaves
-      apart is not recognised. When a service's Parameters key cannot be read, only its SCM
+      compared by Test-PathAtOrInside, or name an absolute value it cannot compare with $Path. The
+      three are NSSM's AppEnvironmentExtra and AppEnvironment under the service's Parameters key
+      and the SCM's Environment value on its own key. Empty when none does. A spelling
+      ConvertTo-ComparablePath leaves apart is not recognised, at least a substituted or mapped
+      drive and a junction. When a service's Parameters key cannot be read, only its SCM
       Environment value is: at least some protected Windows services deny administrators that read,
       and nothing here checks that none of them is an NSSM service.
 
@@ -1354,7 +1354,6 @@ function Get-OtherServiceNamingPath {
     param([Parameter(Mandatory)][string]$ServiceName, [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string]$Path,
         [string]$ServicesKey = "HKLM:\SYSTEM\CurrentControlSet\Services")
-    $want = (ConvertTo-NormalPath $Path).TrimEnd('\') + '\'
     $found = @()
     foreach ($svc in @(Get-ChildItem -LiteralPath $ServicesKey -ErrorAction Stop)) {
         if ($svc.PSChildName -eq $ServiceName) { continue }
@@ -1376,14 +1375,12 @@ function Get-OtherServiceNamingPath {
             if ($named) { $named = ConvertTo-EngineStripped $named }
             if (-not $named -or ($named -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) { continue }
             # The same directory, or one inside the other: the lockdown of either reaches the
-            # other. A value .NET cannot read here, such as a path over 260 characters on Windows
+            # other. A pair that cannot be compared, such as a path over 260 characters on Windows
             # PowerShell 5.1, may still name a directory that overlaps, so it counts as one rather
-            # than a miss.
-            $theirs = ConvertTo-NormalPath $named
-            if (-not $theirs) { $found += $svc.PSChildName; break }
-            $theirs = $theirs.TrimEnd('\') + '\'
-            if ($theirs.StartsWith($want, [StringComparison]::OrdinalIgnoreCase) -or
-                    $want.StartsWith($theirs, [StringComparison]::OrdinalIgnoreCase)) {
+            # than a miss (vault BACKLOG #4594 holds the comparison).
+            $inside = Test-PathAtOrInside -Path $named -Root $Path
+            $around = Test-PathAtOrInside -Path $Path -Root $named
+            if ($inside -ne $false -or $around -ne $false) {
                 $found += $svc.PSChildName
                 break
             }
@@ -3145,6 +3142,10 @@ function Invoke-EngineBuildStep {
       Run one native step of Build-EngineInstall, and throw naming the step when it fails. Each
       argument is escaped for this host, and $LASTEXITCODE is cleared first, as in Invoke-Nssm,
       which says why. The program's output goes to the console, not to the caller.
+
+      KEPT APART FROM Invoke-Nssm ON PURPOSE (vault BACKLOG #4594): that one runs $NssmPath only,
+      takes a -Secret it never shows, and names nssm in its message, so sharing the six lines of
+      exit-code handling would put a program parameter and a second message shape into it.
     #>
     param(
         [Parameter(Mandatory)][string]$What,
@@ -3335,8 +3336,9 @@ function Get-LockPathProblem {
       folder that also holds, say, a File connection's drop folders is not MessageFoundry's own,
       and locking it would take the service's write access to them (vault BACKLOG #2626).
 
-      These compare the paths as written. An 8.3 short name or a substituted drive for one of
-      $Holds is not recognised.
+      $Holds and -NotWithin are compared by Test-PathAtOrInside, so an 8.3 short name, a \\?\
+      prefix or a trailing dot is recognised; a substituted or mapped drive, and a junction, are
+      not (ConvertTo-ComparablePath), and a pair it cannot compare is refused.
 
       With -AllowMissing, a $Path that does not exist yet is judged on the path checks alone: it is
       no junction and holds no folder, since the caller creates it (the secrets directory).
@@ -3366,16 +3368,17 @@ function Get-LockPathProblem {
     } elseif ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         return "it is a junction, a link or a mounted volume"
     }
-    $prefix = $trimmed + '\'
+    # An uncompared pair is refused: it cannot be shown apart (vault BACKLOG #4594).
     foreach ($kept in @($Holds | Where-Object { $_ })) {
-        if (($kept.TrimEnd('\') + '\').StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-            return "it holds '$kept'"
-        }
+        # Not $holds: variable names ignore case, and that one is the [string[]] parameter.
+        $keptHere = Test-PathAtOrInside -Path $kept -Root $Path
+        if ($keptHere -eq $true) { return "it holds '$kept'" }
+        if ($null -eq $keptHere) { return "it may hold '$kept': the two could not be compared" }
     }
     foreach ($outer in @($NotWithin | Where-Object { $_ })) {
-        if ($prefix.StartsWith($outer.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-            return "it is inside '$outer'"
-        }
+        $inOuter = Test-PathAtOrInside -Path $Path -Root $outer
+        if ($inOuter -eq $true) { return "it is inside '$outer'" }
+        if ($null -eq $inOuter) { return "it may be inside '$outer': the two could not be compared" }
     }
     if ($null -ne $OnlyFolders) {
         $own = @($OnlyFolders | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
@@ -3425,6 +3428,75 @@ function ConvertTo-NormalPath {
     $root = [System.IO.Path]::GetPathRoot($full)
     if ($full.TrimEnd('\') -eq $root.TrimEnd('\')) { return $root }
     return $full.TrimEnd('\')
+}
+
+function ConvertTo-ComparablePath {
+    <#
+      $Path in the one spelling Test-PathAtOrInside compares, with no trailing backslash, or $null
+      when it has none (vault BACKLOG #4594). ConvertTo-NormalPath resolves '.', '..', forward
+      slashes and a trailing dot or space Windows drops from a name. On top of that:
+        - a \\?\ or \\.\ prefix before a drive or a UNC path is taken off, and any other device
+          path, such as a volume GUID path, has no comparable spelling;
+        - \\localhost\C$, \\127.0.0.1\C$ and \\<this machine>\C$ become C:;
+        - the longest part of the path that exists is read back from the file system, which spells
+          every name in full, so an 8.3 short name becomes its long name (measured 2026-11-30 on
+          PowerShell 7.6 and 5.1: Get-Item 'C:\PROGRA~1\COMMON~1' reads back 'C:\Program
+          Files\Common Files').
+      NOT RESOLVED, at least: a junction, a symbolic link or a mounted folder, each a path of its
+      own; a substituted or mapped drive; another share of this machine. A folder on the path that
+      cannot be read gives $null, so the caller decides what an uncompared path means.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $spelled = $Path
+    if ($spelled -match '^[\\/]{2}[?.][\\/]UNC[\\/](.+)$') { $spelled = '\\' + $Matches[1] }
+    elseif ($spelled -match '^[\\/]{2}[?.][\\/]([A-Za-z]:([\\/].*)?)$') { $spelled = $Matches[1] }
+    elseif ($spelled -match '^[\\/]{2}[?.][\\/]') { return $null }
+    if ($spelled -match '^[\\/]{2}([^\\/]+)[\\/]([A-Za-z])\$(?:[\\/](.*))?$' -and
+            $Matches[1] -in @('localhost', '127.0.0.1', [Environment]::MachineName)) {
+        $spelled = "$($Matches[2]):\$($Matches[3])"
+    }
+    $full = ConvertTo-NormalPath $spelled
+    if (-not $full) { return $null }
+    $top = [System.IO.Path]::GetPathRoot($full).TrimEnd('\')
+    $tail = @()
+    $probe = $full
+    $long = $null
+    while ($null -eq $long) {
+        try { $long = (Get-Item -LiteralPath $probe -Force -ErrorAction Stop).FullName }
+        catch [System.Management.Automation.ItemNotFoundException], [System.Management.Automation.DriveNotFoundException] {
+            if ($probe.TrimEnd('\') -eq $top) { $long = $probe; break }
+            $tail = @(Split-Path -Leaf $probe) + $tail
+            $probe = Split-Path -Parent $probe
+        }
+        catch { return $null }
+    }
+    $joined = $long.TrimEnd('\')
+    foreach ($name in $tail) { $joined += "\$name" }
+    return $joined
+}
+
+function Test-PathAtOrInside {
+    <#
+      $true when $Path is $Root or a path inside it, $false when it is neither, and $null when
+      either has no comparable spelling (vault BACKLOG #4594). Both are compared as
+      ConvertTo-ComparablePath spells them, ignoring case, one whole name at a time, so
+      'C:\data2' is not inside 'C:\data'. Every at-or-inside test in this script goes through here;
+      each caller says what $null means where it calls.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root)
+    $inner = ConvertTo-ComparablePath $Path
+    $outer = ConvertTo-ComparablePath $Root
+    if ($null -eq $inner -or $null -eq $outer) { return $null }
+    return ($inner + '\').StartsWith($outer + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-SamePath {
+    <# $true when $Path and $Other name one folder, as Test-PathAtOrInside compares them, $false when they do not, and $null when either has no comparable spelling. #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Other)
+    $one = Test-PathAtOrInside -Path $Path -Root $Other
+    $two = Test-PathAtOrInside -Path $Other -Root $Path
+    if ($null -eq $one -or $null -eq $two) { return $null }
+    return ($one -and $two)
 }
 
 $DataDir = Resolve-AbsolutePath $DataDir
@@ -3491,6 +3563,19 @@ $Config = Resolve-AbsolutePath $Config
 # The working directory is the install root, never the checkout (vault BACKLOG #2626). -m resolves
 # nothing against it: the service runs isolated (-I).
 $AppDirectory = Get-EngineInstallRoot -PythonExe $PythonExe
+# -DataDir must stay clear of the install root (vault BACKLOG #4594). The data-directory lockdown
+# grants the service account Modify on it, inherited by everything in it, so a -DataDir at or
+# above the root would let the service rewrite the interpreter and the engine it runs, and one
+# inside it would put a folder the account can write in a root only administrators may. A pair
+# that cannot be compared is refused too.
+foreach ($pair in @(@($DataDir, $AppDirectory), @($AppDirectory, $DataDir))) {
+    if ((Test-PathAtOrInside -Path $pair[0] -Root $pair[1]) -ne $false) {
+        throw ("-DataDir '$DataDir' is the install root '$AppDirectory', a folder inside it or a " +
+            "folder around it, or could not be compared with it. The service account gets Modify " +
+            "on the data directory, so pass -DataDir with a folder outside the install root, such " +
+            "as the default under ProgramData.")
+    }
+}
 if ($ProjectRoot) { $ProjectRoot = Resolve-AbsolutePath $ProjectRoot }
 else { $ProjectRoot = Split-Path -Parent $Config }
 # What `serve` resolves the value file and its default settings file under: -ProjectRoot, else
@@ -3572,10 +3657,12 @@ elseif ($RegisteredSecretsDir) {
 
 $NssmDir = Resolve-AbsolutePath $NssmDir
 # NSSM is resolved before a build (vault BACKLOG #2626), so an -NssmDir at or inside the root would
-# make the root first, and the build refuses a root that exists.
-if ($BuildsInstall -and ($NssmDir.TrimEnd('\') + '\').StartsWith($DefaultInstallRoot.TrimEnd('\') + '\',
-        [StringComparison]::OrdinalIgnoreCase)) {
-    throw "-NssmDir '$NssmDir' is inside the install root '$DefaultInstallRoot' that -EngineWheel builds. Keep it outside."
+# make the root first, and the build refuses a root that exists. Compared as paths, not text, so a
+# short name, a \\?\ prefix or a trailing dot is caught, and a pair that cannot be compared is
+# refused (vault BACKLOG #4594).
+if ($BuildsInstall -and ((Test-PathAtOrInside -Path $NssmDir -Root $DefaultInstallRoot) -ne $false)) {
+    throw ("-NssmDir '$NssmDir' is inside the install root '$DefaultInstallRoot' that -EngineWheel builds, " +
+        "or could not be compared with it. Keep it outside.")
 }
 
 # --- the service's command line, built before anything acts (vault BACKLOG #2626) --------------------
@@ -4342,8 +4429,8 @@ if ($HostCustody) {
 if ($ServiceAccount) {
     $writeDirs = @($DataDir, $LogDir)
     $storeDir = Split-Path -Parent $DbPath
-    $underData = ($storeDir.TrimEnd('\') + '\').StartsWith(
-        $DataDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+    # A pair that cannot be compared is read, never skipped.
+    $underData = (Test-PathAtOrInside -Path $storeDir -Root $DataDir) -eq $true
     if (($SidChoice.SidType -eq "restricted") -and -not $underData -and -not $storeDir.StartsWith('\\')) {
         $writeDirs += $storeDir
     }
