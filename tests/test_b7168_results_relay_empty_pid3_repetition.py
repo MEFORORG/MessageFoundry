@@ -5,8 +5,9 @@
 The handler collapses PID-3 to its MR identifier, falling back to the first repetition when none is
 MR. ``Message.repetitions`` reads an empty repetition as ``None``, so a PID-3 such as
 ``~P2^^^LAB^PI`` handed ``None`` to ``msg.set``, and the message would have failed with a TypeError
-on a deploying site that copied the template. The fallback is now the first repetition carrying an
-ID number (PID-3.1), and with none the field is left as it arrived.
+on a deploying site that copied the template. Only a repetition carrying an ID number (PID-3.1) is
+now a candidate, MR first; with none, the first non-empty repetition is kept, and with no non-empty
+repetition at all the field is left as it arrived.
 """
 
 from __future__ import annotations
@@ -44,6 +45,11 @@ def _relayed_pid3(pid3: str) -> str | None:
         ("^^^^~P2^^^LAB^PI", "P2^^^LAB^PI"),
         ("^^^LAB^PI~P2^^^LAB^PI", "P2^^^LAB^PI"),
         (" ~P2^^^LAB^PI", "P2^^^LAB^PI"),
+        # An MR-typed repetition with no ID number does not beat a real identifier.
+        ("^^^LAB^MR~P2^^^LAB^PI", "P2^^^LAB^PI"),
+        (" ^^^LAB^MR~P2^^^LAB^PI", "P2^^^LAB^PI"),
+        # With no ID number anywhere, the first non-empty repetition is kept, as origin/main did.
+        ("^^^LAB^PI~^^^LAB^XX", "^^^LAB^PI"),
         # The controls: an MR identifier still wins, wherever it sits.
         ("~P2^^^LAB^PI~P5^^^LAB^MR", "P5^^^LAB^MR"),
         ("P1^^^LAB^PI~P2^^^LAB^PI", "P1^^^LAB^PI"),

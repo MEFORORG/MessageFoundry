@@ -64,29 +64,25 @@ def route(msg):  # type: ignore[no-untyped-def]
 @handler("relay_results")
 def relay_results(msg):  # type: ignore[no-untyped-def]
     # 1) Collapse PID-3's identifier repetition list to the MR identifier the EHR expects.
-    #    repetitions() iterates the ~-list; a whole-field write replaces the whole list. With no MR
-    #    the fallback is the first repetition that carries an ID number (PID-3.1): an empty one
-    #    reads as None, and a placeholder such as "^^^^" or " " holds none. With none at all the
-    #    field is left as it arrived.
+    #    repetitions() iterates the ~-list; a whole-field write replaces the whole list. Only a
+    #    repetition carrying an ID number (PID-3.1) is a candidate: an empty one reads as None, and
+    #    a placeholder such as "^^^^" or " " holds none. The MR candidate wins, else the first
+    #    candidate. With no candidate the first non-empty repetition is kept, as before; with none
+    #    at all there is nothing to collapse to, and the field is left as it arrived.
     identifiers = msg.repetitions("PID-3")
     if len(identifiers) > 1:
-        mr = next(
-            (
-                ident
-                for k, ident in enumerate(identifiers, start=1)
-                if msg.field("PID-3.5", repetition=k) == "MR"
-            ),
-            next(
-                (
-                    ident
-                    for k, ident in enumerate(identifiers, start=1)
-                    if (msg.field("PID-3.1", repetition=k) or "").strip()
-                ),
-                None,
-            ),
-        )
-        if mr is not None:
-            msg.set("PID-3", mr)
+        numbers = msg.repetitions("PID-3.1")
+        kinds = msg.repetitions("PID-3.5")
+        candidates = [k for k, number in enumerate(numbers) if (number or "").strip()]
+        pick = next((k for k in candidates if kinds[k] == "MR"), None)
+        if pick is None:
+            pick = (
+                candidates[0]
+                if candidates
+                else next((k for k, ident in enumerate(identifiers) if ident), None)
+            )
+        if pick is not None:
+            msg.set("PID-3", identifiers[pick])
 
     # 2) Walk every OBX back to front (occurrence=), so deleting one never shifts an occurrence
     #    still to visit: drop each cancelled result and remap each kept test code in place. Editing
