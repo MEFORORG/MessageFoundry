@@ -109,6 +109,7 @@ from messagefoundry.store.gcm_bound import bounded_cipher
 from messagefoundry.store.schema_verify import SchemaMismatchError, is_schema_step_error
 from messagefoundry.terminal_text import escape_for_terminal
 from messagefoundry.transports.file import (
+    _FILE_SUPPORTS_REPARSE_POINTS,
     _FLAG_BACKUP_SEMANTICS,
     _FLAG_OPEN_REPARSE_POINT,
     _NAME_SURROGATE,
@@ -121,12 +122,14 @@ from messagefoundry.transports.file import (
     _open_confined,
     _os_handle,
     _Replaced,
+    _RootUnheld,
     _Unconfined,
     _win_create,
     _win_hold_dirs,
     _win_lstat,
     _win_open_file,
     _win_release,
+    _win_volume_flags,
 )
 
 __all__ = [
@@ -1475,9 +1478,12 @@ class BackupRunner:
             root_real = base.resolve()
         except OSError:
             root_real = base.absolute()
-        # The files added although Windows could not report their final paths, so the check that
-        # each was reached through no link did not run (vault BACKLOG #6573), and the codes seen.
+        # The files added without the check that each was reached through no link (vault BACKLOG
+        # #6573): Windows could not report the final path, or the volume reports it holds no
+        # links and the file was opened by name. Then how many were opened by name, and the
+        # codes seen.
         unverified_names: list[str] = []
+        by_name_count = 0
         unverified_codes: set[str] = set()
         # Sorted whole, as the earlier `sorted(rglob)` was, so the member order is unchanged.
         for path in sorted(found):
@@ -1493,10 +1499,11 @@ class BackupRunner:
                 if opened == "passed-over":
                     passed_over.add(rel.as_posix())
                 continue
-            fd, unread = opened
-            if unread is not None:
+            fd, unchecked = opened
+            if unchecked is not None:
                 unverified_names.append(rel.as_posix())
-                unverified_codes.add(_error_code(unread))
+                by_name_count += unchecked.by_name
+                unverified_codes.add(_error_code(unchecked.error))
             with _reader_over(fd) as handle:
                 # The member is described and filled from the handle opened above, never by name
                 # again, so a name swapped for a link after that open adds nothing behind it. A
@@ -1520,13 +1527,18 @@ class BackupRunner:
                     raise _config_file_error(path, base, exc) from exc
         if unverified_names:
             log.warning(
-                "DR backup: the config bundle of %s added %d file(s) whose final path Windows "
-                "could not report (%s), so the check that each was reached through no link did "
-                "not run for them. The config dir and each folder below it were held as "
-                "themselves, but a folder above the config dir swapped for a link after the backup "
-                "resolved the dir is not detected. First %d by name: %s",
+                "DR backup: the config bundle of %s added %d file(s) without the check that each "
+                "was reached through no link: %d whose final path Windows could not report, and "
+                "%d opened by name because a step of the confined open is unsupported on a volume "
+                "that reports it holds no reparse points (%s). At least these go undetected for "
+                "them: a folder above the config dir swapped for a link after the backup resolved "
+                "the dir; a held folder swapped for a link and back between a file's open and the "
+                "re-check of the held folders, which sees one instant; and a link on a volume that "
+                "reports its reparse-point support falsely. First %d by name: %s",
                 base,
                 len(unverified_names),
+                len(unverified_names) - by_name_count,
+                by_name_count,
                 ", ".join(sorted(unverified_codes)),
                 min(len(unverified_names), _MAX_SKIPPED_RECORDED),
                 scrub_log_argument(", ".join(unverified_names[:_MAX_SKIPPED_RECORDED])),
@@ -3759,20 +3771,31 @@ def _stat_names_another_path(st: os.stat_result) -> bool:
     )
 
 
+class _Unchecked(NamedTuple):
+    """Why a config file was added without the check that it was reached through no link (vault
+    BACKLOG #6573): ``by_name`` is true when it was opened by name on a volume that reports it
+    holds no reparse points, false when Windows could not report its final path; ``error`` is the
+    failure that left the check unrun."""
+
+    by_name: bool
+    error: OSError
+
+
 def _open_config_file(
     path: Path, base: Path, root_real: Path
-) -> tuple[int, OSError | None] | Literal["gone", "passed-over"]:
+) -> tuple[int, _Unchecked | None] | Literal["gone", "passed-over"]:
     """Open the config file ``path``, listed under ``base``, to read, through no link below
-    ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller closes, with the
-    error of a final-path query that failed, else None. ``root_real`` is ``base`` resolved.
-    ``"gone"`` means the file is gone since it was listed, and ``"passed-over"`` that the walk
-    passes it over.
+    ``base`` (vault BACKLOG #6573), and return its descriptor, which the caller closes, with why
+    the check that it was reached through no link did not run, else None. ``root_real`` is
+    ``base`` resolved. ``"gone"`` means the file is gone since it was listed, and
+    ``"passed-over"`` that the walk passes it over.
 
     The open is the file connector's confined open
     (:func:`~messagefoundry.transports.file._open_confined`), opted in to return a handle whose
     final path Windows cannot report. Which outcome each fault gets, and what a link swapped in
     still reaches, is stated once, in the ``include_config`` row of ``docs/CONFIGURATION.md``. A
-    failure raised names the file relative to ``base``, which is operator configuration."""
+    failure raised names the file relative to ``base``, which is operator configuration, or
+    ``base`` itself when the config dir could not be held."""
     try:
         st = path.lstat()
     except FileNotFoundError:
@@ -3786,6 +3809,11 @@ def _open_config_file(
         fd, _st = _open_confined(path, base, root_real, unverified=unverified)
     except (_Unconfined, _Replaced):
         return "passed-over"
+    except _RootUnheld as exc:
+        if is_absent(exc.error):
+            return "gone"  # the config dir is gone since the listing, so this file is too
+        # Another process holding the config dir open for delete, say: the fault is the dir's.
+        raise _config_dir_error(base, exc) from exc
     except OSError as exc:
         if isinstance(exc, FileNotFoundError) and not is_absent(exc):
             # A share or network path that cannot be reached, which Windows maps to ENOENT: the
@@ -3803,9 +3831,42 @@ def _open_config_file(
         if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
             return "passed-over"
         if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
-            return "passed-over"  # the volume does not do what a step of the open asked
+            # The volume does not do what a step of the open asked.
+            return _open_where_no_link_can_be(path, base, root_real, exc)
         raise _config_file_error(path, base, exc) from exc
-    return fd, unverified[0] if unverified else None
+    return fd, _Unchecked(False, unverified[0]) if unverified else None
+
+
+def _open_where_no_link_can_be(
+    path: Path, base: Path, root_real: Path, exc: OSError
+) -> tuple[int, _Unchecked] | Literal["gone"]:
+    """The config file ``path``, whose confined open failed with ``exc``, a code that says the
+    volume does not do what a step of the open asked, opened by name as it was before vault
+    BACKLOG #6573, but only where the config dir's volume reports it holds no reparse points, so
+    no link can be there to follow. A volume that reports it does, or whose answer cannot be read,
+    fails the backup, naming the file, the cause and the remedy. The error keeps ``exc``'s codes,
+    and its text is kept short, because an alert and the audit row cut it at 200 characters."""
+    remedy = "use local NTFS or ReFS or include_config = false"
+    try:
+        flags = _win_volume_flags(root_real)
+    except OSError as query_exc:
+        raise _config_file_error(
+            path,
+            base,
+            exc,
+            f"volume's link support unreadable ({_error_code(query_exc)}); {remedy}",
+        ) from query_exc
+    if flags & _FILE_SUPPORTS_REPARSE_POINTS:
+        raise _config_file_error(
+            path, base, exc, f"volume can hold links but refused a no-link open; {remedy}"
+        ) from exc
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError as open_exc:
+        if is_absent(open_exc):
+            return "gone"
+        raise _config_file_error(path, base, open_exc) from open_exc
+    return fd, _Unchecked(True, exc)
 
 
 def _error_code(exc: OSError) -> str:
@@ -3832,12 +3893,28 @@ def _reader_over(fd: int) -> io.BufferedReader:
         raise
 
 
-def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
+def _config_file_error(path: Path, base: Path, exc: OSError, reason: str | None = None) -> OSError:
     """The error that fails the backup for the config file ``path``, naming it relative to
-    ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and its text."""
+    ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and ``reason``,
+    else its text."""
     name = scrub_log_argument(path.relative_to(base).as_posix())
-    reason = exc.strerror if exc.strerror is not None else str(exc)
-    text = f"the config file {name} could not be added to the backup: {reason}"
+    return _error_like(exc, f"the config file {name} could not be added to the backup", reason)
+
+
+def _config_dir_error(base: Path, exc: OSError) -> OSError:
+    """The error that fails the backup when the config dir ``base`` itself could not be held as
+    itself (vault BACKLOG #6573), naming the dir rather than a file under it, and keeping
+    ``exc``'s codes and text."""
+    what = f"the config dir {scrub_log_argument(str(base))} could not be held for the backup"
+    return _error_like(exc, what, None)
+
+
+def _error_like(exc: OSError, what: str, reason: str | None) -> OSError:
+    """An ``OSError`` reading ``what: reason``, ``reason`` defaulting to ``exc``'s text, with
+    ``exc``'s errno and its Windows code where it has one."""
+    if reason is None:
+        reason = exc.strerror if exc.strerror is not None else str(exc)
+    text = f"{what}: {reason}"
     winerror = getattr(exc, "winerror", None)
     if isinstance(winerror, int):
         return OSError(exc.errno, text, None, winerror)

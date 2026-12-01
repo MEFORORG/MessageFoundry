@@ -206,3 +206,215 @@ def test_the_opt_in_refuses_a_root_swapped_for_a_junction_the_final_path_would_h
     finally:
         os.rmdir(root)  # the junction, not its target
     assert unverified == []
+
+
+# --- round 4: the held folders checked again once the file is open, the query's codes, and the
+# root held open for delete by another handle (vault BACKLOG #6573) ---
+
+
+def _fail_every_final_path_ending(
+    monkeypatch: pytest.MonkeyPatch, name: str, winerror: int
+) -> list[str]:
+    """Fail the final-path query of every handle whose final path ends in ``name`` with
+    ``winerror``, wherever a link led it, so the final-path check cannot catch a link."""
+    real = file_mod._handle_final_path
+    failed: list[str] = []
+
+    def final_path(handle: int) -> str:
+        found = real(handle)
+        if found.lower().endswith(name):
+            failed.append(found)
+            raise OSError(22, "the volume does not do that", None, winerror)
+        return found
+
+    monkeypatch.setattr(file_mod, "_handle_final_path", final_path)
+    return failed
+
+
+def _convert_at_the_open(
+    monkeypatch: pytest.MonkeyPatch, folder: Path, emptied: Path, host: Path
+) -> list[Path]:
+    """Just before the file is opened as itself, delete ``emptied`` and make the now empty
+    ``folder``, which the walk holds, a junction to ``host`` in place, without renaming it, so
+    the open by name follows it. Returns the list the conversion appends ``folder`` to."""
+    from tests.test_b4992_dr_win_staging import _convert_to_junction
+
+    real_open_file = file_mod._win_open_file
+    converted: list[Path] = []
+
+    def open_file(path: Path, access: int, **kwargs: object) -> int:
+        if not converted:
+            emptied.unlink()
+            _convert_to_junction(folder, host)
+            converted.append(folder)
+        return real_open_file(path, access, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(file_mod, "_win_open_file", open_file)
+    return converted
+
+
+@_WINDOWS_ONLY
+@pytest.mark.parametrize("folder", ["sub", "root"])
+@pytest.mark.parametrize("convert", [False, True], ids=["control", "converted"])
+def test_the_opt_in_refuses_a_held_folder_made_a_junction_in_place_after_the_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, convert: bool
+) -> None:
+    """A held folder cannot be renamed, but once emptied it can be made a junction in place, and
+    the open by name then follows it. With the final-path query failing, nothing else caught
+    that, so the opted-in open returned the host's file. Each held folder, the root included, is
+    now checked again by its handle once the file is open, and the file is refused. The control
+    is the same open with no conversion, which returns the folder's own file."""
+    root = tmp_path / "config"
+    held = root / "sub" if folder == "sub" else root
+    held.mkdir(parents=True)
+    target = held / "a.toml"
+    target.write_bytes(b"own")
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "a.toml").write_bytes(b"HOST-SECRET")
+    failed = _fail_every_final_path_ending(monkeypatch, "a.toml", 50)
+    converted = _convert_at_the_open(monkeypatch, held, target, host) if convert else []
+    unverified: list[OSError] = []
+    try:
+        if convert:
+            with pytest.raises(file_mod._Unconfined):
+                fd, _st = file_mod._open_confined(
+                    target, root, root.resolve(), unverified=unverified
+                )
+                os.close(fd)
+            assert converted == [held], "the conversion ran"
+        else:
+            fd, _st = file_mod._open_confined(target, root, root.resolve(), unverified=unverified)
+            try:
+                assert os.read(fd, 16) == b"own"
+            finally:
+                os.close(fd)
+            assert len(failed) == 1 and len(unverified) == 1  # the fault ran
+    finally:
+        if converted:
+            os.rmdir(held)  # the junction, not its target
+    assert (host / "a.toml").read_bytes() == b"HOST-SECRET"
+
+
+@_WINDOWS_ONLY
+@pytest.mark.parametrize("opted_in", [False, True], ids=["default", "opted-in"])
+def test_the_file_connector_default_path_runs_no_recheck_and_holds_no_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opted_in: bool
+) -> None:
+    """The file connector's default open, without the opt-in, is unchanged by the re-check of
+    vault BACKLOG #6573: it never holds the root, never checks a held folder again, and a final
+    path it cannot read still fails it with that query's own error. The opted-in arm is the
+    control that the spies see the new walk."""
+    inbox = tmp_path / "in"
+    (inbox / "sub").mkdir(parents=True)
+    drop = inbox / "sub" / "drop.hl7"
+    drop.write_bytes(b"MSH|^~\\&|LAB|FAC|EHR|FAC|20260930||ADT^A01|CTRL1|P|2.5\r")
+    _fail_every_final_path_ending(monkeypatch, "drop.hl7", 50)
+    rechecked: list[int] = []
+    root_holds: list[bool] = []
+    real_hold = file_mod._win_hold_dirs
+
+    def recheck(held: list[int]) -> None:
+        rechecked.append(len(held))
+
+    def hold(root: Path, dirs: tuple[str, ...], **kwargs: bool) -> list[int]:
+        root_holds.append(bool(kwargs.get("hold_root")))
+        return real_hold(root, dirs, **kwargs)
+
+    monkeypatch.setattr(file_mod, "_win_recheck_held", recheck, raising=False)
+    monkeypatch.setattr(file_mod, "_win_hold_dirs", hold)
+    if opted_in:
+        fd, _st = file_mod._open_confined(drop, inbox, inbox.resolve(), unverified=[])
+        os.close(fd)
+        assert root_holds == [True, False] and rechecked == [1, 1]
+    else:
+        with pytest.raises(OSError) as raised:
+            file_mod._open_confined(drop, inbox, inbox.resolve())
+        assert getattr(raised.value, "winerror", None) == 50
+        assert root_holds == [False] and rechecked == []
+
+
+@_WINDOWS_ONLY
+@pytest.mark.parametrize("winerror", [3, 5, 6])
+def test_the_opt_in_raises_a_final_path_query_that_fails_with_any_other_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winerror: int
+) -> None:
+    """Only a final-path query that fails with ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED or
+    ERROR_INVALID_PARAMETER, which say the volume cannot report one, is trusted on the opt-in.
+    Any other code is raised, with nothing appended, so a transient failure cannot open the
+    check. The codes that are trusted are the other arm, in
+    ``test_the_opt_in_returns_the_open_file_when_only_its_final_path_query_fails``."""
+    inbox, drop = _inbox(tmp_path)
+    failed = _fail_final_path(monkeypatch, drop, winerror)
+    unverified: list[OSError] = []
+    with pytest.raises(OSError) as raised:
+        fd, _st = file_mod._open_confined(drop, inbox, inbox.resolve(), unverified=unverified)
+        os.close(fd)
+    assert len(failed) == 1, "the fault ran"
+    assert getattr(raised.value, "winerror", None) == winerror
+    assert not isinstance(raised.value, file_mod._Unconfined)
+    assert unverified == []
+
+
+def _hold_for_delete(path: Path) -> int:
+    """Open the directory ``path`` with DELETE access, shared for everything, as another process
+    might, and return the handle, which the caller closes with ``_close``."""
+    if sys.platform != "win32":  # narrows mypy; every caller is Windows-only
+        pytest.skip("a Windows handle")
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    # DELETE, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+    handle = k32.CreateFileW(str(path), 0x00010000, 0x7, None, 3, 0x02000000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return int(handle)
+
+
+def _close(handle: int) -> None:
+    if sys.platform != "win32":  # narrows mypy; every caller is Windows-only
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle(handle)
+
+
+@_WINDOWS_ONLY
+def test_the_opt_in_names_the_root_when_another_handle_holds_it_open_for_delete(
+    tmp_path: Path,
+) -> None:
+    """With the opt-in, a root another handle holds open for delete cannot be held as itself,
+    and that is raised as the root's own fault, keeping the sharing violation's code, so the
+    caller can name the root rather than the file. The control is the default open, which does
+    not hold the root and opens the file."""
+    root = tmp_path / "config"
+    root.mkdir()
+    (root / "a.toml").write_bytes(b"own")
+    handle = _hold_for_delete(root)
+    try:
+        with pytest.raises(file_mod._RootUnheld) as raised:
+            fd, _st = file_mod._open_confined(root / "a.toml", root, root.resolve(), unverified=[])
+            os.close(fd)
+        assert getattr(raised.value, "winerror", None) == 32
+        assert getattr(raised.value.error, "winerror", None) == 32
+        fd, _st = file_mod._open_confined(root / "a.toml", root, root.resolve())  # the control
+        try:
+            assert os.read(fd, 16) == b"own"
+        finally:
+            os.close(fd)
+    finally:
+        _close(handle)

@@ -1714,25 +1714,26 @@ def _fail_the_final_path_of(
 
 def _record_handles(monkeypatch: pytest.MonkeyPatch, checked: Path) -> list[io.BufferedReader]:
     """Record the reader the walk builds over each descriptor the confined open returns for
-    ``checked``, so a test can show each was closed."""
+    ``checked``, so a test can show each was closed. A reader is matched to the path its
+    descriptor was last opened for, not to the descriptor's number alone, which the next file's
+    open can reuse once this one is closed."""
     import messagefoundry.pipeline.dr_backup as dr_backup
     from messagefoundry.transports.file import _open_confined as real_open
 
     real_reader = dr_backup._reader_over
-    fds: list[int] = []
+    opened_for: dict[int, Path] = {}
     handles: list[io.BufferedReader] = []
 
     def open_confined(
         path: Path, base: Path, root_real: Path, **kwargs: object
     ) -> tuple[int, os.stat_result]:
         fd, st = real_open(path, base, root_real, **kwargs)  # type: ignore[arg-type]
-        if path == checked:
-            fds.append(fd)
+        opened_for[fd] = path
         return fd, st
 
     def reader_over(fd: int) -> io.BufferedReader:
         handle = real_reader(fd)
-        if fd in fds:
+        if opened_for.pop(fd, None) == checked:
             handles.append(handle)
         return handle
 
@@ -1742,16 +1743,16 @@ def _record_handles(monkeypatch: pytest.MonkeyPatch, checked: Path) -> list[io.B
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the final-path check is Windows-only")
-@pytest.mark.parametrize("winerror", [1, 50, 87, 3])
+@pytest.mark.parametrize("winerror", [1, 50, 87])
 async def test_a_config_file_whose_final_path_cannot_be_read_is_added_from_its_handle(
     tmp_path, key_b64, monkeypatch, caplog, winerror
 ) -> None:
     """On Windows a file the confined open opened and found regular, whose final path alone
-    cannot be read, is added from the handle that open returned, with its own bytes, and one
-    WARNING per pass counts it and says the residual (vault BACKLOG #6573). Before, such a file
-    was passed over on ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED or ERROR_INVALID_PARAMETER,
-    which origin/main had bundled, and opened again by name on any other error. The descriptor
-    is closed."""
+    cannot be read with ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED or ERROR_INVALID_PARAMETER,
+    which say the volume cannot report one, is added from the handle that open returned, with its
+    own bytes, and one WARNING per pass counts it and says the residual (vault BACKLOG #6573).
+    Before, such a file was passed over, which origin/main had bundled. Any other code fails the
+    backup instead (the next test). The descriptor is closed."""
     cfg, _host = _config_for_a_swap(tmp_path)
     checked = cfg / "swapped.toml"
     (cfg / "other.toml").write_bytes(b"other")
@@ -1774,9 +1775,164 @@ async def test_a_config_file_whose_final_path_cannot_be_read_is_added_from_its_h
     warned = [r.getMessage() for r in caplog.records if "could not report" in r.getMessage()]
     assert len(warned) == 1, warned
     assert "added 2 file(s)" in warned[0] and "other.toml, swapped.toml" in warned[0]
-    assert "above the config dir" in warned[0]
+    assert "above the config dir" in warned[0] and "and back" in warned[0]
+    assert "2 whose final path" in warned[0] and "0 opened by name" in warned[0]
     assert f"WinError {winerror}" in warned[0]
     assert len(handles) == 1 and handles[0].closed
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the final-path check is Windows-only")
+@pytest.mark.parametrize("winerror", [3, 5, 6])
+async def test_a_config_file_whose_final_path_query_fails_otherwise_fails_the_backup(
+    tmp_path, key_b64, monkeypatch, caplog, winerror
+) -> None:
+    """A final-path query that fails with any code but the three that say the volume cannot
+    report one, such as ERROR_PATH_NOT_FOUND, ERROR_ACCESS_DENIED or ERROR_INVALID_HANDLE, is no
+    proof the volume lacks the check, so the file is not trusted from its handle: the backup
+    fails, naming the file (vault BACKLOG #6573). Before, any query error was trusted. The
+    codes that are trusted are the other arm, in the test above."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    failed = _fail_the_final_path_of(monkeypatch, winerror, checked)
+    with pytest.raises(BackupError, match="swapped.toml"):
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert len(failed) == 1, "the final-path fault ran"
+    assert not [r for r in caplog.records if "could not report" in r.getMessage()]
+
+
+async def test_a_config_file_whose_open_step_fails_with_path_not_found_fails_the_backup(
+    tmp_path, key_b64, monkeypatch
+) -> None:
+    """A step of the confined open that fails with ERROR_PATH_NOT_FOUND while the name still
+    screens as a regular file fails the backup, naming the file: it is neither a file gone nor a
+    volume that does not do what the step asked (vault BACKLOG #6573). The control is the same
+    pass with the open left alone, which carries the file."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    (tmp_path / "control").mkdir()
+    _result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
+    assert "config/swapped.toml" in names  # the control
+
+    faulted = _fault_the_open(
+        monkeypatch, checked, _os_error(2, "The system cannot find the path specified", 3)
+    )
+    with pytest.raises(BackupError, match="swapped.toml"):
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted == [checked], "the fault ran"
+
+
+def _fault_the_open(monkeypatch: pytest.MonkeyPatch, checked: Path, exc: OSError) -> list[Path]:
+    """Fail the confined open of ``checked`` with ``exc`` and leave every ``lstat`` alone, so the
+    screen after the failed open still reads a regular file. Returns the list the open appends
+    ``checked`` to."""
+    from messagefoundry.transports.file import _open_confined as real_open
+
+    faulted: list[Path] = []
+
+    def open_confined(
+        path: Path, base: Path, root_real: Path, **kwargs: object
+    ) -> tuple[int, os.stat_result]:
+        if path == checked:
+            faulted.append(path)
+            raise exc
+        return real_open(path, base, root_real, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("messagefoundry.pipeline.dr_backup._open_confined", open_confined)
+    return faulted
+
+
+def _fake_volume_flags(monkeypatch: pytest.MonkeyPatch, answer: int | OSError) -> list[Path]:
+    """Answer the walk's question about the config dir's volume with the flags ``answer``, or
+    fail it with that error. Returns the list each question appends its path to."""
+    asked: list[Path] = []
+
+    def volume_flags(path: Path) -> int:
+        asked.append(path)
+        if isinstance(answer, OSError):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("messagefoundry.pipeline.dr_backup._win_volume_flags", volume_flags)
+    return asked
+
+
+@pytest.mark.parametrize("winerror", [1, 50, 87])
+async def test_an_unsupported_open_step_on_a_volume_with_no_reparse_points_adds_the_file_by_name(
+    tmp_path, key_b64, monkeypatch, caplog, winerror
+) -> None:
+    """A step of the confined open that fails with a code saying the volume does not do what it
+    asked, on a volume that reports it holds no reparse points, where no link can be, adds the
+    file opened by name with its own bytes, as origin/main did, and the WARNING counts it (vault
+    BACKLOG #6573). Before, the file was passed over. Faked, so it runs on POSIX too."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    faulted = _fault_the_open(monkeypatch, checked, _os_error(22, "Not supported", winerror))
+    asked = _fake_volume_flags(monkeypatch, 0x2)  # case-preserving names, no reparse points
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.dr_backup"):
+        result, names, tar_bytes = await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted == [checked] and asked == [cfg.resolve()], "the fault ran"
+    assert "config/swapped.toml" in names
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r") as tar:
+        member = tar.extractfile("config/swapped.toml")
+        assert member is not None and member.read() == b"#" * 100
+    assert result.config_skipped_files == ()
+    warned = [r.getMessage() for r in caplog.records if "opened by name" in r.getMessage()]
+    assert len(warned) == 1, warned
+    assert "added 1 file(s)" in warned[0] and "1 opened by name" in warned[0]
+    assert f"WinError {winerror}" in warned[0] and "swapped.toml" in warned[0]
+    assert "falsely" in warned[0]
+
+
+@pytest.mark.parametrize("volume", ["holds-links", "query-fails"])
+async def test_an_unsupported_open_step_on_a_volume_that_may_hold_links_fails_the_backup(
+    tmp_path, key_b64, monkeypatch, volume
+) -> None:
+    """A step of the confined open that fails with a code saying the volume does not do what it
+    asked, on a volume that reports it holds reparse points, or whose answer cannot be read,
+    fails the backup naming the file, the cause and the remedy: a link may be there, and the open
+    that would refuse it could not run (vault BACKLOG #6573). Before, the file was passed over
+    and the backup succeeded. Faked, so it runs on POSIX too."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    faulted = _fault_the_open(monkeypatch, checked, _os_error(22, "Not supported", 50))
+    answer: int | OSError = 0x80 if volume == "holds-links" else _os_error(5, "denied", 5)
+    asked = _fake_volume_flags(monkeypatch, answer)
+    with pytest.raises(BackupError) as raised:
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted == [checked] and asked == [cfg.resolve()], "the fault ran"
+    # Whole within the 200 characters an alert and the audit row keep.
+    text = str(raised.value)
+    assert len(text) < 200, text
+    assert "swapped.toml" in text and "WinError 50" in text
+    assert "include_config = false" in text and "NTFS or ReFS" in text
+    if volume == "holds-links":
+        assert "can hold links" in text
+    else:
+        assert "unreadable (WinError 5)" in text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows sharing violation")
+async def test_a_config_dir_another_handle_holds_open_for_delete_fails_naming_the_dir(
+    tmp_path, key_b64
+) -> None:
+    """A config dir another process holds open for delete cannot be held as itself by the walk,
+    and the backup fails naming the config dir, not the first file under it, whose fault it is
+    not (vault BACKLOG #6573). The control is the same pass once the handle is closed."""
+    from tests.test_file_open_confined_unverified import _close, _hold_for_delete
+
+    cfg, _host = _config_for_a_swap(tmp_path)
+    handle = _hold_for_delete(cfg)
+    try:
+        with pytest.raises(BackupError) as raised:
+            await _pass_with_bytes(tmp_path, key_b64, cfg)
+    finally:
+        _close(handle)
+    text = str(raised.value)
+    assert "the config dir" in text and "could not be held" in text and str(cfg) in text
+    assert "feed.py" not in text
+    (tmp_path / "control").mkdir()
+    _result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
+    assert "config/feed.py" in names  # the control
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the final-path check is Windows-only")

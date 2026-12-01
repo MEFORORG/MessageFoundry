@@ -1074,6 +1074,9 @@ SITES: dict[str, Site] = {
     "messagefoundry/transports/file.py::_win_open_confined": Site(
         1, GUARDED, _CONFINED, "messagefoundry/transports/file.py::_listed_parts"
     ),
+    "messagefoundry/transports/file.py::_win_open_confined_rechecked": Site(
+        1, GUARDED, _CONFINED, "messagefoundry/transports/file.py::_listed_parts"
+    ),
     "messagefoundry/transports/remotefile.py::RemoteFileDestination._unique": Site(
         1,
         GUARDED,
