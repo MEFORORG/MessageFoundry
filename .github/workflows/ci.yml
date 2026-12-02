@@ -2515,10 +2515,10 @@ jobs:
     #
     # RE-DERIVE IF a GREEN windows-2025 test shard of this tier is observed above 76:55 -- the
     # 100-minute cap divided by the 1.30 floor scripts/ci/step_margin.py applies to the steps it
-    # gates -- or if any shard is killed at the 100-minute step cap, or if TOOLING_WORKERS or the
-    # shard count changes. Both caps are unchanged by the split and apply per shard; a shard is
+    # gates -- or a GREEN ubuntu one above 36:55, the same rule on its 48, or if any test shard is
+    # killed at its step cap, or if TOOLING_WORKERS or the test shard count changes. Both caps are unchanged by the split and apply per shard; a shard is
     # predicted to run about a third of the 86 minutes above, so re-sizing them is its own change.
-    # ubuntu's 60/48 were sized on the whole tier and also apply per shard, unchanged. The
+    # ubuntu's 60/48 also apply per test shard, unchanged. The
     # earlier triggers, at 51:32, 36:55 and 29 minutes, are in this file's git history.
     # `pytest_workers` is NOT this tier's knob and never was -- see the TOOLING_WORKERS note on the
     # step below.
@@ -2547,7 +2547,7 @@ jobs:
       #
       # That is also why the install line below cannot be trimmed to a harness-only set: collection
       # imports the whole suite regardless of what this job intends to execute. Since the test
-      # shards, the harness step names only its shard's files; the partition guard, ubuntu shard 1,
+      # shards, the harness step names only its shard's files; the partition guard, ubuntu test shard 1,
       # is what still collects the whole suite and needs both.
       - name: Install Qt offscreen system libraries
         if: runner.os == 'Linux'
@@ -2705,8 +2705,8 @@ jobs:
 
       # THE PARTITION GUARD, the `test-shards` job's for the engine suite applied to this tier. It
       # runs pytest's own collection under the tier's selection and fails if a collected file is in
-      # no test shard or a file is in two. The split is a pure function of the tree, so ubuntu shard 1
-      # answers for every shard on both OSes, and it runs on docs-only PRs too. Only after a
+      # no test shard or a file is in two. The split is a pure function of the tree, so ubuntu test
+      # shard 1 answers for every test shard on both OSes, and it runs on docs-only PRs too. Only after a
       # passing suite, for the job-cap reason the engine guard states.
       - name: Tooling shards partition pytest's collection
         if: ${{ !cancelled() && steps.tests.outcome == 'success' && runner.os == 'Linux' && matrix.shard == '1' }}

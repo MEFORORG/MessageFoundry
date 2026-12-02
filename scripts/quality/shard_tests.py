@@ -29,7 +29,7 @@ it twice. And it holds the connscale smoke in shard 1, because scripts/connscale
 the smoke's readings to the `test (...)` jobs, and the herd floor is armed only there.
 
 `--suite tooling` IS ci.yml's `tooling` JOB, THE REPO HARNESS TIER, split across its legs, the
-same 3 shards on each OS (windows-2025 by owner ruling 2026-11-24).
+same 3 test shards on each OS (windows-2025 by owner ruling 2026-11-24).
 It is the complement of the other two: exactly the files
 tests/tooling_manifest.txt names, and nothing else. Its hash is SALTED, `crc32("<salt>:<path>")`,
 because the unsalted hash split the measured tier badly; `TOOLING_SALT` below holds the
@@ -76,8 +76,9 @@ ENGINE_SUITE_SHARD_ONE = frozenset({"tests/test_connscale_smoke.py"})
 #: non-negative integer that puts every shard within 5 percent of the mean there: 4883 / 5208 / 5323
 #: against 5138. About a quarter of salts land within 15 percent on that junit, so the unsalted
 #: split was not unlucky, only ordinary. A file added later lands by its own hash and moves nothing, so the balance drifts
-#: as the tier grows rather than jumping. RE-PICK IT when a shard's junit test-time sum is observed
-#: more than 15 percent off the mean of the three, by the same search over a fresh junit; a re-pick
+#: as the tier grows rather than jumping. RE-PICK IT when a windows-2025 test shard's
+#: junit test-time sum is observed more than 15 percent off the mean of that OS's three (ubuntu
+#: uses the same split, and its balance was not what chose the salt), by the same search over a fresh junit; a re-pick
 #: moves files between shards, which costs nothing but a cold read of the next run's balance.
 TOOLING_SALT = "9"
 

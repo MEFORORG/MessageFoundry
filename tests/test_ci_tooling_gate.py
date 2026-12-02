@@ -236,9 +236,11 @@ def test_the_regex_is_read_not_copied() -> None:
 
 _SOURCE_REPO = "MEFORORG/MessageFoundry"
 
-#: The ubuntu half of every `tooling_matrix`: the whole tier, one leg per test shard. A docs-only PR
-#: and a fork run exactly these, so a missing shard there would drop files with no other leg to run them.
+#: The ubuntu half of `tooling_matrix`: the whole tier, one leg per test shard. A docs-only PR and a
+#: fork run exactly these, so a missing one would drop files with no other leg to run them.
 _UBUNTU_LEGS = [{"os": "ubuntu-latest", "of": "3", "shard": str(n)} for n in (1, 2, 3)]
+#: The whole matrix, on this repository, for every arm that runs the tier on code.
+_FULL_LEGS = _UBUNTU_LEGS + [{**leg, "os": "windows-2025"} for leg in _UBUNTU_LEGS]
 
 
 def _changes_step_script() -> str:
@@ -348,6 +350,8 @@ def test_every_non_pr_arm_emits_a_matrix(tmp_path: Path, event: str) -> None:
         "the job -- it does not fall back to a full matrix"
     )
     assert _legs(outputs["tooling_matrix"]), f"the `{event}` arm emitted an empty leg list"
+    if outputs["tooling"] == "true":
+        assert json.loads(outputs["tooling_matrix"])["include"] == _FULL_LEGS
 
 
 def test_a_docs_only_pr_gets_the_ubuntu_legs_and_a_code_pr_gets_both(tmp_path: Path) -> None:
@@ -376,9 +380,10 @@ def test_a_docs_only_pr_gets_the_ubuntu_legs_and_a_code_pr_gets_both(tmp_path: P
     code_out = _run_detector(bash, code, "pull_request", base_sha=base)
     assert code_out["code"] == "true"
     code_legs = _legs(code_out["tooling_matrix"])
+    assert json.loads(code_out["tooling_matrix"])["include"] == _FULL_LEGS
 
     assert json.loads(docs_out["tooling_matrix"])["include"] == _UBUNTU_LEGS, (
-        f"docs-only PR should run every ubuntu shard and nothing else, got {docs_legs}"
+        f"docs-only PR should run every ubuntu test shard and nothing else, got {docs_legs}"
     )
     assert len(code_legs) > len(docs_legs), (
         f"a code PR must run MORE legs than a docs-only one ({code_legs} vs {docs_legs}); equal "
@@ -444,10 +449,7 @@ def test_each_os_runs_the_tier_in_the_same_three_test_shards(
 ) -> None:
     """Falsified by dropping shard 3 from TU in ci.yml: RED. Restored."""
     legs = full_matrix
-    assert legs == [
-        *_UBUNTU_LEGS,
-        *({"os": "windows-2025", "of": "3", "shard": str(n)} for n in (1, 2, 3)),
-    ], legs
+    assert legs == _FULL_LEGS, legs
 
 
 def test_every_tooling_leg_has_its_own_check_name_and_junit_artifact(
@@ -501,16 +503,17 @@ def test_each_leg_runs_its_own_shard_of_the_tier() -> None:
 def test_the_partition_guard_reads_the_tier_s_selection_on_one_leg(
     full_matrix: list[dict[str, str]],
 ) -> None:
-    """Falsified by `--of 2` on the guard line: RED on the count. Restored."""
+    """Falsified by `--of 2` on the guard line: RED on the count. Restored. And by dropping the
+    `matrix.shard` clause from its `if:`: RED on the condition. Restored."""
     harness = str(_tooling_step(_HARNESS_STEP)["run"])
     pytest_line = next(line for line in harness.splitlines() if line.startswith("pytest "))
     guard = _tooling_step(_GUARD_STEP)
     condition = str(guard["if"])
-    # Pinned whole: without the shard clause the guard runs three times, and a shard number no ubuntu
-    # leg has would run it never. `_UBUNTU_LEGS` holds shard 1 on every arm that runs the tier.
+    # Pinned whole: without the `matrix.shard` clause the guard runs three times, and with a number
+    # no ubuntu leg has it never runs.
     assert condition == (
         "${{ !cancelled() && steps.tests.outcome == 'success' && runner.os == 'Linux'"
-        " && matrix.shard == '1' }}"
+        f" && matrix.shard == '{_UBUNTU_LEGS[0]['shard']}' }}}}"
     )
     match = re.fullmatch(
         r"python scripts/quality/shard_tests\.py --suite tooling --of (\d+) --check-collection"
@@ -569,8 +572,8 @@ def test_the_receipt_holds_each_shard_to_its_share_and_a_dead_marker_still_goes_
 #
 # The damage shape is what makes it worth an arm of its own. Without the utilities the detector's
 # `grep -qE` cannot run, the `if` takes its else branch, the step writes `tooling=false`, and
-# `test_a_docs_only_pr_gets_one_leg_and_a_code_pr_gets_both` fails saying THE FILTER MUST NOT
-# NARROW -- a sentence about ci.yml, produced by a box that never read ci.yml's answer. A reader
+# `test_a_docs_only_pr_gets_the_ubuntu_legs_and_a_code_pr_gets_both` fails saying THE FILTER MUST
+# NOT NARROW -- a sentence about ci.yml, produced by a box that never read ci.yml's answer. A reader
 # acting on it edits a workflow that was never wrong. Measured on one variable before the fix: this
 # module was 27 passed with coreutils on PATH and 1 failed without.
 # ---------------------------------------------------------------------------------------------
