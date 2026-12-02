@@ -6174,9 +6174,10 @@ def _restore_blocking(
                 published = True
 
             # A copy placement makes the staged store no name for the placed one, so where the
-            # same-file test cannot answer after a copy began, the staged store is no such name
-            # (BACKLOG #8251 item 24). A test that answers still decides, as where a link that
-            # reported failure landed after all and the copy's exclusive create then met it.
+            # same-file test cannot answer once a copy made --to this restore's file, the staged
+            # store is no such name (BACKLOG #8251 item 24). Before that, as where a link that
+            # reported failure landed after all and the copy's exclusive create then met it, an
+            # unanswered test still keeps it spared, and a test that answers always decides.
             copied = False
 
             def _before_copy() -> None:
@@ -6197,7 +6198,9 @@ def _restore_blocking(
                 except BaseException:
                     if not (
                         _still_there(dest_store_path)
-                        and _names_same_file(snap, dest_store_path, unknown=not copied)
+                        and _names_same_file(
+                            snap, dest_store_path, unknown=not (copied and published)
+                        )
                     ):
                         spared_item, spared_reason = _unspare(snap)
                     raise
@@ -6606,9 +6609,8 @@ def _remove_placed_store(dest_store_path: Path) -> bool:
                 now = os.lstat(dest_store_path)
             except FileNotFoundError:
                 return True
-            except OSError as exc:
-                refused = exc
-                continue
+            except OSError:
+                continue  # `refused` keeps the unlink's own error, the one the log names
             if (now.st_dev, now.st_ino) != placed:
                 return True
         try:
@@ -6618,6 +6620,8 @@ def _remove_placed_store(dest_store_path: Path) -> bool:
             if placed is None:
                 try:
                     found = os.lstat(dest_store_path)
+                except FileNotFoundError:
+                    return True  # gone since the refusal, as a delete-pending file goes
                 except OSError:
                     break  # its identity cannot be read, so no retry can be sure of it
                 placed = (found.st_dev, found.st_ino)
@@ -6642,7 +6646,7 @@ def _kept_at_dest(dest_store_path: Path | None) -> str:
 def _names_same_file(item: Path, other: Path, *, unknown: bool = True) -> bool:
     """Whether ``item`` and ``other`` name one file. ``unknown``, logged, when that is not known:
     ``True`` by default, for a spare the safe answer, and ``False`` where the caller knows the two
-    cannot share a file, as after a copy placement began."""
+    cannot share a file, as once a copy has made ``other`` the placement's own file."""
     try:
         return os.path.samefile(item, other)
     except OSError as exc:
