@@ -1176,15 +1176,20 @@ The administrative paths it is asked about are at least these:
   itself;
 - two identity-group paths that can attach a policy, `identity/group` and `identity/group/name/`;
 - a secrets mount (`sys/mounts/`), an auth method (`sys/auth/`) and `auth/token/create`;
-- an audit device (`sys/audit/`), `sys/seal`, raw storage (`sys/raw/`), a root-token generation
-  (`sys/generate-root/attempt`) and a rekey (`sys/rekey/init`);
+- an audit device (`sys/audit/`), `sys/seal`, raw storage (`sys/raw/`), and the root-token
+  generation and rekey endpoints (`sys/generate-root/attempt`, `sys/rekey/init`). Vault serves
+  those two without a token unless `disable_unauthed_rekey_endpoints` is set, so a token clean
+  there does not mean nobody can start one;
 - for each Transit key the engine uses, its `config` (which can make the key exportable), `rotate`,
-  `trim`, `import`, `import_version`, `export` (the latest and one version), `backup` and `restore`
-  paths. Every token is asked about these, the connector-secret token included, so a token that
-  never calls the store key still reads over-granted when it can export it.
+  `trim`, `import`, `import_version`, `export` (every version, and one version), BYOK export,
+  `backup`, and `restore` with and without the key's name. When the connector-secret token talks
+  to the same Vault address as the store, it is asked about the store's keys too, their own path
+  included, so a token that never calls the store key still reads over-granted when it can export
+  or delete it.
 
-On a Transit key's own path, where the engine needs only `read`, a `create`, `update`, `patch`,
-`delete`, `sudo` or `root` grant creates, rewrites or deletes the key.
+On a Transit key's own path a `create`, `update`, `patch`, `delete`, `sudo` or `root` grant creates,
+rewrites or deletes the key, and is in the refusing class. Any other grant there that the engine
+does not need, such as `list`, only warns.
 
 Grants on other paths the engine does not call are not read, so a clean token still needs its policy
 read by hand.
@@ -1279,10 +1284,11 @@ token variable, another Vault error status, and an answer that names no capabili
 Under `enforce` such a failure **refuses to start**, the audit row names it under `unexcused`, and
 the opt-out does not lift it.
 
-The probes run side by side, and a probe still running after 75 seconds is cut off and reads as a
+The probes run side by side, and a probe still running after 150 seconds is cut off and reads as a
 timeout, which only warns. A token whose `auth/token/lookup-self` is denied (a 403, so only a
 warning) cannot name its own policies, so whether it can rewrite them is not asked; its hop says
-so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`.
+so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`;
+a channel-scoped reader is shown each hop's state and counts, not its text.
 
 Under `enforcement = warn` nothing refuses. The probe's limits stay: it asks about exact paths only,
 so a wildcard grant such as `secret/data/*` would read clean, and a token made with `-no-default-policy` reads

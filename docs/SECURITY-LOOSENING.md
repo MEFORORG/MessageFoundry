@@ -201,7 +201,7 @@ Earlier versions of this guide called this an open owner question. The 2026-10-2
 | | `max_session_hours` | `12` (a value above `12` is named. A value below `1` or above `8760` hours is refused at load) |
 | Alert transport | `allow_unverified_alert_smtp_tls` | `false` |
 | Store principal | `allow_over_granted_store_principal` | `false` (ADR 0199: accept an over-granted store login under `enforce`, audited) |
-| Vault token | `allow_over_granted_vault_token` | `false` (ADR 0216: accept a Vault token holding the root policy or an administrative grant under `enforce`, audited) |
+| Vault token | `allow_over_granted_vault_token` | `false` (ADR 0216: accept a Vault token holding a refusing-class grant under `enforce`, audited) |
 | Interpreter | `allow_remote_debugging` | `false` (vault BACKLOG #2700: lifts the start refusal under `enforce` while the interpreter's remote debugging is on; reported) |
 | Backend credentials | `require_nonstatic_credentials` | `false` (*not* a loosening — it TIGHTENS, refusing backend hops on a static credential or none. Opt-in by owner decision, because several hops have no compliant kind in the product) |
 | | `static_credential_accepted` | `{}` (each opt-out is a loosening while `require_nonstatic_credentials` is on, and is reported as `static_credential_accepted`; with the refusal off an opt-out does nothing and is not reported) |
@@ -2295,8 +2295,8 @@ count is above `0` (vault BACKLOG #2613).
   startup probe finds it holding a grant in the refusing class, which
   [SECURITY.md](SECURITY.md#each-backend-hops-least-privilege-the-engine-probes-the-store-vault-and-ldap) lists: at least the root policy, any
   grant on an administrative path, a Transit key's control, export, backup or restore path, or a
-  grant that creates, rewrites or deletes a Transit key. Any grant on such a path
-  but `deny` counts, a read included. A write there lets the token widen its own reach, or take the
+  grant that creates, rewrites or deletes a Transit key. On an administrative, control, export,
+  backup or restore path any grant but `deny` counts, a read included. A write there lets the token widen its own reach, or take the
   store key out of Vault, and any code path that reaches the token inherits that.
 - **When acceptable:** on a lab box run with a Vault dev-server root token. Not as a steady state.
 - **It is never silent:** a WARNING line starting `AUDIT:` at every start it lets through,
