@@ -115,6 +115,7 @@ def lockstep_thread_cpu(
     min_passes: int = 1,
     max_passes: int = 100_000,
     clock: Callable[[], float] = time.thread_time,
+    least: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """CPU seconds per call of each arm on the CALLING thread, every arm sampled in every pass.
 
@@ -134,8 +135,14 @@ def lockstep_thread_cpu(
 
     The thread clock, for the reasons :func:`interleaved_thread_cpu` gives, and so with the same
     limits: every arm must run synchronously on the calling thread, and on Windows the clock moves
-    in 15.625 ms ticks. A run is timed whole, so its charge is off by under one tick, however many
-    calls it holds."""
+    in 15.625 ms ticks. A run is timed whole, so its charge is off by about a tick, or a few where
+    the thread is preempted, however many calls it holds.
+
+    ``least``, where a caller passes a dict, is filled with each arm's cheapest run over its span:
+    the least seconds per call any one pass read. It changes nothing in the result. Tick errors do
+    not average out of it as they do out of the result, and a minimum favours a run that read low:
+    by about a tick, or by more where the thread was preempted (a code review read one call 2.31
+    ticks low). A run shorter than a tick can read 0."""
     if floor <= 0 or min_passes < 1 or max_passes < min_passes:
         raise ValueError(
             f"floor {floor} and min_passes {min_passes} must be positive, and max_passes "
@@ -148,6 +155,7 @@ def lockstep_thread_cpu(
     if any(count < 1 for count in span.values()):
         raise ValueError(f"every span must be at least 1, not {span}")
     spent = dict.fromkeys(arms, 0.0)
+    cheapest = dict.fromkeys(arms, float("inf"))
     order = random.Random()
     passes = 0
     while passes < min_passes or any(spent[name] < floor for name in arms):
@@ -163,5 +171,9 @@ def lockstep_thread_cpu(
             start = clock()
             for _ in range(span[name]):
                 work()
-            spent[name] += clock() - start
+            run = clock() - start
+            spent[name] += run
+            cheapest[name] = min(cheapest[name], run)
+    if least is not None:
+        least.update({name: cheapest[name] / span[name] for name in arms})
     return {name: spent[name] / (passes * span[name]) for name in arms}

@@ -423,21 +423,40 @@ _WINDOW_BUDGET = 40
 
 #: The absolute ceiling on one window's thread CPU, in seconds, held BESIDE :data:`_WINDOW_BUDGET`
 #: so a slowdown that hits both arms, which the relative bound moves with, still has a line (BACKLOG
-#: #4899). Set from the hosted readings of CI run 46831284618 (head a2c146b, the junit property
-#: ``top_cpu_seconds``), where the dearest shape on every runner was ``[json-deep]``. The window
-#: test read it at 0.234 s on ubuntu-latest, 0.177 s on windows-2022 and 0.146 s on windows-2025;
-#: 0.5 s is about 2.1 times the highest of those three. The growth test's large arm read the same
-#: 64 KiB of the same shape at 0.382, 0.240 and 0.188 s, but those readings belong to a different
-#: test, which does not assert this ceiling. In the window readings of that run, 40 walks cost 0.35
-#: to 0.82 s, so this line binds first on a runner whose 40 walks cost more than 0.5 s, that is
-#: where one walk costs more than 12.5 ms, and some of those hosted readings were above it. There
-#: the working budget is fewer than 40 walks; the relative bound binds first elsewhere.
+#: #4899). **It is asserted on the LEAST seconds per call over at least three passes**
+#: (``_Reading.top_least``), as the test on ``main`` asserted the same 0.5 s on the best of three
+#: wall-clock calls. The relative bound keeps the mean over the passes.
 #:
-#: 0.5 s is the number the test on ``main`` asserted, the wall-clock bound :data:`_WINDOW_BUDGET`
-#: replaced, now read on the thread clock by the same sampler as the relative bound: time the
-#: thread spends descheduled is not charged to it. A shared core's cache and SMT contention, a
-#: hypervisor's stolen time, and coverage tracing of ``messagefoundry`` still are, and the per-call
-#: figure is a mean over the passes, not a minimum.
+#: The newest hosted readings when this was written are of ``[json-deep]`` in CI run 46955964551
+#: (head 702d13f), from the junit property ``top_cpu_seconds``. **They are MEANS over the passes,
+#: not the least reading asserted here**; the least goes into the junit file as
+#: ``top_least_cpu_seconds``. The growth arm is the growth test's large arm on the same 64 KiB,
+#: which does not assert this ceiling:
+#:
+#: =============  ===========  ==========
+#: runner         window test  growth arm
+#: =============  ===========  ==========
+#: windows-2025   0.328 s      0.422 s
+#: ubuntu-latest  0.173 s      0.270 s
+#: windows-2022   0.219 s      0.234 s
+#: =============  ===========  ==========
+#:
+#: One runner read the same text at 0.328 and 0.422 s, so a mean can come close to 0.5 s with no
+#: regression, which is why the mean is not what is asserted. No hosted least had been read when
+#: this was written. These are readings, not a margin any runner is promised.
+#:
+#: In the window readings of an earlier run, 46831284618, 40 walks cost 0.35 to 0.82 s. Where one
+#: walk costs more than 12.5 ms, 40 walks are more than 0.5 s, so there the working budget can be
+#: fewer than 40 walks. The two bounds read different statistics, so which fails first also turns on
+#: how far the least pass sits below the mean.
+#:
+#: A shared core's cache and SMT contention, a hypervisor's stolen time, and coverage tracing of
+#: ``messagefoundry`` are still charged; the least pass sheds only what did not last through every
+#: pass. **The Windows clock moves in 15.625 ms ticks, so the least can read low**, and a window
+#: that costs a little over 0.5 s can pass. One tick is about 3% of a 0.5 s run, but a preempted run
+#: can be off by more than one: with the process pinned to one CPU beside one to three busy ones, a
+#: code review read a least of three 6.3% low on about 0.55 s. That is a reading, not a limit. A
+#: cheap shape's run is sized to about 0.1 s, where one tick is about 16%.
 #: ``test_the_window_cpu_ceiling_fails_a_subject_over_it`` is its control.
 _WINDOW_CPU_CEILING_SECONDS = 0.5
 
@@ -472,11 +491,13 @@ def _yardstick() -> int:
 
 @dataclass(frozen=True)
 class _Reading:
-    """One cost reading: ``ratio`` is ``top`` over ``bottom``, each in CPU seconds per call, and
+    """One cost reading: ``ratio`` is ``top`` over ``bottom``, each the mean CPU seconds per call
+    over the passes, ``top_least`` is the least ``top`` seconds per call any one pass read, and
     each span is how many calls of that arm one pass ran in a row."""
 
     ratio: float
     top: float
+    top_least: float
     bottom: float
     top_span: int
     bottom_span: int
@@ -494,7 +515,8 @@ def _calls_per_run(work: Callable[[], object]) -> tuple[int, float]:
     the least wall time one call took, over calls made until :data:`_RUN_SECONDS` of wall time
     has passed; at least one call, which also warms it. The least, because load only ever adds
     wall time. A call longer than the run is one sample, so load on it can still size a span
-    short or long: that moves how alike the two arms' stretches are, not what each arm reads."""
+    short or long: that moves how alike the two arms' stretches are, and how coarsely the clock's
+    tick shows in ``top_least``, not what each arm's mean reads."""
     best = math.inf
     began = time.perf_counter()
     while True:
@@ -526,13 +548,22 @@ def _cpu_ratio(
     the callers size the spans so each pass gives both arms about the same stretch of time, so a
     stretch of load lifts both. That is the design; the readings in the tests' docstrings are what
     it measured, not a guarantee."""
+    least: dict[str, float] = {}
     per_call = lockstep_thread_cpu(
         {"top": top, "bottom": bottom},
         spans={"top": top_span, "bottom": bottom_span},
         min_passes=min_passes,
+        least=least,
     )
     top_cpu, bottom_cpu = per_call["top"], per_call["bottom"]
-    return _Reading(top_cpu / bottom_cpu, top_cpu, bottom_cpu, top_span, bottom_span)
+    return _Reading(
+        ratio=top_cpu / bottom_cpu,
+        top=top_cpu,
+        top_least=least["top"],
+        bottom=bottom_cpu,
+        top_span=top_span,
+        bottom_span=bottom_span,
+    )
 
 
 def _growth(
@@ -581,7 +612,7 @@ def _record(
     what it read, pass or fail, and which arm moved. The names and ``margin`` follow
     ``_record_reading`` in ``tests/test_redaction.py``: ``margin`` is how many times the reading
     clears ``line``, and ``over`` marks a control held over its line. Each arm's CPU seconds per
-    call and its span are added."""
+    call (a mean) and its span are added, and the top arm's least pass."""
     above, below = (reading.ratio, line) if over else (line, reading.ratio)
     record_property("reading", reading.ratio)
     record_property("line", line)
@@ -589,6 +620,7 @@ def _record(
     record_property("margin", above / below if below > 0 else float("nan"))
     record_property("unit", unit)
     record_property("top_cpu_seconds", reading.top)
+    record_property("top_least_cpu_seconds", reading.top_least)
     record_property("bottom_cpu_seconds", reading.bottom)
     record_property("top_span", reading.top_span)
     record_property("bottom_span", reading.bottom_span)
@@ -679,18 +711,27 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
     at every commit measured. Most of the rise came with the widened second stage (BACKLOG #2079),
     and a smaller step with the stray-closer walk (BACKLOG #5814).
 
-    **The window must also cost less than :data:`_WINDOW_CPU_CEILING_SECONDS` of thread CPU**, an
-    absolute line beside the relative one, so neither bound is dropped; that constant's comment
-    gives the hosted readings it was set from."""
+    **The window must also cost less than :data:`_WINDOW_CPU_CEILING_SECONDS` of thread CPU on its
+    least pass**, of at least three: an absolute line beside the relative one, so neither bound is
+    dropped. The walks above are a ratio of means over the same passes. The newest hosted readings
+    of ``[json-deep]`` in this test when this was written are means too: 0.328 s on windows-2025,
+    0.173 s on ubuntu-latest and 0.219 s on windows-2022. The constant's comment gives their run,
+    the growth arm's readings beside them, and what the clock's tick can hide. The junit file
+    records the mean as ``top_cpu_seconds``, the least as ``top_least_cpu_seconds``, and the
+    least's margin under the ceiling as ``cpu_margin``."""
     reading = _window_cost(redact, shape)
     _record(record_property, reading, _WINDOW_BUDGET, over=False, unit="yardstick_walks")
+    least = reading.top_least
     record_property("cpu_ceiling_seconds", _WINDOW_CPU_CEILING_SECONDS)
-    record_property("cpu_margin", _WINDOW_CPU_CEILING_SECONDS / reading.top)
+    # The least can read 0 where load sized a run shorter than a clock tick.
+    record_property(
+        "cpu_margin", _WINDOW_CPU_CEILING_SECONDS / least if least > 0 else float("nan")
+    )
     assert reading.ratio < _WINDOW_BUDGET, (
         f"one window of {shape!r} cost {reading.ratio:.1f} yardstick walks"
     )
-    assert reading.top < _WINDOW_CPU_CEILING_SECONDS, (
-        f"one window of {shape!r} cost {reading.top:.3f} s of thread CPU"
+    assert least < _WINDOW_CPU_CEILING_SECONDS, (
+        f"one window of {shape!r} cost {least:.3f} s of thread CPU on its least pass"
     )
 
 
@@ -737,17 +778,42 @@ def test_the_window_cpu_ceiling_fails_a_subject_over_it(
 ) -> None:
     """Control: the thread-CPU ceiling in the window test must fail a subject that spends more than
     it, or that half of the test proves nothing. It asserts exactly the negation of that half, on
-    the sampler the window test reads its ``top`` arm from
-    (:func:`tests._cpu_clock.lockstep_thread_cpu`, here one arm and one pass), so it shows the
-    per-call figure is in absolute seconds and the line can be crossed. It does not show how
-    :func:`redact`'s own cost sits against the line on a given runner; the shape arms record that
-    as ``top_cpu_seconds``."""
-    text = _hostile(_YARDSTICK_SHAPE, redaction._REDACT_WINDOW)
-    top = lockstep_thread_cpu({"top": lambda: _over_the_ceiling(text)}, min_passes=1)["top"]
-    record_property("top_cpu_seconds", top)
+    the same reading, ``top_least`` from :func:`_window_cost`, at ``min_passes=1`` rather than 3,
+    because every call of this subject is over the line. So it shows that figure is in absolute
+    seconds and the line can be crossed; :func:`test_a_reading_keeps_its_least_pass_and_its_mean`
+    shows it is the least of several passes. It does not show how :func:`redact`'s own cost sits
+    against the line on a given runner; the shape arms record that as ``top_least_cpu_seconds``."""
+    reading = _window_cost(_over_the_ceiling, _YARDSTICK_SHAPE, min_passes=1)
+    record_property("top_cpu_seconds", reading.top)
+    record_property("top_least_cpu_seconds", reading.top_least)
     record_property("cpu_ceiling_seconds", _WINDOW_CPU_CEILING_SECONDS)
     record_property("side", "over")
-    assert top >= _WINDOW_CPU_CEILING_SECONDS, f"the subject read only {top:.3f} s of thread CPU"
+    assert reading.top_least >= _WINDOW_CPU_CEILING_SECONDS, (
+        f"the subject's least pass read only {reading.top_least:.3f} s of thread CPU"
+    )
+
+
+def _spin(seconds: float) -> None:
+    """Spend ``seconds`` of this thread's CPU clock."""
+    started = time.thread_time()
+    while time.thread_time() - started < seconds:
+        pass
+
+
+def test_a_reading_keeps_its_least_pass_and_its_mean() -> None:
+    """:func:`_cpu_ratio`'s ``top_least`` is the top arm's least pass, and ``top`` and ``ratio``
+    stay on the mean. The top arm's first call spends 0.5 s and the others 0.05 s, so over three
+    passes the mean is about 0.2 s and the least about 0.05 s."""
+    costs = iter([0.5])
+    reading = _cpu_ratio(
+        lambda: _spin(next(costs, 0.05)),
+        lambda: _spin(0.1),
+        top_span=1,
+        bottom_span=1,
+        min_passes=3,
+    )
+    assert 0 < reading.top_least < reading.top / 2, reading
+    assert reading.ratio == reading.top / reading.bottom, reading
 
 
 def _ticking_clock() -> Callable[[], float]:
@@ -789,6 +855,36 @@ def test_the_lockstep_sampler_samples_to_its_floor_past_min_passes() -> None:
         {"arm": lambda: calls.append("arm")}, floor=4.5, min_passes=1, clock=_ticking_clock()
     )
     assert len(calls) == 5, len(calls)
+
+
+def test_the_lockstep_sampler_hands_back_its_least_pass() -> None:
+    """``least`` is each arm's cheapest run over its own span, not the mean, and asking for it
+    leaves the means as they were. ``two`` runs two calls a pass and is charged 8, 2 and 5 seconds
+    a run; ``one`` runs one and is charged 9, 12 and 6."""
+
+    def sample(least: dict[str, float] | None) -> dict[str, float]:
+        now = 0.0
+
+        def arm(*costs: float) -> Callable[[], None]:
+            left = iter(costs)
+
+            def work() -> None:
+                nonlocal now
+                now += next(left)
+
+            return work
+
+        return lockstep_thread_cpu(
+            {"two": arm(4, 4, 1, 1, 2, 3), "one": arm(9, 12, 6)},
+            spans={"two": 2},
+            min_passes=3,
+            clock=lambda: now,
+            least=least,
+        )
+
+    least: dict[str, float] = {}
+    assert sample(least) == sample(None) == {"two": 2.5, "one": 9.0}
+    assert least == {"two": 1.0, "one": 6.0}
 
 
 def test_the_lockstep_sampler_refuses_rather_than_spin() -> None:
