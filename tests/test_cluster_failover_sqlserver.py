@@ -9,7 +9,8 @@ locally and on PRs without the env. Requires the ``sqlserver`` extra (``aioodbc`
 The SQL Server sibling of :mod:`tests.test_cluster_failover_postgres`: it validates the real
 ``leader_lease`` T-SQL against a real database clock that the always-run unit tests cannot — the atomic
 ``MERGE leader_lease WITH (HOLDLOCK) ... WHEN MATCHED AND (owner = me OR expired)`` acquire/renew and the
-``leadership_lease`` read — plus genuine two-node contention, **takeover after a real TTL elapses against
+``leadership_lease`` read — plus two nodes claiming one row in turn (the claims are awaited one after
+the other, so HOLDLOCK's serialization of simultaneous claims is not exercised here), **takeover after a real TTL elapses against
 the DB clock**, clean release, and the full ``start()``/``stop()`` lifecycle electing exactly one leader
 and failing over on a clean stop. (Failover in-flight *row* recovery — the on-promotion
 ``reset_stale_inflight`` — is covered as an engine unit test in ``tests/test_cluster_graph_gating.py``.)
@@ -35,10 +36,20 @@ pytestmark = pytest.mark.skipif(
 )
 
 # Short, test-only lease timings (heartbeat < fence < ttl still holds): a real TTL elapses in ~1s so the
-# takeover test doesn't sleep long, while staying well above scheduling jitter.
+# takeover test doesn't sleep long. A claim that returns more than _FENCE after it was issued is refused
+# by design (BACKLOG #5711), so a test using these timings fails on a CI stall of that length; see
+# _ROOMY.
 _TTL = 1.0
 _FENCE = 0.6
 _HEARTBEAT = 0.3
+
+# Longer timings for tests that assert a node leads after ONE tick and never wait in real time for a
+# lease to expire. Merge group run 46849381141 (2026-12-02) failed under the short ones: A's first
+# claim returned 1.1 s after it was issued, past the 0.6 s fence, so A rightly declined to lead; its
+# 1 s lease had expired by then, and B took it at epoch 2. These tests prove the lease predicates,
+# not the fence, so they take a 30 s TTL and a 20 s fence. A claim still runs under the coordinator's
+# own renew clamp, so a stall longer than that clamp still fails them, as it would fail a real node.
+_ROOMY = {"leader_lease_ttl_seconds": 30.0, "leader_fence_timeout_seconds": 20.0}
 
 _CLUSTER_TABLES = ("leader_lease", "nodes", "cluster_config")
 
@@ -75,6 +86,8 @@ async def coords() -> AsyncIterator[tuple[Callable[..., SqlServerCoordinator], o
             promotable=kw.pop("promotable", True),  # type: ignore[arg-type]
             acquire_delay_seconds=kw.pop("acquire_delay_seconds", 0.0),  # type: ignore[arg-type]
         )
+        # A key nobody popped would be dropped silently, and a test would run on the defaults above.
+        assert not kw, f"make() got unknown coordinator settings: {sorted(kw)}"
         built.append(c)
         return c
 
@@ -86,13 +99,17 @@ async def coords() -> AsyncIterator[tuple[Callable[..., SqlServerCoordinator], o
         await store.close()
 
 
-# --- the leadership-lease T-SQL under genuine two-node contention -----------
+# --- the leadership-lease T-SQL with two nodes claiming one row in turn ------
 
 
 async def test_exactly_one_acquires_under_contention(coords) -> None:
-    # Two coordinators race the SAME leader_lease row: MERGE WITH(HOLDLOCK) must let exactly ONE acquire.
+    # Two coordinators claim the SAME leader_lease row, one after the other: the first claim on the empty
+    # table inserts and holds it, and the second finds that live lease and does not take it. The claims
+    # are awaited in turn, so this pins the MERGE's insert branch and its live-lease predicate; it does
+    # not drive two MERGEs at once and so does not exercise HOLDLOCK's serialization. _ROOMY says why
+    # the timings are not the file's short ones.
     make, _ = coords
-    a, b = make("A"), make("B")
+    a, b = make("A", **_ROOMY), make("B", **_ROOMY)
     await a._maintain_leadership()
     await b._maintain_leadership()
     assert a.is_leader() is True
@@ -105,7 +122,7 @@ async def test_exactly_one_acquires_under_contention(coords) -> None:
 async def test_standby_cannot_acquire_while_lease_live(coords) -> None:
     # B repeatedly tries while A's lease is live (real DB-clock comparison) — never wins.
     make, _ = coords
-    a, b = make("A"), make("B")
+    a, b = make("A", **_ROOMY), make("B", **_ROOMY)
     await a._maintain_leadership()
     for _ in range(3):
         await b._maintain_leadership()
@@ -116,7 +133,7 @@ async def test_standby_cannot_acquire_while_lease_live(coords) -> None:
 async def test_clean_release_lets_standby_take_over_immediately(coords) -> None:
     # A clean release expires A's lease row, so B acquires on its very next tick — no wait for the TTL.
     make, _ = coords
-    a, b = make("A"), make("B")
+    a, b = make("A", **_ROOMY), make("B", **_ROOMY)
     await a._maintain_leadership()
     assert a.is_leader() is True
     await a._release_leadership()
