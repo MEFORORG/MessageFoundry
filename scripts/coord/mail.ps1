@@ -263,13 +263,27 @@ function Resolve-SeatRecipient {
     if ($Id -cnotmatch '\A[a-z0-9._-]+-[0-9a-f]{8}\z' -or $Id.StartsWith('.')) { return $null }
     $dir = Join-Path $SeatsDir $Id
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+    # The NEWEST RECORD THAT NAMES A WORKTREE, not the newest file (#8251 item 46, the shadowing
+    # retire-handoffs fixed for BACKLOG #5598). At least -SessionId, a CLI run and the shared
+    # nosid.json write other sessions' records into this box, so a newer record with a blank or
+    # missing worktree, or a file that parses to no record at all, would shadow an older record
+    # that keys the box, and refuse a send it can address. The worktree and the host are taken from
+    # the same record, so the two never come from different sessions. A box only one record keys
+    # names the same worktree in every record that names one.
     $best = $null
+    $readable = $null
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter *.json -File -EA SilentlyContinue |
             Sort-Object LastWriteTimeUtc -Descending)) {
-        try { $best = Read-CoordText $f.FullName | ConvertFrom-Json -EA Stop; break } catch { }
+        try { $rec = Read-CoordText $f.FullName | ConvertFrom-Json -EA Stop } catch { continue }
+        if ($rec -isnot [System.Management.Automation.PSCustomObject]) { continue }
+        if ($null -eq $readable) { $readable = $rec }
+        if ($rec.PSObject.Properties.Name -contains 'worktree' -and $rec.worktree -is [string] -and
+            $rec.worktree.Trim()) { $best = $rec; break }
     }
     # A directory with no readable record is not evidence a seat exists; refuse rather than mint.
-    if ($null -eq $best) { return $null }
+    if ($null -eq $readable) { return $null }
+    # Only records that name no worktree: the refusal below reads the newest of them.
+    if ($null -eq $best) { $best = $readable }
     $wt = if ($best.PSObject.Properties.Name -contains 'worktree') { [string]$best.worktree } else { '' }
     $seatHost = Get-CoordRecordHost $best
     # A SEAT ID PUBLISHED BEFORE THE HOST JOINED THE KEY is the old path-only key. Mail is never

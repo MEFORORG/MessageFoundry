@@ -377,6 +377,36 @@ def test_a_seat_record_with_no_worktree_and_an_unreadable_host_is_refused(
     _refused(_send(repo, shared, seat_id, "to a pathless seat"), shared, seat_id, "no worktree")
 
 
+@pytest.mark.parametrize("shadow", ["blank-worktree", "no-worktree", "scalar-file"])
+def test_a_newer_record_naming_no_worktree_does_not_shadow_one_that_does(
+    repo: Path, shared: Path, shadow: str
+) -> None:
+    """#8251 item 46. Other sessions' records land in a box (at least -SessionId, a CLI run and the
+    shared nosid.json), so the newest FILE need not be one that keys it. Read by the newest file, a
+    newer record with no worktree, or a file holding no record, refused a send an older record could
+    address; the shadowing BACKLOG #5598 fixed in retire-handoffs."""
+    seat_id = _key(repo, legacy=True)
+    older = _plant_seat(shared / "seats", seat_id, str(repo), _this_host())
+    newer = older.parent / "nosid.json"
+    if shadow == "scalar-file":
+        newer.write_text("5", encoding="utf-8")
+    else:
+        rec = json.loads(older.read_text(encoding="utf-8"))
+        rec["sessionKey"] = "nosid"
+        if shadow == "blank-worktree":
+            rec["worktree"] = ""
+        else:
+            del rec["worktree"]
+        newer.write_text(json.dumps(rec), encoding="utf-8")
+    now = time.time()
+    os.utime(older, (now - 3600, now - 3600))
+    os.utime(newer, (now, now))
+
+    proc = _send(repo, shared, seat_id, "past the shadow")
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)[0]["Key"] == _key(repo)
+
+
 # ------------------------------------------------------------------------------------ seats
 
 
