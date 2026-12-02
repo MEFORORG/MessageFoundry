@@ -87,10 +87,10 @@ async def engine(tmp_path: Path) -> AsyncIterator[Engine]:
     await eng.stop()
 
 
-async def _account(store: MessageStore) -> AuthService:
-    """Local account u1, named bob, holding viewer, under no MFA requirement, so the enrolment
-    check answers and the route goes on to the current-password check."""
-    service = AuthService(store, AuthSettings(require_mfa=False))
+async def _account(store: MessageStore, *, require_mfa: bool = False) -> AuthService:
+    """Local account u1, named bob, holding viewer. With no MFA requirement, the default, the
+    enrolment check answers and the route goes on to the current-password check."""
+    service = AuthService(store, AuthSettings(require_mfa=require_mfa))
     await service.initialize()
     await store.create_user(
         user_id="u1",
@@ -244,18 +244,7 @@ async def test_an_outage_at_the_change_s_passkey_read_is_paged(
     """The change's early way-past check reads the passkeys, which may re-read the record. An
     Outage there refuses the change and is paged, as the store write's own Outage is."""
     store = sealed
-    service = AuthService(store, AuthSettings(require_mfa=True))
-    await service.initialize()
-    await store.create_user(
-        user_id="u1",
-        username="bob",
-        auth_provider="local",
-        email="bob@example.org",
-        password_hash=hash_password(_PASSWORD),
-        password_generated=False,
-        audits=(),
-    )
-    await store.set_user_roles("u1", ["viewer"], assigned_by="test", audits=())
+    service = await _account(store, require_mfa=True)
     out = await service.login("bob", _PASSWORD)
     assert out.ok and out.identity is not None
     pages = _pages(store)
