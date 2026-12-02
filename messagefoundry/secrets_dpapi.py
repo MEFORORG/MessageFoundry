@@ -151,17 +151,23 @@ def load_protected_key(path: str | Path) -> str:
     group can read or change is WARNED about, whatever the command (vault BACKLOG #2601). Each file
     is checked once in a process, before it is read, so the warning is given even when the read or
     the unprotect then fails (vault BACKLOG #4708), off Windows too, where the unprotect then
-    refuses for want of DPAPI; a file that does not exist is not checked, and the read says it is
+    refuses for want of DPAPI, though there an answer that says only that the check could not be
+    completed is not warned of; a file that does not exist is not checked, and the read says it is
     missing. ``serve`` and
     ``supervise`` know ``[security].enforcement``, so under ``enforce`` they refuse such a file
     before they open the store."""
-    from messagefoundry.restricted_file import broad_access_problem
+    from messagefoundry.restricted_file import UncheckedProblem, broad_access_problem
 
     p = Path(path)
     # The check before the read, which follows a link. It only warns, so the read still runs.
     if str(p) not in _checked_key_files and os.path.lexists(p):
         _checked_key_files.add(str(p))
         problem = broad_access_problem(p)
+        # Off Windows the unprotect refuses next, so an answer that found nothing, only that the
+        # check could not be completed (such as an unread mount table), is not warned of as "not
+        # restricted" right before that refusal.
+        if sys.platform != "win32" and isinstance(problem, UncheckedProblem):
+            problem = None
         if problem is not None:
             _log.warning(
                 "the store key file named by [store].encryption_key_file is not restricted: %s. "

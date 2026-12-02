@@ -46,6 +46,7 @@ Messages here name settings and file names, never a value.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import os
 import re
@@ -125,8 +126,9 @@ MAX_FILE_BYTES: Final = 64 * 1024
 
 #: The remedy every access refusal ends with.
 _REMEDY: Final = (
-    "Restrict it to SYSTEM, Administrators and the account the engine runs as, as real files and "
-    "directories rather than links (Windows: in a folder no broad group may delete a file in or "
+    "Restrict it to SYSTEM, Administrators and the account the engine runs as, as plain files and "
+    "directories rather than links or other reparse points, so outside a cloud-synced folder such "
+    "as OneDrive (Windows: in a folder no broad group may delete a file in or "
     "change the access list of; POSIX: the engine's own account, mode 0700 for the directory and "
     "0600 for a file, in a folder that account or root owns and only it may write, or that has "
     "the sticky bit), with no junction, link or subst drive above them at all. The key-file check "
@@ -203,9 +205,9 @@ def _cite(entry: str, position: int, total: int) -> str:
 _REMOVED: Final = "was removed after the directory was listed; start again"
 
 
-def _reason(exc: OSError) -> str:
+def _reason(exc: BaseException) -> str:
     """``exc`` as a refusal may print it: its text, never the file name it carries."""
-    return exc.strerror or type(exc).__name__
+    return getattr(exc, "strerror", None) or type(exc).__name__
 
 
 #: A drive letter as ``Path.drive`` ends with it, after any ``\\?\`` or ``\\.\`` prefix.
@@ -216,13 +218,63 @@ _REAL_PATH: Final = (
     "Name it by its real path, with no junction, link, mounted volume or subst drive on it"
 )
 
+#: The remedy a folder above the directory that is a reparse point of an unread kind ends with.
+#: Such a folder sits at its real path, so naming it otherwise does not help; moving out of it does.
+_OUT_OF_IT: Final = (
+    "Move the directory out of it, for example out of a cloud-synced folder such as OneDrive, to "
+    "plain folders with no junction, link, mounted volume or subst drive on their path"
+)
+
+#: A path in the NT object namespace, which the walk below cannot read folder by folder.
+_GLOBALROOT = re.compile(r"[\\/]{2}[?.][\\/]globalroot(?:[\\/]|$)", re.IGNORECASE)
+
+
+def _drive_stands_for_a_folder(answer: str | None) -> bool:
+    """Whether ``answer``, what ``QueryDosDeviceW`` says a drive letter stands for, names a folder
+    rather than a whole volume or a network share: a ``subst`` drive (``\\??\\C:\\x``), or a drive
+    defined by a raw NT target with a path past its device (``\\Device\\HarddiskVolume3\\x``), as
+    ``DefineDosDeviceW`` can make without ``subst``. A real volume answers its device alone
+    (``\\Device\\HarddiskVolume3``), and a mapped network drive its redirector, then ``;`` and the
+    drive (``\\Device\\LanmanRedirector\\;Z:...``). Any other answer is read as a folder, so a form
+    this does not know is refused rather than passed (vault BACKLOG #4708). ``None``, no device, is
+    not. Kept free of I/O so the decision is testable everywhere."""
+    if answer is None:
+        return False
+    if answer.startswith("\\??\\"):
+        return True
+    if re.fullmatch(r"\\Device\\[^\\]+", answer):
+        return False
+    return re.match(r"\\Device\\[^\\]+\\;", answer) is None
+
+
+def _query_drive(letter: str) -> str | None:
+    """What ``QueryDosDeviceW`` says the drive ``letter`` stands for, whole, or ``None`` when no
+    device is behind it. Raises ``OSError`` on any other failure, and off Windows. The reader
+    :func:`messagefoundry.auth.anchor_path.query_drive_target` uses, kept whole here because that
+    one answers ``None`` for a raw NT target."""
+    if sys.platform != "win32":  # pragma: no cover - guard for the type checker on POSIX
+        raise OSError("the drive target is read only on Windows")
+    import ctypes
+
+    from messagefoundry.auth.anchor_path import _ERROR_FILE_NOT_FOUND, _query_dos_device
+
+    buf = ctypes.create_unicode_buffer(1024)
+    if not _query_dos_device()(letter, buf, len(buf)):
+        error = ctypes.get_last_error()
+        if error == _ERROR_FILE_NOT_FOUND:
+            return None
+        raise ctypes.WinError(error, f"Win32 error {error} ({ctypes.FormatError(error).strip()})")
+    return buf.value
+
 
 def _link_above(path: Path) -> str | None:
     """Why the folders above ``path`` cannot be used, with its remedy, or ``None``.
 
     A ``..`` part is refused first: Windows reads it by spelling, so a walk of the parts as written
-    could pass over a folder the path reaches. On Windows a ``subst`` drive stands for another
-    folder, whose own path is not on ``path``, so a directory on one is refused. Then each folder
+    could pass over a folder the path reaches. On Windows a ``subst`` drive, or a drive defined by a
+    raw NT target with a folder past its device (:func:`_drive_stands_for_a_folder`), stands for
+    another folder, whose own path is not on ``path``, so a directory on one is refused, and so is
+    a ``\\\\?\\GLOBALROOT`` path, whose object-namespace folders lstat cannot read. Then each folder
     from below the drive, share or root down to the one that holds ``path`` is read without
     following it, top down, so each read passes only through folders already shown not to be
     links. Any junction, link or folder a volume is mounted on there is refused, whoever can change
@@ -235,16 +287,23 @@ def _link_above(path: Path) -> str | None:
 
     if ".." in path.parts:
         return f"its path has a '..' part. {_REAL_PATH}"
+    if sys.platform == "win32" and _GLOBALROOT.match(str(path)):
+        return (
+            "its path is in the NT object namespace (\\\\?\\GLOBALROOT), whose folders this check "
+            "does not read. Name it by a drive letter or share path instead, with no junction, "
+            "link, mounted volume or subst drive on it"
+        )
     letter = _DRIVE_LETTER.fullmatch(path.drive)
     if sys.platform == "win32" and letter is not None:
-        from messagefoundry.auth.anchor_path import query_drive_target
-
         try:
-            target = query_drive_target(letter.group(1))
+            answer = _query_drive(letter.group(1))
         except OSError as exc:
             return f"its drive could not be read ({_reason(exc)}). {_REAL_PATH}"
-        if target is not None:
-            return f"it is on a subst drive, which stands for another folder. {_REAL_PATH}"
+        if _drive_stands_for_a_folder(answer):
+            return (
+                "it is on a subst drive, or a drive defined to stand for a folder, rather than "
+                f"for a whole volume. {_REAL_PATH}"
+            )
     folder = Path(path.anchor)
     above = path.parts[1:-1]
     for depth, part in enumerate(above, start=1):
@@ -266,7 +325,7 @@ def _link_above(path: Path) -> str | None:
         if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and not getattr(
             status, "st_reparse_tag", 0
         ):
-            return f"{which} is a reparse point whose kind could not be read. {_REAL_PATH}"
+            return f"{which} is a reparse point whose kind could not be read. {_OUT_OF_IT}"
     return None
 
 
@@ -331,35 +390,47 @@ def _read_unfollowed(path: Path, what: str) -> bytes:
             problem = "was replaced by a link after it was checked; start again"
         else:
             problem = f"could not be read ({_reason(exc)})"
+    except (
+        ctypes.ArgumentError
+    ) as exc:  # a path the Windows open cannot pass, such as one with a NUL
+        problem = f"could not be read ({_reason(exc)})"
     if problem is not None:
         raise SecretsDirectoryError(f"{what} {problem}")
+    raw: bytes | None = None
+    # The close sits inside the handler, as the ``with`` of the read before #4708 did, so a close
+    # that fails is a refusal too, never an uncaught error.
     try:
-        opened = os.fstat(fd)
-        if getattr(opened, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            # Opened as itself: a link swapped in after the check, or a reparse point the probe by
-            # name did not show, which this check does not pass either way.
-            problem = "is a link or another reparse point, which is not read"
-        elif not stat.S_ISREG(opened.st_mode):
-            problem = "is not a regular file"
-        else:
-            if sys.platform == "win32":
-                import msvcrt
-
-                own = handle_access_problem(msvcrt.get_osfhandle(fd))
+        try:
+            opened = os.fstat(fd)
+            if getattr(opened, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                # Opened as itself: a link swapped in after the check, or a reparse point the probe
+                # by name did not show, which this check does not pass either way.
+                problem = "is a link or another reparse point, which is not read"
+            elif not stat.S_ISREG(opened.st_mode):
+                problem = "is not a regular file"
             else:
-                own = _posix_own_problem(mode=opened.st_mode, uid=opened.st_uid, euid=os.geteuid())
-            if own is not None:
-                problem = f"is not restricted: {own}. {_REMEDY}"
-        if problem is None and not os.path.samestat(os.lstat(path), opened):
-            problem = "was replaced after it was checked; start again"
-        if problem is None:
-            return _read_capped(fd)
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    own = handle_access_problem(msvcrt.get_osfhandle(fd))
+                else:
+                    own = _posix_own_problem(
+                        mode=opened.st_mode, uid=opened.st_uid, euid=os.geteuid()
+                    )
+                if own is not None:
+                    problem = f"is not restricted: {own}. {_REMEDY}"
+            if problem is None and not os.path.samestat(os.lstat(path), opened):
+                problem = "was replaced after it was checked; start again"
+            if problem is None:
+                raw = _read_capped(fd)
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         problem = _REMOVED
-    except OSError as exc:
+    except (OSError, ctypes.ArgumentError) as exc:
         problem = f"could not be read ({_reason(exc)})"
-    finally:
-        os.close(fd)
+    if problem is None and raw is not None:
+        return raw
     raise SecretsDirectoryError(f"{what} {problem}")
 
 

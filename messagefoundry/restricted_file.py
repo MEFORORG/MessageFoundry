@@ -1678,18 +1678,30 @@ def open_unfollowed_for_read(path: Path) -> int:
     closes it. Raises ``OSError``.
 
     POSIX: ``O_NOFOLLOW``, which refuses a link with ``ELOOP``, and ``O_NONBLOCK``, so a FIFO does
-    not hold the open. Windows: ``CreateFileW`` with ``FILE_FLAG_OPEN_REPARSE_POINT``, sharing read
-    and write but not delete, so while the descriptor is open the name cannot be renamed, replaced
-    or deleted, and it keeps naming the file that was opened."""
+    not hold the open; ``O_NONBLOCK`` is cleared once the file is open, so the read blocks as a
+    plain read does and is never refused with ``EAGAIN``. A caller still refuses a FIFO by an
+    ``lstat`` before the open and an ``fstat`` after it. Windows: ``CreateFileW`` with
+    ``FILE_FLAG_OPEN_REPARSE_POINT``, sharing read and write but not delete, so while the
+    descriptor is open the name cannot be renamed, replaced or deleted, and it keeps naming the
+    file that was opened."""
     if sys.platform != "win32":
+        import fcntl
+
+        nonblock = getattr(os, "O_NONBLOCK", 0)
         flags = (
             os.O_RDONLY
             | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
+            | nonblock
             | getattr(os, "O_NOCTTY", 0)
             | getattr(os, "O_CLOEXEC", 0)
         )
-        return os.open(path, flags)
+        fd = os.open(path, flags)
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~nonblock)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -1772,7 +1784,8 @@ def broad_access_problem(
     :func:`messagefoundry.store.custody_host._own_directory_refusal` refuse whatever the
     ``[security].enforcement`` setting, and
     :func:`messagefoundry.secrets_dpapi.load_protected_key` warns, before it reads the key file
-    and so off Windows too, where DPAPI then refuses the read, and does not test the type.
+    and so off Windows too, where the unprotect then refuses for want of DPAPI; it tests the type
+    only to give no warning of this answer off Windows, where nothing reads the key.
 
     On both, the folders above ``path`` are walked too (vault BACKLOG #5656, #5657). A junction or
     link among them is refused when an account the check does not trust can change it: on

@@ -78,8 +78,6 @@ def test_a_directory_on_a_subst_drive_is_refused(
     """A subst drive stands for another folder, whose own path, and any link on it, the walk of
     the path as written never reads, so a directory on one is refused. The drive's answer is
     faked; the directory is real, and opens when its drive is a real volume."""
-    from messagefoundry.auth import anchor_path
-
     directory = _directory(tmp_path)
     assert open_secrets_directory(_env(directory)) is not None  # the control: a real volume
     asked: list[str] = []
@@ -88,10 +86,88 @@ def test_a_directory_on_a_subst_drive_is_refused(
         asked.append(drive)
         return "\\??\\C:\\Users\\All Users\\synthetic"
 
-    monkeypatch.setattr(anchor_path, "query_drive_target", subst)
+    monkeypatch.setattr(engine_secrets, "_query_drive", subst)
     with pytest.raises(SecretsDirectoryError, match="is on a subst drive"):
         open_secrets_directory(_env(directory))
     assert asked == [directory.drive]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a drive letter's target is a Windows device")
+@pytest.mark.parametrize(
+    "answer",
+    ["\\Device\\HarddiskVolume3\\Users\\synthetic", "\\GLOBAL??\\C:\\synthetic", "\\Device\\Mup"],
+)
+def test_a_directory_on_a_drive_defined_by_a_raw_target_folder_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    """``DefineDosDeviceW`` with a raw NT target can make a drive stand for a folder past its
+    device, which no ``\\??\\`` prefix marks; read as a real volume, a link above that folder was
+    never walked. It is refused as a subst drive is. ``\\Device\\Mup`` alone, a whole device, is
+    the control that still opens."""
+    directory = _directory(tmp_path)
+    monkeypatch.setattr(engine_secrets, "_query_drive", lambda drive: answer)
+    if answer == "\\Device\\Mup":
+        assert open_secrets_directory(_env(directory)) is not None
+        return
+    with pytest.raises(SecretsDirectoryError, match="a drive defined to stand for a folder"):
+        open_secrets_directory(_env(directory))
+
+
+@pytest.mark.parametrize(
+    ("answer", "a_folder"),
+    [
+        (None, False),
+        ("\\Device\\HarddiskVolume3", False),
+        ("\\Device\\LanmanRedirector\\;Z:000000000001a2b3\\host\\share", False),
+        ("\\??\\C:\\synthetic", True),
+        ("\\??\\UNC\\host\\share", True),
+        ("\\Device\\HarddiskVolume3\\synthetic", True),
+        ("\\Device\\HarddiskVolume3\\", True),
+        ("\\GLOBAL??\\C:\\synthetic", True),
+    ],
+)
+def test_a_drive_answer_is_read_as_a_folder_unless_a_whole_device_or_a_share(
+    answer: str | None, a_folder: bool
+) -> None:
+    assert engine_secrets._drive_stands_for_a_folder(answer) is a_folder
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a GLOBALROOT path is a Windows device path")
+def test_a_globalroot_path_is_refused_with_a_remedy_that_names_a_drive_or_share() -> None:
+    """Before this, a ``\\\\?\\GLOBALROOT`` path was refused because lstat cannot read the object
+    directory ``Device``, with a remedy to grant the engine the right to reach it, which no grant
+    gives."""
+    spelled = Path("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\synthetic\\secrets")
+    with pytest.raises(SecretsDirectoryError, match="NT object namespace") as refused:
+        open_secrets_directory(_env(spelled))
+    assert "Name it by a drive letter or share path" in str(refused.value)
+    assert "right to reach it" not in str(refused.value)
+
+
+def test_a_folder_above_of_an_unread_reparse_kind_is_refused_with_a_move_out_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cloud-synced folder, such as OneDrive's, is a reparse point lstat may give no tag for. It
+    sits at its real path, so the remedy says to move out of it, not to name it by its real path."""
+    real_lstat = os.lstat
+    above = tmp_path / "cloud"
+    above.mkdir()
+
+    def lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        status = real_lstat(path, *args, **kwargs)
+        if Path(path) == above:
+            return SimpleNamespace(
+                st_mode=status.st_mode,
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                st_reparse_tag=0,
+            )
+        return status
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    with pytest.raises(SecretsDirectoryError, match="whose kind could not be read") as refused:
+        open_secrets_directory(_env(above / "secrets"))
+    assert "Move the directory out of it" in str(refused.value)
+    assert "by its real path" not in str(refused.value)
 
 
 def test_a_missing_folder_above_the_directory_is_reported_as_a_missing_directory(
@@ -170,6 +246,71 @@ def test_a_link_swapped_in_after_the_check_is_never_followed(
         secrets.read("MEFOR_STORE_PASSWORD")
     assert swapped
     assert "synthetic-elsewhere-value" not in str(refused.value)
+
+
+def test_an_argument_error_from_the_open_or_the_handle_check_is_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ctypes.ArgumentError`` is not an ``OSError``; uncaught, it left the read as a bare error
+    rather than a refusal naming the setting."""
+    import ctypes
+
+    directory = _directory(tmp_path)
+    _put(directory, "MEFOR_STORE_PASSWORD", _FROM_FILE)
+    secrets = open_secrets_directory(_env(directory))
+    assert secrets is not None
+
+    def bad(*_args: Any) -> Any:
+        raise ctypes.ArgumentError("synthetic")
+
+    monkeypatch.setattr(restricted_file, "open_unfollowed_for_read", bad)
+    with pytest.raises(SecretsDirectoryError, match="could not be read \\(ArgumentError\\)"):
+        secrets.read("MEFOR_STORE_PASSWORD")
+    monkeypatch.undo()
+    target = "handle_access_problem" if sys.platform == "win32" else "_posix_own_problem"
+    monkeypatch.setattr(restricted_file, target, bad)
+    with pytest.raises(SecretsDirectoryError, match="could not be read \\(ArgumentError\\)"):
+        secrets.read("MEFOR_STORE_PASSWORD")
+
+
+def test_a_close_that_fails_after_the_read_is_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The close sits inside the converting handler, as the ``with`` of the read on main did, so a
+    failed close is a refusal naming the setting, not a bare ``OSError``."""
+    import errno
+
+    directory = _directory(tmp_path)
+    _put(directory, "MEFOR_STORE_PASSWORD", _FROM_FILE)
+    secrets = open_secrets_directory(_env(directory))
+    assert secrets is not None
+    real_close = os.close
+    closed: list[int] = []
+
+    def close(fd: int) -> None:
+        real_close(fd)
+        closed.append(fd)
+        raise OSError(errno.EIO, "synthetic I/O error")
+
+    monkeypatch.setattr(os, "close", close)
+    with pytest.raises(SecretsDirectoryError, match="could not be read \\(synthetic I/O error\\)"):
+        secrets.read("MEFOR_STORE_PASSWORD")
+    assert closed  # the control: the descriptor was closed, and the failure came from the close
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="O_NONBLOCK is a POSIX open flag")
+def test_the_unfollowed_open_leaves_the_descriptor_blocking(tmp_path: Path) -> None:
+    """``O_NONBLOCK`` keeps a FIFO from holding the open, and is cleared once the file is open, so
+    the read blocks as main's did and is never refused with ``EAGAIN``."""
+    plain = _put(tmp_path, "plain", "synthetic")
+    fd = restricted_file.open_unfollowed_for_read(plain)
+    try:
+        import fcntl
+
+        assert not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK
+        assert os.read(fd, 64) == b"synthetic"
+    finally:
+        os.close(fd)
 
 
 def test_an_unswapped_file_still_reads(tmp_path: Path) -> None:
@@ -291,3 +432,39 @@ def test_a_missing_key_file_is_not_checked(tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(secrets_dpapi.DpapiError, match="cannot read encryption_key_file"):
         secrets_dpapi.load_protected_key(tmp_path / "absent.key")
     assert checked == []
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_an_unchecked_answer_is_not_warned_of_off_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    platform: str,
+) -> None:
+    """Off Windows, an answer that found nothing, only that the check could not be completed (an
+    unread mount table), was warned of as "not restricted" right before the unprotect refused for
+    want of DPAPI. It is no longer; on Windows, and for a finding anywhere, the warning stays."""
+    key_file = tmp_path / "store.key"
+    key_file.write_bytes(b"synthetic-blob")
+
+    def unprotect(blob: bytes) -> bytes:
+        raise secrets_dpapi.DpapiUnavailable("synthetic: no DPAPI here")
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(secrets_dpapi, "dpapi_unprotect", unprotect)
+    cases: list[tuple[str, bool]] = [
+        (restricted_file.UncheckedProblem("synthetic mount table unread"), platform == "win32"),
+        ("a synthetic finding", True),
+    ]
+    for answer, warned in cases:
+        monkeypatch.setattr(
+            restricted_file, "broad_access_problem", lambda path, _a=answer, **_k: _a
+        )
+        monkeypatch.setattr(secrets_dpapi, "_checked_key_files", set())
+        caplog.clear()
+        with (
+            caplog.at_level(logging.WARNING, logger=secrets_dpapi.__name__),
+            pytest.raises(secrets_dpapi.DpapiUnavailable),
+        ):
+            secrets_dpapi.load_protected_key(key_file)
+        assert ("is not restricted" in caplog.text) is warned, answer
