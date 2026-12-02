@@ -271,30 +271,43 @@ function Resolve-SeatRecipient {
     # that keys the box, and refuse a send it can address. The worktree and the host are taken from
     # the same record. A worktree is named only as non-blank text; anything else names none.
     #
-    # EXCEPT UNDER A LEGACY ID, the path-only key below. That box is shared by every PC at the path,
-    # so a skipped newer record may be this PC's and the older one another PC's, and keying by the
-    # older record's host could queue the mail to a box this seat's session never drains. There the
-    # newest readable record decides, as it did before, and one naming no worktree refuses.
+    # EXCEPT UNDER A LEGACY ID, the path-only key below, and wherever else the older record does not
+    # key this box. A legacy box is shared by every PC at the path, so a skipped newer record may be
+    # this PC's and the older one another PC's, and keying by the older record's host could queue the
+    # mail to a box this seat's session never drains. There the newest parsed file decides, as it did
+    # before, and one naming no worktree refuses.
     $namesWorktree = {
         param($r)
         $r.PSObject.Properties.Name -contains 'worktree' -and $r.worktree -is [string] -and $r.worktree.Trim()
     }
+    # A newer file is skipped only for a record that VERIFIABLY keys this box: its worktree and host
+    # give back $Id through ConvertTo-BoxKey. Anything else -- a legacy id, a record whose spelling
+    # keys elsewhere, a host that cannot be read -- falls back to the newest parsed file, as before.
     $best = $null
-    $readable = $null
+    $newest = $null
+    $parsed = $false
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter *.json -File -EA SilentlyContinue |
             Sort-Object LastWriteTimeUtc -Descending)) {
         try { $rec = Read-CoordText $f.FullName | ConvertFrom-Json -EA Stop } catch { continue }
+        if (-not $parsed) { $newest = $rec; $parsed = $true }
         if ($rec -isnot [System.Management.Automation.PSCustomObject]) { continue }
-        if ($null -eq $readable) { $readable = $rec }
         if (& $namesWorktree $rec) { $best = $rec; break }
     }
     # A directory with no readable record is not evidence a seat exists; refuse rather than mint.
-    if ($null -eq $readable) { return $null }
-    if ($null -eq $best) { $best = $readable }
-    if (-not [object]::ReferenceEquals($best, $readable)) {
-        $skippedUnder = $null
-        try { $skippedUnder = ConvertTo-LegacyBoxKey -Path ([string]$best.worktree) } catch { $skippedUnder = $null }
-        if ($skippedUnder -and $Id -ceq $skippedUnder) { $best = $readable }
+    if (-not $parsed -or $null -eq $newest) { return $null }
+    if ($null -eq $best) { $best = $newest }
+    if (-not [object]::ReferenceEquals($best, $newest)) {
+        $keysHere = $false
+        try {
+            $bestHost = Get-CoordRecordHost $best
+            $keysHere = $bestHost -and $bestHost -ne $script:CoordUnreadableHost -and
+                $Id -ceq (ConvertTo-BoxKey -Path ([string]$best.worktree) -HostName $bestHost)
+        } catch { $keysHere = $false }
+        if (-not $keysHere) { $best = $newest }
+    }
+    if ($best -isnot [System.Management.Automation.PSCustomObject]) {
+        throw ("Refusing to send: seat '$Id' is in the shared seat registry, but the record read for it " +
+            "names no worktree, so its mailbox cannot be keyed. Send to the worktree path instead.")
     }
     $wt = if (& $namesWorktree $best) { [string]$best.worktree } else { '' }
     $seatHost = Get-CoordRecordHost $best

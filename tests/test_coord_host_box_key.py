@@ -412,7 +412,7 @@ def _shadow(older: Path, shadow: str) -> None:
     os.utime(newer, (now, now))
 
 
-@pytest.mark.parametrize("shadow", ["blank-worktree", "no-worktree"])
+@pytest.mark.parametrize("shadow", ["blank-worktree", "no-worktree", "scalar-file"])
 def test_under_a_legacy_id_the_newest_record_still_decides(
     repo: Path, shared: Path, shadow: str
 ) -> None:
@@ -423,6 +423,15 @@ def test_under_a_legacy_id_the_newest_record_still_decides(
     older = _plant_seat(shared / "seats", seat_id, str(repo), OTHER)
     _shadow(older, shadow)
     _refused(_send(repo, shared, seat_id, "to a shared box"), shared, seat_id, "no worktree")
+
+
+def test_an_older_record_that_keys_another_box_does_not_decide(repo: Path, shared: Path) -> None:
+    """A newer file is skipped only for a record whose worktree and host key this very box. One that
+    keys elsewhere, here another PC's record under this PC's id, falls back to the newest file."""
+    seat_id = _key(repo)
+    older = _plant_seat(shared / "seats", seat_id, str(repo), OTHER)
+    _shadow(older, "blank-worktree")
+    _refused(_send(repo, shared, seat_id, "to a mismatched box"), shared, seat_id, "no worktree")
 
 
 def test_a_worktree_that_is_not_text_names_none(repo: Path, shared: Path) -> None:
