@@ -415,8 +415,12 @@ def vault_token_unset(variable: str, subject: str, platform: str | None = None) 
 
     On Windows the token is to go in the secrets directory only, never in the service's environment
     (owner ruling 2026-10-01), so that text never points a Windows operator at the environment.
-    ``serviceenv`` refuses it in the service's own environment lists; :func:`secret_settings` still
-    reads one the process inherits any other way (BACKLOG #4800 item 1, not built)."""
+    ``serviceenv`` refuses it in the service's own environment lists when it finds its NSSM service
+    and can read those lists. Its module docstring says what else it refuses and what it does not
+    cover, at least a service host other than NSSM and an ancestor walk that fails. Wherever
+    ``serviceenv`` refuses nothing, :func:`secret_settings` still reads a token the process
+    inherits from its environment when the secrets directory has no file for it (BACKLOG #4800
+    item 1)."""
     if (platform or sys.platform) == "win32":
         return (
             f"{variable} is not set or is empty, so the {subject} is not known. On Windows, supply "
