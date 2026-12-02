@@ -430,7 +430,8 @@ _WINDOW_BUDGET = 40
 #: 64 KiB of the same shape at 0.382, 0.240 and 0.188 s, but those readings belong to a different
 #: test, which does not assert this ceiling. In the window readings of that run, 40 walks cost 0.35
 #: to 0.82 s, so this line binds first on a runner whose 40 walks cost more than 0.5 s, that is
-#: where one walk costs more than 12.5 ms, and the relative bound binds first elsewhere.
+#: where one walk costs more than 12.5 ms, and some of those hosted readings were above it. There
+#: the working budget is fewer than 40 walks; the relative bound binds first elsewhere.
 #:
 #: 0.5 s is the number the test on ``main`` asserted, the wall-clock bound :data:`_WINDOW_BUDGET`
 #: replaced, now read on the thread clock by the same sampler as the relative bound: time the
