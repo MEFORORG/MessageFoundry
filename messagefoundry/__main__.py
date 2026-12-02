@@ -14871,13 +14871,15 @@ def _restore(args: argparse.Namespace) -> int:
     archive carries no store, so ``--to`` refuses one, and ``--config-to`` alone writes its config
     bundle instead. **Never overwrites:** an existing destination is refused rather than clobbered.
     It also refuses, before the store or bundle is placed, an archive older than
-    ``--max-age-days`` and one whose age is unknown or in the future, unless
+    ``--max-age-days`` and one whose age is unknown or that says it was taken more than an hour
+    after this host's clock (``_ARCHIVE_CLOCK_SKEW_SECONDS``), unless
     ``--allow-old-archive`` is given (BACKLOG #2614).
     PHI-safe output (paths, counts, fingerprints — never a body or key bytes).
 
     Exit 0 on a whole restore. A restore that completed but whose staging teardown left a file it
     could neither remove nor empty still prints what it restored and the re-apply notice, then the
-    leftover, and exits 1 (BACKLOG #5097).
+    leftover, and exits 1, or 120 where stdout's reader has gone and the interpreter's exit flush
+    fails (BACKLOG #5097).
     A refusal, a failure and an OS error exit 1; a store key or cipher that cannot be resolved
     exits 2."""
     from messagefoundry.last_resort import run_guarded
@@ -14921,7 +14923,8 @@ def _restore(args: argparse.Namespace) -> int:
         )
     except RestoreCleanupError as exc:
         # BACKLOG #5097: the restore is in place, so this is not "restore failed". What it restored
-        # and what to re-apply print as on success; the leftover follows, and the exit stays 1.
+        # and what to re-apply print as on success; the leftover follows, and the command exits 1,
+        # or 120 where stdout's reader has gone and the interpreter's exit flush fails.
         return _report_restore_cleanup_failure(exc, as_json=args.json)
     except BackupError as exc:
         # BACKLOG #2614: the primitive states the age; the override is this command's to name.
@@ -14954,11 +14957,14 @@ def _restore(args: argparse.Namespace) -> int:
 def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) -> int:
     """Report a restore that completed but whose staging teardown failed (BACKLOG #5097): what was
     restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
-    the leftover needs the operator, and never as "restore failed", because the restore did not."""
+    the leftover needs the operator, or 120 where stdout's reader has gone and the interpreter's
+    exit flush fails; and never as "restore failed", because the restore did not."""
     message = f"restore cleanup failed (cleanup): {exc}"
     # The leftover names a directory that can hold decrypted data, and the notice names what to
-    # re-apply, so a stdout that fails (a closed pipe, a full volume, a closed stream) must keep
-    # neither from stderr. Under --json the error object, leftover included, is stdout's too.
+    # re-apply, so when a write to stdout fails (a closed pipe, a full volume, a closed stream) the
+    # notice and the leftover still go to stderr. Under --json the error object, leftover
+    # included, is stdout's too. Bytes still buffered for stdout are left to the interpreter's exit
+    # flush.
     try:
         if as_json:
             return _emit_error(
@@ -14979,34 +14985,9 @@ def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) 
             "restore: the summary and the re-apply notice did not reach stdout: %s",
             safe_exc(write_exc),
         )
-        # Only a failed write leaves bytes the exit flush would retry; a ValueError is a closed
-        # stream or one value it could not encode, and the stream itself is left alone.
-        if isinstance(write_exc, OSError):
-            _discard_unwritable_stdout()
         if sys.stderr is not None:
             print(RESTORE_ROLLBACK_NOTICE, file=sys.stderr)
     return _emit_error(message, as_json=False)
-
-
-def _discard_unwritable_stdout() -> None:
-    """Point stdout's descriptor at the null device after a write to it failed, so the bytes still
-    buffered do not fail again at the interpreter's exit flush, which would turn the command's
-    exit status into 120 (the remedy the Python docs give for a broken pipe). A stream with no
-    descriptor, or one already closed, has nothing to point."""
-    import os
-
-    stream = sys.stdout
-    if stream is None:
-        return
-    try:
-        fd = stream.fileno()
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, fd)
-        finally:
-            os.close(devnull)
-    except (OSError, ValueError) as exc:
-        logging.getLogger(__name__).debug("restore: stdout left as it is: %s", type(exc).__name__)
 
 
 def _restore_payload(result: RestoreResult) -> dict[str, object]:
