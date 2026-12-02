@@ -215,8 +215,8 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     That default *is* forward-secret — which is the property the TLS 1.2+ floor guarantees and the one
     ASVS 11.6.2's first clause is about — but it is **wider than the approved list**. Measured against
     the real ``build_api_ssl_context``, at both ``tls_min_version`` 1.2 and 1.3, it also accepts
-    ``ffdhe2048``, ``ffdhe3072`` and ``secp521r1``; it does refuse ``secp224r1`` and ``sect571r1``. So
-    the residual is *wider than policy*, not *weak*. Until this returns non-``None``, do not describe
+    ``ffdhe2048``, ``ffdhe3072`` and ``secp521r1``. So
+    the residual is *wider than policy*. Until this returns non-``None``, do not describe
     the engine's key-exchange groups as "pinned" anywhere — they are **inherited**.
 
     The **return value is the point.** A security control that cannot report whether it did anything

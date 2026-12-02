@@ -342,8 +342,9 @@ _TLS_SHUTDOWN_TIMEOUT = _CLIENT_SHUTDOWN_GRACE
 #: (BACKLOG #1576). MSA-3 is *Text Message* — a human-readable reason for the rejection — and the
 #: consumers of it are a log line, a dead-letter row's ``last_error`` and an alert, each of which
 #: redacts and then truncates to :data:`~messagefoundry.redaction._DEFAULT_LIMIT` (200) anyway. Five
-#: times that is room for a peer to name the offending segment and then some. MSA-1 and MSA-2 share
-#: the bound through :func:`_bounded_ack_field`; MSA-3 is the field it was sized for.
+#: times that is room for a peer to name the offending segment and then some. At least MSA-1, MSA-2
+#: and the sent MSH-10 share the bound through :func:`_bounded_ack_field`; MSA-3 is the field it was
+#: sized for.
 #:
 #: **The bound belongs here rather than only downstream because the length is the PEER's to choose.**
 #: ``receive_max_bytes`` caps the ACK frame, not this field inside it, so MSA-3 arrives sized to the
@@ -362,12 +363,13 @@ _NAK_HEADER_SCAN_BYTES = 64 * 1024
 
 
 def _bounded_ack_field(value: str | None) -> str:
-    """A peer-chosen ACK field, bounded for the exception message it is about to be written into
-    (BACKLOG #1576, #1847).
+    """A field another party sizes, bounded for the exception message it is about to be written into
+    (BACKLOG #1576, #1847, #5991).
 
-    One helper for every peer-sized field that reaches a raise (MSA-1, MSA-2 and MSA-3 today), so
-    they cannot drift: adding the bound to MSA-3 and leaving MSA-2 beside it is the shape #1576
-    arrived in, and MSA-1 was the one left after that (#1847).
+    One helper for the fields that reach a raise -- at least MSA-1, MSA-2 and MSA-3, and the sent
+    MSH-10 beside MSA-2, which a Handler may copy from an inbound sender's header -- so they cannot
+    drift: adding the bound to MSA-3 and leaving MSA-2 beside it is the shape #1576 arrived in, MSA-1
+    was the one left after that (#1847), and the sent MSH-10 the one after that (#5991).
     ``clamp_untrusted`` and not a slice -- cutting at an arbitrary offset strands a fragment under the
     redactor's thresholds and walks the identifier into the log downstream."""
     return clamp_untrusted(value or "", window=_MAX_NAK_DETAIL_CHARS)
@@ -1641,11 +1643,13 @@ class MLLPDestination(DestinationConnector):
                 # sized too, and it is interpolated into this raise. Clamped HERE and not at the
                 # read above, because the comparison must see the field the peer actually sent --
                 # bounding first would silently correlate a long control id against its own prefix.
+                # The sent MSH-10 takes the same bound, for the reason _bounded_ack_field gives
+                # (BACKLOG #5991).
                 raise DeliveryError(
                     f"{_ACK_MISMATCH}: "
                     f"MSA-1={msa1} "
                     f"MSA-2={_bounded_ack_field(ack_control_id)!r} "
-                    f"!= sent MSH-10={sent_control_id!r}"
+                    f"!= sent MSH-10={_bounded_ack_field(sent_control_id)!r}"
                 )
         if msa1 in ("AA", "CA"):
             if self.capture_response:
