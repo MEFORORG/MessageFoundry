@@ -6791,9 +6791,6 @@ class SecretsSettings(_Section):
         return self
 
 
-_THIS_NETWORK_V4 = ipaddress.IPv4Network("0.0.0.0/8")
-
-
 def _vip_address_problems(address: str | None, mask: str | None) -> list[str]:
     if address is None:
         return ["address is required"]
@@ -6801,17 +6798,12 @@ def _vip_address_problems(address: str | None, mask: str | None) -> list[str]:
         ip = ipaddress.IPv4Address(address)
     except ValueError:
         return [f"address must be an IPv4 address (IPv6 is deferred), got {address!r}"]
-    # `is_unspecified` is 0.0.0.0 alone; the whole of 0.0.0.0/8 is "this network" (RFC 1122,
-    # section 3.2.1) and no host can bind an address in it, so the block is refused, not one address.
-    if (
-        ip in _THIS_NETWORK_V4
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-    ):
+    # `is_unspecified` is 0.0.0.0 alone. The shared helper refuses the whole 0.0.0.0/8 block, which
+    # is not valid as a destination, so clients could not reach a VIP there (BACKLOG #5132), as well
+    # as multicast and reserved.
+    if _not_a_host_address(str(ip)) or ip.is_loopback or ip.is_link_local:
         return [
-            f"address {address!r} cannot float between nodes: it is unspecified, loopback, "
+            f"address {address!r} cannot float between nodes: it is in 0.0.0.0/8, or is loopback, "
             "link-local, multicast or reserved"
         ]
     if mask is not None:

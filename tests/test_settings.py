@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -1973,10 +1974,10 @@ def test_vip_switched_off_block_is_a_no_op(
         ('address = "169.254.10.10"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
         ('address = "224.0.0.251"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
         ('address = "255.255.255.255"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        # All of 0.0.0.0/8 is "this network" (RFC 1122, section 3.2.1), not only 0.0.0.0 (BACKLOG #5132).
-        ('address = "0.0.0.0"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        ('address = "0.1.2.3"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        ('address = "0.255.255.254"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
+        # The whole 0.0.0.0/8 block, not only 0.0.0.0 (BACKLOG #5132).
+        ('address = "0.0.0.0"\ninterface = "Ethernet0"\nprefix = 24\n', "it is in 0.0.0.0/8"),
+        ('address = "0.1.2.3"\ninterface = "Ethernet0"\nprefix = 24\n', "it is in 0.0.0.0/8"),
+        ('address = "0.255.255.254"\ninterface = "Ethernet0"\nprefix = 24\n', "it is in 0.0.0.0/8"),
         ('address = "192.0.2.0"\ninterface = "Ethernet0"\nprefix = 24\n', "network or broadcast"),
         ('address = "192.0.2.255"\ninterface = "Ethernet0"\nprefix = 24\n', "network or broadcast"),
         (_VIP_USABLE + "prefix = 0\n", "prefix must be 1-32"),
@@ -2001,6 +2002,15 @@ def test_vip_enabled_block_refuses_what_could_not_be_bound(
     cfg = _write(tmp_path / "messagefoundry.toml", _VIP_ON + lines)
     with pytest.raises(ValidationError, match=refusal):
         load_settings(config_path=cfg, environ={})
+
+
+def test_vip_first_address_past_the_this_network_block_loads(tmp_path: Path) -> None:
+    # The boundary control for the 0.0.0.0/8 refusals above (BACKLOG #5132): a check wider than the
+    # one block would refuse this too. Built from its integer, so no routable literal sits in the tree.
+    first_past = str(ipaddress.IPv4Address(1 << 24 | 1))
+    lines = f'address = "{first_past}"\ninterface = "Ethernet0"\nprefix = 24\n'
+    cfg = _write(tmp_path / "messagefoundry.toml", _VIP_ON + lines)
+    assert load_settings(config_path=cfg, environ={}).cluster.vip.address == first_past
 
 
 def test_vip_release_grace_must_end_inside_the_fence_timeout(tmp_path: Path) -> None:
