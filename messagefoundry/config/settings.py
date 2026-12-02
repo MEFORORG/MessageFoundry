@@ -7955,8 +7955,8 @@ class BackupSettings(_Section):
     # Opt-in master switch; a deployment with no [backup] is unaffected (no-op default).
     enabled: bool = False
     # Operator-set LOCAL or UNC destination path, e.g. "D:/mefor-backups" or r"\\nas\mefor\backups".
-    # REQUIRED (non-empty) when enabled. A <scheme>:// URL (s3://, https://, sftp://, ...) is REJECTED,
-    # and so is any value without a local or UNC path's shape (_is_local_or_unc_path).
+    # REQUIRED (non-empty) when enabled. _is_local_or_unc_path decides which values are refused; a
+    # one-letter scheme such as s://x passes it and loads as a path.
     destination: str = ""
     # Daily local "HH:MM" at which the scheduled backup runs (reusing the RetentionSettings clock parser).
     # "" = on-demand only (the `messagefoundry backup` CLI), no scheduled pass.
