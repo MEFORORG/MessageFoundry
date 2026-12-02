@@ -3657,6 +3657,7 @@ def Http(
     | None = 60.0,  # bound the whole-request read (slow-loris guard), seconds
     max_body_bytes: int | None = 16 * 1024 * 1024,  # cap one request body's bytes (OOM guard)
     max_header_bytes: int | None = 64 * 1024,  # cap the request line + headers (header-flood guard)
+    max_inflight_body_bytes: int | None = 256 * 1024 * 1024,  # cap body bytes held by ALL requests
     max_connections_per_host: int
     | None = None,  # cap clients from ONE peer address; OFF by default
     max_handshakes_per_host: int
@@ -3733,6 +3734,10 @@ def Http(
     **DoS guards** are HTTP twins of MLLP's: ``max_connections`` (flood), ``receive_timeout`` (slow-loris
     — bounds the whole-request read), ``max_body_bytes`` (the frame-cap twin — refused on the declared
     ``Content-Length`` before a byte is buffered), and ``max_header_bytes`` (header flood).
+    ``max_inflight_body_bytes`` (256 MiB) bounds the body bytes of every request being read
+    or handed to the engine at once, so the bodies in flight are not bounded only by
+    ``max_connections`` times ``max_body_bytes``; a body that does not fit is refused ``503`` with
+    ``Retry-After`` (BACKLOG #6978).
     ``max_connections_per_host`` caps concurrent sockets from one peer address and **ships off** here
     (vault BACKLOG #2606): behind a reverse proxy every partner arrives from one address, so a cap
     would become the listener's whole capacity. Set one only where the listener sees real client
@@ -3830,6 +3835,7 @@ def Http(
         "receive_timeout": receive_timeout,
         "max_body_bytes": max_body_bytes,
         "max_header_bytes": max_header_bytes,
+        "max_inflight_body_bytes": max_inflight_body_bytes,
         "max_connections_per_host": max_connections_per_host,
         "max_handshakes_per_host": max_handshakes_per_host,
         "max_messages_per_second": max_messages_per_second,
@@ -3858,6 +3864,19 @@ def Http(
     }
     _validate_intake_auth(settings)
     _validate_sync_reply(settings)
+    # BACKLOG #6978: a body max_body_bytes admits must fit an idle in-flight budget. Checked here
+    # for two plain numbers, so `validate` and the IDE refuse what the listener would refuse at
+    # build; an env() value or another spelling is left to the listener's own check.
+    inflight = max_inflight_body_bytes
+    if (
+        type(inflight) is int
+        and type(max_body_bytes) is int
+        and inflight > 0
+        and max_body_bytes > inflight
+    ):
+        raise WiringError(
+            "Http max_inflight_body_bytes must be at least max_body_bytes (values withheld)"
+        )
     # BACKLOG #5525, owner ruling 2026-11-10 ("Per-connection proxies"). Read by the listener's own
     # reader, so the factory and the listener cannot disagree on an entry; never [api].trusted_proxies.
     # The list refusal runs first, as its rule requires. A whole-setting env() is read through the
