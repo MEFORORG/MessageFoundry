@@ -743,7 +743,8 @@ _USERINFO_SPAN = len(_USERINFO_OPENER) + _USERINFO_TAIL_MAX + 1
 #: workstation, one process, the worst shape there (``json-deep``) took 0.18 to 0.21 s a window. That
 #: file pins a linear-growth ratio, and a bound per window counted in walks of a test-owned
 #: yardstick, and beside it an absolute thread-CPU ceiling (``_WINDOW_CPU_CEILING_SECONDS``);
-#: ``_WINDOW_BUDGET`` there says what it comes to in seconds, and that it moves with the runner. A
+#: ``_WINDOW_BUDGET`` there says what the walk bound comes to in seconds. The walk bound moves with
+#: the runner; the ceiling does not. A
 #: line carrying no structured shape pays a few microseconds for their prefilters and nothing more.
 #:
 #: **BACKLOG #2079 added a second stage (:func:`redact`), which roughly doubles these on text that

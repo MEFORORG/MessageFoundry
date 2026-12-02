@@ -414,7 +414,8 @@ def test_every_hostile_fixture_reaches_a_structured_pass(
 _MAX_GROWTH = 24
 
 #: How many :func:`_yardstick` walks one window of any hostile shape must cost less than (BACKLOG
-#: #4899). It replaces an absolute 0.5 s, and on the one box it was set on, a 32-CPU Windows
+#: #4899). It stands beside the absolute 0.5 s ceiling, :data:`_WINDOW_CPU_CEILING_SECONDS`, and
+#: does not replace it. On the one box it was set on, a 32-CPU Windows
 #: workstation, it is about that: a walk read 11 to 14 ms of CPU in most readings there, so 40 walks
 #: are about 0.5 s. Some processes there read walks of 7.4 to 8.5 ms, where 40 walks are about
 #: 0.3 s. No hosted runner had been read in walks when it was set; the tests below record their
@@ -424,8 +425,8 @@ _WINDOW_BUDGET = 40
 #: The absolute ceiling on one window's thread CPU, in seconds, held BESIDE :data:`_WINDOW_BUDGET`
 #: so a slowdown that hits both arms, which the relative bound moves with, still has a line (BACKLOG
 #: #4899). **It is asserted on the LEAST seconds per call over at least three passes**
-#: (``_Reading.top_least``), as the test on ``main`` asserted the same 0.5 s on the best of three
-#: wall-clock calls. The relative bound keeps the mean over the passes.
+#: (``_Reading.top_least``), as the earlier wall-clock form of the window test asserted the same
+#: 0.5 s on the best of three wall-clock calls. The relative bound keeps the mean over the passes.
 #:
 #: The newest hosted readings when this was written are of ``[json-deep]`` in CI run 46955964551
 #: (head 702d13f), from the junit property ``top_cpu_seconds``. **They are MEANS over the passes,
@@ -504,8 +505,8 @@ class _Reading:
 
 
 #: The least time one arm's run in a pass is sized to take: about six ticks of the Windows thread
-#: clock, which moves in 15.625 ms ticks. A run is timed whole, so its charge is off by under a
-#: tick; a run of one call much shorter than a tick is charged a whole tick or none, and over a
+#: clock, which moves in 15.625 ms ticks. A run is timed whole, so its charge is off by about a
+#: tick, or by several where the thread is preempted; a run of one call much shorter than a tick is charged a whole tick or none, and over a
 #: window of such runs that read cheap shapes off by up to about 2x (BACKLOG #4899).
 _RUN_SECONDS = 0.1
 
@@ -693,7 +694,7 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
 ) -> None:
     """One window (the most any clamped caller hands the redactor) of each shape must cost less
     than :data:`_WINDOW_BUDGET` :func:`_yardstick` walks, which on the box the bound was set on is
-    about the 0.5 s it replaces.
+    about 0.5 s. The walk bound stands beside the 0.5 s ceiling below and does not replace it.
 
     **A bound in walks, because the bound in seconds measured the runner (BACKLOG #4899).** Hosted
     runners read ``[json-deep]`` at 0.50 to 0.59 s against 0.5 s, most of them on pull requests
@@ -801,9 +802,10 @@ def _spin(seconds: float) -> None:
 
 
 def test_a_reading_keeps_its_least_pass_and_its_mean() -> None:
-    """:func:`_cpu_ratio`'s ``top_least`` is the top arm's least pass, and ``top`` and ``ratio``
-    stay on the mean. The top arm's first call spends 0.5 s and the others 0.05 s, so over three
-    passes the mean is about 0.2 s and the least about 0.05 s."""
+    """:func:`_cpu_ratio`'s ``top_least`` is the top arm's least pass, and ``top``, ``bottom`` and
+    ``ratio`` stay on the mean. The top arm's first call spends 0.5 s and the others 0.05 s, so over
+    three passes the mean is about 0.2 s and the least about 0.05 s; every bottom call spends at
+    least 0.1 s, so its mean is at least that and under the top arm's."""
     costs = iter([0.5])
     reading = _cpu_ratio(
         lambda: _spin(next(costs, 0.05)),
@@ -813,6 +815,7 @@ def test_a_reading_keeps_its_least_pass_and_its_mean() -> None:
         min_passes=3,
     )
     assert 0 < reading.top_least < reading.top / 2, reading
+    assert 0.1 <= reading.bottom < reading.top, reading
     assert reading.ratio == reading.top / reading.bottom, reading
 
 
