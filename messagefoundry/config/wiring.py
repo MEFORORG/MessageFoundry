@@ -4117,6 +4117,9 @@ def _validate_sync_reply(settings: Mapping[str, Any]) -> None:
 
 #: The intake-auth modes that carry a shared-secret credential (as opposed to a client certificate).
 _INTAKE_KEY_MODES = ("api_key", "bearer")
+#: Every intake-auth mode. Public because the HTTP listener refuses any other value too, for a
+#: source built other than through ``Http()`` (BACKLOG #6979).
+INTAKE_AUTH_MODES = ("none", *_INTAKE_KEY_MODES, "mtls_subject")
 
 
 def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
@@ -4144,7 +4147,7 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
     ``File(credential_password=...)`` (ADR 0132): a fallback credential is a silent credential.
     """
     mode = settings["intake_auth"]
-    if mode not in ("none", *_INTAKE_KEY_MODES, "mtls_subject"):
+    if mode not in INTAKE_AUTH_MODES:
         raise WiringError(
             "Http intake_auth must be one of none/api_key/bearer/mtls_subject (value withheld)"
         )

@@ -143,9 +143,10 @@ def test_credential_configured_without_a_mode_is_refused() -> None:
 
 
 @pytest.mark.parametrize(
-    "mode", ["API_KEY", "apikey", "api-key", "mtls", "basic", " bearer", "a-pasted-credential"]
+    "mode",
+    ["API_KEY", "apikey", "api-key", "mtls", "basic", " bearer", "a-pasted-credential", False, 0],
 )
-def test_the_listener_refuses_an_intake_auth_mode_it_does_not_know(mode: str) -> None:
+def test_the_listener_refuses_an_intake_auth_mode_it_does_not_know(mode: object) -> None:
     """A Source built other than through ``Http()`` skips the factory's mode check, and the listener
     read any mode it did not know as no authentication at all: a typo opened the intake socket to
     every peer. It refuses instead, as the factory does, with the value withheld."""
