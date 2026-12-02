@@ -1917,6 +1917,13 @@ def _disabled_sftp_host_keys(paramiko: Any) -> list[str]:
     return _not_approved(paramiko, "_preferred_keys", _APPROVED_SFTP_HOST_KEYS)
 
 
+#: What an SFTP refusal raised after login says, so the operator knows the credential reached the
+#: server and must be rotated (BACKLOG #4648). One copy, for both refusals that can say it.
+_SFTP_REFUSED_AFTER_LOGIN = (
+    "refused only after login, so the credential WAS sent to this server; rotate it"
+)
+
+
 def _refuse_weak_host_key(key: Any, *, connection: str, after_login: bool = False) -> None:
     """Raise a permanent :class:`_RemoteError` if the server's host ``key`` is under
     :data:`_SFTP_HOST_KEY_MIN_BITS` for its type, or of a type that table does not name
@@ -1935,7 +1942,7 @@ def _refuse_weak_host_key(key: Any, *, connection: str, after_login: bool = Fals
         else "a type the connector does not accept"
     )
     when = (
-        "refused only after login, so the credential WAS sent to this server; rotate it"
+        _SFTP_REFUSED_AFTER_LOGIN
         if after_login
         else "refused after the key exchange and before login, so no credential was sent"
     )
@@ -2286,8 +2293,7 @@ class _SftpClient(_RemoteClient):
             if transport is None:
                 raise _RemoteError(
                     f"{hop_name_prefix(self._name)}SFTP connected with no transport whose host key "
-                    "could be checked against the floor (BACKLOG #4648); refused only after login, "
-                    "so the credential WAS sent to this server; rotate it",
+                    f"could be checked against the floor (BACKLOG #4648); {_SFTP_REFUSED_AFTER_LOGIN}",
                     permanent=True,
                     # Every queued row would meet the same session, so the lane stops on it, as on
                     # the floor's own refusal (BACKLOG #2083).
@@ -2301,9 +2307,11 @@ class _SftpClient(_RemoteClient):
         """The host keys known for this server, read the way ``SSHClient.connect`` reads them:
         the system file first, then the client's own (the ``known_hosts`` file and the escape's
         pin). ``None`` when neither names the server. ``_system_host_keys`` is paramiko's private
-        attribute, read only to mirror ``connect``'s own lookup."""
+        attribute, read only to mirror ``connect``'s own lookup. It is read directly, not with a
+        default, so a paramiko that renames it raises here, before login, rather than leaving the
+        system file unread and the floor to the after-login backstop."""
         name = self._host if self._port == 22 else f"[{self._host}]:{self._port}"
-        for keys in (getattr(client, "_system_host_keys", None), client.get_host_keys()):
+        for keys in (client._system_host_keys, client.get_host_keys()):
             found = keys.get(name) if keys is not None else None
             if found is not None:
                 return found
