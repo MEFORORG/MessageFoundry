@@ -23,6 +23,7 @@ own shape. ``--fuzz-driver`` takes ``mllp`` alone at the argument parser, too.
 from __future__ import annotations
 
 import abc
+import contextlib
 import socket
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -92,7 +93,21 @@ class WireMLLPDriver(MLLPDriver):
                     TIMEOUT, detail="send timed out: the engine did not read it in time"
                 )
             except OSError as exc:
-                return Exchange(RESET, detail=f"send failed: {exc}")
+                # The engine may have answered before the send or the half-close failed (a NAK,
+                # then a close), so read what already arrived, bounded as any reply read is. Best
+                # effort: a reset can discard received bytes on some platforms. Still a reset, which
+                # judge fails whatever the replies; the drain only stops a reply that did arrive
+                # from going unread (BACKLOG #7333). Half-close first, so a peer still reading sees
+                # end-of-stream rather than holding the read open for the whole timeout.
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_WR)
+                drained = _read_replies(sock)
+                detail = f"send failed: {exc}"
+                if drained.outcome == RESET:
+                    detail += "; then reset"
+                elif drained.outcome not in (REPLY, CLOSED):
+                    detail += f"; then {drained.outcome}: {drained.detail}"
+                return Exchange(RESET, drained.replies, detail)
             return _read_replies(sock)
 
     def inject(self, payloads: Sequence[bytes]) -> list[Injection]:
