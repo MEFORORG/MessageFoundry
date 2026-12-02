@@ -65,6 +65,7 @@ from messagefoundry.secretscrub import (
     _MEFOR_GLUED_BRANCH,
     _MEFOR_TAILS,
     _SHIPPED_TAILS,
+    _bare_token_repl,
     _braced_tail,
     _dsn_password_repl,
     _keep_key_marker,
@@ -72,11 +73,14 @@ from messagefoundry.secretscrub import (
     _mask_only,
     _same,
     _without_tails,
+    _words,
+    could_read_an_escape,
     could_take_a_tail,
     scrub_credentials,
     scrub_credentials_without_tails,
     token_key_decided_once,
     without_bare_tokens,
+    without_escape_readings,
 )
 from messagefoundry.secretscrub import _DSN_PASSWORD as _SHARED_NARROW_DSN_PASSWORD
 from messagefoundry.secretscrub import _PRIVATE_KEY_BLOCK as _SHARED_PRIVATE_KEY_BLOCK
@@ -607,8 +611,9 @@ _WIDE_DSN_PASSWORD = _SHARED_DSN_PASSWORD
 #: same name so a test disables it in both layers by that name.
 _PRIVATE_KEY_BLOCK = _SHARED_PRIVATE_KEY_BLOCK
 #: A bare self-identifying token (BACKLOG #6131): secretscrub's object, assigned under the same name
-#: for the same reason.
+#: for the same reason, and its replacement, which may write a "_" back after the placeholder.
 _BARE_TOKEN = _SHARED_BARE_TOKEN
+_BARE_REPL = _bare_token_repl(REDACTION_PLACEHOLDER)
 
 # The tails each copy pattern holds, registered where secretscrub's ``_without_tails`` checks them,
 # so a strip of this copy that changes nothing raises rather than leaving the comparison in
@@ -778,24 +783,39 @@ def redact_log_line(line: str) -> str:
         with without_bare_tokens():
             return layers(original, _same, scrub_credentials)
 
-    if could_take_a_tail(original):
+    def reading() -> str:
+        if could_take_a_tail(original):
 
-        def readings() -> tuple[str, str]:
-            shipped = tailed()
-            with without_bare_tokens():
-                return shipped, layers(original, _without_tails, scrub_credentials_without_tails)
+            def readings() -> tuple[str, str]:
+                shipped = tailed()
+                with without_bare_tokens():
+                    return shipped, layers(
+                        original, _without_tails, scrub_credentials_without_tails
+                    )
 
-        body, before = token_key_decided_once(readings)
-        if not _mask_only(before, body):
-            body = before
-        elif body != before:
-            # The sweep reads a masked run as base64 and would join runs the reading before kept
-            # apart, so it hides exactly the runs it hides there, at the same places.
-            return prefix + _BARE_TOKEN.sub(REDACTION_PLACEHOLDER, _swept_as(before, body))
-    else:
-        body = tailed()
-    body = _LONG_B64.sub(REDACTION_PLACEHOLDER, body)
-    return prefix + _BARE_TOKEN.sub(REDACTION_PLACEHOLDER, body)
+            body, before = token_key_decided_once(readings)
+            if not _mask_only(before, body):
+                body = before
+            elif body != before:
+                # The sweep reads a masked run as base64 and would join runs the reading before
+                # kept apart, so it hides exactly the runs it hides there, at the same places.
+                return _BARE_TOKEN.sub(_BARE_REPL, _swept_as(before, body))
+        else:
+            body = tailed()
+        body = _LONG_B64.sub(REDACTION_PLACEHOLDER, body)
+        return _BARE_TOKEN.sub(_BARE_REPL, body)
+
+    # BACKLOG #6297's escape readings, kept only where they print no word the reading without them
+    # hid. This module's first layer and member mask read the label an escape reading wrote, so
+    # ``password = {v}w_-token\" = \"u\"`` printed ``w``, which the code before masked (code review,
+    # round four of this change). secretscrub's ``without_escape_readings`` is that reading.
+    shipped = reading()
+    if not could_read_an_escape(original):
+        return prefix + shipped
+    with without_escape_readings():
+        plain = reading()
+    printed = _words(shipped, REDACTION_PLACEHOLDER) - _words(plain, REDACTION_PLACEHOLDER)
+    return prefix + (plain if printed else shipped)
 
 
 def _swept_as(before: str, after: str) -> str:

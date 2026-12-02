@@ -41,8 +41,7 @@ _TOKENS = {
     "gitlab": "gl" + "pat-" + _B62[:20],
     "slack": "xo" + "xb-" + "1234-" + _B62[:24],
 }
-#: A five-segment JWE. The pattern takes two dots and no more, so it hides the first three
-#: segments of this one and its ciphertext and tag print; ``secretscrub._BARE_TOKEN`` says why.
+#: A five-segment JWE, hidden whole; ``secretscrub._BARE_TOKEN`` says which JWE shapes print.
 _JWE = _JWT + ".ct" + _B62[:12] + ".tag" + _B62[:8]
 #: Where a bare token arrives in log text: alone, in prose, after a colon, quoted, in a URL path.
 _CONTEXTS = (
@@ -98,23 +97,21 @@ def test_a_bare_self_identifying_token_is_hidden_on_every_surface(context: str, 
     assert not printed, (line, printed)
 
 
-def test_a_jwe_is_hidden_in_its_first_three_segments() -> None:
-    """THE JWE LIMIT: the pattern takes a JWS, two dots and no more, so of a five-segment JWE it
-    hides at least the header, the encrypted key and the IV. The ciphertext and tag segments may
-    print; ``secretscrub._BARE_TOKEN`` says which JWE shapes print whole. A change that hides
-    more still passes."""
+def test_a_jwe_is_hidden_whole() -> None:
+    """Failed on round four of this change, which capped a JWT at two dots, so the ciphertext and
+    tag segments of a five-segment JWE printed. A "." is a stop position now, not an end."""
     line = f"upstream rejected {_JWE} at login"
-    first_three = _JWE.split(".")[:3]
     for surface, apply in _SURFACES:
         out = apply(line)
-        printed = [part[3:] for part in first_three if part[3:] in out]
+        printed = [part[3:] for part in _JWE.split(".") if part[3:] in out]
         assert not printed, (surface, out)
 
 
 #: A JWS with a label glued on by ".", after a label whose value runs into the token: the shape
 #: code review (round three) found. With any number of segments the token took ``.secret``, and
 #: handlers 2 and 3 printed ``Ck2``, which ``origin/main`` printed on neither (measured
-#: 2026-12-01; the scrub, the bundle and handler 1 print it on ``origin/main`` too).
+#: 2026-12-01; the scrub, the bundle and handler 1 print it on ``origin/main`` too). The token now
+#: stops before the label and takes the "." with it.
 _GLUED_LABEL = "MEFOR_DB:\\\"''" + _JWT + ".secret:{}Ck2"
 
 
@@ -125,12 +122,72 @@ def test_a_label_glued_on_by_a_dot_stays_a_label_on_later_handlers() -> None:
     assert not printed, (readings, printed)
     assert "Ck2" not in (_shipped_reading(_GLUED_LABEL) or "")
     # The label survives the token pass on the first handler, so a later one reads it.
-    assert ".secret=" in readings[0], readings[0]
+    assert CREDENTIAL_PLACEHOLDER + "secret=" in readings[0], readings[0]
+
+
+_RUN_ON = "MEFOR_D:\\\"''"
+#: A label glued on by "_" or "-" after a token a run-on value reaches: the shapes code review
+#: (round four) found. The token took the label, and handlers 2 and 3 printed ``Ck2``, which
+#: ``origin/main`` printed on neither (measured 2026-12-01 at ``d1e54b8bdcf``).
+_GLUED_LABELS = (
+    'token="basic vq2 vq3"&' + _RUN_ON + _TOKENS["gitlab"] + "P1_secret': {}Ck2;session\" = {}vq6",
+    "failed auth: digest vq2, nc=vq3+" + _RUN_ON + _TOKENS["gitlab"] + "P1_secret'={}Ck2",
+    "upstream rejected " + _RUN_ON + _JWT + '-MEFOR_X:\\"Ck2\\" vq5 access_token: \\"vq6\\" vq7',
+)
+
+
+@pytest.mark.parametrize("line", _GLUED_LABELS, ids=("gitlab-underscore", "gitlab-eq", "jwt-mefor"))
+def test_a_label_glued_on_by_a_separator_stays_a_label_on_later_handlers(line: str) -> None:
+    readings = sink_readings(line)
+    printed = [n for n, out in enumerate(readings[1:], start=2) if "Ck2" in out]
+    assert not printed, (readings, printed)
+
+
+@pytest.mark.parametrize(
+    ("glued", "kept"),
+    (
+        (_TOKENS["github-classic"] + "Secret=v", "Secret=v"),
+        (_TOKENS["vault-service"] + '_secret\\":\\"v\\"', 'secret\\":\\"v\\"'),
+        (_JWT + ".secret: v", "secret: v"),
+        (_TOKENS["slack"] + "-MEFOR_X=v", "MEFOR_X=v"),
+    ),
+    ids=("camel", "escaped-quote", "dotted", "mefor"),
+)
+def test_a_token_stops_before_a_glued_label(glued: str, kept: str) -> None:
+    """Failed on round four for the camelCase, escaped-quote and MEFOR_ shapes, which the token
+    took whole. The separator goes with the token, so the label starts at a word boundary."""
+    out = scrub_mod._BARE_TOKEN.sub(scrub_mod._bare_token_repl("<p>"), glued)
+    assert out == "<p>" + kept, out
+
+
+def test_a_token_a_glued_label_cuts_below_its_minimum_is_not_read() -> None:
+    """A GitHub token of 30 characters with ``Secret`` glued on: round four read the 36 as one
+    token. Cut at the label, it is too short to be one, so it prints as it did before the pass."""
+    line = "gh" + "p_" + _B62[:30] + "Secret=v"
+    assert scrub_mod._BARE_TOKEN.search(line) is None
+
+
+def test_an_underscore_label_the_label_patterns_never_read_stays_unread() -> None:
+    """In ``eyJ<h>.<p>._access_token=`` no label pattern reads ``access_token``: its "_" follows a
+    ".", so no prefix segment reaches it. The placeholder keeps the "_", so ``token=`` is not read
+    either (code review, round five of this change)."""
+    head = _JWT.rsplit(".", 1)[0] + "."
+    out = scrub_mod._BARE_TOKEN.sub(scrub_mod._bare_token_repl("<p>"), head + "_access_token=v")
+    assert out == "<p>_token=v", out
+    glued = _TOKENS["gitlab"] + "_token=v"
+    assert scrub_mod._BARE_TOKEN.sub(scrub_mod._bare_token_repl("<p>"), glued) == "<p>token=v"
+
+
+def test_the_stop_words_are_the_label_families() -> None:
+    """``_BARE_STOP_WORDS`` is written out for the ReDoS scan; this holds it to the lists."""
+    words = scrub_mod._BARE_STOP_WORDS.removeprefix("(?i:").removesuffix(")").split("|")
+    expected = scrub_mod._CREDENTIAL_WORDS + scrub_mod._TOKEN_WORDS + scrub_mod._KEY_LABEL_WORDS
+    assert sorted(words) == sorted(re.escape(word) for word in expected)
 
 
 def test_a_jws_is_still_hidden_whole() -> None:
-    """THE CONTROL for the cap: a three-segment JWS is hidden whole, the label glued after it
-    left in place, on every surface."""
+    """A three-segment JWS is hidden whole, the label glued after it left in place, on every
+    surface."""
     for surface, apply in _SURFACES:
         out = apply(_GLUED_LABEL)
         printed = [part for part in _JWT.split(".") if part[3:] in out]

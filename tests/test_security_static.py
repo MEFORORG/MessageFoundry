@@ -838,11 +838,13 @@ _UNSCANNABLE_RE_PATTERNS = {
     # fixed-width lookbehinds with no repetition, and each tail group is optional and possessive after the whole
     # old match. BACKLOG #5550's ``_PRIVATE_KEY_BLOCK`` splices ``_KEY_LINE``, which holds those label
     # stops; why it is linear is on the pattern. The four ``source`` entries are ``_pre_camel``'s,
-    # ``_without_tails``', ``_without_new_dsn_readings``' and ``_pre_token_key``'s compiles of a
+    # ``_without_tails``', ``_without_new_dsn_readings``' and ``_swapped_back``'s compiles of a
     # shipped pattern rewritten at runtime; the third only puts a ``(?!)`` at the head of two groups,
-    # and the fourth only swaps ``_LATE_FRAGMENTS`` back to the forms before them: ``['\"]\s*[:=]``
-    # to ``['\"]\s*:``, and BACKLOG #6297's escape forms to the plain ones, so neither adds
-    # repetition. ``_BEARER``, ``_CREDENTIAL_KV`` and ``_KEY_MATERIAL`` splice BACKLOG #6297's
+    # and the fourth, for ``_pre_token_key`` and ``_pre_escape``, only swaps ``_LATE_FRAGMENTS`` or
+    # ``_ESCAPE_ONLY_FRAGMENTS`` back to the forms before them: ``['\"]\s*[:=]`` to
+    # ``['\"]\s*:``, and BACKLOG #6297's escape forms to the plain ones, so neither adds
+    # repetition. ``_BARE_TOKEN`` (BACKLOG #6131) is spelled from string constants, so it resolves
+    # and is scanned. ``_BEARER``, ``_CREDENTIAL_KV`` and ``_KEY_MATERIAL`` splice BACKLOG #6297's
     # ``_ESCAPED_QUOTED_VALUE``, why it is linear is on the pattern, and the last two
     # ``_LABEL_QUOTE``, an optional backslash and quote with no repetition.
     # ``_QUOTED_TOKEN_KEY_PROBE`` (BACKLOG #3038 step 5) is a token-word alternation, a quote, a

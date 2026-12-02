@@ -176,6 +176,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -1393,8 +1394,8 @@ _PRIVATE_KEY_BLOCK = re.compile(
 #: certificate holds too.
 _KEY_BLOCK_HINT = ("private key-----",)
 
-# BACKLOG #6131. A SELF-IDENTIFYING TOKEN WITH NO LABEL IN FRONT OF IT: a three-segment JWT, and
-# the first three segments of a longer one (below says which print), a HashiCorp Vault service,
+# BACKLOG #6131. A SELF-IDENTIFYING TOKEN WITH NO LABEL IN FRONT OF IT: a JWT of three or more
+# segments (below says which JWE shapes print), a HashiCorp Vault service,
 # batch or recovery token, a GitHub personal, OAuth, user, server or refresh token or fine-grained
 # personal token, a GitLab personal token and a Slack token.
 # Every other pattern here finds a credential by its label, and the admission gate held no word such
@@ -1405,45 +1406,146 @@ _KEY_BLOCK_HINT = ("private key-----",)
 # ``tests/test_secretscrub_bare_token.py`` hold that. The whole token is replaced, so its kind is
 # lost. It runs once, over the reading every comparison chose; :func:`_hide_bare_tokens` says why.
 #
-# A JWT is ``eyJ`` (base64url of ``{"``), at least eight more header characters, a payload and ONE
-# more dot-separated segment, the signature, which may be empty, as an unsigned JWT's is: a JWS,
-# two dots and no more. Any number of further segments took a dotted label glued on by ".", so in
-# ``eyJ<h>.<p>.<sig>.secret: {v}w`` the label went with the token and a later handler had no label
-# to hide ``w`` by, which the code before printed nowhere past the first handler (code review,
-# round three of this change). THE COST OF THE CAP IS A JWE: a five-segment one with an
-# encrypted key is read as its first three segments, so its ciphertext and tag segments print.
-# A JWE with an EMPTY encrypted-key segment (``alg`` ``dir``, ``eyJ<h>..<iv>.<ct>.<tag>``), and a
-# detached JWS (``eyJ<h>..<sig>``), are not read here at all, since the payload must not be
-# empty, and print whole. One under a label is read by that label's pattern. Nor can the cap tell
-# a dotted label from a signature: in ``eyJ<h>.<p>.secret`` the label is taken as one. Legacy
-# Vault tokens (``s.`` and 24 characters) are left out: ``s.`` is ordinary text, so it would
-# discriminate nothing.
+# A JWT is ``eyJ`` (base64url of ``{"``), at least eight more header characters, a payload and at
+# least one more dot-separated segment, which may be empty, as an unsigned JWT's signature is. So a
+# JWS and a five-segment JWE are both taken whole. A JWE with an EMPTY encrypted-key segment
+# (``alg`` ``dir``, ``eyJ<h>..<iv>.<ct>.<tag>``), and a detached JWS (``eyJ<h>..<sig>``), are not
+# read here at all, since the payload must not be empty, and print whole. One under a label is read
+# by that label's pattern. Legacy Vault tokens (``s.`` and 24 characters) are left out: ``s.`` is
+# ordinary text, so it would discriminate nothing.
+#
+# A TOKEN STOPS BEFORE A LABEL GLUED ONTO IT. A token's characters take "_", "-" and, in a JWT, ".",
+# so ``hvs.<token>_secret\":\"v\"``, ``ghp_<token>Secret=v`` and ``eyJ<h>.<p>.<sig>.secret: v``
+# carried the label into the token; the token was replaced whole, and a later handler then had no
+# label to hide ``v`` by, which the code before printed nowhere past the first handler (code review,
+# rounds three and four of this change). So the run after the prefix is a tempered repetition: at a
+# separator, and at a capital letter, where a camelCase label starts, it stops if a label word
+# (:data:`_BARE_STOP_WORDS`) or a ``MEFOR_`` name follows, then an optional backslash and quote and
+# a ":" or "=" (:data:`_BARE_STOP_AHEAD`). The label stays in the text, and the separator it stopped
+# at goes with the token (:data:`_BARE_GLUE`), so the label starts at a word boundary. NOT AT
+# EVERY CHARACTER: a label glued to a lower-case letter or a digit with no separator, as in
+# ``hvs.<token>password=v``, is still taken into the token. A token cut below its minimum length by
+# such a stop is not read at all, and prints as it did before this pass.
+#
+# THE MINIMUM LENGTH IS A FIXED-WIDTH LOOKBEHIND after the run, over the token's own class, so it
+# counts what the run took and nothing the stop left out. Where the class holds the whole prefix,
+# as ``github_pat_``, ``glpat-``, ``xoxb-`` and ``eyJ`` are, the width adds the prefix's length; the
+# start anchor below keeps a class character from standing in front of the prefix.
 #
 # THE START ANCHOR IS WHAT KEEPS THE SCAN LINEAR. A token's characters include "-" and "_", which
 # leave ``\b`` firing or not inside one, so a start allowed anywhere would let a long hyphenated
 # run of ``eyJ`` heads with no "." offer one start per head, each walking to the end of the run:
 # quadratic, on text an attacker can influence. :data:`_BARE_RUN_ANCHOR` forbids a start right
-# after a letter, a digit, "-" or "_", so a start opens only at the head of such a run, and every
-# repetition after the literal prefix is possessive over a class that excludes the next delimiter.
-# A start may follow a ".", which no token class but the JWT's segments holds, and a JWT start there
-# walks at most its own header and payload before it fails. ``tests/test_secretscrub_bare_token.py``
-# times it against the pattern without the anchor. THE COST OF THE ANCHOR IS COVERAGE: a token
-# glued on by "-" or "_", as in ``x-eyJ...`` or ``jwt_eyJ...``, is not read here; one under a label
-# is read by that label's pattern.
+# after a letter, a digit, "-" or "_", so a start opens only at the head of such a run. Every
+# repetition after the literal prefix is possessive, and each step of it reads one character, or a
+# possessive run of lower-case letters and digits, so no character is read twice by the run. The
+# stop lookahead runs only at a separator or a capital, reads a bounded word or a ``MEFOR_`` name of
+# at most 64 characters, then whitespace the token class does not hold, so it adds a bounded cost
+# per character. A start may follow a ".", which no token class but the JWT's last segments holds:
+# a JWT start there walks at most its own header and payload before it fails, and one that reaches
+# its second dot succeeds and takes the rest. ``tests/test_secretscrub_bare_token.py`` times it
+# against the pattern without the anchor. THE COST OF THE ANCHOR IS COVERAGE: a token glued on by
+# "-" or "_", as in ``x-eyJ...`` or ``jwt_eyJ...``, is not read here; one under a label is read by
+# that label's pattern.
 _BARE_RUN_ANCHOR = r"(?<![A-Za-z0-9_\-])"
+#: Every label word of :data:`_CREDENTIAL_WORDS`, :data:`_TOKEN_WORDS` and :data:`_KEY_LABEL_WORDS`,
+#: longest first, written out so the ReDoS scan in ``tests/test_security_static.py`` still reads
+#: :data:`_BARE_TOKEN`. ``tests/test_secretscrub_bare_token.py`` holds it to those three lists.
+_BARE_STOP_WORDS = (
+    r"(?i:encryption_keys_retired|intake_api_key_next|sharedaccesskey|subscriptionkey"
+    r"|encryption_key|authorization|encryptionkey|secondarykey|private_key|passphrase|credential"
+    r"|accountkey|privatekey|accesskey|secretkey|masterkey|password|session|api_key|api\-key"
+    r"|authkey|passwd|secret|bearer|apikey|token|pass|pwd)"
+)
+#: A label word or a ``MEFOR_`` name, then an optional backslash and quote, then ":" or "=".
+_BARE_GLUED_LABEL = r"(?:" + _BARE_STOP_WORDS + r"|MEFOR_[A-Z0-9_]{0,64}+)\s*+\\?['\"]?\s*+[:=]"
+_BARE_STOP_AHEAD = r"(?!" + _BARE_GLUED_LABEL + r")"
+#: The separator a run stopped at, taken with the token so the label after the placeholder starts at
+#: a word boundary: ``<placeholder>_secret`` holds no ``\b`` before ``secret``, so a later handler
+#: could not read the label there. :func:`_bare_token_repl` writes a "_" back where the label
+#: patterns could not read that label in the token either.
+_BARE_GLUE = r"(?P<glue>[_.\-](?=" + _BARE_GLUED_LABEL + r"))?+"
+#: One step of a token run whose class is letters, digits and the separators named.
+_BARE_STEP = r"(?:[a-z0-9]++|" + _BARE_STOP_AHEAD + r"[A-Z]"
+_BARE_STEP_SEP = r"|[_\-]" + _BARE_STOP_AHEAD + r")"
+_BARE_STEP_DOT = r"|[_.\-]" + _BARE_STOP_AHEAD + r")"
+_BARE_STEP_US = r"|_" + _BARE_STOP_AHEAD + r")"
+_BARE_STEP_HY = r"|-" + _BARE_STOP_AHEAD + r")"
 _BARE_TOKEN = re.compile(
-    _BARE_RUN_ANCHOR + r"(?:eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]++\.[A-Za-z0-9_\-]*+"
-    r"|hv[sbr]\.[A-Za-z0-9_\-]{24,}+"
-    r"|gh[pousr]_[A-Za-z0-9]{36,}+"
-    r"|github_pat_[A-Za-z0-9_]{50,}+"
-    r"|glpat-[A-Za-z0-9_\-]{20,}+"
-    r"|xox[abposr]-[A-Za-z0-9\-]{10,}+)"
+    _BARE_RUN_ANCHOR
+    + r"(?:eyJ"
+    + _BARE_STEP
+    + _BARE_STEP_SEP
+    + r"*+(?<=[A-Za-z0-9_\-]{11})\."
+    + _BARE_STEP
+    + _BARE_STEP_SEP
+    + r"++\.(?:"
+    + _BARE_STOP_AHEAD
+    + _BARE_STEP
+    + _BARE_STEP_DOT
+    + r"*+)?+"
+    + r"|hv[sbr]\."
+    + _BARE_STEP
+    + _BARE_STEP_SEP
+    + r"*+(?<=[A-Za-z0-9_\-]{24})"
+    + r"|gh[pousr]_"
+    + _BARE_STEP
+    + r")*+(?<=[A-Za-z0-9]{36})"
+    + r"|github_pat_"
+    + _BARE_STEP
+    + _BARE_STEP_US
+    + r"*+(?<=[A-Za-z0-9_]{61})"
+    + r"|glpat-"
+    + _BARE_STEP
+    + _BARE_STEP_SEP
+    + r"*+(?<=[A-Za-z0-9_\-]{26})"
+    + r"|xox[abposr]-"
+    + _BARE_STEP
+    + _BARE_STEP_HY
+    + r"*+(?<=[A-Za-z0-9\-]{15}))"
+    + _BARE_GLUE
 )
 #: What a line must hold for :data:`_BARE_TOKEN` to match, folded for the admission gate.
 _BARE_TOKEN_HINT = (
     *("eyj", "hvs.", "hvb.", "hvr.", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
     *("github_pat_", "glpat-", "xox"),
 )
+#: A bare token's separators, kept by the split, for :func:`_bare_label_read`.
+_BARE_SEPARATORS = re.compile(r"([._\-])")
+
+
+def _bare_label_read(m: re.Match[str]) -> bool:
+    """Whether the label patterns read the label a :data:`_BARE_TOKEN` match stopped before, glued
+    on by "_", in the text the match was taken from: a label starts at ``\\b`` and takes at most six
+    prefix segments (:data:`_LABEL_PREFIX`), so it is read when one of the last six segments of the
+    token is non-empty and starts after a "." or a "-", or at a token start no word character
+    precedes. In ``eyJ<h>.<p>._access_token=`` none does, so the line printed what followed as a
+    run-on value, and a placeholder that left ``token=`` readable printed it on a settled reading
+    the code before hid (code review, round five of this change)."""
+    parts = _BARE_SEPARATORS.split(m.group(0)[:-1])
+    for at in range(len(parts) - 1, max(len(parts) - 12, -1), -2):
+        if not parts[at].isascii() or not parts[at].isalnum():
+            return False
+        if at == 0:
+            before = m.string[m.start() - 1 : m.start()]
+            return not (before.isalnum() or before == "_")
+        if parts[at - 1] != "_":
+            return True
+    return False
+
+
+def _bare_token_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
+    """The replacement for a :data:`_BARE_TOKEN` match: ``placeholder``, and the "_" the match took
+    before a glued label written back where :func:`_bare_label_read` says that label was not read,
+    so the placeholder leaves it unread too."""
+
+    def repl(m: re.Match[str]) -> str:
+        if m.group("glue") == "_" and not _bare_label_read(m):
+            return placeholder + "_"
+        return placeholder
+
+    return repl
+
 
 # A bearer/authorization token or an opaque session token in a header-ish or "token=" shape.
 #
@@ -3227,6 +3329,33 @@ def without_bare_tokens() -> Iterator[None]:
         _BARE_TOKENS_ON.reset(token)
 
 
+#: False inside :func:`without_escape_readings`, which :func:`_run` and :func:`_reads_token_key`
+#: read.
+_ESCAPE_READINGS_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "messagefoundry_escape_readings_on", default=True
+)
+
+
+@contextlib.contextmanager
+def without_escape_readings() -> Iterator[None]:
+    """Within it, every scrub here reads a backslash escape as the code before BACKLOG #6297 did:
+    each pattern takes :func:`_pre_escape`'s form, and an escape alone no longer sends a line to
+    :func:`_token_key_union`. For the support bundle, whose own first layer and member mask read
+    the label the escape reading wrote and printed a run-on value the bundle hid before (code
+    review, round four of this change); ``support/redact.py`` says what that leaves."""
+    token = _ESCAPE_READINGS_ON.set(False)
+    try:
+        yield
+    finally:
+        _ESCAPE_READINGS_ON.reset(token)
+
+
+def _sub_pre_escape(
+    inner: _Sub, pattern: re.Pattern[str], repl: _Repl, text: str, tail: str | int | None
+) -> str:
+    return inner(_pre_escape(pattern), repl, text, tail)
+
+
 #: False while :func:`token_key_decided_once` reads its readings again without
 #: :func:`_token_key_union`, which :func:`_one_reading` reads.
 _TOKEN_KEY_UNION_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -3323,7 +3452,9 @@ def _run(
     :func:`scrub_credentials_without_tails`, which says why. Inside
     :func:`dsn_readings_as_before_batch_20010` every run reads as with it False."""
     new_dsn_readings = new_dsn_readings and _BATCH_20010_DSN_READINGS.get()
-    apply = _plain_sub if sub is None else sub
+    apply: _Sub = _plain_sub if sub is None else sub
+    if not _ESCAPE_READINGS_ON.get():
+        apply = functools.partial(_sub_pre_escape, apply)
     # FIRST, so no label pass reads a key body (BACKLOG #5550; see the pattern).
     if _admits(folded, _KEY_BLOCK_HINT):
         text = apply(_PRIVATE_KEY_BLOCK, _keep_key_marker, text, _BRACED)
@@ -3370,9 +3501,10 @@ def _hide_bare_tokens(
 ) -> str:
     """``out``, the reading the comparisons chose, with each bare self-identifying token replaced
     by ``placeholder`` (BACKLOG #6131), unless the reading before, settled over that, prints a word
-    it hides when settled over ``out`` (:func:`_settled_before`); then ``out``. A token's characters
-    take a label glued on by "_" or "-", as in ``hvs.<token>_pass = {v}w``, and a later handler then
-    had no label to hide ``w`` by (code review of this change).
+    it hides when settled over ``out`` (:func:`_settled_before`); then ``out``. A token takes a
+    label glued on with no separator, as in ``hvs.<token>pass = {v}w``, and a later handler then
+    had no label to hide ``w`` by (code review of this change); :data:`_BARE_TOKEN` says which
+    glued labels a token stops before. The replacement is :func:`_bare_token_repl`'s.
 
     NOT A PASS OF :func:`_run`, ON PURPOSE. Each reading :func:`_run` makes is compared with
     another, by the masked tails' control (:func:`_mask_only`) and by the unions' probes, and the
@@ -3383,7 +3515,7 @@ def _hide_bare_tokens(
     reads them inside :func:`without_bare_tokens` and runs it over the one it keeps."""
     if not _admits(folded, _BARE_TOKEN_HINT):
         return out
-    hidden = _BARE_TOKEN.sub(lambda m: placeholder, out)
+    hidden = _BARE_TOKEN.sub(_bare_token_repl(placeholder), out)
     if hidden == out:
         return out
     # Compared settled against settled, the reading with the tokens hidden against the one without:
@@ -3482,11 +3614,21 @@ _ESCAPE_FRAGMENTS = (
     (_DQ_FAST, _DQ_FAST_BEFORE),
     (_LABEL_QUOTE, _LABEL_QUOTE_BEFORE),
 )
+#: :data:`_QUOTED_KEY_SEPARATOR` without its escaped quote, which BACKLOG #6297 added there.
+_QUOTED_KEY_SEPARATOR_UNESCAPED = r"(?:['\"]\s*[:=]|\s*[:=])"
+#: What :func:`_pre_escape` swaps back: the escape readings, and the escaped quote a token key
+#: before "=" takes.
+_ESCAPE_ONLY_FRAGMENTS = (
+    *_ESCAPE_FRAGMENTS,
+    (_QUOTED_KEY_SEPARATOR, _QUOTED_KEY_SEPARATOR_UNESCAPED),
+)
 #: Every reading :func:`_token_key_union` puts under the union: BACKLOG #3038 step 5's token key
-#: before "=" and BACKLOG #6297's escapes, each with what the patterns held before.
+#: before "=" and BACKLOG #6297's escapes, each with what the patterns held before. The unescaped
+#: separator is there for a pattern :func:`_pre_escape` already read.
 _LATE_FRAGMENTS = (
     (_QUOTED_KEY_HEAD, _QUOTED_KEY_HEAD_BEFORE),
     (_QUOTED_KEY_SEPARATOR, _QUOTED_KEY_SEPARATOR_BEFORE),
+    (_QUOTED_KEY_SEPARATOR_UNESCAPED, _QUOTED_KEY_SEPARATOR_BEFORE),
     *_ESCAPE_FRAGMENTS,
 )
 
@@ -3774,6 +3916,12 @@ _QUOTED_TOKEN_KEY_PROBE = re.compile(
 _ESCAPE_PROBE = re.compile(r"\\[\s'\"{:=]")
 
 
+def could_read_an_escape(text: str) -> bool:
+    """Whether BACKLOG #6297's escape readings could change anything on ``text``, so a caller that
+    compares a reading with and without them (``support/redact.py``) must read both."""
+    return "\\" in text and _ESCAPE_PROBE.search(text) is not None
+
+
 def _reads_token_key(text: str) -> bool:
     """Whether a reading of :data:`_LATE_FRAGMENTS` could change anything on ``text``: a token
     word's quote before "=" (BACKLOG #3038 step 5), which :data:`_QUOTED_TOKEN_KEY_PROBE` reads, or
@@ -4006,24 +4154,41 @@ def _kept(
 # reason a pass that reads that output afterwards can differ. ``tests/test_secretscrub_quoted_token_key.py``
 # measures the installed chain and the support bundle against the code before this step.
 
-#: :func:`_pre_token_key`'s compiled readings, keyed as :data:`_PRE_CAMEL` is.
+#: :func:`_pre_token_key`'s and :func:`_pre_escape`'s compiled readings, keyed as :data:`_PRE_CAMEL`
+#: is.
 _PRE_TOKEN_KEY: dict[int, tuple[re.Pattern[str], re.Pattern[str]]] = {}
+_PRE_ESCAPE: dict[int, tuple[re.Pattern[str], re.Pattern[str]]] = {}
 
 
 def _pre_token_key(pattern: re.Pattern[str]) -> re.Pattern[str]:
     """``pattern`` with each of :data:`_LATE_FRAGMENTS` swapped back to the form before it; a
     pattern holding none of them, as it is, so an identity check on a pattern still holds. Derived
     from the live pattern, as :func:`_pre_camel` is. Compiled once."""
-    found = _PRE_TOKEN_KEY.get(id(pattern))
+    return _swapped_back(pattern, _LATE_FRAGMENTS, _PRE_TOKEN_KEY)
+
+
+def _pre_escape(pattern: re.Pattern[str]) -> re.Pattern[str]:
+    """``pattern`` with BACKLOG #6297's escape readings (:data:`_ESCAPE_FRAGMENTS`) swapped back,
+    as :func:`_pre_token_key` swaps all of :data:`_LATE_FRAGMENTS`, for
+    :func:`without_escape_readings`."""
+    return _swapped_back(pattern, _ESCAPE_ONLY_FRAGMENTS, _PRE_ESCAPE)
+
+
+def _swapped_back(
+    pattern: re.Pattern[str],
+    fragments: tuple[tuple[str, str], ...],
+    cache: dict[int, tuple[re.Pattern[str], re.Pattern[str]]],
+) -> re.Pattern[str]:
+    found = cache.get(id(pattern))
     if found is not None and found[0] is pattern:
         return found[1]
     source = pattern.pattern
-    for fragment, before in _LATE_FRAGMENTS:
+    for fragment, before in fragments:
         source = source.replace(fragment, before)
     compiled = pattern if source == pattern.pattern else re.compile(source, pattern.flags)
-    if len(_PRE_TOKEN_KEY) >= 64:  # only patched test patterns get here
-        _PRE_TOKEN_KEY.clear()
-    _PRE_TOKEN_KEY[id(pattern)] = (pattern, compiled)
+    if len(cache) >= 64:  # only patched test patterns get here
+        cache.clear()
+    cache[id(pattern)] = (pattern, compiled)
     return compiled
 
 

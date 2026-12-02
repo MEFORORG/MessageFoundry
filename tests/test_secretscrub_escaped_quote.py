@@ -15,7 +15,10 @@ ONE SHAPE STILL PRINTS, IN THE SUPPORT BUNDLE ONLY: the first, an escaped quote 
 double-quoted value. The bundle's own copy of the value patterns in
 :mod:`messagefoundry.support.redact` runs first and hides only ``"ab\\"``, so the shared scrub never
 sees the tail. Giving that copy the same escape unit hid it, and on 80,000 label-dense lines printed
-37 atoms the bundle hid before (measured 2026-12-01), so the copy is unchanged.
+37 atoms the bundle hid before (measured 2026-12-01), so the copy is unchanged. And on a line where
+the escape readings would make the bundle print a word its reading without them hid,
+``redact_log_line`` keeps that reading without them, so on that line a nested JSON value prints in
+the bundle, as it did before this change.
 
 Every value here is synthetic, joined from parts so no credential-shaped literal sits in this
 file."""
@@ -83,6 +86,31 @@ def test_the_text_after_an_escaped_value_survives() -> None:
     assert scrub_credentials('{"password": "ab\\\\", "user": "bob"}').endswith('"user": "bob"}')
     nested = '{"cfg": "{\\"password\\": \\"' + _VALUE + '\\", \\"user\\": \\"bob\\"}"}'
     assert '\\"user\\": \\"bob\\"' in scrub_credentials(nested)
+
+
+def _bundle_run_ons() -> tuple[str, ...]:
+    from tests.test_secretscrub_bare_token import _JWE, _TOKENS
+
+    run_on = "MEFOR_D:\\\"''"
+    return (
+        "password='bearer vq2 vq3'&" + run_on + _JWE + ';password = {vq4}Ck2_-token\\" = \\"vq6\\"',
+        'failed token="basic vq2 vq3"+api_key\\"='
+        + _TOKENS["github-classic"]
+        + '_password=vq4,Ck2;secret\'="vq6 vq7",vq8',
+        "upstream rejected auth: digest vq2, nc=vq3;password={}Ck2-password\\': b'vq6 vq7'",
+        'token="basic vq2"-' + _TOKENS["gitlab"] + ';password=vq4,Ck2-secret\\": \\"vq6\\" vq7',
+        "failed " + _JWE + ';secret\': {vq2}Ck2_-secret\\" = "vq4 vq5"',
+    )
+
+
+@pytest.mark.parametrize("at", range(5))
+def test_the_bundle_prints_no_word_its_reading_without_the_escapes_hid(at: int) -> None:
+    """Failed on round four of this change: a run-on value met a later label holding an escaped
+    quote, the bundle's own first layer and member mask read the label the escape reading wrote,
+    and ``Ck2`` printed, which ``origin/main``'s bundle hid. ``redact_log_line`` now keeps the
+    escape reading only where it prints no word the reading without it hid."""
+    line = _bundle_run_ons()[at]
+    assert "Ck2" not in redact_log_line(line), (line, redact_log_line(line))
 
 
 # --- The differential: no surface prints a value the reading before this change hid ------------
