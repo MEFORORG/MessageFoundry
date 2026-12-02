@@ -3633,3 +3633,105 @@ def test_a_cleanup_report_whose_stdout_fails_still_names_the_leftover_on_stderr(
     assert any("did not reach stdout" in m for m in warnings.messages), warnings.messages
     (leftover,) = dest.parent.glob("mefor-restore-*")
     shutil.rmtree(leftover)
+
+
+def test_a_failed_copy_placement_never_labels_its_staged_copy_a_second_name(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251 item 24. A copy placement makes the staged store no name for the placed one.
+    # Where the placement then failed and the same-file test raised, the restore kept the staged
+    # copy spared as such a name and, once the rollback could not remove the placed store,
+    # relabelled it `rollback-failed`, a second name for that store, and left it unemptied.
+    from messagefoundry.store import store as store_mod
+
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    real_samefile = os.path.samefile
+
+    def samefile(a: object, b: object) -> bool:
+        if Path(str(a)).name == "extracted_store.db":
+            raise PermissionError(13, "synthetic: cannot stat")
+        return real_samefile(a, b)  # type: ignore[arg-type]
+
+    def fails(path: Path, *, dir_grants: object) -> None:
+        raise RuntimeError("synthetic failure after the copy")
+
+    errors = _ErrorRecords()
+    with pytest.MonkeyPatch.context() as mp, errors.on(dr_backup.log):
+        mp.setattr(os, "link", _no_hard_links)
+        mp.setattr(os.path, "samefile", samefile)
+        mp.setattr(store_mod, "_secure_store_file", fails)
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", ())
+        _hold(mp, lambda p: p == dest or _is_staged_store(p))
+        assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) != 0
+    capsys.readouterr()
+    assert not any("a second name for it" in m for m in errors.messages), errors.messages
+    for marker in dest.parent.glob("mefor-restore-*/*.mefor-spared"):
+        assert marker.read_text() != "rollback-failed", marker
+    for leftover in dest.parent.glob("mefor-restore-*"):
+        shutil.rmtree(leftover)
+
+
+def test_a_store_the_outer_rollback_leaves_at_the_destination_is_reported(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251 item 25. Where the failure handler raised before its own rollback, the outer
+    # `finally` ran it and dropped its answer, so a placed store it could not remove went
+    # unreported. It is now logged at ERROR and noted on the failure.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    real_spare_of = dr_backup._spare_of
+    calls: list[int] = []
+
+    def spare_of_fails_once(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("synthetic failure in the rollback handler")
+        return real_spare_of(*args, **kwargs)  # type: ignore[arg-type]
+
+    errors = _ErrorRecords()
+    with pytest.MonkeyPatch.context() as mp, errors.on(dr_backup.log):
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", ())
+        mp.setattr(dr_backup, "_MAX_CONFIG_MEMBERS", 1)
+        mp.setattr(dr_backup, "_spare_of", spare_of_fails_once)
+        _hold(mp, lambda p: p == dest)
+        assert main(_restore_argv(archive, toml, dest, tmp_path / "bundle")) == 1
+    capsys.readouterr()
+    assert dest.exists()
+    assert any("rollback left a store behind" in m and str(dest) in m for m in errors.messages), (
+        errors.messages
+    )
+
+
+def test_the_rollback_retries_the_placed_store_before_the_staging_teardown(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251 item 26. One refused unlink of --to, as a scanner's brief hold, used to leave
+    # the placed store in place through the staging teardown, which then had to spare the staged
+    # copy as a second name for it. The unlink is now retried before the teardown runs.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    refusals: list[Path] = []
+    at_release: list[bool] = []
+    real_release = dr_backup._Staging.release
+
+    def held_once(path: Path) -> bool:
+        if path == dest and not refusals:
+            refusals.append(path)
+            return True
+        return False
+
+    def release(self: object, *args: object, **kwargs: object) -> object:
+        at_release.append(dest.exists())
+        return real_release(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", (0.0,))
+        mp.setattr(dr_backup, "_MAX_CONFIG_MEMBERS", 1)
+        mp.setattr(dr_backup._Staging, "release", release)
+        _hold(mp, held_once)
+        assert main(_restore_argv(archive, toml, dest, tmp_path / "bundle")) == 1
+    capsys.readouterr()
+    assert refusals == [dest]
+    assert at_release and at_release[0] is False, at_release
+    assert not dest.exists()
