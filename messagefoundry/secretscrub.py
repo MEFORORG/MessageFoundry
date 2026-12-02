@@ -1468,15 +1468,20 @@ _BARE_STOP_AHEAD = r"(?!" + _BARE_GLUED_LABEL + r")"
 #: could not read the label there. The label may carry up to five prefix segments, as
 #: :data:`_LABEL_PREFIX` reads one, ``ghp_<token>_client_secret=``, which group ``glue_prefix``
 #: holds. :func:`_bare_token_repl` writes a "_" back where the label patterns could not read that
-#: label in the token either. Read at one place per match, so the bounded prefix adds a bounded cost.
+#: label in the token either. Read at one place per match; each prefix segment is an unbounded
+#: possessive run, which a later match does not read again, so the scan stays linear.
 _BARE_GLUE = (
     r"(?:(?P<glue>[_.\-])(?=(?P<glue_prefix>(?:[A-Za-z0-9]++[._\-]){0,5})"
     + _BARE_GLUED_LABEL
     + r"))?+"
 )
 #: The steps of a token run: a possessive run of lower-case letters and digits, a capital where no
-#: label starts, or a separator after which none does. One group per class of separators.
-_BARE_STEP_HEAD = r"[a-z0-9]++|" + _BARE_STOP_AHEAD + r"[A-Z]"
+#: label starts, or a separator after which none does. One group per class of separators. A capital
+#: stops a run only after a lower-case letter or a digit, where a camelCase label starts, and only
+#: before a label word: a ``MEFOR_`` name or a word after another capital is no label the label
+#: patterns read there, and the placeholder would have made it one (code review, round five).
+_BARE_CAMEL_STOP = r"(?!" + _BARE_STOP_WORDS + r"\s*+\\?['\"]?\s*+[:=])"
+_BARE_STEP_HEAD = r"[a-z0-9]++|(?:(?<![a-z0-9])|" + _BARE_CAMEL_STOP + r")[A-Z]"
 _BARE_STEP = r"(?:" + _BARE_STEP_HEAD + r")"
 _BARE_STEP_SEP = r"(?:" + _BARE_STEP_HEAD + r"|[_\-]" + _BARE_STOP_AHEAD + r")"
 #: In a JWT's last segments a "." too, but only one a token character follows, so a full stop, an
@@ -3546,7 +3551,11 @@ def _hide_bare_tokens(
         _settled_before(out, placeholder, read, sub, new_dsn_readings=new_dsn_readings),
         placeholder,
     )
-    return out if with_pass - without else hidden
+    # A token cut at a capital leaves the label word it stopped before standing alone, where the
+    # reading without the pass printed it as the end of one longer word, ``<token>Secret``: that
+    # is no word the pass newly printed (code review, round five of this change).
+    newly = [w for w in with_pass - without if not any(o != w and o.endswith(w) for o in without)]
+    return out if newly else hidden
 
 
 # --- THE CAMELCASE READING, APPLIED AS A UNION (BACKLOG #5545) ------------------------------------

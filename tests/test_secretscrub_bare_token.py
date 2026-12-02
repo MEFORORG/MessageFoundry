@@ -384,3 +384,15 @@ def test_the_bare_differential_sees_the_pass_without_its_settle_check(
         if _prints(atom, after) and not _prints(atom, old)
     ]
     assert newly, "with the settle check out the differential found nothing, so it cannot see one"
+
+
+@pytest.mark.parametrize(
+    "glued",
+    (_TOKENS["github-classic"] + "Secret=v", _TOKENS["gitlab"] + "Token=abc"),
+    ids=("github", "gitlab"),
+)
+def test_a_token_cut_at_a_capital_is_still_hidden(glued: str) -> None:
+    """Failed on round five's second commit: the settle check counted the label word the capital
+    stop left standing alone as newly printed, fell back, and the whole token printed."""
+    out = scrub_credentials("x " + glued)
+    assert glued[6:20] not in out, out

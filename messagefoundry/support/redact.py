@@ -846,13 +846,41 @@ def _value_words(text: str) -> Counter[str]:
     masked the word inside a run-on value, so a label word alone is no value the escape reading
     printed; counted, it sent 249 of 3,000 escape-dense lines to the reading without the escapes,
     and on 248 of them that printed a value the escape reading hid (code review, round five)."""
+    prefixes = _label_prefix_words(text)
     return Counter(
         {
             word: count
             for word, count in _words(text, REDACTION_PLACEHOLDER).items()
-            if word.lower() not in _LABEL_PIECES and set(word) - set("xX0")
+            if word.lower() not in _LABEL_PIECES
+            and word.lower() not in prefixes
+            and set(word) - set("xX0")
         }
     )
+
+
+#: A run of ASCII letters and digits, for :func:`_label_prefix_words`.
+_WORD_RUN = re.compile(r"[A-Za-z0-9]++")
+
+
+def _label_prefix_words(text: str) -> set[str]:
+    """The words of ``text`` that open a prefixed label: up to six words, each joined to the next
+    by one "." or "_", before a label word, as ``client`` in ``client_secret``. Not by "-", which
+    glues a run-on value to a later label, as in ``v-secret``. Counted as
+    printed, the prefix of a label the escape reading wrote sent the bundle to the reading without
+    the escapes, which printed a value (code review, round five of this change)."""
+    runs = list(_WORD_RUN.finditer(text))
+    found: set[str] = set()
+    for at, run in enumerate(runs):
+        if run.group().lower() not in _LABEL_PIECES:
+            continue
+        back = at
+        while back > 0 and at - back < 6:
+            before = runs[back - 1]
+            if before.end() + 1 != runs[back].start() or text[before.end()] not in "._":
+                break
+            back -= 1
+            found.add(before.group().lower())
+    return found
 
 
 def _swept_as(before: str, after: str) -> str:

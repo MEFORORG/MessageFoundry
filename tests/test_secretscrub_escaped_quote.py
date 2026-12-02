@@ -124,6 +124,13 @@ def test_a_label_word_alone_does_not_send_the_bundle_to_the_reading_without_esca
     assert "Ck2" not in redact_log_line(line), redact_log_line(line)
 
 
+def test_a_prefixed_label_word_does_not_send_the_bundle_to_the_reading_without_escapes() -> None:
+    """Failed on round five's second commit: the prefix ``client`` of a label the escape reading
+    wrote counted as a printed value word, and the bundle printed ``Ck2``."""
+    line = 'failed ;password=vq4,vq5 client_secret\\" = \\"Ck2\\"'
+    assert "Ck2" not in redact_log_line(line), redact_log_line(line)
+
+
 # --- The differential: no surface prints a value the reading before this change hid ------------
 
 _ESCAPED_LABELS = (
