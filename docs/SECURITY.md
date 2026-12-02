@@ -3397,13 +3397,14 @@ request.
 - the best-effort `approval.seal_check_unavailable` row, below. The log line carries the row's
   detail.
 
-**Under `vault_transit`, a request whose seal Vault transit cannot check writes a best-effort
-`approval.seal_check_unavailable` row (vault BACKLOG #8202 item 146).** The gate pages
-`authority-seal-transit` and writes the row with actor `system`, naming the request whose seal
+**Under `vault_transit`, a request whose seal Vault transit cannot check may get a best-effort,
+throttled `approval.seal_check_unavailable` row under the actor `system` (vault BACKLOG #8202 item
+146).** The gate pages `authority-seal-transit` and tries the row, naming the request whose seal
 went unchecked, not who was refused, from where, or for which act. A route that meets it answers
 **503** with `Retry-After`; the gate's own read-back after a failed write, and the restart
-reconcile, meet the same check, write the row and answer nobody. The row is throttled, may fail
-to write during the Outage it records, and holds the store's writer lock while it waits;
+reconcile, meet the same check, try the row and answer nobody. The row is not tried when Vault gave
+no reply, since its audit MAC would wait on the same Vault; that row is logged and paged as lost.
+Where it is tried it may still fail to write;
 [ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md),
 *Open audit gaps*, states how, and what stays open.
 

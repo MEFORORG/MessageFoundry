@@ -51,6 +51,7 @@ module owns only the generic hold/approve/reject mechanics over the ``pending_ap
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -255,9 +256,10 @@ _INTERRUPT_REFUSED: Mapping[str, tuple[int, str]] = {
 #: files a second request.
 REJOIN_SCAN_LIMIT = 1000
 
-#: The best-effort audit action a request writes when a Vault transit Outage leaves its seal
-#: unchecked (ADR 0217, the Outage row: the refused request is audited where the audit append still
-#: works). Not ``integrity.*``: an Outage records no seal failure.
+#: The audit action of the best-effort, throttled row, under the actor ``system``, that the gate
+#: writes when a Vault transit Outage leaves a request's seal unchecked (ADR 0217, the Outage row).
+#: It names the request, not who was refused; it is not tried when Vault gave no reply, and may
+#: fail to write when it is tried. Not ``integrity.*``: an Outage records no seal failure.
 APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION = "approval.seal_check_unavailable"
 
 #: Faults :meth:`ApprovalGate._read` raises as they are, because they name a defect in the read
@@ -3250,7 +3252,8 @@ class ApprovalGate:
         reported unless ``report`` is False. Its params and requester id are what a release acts on
         and what the self-approval refusal compares, so a row changed outside the store acts on
         nothing. A Vault transit Outage raises a 503 :class:`ApprovalError` instead, reported by
-        :meth:`_approval_seal_outage` whatever ``report`` says, its audit row included."""
+        :meth:`_approval_seal_outage` whatever ``report`` says: a page, and a best-effort,
+        throttled audit row under the actor ``system``, which may not be written."""
         try:
             row = ApprovalRow.from_mapping(found)
         except RowSealError:
@@ -3265,10 +3268,11 @@ class ApprovalGate:
                 await self._approval_seal_unverifiable(row.id, exc)
             return None
         except TransitSealUnavailableError as exc:
-            # ADR 0217, the Outage row: record no seal failure, page, audit the request where the
-            # append still works, and answer 503. A read-back after a write or a release meets
-            # this too, so the text says only what was not checked, never what was not done.
-            await self._approval_seal_outage(row.id)
+            # ADR 0217, the Outage row: record no seal failure, page, write a best-effort,
+            # throttled system row where Vault replied, and answer 503. A read-back after a write
+            # or a release meets this too, so the text says only what was not checked, never what
+            # was not done.
+            await self._approval_seal_outage(row.id, unreachable=exc.unreachable)
             raise ApprovalError(
                 503,
                 "an approval request's integrity seal could not be checked through Vault "
@@ -3319,16 +3323,22 @@ class ApprovalGate:
             context="a request's integrity seal could not be verified",
         )
 
-    async def _approval_seal_outage(self, approval_id: str) -> None:
+    async def _approval_seal_outage(self, approval_id: str, *, unreachable: bool) -> None:
         """Report a Vault transit Outage met checking request ``approval_id``'s seal (ADR 0217,
         *The four answers*): a page under the shared ``authority-seal-transit`` subject, every
         time; a WARNING, throttled as :meth:`_read` throttles a store fault's, since the queue reads
-        on every page load; and a best-effort :data:`APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION` row,
-        which records no seal failure. The row names the request whose seal went unchecked, not
-        who was refused or for what act, and is throttled per request: an attempt spends the slot
-        whether or not it lands, so a Vault that stays down is not asked for an audit MAC on every
-        page load. A failed audit write is logged and paged under its own key, not raised: during
-        an Outage the append may fail too, and the 503 still stands.
+        on every page load; and a best-effort, throttled
+        :data:`APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION` row under the actor ``system``, which records
+        no seal failure. The row names the request whose seal went unchecked, not who was refused
+        or for what act, and is throttled per request: an attempt spends the slot whether or not it
+        lands, so a Vault that stays down is not asked for an audit MAC on every page load. A
+        failed audit write is logged and paged under its own key, not raised: during an Outage the
+        append may fail too, and the 503 still stands.
+
+        When ``unreachable`` (Vault gave no reply, :attr:`TransitSealUnavailableError.unreachable`)
+        the row is not tried, and is logged and paged as lost, so this refusal holds no store lock
+        and no Transit thread. Otherwise the write runs through :meth:`_shielded`, so a cancelled
+        caller cannot drop it with no record.
 
         The text names what was not checked and no outcome, and never says Vault did not answer:
         this check also runs on the gate's read-back after a write or a release
@@ -3346,18 +3356,44 @@ class ApprovalGate:
         if not self._seal_outage_reported.due(approval_id):
             return
         ref = scrub_log_argument(approval_id)
-        await self._record_audit_soft(
-            ref,
-            APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION,
-            actor="system",
-            detail=json.dumps({"kind": APPROVAL_KIND, "approval_id": approval_id}),
-            client=None,
-            context="a request's integrity seal could not be checked through Vault transit",
-            # Its own key, so a lost row of this best-effort kind cannot fold into, and throttle,
-            # the page for a lost approval.requested or outcome row on the same request, which a
-            # read-back after a failed write raises next (as approval:<id>:resolve is kept apart).
-            alert_key=f"approval:{ref}:seal-check",
-        )
+        detail = json.dumps({"kind": APPROVAL_KIND, "approval_id": approval_id})
+        context = "a request's integrity seal could not be checked through Vault transit"
+        # Its own key, so a lost row of this best-effort kind cannot fold into, and throttle, the
+        # page for a lost approval.requested or outcome row on the same request, which a read-back
+        # after a failed write raises next (as approval:<id>:resolve is kept apart).
+        alert_key = f"approval:{ref}:seal-check"
+        if unreachable:
+            # Under vault_transit the append's audit MAC is a Transit call made under the store's
+            # writer lock, so against a Vault that gave no reply it would hold that lock and a
+            # Transit thread until the same timeout again. The row is not tried: it is lost, and
+            # reported as the gate reports any lost row.
+            log.error(
+                "approval %s: %s, but its %s audit row was not tried, since Vault transit gave no "
+                "reply and the audit append's MAC goes through it. Lost detail: %s",
+                ref,
+                context,
+                APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION,
+                scrub_log_argument(detail),
+            )
+            self._alert_lost_audit(ref, APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION, key=alert_key)
+            return
+        # Shielded, so a cancelled caller does not cancel the write with it: the write lands, or its
+        # failure is logged and paged by _record_audit_soft, or its own cancel is logged by the
+        # shield's orphan log. OperationInterrupted means the write itself was cancelled under a
+        # caller that was not, which the shield has logged; the caller's 503 still stands.
+        with contextlib.suppress(OperationInterrupted):
+            await self._shielded(
+                self._record_audit_soft(
+                    ref,
+                    APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION,
+                    actor="system",
+                    detail=detail,
+                    client=None,
+                    context=context,
+                    alert_key=alert_key,
+                ),
+                approval_id,
+            )
 
     async def _approval_seal_failed(self, approval_id: str) -> None:
         """Report a request whose row failed its integrity seal (BACKLOG #2592): a WARNING, an

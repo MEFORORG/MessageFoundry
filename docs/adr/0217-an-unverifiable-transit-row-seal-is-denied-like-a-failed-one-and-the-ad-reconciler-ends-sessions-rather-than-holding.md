@@ -1133,22 +1133,25 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   as open and the build merges with them filed: "do it"
   (https://github.com/MEFORORG/MessageFoundry/pull/2860#issuecomment-6785384065).
   **A correction, added 2026-12-01:** gap (3) is narrowed, not closed (vault BACKLOG #8202 item
-  146). `_approval_seal_outage` now writes a best-effort `approval.seal_check_unavailable` row
-  beside its page, an `approval.*` action rather than `integrity.*`, since an Outage records no
-  seal failure. What it records is the approval row whose seal went unchecked, under the actor
-  `system`: it does not name who was refused, from where, or for which act. It is throttled per
-  request on the gate's seal-report interval (`SEAL_FAILURE_REPORT_INTERVAL_SECONDS`), in each
-  gate and so in each engine process, not across a cluster, and an attempt spends that interval
-  whether or not it lands, so at least these refusals write no row of their own: a second refusal
-  on the same request inside the interval, by any operator; one whose attempt fell in an interval
-  a failed write, or a write cancelled while it waited, already spent, though the append may work
-  again by then (a cancelled write is not logged or paged either); and one whose slot the gate's
-  own read-back after a failed write spent, which writes the row though no caller was refused. A
-  failed write is
-  logged and paged as the gate's other soft rows are, under the key
-  `approval:<id>:seal-check`. Under `vault_transit` the audit append's MAC goes through Transit
-  too, so during an Outage the write may fail, and while it waits it holds the store's writer
-  lock, as the AD map's Outage row (decision d20261110T181645742-b9eccb) already does. Its page,
+  146). `_approval_seal_outage` now tries a best-effort, throttled
+  `approval.seal_check_unavailable` row under the actor `system` beside its page, an `approval.*`
+  action rather than `integrity.*`, since an Outage records no seal failure. What it records is
+  the approval row whose seal went unchecked: it does not name who was refused, from where, or for
+  which act. It is throttled per request on the gate's seal-report interval
+  (`SEAL_FAILURE_REPORT_INTERVAL_SECONDS`), in each gate and so in each engine process, not across
+  a cluster, and an attempt spends that interval whether or not it lands, so at least these
+  refusals write no row of their own: a second refusal on the same request inside the interval,
+  by any operator; one whose attempt fell in an interval a failed or untried write already spent,
+  though the append may work again by then; one whose slot the gate's own read-back after a failed
+  write spent, which tries the row though no caller was refused; and every one where Vault gave no
+  reply. Under `vault_transit` the audit append's MAC goes through Transit too, under the store's
+  writer lock, so where the Outage's error chains an `OSError` (a connection error or a timeout,
+  `TransitSealUnavailableError.unreachable`) the row is not tried, so the refusal holds no store
+  lock and no Transit thread; it is logged at ERROR and paged as lost. Where Vault replied with a
+  failure the row is tried, through the gate's shielded write, so a cancelled caller does not
+  drop it; it may still fail, and a Vault that stops replying between the check and the append
+  can still hold the lock until Transit's timeout. A failed or untried write is logged and paged
+  as the gate's other soft rows are, under the key `approval:<id>:seal-check`. Its page,
   WARNING and 503 text no longer say the request was refused, that nothing was done, or that Vault
   did not answer, as (c) item 4 requires (item 145), since the same check runs on the gate's
   read-back after a write or a release. Gaps (1) and (2) are still open, and so is at least the

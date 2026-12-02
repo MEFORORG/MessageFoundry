@@ -1,6 +1,9 @@
-- **An approval request whose seal Vault transit cannot check now writes an audit row.** Under
-  `[store].cipher_provider = "vault_transit"`, the approval gate's 503 on a Transit Outage at a
-  request's seal check also writes a best-effort, throttled `approval.seal_check_unavailable` row;
-  before, it only paged. The row names the request, not who was refused. Its page, log line and
-  503 text no longer say the request was refused, that nothing was done, or that Vault did not
+- **An approval request whose seal Vault transit cannot check may now get a best-effort,
+  throttled audit row under the actor `system`.** Under `[store].cipher_provider =
+  "vault_transit"`, the approval gate's Outage at a request's seal check pages, logs and refuses
+  as before, and also tries an `approval.seal_check_unavailable` row where Vault replied with a
+  failure. The row names the request, not who was refused, and may not be written: it is not tried
+  when Vault gave no reply, at most one is tried per request per interval, and the write can fail.
+  A row not written is logged at ERROR and paged as a lost audit row. The page, log line and 503
+  text no longer say the request was refused, that nothing was done, or that Vault did not
   answer. (`BACKLOG #8202`)

@@ -7,6 +7,7 @@ Synthetic data only."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 from collections.abc import AsyncIterator
@@ -23,7 +24,7 @@ from messagefoundry.auth.service import (
 )
 from messagefoundry.config.settings import ApprovalsSettings
 from messagefoundry.pipeline.alerts import LoggingAlertSink
-from messagefoundry.store.crypto import generate_key, make_cipher
+from messagefoundry.store.crypto import CipherError, generate_key, make_cipher
 from messagefoundry.store.row_seal import (
     TRANSIT_OUTAGE_SUBJECT,
     UNVERIFIABLE_SUBJECT_PREFIX,
@@ -313,3 +314,125 @@ async def test_an_outage_row_that_cannot_be_written_is_paged_under_its_own_key(
     finally:
         backend.down = False
     assert sink.lost == [("approval:a-1:seal-check", _OUTAGE_ACTION)]
+
+
+class _HungBackend(FakeBackend):
+    """A Vault that accepts the call and never replies: the backend's verify ends only at its own
+    read timeout, as a ``CipherError`` chained from an ``OSError``, the form the Transit client
+    gives an unreachable Vault (``requests``' timeouts and connection errors are ``OSError``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hung = False
+
+    def verify_seal_hmac(self, key_name: str, digest: bytes, mac: str) -> bool:
+        if self.hung:
+            try:
+                raise TimeoutError("synthetic: Vault did not reply before the read timeout")
+            except TimeoutError as exc:
+                raise CipherError("synthetic: Transit row seal verify failed") from exc
+        return super().verify_seal_hmac(key_name, digest, mac)
+
+
+#: The proof bound: the 503 and a concurrent store write each finish well inside it.
+_BOUND_SECONDS = 2.0
+
+
+async def test_a_hung_vault_never_starts_the_append_and_pages_the_row_as_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The Lander's hold on vault BACKLOG #8202's rebuild, fix (1): under ``vault_transit`` the
+    audit append's MAC is itself a Transit call made under the store's writer lock, so an append
+    attempted while Vault does not reply would hold that lock and a Transit thread until Transit's
+    own timeout. Here the append stands in as a call that never returns, as it would against a
+    hung Vault. The gate must not start it: the 503 comes back inside the bound, a concurrent store
+    write completes inside it, and the row is reported lost through the existing ERROR and page."""
+    store = await MessageStore.open(
+        tmp_path / "hung.db", cipher=make_cipher(generate_key(), write_v2=True)
+    )
+    try:
+        backend = _HungBackend()
+        store._row_sealer = TransitRowSealer(backend)
+        await _executing(store, tmp_path / "hung.db", "a-1")
+        store._row_sealer = TransitRowSealer(backend)  # nothing cached
+        sink = _LostAuditSink()
+        gate = ApprovalGate(
+            _StandingStore(store),
+            ApprovalsSettings(
+                enabled=True, operations=["dead_letter_replay"], min_dwell_seconds=0.0
+            ),
+            resolve_identity=_resolve,
+            alert_sink=sink,
+        )
+        started = asyncio.Event()
+
+        async def hung_append(_action: str, **_kw: Any) -> None:
+            started.set()
+            await asyncio.Event().wait()  # never set: the append a hung Vault would never finish
+
+        monkeypatch.setattr(gate._store, "record_audit", hung_append)
+        backend.hung = True
+        with caplog.at_level(logging.ERROR, logger="messagefoundry.api.approvals"):
+            try:
+                with pytest.raises(ApprovalError) as refused:
+                    await asyncio.wait_for(gate.list_executing(), _BOUND_SECONDS)
+            finally:
+                backend.hung = False
+        assert refused.value.status == 503
+        assert not started.is_set()
+        # A store write the hung append would have queued behind completes inside the bound.
+        await asyncio.wait_for(
+            store.create_pending_approval(
+                approval_id="a-2",
+                operation="dead_letter_replay",
+                params='{"n": "synthetic"}',
+                requester="r",
+                requester_user_id="r-id",
+                requested_at=3.0,
+                expires_at=None,
+            ),
+            _BOUND_SECONDS,
+        )
+        assert sink.lost == [("approval:a-1:seal-check", _OUTAGE_ACTION)]
+        assert any(
+            r.levelno == logging.ERROR and _OUTAGE_ACTION in r.getMessage()
+            for r in caplog.records
+            if r.name == "messagefoundry.api.approvals"
+        )
+    finally:
+        await store.close()
+
+
+async def test_a_cancel_during_the_outage_row_write_does_not_lose_it_silently(
+    transit: tuple[MessageStore, FakeBackend, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Lander's hold, fix (2): the caller of a refused request can be cancelled, by a request
+    timeout or a client that goes away, while the gate waits on the best-effort row. The write
+    must then finish on its own, as the gate's other shielded writes do, or be logged and paged;
+    it must not vanish with no record."""
+    store, backend, path = transit
+    await _executing(store, path, "a-1")
+    store._row_sealer = TransitRowSealer(backend)  # nothing cached
+    gate = _gate(store)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_append = gate._store.record_audit
+
+    async def slow_append(action: str, **kw: Any) -> None:
+        entered.set()
+        await release.wait()
+        await real_append(action, **kw)
+
+    monkeypatch.setattr(gate._store, "record_audit", slow_append)
+    backend.down = True
+    try:
+        caller = asyncio.create_task(gate.list_executing())
+        await asyncio.wait_for(entered.wait(), _BOUND_SECONDS)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+    finally:
+        backend.down = False
+    release.set()
+    assert await gate.drain(_BOUND_SECONDS) == []
+    assert len(await _rows(store, _OUTAGE_ACTION, "a-1")) == 1
