@@ -97,6 +97,13 @@ def test_a_value_that_is_not_a_string_is_refused_by_setting_type_and_remedy(
     message = str(ei.value)
     # The refusal names the setting and its type, and the remedy, never the value.
     assert refused in message
+    assert "1234" not in message and "svc" not in message
+    for value in (user, password):
+        if not isinstance(value, str):
+            assert repr(value) not in message
+    if refused.startswith("http_auth_password"):
+        _assert_the_password_remedy_keeps_it_out_of_files_and_code(message)
+        return
     assert "; pass a str. Where env() supplies it, change the value: quote it in the " in message
     assert "environment TOML file, or choose one TOML does not read as a number" in message
     assert "drop an env() cast= that returns a non-string, and give an env() default= a string" in (
@@ -105,10 +112,28 @@ def test_a_value_that_is_not_a_string_is_refused_by_setting_type_and_remedy(
     # Vault BACKLOG #7016: no string cast is offered as the fix, since it rewrites a TOML boolean
     # or a float rather than keeping the value as written.
     assert "keeps only a plain decimal integer" not in message
-    assert "1234" not in message and "svc" not in message
-    for value in (user, password):
-        if not isinstance(value, str):
-            assert repr(value) not in message
+
+
+def _assert_the_password_remedy_keeps_it_out_of_files_and_code(message: str) -> None:
+    # Vault BACKLOG #7016: the password's remedy never sends a secret to the versioned environment
+    # TOML file or to an env() default= in code; it names the variable and, under an NSSM
+    # service that refuses that variable, the secrets directory.
+    assert "MEFOR_VALUE_<KEY>" in message
+    assert "secrets directory (MEFOR_SECRETS_DIRECTORY)" in message
+    assert "NSSM" in message
+    assert "quote it in the environment TOML" not in message
+    assert "default=" not in message
+    assert "TOML" not in message
+
+
+@pytest.mark.parametrize("password", [1234, 0, 0.0, True, b"pw", ["pw"]])
+def test_a_password_that_is_not_a_string_names_the_variable_not_the_file(password: object) -> None:
+    with pytest.raises(HttpAuthError) as ei:
+        refuse_http_digest_conflicts(_settings("svc", password))  # type: ignore[arg-type]
+    message = str(ei.value)
+    assert f"http_auth_password must be a string, not {type(password).__name__}" in message
+    _assert_the_password_remedy_keeps_it_out_of_files_and_code(message)
+    assert repr(password) not in message
 
 
 def test_a_user_of_control_whitespace_is_named_as_unprintable() -> None:

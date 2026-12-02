@@ -603,8 +603,10 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
 
     Also refuses (vault BACKLOG #7016) an ``http_auth_user`` or ``http_auth_password`` that is
     not a string, such as a number, boolean or date the environment TOML file holds unquoted, and
-    never coerces one; the refusal's text names the remedy, for a value written in code and for
-    one ``env()`` supplies. It refuses a user holding anything but printable ASCII (a tab or any
+    never coerces one; the refusal's text names the remedy. For the user it covers a value written
+    in code and one ``env()`` supplies. For the password it names the ``MEFOR_VALUE_<KEY>``
+    variable, or under an NSSM service the secrets directory, and never the environment TOML file
+    or an ``env()`` default, which would put a secret in a versioned file or in code. It refuses a user holding anything but printable ASCII (a tab or any
     other control included) or holding a ``"`` or ending in ``\\``, and a password holding anything
     but ASCII.
     urllib writes the user into ``username="..."`` unescaped and hashes the user and the password
@@ -645,14 +647,23 @@ def _screened_digest_credentials(s: Mapping[str, Any]) -> tuple[str, str] | None
     # Vault BACKLOG #7016; the docstring says why. Tests of type and class only, so nothing
     # raised can carry a value. The type runs first, so a TOML 0 or false is named as a type,
     # not reported as missing.
-    for name, value in (("http_auth_user", user), ("http_auth_password", password)):
-        if value is not None and not isinstance(value, str):
-            raise HttpAuthError(
-                f"{prefix}{name} must be a string, not {type(value).__name__}; pass a str. Where "
-                "env() supplies it, change the value: quote it in the environment TOML file, or "
-                "choose one TOML does not read as a number, boolean or date; drop an env() cast= "
-                "that returns a non-string, and give an env() default= a string"
-            )
+    if user is not None and not isinstance(user, str):
+        raise HttpAuthError(
+            f"{prefix}http_auth_user must be a string, not {type(user).__name__}; pass a str. "
+            "Where env() supplies it, change the value: quote it in the environment TOML file, or "
+            "choose one TOML does not read as a number, boolean or date; drop an env() cast= "
+            "that returns a non-string, and give an env() default= a string"
+        )
+    # The password's remedy never points a secret at the versioned TOML file or at code.
+    if password is not None and not isinstance(password, str):
+        raise HttpAuthError(
+            f"{prefix}http_auth_password must be a string, not {type(password).__name__}; "
+            "supply it through env(), from the MEFOR_VALUE_<KEY> environment variable named for "
+            "its env() key, which is always text, and drop an env() cast= that returns a "
+            "non-string. Under a Windows service run by NSSM, which refuses any MEFOR_VALUE_* "
+            "variable, put it in the secrets directory (MEFOR_SECRETS_DIRECTORY) instead, as a "
+            "file named for that variable"
+        )
     # Blank means spaces only: a user of other whitespace takes the control refusal below.
     if not user or not password or not user.strip(" "):
         raise HttpAuthError(
