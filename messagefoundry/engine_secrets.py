@@ -225,26 +225,29 @@ _OUT_OF_IT: Final = (
     "plain folders with no junction, link, mounted volume or subst drive on their path"
 )
 
-#: A path in the NT object namespace, which the walk below cannot read folder by folder.
-_GLOBALROOT = re.compile(r"[\\/]{2}[?.][\\/]globalroot(?:[\\/]|$)", re.IGNORECASE)
+#: A path in the NT object namespace (``\\?\GLOBALROOT``, ``\\?\Global\...``), which the walk below
+#: cannot read folder by folder.
+_GLOBALROOT = re.compile(r"[\\/]{2}[?.][\\/]global(?:root)?(?:[\\/]|$)", re.IGNORECASE)
 
 
-def _drive_stands_for_a_folder(answer: str | None) -> bool:
-    """Whether ``answer``, what ``QueryDosDeviceW`` says a drive letter stands for, names a folder
-    rather than a whole volume or a network share: a ``subst`` drive (``\\??\\C:\\x``), or a drive
-    defined by a raw NT target with a path past its device (``\\Device\\HarddiskVolume3\\x``), as
-    ``DefineDosDeviceW`` can make without ``subst``. A real volume answers its device alone
-    (``\\Device\\HarddiskVolume3``), and a mapped network drive its redirector, then ``;`` and the
-    drive (``\\Device\\LanmanRedirector\\;Z:...``). Any other answer is read as a folder, so a form
-    this does not know is refused rather than passed (vault BACKLOG #4708). ``None``, no device, is
-    not. Kept free of I/O so the decision is testable everywhere."""
+def _drive_stands_for_a_folder(answer: str | None, letter: str) -> bool:
+    """Whether ``answer``, what ``QueryDosDeviceW`` says the drive ``letter`` (``Z:``) stands for,
+    names a folder rather than a whole volume or a network share: a ``subst`` drive
+    (``\\??\\C:\\x``), or a drive defined by a raw NT target with a path past its device
+    (``\\Device\\HarddiskVolume3\\x``), as ``DefineDosDeviceW`` can make without ``subst``. A real
+    volume answers its device alone (``\\Device\\HarddiskVolume3``), and a mapped network drive its
+    redirector, then ``;`` and this same drive letter (``\\Device\\LanmanRedirector\\;Z:...``),
+    which no folder name can spell, since a name holds no ``:``. Any other answer is read as a
+    folder, so a form this does not know is refused rather than passed (vault BACKLOG #4708).
+    ``None``, no device, is not. Kept free of I/O so the decision is testable everywhere."""
     if answer is None:
         return False
     if answer.startswith("\\??\\"):
         return True
     if re.fullmatch(r"\\Device\\[^\\]+", answer):
         return False
-    return re.match(r"\\Device\\[^\\]+\\;", answer) is None
+    redirector = rf"\\Device\\[^\\]+\\;{re.escape(letter)}"
+    return re.match(redirector, answer, re.IGNORECASE) is None
 
 
 def _query_drive(letter: str) -> str | None:
@@ -254,8 +257,6 @@ def _query_drive(letter: str) -> str | None:
     one answers ``None`` for a raw NT target."""
     if sys.platform != "win32":  # pragma: no cover - guard for the type checker on POSIX
         raise OSError("the drive target is read only on Windows")
-    import ctypes
-
     from messagefoundry.auth.anchor_path import _ERROR_FILE_NOT_FOUND, _query_dos_device
 
     buf = ctypes.create_unicode_buffer(1024)
@@ -273,8 +274,10 @@ def _link_above(path: Path) -> str | None:
     A ``..`` part is refused first: Windows reads it by spelling, so a walk of the parts as written
     could pass over a folder the path reaches. On Windows a ``subst`` drive, or a drive defined by a
     raw NT target with a folder past its device (:func:`_drive_stands_for_a_folder`), stands for
-    another folder, whose own path is not on ``path``, so a directory on one is refused, and so is
-    a ``\\\\?\\GLOBALROOT`` path, whose object-namespace folders lstat cannot read. Then each folder
+    another folder, whose own path is not on ``path``, so a directory on one is refused, and so are
+    a ``\\\\?\\GLOBALROOT`` or ``\\\\?\\Global`` path, whose object-namespace folders lstat cannot
+    read, and a part below the drive with a ``:`` in it, which the walk could not join as written.
+    Then each folder
     from below the drive, share or root down to the one that holds ``path`` is read without
     following it, top down, so each read passes only through folders already shown not to be
     links. Any junction, link or folder a volume is mounted on there is refused, whoever can change
@@ -289,17 +292,21 @@ def _link_above(path: Path) -> str | None:
         return f"its path has a '..' part. {_REAL_PATH}"
     if sys.platform == "win32" and _GLOBALROOT.match(str(path)):
         return (
-            "its path is in the NT object namespace (\\\\?\\GLOBALROOT), whose folders this check "
-            "does not read. Name it by a drive letter or share path instead, with no junction, "
-            "link, mounted volume or subst drive on it"
+            "its path is in the NT object namespace (\\\\?\\GLOBALROOT or \\\\?\\Global), whose "
+            "folders this check does not read. Name it by a drive letter or share path instead, "
+            "with no junction, link, mounted volume or subst drive on it"
         )
+    # pathlib restarts a joined path at a part with a drive-like prefix (``a::$INDEX_ALLOCATION``),
+    # so the walk below would read a folder on another drive; Windows reads such a part as a stream.
+    if sys.platform == "win32" and any(":" in part for part in path.parts[1:]):
+        return f"a part of its path below the drive has a ':' in it. {_REAL_PATH}"
     letter = _DRIVE_LETTER.fullmatch(path.drive)
     if sys.platform == "win32" and letter is not None:
         try:
             answer = _query_drive(letter.group(1))
         except OSError as exc:
             return f"its drive could not be read ({_reason(exc)}). {_REAL_PATH}"
-        if _drive_stands_for_a_folder(answer):
+        if _drive_stands_for_a_folder(answer, letter.group(1)):
             return (
                 "it is on a subst drive, or a drive defined to stand for a folder, rather than "
                 f"for a whole volume. {_REAL_PATH}"
@@ -373,7 +380,7 @@ def _read_unfollowed(path: Path, what: str) -> bytes:
         named = os.lstat(path)
     except FileNotFoundError:
         problem = _REMOVED
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a name with a NUL in it
         problem = f"could not be examined ({_reason(exc)})"
     else:
         if not stat.S_ISREG(named.st_mode):
@@ -390,15 +397,15 @@ def _read_unfollowed(path: Path, what: str) -> bytes:
             problem = "was replaced by a link after it was checked; start again"
         else:
             problem = f"could not be read ({_reason(exc)})"
-    except (
-        ctypes.ArgumentError
-    ) as exc:  # a path the Windows open cannot pass, such as one with a NUL
+    # A path or handle ctypes cannot pass to the Windows open, which is no OSError.
+    except ctypes.ArgumentError as exc:
         problem = f"could not be read ({_reason(exc)})"
     if problem is not None:
         raise SecretsDirectoryError(f"{what} {problem}")
     raw: bytes | None = None
     # The close sits inside the handler, as the ``with`` of the read before #4708 did, so a close
     # that fails is a refusal too, never an uncaught error.
+    # A refusal already decided is kept when the close then fails, so its reason is not lost.
     try:
         try:
             opened = os.fstat(fd)
@@ -426,9 +433,9 @@ def _read_unfollowed(path: Path, what: str) -> bytes:
         finally:
             os.close(fd)
     except FileNotFoundError:
-        problem = _REMOVED
+        problem = problem or _REMOVED
     except (OSError, ctypes.ArgumentError) as exc:
-        problem = f"could not be read ({_reason(exc)})"
+        problem = problem or f"could not be read ({_reason(exc)})"
     if problem is None and raw is not None:
         return raw
     raise SecretsDirectoryError(f"{what} {problem}")

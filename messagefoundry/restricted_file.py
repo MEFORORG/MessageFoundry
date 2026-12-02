@@ -1785,7 +1785,7 @@ def broad_access_problem(
     ``[security].enforcement`` setting, and
     :func:`messagefoundry.secrets_dpapi.load_protected_key` warns, before it reads the key file
     and so off Windows too, where the unprotect then refuses for want of DPAPI; it tests the type
-    only to give no warning of this answer off Windows, where nothing reads the key.
+    only to give no warning of this answer off Windows, right before that refusal.
 
     On both, the folders above ``path`` are walked too (vault BACKLOG #5656, #5657). A junction or
     link among them is refused when an account the check does not trust can change it: on

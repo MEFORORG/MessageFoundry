@@ -119,27 +119,51 @@ def test_a_directory_on_a_drive_defined_by_a_raw_target_folder_is_refused(
         (None, False),
         ("\\Device\\HarddiskVolume3", False),
         ("\\Device\\LanmanRedirector\\;Z:000000000001a2b3\\host\\share", False),
+        ("\\Device\\LanmanRedirector\\;z:000000000001a2b3\\host\\share", False),
         ("\\??\\C:\\synthetic", True),
         ("\\??\\UNC\\host\\share", True),
         ("\\Device\\HarddiskVolume3\\synthetic", True),
         ("\\Device\\HarddiskVolume3\\", True),
         ("\\GLOBAL??\\C:\\synthetic", True),
+        # A raw target onto a local folder whose name starts with ';' is no redirector answer.
+        ("\\Device\\HarddiskVolume3\\;x\\link\\inner", True),
+        ("\\Device\\LanmanRedirector\\;Y:000000000001a2b3\\host\\share", True),
     ],
 )
 def test_a_drive_answer_is_read_as_a_folder_unless_a_whole_device_or_a_share(
     answer: str | None, a_folder: bool
 ) -> None:
-    assert engine_secrets._drive_stands_for_a_folder(answer) is a_folder
+    assert engine_secrets._drive_stands_for_a_folder(answer, "Z:") is a_folder
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a stream part is a Windows path spelling")
+def test_a_part_with_a_colon_is_refused_before_the_walk_could_restart_on_another_drive(
+    tmp_path: Path,
+) -> None:
+    """``x::$INDEX_ALLOCATION`` names the folder ``x`` to Windows, but pathlib joins it as a path
+    on drive ``x:``, so a walk of the parts as written would read the wrong folder."""
+    spelled = Path(f"{tmp_path}{os.sep}mine::$INDEX_ALLOCATION{os.sep}secrets")
+    with pytest.raises(SecretsDirectoryError, match="has a ':' in it"):
+        open_secrets_directory(_env(spelled))
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a GLOBALROOT path is a Windows device path")
-def test_a_globalroot_path_is_refused_with_a_remedy_that_names_a_drive_or_share() -> None:
+@pytest.mark.parametrize(
+    "spelled",
+    [
+        "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\synthetic\\secrets",
+        "\\\\?\\Global\\GLOBALROOT\\Device\\HarddiskVolume1\\synthetic\\secrets",
+        "\\\\?\\Global\\C:\\synthetic\\secrets",
+    ],
+)
+def test_a_globalroot_path_is_refused_with_a_remedy_that_names_a_drive_or_share(
+    spelled: str,
+) -> None:
     """Before this, a ``\\\\?\\GLOBALROOT`` path was refused because lstat cannot read the object
     directory ``Device``, with a remedy to grant the engine the right to reach it, which no grant
     gives."""
-    spelled = Path("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\synthetic\\secrets")
     with pytest.raises(SecretsDirectoryError, match="NT object namespace") as refused:
-        open_secrets_directory(_env(spelled))
+        open_secrets_directory(_env(Path(spelled)))
     assert "Name it by a drive letter or share path" in str(refused.value)
     assert "right to reach it" not in str(refused.value)
 
@@ -263,12 +287,24 @@ def test_an_argument_error_from_the_open_or_the_handle_check_is_a_refusal(
     def bad(*_args: Any) -> Any:
         raise ctypes.ArgumentError("synthetic")
 
+    real_open = restricted_file.open_unfollowed_for_read
     monkeypatch.setattr(restricted_file, "open_unfollowed_for_read", bad)
     with pytest.raises(SecretsDirectoryError, match="could not be read \\(ArgumentError\\)"):
         secrets.read("MEFOR_STORE_PASSWORD")
-    monkeypatch.undo()
-    target = "handle_access_problem" if sys.platform == "win32" else "_posix_own_problem"
-    monkeypatch.setattr(restricted_file, target, bad)
+    # The judging through the handle breaks only once the file is open, after the access check by
+    # name, which on POSIX calls the same owner-and-mode judge; the first fstat of it raises.
+    real_fstat = os.fstat
+
+    def fstat_once(fd: int) -> Any:
+        monkeypatch.setattr(os, "fstat", real_fstat)
+        bad()
+
+    def open_then_break(path: Path) -> int:
+        fd = real_open(path)
+        monkeypatch.setattr(os, "fstat", fstat_once)
+        return fd
+
+    monkeypatch.setattr(restricted_file, "open_unfollowed_for_read", open_then_break)
     with pytest.raises(SecretsDirectoryError, match="could not be read \\(ArgumentError\\)"):
         secrets.read("MEFOR_STORE_PASSWORD")
 
@@ -296,6 +332,29 @@ def test_a_close_that_fails_after_the_read_is_a_refusal(
     with pytest.raises(SecretsDirectoryError, match="could not be read \\(synthetic I/O error\\)"):
         secrets.read("MEFOR_STORE_PASSWORD")
     assert closed  # the control: the descriptor was closed, and the failure came from the close
+
+
+def test_a_close_that_fails_keeps_a_refusal_already_decided(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal decided through the handle, here a file swapped after the check, is the one
+    raised when the close then fails, not a generic read failure that hides it."""
+    import errno
+
+    directory = _directory(tmp_path)
+    _put(directory, "MEFOR_STORE_PASSWORD", _FROM_FILE)
+    secrets = open_secrets_directory(_env(directory))
+    assert secrets is not None
+    real_close = os.close
+
+    def close(fd: int) -> None:
+        real_close(fd)
+        raise OSError(errno.EIO, "synthetic I/O error")
+
+    monkeypatch.setattr(os.path, "samestat", lambda a, b: False)
+    monkeypatch.setattr(os, "close", close)
+    with pytest.raises(SecretsDirectoryError, match="was replaced after it was checked"):
+        secrets.read("MEFOR_STORE_PASSWORD")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="O_NONBLOCK is a POSIX open flag")

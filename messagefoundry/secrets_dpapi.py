@@ -151,8 +151,9 @@ def load_protected_key(path: str | Path) -> str:
     group can read or change is WARNED about, whatever the command (vault BACKLOG #2601). Each file
     is checked once in a process, before it is read, so the warning is given even when the read or
     the unprotect then fails (vault BACKLOG #4708), off Windows too, where the unprotect then
-    refuses for want of DPAPI, though there an answer that says only that the check could not be
-    completed is not warned of; a file that does not exist is not checked, and the read says it is
+    refuses for want of DPAPI, though there an answer typed ``UncheckedProblem``, such as an unread
+    mount table, is not warned of (other answers, findings and plain-text could-not-examine answers
+    alike, still are); a file that does not exist is not checked, and the read says it is
     missing. ``serve`` and
     ``supervise`` know ``[security].enforcement``, so under ``enforce`` they refuse such a file
     before they open the store."""
