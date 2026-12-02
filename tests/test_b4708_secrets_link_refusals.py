@@ -128,6 +128,9 @@ def test_a_directory_on_a_drive_defined_by_a_raw_target_folder_is_refused(
         # A raw target onto a local folder whose name starts with ';' is no redirector answer.
         ("\\Device\\HarddiskVolume3\\;x\\link\\inner", True),
         ("\\Device\\LanmanRedirector\\;Y:000000000001a2b3\\host\\share", True),
+        # A local folder ';Z' spelled with a stream suffix: the same letter, then no hex logon id.
+        ("\\Device\\HarddiskVolume3\\;Z::$INDEX_ALLOCATION\\link\\inner", True),
+        ("\\Device\\HarddiskVolume3\\;Z:$I30:$INDEX_ALLOCATION\\link", True),
     ],
 )
 def test_a_drive_answer_is_read_as_a_folder_unless_a_whole_device_or_a_share(
@@ -137,13 +140,15 @@ def test_a_drive_answer_is_read_as_a_folder_unless_a_whole_device_or_a_share(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a stream part is a Windows path spelling")
+@pytest.mark.parametrize("part", ["x::$INDEX_ALLOCATION", "mine::$INDEX_ALLOCATION"])
 def test_a_part_with_a_colon_is_refused_before_the_walk_could_restart_on_another_drive(
-    tmp_path: Path,
+    tmp_path: Path, part: str
 ) -> None:
     """``x::$INDEX_ALLOCATION`` names the folder ``x`` to Windows, but pathlib joins it as a path
     on drive ``x:``, so a walk of the parts as written would read the wrong folder."""
-    spelled = Path(f"{tmp_path}{os.sep}mine::$INDEX_ALLOCATION{os.sep}secrets")
-    with pytest.raises(SecretsDirectoryError, match="has a ':' in it"):
+    assert (Path(tmp_path.anchor) / "x::$INDEX_ALLOCATION").drive == "x:"  # the restart itself
+    spelled = Path(f"{tmp_path}{os.sep}{part}{os.sep}secrets")
+    with pytest.raises(SecretsDirectoryError, match="has a stream suffix"):
         open_secrets_directory(_env(spelled))
 
 
@@ -154,6 +159,8 @@ def test_a_part_with_a_colon_is_refused_before_the_walk_could_restart_on_another
         "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\synthetic\\secrets",
         "\\\\?\\Global\\GLOBALROOT\\Device\\HarddiskVolume1\\synthetic\\secrets",
         "\\\\?\\Global\\C:\\synthetic\\secrets",
+        "\\\\?\\SYNTHETICDEV\\synthetic\\secrets",
+        "\\\\.\\SYNTHETICDEV\\synthetic\\secrets",
     ],
 )
 def test_a_globalroot_path_is_refused_with_a_remedy_that_names_a_drive_or_share(
@@ -162,7 +169,7 @@ def test_a_globalroot_path_is_refused_with_a_remedy_that_names_a_drive_or_share(
     """Before this, a ``\\\\?\\GLOBALROOT`` path was refused because lstat cannot read the object
     directory ``Device``, with a remedy to grant the engine the right to reach it, which no grant
     gives."""
-    with pytest.raises(SecretsDirectoryError, match="NT object namespace") as refused:
+    with pytest.raises(SecretsDirectoryError, match="its path is a device path") as refused:
         open_secrets_directory(_env(Path(spelled)))
     assert "Name it by a drive letter or share path" in str(refused.value)
     assert "right to reach it" not in str(refused.value)

@@ -225,10 +225,6 @@ _OUT_OF_IT: Final = (
     "plain folders with no junction, link, mounted volume or subst drive on their path"
 )
 
-#: A path in the NT object namespace (``\\?\GLOBALROOT``, ``\\?\Global\...``), which the walk below
-#: cannot read folder by folder.
-_GLOBALROOT = re.compile(r"[\\/]{2}[?.][\\/]global(?:root)?(?:[\\/]|$)", re.IGNORECASE)
-
 
 def _drive_stands_for_a_folder(answer: str | None, letter: str) -> bool:
     """Whether ``answer``, what ``QueryDosDeviceW`` says the drive ``letter`` (``Z:``) stands for,
@@ -236,17 +232,20 @@ def _drive_stands_for_a_folder(answer: str | None, letter: str) -> bool:
     (``\\??\\C:\\x``), or a drive defined by a raw NT target with a path past its device
     (``\\Device\\HarddiskVolume3\\x``), as ``DefineDosDeviceW`` can make without ``subst``. A real
     volume answers its device alone (``\\Device\\HarddiskVolume3``), and a mapped network drive its
-    redirector, then ``;`` and this same drive letter (``\\Device\\LanmanRedirector\\;Z:...``),
-    which no folder name can spell, since a name holds no ``:``. Any other answer is read as a
-    folder, so a form this does not know is refused rather than passed (vault BACKLOG #4708).
-    ``None``, no device, is not. Kept free of I/O so the decision is testable everywhere."""
+    redirector, then ``;``, this same drive letter and a hexadecimal logon id, then ``\\``
+    (``\\Device\\LanmanRedirector\\;Z:000000000001a2b3\\host\\share``). A local folder could spell
+    ``;Z`` and then a stream suffix (``;Z::$INDEX_ALLOCATION``), but not a ``:`` followed by hex
+    digits alone and a ``\\``, since that names a data stream, not a folder to pass through. Any
+    other answer is read as a folder, so a form this does not know is refused rather than passed,
+    a redirector answering in another form included (vault BACKLOG #4708). ``None``, no device, is
+    not. Kept free of I/O so the decision is testable everywhere."""
     if answer is None:
         return False
     if answer.startswith("\\??\\"):
         return True
     if re.fullmatch(r"\\Device\\[^\\]+", answer):
         return False
-    redirector = rf"\\Device\\[^\\]+\\;{re.escape(letter)}"
+    redirector = rf"\\Device\\[^\\]+\\;{re.escape(letter)}[0-9A-Fa-f]+\\"
     return re.match(redirector, answer, re.IGNORECASE) is None
 
 
@@ -275,8 +274,9 @@ def _link_above(path: Path) -> str | None:
     could pass over a folder the path reaches. On Windows a ``subst`` drive, or a drive defined by a
     raw NT target with a folder past its device (:func:`_drive_stands_for_a_folder`), stands for
     another folder, whose own path is not on ``path``, so a directory on one is refused, and so are
-    a ``\\\\?\\GLOBALROOT`` or ``\\\\?\\Global`` path, whose object-namespace folders lstat cannot
-    read, and a part below the drive with a ``:`` in it, which the walk could not join as written.
+    a device path that is not a drive letter, share or volume path, such as ``\\\\?\\GLOBALROOT``,
+    whose folders lstat cannot read, and a part below the drive with a ``:`` in it, which the walk
+    could not join as written. A volume path (``\\\\?\\Volume{...}``) is walked as a volume.
     Then each folder
     from below the drive, share or root down to the one that holds ``path`` is read without
     following it, top down, so each read passes only through folders already shown not to be
@@ -290,27 +290,33 @@ def _link_above(path: Path) -> str | None:
 
     if ".." in path.parts:
         return f"its path has a '..' part. {_REAL_PATH}"
-    if sys.platform == "win32" and _GLOBALROOT.match(str(path)):
-        return (
-            "its path is in the NT object namespace (\\\\?\\GLOBALROOT or \\\\?\\Global), whose "
-            "folders this check does not read. Name it by a drive letter or share path instead, "
-            "with no junction, link, mounted volume or subst drive on it"
-        )
-    # pathlib restarts a joined path at a part with a drive-like prefix (``a::$INDEX_ALLOCATION``),
-    # so the walk below would read a folder on another drive; Windows reads such a part as a stream.
-    if sys.platform == "win32" and any(":" in part for part in path.parts[1:]):
-        return f"a part of its path below the drive has a ':' in it. {_REAL_PATH}"
-    letter = _DRIVE_LETTER.fullmatch(path.drive)
-    if sys.platform == "win32" and letter is not None:
-        try:
-            answer = _query_drive(letter.group(1))
-        except OSError as exc:
-            return f"its drive could not be read ({_reason(exc)}). {_REAL_PATH}"
-        if _drive_stands_for_a_folder(answer, letter.group(1)):
+    if sys.platform == "win32":
+        from messagefoundry.auth.anchor_path import _strip_win_prefix
+
+        # A device path other than a drive letter, share or volume (``\\?\GLOBALROOT``,
+        # ``\\?\Global``, a DOS device name) reaches folders this walk cannot read.
+        if _strip_win_prefix(str(path)) is None:
             return (
-                "it is on a subst drive, or a drive defined to stand for a folder, rather than "
-                f"for a whole volume. {_REAL_PATH}"
+                "its path is a device path, such as \\\\?\\GLOBALROOT, that is not a drive letter, "
+                "share or volume path, and whose folders this check does not read. Name it by a "
+                "drive letter or share path instead, with no junction, link, mounted volume or "
+                "subst drive on it"
             )
+        # pathlib restarts a joined path at a part with a drive-like prefix (``a::$DATA``), so
+        # the walk below would read a folder on another drive; Windows reads it as a stream.
+        if any(":" in part for part in path.parts[1:]):
+            return f"a part of its path below the drive has a stream suffix (':'). {_REAL_PATH}"
+        letter = _DRIVE_LETTER.fullmatch(path.drive)
+        if letter is not None:
+            try:
+                answer = _query_drive(letter.group(1))
+            except OSError as exc:
+                return f"its drive could not be read ({_reason(exc)}). {_REAL_PATH}"
+            if _drive_stands_for_a_folder(answer, letter.group(1)):
+                return (
+                    "it is on a subst drive, or a drive defined to stand for a folder, rather "
+                    f"than for a whole volume. {_REAL_PATH}"
+                )
     folder = Path(path.anchor)
     above = path.parts[1:-1]
     for depth, part in enumerate(above, start=1):

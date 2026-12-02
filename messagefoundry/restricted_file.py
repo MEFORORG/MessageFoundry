@@ -1679,7 +1679,9 @@ def open_unfollowed_for_read(path: Path) -> int:
 
     POSIX: ``O_NOFOLLOW``, which refuses a link with ``ELOOP``, and ``O_NONBLOCK``, so a FIFO does
     not hold the open; ``O_NONBLOCK`` is cleared once the file is open, so the read blocks as a
-    plain read does and is never refused with ``EAGAIN``. A caller still refuses a FIFO by an
+    plain read does and is not refused with ``EAGAIN``. The open itself is still non-blocking, so
+    on Linux a conflicting lease another process holds fails it with ``EWOULDBLOCK`` where a
+    blocking open would wait for the lease to break. A caller still refuses a FIFO by an
     ``lstat`` before the open and an ``fstat`` after it. Windows: ``CreateFileW`` with
     ``FILE_FLAG_OPEN_REPARSE_POINT``, sharing read and write but not delete, so while the
     descriptor is open the name cannot be renamed, replaced or deleted, and it keeps naming the
