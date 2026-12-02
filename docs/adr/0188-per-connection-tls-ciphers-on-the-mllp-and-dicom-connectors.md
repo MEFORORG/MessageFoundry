@@ -12,8 +12,8 @@
   `TLS_AES_128_GCM_SHA256` at TLS 1.3, and that is now a recorded gap, as on CPython 3.14. No code
   changed. See the amendment of 2026-10-10.
   **Amended 2026-12-01 (BACKLOG #6102):** the remote-file FTPS context honours a hand-built spec's
-  `tls_ciphers` through the same helper, so at least five seams carry the setting, not four. FTPS
-  leaves the *Out of scope* list. See the amendment of 2026-12-01.
+  `tls_ciphers` through the same helper, so it joins the seams that carry the setting. FTPS leaves
+  the *Out of scope* list. See the amendment of 2026-12-01.
 - **Date:** 2026-09-14
 - **Related:** [ADR 0002](0002-phase2-transport-security-and-strong-auth.md) (WP-13b MLLP-over-TLS) · [ADR 0025](0025-dicom-codec-store-connectors.md) (DICOM C-STORE connectors) · [ADR 0094](0094-granular-expiry-only-tls-relaxation.md) (the per-connection TLS opt-in this copies) · [ADR 0172](0172-the-engine-always-serves-tls-minting-a-self-signed-certificate-on-first-run.md) (the engine always serves TLS) · CLAUDE.md §9 (PHI on the wire)
 
@@ -113,8 +113,9 @@ sentence above cannot quietly become half-false.
   SYSTEM SHALL negotiate exactly the suites that string resolves to.
   → `tests/test_connection_tls_ciphers.py::test_opt_in_applies_the_operator_suite_list`
 - **AC-2** — Same for the MLLP outbound, the DICOM SCP inbound, and the DICOM SCU outbound (all four
-  seams). **Amended 2026-12-01 (BACKLOG #6102):** and for the remote-file FTPS context, so the test
-  runs on at least five seams, not four; see the amendment of 2026-12-01.
+  seams). **Amended 2026-12-01 (BACKLOG #6102):** and for the remote-file FTPS context, which the
+  test now runs on too; see the amendment of 2026-12-01. The HTTP listener also carries the
+  setting, through the MLLP listener's builder, as the BACKLOG #300 table below says.
   → `tests/test_connection_tls_ciphers.py::test_opt_in_applies_the_operator_suite_list`
 - **AC-3** — IF `tls_ciphers` names a suite the shared policy refuses (NULL, anonymous,
   non-forward-secret, under-strength, or simply not on the approved list), THEN THE SYSTEM SHALL raise
@@ -515,8 +516,9 @@ setting said.
   verification off, the expiry relaxation) comes after the pair, so a context refused for its
   suites or its certificate chain logs none of them. A connector can still refuse the hop after the
   context is built, at least at its revocation guard.
-- `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too, so at least
-  five seams carry the setting.
+- `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too. At least the
+  four seams this ADR named, the HTTP listener (through the MLLP listener's builder) and now the
+  FTPS context carry the setting.
 
 ### What it does not change
 

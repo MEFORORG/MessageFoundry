@@ -1605,7 +1605,9 @@ poll/write shape against a remote server, selected by an internal `protocol` set
 - **`Ftp(...)`** — stdlib `ftplib`, **no extra**: `tls=False` is plain FTP, `tls=True` is **FTPS**
   (explicit TLS + `PROT P`, encrypting the control *and* data channels). FTPS **verifies the server
   certificate and hostname by default** (a verifying `SSLContext`, not ftplib's no-verify fallback).
-  It offers the approved AEAD suites. `Ftp()` takes no `tls_ciphers` parameter, but a hand-built
+  It offers the approved AEAD suites at TLS 1.2; at TLS 1.3 the interpreter's gap that
+  [ADR 0188](adr/0188-per-connection-tls-ciphers-on-the-mllp-and-dicom-connectors.md) records
+  applies here too. `Ftp()` takes no `tls_ciphers` parameter, but a hand-built
   spec that sets one is honoured, checked by the validator the
   [`[api].tls_ciphers` row](CONFIGURATION.md#api) describes; a string it refuses fails the build,
   naming the connection (BACKLOG #6102).
