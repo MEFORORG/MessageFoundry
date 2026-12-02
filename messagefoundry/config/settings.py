@@ -4390,18 +4390,29 @@ class AuthSettings(_Section):
 
     @field_validator("oidc_allowed_username_domains", mode="before")
     @classmethod
-    def _username_domains_name_a_suffix(cls, v: object) -> object:
-        # Compared with a token claim, so both forms are normalised as the claim-value lists are
-        # (BACKLOG #2325). BACKLOG #5131: a value that names something but holds only blanks is
-        # refused in both forms. Dropped, it would read as the empty default and move the check to
-        # [auth].ad_domain, a suffix the value never named; kept, it disabled that fallback in the
-        # TOML form only. The default empty list still falls back. The value is not quoted.
-        out = _normalise_claim_value_list(v)
-        if out == [] and (isinstance(v, str) or (isinstance(v, list | tuple) and v)):
+    def _split_username_domains(cls, v: object) -> object:
+        # The env string is comma-split with its blanks kept, so the check below can tell a blank
+        # value from an empty one.
+        return v.split(",") if isinstance(v, str) else v
+
+    @field_validator("oidc_allowed_username_domains")
+    @classmethod
+    def _username_domains_name_a_suffix(cls, v: list[str], info: ValidationInfo) -> list[str]:
+        # Compared with a token claim, so every form is stripped with blanks dropped, as the
+        # claim-value lists are (BACKLOG #2325). Run after the type check, so any iterable pydantic
+        # accepts arrives here as a list. BACKLOG #5131: a value that names something but holds
+        # only blanks used to disable the [auth].ad_domain fallback as a TOML list, and to fall
+        # back to it as the env string, so a blank variable over a real TOML list moved the check
+        # to a suffix the value never named. With OIDC on it now refuses in every form. With OIDC
+        # off nothing reads the setting, so it loads as empty, as the sibling lists do. Only an
+        # unset setting or an explicit empty list falls back. The value is not quoted.
+        out = [item.strip() for item in v if item.strip()]
+        if v and not out and info.data.get("oidc_enabled", False):
             raise ValueError(
                 "[auth].oidc_allowed_username_domains holds only blank entries, so it names no UPN "
-                "suffix; list at least one suffix, or leave the setting unset to fall back to "
-                "[auth].ad_domain"
+                "suffix. A blank MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS replaces the TOML list. "
+                "List at least one suffix, or remove the blank value; to fall back to "
+                "[auth].ad_domain, leave the setting unset in both places"
             )
         return out
 
