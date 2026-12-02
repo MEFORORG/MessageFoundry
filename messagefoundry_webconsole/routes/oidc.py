@@ -76,10 +76,12 @@ from .. import pages
 from .._auth import (
     CLEAR_SITE_DATA_HEADER,
     CLEAR_SITE_DATA_VALUE,
+    CONFLICTING_LINES_AUDIT_REASON,
     allow_reauth_attempt,
     assert_same_origin,
     claim_continuation,
     clear_oidc_flow_cookie,
+    deferred_origin_conflict,
     has_live_session,
     hold_claim_for_flow,
     is_unlock_action,
@@ -88,6 +90,7 @@ from .._auth import (
     must_change_target,
     oidc_flow_cookie_name,
     reauth_landing,
+    refuse_deferred_origin_conflict,
     session_token,
     set_oidc_flow_cookie,
     set_session_cookie,
@@ -342,7 +345,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             return RedirectResponse("/ui/login?e=oidc_unavailable", status_code=303)
         if not _interstitial_needed():
             return await ui_oidc_start(request)
-        # The middleware passes this GET disagreeing Sec-Fetch-Mode lines for the skipped page's
+        # The middleware passes this GET disagreeing Sec-Fetch-* lines for the skipped page's
         # audit above; the page itself writes none, so it only refuses them (BACKLOG #3782).
         _mode, conflicting = sign_in_fetch_mode(request)
         if conflicting is not None:
@@ -395,13 +398,16 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         #
         # Ordering note: this precedes the rate limiter deliberately, and does not violate the
         # module's "every audit-writing branch sits behind the limiter" rule — it raises 403 and
-        # writes NO audit row, so it cannot be used as an audit-log amplifier.
-        assert_same_origin(request)
+        # writes NO audit row, so it cannot be used as an audit-log amplifier. Disagreeing Origin
+        # lines whose first line it accepts are refused below instead, after the limiter and an
+        # audit row (BACKLOG #3782), and with no row at the two exits before that.
+        assert_same_origin(request, after_audit=True)
         auth = get_auth(request)
         if auth is None or not auth.oidc_enabled:
             # Disabled: redirect WITHOUT auditing — the sso.py anti-flood carve-out. Note this reads
             # oidc_enabled, not oidc_available: AC-8 requires recovery without an engine restart, so
             # the start leg ALWAYS attempts and a degraded IdP is discovered per-request.
+            refuse_deferred_origin_conflict(request)
             return RedirectResponse("/ui/login?e=oidc_unavailable", status_code=303)
         client = client_ip(request)
         if not auth.allow_login_attempt(client):
@@ -410,14 +416,20 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 "federated sign-in rate limit exceeded for %s",
                 scrub_log_argument(client or "<unknown>"),
             )
+            refuse_deferred_origin_conflict(request)
             return RedirectResponse("/ui/login?e=rate_limited", status_code=303)
-        # Disagreeing lines are refused, after the audit their first line earns (BACKLOG #3782).
+        # Disagreeing fetch-metadata or Origin lines are refused, after an audit row (BACKLOG
+        # #3782): the one their first line earns, or one naming the disagreement where that line
+        # would have gone on to the IdP.
         mode, conflicting = sign_in_fetch_mode(request)
+        conflicting = conflicting or deferred_origin_conflict(request)
         non_navigation = mode is not None and mode != "navigate"
         if non_navigation:
             # A non-navigation fetch of a login leg is drive-by probing. Audited (behind the limiter).
             await auth.audit_oidc_reject("non_navigation_fetch", client=client)
         if conflicting is not None:
+            if not non_navigation:
+                await auth.audit_oidc_reject(CONFLICTING_LINES_AUDIT_REASON, client=client)
             raise conflicting
         if non_navigation:
             return RedirectResponse("/ui/login?e=oidc_failed", status_code=303)
@@ -597,21 +609,26 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 scrub_log_argument(client or "<unknown>"),
             )
             return RedirectResponse("/ui/login?e=rate_limited", status_code=303)
-        # Disagreeing lines are refused, after the audit their first line earns (BACKLOG #3782).
+        # Disagreeing lines are refused, after an audit row (BACKLOG #3782): the one their first
+        # line earns, or one naming the disagreement where that line would have gone on.
         mode, conflicting = sign_in_fetch_mode(request)
         non_navigation = mode is not None and mode != "navigate"
-        if non_navigation:
+        if non_navigation or conflicting is not None:
+            reason = "non_navigation_fetch" if non_navigation else CONFLICTING_LINES_AUDIT_REASON
             # On a step-up return the row also draws that return's audit budget, kept per user
             # with a backstop across all users (BACKLOG #3965). Over it the refusal is the same and
             # is logged, not audited. A sign-in return was already charged to the sign-in window.
+            # A disagreement row draws the budget a non-navigation row does: both are this
+            # route's drive-by refusals, and both are auth.login_failed rows.
             if staged is None or auth.allow_step_up_return_audit(
                 staged.user_id, client=client, reason="non_navigation_fetch"
             ):
-                await auth.audit_oidc_reject("non_navigation_fetch", client=client)
+                await auth.audit_oidc_reject(reason, client=client)
             else:
                 _log.warning(
-                    "federated step-up return refused (non_navigation_fetch) for %s; its audit "
-                    "budget is spent, so no row is written",
+                    "federated step-up return refused (%s) for %s; its audit budget is spent, so "
+                    "no row is written",
+                    reason,
                     scrub_log_argument(client or "<unknown>"),
                 )
         if conflicting is not None:

@@ -488,9 +488,10 @@ async def test_disagreeing_fetch_metadata_lines_get_one_ruling(name: str, method
     Controls: the same two values sent once each are judged on that value (the cross-site
     navigation passes the middleware), so the refusal is the disagreement.
 
-    The middleware passes a sign-in leg disagreeing ``Sec-Fetch-Mode`` lines it passed before, so
-    the leg refuses them after its audit; ``test_sso_disagreeing_mode_lines_keep_their_audit``
-    drives that leg, and those arms are skipped here."""
+    The middleware passes a sign-in leg disagreeing lines it passed before, so the leg refuses
+    them after an audit row; ``test_sso_disagreeing_mode_lines_keep_their_audit`` and
+    ``test_a_sign_in_leg_audits_disagreeing_fetch_metadata_then_refuses`` drive those legs, and
+    those arms are skipped here."""
     refusal = webconsole_auth.conflicting_lines_refusal(name)
     navigation = {
         "sec-fetch-mode": "navigate",
@@ -505,7 +506,7 @@ async def test_disagreeing_fetch_metadata_lines_get_one_ruling(name: str, method
             headers = [*sites, *others, *((name, v) for v in lines)]
             for path in ("/ui/sso", "/ui/oidc/start", "/ui/login"):
                 route = (method, path)
-                if name == "sec-fetch-mode" and route in webconsole_auth.SIGN_IN_MODE_AUDIT_ROUTES:
+                if route in webconsole_auth.SIGN_IN_MODE_AUDIT_ROUTES:
                     continue
                 answer = await fetch_metadata_answer(method, headers, path=path)
                 assert answer == (403, refusal.encode()), (site, lines, path)

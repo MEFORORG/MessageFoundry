@@ -78,11 +78,13 @@ from .._auth import (
     clear_session_cookie,
     confined_before_its_factor,
     continues_after_reauth,
+    deferred_origin_conflict,
     is_unlock_action,
     login_redirect_response,
     lookup_ui_action,
     must_change_target,
     must_enrol_first,
+    origin_conflict_refused_after,
     passkey_sign_in_cookie_name,
     proof_spent_for,
     proxied_loopback_host,
@@ -813,12 +815,17 @@ def register(app: FastAPI, deps: UiDeps) -> None:
 
     @app.post("/ui/login")
     @public_route("sign-in itself; a session does not exist yet")
+    @origin_conflict_refused_after
     async def ui_login(request: Request) -> Response:
         # ASVS 3.5.1 — FIRST statement, ahead of the per-address login budget below: a cross-site
         # credential POST is refused having spent no rate-limit token and run no password verify. The
         # unauthenticated leg is exactly where SameSite=Strict supplies nothing (there is no session
         # cookie yet), so this origin check is the only login-CSRF control available here.
-        assert_same_origin(request)
+        # Disagreeing Origin lines whose first line it accepts run the sign-in as before vault
+        # BACKLOG #3782, so its auth.login_failed row is written, and the decorator then refuses
+        # them; a session minted for such a request is ended below, never handed over.
+        assert_same_origin(request, after_audit=True)
+        refused_after = deferred_origin_conflict(request) is not None
         auth = get_auth(request)
         if auth is None:
             raise HTTPException(503, "authentication is not configured")
@@ -908,11 +915,16 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             # so the engine ends that one session as part of a SUCCESSFUL mint, rather than leave
             # it valid and unreachable until it expires. A failed sign-in ends nothing.
             # Bounded, as the JSON route's model bounds it (BACKLOG #5397 added item 2).
-            supersedes=superseded_session_token(request),
+            # A request refused after the sign-in ends nothing it holds (BACKLOG #3782).
+            supersedes=None if refused_after else superseded_session_token(request),
             passkey=passkey,
             passkey_challenge=staged.challenge if staged is not None else None,
         )
         if not outcome.ok or outcome.token is None:
+            return _refused()
+        if refused_after:
+            # The decorator refuses this request, so the session never reaches the browser.
+            await auth.logout(outcome.token, client=client, proven_at=None)
             return _refused()
         # A must-change account goes straight to the browser rotation page (L4b) — every other
         # /ui route would bounce it there anyway (require_ui). An MFA-pending session lands on the
@@ -2129,8 +2141,11 @@ def register(app: FastAPI, deps: UiDeps) -> None:
 
     @app.post("/ui/reauth")
     @public_route("the re-authentication a step-up gate sends the browser to")
+    @origin_conflict_refused_after
     async def ui_reauth(request: Request) -> Response:
-        assert_same_origin(request)
+        # Disagreeing Origin lines whose first line this accepts run the ceremony as before vault
+        # BACKLOG #3782, so its audit rows are written, and the decorator then refuses them.
+        assert_same_origin(request, after_audit=True)
         auth = get_auth(request)
         token = session_token(request)
         identity = await auth.identity_for_token(token) if auth is not None else None
@@ -2367,8 +2382,11 @@ def register(app: FastAPI, deps: UiDeps) -> None:
     # account this is the only way to prove it (BACKLOG #1954).
     @app.post("/ui/reauth/webauthn")
     @public_route("the passkey re-authentication a step-up gate sends the browser to")
+    @origin_conflict_refused_after
     async def ui_reauth_webauthn(request: Request) -> Response:
-        assert_same_origin(request)
+        # As at POST /ui/reauth: disagreeing Origin lines are refused after the ceremony's audit
+        # rows (vault BACKLOG #3782).
+        assert_same_origin(request, after_audit=True)
         auth = get_auth(request)
         token = session_token(request)
         identity = await auth.identity_for_token(token) if auth is not None else None

@@ -382,11 +382,12 @@ class UiFetchMetadataMiddleware:
     #3782 and is refused now, so the absence rule above no longer covers a request carrying two
     values of one header; no browser sends one. The refusal is this walk's 403, except on a sign-in
     leg (``_auth.SIGN_IN_MODE_AUDIT_ROUTES``), which this walk passes a request whose
-    ``Sec-Fetch-Mode`` lines disagree, where it passed that request before #3782, whatever its
-    ``Sec-Fetch-Dest`` and ``Sec-Fetch-User`` lines do: the leg refuses it with the same text after
-    the audit it wrote then (``_auth.sign_in_fetch_mode``), or answers first as it did then. The route
+    ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` or ``Sec-Fetch-User`` lines disagree, where it passed
+    that request before #3782: the leg refuses it with the same text after an audit row
+    (``_auth.sign_in_fetch_mode``), or answers first as it did then. The route
     reads of ``Sec-Fetch-Site`` (``_auth.request_header_line``) refuse disagreeing lines with the same
-    403 (vault BACKLOG #3316 item 2). No route reads ``Sec-Fetch-Dest`` or ``Sec-Fetch-User``.
+    403 (vault BACKLOG #3316 item 2). The sign-in legs read ``Sec-Fetch-Dest`` and
+    ``Sec-Fetch-User`` only to find disagreeing lines; no route judges their values.
 
     **403, NEVER 404.** The tray classifies 404 as DISABLED and every other status as ENABLED, so a
     404 here would make it report a healthy console as switched off. A later "return 404 rather than
@@ -446,7 +447,7 @@ class UiFetchMetadataMiddleware:
                 lines[name].append(bytes(value).decode("latin-1"))
         disagreeing = [name for name, values in lines.items() if _header_lines_disagree(values)]
         if disagreeing:
-            if self._route_audits_mode_conflict(scope, lines, disagreeing):
+            if self._sign_in_leg_takes_conflict(scope, lines, disagreeing):
                 await self.app(scope, receive, send)
                 return
             refusal = conflicting_lines_refusal(disagreeing[0].decode("latin-1"))
@@ -468,19 +469,19 @@ class UiFetchMetadataMiddleware:
         )
 
     @staticmethod
-    def _route_audits_mode_conflict(
+    def _sign_in_leg_takes_conflict(
         scope: Scope, lines: dict[bytes, list[str]], disagreeing: list[bytes]
     ) -> bool:
         """Whether a request with disagreeing lines goes on to a sign-in leg, which refuses it
-        itself after its audit (vault BACKLOG #3782), rather than taking the 403 here.
+        itself after an audit row (vault BACKLOG #3782), rather than taking the 403 here.
 
-        Only a request this walk passed before #3782 goes on: ``Sec-Fetch-Mode`` lines disagree,
-        ``Sec-Fetch-Site`` lines do not, the method and path are one of
+        Only a request this walk passed before #3782 goes on: ``Sec-Fetch-Site`` lines do not
+        disagree (this walk refused those before #3782 too), the method and path are one of
         ``_auth.SIGN_IN_MODE_AUDIT_ROUTES``, and the request passes the rule below with the LAST
-        line of each header, as this walk then kept them. Such a request reached the leg's audited
-        ``non_navigation_fetch`` refusal, and ``_auth.sign_in_fetch_mode`` still writes that row and
-        refuses it. Every other disagreeing request is refused here, unaudited, as before."""
-        if b"sec-fetch-mode" not in disagreeing or b"sec-fetch-site" in disagreeing:
+        line of each header, as this walk then kept them. Such a request reached the leg, which
+        wrote an audit row for it; ``_auth.sign_in_fetch_mode`` has the leg write one and then
+        refuse it. Every other disagreeing request is refused here, unaudited, as before."""
+        if b"sec-fetch-site" in disagreeing:
             return False
         method = str(scope.get("method", ""))
         if (method, scope.get("path", "")) not in SIGN_IN_MODE_AUDIT_ROUTES:

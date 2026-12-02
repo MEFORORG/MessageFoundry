@@ -22,6 +22,7 @@ from messagefoundry.api.security import (
 
 from .. import pages
 from .._auth import (
+    CONFLICTING_LINES_AUDIT_REASON,
     set_session_cookie,
     sign_in_fetch_mode,
     superseded_session_token,
@@ -70,12 +71,15 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # A cross-site TOP-LEVEL navigation is allowed (intranet links keep working; the
         # residual harm of a forced navigation is self-login only — server-minted token, no
         # fixation, ADR 0068 §9 threat model).
-        # Disagreeing lines are refused, after the audit their first line earns (BACKLOG #3782).
+        # Disagreeing lines are refused, after an audit row (BACKLOG #3782): the one their first
+        # line earns, or one naming the disagreement where that line would have signed in.
         mode, conflicting = sign_in_fetch_mode(request)
         non_navigation = mode is not None and mode != "navigate"
         if non_navigation:
             await auth.audit_kerberos_reject("non_navigation_fetch", client=client)
         if conflicting is not None:
+            if not non_navigation:
+                await auth.audit_kerberos_reject(CONFLICTING_LINES_AUDIT_REASON, client=client)
             raise conflicting
         if non_navigation:
             return RedirectResponse("/ui/login?e=sso_failed", status_code=303)

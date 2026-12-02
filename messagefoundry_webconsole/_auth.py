@@ -12,6 +12,7 @@ a JSON-API credential and SameSite is never the sole CSRF defense for the JSON A
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import re
 import time
@@ -85,6 +86,10 @@ __all__ = [
     "conflicting_lines_refusal",
     "request_header_line",
     "SIGN_IN_MODE_AUDIT_ROUTES",
+    "CONFLICTING_LINES_AUDIT_REASON",
+    "deferred_origin_conflict",
+    "origin_conflict_refused_after",
+    "refuse_deferred_origin_conflict",
     "sign_in_fetch_mode",
     "register_ui_action",
     "rekey_continuations",
@@ -635,12 +640,16 @@ def require_ui(
             # BACKLOG #1973: the route's own pending refusal, placed as the gate above is and for the
             # same reasons: above the permission loop and above both charges. Provenance first on a
             # write, as at the charge below, so a cross-site page can neither probe nor write rows.
+            # Disagreeing Origin lines are refused after the row the request earned before vault
+            # BACKLOG #3782, judged on the first line as it then was.
             if request.method != "GET":
-                assert_same_origin(request)
+                assert_same_origin(request, after_audit=True)
             refused = await pending_refusal(request, auth, identity)
             if refused is not None:
                 # Audited like the gate above, before the raise and with the same client.
                 await auth.audit_mfa_denied(identity, request.url.path, client=client_ip(request))
+            refuse_deferred_origin_conflict(request)
+            if refused is not None:
                 raise refused
         # BACKLOG #1139 (ASVS 6.3.7), the cookie mirror of the JSON gate: below the factor gate, so a
         # password-only cookie proves its factor before it chooses where notices go, and above the
@@ -817,8 +826,8 @@ def request_header_line(request: Request, name: str) -> str | None:
     rather than judged on one of them: ``headers.get`` reads the first line and the middleware
     walks them all, so judging one line let two checks rule on different values of one request
     (vault BACKLOG #3782, after #3316 item 2). The middleware refuses the same requests for its
-    four ``Sec-Fetch-*`` headers, except the disagreeing ``Sec-Fetch-Mode`` lines it passes to a
-    sign-in leg, which :func:`sign_in_fetch_mode` refuses there after the leg's audit.
+    four ``Sec-Fetch-*`` headers, except the ones it passes to a sign-in leg, which
+    :func:`sign_in_fetch_mode` refuses there after the leg's audit.
     """
     values = request.headers.getlist(name)
     if _header_lines_disagree(values):
@@ -826,14 +835,17 @@ def request_header_line(request: Request, name: str) -> str | None:
     return values[0] if values else None
 
 
-#: The sign-in legs whose own ``Sec-Fetch-Mode`` read writes an audited ``non_navigation_fetch``
-#: refusal, behind their rate limiter, as ``(method, path)``. ``GET /ui/oidc/start`` is one when its
-#: interstitial is skipped, because it then runs the POST leg; when it is shown, the GET refuses
-#: the conflict without an audit, as it wrote none before. The fetch-metadata middleware passes these
-#: a request whose ``Sec-Fetch-Mode`` lines disagree and whose ``Sec-Fetch-Site`` lines do not,
-#: where it passed that request before vault BACKLOG #3782, whatever its ``Sec-Fetch-Dest`` and
-#: ``Sec-Fetch-User`` lines do, so the route still audits it; :func:`sign_in_fetch_mode` then
-#: refuses it there. A leg that answers before that read answers as it did before #3782; at least an
+#: The sign-in legs that read the request's fetch metadata themselves, behind their rate limiter,
+#: as ``(method, path)``. ``GET /ui/oidc/start`` is one when its interstitial is skipped, because
+#: it then runs the POST leg; when the page is shown, the GET refuses disagreeing lines without an
+#: audit, as it wrote none before. The fetch-metadata middleware passes these a request whose
+#: ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` or ``Sec-Fetch-User`` lines disagree, and whose
+#: ``Sec-Fetch-Site`` lines do not, where it passed that request before vault BACKLOG #3782,
+#: judged on the last line of each header as it then was. At :func:`sign_in_fetch_mode` the leg
+#: writes an audit row and then refuses it with a 403: the ``non_navigation_fetch`` row when the
+#: first ``Sec-Fetch-Mode`` line is not ``navigate``, as before, and otherwise a row with the
+#: reason :data:`CONFLICTING_LINES_AUDIT_REASON`, where before the leg went on to write its own
+#: outcome row. A leg that answers before that read answers as it did before #3782; at least an
 #: unavailable provider, the limiter and the Kerberos challenge do.
 SIGN_IN_MODE_AUDIT_ROUTES: frozenset[tuple[str, str]] = frozenset(
     {
@@ -845,23 +857,28 @@ SIGN_IN_MODE_AUDIT_ROUTES: frozenset[tuple[str, str]] = frozenset(
 )
 
 
-def sign_in_fetch_mode(request: Request) -> tuple[str | None, HTTPException | None]:
-    """A sign-in leg's ``Sec-Fetch-Mode`` read: the first line, and the 403 to raise when the lines
-    disagree, else ``None``.
+#: The closed-set audit reason a sign-in leg writes for a request it refuses for disagreeing lines
+#: of one header, when the request earns no ``non_navigation_fetch`` row (vault BACKLOG #3782).
+CONFLICTING_LINES_AUDIT_REASON = "conflicting_header_lines"
 
-    The first line is what the leg's audit is decided on, as before vault BACKLOG #3782: a request
-    whose first line is not ``navigate`` writes the leg's ``non_navigation_fetch`` row, and its
-    limiter charge, as it did when the route read that line alone. Lines that disagree are then
-    refused with the 403 :func:`request_header_line` gives, after that audit and whatever the
-    first line says, so the request is refused on every leg that reaches this read and the audit
-    is written only where it was before."""
-    values = request.headers.getlist("sec-fetch-mode")
+
+def sign_in_fetch_mode(request: Request) -> tuple[str | None, HTTPException | None]:
+    """A sign-in leg's fetch-metadata read: the first ``Sec-Fetch-Mode`` line, and the 403 to raise
+    when the lines of any one ``Sec-Fetch-*`` header disagree, else ``None``.
+
+    The first line is what the leg's ``non_navigation_fetch`` audit is decided on, as before vault
+    BACKLOG #3782, when the route read that line alone. A leg that gets a refusal here writes its
+    audit row first, behind its limiter: that ``non_navigation_fetch`` row when the first line is
+    not ``navigate``, else a row with the reason :data:`CONFLICTING_LINES_AUDIT_REASON`, and then
+    raises the refusal, with the text :func:`request_header_line` gives for the first header, in
+    the middleware's order, whose lines disagree."""
     refusal = None
-    if _header_lines_disagree(values):
-        refusal = HTTPException(
-            status.HTTP_403_FORBIDDEN, conflicting_lines_refusal("sec-fetch-mode")
-        )
-    return (values[0] if values else None), refusal
+    for name in ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user"):
+        if _header_lines_disagree(request.headers.getlist(name)):
+            refusal = HTTPException(status.HTTP_403_FORBIDDEN, conflicting_lines_refusal(name))
+            break
+    modes = request.headers.getlist("sec-fetch-mode")
+    return (modes[0] if modes else None), refusal
 
 
 def _sec_fetch_site(request: Request) -> str | None:
@@ -890,7 +907,7 @@ def assert_not_cross_site(request: Request) -> None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "cross-site request rejected")
 
 
-def assert_same_origin(request: Request) -> None:
+def assert_same_origin(request: Request, *, after_audit: bool = False) -> None:
     """Reject a cross-site state-changing /ui request — CSRF defense-in-depth (M2, ADR 0065 §M2).
 
     The **primary** CSRF defense is the SameSite=Strict session cookie: a cross-site POST carries no
@@ -927,8 +944,13 @@ def assert_same_origin(request: Request) -> None:
       requests. ``test_ui_origin_guard.py`` drives both.
     * More than one ``Origin`` line, where ``Origin`` is read (any row whose ``Sec-Fetch-Site`` is
       not one of the four named values). Lines that all carry one value are that value. Lines
-      that carry different values are refused with a 403, by :func:`request_header_line` (vault
-      BACKLOG #3782).
+      that carry different values are refused with a 403 (vault BACKLOG #3782). With
+      ``after_audit`` set, and only when the first line alone would be accepted, as it was before
+      #3782, that 403 is not raised here: it is kept for the leg to raise after the audit row the
+      request earned before #3782 (:func:`refuse_deferred_origin_conflict`,
+      :func:`origin_conflict_refused_after`). At least the sign-in and re-authentication POSTs,
+      ``POST /ui/oidc/start`` and the skipped-interstitial GET that runs it, and ``require_ui``'s
+      pending-factor refusal pass it.
     * Values are compared as this function receives them. "any other value" is any non-empty value
       outside the four named, so another letter case or padding is another value HERE; an HTTP
       server may trim padding before the request arrives.
@@ -994,15 +1016,65 @@ def assert_same_origin(request: Request) -> None:
     # absent and Origin decides (B291-R1), as an EMPTY line does on every method.
     if write and site:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "unrecognised Sec-Fetch-Site value rejected")
-    origin = request_header_line(request, "origin")
+    origins = request.headers.getlist("origin")
+    # The verdict on the first line, the one this read took before vault BACKLOG #3782.
+    refusal = _origin_refusal(request, origins[0] if origins else None, write)
+    if _header_lines_disagree(origins):
+        conflict = HTTPException(status.HTTP_403_FORBIDDEN, conflicting_lines_refusal("origin"))
+        if refusal is not None or not after_audit:
+            raise conflict
+        setattr(request.state, _DEFERRED_ORIGIN_CONFLICT, conflict)
+        return
+    if refusal is not None:
+        raise refusal
+
+
+def _origin_refusal(request: Request, origin: str | None, write: bool) -> HTTPException | None:
+    """The 403 :func:`assert_same_origin` gives on one ``Origin`` line, or ``None`` to accept."""
     if not origin:
         if write:
-            raise HTTPException(
+            return HTTPException(
                 status.HTTP_403_FORBIDDEN, "request carries neither Sec-Fetch-Site nor Origin"
             )
-        return
+        return None
     if not _origin_matches(request.app.state, origin, request.headers.get("host")):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "cross-origin request rejected")
+        return HTTPException(status.HTTP_403_FORBIDDEN, "cross-origin request rejected")
+    return None
+
+
+#: The ``request.state`` attribute :func:`assert_same_origin` keeps a deferred ``Origin`` refusal in.
+_DEFERRED_ORIGIN_CONFLICT = "mf_deferred_origin_conflict"
+
+
+def deferred_origin_conflict(request: Request) -> HTTPException | None:
+    """The disagreeing-``Origin``-lines 403 that ``assert_same_origin(request, after_audit=True)``
+    deferred for this request, or ``None``."""
+    found = getattr(request.state, _DEFERRED_ORIGIN_CONFLICT, None)
+    return found if isinstance(found, HTTPException) else None
+
+
+def refuse_deferred_origin_conflict(request: Request) -> None:
+    """Raise the refusal :func:`deferred_origin_conflict` names, if there is one."""
+    conflict = deferred_origin_conflict(request)
+    if conflict is not None:
+        raise conflict
+
+
+def origin_conflict_refused_after(
+    handler: Callable[[Request], Awaitable[Response]],
+) -> Callable[[Request], Awaitable[Response]]:
+    """Wrap a leg that calls ``assert_same_origin(request, after_audit=True)``: the leg runs as it
+    did before vault BACKLOG #3782, writing whatever audit row it wrote then, and a deferred
+    disagreeing-``Origin``-lines refusal then replaces whatever it answered. A refusal the leg
+    raises itself propagates as it is. Apply it below ``public_route``."""
+
+    @functools.wraps(handler)
+    async def leg(request: Request) -> Response:
+        response = await handler(request)
+        refuse_deferred_origin_conflict(request)
+        return response
+
+    return leg
 
 
 @dataclass(frozen=True, slots=True)

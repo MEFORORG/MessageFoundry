@@ -389,8 +389,10 @@ async def test_oidc_disagreeing_mode_lines_keep_their_audit(
     audited ``non_navigation_fetch`` refusal, which recorded a first line of ``cors`` before vault
     BACKLOG #3782; or when such a request is let through un-refused.
 
-    Both orders are refused with the disagreeing-lines 403. A first line of ``navigate`` was never
-    audited, so that arm is the negative control: the row is restored, not added. ``GET
+    Both orders are refused with the disagreeing-lines 403. A first line of ``navigate`` never
+    earned a ``non_navigation_fetch`` row, so that arm is the negative control for it: its row
+    names the disagreement instead
+    (``test_a_sign_in_leg_audits_disagreeing_fetch_metadata_then_refuses``). ``GET
     /ui/oidc/start`` runs the POST leg when its interstitial is skipped, so it audits as that leg
     does; when the interstitial is shown it never audited, and it is only refused."""
     service = _oidc_service(engine)
@@ -421,6 +423,120 @@ async def test_oidc_disagreeing_mode_lines_keep_their_audit(
         if json.loads(a["detail"] or "{}").get("reason") == "non_navigation_fetch"
     ]
     assert len(rows) == (0 if leg == "get-page" else audited), rows
+
+
+async def _oidc_conflict_answer(
+    engine: Engine, leg: str, headers: list[tuple[str, str]]
+) -> tuple[httpx.Response, list[str]]:
+    """Drive one sign-in leg with ``headers`` and return its answer and the reasons of the
+    ``auth.login_failed`` rows it wrote."""
+    service = _oidc_service(engine)
+    await service.initialize()
+    app = create_app(
+        engine,
+        auth=service,
+        serve_ui=True,
+        public_origin="https://ops.example",
+        security_settings=SecuritySettings(external_link_interstitial=leg == "get-page"),
+    )
+    transport = httpx.ASGITransport(app=app, client=("192.0.2.47", 123))
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        if leg == "start":
+            r = await c.post("/ui/oidc/start", headers=headers, follow_redirects=False)
+        elif leg.startswith("get-"):
+            r = await c.get("/ui/oidc/start", headers=headers, follow_redirects=False)
+        else:
+            r = await c.get(
+                "/ui/oidc/callback?code=abc&state=xyz", headers=headers, follow_redirects=False
+            )
+    reasons = [
+        str(json.loads(a["detail"] or "{}").get("reason"))
+        for a in await engine.store.list_audit(action="auth.login_failed")
+    ]
+    return r, reasons
+
+
+@pytest.mark.parametrize("leg", ["start", "callback", "get-skipped", "get-page"])
+@pytest.mark.parametrize(
+    ("lines", "reason", "header"),
+    [
+        pytest.param(
+            [("Sec-Fetch-Mode", "cors"), ("Sec-Fetch-Dest", "empty"), ("Sec-Fetch-Dest", "iframe")],
+            "non_navigation_fetch",
+            "Sec-Fetch-Dest",
+            id="cors-dest",
+        ),
+        pytest.param(
+            [("Sec-Fetch-Mode", "cors"), ("Sec-Fetch-User", "?0"), ("Sec-Fetch-User", "?1")],
+            "non_navigation_fetch",
+            "Sec-Fetch-User",
+            id="cors-user",
+        ),
+        pytest.param(
+            [("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Mode", "cors")],
+            "conflicting_header_lines",
+            "Sec-Fetch-Mode",
+            id="navigate-mode",
+        ),
+        pytest.param(
+            [
+                ("Sec-Fetch-Mode", "navigate"),
+                ("Sec-Fetch-Dest", "document"),
+                ("Sec-Fetch-Dest", "empty"),
+            ],
+            "conflicting_header_lines",
+            "Sec-Fetch-Dest",
+            id="navigate-dest",
+        ),
+        pytest.param(
+            [("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-User", "?1"), ("Sec-Fetch-User", "?0")],
+            "conflicting_header_lines",
+            "Sec-Fetch-User",
+            id="navigate-user",
+        ),
+    ],
+)
+async def test_a_sign_in_leg_audits_disagreeing_fetch_metadata_then_refuses(
+    engine: Engine, leg: str, lines: list[tuple[str, str]], reason: str, header: str
+) -> None:
+    """RED when: an OIDC sign-in leg refuses disagreeing ``Sec-Fetch-Dest``, ``-User`` or ``-Mode``
+    lines without an audit row, where before vault BACKLOG #3782 the middleware passed such a
+    same-origin request to the leg and the leg audited it; or when the leg lets it through.
+
+    ``non_navigation_fetch`` is the row a first mode line of ``cors`` earned before #3782. A first
+    line of ``navigate`` went on, to the IdP or to the callback's own outcome row
+    (``flow_binding_missing`` here, with no flow cookie), and now writes the row naming the
+    disagreement instead. The GET that shows the interstitial audited nothing before, and is only
+    refused: the negative control."""
+    headers = [("Sec-Fetch-Site", "same-origin"), *lines]
+    r, reasons = await _oidc_conflict_answer(engine, leg, headers)
+    assert r.status_code == 403, (r.status_code, r.text)
+    assert f"conflicting {header} lines rejected" in r.text
+    assert reasons == ([] if leg == "get-page" else [reason]), reasons
+
+
+@pytest.mark.parametrize("own_first", [True, False])
+@pytest.mark.parametrize("leg", ["start", "get-skipped"])
+@pytest.mark.parametrize(
+    ("mode", "reason"), [("cors", "non_navigation_fetch"), ("navigate", "conflicting_header_lines")]
+)
+async def test_the_start_leg_audits_disagreeing_origin_lines_then_refuses(
+    engine: Engine, leg: str, mode: str, reason: str, own_first: bool
+) -> None:
+    """RED when: ``POST /ui/oidc/start``, or the skipped-interstitial GET that runs it, refuses
+    disagreeing ``Origin`` lines before its limiter and audit, where before vault BACKLOG #3782 the
+    origin check read the first line, accepted the console's own origin, and the leg went on to
+    audit the request; or when the leg lets it through.
+
+    Control: the foreign origin first is refused with the same 403 and no row, because the first
+    line alone was refused before #3782 too, ahead of the limiter."""
+    own, foreign = "https://ops.example", "https://evil.example"
+    origins = (own, foreign) if own_first else (foreign, own)
+    headers = [("Sec-Fetch-Mode", mode), *(("Origin", o) for o in origins)]
+    r, reasons = await _oidc_conflict_answer(engine, leg, headers)
+    assert r.status_code == 403, (r.status_code, r.text)
+    assert "conflicting Origin lines rejected" in r.text
+    assert reasons == ([reason] if own_first else []), reasons
 
 
 @pytest.mark.parametrize(

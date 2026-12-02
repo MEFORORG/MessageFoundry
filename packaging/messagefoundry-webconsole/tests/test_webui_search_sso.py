@@ -986,8 +986,10 @@ async def test_sso_disagreeing_mode_lines_keep_their_audit(
     route's audited ``non_navigation_fetch`` refusal, which wrote a row and drew the limiter for
     such a request before vault BACKLOG #3782; or when the request is let through un-refused.
 
-    Every arm is refused with the disagreeing-lines 403. The arms that were not audited, or not
-    charged, before #3782 are the negative controls: the audit is restored, not added."""
+    Every arm is refused with the disagreeing-lines 403. The arms that earned no
+    ``non_navigation_fetch`` row, or no charge, before #3782 are the negative controls for that
+    row and that charge; a first line of ``navigate`` now writes the row naming the disagreement
+    (``test_sso_audits_disagreeing_fetch_metadata_then_refuses``)."""
     service = _sso_service(engine)
     await service.initialize()
     monkeypatch.setattr("messagefoundry.auth.service.kerberos_principal", lambda t, s: "jdoe")
@@ -1013,6 +1015,78 @@ async def test_sso_disagreeing_mode_lines_keep_their_audit(
     rows = [d for d in await _kerberos_audits(engine) if "non_navigation_fetch" in d]
     assert len(rows) == (1 if audited else 0), rows
     assert len(calls) == (1 if charged else 0), calls
+
+
+#: Disagreeing fetch-metadata lines the middleware passed to ``GET /ui/sso`` before vault BACKLOG
+#: #3782, each with the reason of the audit row the leg writes before its 403 and the header the
+#: 403 names. The first ``Sec-Fetch-Mode`` line decides the reason: ``cors`` earned the
+#: ``non_navigation_fetch`` row before #3782; ``navigate`` went on to sign in and wrote that
+#: outcome's row, and now writes one naming the disagreement.
+_SIGN_IN_CONFLICTS = [
+    pytest.param(
+        [("Sec-Fetch-Mode", "cors"), ("Sec-Fetch-Dest", "empty"), ("Sec-Fetch-Dest", "document")],
+        "non_navigation_fetch",
+        "Sec-Fetch-Dest",
+        id="cors-dest",
+    ),
+    pytest.param(
+        [("Sec-Fetch-Mode", "cors"), ("Sec-Fetch-User", "?0"), ("Sec-Fetch-User", "?1")],
+        "non_navigation_fetch",
+        "Sec-Fetch-User",
+        id="cors-user",
+    ),
+    pytest.param(
+        [("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-Mode", "cors")],
+        "conflicting_header_lines",
+        "Sec-Fetch-Mode",
+        id="navigate-mode",
+    ),
+    pytest.param(
+        [
+            ("Sec-Fetch-Mode", "navigate"),
+            ("Sec-Fetch-Dest", "document"),
+            ("Sec-Fetch-Dest", "empty"),
+        ],
+        "conflicting_header_lines",
+        "Sec-Fetch-Dest",
+        id="navigate-dest",
+    ),
+    pytest.param(
+        [("Sec-Fetch-Mode", "navigate"), ("Sec-Fetch-User", "?1"), ("Sec-Fetch-User", "?0")],
+        "conflicting_header_lines",
+        "Sec-Fetch-User",
+        id="navigate-user",
+    ),
+]
+
+
+@pytest.mark.parametrize(("lines", "reason", "header"), _SIGN_IN_CONFLICTS)
+async def test_sso_audits_disagreeing_fetch_metadata_then_refuses(
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    lines: list[tuple[str, str]],
+    reason: str,
+    header: str,
+) -> None:
+    """RED when: ``GET /ui/sso`` refuses disagreeing ``Sec-Fetch-Dest``, ``-User`` or ``-Mode``
+    lines without the audit row such a request earned before vault BACKLOG #3782, or signs it in.
+
+    Before #3782 the middleware kept the last line of each header and passed these, same-origin,
+    to the leg, which audited them. Each is now refused with the disagreeing-lines 403 after one
+    row: ``non_navigation_fetch`` when the first mode line is ``cors``, else the row naming the
+    disagreement. No session cookie is set."""
+    service = _sso_service(engine)
+    await service.initialize()
+    monkeypatch.setattr("messagefoundry.auth.service.kerberos_principal", lambda t, s: "jdoe")
+    headers = [*_negotiate_headers().items(), ("Sec-Fetch-Site", "same-origin"), *lines]
+    async with _client(engine, service) as c:
+        r = await c.get("/ui/sso", headers=headers)
+    assert r.status_code == 403, (r.status_code, r.text)
+    assert f"conflicting {header} lines rejected" in r.text
+    assert "set-cookie" not in r.headers
+    rows = await _kerberos_audits(engine)
+    assert len(rows) == 1 and json.loads(rows[0])["reason"] == reason, rows
+    assert not await engine.store.list_audit(action="auth.login")
 
 
 async def test_sso_rate_limits_token_leg_only(
