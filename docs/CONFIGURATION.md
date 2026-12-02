@@ -3407,8 +3407,8 @@ With `enabled = true` the engine **refuses to load** when:
 
 - `[cluster].enabled` is not `true`, or `[store].backend` is not `postgres` or `sqlserver`;
 - both `prefix` and `netmask` are set, or neither is;
-- `address` is missing, is not IPv4, or is unspecified, loopback, link-local, multicast, reserved, or the
-  network or broadcast address of its own subnet;
+- `address` is missing, is not IPv4, or is in 0.0.0.0/8, loopback, link-local, multicast, reserved, or
+  the network or broadcast address of its own subnet;
 - `interface` is missing or blank, or has leading or trailing spaces, a double quote, or a non-printable
   character;
 - `release_grace_seconds` is below 0, or is not below `[cluster].leader_fence_timeout_seconds`.
