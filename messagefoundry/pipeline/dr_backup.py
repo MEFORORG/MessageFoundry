@@ -6202,11 +6202,12 @@ def _restore_blocking(
                         on_placed=_placed,
                     )
                 except BaseException:
-                    if not (
-                        _still_there(dest_store_path)
-                        and _names_same_file(
-                            snap, dest_store_path, unknown=not (copied and published)
-                        )
+                    # A copy made --to a file of its own (an exclusive create), so the staged
+                    # store is no name for it, whatever a same-file test would answer: on a
+                    # volume that reports inode 0 for every file it answers True (BACKLOG #8251
+                    # item 24). Only otherwise is the test asked.
+                    if (copied and published) or not (
+                        _still_there(dest_store_path) and _names_same_file(snap, dest_store_path)
                     ):
                         spared_item, spared_reason = _unspare(snap)
                     raise
@@ -6609,6 +6610,7 @@ def _remove_placed_store(dest_store_path: Path) -> bool:
     create, so this one's is gone and nothing more is unlinked."""
     refused: OSError | None = None
     placed: tuple[int, int] | None = None
+    read_failed = False
     for delay in (0.0, *_STAGING_REMOVE_DELAYS):
         time.sleep(delay)
         if placed is not None:
@@ -6617,12 +6619,16 @@ def _remove_placed_store(dest_store_path: Path) -> bool:
             except FileNotFoundError:
                 return True
             except OSError as exc:
-                # `refused` keeps the unlink's own error, the one the final line names.
-                log.warning(
-                    "could not read %s to retry its removal, so this attempt is skipped: %s",
-                    dest_store_path,
-                    safe_exc(exc),
-                )
+                # `refused` keeps the unlink's own error, the one the final line names; a read
+                # failure is logged once, not on every attempt it skips.
+                if not read_failed:
+                    read_failed = True
+                    log.warning(
+                        "could not read %s to retry its removal, so attempts are skipped while "
+                        "it cannot be read: %s",
+                        dest_store_path,
+                        safe_exc(exc),
+                    )
                 continue
             if (now.st_dev, now.st_ino) != placed:
                 return True
@@ -6662,21 +6668,19 @@ def _kept_at_dest(dest_store_path: Path | None) -> str:
     )
 
 
-def _names_same_file(item: Path, other: Path, *, unknown: bool = True) -> bool:
-    """Whether ``item`` and ``other`` name one file. ``unknown``, logged, when that is not known:
-    ``True`` by default, for a spare the safe answer, and ``False`` where the caller knows the two
-    cannot share a file, as once a copy has made ``other`` the placement's own file."""
+def _names_same_file(item: Path, other: Path) -> bool:
+    """Whether ``item`` and ``other`` name one file. ``True``, logged, when that is not known: for
+    a spare, the safe answer."""
     try:
         return os.path.samefile(item, other)
     except OSError as exc:
         log.warning(
-            "could not tell whether %s is a name for %s, so it is %s: %s",
+            "could not tell whether %s is a name for %s, so it is kept as one: %s",
             item,
             other,
-            "kept as one" if unknown else "taken as none, since a copy placed it",
             safe_exc(exc),
         )
-        return unknown
+        return True
 
 
 def _drop_staged_name(item: Path) -> bool:

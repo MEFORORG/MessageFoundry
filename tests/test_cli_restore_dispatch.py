@@ -3643,20 +3643,21 @@ def test_a_failed_copy_placement_never_labels_its_staged_copy_a_second_name(
     tmp_path, key_b64, capsys
 ) -> None:
     # BACKLOG #8251 item 24. A copy placement makes the staged store no name for the placed one.
-    # Where the placement then failed and the same-file test raised, the restore kept the staged
-    # copy spared as such a name and, once the rollback could not remove the placed store,
-    # relabelled it `rollback-failed`, a second name for that store, and left it unemptied.
+    # Where the placement then failed, the restore asked a same-file test, and where that test
+    # raised, or answered True as it does on a volume reporting inode 0 for every file, it kept
+    # the staged copy spared as such a name and, once the rollback could not remove the placed
+    # store, relabelled it `rollback-failed`, a second name for that store, left unemptied.
     from messagefoundry.store import store as store_mod
 
     archive, toml = _make_archive(tmp_path, key_b64, capsys)
     dest = tmp_path / "restored" / "msg.db"
     real_samefile = os.path.samefile
-    unanswered: list[str] = []
+    asked: list[str] = []
 
     def samefile(a: object, b: object) -> bool:
         if Path(str(a)).name == "extracted_store.db":
-            unanswered.append(str(b))
-            raise PermissionError(13, "synthetic: cannot stat")
+            asked.append(str(b))
+            return True  # wrong for a copy, as an inode-0 volume answers
         return real_samefile(a, b)  # type: ignore[arg-type]
 
     def fails(path: Path, *, dir_grants: object) -> None:
@@ -3673,9 +3674,10 @@ def test_a_failed_copy_placement_never_labels_its_staged_copy_a_second_name(
         _hold(mp, lambda p: p == dest or _is_staged_store(p))
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) != 0
     capsys.readouterr()
-    # Positive controls: the copy was placed and kept by the held unlink, and the same-file test
-    # was reached and could not answer, so the path under test ran.
-    assert dest.exists() and unanswered == [str(dest)], unanswered
+    # Positive control: the copy was placed and kept by the held unlink, so the path under test
+    # ran. The same-file test is never asked about a copy the placement published.
+    assert dest.exists(), dest
+    assert str(dest) not in asked, asked
     assert any("rollback left a store behind" in m for m in errors.messages), errors.messages
     assert not any("a second name for it" in m for m in errors.messages), errors.messages
     assert not any("staged copy" in m and "kept beside it" in m for m in errors.messages)
