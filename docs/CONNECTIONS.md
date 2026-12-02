@@ -661,7 +661,9 @@ Two read/diagnostic endpoints back the console's connection view (auth + per-cha
   `{"env": key}` and are never resolved; credential fields render as `"***"`). Inbound is per-channel;
   a shared outbound is barred to channel-scoped users. A channel-scoped user gets no `metadata`
   labels, since they are free text that may name another connection, and `metadata_withheld: true`
-  (BACKLOG #6638), so put a runbook such a user needs somewhere it can read.
+  (BACKLOG #6638), so put a runbook such a user needs somewhere it can read. Such a user also gets
+  an inbound's `settings.reply_from`, which names an outbound, as null, with
+  `reply_from_withheld: true`.
 - **`POST /connections/{name}/test`** (`connections:test`) — a **reachability probe** that builds a
   *fresh* connector (never the live one), honors the `[egress]` allowlist fail-closed, and **sends no
   real message** — a socket connect (MLLP/TCP/X12), `SELECT 1` (Database), an HTTP `HEAD` (REST/SOAP),
