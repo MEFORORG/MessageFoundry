@@ -16,8 +16,9 @@ All notable changes to MessageFoundry are documented here. The format follows
   validated.** `POST /connections/{name}/flag` answered such a caller's direction that names
   neither side or is missing, and a name that fails the connection-name rule, with a 422 and no
   `auth.channel_denied` row. It now answers each with the 403 and the row it gives any other
-  target outside the caller's scope. **This turns those 422s into 403s for such a caller.** A JSON
-  body that does not parse is still a 422 with no row. An all-channels caller still gets the 422.
+  target outside the caller's scope. **This turns those 422s into 403s for such a caller.** A body
+  sent as JSON that does not parse is still a 422 with no row, as is any other fault in a request
+  whose name and direction pass. An all-channels caller still gets the 422.
   (`BACKLOG #6638`)
 - **A channel-scoped reader sees no alert rule id or connection labels.** `GET /security/posture`
   labels a credential-reminder-silencing alert rule by its position alone for such a reader, as

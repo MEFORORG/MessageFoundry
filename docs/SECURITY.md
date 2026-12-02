@@ -2488,7 +2488,9 @@ the same permission set on the same method reds CI until it is listed here.
 > `auth.gate_refused` and `auth.mfa_denied`). An admitted caller's grant row is written under the
 > shipped default of `[security].audit_all_authorization_decisions`; with that switch off it is
 > written on the POST routes, whose permissions are in the sensitive set, and not on the GET routes.
-> The console checks the rule before it calls in. `record_channel_denied`
+> The console checks the rule before it calls in, except on its flag route, which hands a
+> channel-scoped caller's raw name to `refuse_connection_flag` first so the refusal is audited
+> (BACKLOG #6638); there the bound below is the only one. `record_channel_denied`
 > in `messagefoundry/api/message_scope.py`, which writes every `auth.channel_denied` row the API and
 > the console seam record (`audit_channel_denied` and `refuse_a_channel_scoped_reader` call it), checks the name it is given against the rule too, and records a name
 > that fails it as no channel, so `audit_log.channel_id` never holds a caller-chosen string of
@@ -2548,12 +2550,16 @@ the same permission set on the same method reds CI until it is listed here.
 > and its `connection_flag_set` row to the shared store. What that method refuses is in its
 > docstring. Both flag routes, the JSON route and the web console's twin, run this refusal on
 > the request's raw name and direction before they validate either (BACKLOG #3378, #6638). So a
-> scoped caller's malformed request, such as a direction that names neither side or is missing,
-> or a name that fails the connection-name rule, gets the 403 and a denial row, the last naming
-> no channel. A JSON body that does not parse is still a 422 with no row, for every caller: the
-> framework refuses it before the JSON route's refusal runs. An all-channels caller gets the 422
-> for a malformed name or body, and on the console 404 for a direction that names neither side,
-> with no row.
+> scoped caller whose direction names neither side or is missing, or whose name fails the
+> connection-name rule, gets the 403 and a denial row marked `"flag_direction_not_inbound": true`
+> for the direction, the row naming no channel for a bad name. Only the name and the direction
+> are read first: a scoped caller's request on its own inbound with any other fault, such as a
+> `flagged` that is not a boolean or an unknown key, is still a 422 with no row. So is a body
+> sent as JSON (`application/json` or `+json`) that does not parse, for every caller, since the
+> framework refuses it before the JSON route's refusal runs; a body sent as any other type names
+> no direction to a scoped caller, so it is refused. An all-channels caller gets the 422 for a
+> malformed name or body, and on the console 404 for a direction that names neither side, with no
+> row.
 > `GET /alerts/rules` shows a scoped caller
 > only the rules that name no connection outside its scope: `connection` is `*` or a name in its
 > scope, and `control_target` is unset or in it. Each name a rule carries must also be an inbound
