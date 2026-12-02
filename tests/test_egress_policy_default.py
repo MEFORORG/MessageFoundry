@@ -24,6 +24,7 @@ from messagefoundry.__main__ import main
 from messagefoundry.api.app import create_managed_app
 from messagefoundry.config.models import ConnectorType, Destination, Source
 from messagefoundry.config.settings import EgressSettings, load_settings
+from messagefoundry.config.tls_policy import HopPosture, active_hop_posture
 from messagefoundry.config.wiring import (
     ConnectionSpec,
     InboundConnection,
@@ -68,8 +69,10 @@ def test_the_settings_model_denies_an_unlisted_destination() -> None:
     with pytest.raises(WiringError, match="block_unlisted_outbound"):
         build_destination(_mllp("unlisted.example"), egress=EgressSettings())
     # Control: the audited opt-out still restores the per-list posture, so the refusal above is the
-    # default speaking and not a host the seam refuses for some other reason.
-    build_destination(_mllp("unlisted.example"), egress=EgressSettings(deny_by_default=False))
+    # default speaking and not a host the seam refuses for some other reason. Non-enforcing, as serve
+    # stamps at [security].enforcement = warn: unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527).
+    with active_hop_posture(HopPosture(enforcing=False)):
+        build_destination(_mllp("unlisted.example"), egress=EgressSettings(deny_by_default=False))
 
 
 def test_settings_loaded_with_no_security_section_deny(tmp_path: Path) -> None:
@@ -92,7 +95,9 @@ def test_every_seam_requires_an_explicit_policy(
 
 def test_the_build_seam_refuses_with_a_listed_control() -> None:
     policy = EgressSettings(allowed_mllp=["partner.example:2575"])
-    build_destination(_mllp("partner.example"), egress=policy)  # listed: builds
+    # Non-enforcing, as serve stamps at [security].enforcement = warn: unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527).
+    with active_hop_posture(HopPosture(enforcing=False)):
+        build_destination(_mllp("partner.example"), egress=policy)  # listed: builds
     with pytest.raises(WiringError, match="allowed_mllp"):
         build_destination(_mllp("other.example"), egress=policy)
     db_source = Source(
@@ -140,6 +145,9 @@ async def test_a_stock_runner_policy_denies(tmp_path: Path) -> None:
             _registry(tmp_path),
             store,
             egress=EgressSettings(allowed_mllp=["partner.example"]),
+            hop_posture=HopPosture(
+                enforcing=False
+            ),  # unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527)
         )
         listed.build_check(listed.registry)
     finally:
