@@ -16,11 +16,13 @@ endpoints and keys are synthetic.
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import inspect
 import ssl
 import urllib.request
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -85,6 +87,31 @@ async def _chat(app: object) -> int:
     return r.status_code
 
 
+async def _chat_and_join_workers(app: object) -> int:
+    """``_chat``, with the route's ``asyncio.to_thread`` calls run on a pool of their own that is
+    shut down and joined before this returns, for a test that then asks whether anything still
+    holds what the route built.
+
+    A ``to_thread`` worker completes the call's future and only then drops its work item, which
+    holds the call (``AiBroker.chat`` bound to the broker, so the opener and its context). The
+    loop can resume the route, finish the request and run the caller's next line in between, and
+    on a loaded runner a worker can wait there for longer than all of that takes. A strong
+    reference from a live thread's frame is not something ``gc.collect`` frees, so without the
+    join a liveness check races that worker. Joining the pool's threads ends their frames, so only
+    what the engine and the app hold can keep the context alive afterwards. The loop is then
+    given a fresh pool, so later ``to_thread`` calls, the fixtures' teardown included, still run;
+    the loop's earlier pool is no longer referenced, and its idle workers exit once it is
+    collected."""
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(thread_name_prefix="test-ai-chat")
+    loop.set_default_executor(pool)
+    try:
+        return await _chat(app)
+    finally:
+        pool.shutdown(wait=True)
+        loop.set_default_executor(ThreadPoolExecutor())
+
+
 async def test_two_apps_each_hold_their_own_anchored_opener(
     engine: Engine,  # noqa: F811 - the imported fixture
     monkeypatch: pytest.MonkeyPatch,
@@ -126,10 +153,10 @@ async def test_an_app_whose_anchor_stops_narrowing_lets_its_held_context_go(
     app = create_app(
         engine, ai_settings=ai, allow_no_auth=True, tls_settings=TlsSettings(crl_file=pki.crl_file)
     )
-    assert await _chat(app) == 200
+    assert await _chat_and_join_workers(app) == 200
     assert _still_held(seen[0])  # the control: held while the app's anchor narrows
     app.state.tls_settings = TlsSettings()
-    assert await _chat(app) == 200
+    assert await _chat_and_join_workers(app) == 200
     assert not _still_held(seen[0])
 
 
@@ -150,7 +177,7 @@ async def test_nothing_outside_the_app_holds_its_anchored_opener(
         allow_no_auth=True,
         tls_settings=TlsSettings(crl_file=pki.crl_file),
     )
-    assert await _chat(app) == 200
+    assert await _chat_and_join_workers(app) == 200
     assert _still_held(seen[0])  # the control: held while the app holds it
     app.state.ai_opener_slot = None
     assert not _still_held(seen[0])

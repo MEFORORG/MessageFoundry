@@ -1266,6 +1266,30 @@ def test_a_ctrl_c_under_asyncio_runs_own_handler_still_ends_in_an_exit_code() ->
     assert proc.terminated.is_set()
 
 
+async def _run_until_a_timeout_once_the_child_waits(
+    sup: Supervisor, specs: list[ShardSpec], proc: _Proc, *, install_signal_handlers: bool
+) -> int:
+    """``_run_supervisor`` under the caller's own timeout, which expires once the supervisor is
+    waiting on ``proc``, so the timeout always lands while a child is up and the drain has one to
+    stop. ``asyncio.wait_for`` is this same ``asyncio.timeout`` scope, so the cancellation is the
+    one a ``wait_for`` deadline makes. A fixed deadline instead raced the supervisor's start: on a
+    loaded runner it could expire before the first spawn, so no child was ever started or
+    stopped."""
+    async with asyncio.timeout(None) as deadline:
+
+        async def expire_once_the_child_waits() -> None:
+            await proc.waiting.wait()
+            deadline.reschedule(asyncio.get_running_loop().time())
+
+        expiry = asyncio.create_task(expire_once_the_child_waits())
+        try:
+            return await _run_supervisor(
+                sup, specs, install_signal_handlers=install_signal_handlers
+            )
+        finally:
+            expiry.cancel()
+
+
 @pytest.mark.timeout(30)
 def test_a_timeout_under_asyncio_runs_own_handler_is_still_raised() -> None:
     # asyncio.run's SIGINT handler is installed, but has taken no Ctrl-C, so the main task's
@@ -1279,8 +1303,8 @@ def test_a_timeout_under_asyncio_runs_own_handler_is_still_raised() -> None:
             return proc
 
         sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
-        return await asyncio.wait_for(
-            _run_supervisor(sup, specs, install_signal_handlers=False), 0.5
+        return await _run_until_a_timeout_once_the_child_waits(
+            sup, specs, proc, install_signal_handlers=False
         )
 
     signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -1307,8 +1331,8 @@ def test_an_outside_cancel_off_the_main_thread_is_still_raised() -> None:
             return proc
 
         sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
-        return await asyncio.wait_for(
-            _run_supervisor(sup, specs, install_signal_handlers=True), 0.5
+        return await _run_until_a_timeout_once_the_child_waits(
+            sup, specs, proc, install_signal_handlers=True
         )
 
     def worker() -> None:
@@ -1320,6 +1344,7 @@ def test_an_outside_cancel_off_the_main_thread_is_still_raised() -> None:
     thread = threading.Thread(target=worker)
     thread.start()
     thread.join(20)
+    assert not thread.is_alive()
     assert proc.terminated.is_set()
     [result] = outcome
     assert isinstance(result, TimeoutError)
