@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from messagefoundry.config.tls_policy import HopPosture
     from messagefoundry.config.wiring import Registry
     from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
+    from messagefoundry.pipeline.dr_backup import RestoreCleanupError, RestoreResult
     from messagefoundry.pipeline.security_notify import NoticeAuditSink, SecurityEventNotifier
     from messagefoundry.store.base import AdminStore, Store
     from messagefoundry.store.custody_host import MintedCustody
@@ -14841,14 +14842,23 @@ def _restore(args: argparse.Namespace) -> int:
     refuses anything but a ``PASS``, then decrypts it and writes the store to ``--to``. A config-only
     archive carries no store, so ``--to`` refuses one, and ``--config-to`` alone writes its config
     bundle instead. **Never overwrites:** an existing destination is refused rather than clobbered.
-    PHI-safe output (paths, counts, fingerprints — never a body or key bytes)."""
+    It also refuses, before anything is written, an archive older than ``--max-age-days`` and one
+    whose age is unknown or in the future, unless ``--allow-old-archive`` is given (BACKLOG #2614).
+    PHI-safe output (paths, counts, fingerprints — never a body or key bytes).
+
+    Exit 0 on a whole restore. A restore that completed but whose staging teardown failed still
+    prints what it restored and the re-apply notice, then the leftover, and exits 1 (BACKLOG #5097).
+    A refusal, a failure and an OS error exit 1; a store key or cipher that cannot be resolved
+    exits 2."""
     from messagefoundry.last_resort import run_guarded
     from messagefoundry.pipeline.dr_backup import (
         RESTORE_NEEDS_A_DESTINATION,
         BackupError,
+        RestoreCleanupError,
         join_before_checks,
         run_restore,
     )
+    from messagefoundry.redaction import safe_exc
 
     # Before the settings load, so a broken service config cannot hide this usage error.
     if args.to is None and args.config_to is None:
@@ -14879,6 +14889,10 @@ def _restore(args: argparse.Namespace) -> int:
                 max_age_seconds=None if args.allow_old_archive else args.max_age_days * 86400,
             )
         )
+    except RestoreCleanupError as exc:
+        # BACKLOG #5097: the restore is in place, so this is not "restore failed". What it restored
+        # and what to re-apply print as on success; the leftover follows, and the exit stays 1.
+        return _report_restore_cleanup_failure(exc, as_json=args.json, archive=args.archive)
     except BackupError as exc:
         # BACKLOG #2614: the primitive states the age; the override is this command's to name.
         hint = ""
@@ -14894,12 +14908,41 @@ def _restore(args: argparse.Namespace) -> int:
         )
     except _key_unresolved() as exc:  # BACKLOG #3471: it reached the dispatch floor
         return _emit_key_unresolved(exc, as_json=args.json)
+    except OSError as exc:
+        # BACKLOG #5097: one the primitive does not translate, such as an unreadable archive or
+        # destination before the staging starts. A refusal line, not the dispatch floor's traceback.
+        return _emit_error(f"restore failed (os): {safe_exc(exc)}", as_json=args.json)
 
+    payload = _restore_payload(result)
+    if args.json:
+        _print_json(payload, compact=True)
+    else:
+        _print_restore_summary(result, payload, archive=args.archive)
+    return 0
+
+
+def _report_restore_cleanup_failure(
+    exc: RestoreCleanupError, *, as_json: bool, archive: str
+) -> int:
+    """Report a restore that completed but whose staging teardown failed (BACKLOG #5097): what was
+    restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
+    the leftover needs the operator, and never as "restore failed", because the restore did not."""
+    message = f"restore completed, cleanup failed (cleanup): {exc}"
+    if exc.result is None:
+        return _emit_error(message, as_json=as_json, code="cleanup")
+    payload = _restore_payload(exc.result)
+    if as_json:
+        return _emit_error(message, as_json=True, code="cleanup", extra={"restored": payload})
+    _print_restore_summary(exc.result, payload, archive=archive)
+    return _emit_error(message, as_json=False)
+
+
+def _restore_payload(result: RestoreResult) -> dict[str, object]:
+    """The ``restore`` command's JSON summary of what it restored (PHI-free)."""
     from messagefoundry.pipeline.alerts import utc_or_unknown
-    from messagefoundry.pipeline.dr_backup import restored_accounts_notice
     from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
 
-    payload = {
+    return {
         "archive": result.archive_path,
         "archive_sha256": result.archive_sha256,
         "archive_created_at": utc_or_unknown(result.archive_created_at),
@@ -14918,11 +14961,19 @@ def _restore(args: argparse.Namespace) -> int:
         "config_dir": result.config_dir,
         "config_files": result.config_files,
     }
-    if args.json:
-        _print_json(payload, compact=True)
-    elif result.store_path is None:
+
+
+def _print_restore_summary(
+    result: RestoreResult, payload: dict[str, object], *, archive: str
+) -> None:
+    """Print the ``restore`` command's text summary: what was restored, the archive's age and
+    newest audit time, and what to re-apply by hand."""
+    from messagefoundry.pipeline.dr_backup import restored_accounts_notice
+    from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
+
+    if result.store_path is None:
         print(
-            f"OK: restored the config bundle of the CONFIG-ONLY archive {args.archive}: "
+            f"OK: restored the config bundle of the CONFIG-ONLY archive {archive}: "
             f"{result.config_files} file(s) into {result.config_dir}"
         )
         print(f"  encrypted={result.encrypted} key_id={result.key_id}")
@@ -14933,7 +14984,7 @@ def _restore(args: argparse.Namespace) -> int:
             f"{RESTORE_ROLLBACK_NOTICE}"
         )
     else:
-        print(f"OK: restored {result.store_path} ({result.store_bytes} bytes) from {args.archive}")
+        print(f"OK: restored {result.store_path} ({result.store_bytes} bytes) from {archive}")
         print(
             f"  encrypted={result.encrypted} key_id={result.key_id} row_counts={result.row_counts}"
         )
@@ -14944,7 +14995,6 @@ def _restore(args: argparse.Namespace) -> int:
             f"{payload['last_audit_at']}"
         )
         print(f"  {restored_accounts_notice(result.sessions_revoked)}")
-    return 0
 
 
 def _ai_policy(args: argparse.Namespace) -> int:

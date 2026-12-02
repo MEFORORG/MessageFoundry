@@ -133,6 +133,7 @@ __all__ = [
     "RestoreResult",
     "VerifyResult",
     "BackupError",
+    "RestoreCleanupError",
     "RESTORE_NEEDS_A_DESTINATION",
     "run_restore",
     "run_restore_verify",
@@ -478,6 +479,17 @@ class RestoreResult:
     #: How many unrevoked sessions the restore ended in the store it placed, expired ones never
     #: purged included (BACKLOG #2614, #5095).
     sessions_revoked: int = 0
+
+
+class RestoreCleanupError(BackupError):
+    """Kind ``cleanup``: the restore completed and is in place, and only its staging teardown
+    failed (BACKLOG #5097). ``result`` is the whole restore's own :class:`RestoreResult`, so the
+    caller can still report what was restored, the audit time, the session count and the re-apply
+    notice, rather than reading the refusal as a failed restore."""
+
+    def __init__(self, message: str, *, result: RestoreResult | None) -> None:
+        super().__init__("cleanup", message)
+        self.result = result
 
 
 class _HashingReader:
@@ -5781,7 +5793,8 @@ def _restore_blocking(
     directory marked for the next sweep. That is a leftover, not a restore to undo -- undoing it would
     delete a placed, verified store to answer a directory that could not be deleted. Where a file in
     it could not be emptied, as the extracted store hard-linked to the placed one cannot be, it raises
-    ``BackupError("cleanup", ...)`` naming the directory, with the store and bundle intact; where
+    :class:`RestoreCleanupError` (kind ``cleanup``) naming the directory and carrying the whole
+    restore's result, with the store and bundle intact; where
     every file was emptied, it returns the result and the teardown logs the empty leftover.
 
     **``dest_store_path`` is ``None`` only for a CONFIG-ONLY archive's bundle (vault BACKLOG #5233).**
@@ -5891,6 +5904,9 @@ def _restore_blocking(
     spared_item: Path | None = None
     spared_reason = _SPARE_RESTORED
     config_written: list[Path] = []
+    # Set where the restore completes, so a teardown that fails after it can still hand the
+    # caller what was restored (BACKLOG #5097).
+    result: RestoreResult | None = None
     try:
         # Stage on the DESTINATION volume, not the system temp dir: the extracted store is then placed
         # by a hard link rather than a second multi-GB copy, and the decrypted PHI never lands on a
@@ -6215,6 +6231,20 @@ def _restore_blocking(
                 )
             # The restore is whole from here. Nothing after this line may roll it back.
             completed = True
+            result = RestoreResult(
+                archive_path=archive_path,
+                store_path=str(dest_store_path) if dest_store_path is not None else None,
+                store_bytes=store_bytes,
+                row_counts=row_counts,
+                encrypted=encrypted,
+                key_id=key_id,
+                config_dir=str(config_dest) if config_dest is not None else None,
+                config_files=config_files,
+                archive_sha256=archive_sha256,
+                archive_created_at=archive_created_at,
+                last_audit_at=last_audit_at,
+                sessions_revoked=sessions_revoked,
+            )
         except BaseException as exc:
             if published and dest_store_path is not None:
                 # The placed store goes before the teardown, not with the rest of the rollback
@@ -6321,14 +6351,14 @@ def _restore_blocking(
                     intact.append(f"the restored store at {dest_store_path}")
                 if config_dest is not None:
                     intact.append(f"the config bundle at {config_dest}")
-                raise BackupError(
-                    "cleanup",
+                raise RestoreCleanupError(
                     join_before_checks(
                         f"the restore completed, but {leftover}",
                         ". ",
                         f"Intact: {', and '.join(intact)}. Do not re-run the restore; the "
                         "destination is now in use.",
                     ),
+                    result=result,
                 )
     finally:
         if published and not completed and not rolled_back:
@@ -6341,20 +6371,10 @@ def _restore_blocking(
             # After the staging directory's own teardown and the rollback, so each is empty again.
             _remove_made_dirs(made_dirs)
 
-    return RestoreResult(
-        archive_path=archive_path,
-        store_path=str(dest_store_path) if dest_store_path is not None else None,
-        store_bytes=store_bytes,
-        row_counts=row_counts,
-        encrypted=encrypted,
-        key_id=key_id,
-        config_dir=str(config_dest) if config_dest is not None else None,
-        config_files=config_files,
-        archive_sha256=archive_sha256,
-        archive_created_at=archive_created_at,
-        last_audit_at=last_audit_at,
-        sessions_revoked=sessions_revoked,
-    )
+    if result is None:
+        # Unreachable: only the completed store route gets here, and it set the result.
+        raise BackupError("restore", "the restore ended without a result")
+    return result
 
 
 def _staging_refusal(parent: Path, anchor: Path, exc: OSError) -> str:
