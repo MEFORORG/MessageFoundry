@@ -55,8 +55,9 @@
     only an address on the PC that holds it; reach another PC's seat by its seat id. A seat id written
     before the change is the old path-only key. It is still accepted, and the mail goes to the box that
     seat's worktree and host key to now, never to the old box, which every PC at that path reads. A
-    record under it that names no host is refused, and so is any seat record that names no worktree:
-    neither can be keyed to one PC's box.
+    record under it that names no host is refused, and so is a seat id none of whose records names a
+    worktree (under an old path-only id, one whose newest record names none): neither can be keyed to
+    one PC's box. A newer record naming no worktree does not hide an older one under a current id.
     A cwd is matched case-insensitively and EXACTLY, never by prefix: every worktree cwd in this repo is
     an extension of the primary checkout's path, so a prefix match resolves any peer to some arbitrary
     worktree. VS Code also records a lowercase drive letter where the Desktop app records an uppercase
@@ -255,7 +256,7 @@ function Get-EndedSeatWarning {
 
 function Resolve-SeatRecipient {
     # A seat id -> the mailbox it names, or $null when the registry holds no such seat. Returns the
-    # newest readable record's worktree and host for the message's `to` block, as recorded facts.
+    # worktree and host of the record chosen below, for the message's `to` block, as recorded facts.
     #
     # The id shape is ConvertTo-BoxKey's output: a lowercase slug, a dash, eight hex. Anything else
     # cannot be a box key, so it is never looked up -- a bare worktree NAME must keep failing loudly.
@@ -263,14 +264,52 @@ function Resolve-SeatRecipient {
     if ($Id -cnotmatch '\A[a-z0-9._-]+-[0-9a-f]{8}\z' -or $Id.StartsWith('.')) { return $null }
     $dir = Join-Path $SeatsDir $Id
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+    # The NEWEST RECORD THAT NAMES A WORKTREE, not the newest file (#8251 item 46, the shadowing
+    # retire-handoffs fixed for BACKLOG #5598). At least -SessionId, a CLI run and the shared
+    # nosid.json write other sessions' records into this box, so a newer record with a blank or
+    # missing worktree, or a file that parses to no record at all, would shadow an older record
+    # that keys the box, and refuse a send it can address. The worktree and the host are taken from
+    # the same record. A worktree is named only as non-blank text; anything else names none.
+    #
+    # EXCEPT UNDER A LEGACY ID, the path-only key below, and wherever else the older record does not
+    # key this box. A legacy box is shared by every PC at the path, so a skipped newer record may be
+    # this PC's and the older one another PC's, and keying by the older record's host could queue the
+    # mail to a box this seat's session never drains. There the newest parsed file decides, as it did
+    # before, and one naming no worktree refuses.
+    $namesWorktree = {
+        param($r)
+        $r.PSObject.Properties.Name -contains 'worktree' -and $r.worktree -is [string] -and $r.worktree.Trim()
+    }
+    # A newer file is skipped only for a record that VERIFIABLY keys this box: its worktree and host
+    # give back $Id through ConvertTo-BoxKey. Anything else -- a legacy id, a record whose spelling
+    # keys elsewhere, a host that cannot be read -- falls back to the newest parsed file, as before.
     $best = $null
+    $newest = $null
+    $parsed = $false
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter *.json -File -EA SilentlyContinue |
             Sort-Object LastWriteTimeUtc -Descending)) {
-        try { $best = Read-CoordText $f.FullName | ConvertFrom-Json -EA Stop; break } catch { }
+        try { $rec = Read-CoordText $f.FullName | ConvertFrom-Json -EA Stop } catch { continue }
+        if (-not $parsed) { $newest = $rec; $parsed = $true }
+        if ($rec -isnot [System.Management.Automation.PSCustomObject]) { continue }
+        if (& $namesWorktree $rec) { $best = $rec; break }
     }
     # A directory with no readable record is not evidence a seat exists; refuse rather than mint.
-    if ($null -eq $best) { return $null }
-    $wt = if ($best.PSObject.Properties.Name -contains 'worktree') { [string]$best.worktree } else { '' }
+    if (-not $parsed -or $null -eq $newest) { return $null }
+    if ($null -eq $best) { $best = $newest }
+    if (-not [object]::ReferenceEquals($best, $newest)) {
+        $keysHere = $false
+        try {
+            $bestHost = Get-CoordRecordHost $best
+            $keysHere = $bestHost -and $bestHost -ne $script:CoordUnreadableHost -and
+                $Id -ceq (ConvertTo-BoxKey -Path ([string]$best.worktree) -HostName $bestHost)
+        } catch { $keysHere = $false }
+        if (-not $keysHere) { $best = $newest }
+    }
+    if ($best -isnot [System.Management.Automation.PSCustomObject]) {
+        throw ("Refusing to send: seat '$Id' is in the shared seat registry, but the record read for it " +
+            "names no worktree, so its mailbox cannot be keyed. Send to the worktree path instead.")
+    }
+    $wt = if (& $namesWorktree $best) { [string]$best.worktree } else { '' }
     $seatHost = Get-CoordRecordHost $best
     # A SEAT ID PUBLISHED BEFORE THE HOST JOINED THE KEY is the old path-only key. Mail is never
     # written under it: on a shared root every PC at that path would read that box. It goes to the box
@@ -282,7 +321,7 @@ function Resolve-SeatRecipient {
     # throw rather than return $null: the seat IS in the registry, so the caller's "not a seat id"
     # would send the operator looking for a typo.
     if (-not $wt.Trim()) {
-        throw ("Refusing to send: seat '$Id' is in the shared seat registry, but its newest record " +
+        throw ("Refusing to send: seat '$Id' is in the shared seat registry, but the record read for it " +
             "names no worktree, so its mailbox cannot be keyed. Send to the worktree path instead.")
     }
     $key = $Id

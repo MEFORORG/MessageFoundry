@@ -674,19 +674,9 @@ if ($Name) {
 # --- One decision pass; two renderers ------------------------------------------------------------
 $idleCut = (Get-Date).AddHours(-1 * $IdleHours)
 
-# Occupancy signal 2, read for every pass that asks it: the newer of the private git metadata
-# (Get-WorktreeActivity) and the working tree (Get-WorkingTreeActivity, the read
-# finished-worktree-removal.ps1 holds to the same window), with which reading it was. The working
-# tree is what sees a test, lint or mypy run that touched no git metadata (BACKLOG #5603). When is
-# $null, and What names the reading, when either cannot be read: an unreadable tree is never idle.
-function Get-TreeActivity([string]$Path) {
-    $git = Get-WorktreeActivity -Path $Path
-    if ($null -eq $git) { return [pscustomobject]@{ When = $null; What = 'git metadata unreadable' } }
-    $tree = Get-WorkingTreeActivity -Path $Path
-    if ($null -eq $tree) { return [pscustomobject]@{ When = $null; What = 'working tree unreadable, or a cache too big to date' } }
-    if ($tree -gt $git) { return [pscustomobject]@{ When = $tree; What = 'the working tree was written' } }
-    return [pscustomobject]@{ When = $git; What = 'git metadata was touched' }
-}
+# Occupancy signal 2, read for every pass that asks it, is Get-TreeActivity in worktree-gates.ps1:
+# the newer of the git metadata and the working tree, the reading finished-worktree-removal.ps1
+# holds to the same window, with which reading it was.
 
 # Test-WorktreeClean, the ONE cleanliness routine (decision pass, report-only pass, and the re-check
 # immediately before removal), lives in worktree-gates.ps1 so the nightly .claude/worktrees removal

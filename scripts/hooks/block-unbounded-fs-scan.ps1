@@ -36,6 +36,9 @@
 # `cat <<'EOF'\n EOF\ncat <<C\nEOF\ncat <<'B'\n B\ncat <<D\nB\nfind /proc\nD\nC`. And some walks after a
 # `$'...'` delimiter holding an escape, which no reading expands, as in
 # `cat <<$'E\x4fF'\ncat <<B\nEOF\nfind /proc\nB`.
+# Nor does it catch a walk only the keyword readings see (`((` glued to a keyword, #8251 item 50)
+# once those readings spend $KEYWORD_BUDGET_MS of wall clock, which a large command can on any
+# machine, so whether it is caught depends on the machine and its load.
 #
 # FALSE DENIES FROM Get-BashHeredocView, on text bash only reads as data. This view adds false
 # denies, at least: the body of a glued or second opener on a line the bash mask hid, in a command
@@ -58,6 +61,38 @@
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# WHERE A GLUED `((` STILL OPENS ARITHMETIC (#8251 item 50). Bash reads `if((x << y))` as
+# `if ((x << y))`. Matched, ending where the `((` starts: a reserved word a command may follow with
+# no blank (if, then, else, elif, do, while, until, `{` and `!`), itself starting a word or
+# following a `)` (`))do((`); or the `()` of a function definition glued to its name (`f()((`). A
+# `((` glued to any other word (`time((`, `coproc((`, a spaced `f ()((` and a case pattern's
+# `x)((`, at least) is still not read as arithmetic.
+# IT IS AN ADDED READING, NEVER A CHANGE TO ONE. Read in place, it moved the views main reads: a
+# `((` nested in a keyword site was no longer a site of its own, and nested keyword sites spent the
+# refined view's budget, so walks main denied were allowed (review round-8628aed6a1). So the
+# refined view and Get-SiteTexts read it only under -Keyword, and the loop below builds those
+# readings as extra views, after every view main builds, only for a command $KEYWORD_GLUED_ARITHMETIC
+# matches. Like every added view, they can only add a deny.
+$KEYWORD_BEFORE_ARITHMETIC = [regex]::new(
+    '\G(?<=(?:(?:\A|[\s;&|(`)])(?:if|then|else|elif|do|while|until|\{|!))|[A-Za-z0-9_]\(\))')
+$KEYWORD_GLUED_ARITHMETIC = [regex]::new(
+    '(?:(?:\A|[\s;&|(`)])(?:if|then|else|elif|do|while|until|\{|!)|[A-Za-z0-9_]\(\))\(\(')
+# ONE WALL-CLOCK BUDGET FOR BOTH KEYWORD PASSES, started when the first of them starts. This guard
+# shares the hook timeout (.claude/settings.json) with the guards shell-guard-dispatch.ps1 runs after
+# it, afk-tripwire among them, and a timeout lets the command run unrecorded; on a 64K command the
+# keyword passes took about 11 to 21 s more than main. Past the budget they give up as Get-SiteTexts
+# does past its step budget: they add nothing more, and the bounds they added but the loop has not
+# judged are dropped, so the verdict is the allow main's views reached. The guard then spends about
+# this much over main, plus the one mask, text or view a pass is reading when the budget runs out,
+# which is checked only between them. A wall clock, unlike the step budgets, gives a verdict that can differ
+# between runs; the header's list of misses names the walk that costs.
+$KEYWORD_BUDGET_MS = 2000
+$KeywordClock = [System.Diagnostics.Stopwatch]::new()
+# A clock no keyword pass started is never spent, whatever the budget. Every caller today reads it
+# after a pass has started the clock, so the IsRunning test changes none of them; it keeps this in
+# step with the judging loop's inlined copy, which is the one that guards main's judging.
+function Test-KeywordBudgetSpent { return $KeywordClock.IsRunning -and $KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS }
 
 function Deny {
     param([string]$Reason)
@@ -428,7 +463,9 @@ function Add-BodySubstitutions([string]$Body, $Into, $Seen, $Spent, [int]$Cap) {
 # opened on a line gets its own body, and each terminator line stays visible. The delimiter is read in place, never from a
 # slice of the text. Past a processed-character budget it gives up and returns $null, and the
 # caller then adds nothing. It still does not read at least these, which stay as the bash view
-# reads them: a spaced shift in a command with no quote, `((` glued to a keyword (`do((`), a
+# reads them: a spaced shift in a command with no quote, `((` glued to a word (read, with
+# -Keyword only, after the words $KEYWORD_BEFORE_ARITHMETIC matches, until $KEYWORD_BUDGET_MS is
+# spent; #8251 item 50), a
 # substitution in the body of a heredoc whose delimiter is unquoted, a glued opener after a bare
 # `(` or later on a line that opened arithmetic, a `$((cmd) )` nested inside arithmetic, a case
 # pattern's `)`, a terminator compared after trimming, delimiters such as `<<END-X` and
@@ -437,7 +474,7 @@ function Add-BodySubstitutions([string]$Body, $Into, $Seen, $Spent, [int]$Cap) {
 # and a `$((cmd) )` nested inside arithmetic, and for some nestings past this view's budget; this
 # view is unchanged. Add-HeredocSubstitutions, above, reads a third, a substitution in the body
 # of a heredoc whose delimiter is unquoted, with the limits its own comment names.
-function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
+function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined, [switch]$Keyword) {
     if ($Text.IndexOf('"') -lt 0 -and $Text.IndexOf("'") -lt 0) { return $Text }
     if ($Plain) {
         $sb = [System.Text.StringBuilder]::new($Text.Length)
@@ -496,6 +533,7 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
         # An unquoted `[` earlier on the line: bash reads a subscript such as `a[ x<<y ]=1` whole.
         $bracketOnLine = $false
         $steps = 0
+        $clockTick = 0
         $budget = 8 * $Text.Length + 4096
         $delimRe = [regex]::new('\G-?[ \t]*(?:''([^''\n]+)''|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))')
         $newSave = {
@@ -514,6 +552,8 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
     while ($n -lt $Text.Length) {
         if ($Refined) {
             if (++$steps -gt $budget) { return $null }
+            # Under -Keyword, the keyword passes' shared clock too ($KEYWORD_BUDGET_MS says why).
+            if ($Keyword -and (++$clockTick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
             if ($bodyQ.Count -gt 0) {
                 $end = $Text.IndexOf("`n", $n)
                 if ($end -lt 0) { $end = $Text.Length }
@@ -698,7 +738,8 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
                 }
             }
             if ($ch -ceq '(' -and $next -ceq '(') {
-                $key = if ($wordStart -and $braceDepth -eq 0) { & $siteKey $n } else { $null }
+                $atWord = $wordStart -or ($Keyword -and $KEYWORD_BEFORE_ARITHMETIC.IsMatch($Text, $n))
+                $key = if ($atWord -and $braceDepth -eq 0) { & $siteKey $n } else { $null }
                 if ($null -ne $key -and -not $subshellSites.Contains($key)) {
                     $saves.Add((& $newSave $n $key))
                     $arithOnLine = $true
@@ -1043,7 +1084,8 @@ function Hide-PowerShellSpans([string]$Text) {
 # single-quoted text, `$'...'` text, and the body of a heredoc whose delimiter is quoted. This pass
 # skips all three, and it also skips the body of a heredoc whose delimiter is unquoted. It still does
 # not read at least these:
-#   - a case pattern's `)`, and a `((` glued to a keyword;
+#   - a case pattern's `)`, and a `((` glued to a word (with -Keyword, a word
+#     $KEYWORD_BEFORE_ARITHMETIC does not match);
 #   - a `$'...'` inside arithmetic. Bash drops its `$` and decodes its escapes before the expansion,
 #     so a substitution in it runs, including one spelled with escapes such as `\x24(`;
 #   - a `'` in the word of a `${x:-...}`, `${x:+...}` or `${x:=...}` within double quotes, or of the
@@ -1058,9 +1100,10 @@ function Hide-PowerShellSpans([string]$Text) {
 #     Add-HeredocSubstitutions, above, reads at least some of these, with the limits it names.
 # Past its step budget it returns $null, and the caller then adds nothing. With -From, it reads a
 # command from that offset inside an open `(` and returns where that `(` closes.
-function Get-SiteTexts([string]$Text, [int]$From = -1) {
+function Get-SiteTexts([string]$Text, [int]$From = -1, [switch]$Keyword) {
     $len = $Text.Length
     $steps = 0
+    $clockTick = 0
     $budget = 8 * $len + 4096
     $frames = [System.Collections.Generic.List[object]]::new()
     $frames.Add(@{ K = 'top'; U = $false; Site = $null; D = 0 })
@@ -1080,6 +1123,8 @@ function Get-SiteTexts([string]$Text, [int]$From = -1) {
     }
     while ($n -lt $len) {
         if (++$steps -gt $budget) { return $null }
+        # Under -Keyword, the keyword passes' shared clock too ($KEYWORD_BUDGET_MS says why).
+        if ($Keyword -and (++$clockTick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
         $f = $frames[$frames.Count - 1]
         $k = $f.K
         $ch = $Text[$n]
@@ -1187,7 +1232,8 @@ function Get-SiteTexts([string]$Text, [int]$From = -1) {
             $wordStart = $false; $n += 2; continue
         }
         if ($ch -ceq '(') {
-            if ($next -ceq '(' -and $wordStart -and $k -cne 'brace' -and -not $f.U) {
+            if ($next -ceq '(' -and ($wordStart -or ($Keyword -and $KEYWORD_BEFORE_ARITHMETIC.IsMatch($Text, $n))) -and
+                $k -cne 'brace' -and -not $f.U) {
                 $s = @{ Brk = $false; S = $n; ILo = $n + 1; IHi = $len; Dec = $null; Unc = $false; NoText = $false
                     Sh = [System.Collections.Generic.List[int]]::new(); Q = [System.Collections.Generic.List[object]]::new() }
                 $sites.Add($s)
@@ -1233,7 +1279,7 @@ function Get-SiteTexts([string]$Text, [int]$From = -1) {
     foreach ($s in $sites) {
         if ($s.Brk -or $s.NoText -or $s.Dec -ceq 'arith' -or -not ($s.Unc -or $null -eq $s.Dec)) { continue }
         if (++$reread -gt 16) { $s.NoText = $true; continue }
-        $end = Get-SiteTexts $Text $s.ILo
+        $end = Get-SiteTexts $Text $s.ILo -Keyword:$Keyword
         if ($null -eq $end) { $s.NoText = $true; continue }
         $s.IHi = [int]$end
         foreach ($t in $sites) {
@@ -1442,11 +1488,33 @@ try {
     $refinedPending = @{ Value = ($tool -cne 'PowerShell' -and
         ($cmd.IndexOf('((', [StringComparison]::Ordinal) -ge 0 -or $cmd.IndexOf('<<', [StringComparison]::Ordinal) -ge 0 -or
          $cmd.IndexOf('$[', [StringComparison]::Ordinal) -ge 0)) }
+    # The keyword readings (#8251 item 50; $KEYWORD_BEFORE_ARITHMETIC says why they are added views).
+    $keywordGlued = $tool -cne 'PowerShell' -and $KEYWORD_GLUED_ARITHMETIC.IsMatch($cmd)
+    $keywordRefinedPending = @{ Value = $keywordGlued }
+    # Both keyword passes run only once every bound main's views add has been judged, so each bound
+    # added after the clock starts is theirs, and the loop drops it once the budget is spent.
+    function Start-KeywordClock {
+        if (-not $KeywordClock.IsRunning) { $KeywordClock.Start() }
+        return -not (Test-KeywordBudgetSpent)
+    }
     function Add-RefinedBounds {
         if (-not $refinedPending.Value) { return $false }
         $refinedPending.Value = $false
         $refinedMask = Hide-QuotedSpans $cmd -Refined
         if ($null -eq $refinedMask) { return $false }
+        $refinedScan = Hide-HeredocBodies $cmd $refinedMask
+        if ($scans -ccontains $refinedScan) { return $false }
+        $before = $bounds.Count
+        Add-ScanBounds $refinedScan
+        return $bounds.Count -gt $before
+    }
+    # The refined view again under -Keyword, judged only once every bound main's views make allows.
+    function Add-KeywordRefinedBounds {
+        if (-not $keywordRefinedPending.Value) { return $false }
+        $keywordRefinedPending.Value = $false
+        if (-not (Start-KeywordClock)) { return $false }
+        $refinedMask = Hide-QuotedSpans $cmd -Refined -Keyword
+        if ($null -eq $refinedMask -or (Test-KeywordBudgetSpent)) { return $false }
         $refinedScan = Hide-HeredocBodies $cmd $refinedMask
         if ($scans -ccontains $refinedScan) { return $false }
         $before = $bounds.Count
@@ -1463,12 +1531,14 @@ try {
     # next is read. Built only for a command holding `((` or `$[`.
     $sitePending = @{ Value = ($tool -cne 'PowerShell' -and
         ($cmd.IndexOf('((', [StringComparison]::Ordinal) -ge 0 -or $cmd.IndexOf('$[', [StringComparison]::Ordinal) -ge 0))
-        Site = $null; Next = 0; Spent = 0 }
+        Site = $null; Next = 0; Spent = 0; Keyword = $false }
     function Add-SiteBounds {
         if (-not $sitePending.Value) { return $false }
+        if ($sitePending.Keyword -and -not (Start-KeywordClock)) { return (Step-KeywordSitePass) }
         if ($null -eq $sitePending.Site) {
-            $sitePending.Site = Get-SiteTexts $cmd
-            if ($null -eq $sitePending.Site) { $sitePending.Value = $false; return $false }
+            $sitePending.Site = Get-SiteTexts $cmd -Keyword:($sitePending.Keyword)
+            if ($null -eq $sitePending.Site) { return (Step-KeywordSitePass) }
+            if ($sitePending.Keyword -and (Test-KeywordBudgetSpent)) { return (Step-KeywordSitePass) }
         }
         $texts = $sitePending.Site.Texts
         $cap = 16 * $cmd.Length + 65536
@@ -1489,7 +1559,7 @@ try {
             $v = Hide-HeredocBodies $t (Hide-QuotedSpans $t)
             if (-not $views.Contains($v)) { $views.Add($v) }
             if ($refine) {
-                $r = Hide-QuotedSpans $t -Refined
+                $r = Hide-QuotedSpans $t -Refined -Keyword:($sitePending.Keyword)
                 if ($null -ne $r) {
                     $v = Hide-HeredocBodies $t $r
                     if (-not $views.Contains($v)) { $views.Add($v) }
@@ -1497,12 +1567,31 @@ try {
             }
             # The whole-command copy is read against the command itself, untagged, so each of its
             # bounds the earlier views already judged is skipped; it differs only at blanked shifts.
+            # A keyword text read past the budget adds no bounds, rather than bounds the loop drops.
+            if ($sitePending.Keyword -and (Test-KeywordBudgetSpent)) { return (Step-KeywordSitePass) }
+            $tag = if ($sitePending.Keyword) { 'keyword site' } else { 'site' }
             if ($entry.Whole) { foreach ($v in $views) { Add-ScanBounds $v $cmd '' } }
-            else { foreach ($v in $views) { Add-ScanBounds $v $t "site $($sitePending.Next)|" } }
+            else { foreach ($v in $views) { Add-ScanBounds $v $t "$tag $($sitePending.Next)|" } }
             return $true
         }
+        return (Step-KeywordSitePass)
+    }
+    function Step-KeywordSitePass {
         $sitePending.Value = $false
         return $false
+    }
+    # The site texts read again under the keyword reading, as added texts with a budget of their own,
+    # for a command $KEYWORD_GLUED_ARITHMETIC matches (#8251 item 50). Last of all, so a slow path in
+    # it can delay only the allow every pass main builds reached, never one of their denies.
+    $keywordSiteStarted = @{ Value = $false }
+    function Add-KeywordSiteBounds {
+        if (-not $keywordGlued) { return $false }
+        if (-not $keywordSiteStarted.Value) {
+            $keywordSiteStarted.Value = $true
+            $sitePending.Value = $true; $sitePending.Keyword = $true
+            $sitePending.Site = $null; $sitePending.Next = 0; $sitePending.Spent = 0
+        }
+        return (Add-SiteBounds)
     }
     # THE UNQUOTED HEREDOC BODIES (BACKLOG #5607) COME LAST, under the same rule as the per-site
     # texts: read only once every earlier bound has been judged and allowed, appended, and a throw
@@ -1609,7 +1698,13 @@ try {
 
     # A segment both views mask alike is checked once.
     $checked = [System.Collections.Generic.HashSet[string]]::new()
-    for ($bi = 0; $bi -lt $bounds.Count -or (Add-PowerShellBounds) -or (Add-RefinedBounds) -or (Add-SiteBounds) -or (Add-HeredocBounds) -or (Add-BashHeredocBounds); $bi++) {
+    for ($bi = 0; $bi -lt $bounds.Count -or (Add-PowerShellBounds) -or (Add-RefinedBounds) -or (Add-SiteBounds) -or (Add-HeredocBounds) -or (Add-BashHeredocBounds) -or
+        (Add-KeywordRefinedBounds) -or (Add-KeywordSiteBounds); $bi++) {
+        # Test-KeywordBudgetSpent inlined, since this runs for every bound. The clock is read only
+        # once running: a budget of 0 or below would otherwise break on main's first bound and allow
+        # every command. Once running, every bound left is a keyword pass's, so the break returns
+        # main's verdict.
+        if ($KeywordClock.IsRunning -and $KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS) { break }
         $b = $bounds[$bi]
         if ($b[2] -le 0) { continue }
         $seg = $b[0].Substring($b[1], $b[2])
