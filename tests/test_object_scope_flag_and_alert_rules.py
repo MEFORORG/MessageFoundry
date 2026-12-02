@@ -199,14 +199,30 @@ async def test_flag_scope_refusal_runs_before_request_validation(
         status, audit = await _raw_flag(c, toml_engine, h, "IB_NOPE", b"{not json")
         assert status == 422
         assert not [a for a in audit if a[0] == "auth.channel_denied"], audit
+        # A body not sent as JSON is not parsed, so it names no direction: refused for a scoped
+        # caller, and the framework's 422 for an all-channels one.
+        good = b'{"direction": "inbound", "flagged": true}'
+        plain = {"content-type": "text/plain"}
+        r = await c.post("/connections/IB_TOML/flag", headers={**h, **plain}, content=good)
+        assert r.status_code == 403, r.text
         hw = await _login(c, "wide")
+        r = await c.post("/connections/IB_TOML/flag", headers={**hw, **plain}, content=good)
+        assert r.status_code == 422, r.text
         for name, content in cases:
             status, audit = await _raw_flag(c, toml_engine, hw, name, content)
             assert status == 422, (name, content)
             assert not [a for a in audit if a[0] == "auth.channel_denied"], audit
-    # The malformed name's row names no channel (BACKLOG #3031).
+    # The malformed name's row names no channel (BACKLOG #3031), and its direction is inbound,
+    # so it carries no direction marker. The four bad bodies and the text/plain one name no
+    # inbound direction, so each of those rows carries the marker.
     rows = await toml_engine.store.list_audit(actor="own", action="auth.channel_denied")
-    assert sum(json.loads(row["detail"]).get("malformed_name") is True for row in rows) == 1
+    details = [json.loads(row["detail"]) for row in rows]
+    assert len(details) == 6, details
+    assert [d for d in details if d.get("malformed_name") is True] == [
+        {"channel": None, "malformed_name": True}
+    ], details
+    marked = {"channel": "IB_TOML", "flag_direction_not_inbound": True}
+    assert details.count(marked) == 5, details
     assert await toml_engine.store.list_connection_flags() == set()
 
 

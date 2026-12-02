@@ -271,7 +271,8 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 reauth_next=_purge_confirm_continuation,
             )
         ),
-        # NOT annotated, unlike every other name on this surface, and the reason is an audit
+        # NOT annotated, like the flag route's name and unlike the other names on this surface,
+        # and the reason is an audit
         # row. FastAPI validates a query parameter before the handler body, so a 422 here would
         # return BEFORE the channel-scope branch below that calls core.audit_channel_denied --
         # measured: a channel-scoped operator sending a malformed dest got 422 and zero audit rows,

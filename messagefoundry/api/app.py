@@ -6800,14 +6800,21 @@ def create_app(
         """Run :func:`_refuse_connection_flag` on the request's raw name and direction (BACKLOG
         #6638). FastAPI raises a path or body validation error only after a route's dependencies
         have run, so a channel-scoped caller's malformed name or direction is the audited 403 here,
-        not the 422. A body that is not JSON at all is refused before any dependency runs, so that
-        one is still a 422. This only ever refuses; validation follows for anything it lets by."""
+        not the 422. A body sent as JSON that does not parse is refused by FastAPI before any
+        dependency runs, so that one is still a 422 with no row. A body not sent as JSON is not
+        parsed there or here: it names no direction, so this refuses it. This only ever refuses;
+        validation follows for anything it lets by."""
         if identity.allowed_channels is None:
             return
-        try:
+        body: object = None
+        # FastAPI's own test for a JSON body, so a body it would not parse is not parsed here.
+        media = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        is_json = media == "application/json" or (
+            media.startswith("application/") and media.endswith("+json")
+        )
+        if is_json and await request.body():
+            # FastAPI parsed a non-empty JSON body already, so this reads its cached result.
             body = await request.json()
-        except (ValueError, RecursionError):
-            body = None
         direction = body.get("direction") if isinstance(body, dict) else None
         await _refuse_connection_flag(
             engine, identity, request.path_params.get("name", ""), direction, client_ip(request)
