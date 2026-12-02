@@ -2145,11 +2145,14 @@ def test_a_config_refusal_keeps_its_cause_and_remedy_through_the_200_character_c
 
     kind, answer, kept, names_dir = _REFUSALS[arm]
     step = _os_error(22, "Not supported", 50)
+    if sys.platform == "win32":  # always, by the skip; it narrows the platform for mypy
+        held = ctypes.WinError(32)  # Windows' own text, which ends in a period
+    else:  # pragma: no cover - skipped
+        held = OSError(13, "held")
     raised = {
         "step": step,
         "root": file_mod._RootUnheld.from_error(step),
-        # Windows' own text, which ends in a period.
-        "held": file_mod._RootUnheld.from_error(ctypes.WinError(32)),
+        "held": file_mod._RootUnheld.from_error(held),
         "final": file_mod._FinalPathUnread.from_error(
             _os_error(2, "The system cannot find the path specified", 3)
         ),
