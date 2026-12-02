@@ -1117,8 +1117,12 @@ a whole seat at once, and a long-lived seat branch never clears.
 is in the vault (`CLAUDE.md` section 5). Without `-LedgerRepo` it reads this repository's stub,
 which holds no item, and refuses. With it, every banner is read from that checkout's `origin/main`, pinned to one SHA that the report prints beside the
 checkout's path, and a checkout with no `origin/main` refuses rather than read its local `main`. The
-claims, branches and citations stay this repository's. Fetch the vault checkout first: a banner it
-has not fetched reads as absent.
+claims, branches and citations stay this repository's. A `-LedgerRepo` that is a checkout of this
+repository refuses. **Fetch the vault checkout first. A stale one errs in both directions:** a banner
+it has not fetched reads as absent, which only holds a claim that could go, but a row reopened since
+its last fetch can still read CLOSED there, which prints a release line for open work. The report
+prints when the checkout last fetched `origin/main`, and warns when it records no fetch in the last
+day.
 
 ### The criterion is the project's own, and it is not "is the work done"
 
@@ -1128,7 +1132,8 @@ it is a **weak** guard against a duplicate build, weak because it exists on one 
 question is not whether the work finished but whether something durable has replaced the guard:
 
 > **SUPERSEDED** = the item exists in the backlog namespace on `origin/main` **and** its banner there
-> already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing.
+> already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing where
+> no OPEN status line stands — in every copy of the row the ledger holds.
 
 Nothing else is ever proposed for release. Not age, not quiet, not a note saying the work is done.
 The tool has **no `-Apply`** and will not grow one: `claim.ps1` owns the `.history` ledger and writes
