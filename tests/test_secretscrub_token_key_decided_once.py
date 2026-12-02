@@ -132,6 +132,8 @@ def test_the_settle_pass_count_is_the_shipped_readings() -> None:
     """``secretscrub`` copies ``logging_setup``'s pass count rather than importing it, since that
     module imports this one; the copy must stay equal to what it copies."""
     assert scrub_mod._SETTLE_PASSES == logging_setup._SHIPPED_READING_MAX_PASSES
+    assert scrub_mod._LONG_SETTLE_PASSES == logging_setup.SHIPPED_HANDLER_COUNT
+    assert scrub_mod._SETTLE_MAX_CHARS == logging_setup.LOG_FIELD_READ_MAX
 
 
 #: A unit on which every settle :func:`scrub_credentials` reaches runs all ``_SETTLE_PASSES``
@@ -146,22 +148,29 @@ _WORST_UNIT = (
 #: A bytes tail at the head of the line, so both readings of the masked tails' control run and
 #: :func:`token_key_decided_once` runs them again with the union off.
 _WORST_HEAD = "MEFOR_DB=b'vq1 vq2' "
-#: Half the longest line the settle checks read (Lander hold on PR 3543, item 3), so the scrubbed
-#: text the bare-token pass reads, which is longer, stays under it too and its two settles run. A
-#: line past ``_SETTLE_MAX_CHARS``, up to the redaction window the chain clamps a record to,
-#: reaches no settle; the test times one of those too.
-_CLAMP = scrub_mod._SETTLE_MAX_CHARS // 2
-#: Generous on purpose: it is here to catch a pass that went quadratic, which on the window-length
-#: line would take minutes, not to measure the cost (measured 2026-12-02 at about 0.9 seconds on a
-#: developer box for a 64 KB line, before the settle checks stopped at ``_SETTLE_MAX_CHARS``).
+#: The redaction window the chain clamps a record to before any pass reads it.
+_CLAMP = _REDACT_WINDOW
+#: Generous on purpose: it is here to catch a pass that went quadratic, which on this line would
+#: take minutes, not to measure the cost (measured 2026-12-02 at about 0.9 seconds on a
+#: developer box).
 _CEILING_SECONDS = 10.0
 
 
+#: Each length with the passes every settle on it runs: the clamp, past
+#: ``secretscrub._SETTLE_MAX_CHARS``, settles in the handlers' passes (Lander hold on PR 3543,
+#: item 3), and half that bound in all of them. Half, so the scrubbed text the bare-token pass
+#: settles, which is longer than the line, stays under the bound too.
+_SETTLE_LENGTHS = (
+    (_CLAMP, scrub_mod._LONG_SETTLE_PASSES),
+    (scrub_mod._SETTLE_MAX_CHARS // 2, scrub_mod._SETTLE_PASSES),
+)
+
+
+@pytest.mark.parametrize(("length", "expected"), _SETTLE_LENGTHS)
 def test_a_clamp_length_line_that_runs_every_settle_pass_stays_under_its_ceiling(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, length: int, expected: int
 ) -> None:
-    assert _CLAMP < _REDACT_WINDOW
-    line = (_WORST_HEAD + _WORST_UNIT * (_CLAMP // len(_WORST_UNIT) + 1))[:_CLAMP]
+    line = (_WORST_HEAD + _WORST_UNIT * (length // len(_WORST_UNIT) + 1))[:length]
     passes: list[int] = []
     reran: list[bool] = []
     real_decide = scrub_mod.token_key_decided_once
@@ -199,15 +208,11 @@ def test_a_clamp_length_line_that_runs_every_settle_pass_stays_under_its_ceiling
     # every one runs the full count.
     assert reran == [True, False], reran
     assert passes, "the line reached no settle, so it times nothing"
-    # The union's check's two settles and the token pass's two (measured 2026-12-02).
-    assert len(passes) >= 4, passes
-    assert all(count == scrub_mod._SETTLE_PASSES for count in passes), passes
-    window = (_WORST_HEAD + _WORST_UNIT * (_REDACT_WINDOW // len(_WORST_UNIT) + 1))[:_REDACT_WINDOW]
-    for text in (line, window):
-        started = time.perf_counter()
-        scrub_credentials(text)
-        took = time.perf_counter() - started
-        assert took < _CEILING_SECONDS, f"{took:.2f}s for {len(text)} characters"
+    assert all(count == expected for count in passes), passes
+    started = time.perf_counter()
+    scrub_credentials(line)
+    took = time.perf_counter() - started
+    assert took < _CEILING_SECONDS, f"{took:.2f}s for {len(line)} characters"
 
 
 #: A PRIVATE KEY block after a bytes tail, then a token key quoted before "=": the key-block

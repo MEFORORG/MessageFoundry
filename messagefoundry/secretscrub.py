@@ -1566,37 +1566,6 @@ def _bare_token_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
     return repl
 
 
-def _unglued_bare_token_repl(placeholder: str) -> Callable[[re.Match[str]], str]:
-    """The replacement :func:`_hide_bare_tokens` makes on a line past :data:`_SETTLE_MAX_CHARS`,
-    where its settle check does not run: the token as it was, which prints there as on
-    ``origin/main``, where a label may be glued to it, and ``placeholder`` otherwise. A label may
-    be glued where the match took a glue character, where a word character follows it, where it
-    ends in a label word, as ``<token>pass`` does, or where an assignment follows it: the match
-    takes a glued label with no separator, and a later handler then had no label to hide the
-    value by (:func:`_hide_bare_tokens`)."""
-
-    def repl(m: re.Match[str]) -> str:
-        after = m.string[m.end() : m.end() + 1]
-        if (
-            m.group("glue")
-            or (after and (after.isalnum() or after in "_-."))
-            or m.group().lower().endswith(_BARE_LABEL_ENDS)
-            or _ASSIGNMENT_AHEAD.match(m.string, m.end())
-        ):
-            return m.group()
-        return placeholder
-
-    return repl
-
-
-#: The label words a bare token can end in where a label is glued to it with no separator.
-_BARE_LABEL_ENDS = tuple(
-    word.replace("-", "").replace("_", "") for word in (*_CREDENTIAL_WORDS, *_TOKEN_WORDS, "key")
-)
-#: An assignment after optional space and quotes, as a label's ":" or "=" follows it.
-_ASSIGNMENT_AHEAD = re.compile(r"[\s'\"\\]*+[:=]")
-
-
 # A bearer/authorization token or an opaque session token in a header-ish or "token=" shape.
 #
 # The ``(?:bearer|basic|digest)\s+`` group is load-bearing, not decoration: without it the value class
@@ -3552,9 +3521,7 @@ def _hide_bare_tokens(
 ) -> str:
     """``out``, the reading the comparisons chose, with each bare self-identifying token replaced
     by ``placeholder`` (BACKLOG #6131), unless the reading before, settled over that, prints a word
-    it hides when settled over ``out`` (:func:`_settled_before`); then ``out``. Where ``out`` is
-    longer than :data:`_SETTLE_MAX_CHARS` that check does not run, and a token is hidden only
-    where no label may be glued to it (:func:`_unglued_bare_token_repl`). A token takes a
+    it hides when settled over ``out`` (:func:`_settled_before`); then ``out``. A token takes a
     label glued on with no separator, as in ``hvs.<token>pass = {v}w``, and a later handler then
     had no label to hide ``w`` by (code review of this change); :data:`_BARE_TOKEN` says which
     glued labels a token stops before. The replacement is :func:`_bare_token_repl`'s.
@@ -3568,8 +3535,6 @@ def _hide_bare_tokens(
     reads them inside :func:`without_bare_tokens` and runs it over the one it keeps."""
     if not _admits(folded, _BARE_TOKEN_HINT):
         return out
-    if len(out) > _SETTLE_MAX_CHARS:
-        return _BARE_TOKEN.sub(_unglued_bare_token_repl(placeholder), out)
     hidden = _BARE_TOKEN.sub(_bare_token_repl(placeholder), out)
     if hidden == out:
         return out
@@ -4328,17 +4293,21 @@ def _token_key_union(
 #: settled reading takes, its ``_SHIPPED_READING_MAX_PASSES``, which covers the three handlers the
 #: installed chain runs. That module imports this one, so the number is copied, not imported.
 _SETTLE_PASSES = 12
-#: The longest line the settle checks read (Lander hold on PR 3543, item 3). They run up to
-#: :data:`_SETTLE_PASSES` passes of the reading before, in the logging filters, on text a peer can
-#: influence: a 64 KB line cost 1.41 s per handler against 0.038 s on ``origin/main``. On a longer
-#: line no check runs. The token-key union's counts as fired, so the line takes
-#: :func:`_reading_before_token_key`, and a token-word label quoted before its "=" (BACKLOG #3038
-#: step 5) prints its value there as on ``origin/main``. :func:`_hide_bare_tokens` hides a token
-#: only where no label may be glued to it (:func:`_unglued_bare_token_repl` says where one may),
-#: and prints any other as ``origin/main`` does. Measured by
-#: line length, so below it the checks still run every pass: this bounds the cost of one line,
-#: not the cost per character.
+#: Text longer than this settles in :data:`_LONG_SETTLE_PASSES` passes, not
+#: :data:`_SETTLE_PASSES` (Lander hold on PR 3543, item 3). The settle checks run in the logging
+#: filters, on text a peer can influence: a 64 KB line cost 1.41 s per handler against 0.038 s on
+#: ``origin/main``. ``logging_setup``'s settled reading, the one reader that takes more passes than
+#: the installed handlers, reads no field longer than its ``LOG_FIELD_READ_MAX``, this number, so
+#: past it the passes that matter are the handlers'. Not proven for that reading's context: a field
+#: under its bound whose context carries the line past this one settles in the fewer passes, a
+#: residual. Every reading stays on at any length; only the settle is shorter. With every text
+#: settled in the fewer passes, the ``tests/test_secretscrub_*`` and log-redaction differentials
+#: printed nothing they guard (measured 2026-12-02); that is a corpus result, not a proof. The cost
+#: is bounded per character, not removed: a 64 KB line still costs several times ``origin/main``.
 _SETTLE_MAX_CHARS = 8192
+#: The passes a longer text settles in: the most handlers ``logging_setup`` installs, its
+#: ``SHIPPED_HANDLER_COUNT``, copied for the reason :data:`_SETTLE_PASSES` gives.
+_LONG_SETTLE_PASSES = 3
 #: A word, for :func:`_prints_a_word_settling_hides`: a run of ASCII letters and digits. ASCII
 #: only, so a non-ASCII letter beside a token does not stand as a word of its own once the token
 #: is hidden. A run of "x" is a mask, not a word, and "redacted" is a placeholder.
@@ -4366,7 +4335,8 @@ def _settled_before(
     new_dsn_readings: bool,
 ) -> str:
     """``text`` read by :func:`_reading_before_token_key` again and again, over its own output,
-    until it stops changing or :data:`_SETTLE_PASSES` passes have run. Each pass's output has its
+    until it stops changing or :data:`_SETTLE_PASSES` passes have run, :data:`_LONG_SETTLE_PASSES`
+    on text longer than :data:`_SETTLE_MAX_CHARS`. Each pass's output has its
     control characters escaped, as the installed chain's last filter writes them before the next
     handler reads the record: ``"v\\n"`` with a real line break is no quoted value, and with the
     escape it is one, which a later pass hides. Each pass after the first reads through the PHI pass
@@ -4376,7 +4346,8 @@ def _settled_before(
     from messagefoundry.redaction import redact_untrusted
 
     out = text
-    for at in range(_SETTLE_PASSES):
+    passes = _SETTLE_PASSES if len(text) <= _SETTLE_MAX_CHARS else _LONG_SETTLE_PASSES
+    for at in range(passes):
         read_in = out if at == 0 else redact_untrusted(out)
         again = scrub_control_chars(
             _reading_before_token_key(
@@ -4404,8 +4375,7 @@ def _prints_a_word_settling_hides(
     new_dsn_readings: bool,
 ) -> bool:
     """Whether ``kept`` prints a word, counted, that the reading before prints on no pass after
-    enough passes over ``text``. True, unread, where ``text`` is longer than
-    :data:`_SETTLE_MAX_CHARS`.
+    enough passes over ``text``.
 
     THE UNION HOLDS FOR ONE PASS, AND A HANDLER RUNS THE CHAIN OVER THE RECORD ITS PREDECESSOR LEFT.
     The reading before is not idempotent: its second and third passes hide words its first printed,
@@ -4422,8 +4392,6 @@ def _prints_a_word_settling_hides(
     and the chain runs it before this module on every handler: a date or a name this module prints
     is not a word only the reading before hides. A caller with no PHI pass reads one pass, and the
     union already holds that pass to the reading before."""
-    if len(text) > _SETTLE_MAX_CHARS:
-        return True
     # Imported here: the PHI module is far larger than this one, and only this check needs it.
     from messagefoundry.redaction import redact_untrusted
 

@@ -107,42 +107,58 @@ def test_without_the_settle_check_a_later_handler_prints(monkeypatch: pytest.Mon
     assert printed, "with the settle check out no later handler printed, so this cannot see one"
 
 
-def test_the_settle_checks_skip_an_over_long_line_and_count_as_fired() -> None:
-    """Failed on 4b6657994f0 (Lander hold on PR 3543, item 3): the settle checks read a 64 KB line
-    up to ``_SETTLE_PASSES`` times in the logging filters, 0.33 s and 0.20 s a call on a dev box.
-    Past ``_SETTLE_MAX_CHARS`` neither reads it: the union's check answers True, and the bare-token
-    pass leaves a token with a label glued after it as it found it. The bound is loose, about a
-    fifth of that box's time for the three calls of each, so a slow runner does not flake."""
+def test_a_long_line_settles_in_the_handlers_passes() -> None:
+    """Failed on 4b6657994f0 (Lander hold on PR 3543, item 3): a 64 KB line that keeps changing
+    settled in all ``_SETTLE_PASSES`` passes inside the logging filters, about 12 times one pass of
+    the reading before on a dev box. Past ``_SETTLE_MAX_CHARS`` it settles in
+    ``_LONG_SETTLE_PASSES``, about 4 times. Timed against one pass on the same box, so the bound
+    is a ratio, and the best of three rounds, so a slow or busy runner does not flake."""
     import time
 
-    unit = "'token'=Bearer {v0}v1,pass\"=\"v4' v5\";" + _VAULT + "pass = {v}w "
-    line = (unit * (65536 // len(unit) + 1))[:65536]
+    from tests.test_secretscrub_token_key_decided_once import _WORST_HEAD, _WORST_UNIT
+
+    line = (_WORST_HEAD + _WORST_UNIT * (65536 // len(_WORST_UNIT) + 1))[:65536]
     assert len(line) > scrub_mod._SETTLE_MAX_CHARS
     placeholder = scrub_mod.CREDENTIAL_PLACEHOLDER
-    folded = scrub_mod._gate_fold(line)
-    start = time.perf_counter()
-    for _ in range(3):
-        assert scrub_mod._prints_a_word_settling_hides(
-            line, line, placeholder, None, None, new_dsn_readings=True
+
+    def best(call: Callable[[], object]) -> float:
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            call()
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    one = best(
+        lambda: scrub_mod._reading_before_token_key(
+            line, placeholder, scrub_mod._gate_fold(line), None, None, new_dsn_readings=True
         )
-        assert scrub_mod._hide_bare_tokens(line, placeholder, folded, tails=True) == line
-    took = time.perf_counter() - start
-    assert took < 0.3, f"the settle checks took {took:.2f}s on a 64 KB line"
+    )
+    settle = best(
+        lambda: scrub_mod._settled_before(line, placeholder, None, None, new_dsn_readings=True)
+    )
+    assert settle < 7 * one, f"the settle took {settle / one:.1f} passes' time on a 64 KB line"
 
 
-def test_an_unglued_bare_token_past_the_settle_cap_is_still_hidden() -> None:
-    """Failed on this change's first commit for item 3 (code review): past ``_SETTLE_MAX_CHARS``
-    the bare-token pass printed every token, which the head before the cap hid at any length. A
-    token no label may be glued to is hidden there; one ending in a label word, as
-    ``<token>pass = {v}w``, prints, as on ``origin/main``, since hiding it took the label ``w``
-    needs on a later handler."""
-    filler = " body=" + "lorem ipsum " * 800
-    line = "upstream replied with " + _VAULT + " ok;" + filler
+#: Each line past ``_SETTLE_MAX_CHARS`` with a value a reading this change added hides: a JSON
+#: escaped label (BACKLOG #6297), a bare token (#6131) and a token key quoted before "=" (#3038
+#: step 5). A cap that turned the readings off on long text printed the first two (code review of
+#: this repair, rounds one and two).
+_LONG_FILLER = " body=" + "lorem ipsum " * 800
+_LONG_LINES = (
+    ('upstream said {\\"password\\": \\"Zq7secretval\\"}' + _LONG_FILLER, "Zq7secretval"),
+    ("upstream replied with " + _VAULT + " ok;" + _LONG_FILLER, _VAULT),
+    ("cfg 'token'=vqSecret9 next" + _LONG_FILLER, "vqSecret9"),
+)
+
+
+@pytest.mark.parametrize(("line", "value"), _LONG_LINES)
+def test_the_readings_stay_on_past_the_settle_cap(line: str, value: str) -> None:
     assert len(line) > scrub_mod._SETTLE_MAX_CHARS
-    for n, out in enumerate([scrub_credentials(line), *sink_readings(line)]):
-        assert _VAULT not in out, (n, out[:200])
-    glued = "upstream replied with " + _VAULT + "pass = {v}w;" + filler
-    assert _VAULT in scrub_credentials(glued)
+    outs = [scrub_credentials(line), *sink_readings(line), redact_log_line(line)]
+    assert len(outs) == 5
+    printed = [n for n, out in enumerate(outs) if value in out]
+    assert not printed, printed
 
 
 def test_the_settle_check_grows_linearly_in_line_length() -> None:

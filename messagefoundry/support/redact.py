@@ -837,14 +837,10 @@ def redact_log_line(line: str) -> str:
     # A word the escape reading turned into a label's prefix, as ``Ck2`` in ``{}Ck2_token\\"``,
     # which the reading without it masked inside a run-on value: _value_words leaves it out, so it
     # is masked here rather than printed. Not by keeping the reading without the escapes, which
-    # prints the label's value on the same lines (Lander hold on PR 3543, item 1). Where a copy of
-    # one still prints after the mask, the line takes the reading without the escapes.
+    # prints the label's value on the same lines (Lander hold on PR 3543, item 1). The mask splits
+    # words as _words does, so it masks every copy _words counts.
     words = _prefix_words_printed(shipped, plain)
-    if not words:
-        return prefix + shipped
-    masked = _mask_words(shipped, words)
-    still = _words(masked, REDACTION_PLACEHOLDER) - _words(plain, REDACTION_PLACEHOLDER)
-    return prefix + (plain if words & set(still) else masked)
+    return prefix + (_mask_words(shipped, words) if words else shipped)
 
 
 def _prefix_words_printed(shipped: str, plain: str) -> set[str]:
