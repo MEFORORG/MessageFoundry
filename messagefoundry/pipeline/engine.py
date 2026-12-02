@@ -254,7 +254,9 @@ class _StopSteps:
     at the stop's entry and its value when the stop last took a cancel, whichever step took
     delivery of it. A cancel requested before the stop and not yet delivered is delivered and
     held by :meth:`take_a_pending_cancel`, before the first step, and counts as taken in the
-    first step that runs, where it would otherwise have been delivered. A cancel of the stop is
+    first step that runs, where it would otherwise have been delivered, or as one in the graph
+    stop when no step runs before it. Delivered early, it does not cut that first step's own
+    wait, as one delivered in it would. A cancel of the stop is
     held, and raised by :meth:`finish` in place of any ordinary error, which is then logged; one
     that a step swallowed is raised too, since the count still shows it. A leaked CancelledError
     is a step failure like any other. The first failure is held and raised by :meth:`finish`;
@@ -288,6 +290,9 @@ class _StopSteps:
         self._leaves = False
         # A cancel taken before the first step, not yet counted against a step.
         self._pending_unplaced = False
+        # The count a step last ended with: a rise past it, and past _taken, is a cancel that
+        # step swallowed or left to a later one, so a later step does not see it again.
+        self._seen = self._baseline
         self._failure: BaseException | None = None
         self._failure_label = ""
 
@@ -309,8 +314,9 @@ class _StopSteps:
 
     def leave_if_cancelled(self) -> None:
         """Called where the graph stop would begin: raise, as :meth:`finish` orders it, if a
-        step that leaves on a cancel saw one."""
-        if self._leaves:
+        step that leaves on a cancel saw one, or if a cancel taken before the first step is
+        still unplaced, since the graph stop would then be the step to take it."""
+        if self._leaves or self._pending_unplaced:
             self.finish()
 
     @contextlib.contextmanager
@@ -323,14 +329,17 @@ class _StopSteps:
         try:
             yield
         except GeneratorExit:
-            if self._failure is not None or self._cancel is not None:
+            if self._failure is not None:
                 log.error(
-                    "the engine stop was closed during step %r; what it held is dropped: "
-                    "a cancel of the stop: %s; a failure from step %r: %s",
+                    "the engine stop was closed during step %r; the failure held from step %r is "
+                    "dropped: %s",
                     label,
-                    self._cancel is not None,
                     self._failure_label,
-                    "none" if self._failure is None else safe_exc(self._failure),
+                    safe_exc(self._failure),
+                )
+            if self._cancel is not None or self._cancels() > self._baseline:
+                log.error(
+                    "the engine stop was closed during step %r; its held cancel is dropped", label
                 )
             raise
         except asyncio.CancelledError as exc:
@@ -352,8 +361,10 @@ class _StopSteps:
         finally:
             # A cancel of the stop requested in this step that it swallowed, or left to a later
             # step: the engine's runner stops catch the CancelledError of their own await.
-            if leaves_on_cancel and self._cancels() > self._taken:
-                self._leaves = True
+            count = self._cancels()
+            if count > max(self._taken, self._seen):
+                self._leaves = self._leaves or leaves_on_cancel
+            self._seen = max(self._seen, count)
 
     def _hold(self, label: str, exc: BaseException, *, replaces: bool) -> None:
         """Hold ``exc`` as the failure to raise. A failure already held is kept, and ``exc`` is
@@ -4738,7 +4749,8 @@ class Engine:
 
         - a cancel of this stop requested in a step before the graph stop, other than the
           retention runner's stop, whether the step let it out or swallowed it, or requested
-          before this stop was called and first reaching such a step: where there is a registry
+          before this stop was called and first reaching such a step or the graph stop itself
+          (delivered early, it does not cut that first step's own wait): where there is a registry
           runner, this stop raises the cancel where its stop would begin, without beginning it or
           waiting on it, and leaves the store open, as a cancel that escaped an early step did
           before BACKLOG #8190. The steps before that point still run. A cancel in the retention runner's stop,

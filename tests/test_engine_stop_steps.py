@@ -402,6 +402,64 @@ class _RetentionStep(_Step):
     stop_timeout_seconds = 5.0
 
 
+class _RetentionSwallows(_SwallowsTheCancel):
+    stop_timeout_seconds = 5.0
+
+
+async def test_a_cancel_the_retention_stop_swallowed_still_runs_the_graph_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel the retention stop took, even one it swallowed, lets the graph stop and the close
+    run; the early step after it does not read it again as its own."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    entered = asyncio.Event()
+    eng._retention_runner = _RetentionSwallows(ran, "retention", entered)  # type: ignore[assignment]
+    _wire(eng, _Step(ran, "backup"), ran)
+    eng._registry_runner = _registry_runner(ran, wedged=False)
+    stopping = asyncio.ensure_future(eng.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), _PROMPT_SECONDS)
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stopping, _PROMPT_SECONDS)
+        assert ran == ["retention", "backup", "update check", "inbound stop", "intake monitor"]
+        assert closed == [True]
+    finally:
+        if not stopping.done():
+            stopping.cancel()
+            await asyncio.gather(stopping, return_exceptions=True)
+        await _close_if_left_open(eng, closed)
+
+
+async def test_a_cancel_requested_before_the_stop_with_only_a_wedged_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no step before the graph stop, a cancel requested before stop() would be the graph
+    stop's to take: the stop raises it where that stop would begin, without beginning it."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    eng._registry_runner = _registry_runner(ran, wedged=True)
+
+    async def _caller() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel("requested before the stop")
+        await eng.stop()
+
+    caller = asyncio.ensure_future(_caller())
+    try:
+        with pytest.raises(asyncio.CancelledError, match="requested before the stop"):
+            await asyncio.wait_for(caller, _PROMPT_SECONDS)
+        assert ran == []
+        assert closed == []
+    finally:
+        if not caller.done():
+            caller.cancel()
+            await asyncio.gather(caller, return_exceptions=True)
+        await _close_if_left_open(eng, closed)
+
+
 @pytest.mark.parametrize("first", ["backup", "retention"])
 async def test_a_cancel_requested_before_the_stop_with_a_graph(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
