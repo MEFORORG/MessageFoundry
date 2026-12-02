@@ -2294,8 +2294,9 @@ count is above `0` (vault BACKLOG #2613).
 - **What you lose:** the refusal under `enforce` that a Vault token the engine uses earns when the
   startup probe finds it holding a grant in the refusing class, which
   [SECURITY.md](SECURITY.md#each-backend-hops-least-privilege-the-engine-probes-the-store-vault-and-ldap) lists: at least the root policy, any
-  grant on an administrative path, a Transit key's control, export, backup or restore path, or a
-  grant that creates, rewrites or deletes a Transit key. On an administrative, control, export,
+  grant on an administrative path, a Transit key's control, export, backup or restore path, a
+  grant that creates, rewrites or deletes a Transit key, or any grant but `read` or `list` on a
+  path that uses another hop's key. On an administrative, control, export,
   backup or restore path any grant but `deny` counts, a read included. A write there lets the token widen its own reach, or take the
   store key out of Vault, and any code path that reaches the token inherits that.
 - **When acceptable:** on a lab box run with a Vault dev-server root token. Not as a steady state.

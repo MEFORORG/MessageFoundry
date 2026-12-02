@@ -1188,16 +1188,17 @@ The administrative paths it is asked about are at least these:
   `backup`, and `restore` with and without the key's name;
 - when the connector-secret token talks to the same Vault address as the store (read as written,
   so two spellings of one server read as two), every path the store hop calls, and its keys' paths
-  above. On the store key's own path, a `create`, `update`, `patch`, `delete`, `sudo` or `root`
-  grant creates, rewrites or deletes the key and is in the refusing class, and any other grant
-  warns. On any other path the store hop calls, which uses the key (such as `update` on
+  above. The store key's own path is judged by the Transit-key rule in the next paragraph. On any
+  other path the store hop calls, which uses the key (such as `update` on
   `transit/decrypt/<KEK>`), every grant but `read` and `list` is in the refusing class, and those
   two warn. A token shared by both hops is judged as the shared-token rule above says instead.
-  When either hop's probe failed, timed out or found its token unset before it read the token,
-  whether the two share one is unknown, so a refusing-class grant on a path the store hop calls,
-  other than the key's own, only warns, and the hop says why: shared, it would only warn. That
-  start is still refused under `enforce` when the store hop's own failure is not a network
-  failure, a timeout or a 403.
+  When either hop's reading names no token, whether the two share one is unknown. At least these
+  leave it unnamed: an unset token, a client that could not be built, a probe cut off at the bound
+  below, and a probe that raised or could not start its thread; most other probe failures keep
+  it. Then a refusing-class grant on a path the store hop calls, other than the key's own, only
+  warns, and the hop says why and is marked partial: shared, it would only warn. Under `enforce`
+  the start is still refused when the store hop's own failure is not one the excused list below
+  names (a network failure, a timeout or a 403).
 
 On a Transit key's own path a `create`, `update`, `patch`, `delete`, `sudo` or `root` grant creates,
 rewrites or deletes the key, and is in the refusing class. Any other grant there that the engine
