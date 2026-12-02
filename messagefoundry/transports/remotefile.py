@@ -1921,21 +1921,48 @@ def _disabled_sftp_host_keys(paramiko: Any) -> list[str]:
 #: :meth:`_SftpClient._known_keys`).
 _NO_ATTRIBUTE = object()
 
-#: What an SFTP refusal raised after login says, so the operator knows the credential reached the
-#: server and must be rotated (BACKLOG #4648). One copy, for both refusals that can say it.
-_SFTP_REFUSED_AFTER_LOGIN = (
-    "refused only after login, so the credential WAS sent to this server; rotate it"
-)
+
+def _sftp_refused_after_login(*, password: bool, private_key: bool) -> str:
+    """What an SFTP refusal raised after login says about what the login sent, so the operator
+    rotates a password that reached the server, and is not told to rotate a secret that never left
+    (BACKLOG #4648). One copy, for both refusals that can say it.
+
+    ``SSHClient.connect`` is called with ``allow_agent=False`` and ``look_for_keys=False``, so it
+    offers only the configured key and the configured password. paramiko tries the key first and
+    sends the password only when the key login fails or the server asks for a second factor, so
+    with both configured whether it was sent is not known here. A key login sends the public key
+    and a signature over this session's identifier, never the private key."""
+    if not password:
+        key = (
+            "; the key login sent the server only the public key and a signature bound to this "
+            "session, never the private key"
+            if private_key
+            else ""
+        )
+        return f"refused only after login; no password is configured, so none was sent{key}"
+    if private_key:
+        return (
+            "refused only after login, so the password MAY have been sent to this server: paramiko "
+            "offers it when the key login fails or the server asks for a second factor; rotate it"
+        )
+    return "refused only after login, so the password WAS sent to this server; rotate it"
 
 
 def _refuse_weak_host_key(
-    key: Any, *, connection: str, after_login: bool = False, known: bool = True
+    key: Any,
+    *,
+    connection: str,
+    after_login: bool = False,
+    known: bool = True,
+    sent: str | None = None,
 ) -> None:
     """Raise a permanent :class:`_RemoteError` if the server's host ``key`` is under
     :data:`_SFTP_HOST_KEY_MIN_BITS` for its type, or of a type that table does not name
     (BACKLOG #4648). The text names the cause and the fix, and no host or path. ``after_login``
-    is the backstop's case in :meth:`_SftpClient._dial`: the credential has been sent by then, and
-    the text says so, so the operator knows to rotate it. ``known`` is False for a key no
+    is the backstop's case in :meth:`_SftpClient._dial`: the login has happened by then, and
+    ``sent`` is :func:`_sftp_refused_after_login`'s text for what it sent, so the operator knows
+    whether a password needs rotating; with none given, the text says a password may have been
+    sent. ``known`` is False for a key no
     known_hosts holds (the escape's case), where there is no line to delete, so the text names
     only the server's key."""
     kind = str(key.get_name())
@@ -1950,7 +1977,7 @@ def _refuse_weak_host_key(
         else "a type the connector does not accept"
     )
     when = (
-        _SFTP_REFUSED_AFTER_LOGIN
+        (sent or _sftp_refused_after_login(password=True, private_key=True))
         if after_login
         else "refused after the key exchange and before login, so no credential was sent"
     )
@@ -2306,20 +2333,27 @@ class _SftpClient(_RemoteClient):
             # A backstop, so the floor cannot fail open: a paramiko that started the key exchange
             # some other way never ran the check in the factory's start_client, and a refusing
             # policy that returned instead of raising never reached a check. The login has
-            # happened by now, so the refusal says the credential was sent. A client with no
-            # transport to read is refused too, rather than passed unchecked.
+            # happened by now, so the refusal says what the login sent: a password where one is
+            # configured, and never the private key. A client with no transport to read is
+            # refused too, rather than passed unchecked.
+            sent = _sftp_refused_after_login(
+                password=bool(self._password), private_key=pkey is not None
+            )
             transport = client.get_transport()
             if transport is None:
                 raise _RemoteError(
                     f"{hop_name_prefix(self._name)}SFTP connected with no transport whose host key "
-                    f"could be checked against the floor (BACKLOG #4648); {_SFTP_REFUSED_AFTER_LOGIN}",
+                    f"could be checked against the floor (BACKLOG #4648); {sent}",
                     permanent=True,
                     # Every queued row would meet the same session, so the lane stops on it, as on
                     # the floor's own refusal (BACKLOG #2083).
                     config_fault=True,
                 )
             _refuse_weak_host_key(
-                transport.get_remote_server_key(), connection=self._name, after_login=True
+                transport.get_remote_server_key(),
+                connection=self._name,
+                after_login=True,
+                sent=sent,
             )
 
     def _known_keys(self, client: Any) -> Any:

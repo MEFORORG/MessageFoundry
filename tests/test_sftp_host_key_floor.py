@@ -349,39 +349,106 @@ def test_the_transport_factory_leaves_a_key_known_hosts_does_not_hold(known: Any
     assert floored == []
 
 
-def test_the_backstop_refuses_when_the_factory_check_never_ran() -> None:
+class _NoFactoryClient:
+    """Stands in for ``paramiko.SSHClient``: ``connect`` never builds a transport through the
+    factory, so ``_dial``'s after-login backstop is what judges the key. ``get_transport`` returns
+    ``transport``."""
+
+    def __init__(self, transport: Any) -> None:
+        self._transport = transport
+
+    def load_system_host_keys(self) -> None:
+        pass
+
+    def get_host_keys(self) -> Any:
+        return SimpleNamespace(load=lambda _p: None, lookup=lambda _n: None, get=lambda _n: None)
+
+    def set_missing_host_key_policy(self, _policy: Any) -> None:
+        pass
+
+    def connect(self, **kwargs: Any) -> None:
+        pass  # never builds a transport through the factory
+
+    def get_transport(self) -> Any:
+        return self._transport
+
+
+_FAKE_PARAMIKO = SimpleNamespace(
+    Transport=SimpleNamespace(_preferred_keys=(), _preferred_macs=(), _preferred_ciphers=()),
+    AutoAddPolicy=lambda: None,
+    RejectPolicy=lambda: None,
+    SSHException=Exception,
+)
+
+
+def _backstop_client(monkeypatch: pytest.MonkeyPatch, *, password: bool, key: bool) -> _SftpClient:
+    """An ``_SftpClient`` whose login uses a password, a key, both, or neither. The key is a
+    stand-in returned by ``_load_key``, so this runs without paramiko."""
+    settings: dict[str, Any] = {"host": "sftp.example.invalid", "remote_dir": "/in"}
+    if password:
+        settings["password"] = "p"
+    client = _SftpClient(settings, name="OB_SFTP")
+    if key:
+        monkeypatch.setattr(client, "_load_key", lambda _paramiko: object())
+    return client
+
+
+#: What the after-login text must and must not say, by what the login was configured to send
+#: (BACKLOG #4648): a password is said to be sent, and to need rotating, only where one was.
+_SENT_CASES = [
+    pytest.param(
+        False,
+        True,
+        ("no password is configured, so none was sent", "never the private key"),
+        ("WAS sent", "MAY have been sent", "rotate"),
+        id="key-only",
+    ),
+    pytest.param(
+        True,
+        False,
+        ("the password WAS sent to this server; rotate it",),
+        ("none was sent", "MAY have been sent"),
+        id="password-only",
+    ),
+    pytest.param(
+        True,
+        True,
+        ("the password MAY have been sent", "rotate it"),
+        ("WAS sent", "none was sent"),
+        id="key-and-password",
+    ),
+    pytest.param(
+        False,
+        False,
+        ("no password is configured, so none was sent",),
+        ("WAS sent", "MAY have been sent", "rotate", "private key"),
+        id="neither",
+    ),
+]
+
+
+@pytest.mark.parametrize(("password", "key", "says", "never_says"), _SENT_CASES)
+def test_the_backstop_refuses_when_the_factory_check_never_ran(
+    monkeypatch: pytest.MonkeyPatch,
+    password: bool,
+    key: bool,
+    says: tuple[str, ...],
+    never_says: tuple[str, ...],
+) -> None:
     """A paramiko that never calls the factory's ``start_client`` cannot let the floor fail open:
-    ``_dial`` reads the server key after ``connect`` and refuses it there."""
-
-    class _Client:
-        def load_system_host_keys(self) -> None:
-            pass
-
-        def get_host_keys(self) -> Any:
-            return SimpleNamespace(
-                load=lambda _p: None, lookup=lambda _n: None, get=lambda _n: None
-            )
-
-        def set_missing_host_key_policy(self, _policy: Any) -> None:
-            pass
-
-        def connect(self, **kwargs: Any) -> None:
-            pass  # never builds a transport through the factory
-
-        def get_transport(self) -> Any:
-            return _WeakKeyTransport(object())
-
-    fake = SimpleNamespace(
-        Transport=SimpleNamespace(_preferred_keys=(), _preferred_macs=(), _preferred_ciphers=()),
-        AutoAddPolicy=lambda: None,
-        RejectPolicy=lambda: None,
-    )
-    client = _SftpClient({"host": "sftp.example.invalid", "remote_dir": "/in"}, name="OB_SFTP")
+    ``_dial`` reads the server key after ``connect`` and refuses it there. The login happened
+    before the backstop, so the text says what it sent, and tells the operator to rotate a
+    password only where one was configured (BACKLOG #4648)."""
+    client = _backstop_client(monkeypatch, password=password, key=key)
     with pytest.raises(_RemoteError, match="RSA-1024") as caught:
-        client._dial(fake, _Client())
-    # The login happened before the backstop, and the text says so rather than claim otherwise.
-    assert "WAS sent" in str(caught.value)
-    assert "no credential was sent" not in str(caught.value)
+        client._dial(_FAKE_PARAMIKO, _NoFactoryClient(_WeakKeyTransport(object())))
+    text = str(caught.value)
+    assert "refused only after login" in text
+    assert "no credential was sent" not in text
+    for words in says:
+        assert words in text
+    for words in never_says:
+        assert words not in text
 
 
 def test_a_known_hosts_mismatch_is_reported_as_a_mismatch_not_a_weak_key(
@@ -574,35 +641,23 @@ def test_a_weak_known_hosts_line_above_a_strong_one_is_refused_with_the_line_rem
     assert attempts == []
 
 
-def test_the_no_transport_backstop_is_a_config_fault_and_says_the_credential_was_sent() -> None:
-    class _Client:
-        def load_system_host_keys(self) -> None:
-            pass
-
-        def get_host_keys(self) -> Any:
-            return SimpleNamespace(
-                load=lambda _p: None, lookup=lambda _n: None, get=lambda _n: None
-            )
-
-        def set_missing_host_key_policy(self, _policy: Any) -> None:
-            pass
-
-        def connect(self, **kwargs: Any) -> None:
-            pass
-
-        def get_transport(self) -> Any:
-            return None
-
-    fake = SimpleNamespace(
-        Transport=SimpleNamespace(_preferred_keys=(), _preferred_macs=(), _preferred_ciphers=()),
-        AutoAddPolicy=lambda: None,
-        RejectPolicy=lambda: None,
-    )
-    client = _SftpClient({"host": "sftp.example.invalid", "remote_dir": "/in"}, name="OB_SFTP")
+@pytest.mark.parametrize(("password", "key", "says", "never_says"), _SENT_CASES)
+def test_the_no_transport_backstop_is_a_config_fault_and_says_what_the_login_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    password: bool,
+    key: bool,
+    says: tuple[str, ...],
+    never_says: tuple[str, ...],
+) -> None:
+    client = _backstop_client(monkeypatch, password=password, key=key)
     with pytest.raises(_RemoteError, match="no transport") as caught:
-        client._dial(fake, _Client())
+        client._dial(_FAKE_PARAMIKO, _NoFactoryClient(None))
     assert caught.value.permanent and caught.value.config_fault
-    assert "WAS sent" in str(caught.value)
+    text = str(caught.value)
+    for words in says:
+        assert words in text
+    for words in never_says:
+        assert words not in text
 
 
 def test_a_weak_key_only_the_system_known_hosts_holds_is_refused_before_login(
