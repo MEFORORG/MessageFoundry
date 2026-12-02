@@ -1123,7 +1123,9 @@ async def test_a_nul_key_refusal_is_logged_whole(
     from messagefoundry.store.base import ReferenceSnapshotRefused
 
     csv = _csv(tmp_path / "npi.csv", "key,value\nMED1,9991\n")
-    store = await MessageStore.open(tmp_path / "nul.db")
+    # Not "nul.db": Windows Server 2022 (the windows-2022 CI runner) opens NUL.<ext> as the
+    # device, so SQLite cannot open it there, though Windows 11 makes it a regular file.
+    store = await MessageStore.open(tmp_path / "nul_key.db")
     text = "reference set 'provider_npi': key #4 contains U+0000 (NUL)"
 
     async def refused_write(*, name: str, version: str, rows: Any) -> None:
