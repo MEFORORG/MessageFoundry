@@ -3605,11 +3605,13 @@ def test_a_restore_whose_rollback_handler_raises_never_reports_a_completed_resto
     shutil.rmtree(leftover)
 
 
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
 def test_a_cleanup_report_whose_stdout_fails_still_names_the_leftover_on_stderr(
-    tmp_path, key_b64, capsys
+    tmp_path, key_b64, capsys, as_json
 ) -> None:
     # BACKLOG #5097 review: the stdout guard caught only OSError, so a closed stream's ValueError
     # skipped the stderr line naming the staging directory, and the failure was dropped unlogged.
+    # Under --json there was no guard at all. The re-apply notice now reaches stderr too.
     archive, toml = _make_archive(tmp_path, key_b64, capsys)
     dest = tmp_path / "restored" / "msg.db"
     closed = io.StringIO()
@@ -3621,10 +3623,12 @@ def test_a_cleanup_report_whose_stdout_fails_still_names_the_leftover_on_stderr(
         _restore_staging_that_cannot_be_removed(mp)
         _hold(mp, _is_staged_store)
         mp.setattr(sys, "stdout", closed)
-        rc = main(["restore", archive, "--to", str(dest), "--service-config", toml])
+        argv = ["restore", archive, "--to", str(dest), "--service-config", toml]
+        rc = main([*argv, "--json"] if as_json else argv)
     err = capsys.readouterr().err
     assert rc == 1
     assert "error: restore cleanup failed (cleanup): the restore completed, but" in err, err
+    assert RESTORE_ROLLBACK_NOTICE in err, err
     assert "uncaught exception" not in err, err
     assert any("did not reach stdout" in m for m in warnings.messages), warnings.messages
     (leftover,) = dest.parent.glob("mefor-restore-*")

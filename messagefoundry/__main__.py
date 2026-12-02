@@ -14956,26 +14956,35 @@ def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) 
     restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
     the leftover needs the operator, and never as "restore failed", because the restore did not."""
     message = f"restore cleanup failed (cleanup): {exc}"
-    if as_json:
-        return _emit_error(
-            message, as_json=True, code="cleanup", extra={"restored": _restore_payload(exc.result)}
-        )
-    # The leftover line names a directory that can hold decrypted data, so no stdout failure (a
-    # closed pipe, a full volume, a closed stream, a path the stream cannot encode) may keep it
-    # from stderr.
+    # The leftover names a directory that can hold decrypted data, and the notice names what to
+    # re-apply, so a stdout that fails (a closed pipe, a full volume, a closed stream) must keep
+    # neither from stderr. Under --json the error object, leftover included, is stdout's too.
     try:
+        if as_json:
+            return _emit_error(
+                message,
+                as_json=True,
+                code="cleanup",
+                extra={"restored": _restore_payload(exc.result)},
+            )
         _print_restore_summary(exc.result, lead="RESTORED, CLEANUP FAILED")
         # Flushed first, so a redirect of both streams to one file reads summary, then leftover.
         if sys.stdout is not None:
             sys.stdout.flush()
     except (OSError, ValueError) as write_exc:
         from messagefoundry.redaction import safe_exc
+        from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
 
         logging.getLogger(__name__).warning(
             "restore: the summary and the re-apply notice did not reach stdout: %s",
             safe_exc(write_exc),
         )
-        _discard_unwritable_stdout()
+        # Only a failed write leaves bytes the exit flush would retry; a ValueError is a closed
+        # stream or one value it could not encode, and the stream itself is left alone.
+        if isinstance(write_exc, OSError):
+            _discard_unwritable_stdout()
+        if sys.stderr is not None:
+            print(RESTORE_ROLLBACK_NOTICE, file=sys.stderr)
     return _emit_error(message, as_json=False)
 
 
