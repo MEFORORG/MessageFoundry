@@ -110,7 +110,8 @@ sentence above cannot quietly become half-false.
   SYSTEM SHALL negotiate exactly the suites that string resolves to.
   → `tests/test_connection_tls_ciphers.py::test_opt_in_applies_the_operator_suite_list`
 - **AC-2** — Same for the MLLP outbound, the DICOM SCP inbound, and the DICOM SCU outbound (all four
-  seams).
+  seams). **Amended 2026-12-01 (BACKLOG #6102):** at least five seams now, the remote-file FTPS
+  context added; the test runs on each.
   → `tests/test_connection_tls_ciphers.py::test_opt_in_applies_the_operator_suite_list`
 - **AC-3** — IF `tls_ciphers` names a suite the shared policy refuses (NULL, anonymous,
   non-forward-secret, under-strength, or simply not on the approved list), THEN THE SYSTEM SHALL raise
@@ -173,7 +174,9 @@ the database hops). Several of them assert through a library's own context (`bui
 traps — `ldap3` in particular **swallows** an invalid `ciphers=` string, which `assert_ldap3_tls_suites`
 already refuses to go near. (Since the 2026-09-30 amendment below, the engine builds the LDAPS
 context itself and passes no `ciphers=` at all.) Retiring the six CBC-SHA2 suites from the inherited default: still gated on
-the peer census.
+the peer census. **Amended 2026-12-01 (BACKLOG #6102):** FTPS is no longer out of scope. The
+remote-file FTPS context builds its own `SSLContext` and honours a hand-built `tls_ciphers`; the
+amendment of that date below says how. At least the other hops this paragraph names stay out.
 
 ## To resolve on acceptance
 
@@ -501,6 +504,9 @@ setting said.
   line, so a set value is checked by `validate_tls_ciphers` and applied, and unset narrows to the
   approved default as before. A refused string fails the build and names the connection.
 - `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too.
+- The assertion runs after the client certificate load and the verify flags, so it reads the
+  context as the connector will use it, and the loosening WARNINGs are logged only after it, so a
+  refused build logs none. `tests/test_remotefile_ftps_context.py` pins both orders.
 
 ### What it does not change
 
