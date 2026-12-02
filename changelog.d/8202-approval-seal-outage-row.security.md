@@ -7,6 +7,8 @@
   certificate-verification failure, a missing CA file, or a reply head the HTTP client could not
   parse) or a gateway or server
   timeout reply (HTTP 408 or 504), at most one is tried per request per interval, and the write can fail.
-  A row not written is logged at ERROR and paged as a lost audit row. The page, log line and 503
+  A row that is not tried after such an error, or that is tried and fails, is logged at ERROR and
+  paged as a lost audit row. A write cancelled when the engine's loop stops is logged at ERROR and
+  not paged, and a refusal the throttle skips logs and pages no row of its own. The page, log line and 503
   text no longer say the request was refused, that nothing was done, or that Vault did not
   answer. (`BACKLOG #8202`)

@@ -1155,8 +1155,10 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   and its shutdown drain waits for, which the 503 does not wait on, so no caller drops it; it may
   still fail, and a Vault that replies slowly with a failure, or stops replying between the check
   and the append, can hold the store's writer lock for as long as the Transit call takes, which Transit's
-  timeout does not bound (`TRANSIT_REQUEST_TIMEOUT_S`), once per request per throttle interval in
-  each gate; before this change no append ran on this path. A failed or untried write
+  timeout does not bound (`TRANSIT_REQUEST_TIMEOUT_S`), at most once per request per throttle
+  interval in each gate while that gate's throttle still remembers the request (it forgets the
+  oldest past `SEAL_FAILURE_TRACK_MAX` requests), so several refused requests can each hold it in
+  turn; before this change no append ran on this path. A failed or untried write
   is logged and paged as the gate's other soft rows are, under the key `approval:<id>:seal-check`.
   A write cancelled when the loop stops is logged at ERROR, not paged. Its page,
   WARNING and 503 text no longer say the request was refused, that nothing was done, or that Vault
