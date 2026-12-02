@@ -94,9 +94,14 @@ asked for it. It prints the plan again, then asks you to type `APPLY`. Then it a
 for each of jdoe, asmith, svc274lab and l18attacker. They are synthetic lab passwords. You type the
 svc274lab one again at every engine start.
 
-Success: it ends with `APPLY DONE. Client id: <guid>` and `CLIENT SECRET: <value>`. **The client
-secret is shown once and stored nowhere.** The engine asks for it at every start, so keep it with
-your other lab secrets. To get a new one, run Undo, then Apply again.
+**Copy the client secret when it appears.** Partway through, as soon as AD FS creates the
+application, Apply prints a block headed `OIDC CLIENT SECRET` with the line `COPY THIS NOW; SHOWN
+ONCE.`, then `Client id: <guid>` and `CLIENT SECRET: <value>`. Apply then carries on, so the block
+scrolls up as the engine installs. **The client secret is shown once and stored nowhere.** The
+engine asks for it at every start, so keep it with your other lab secrets. To get a new one, run
+Undo, then Apply again.
+
+Success: it ends with `APPLY DONE. Client id: <guid> (the secret was printed above)`.
 
 ### 4. Make the lab administrator (the engine VM console, signed in as `MEFORLAB\Administrator`)
 

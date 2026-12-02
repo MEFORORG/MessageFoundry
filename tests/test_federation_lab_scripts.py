@@ -384,6 +384,19 @@ $null = [System.Management.Automation.Language.Parser]::ParseFile($Arg, [ref]$nu
     assert out.strip() == "errors=0", out
 
 
+def test_the_readme_describes_the_client_secret_block_setup_prints() -> None:
+    setup = _SETUP.read_text(encoding="utf-8")
+    readme = (_LAB / "README.md").read_text(encoding="utf-8")
+    for line in ("OIDC CLIENT SECRET", "COPY THIS NOW; SHOWN ONCE."):
+        assert line in setup, line
+    flat = " ".join(readme.split())
+    assert "`OIDC CLIENT SECRET`" in flat and "`COPY THIS NOW; SHOWN ONCE.`" in flat
+    assert "APPLY DONE. Client id: <guid> (the secret was printed above)" in flat
+    # The secret goes to the console only: the one line that names it is a Write-Host.
+    named = [line.strip() for line in setup.splitlines() if "$ac.ClientSecret" in line]
+    assert named == ['Write-Host "CLIENT SECRET: $($ac.ClientSecret)"'], named
+
+
 _FACTS = r"""
 function New-Facts([scriptblock]$Override) {
     $users = @{}; foreach ($u in $LabUsers) { $users[$u.Sam] = [pscustomobject]@{ Exists = $false; Marked = $false; Upn = '' } }

@@ -952,9 +952,12 @@ function Invoke-HostAction {
     }
     # At once, before the steps that can still fail: AD FS shows the secret only here.
     Write-Host ''
+    Write-Host '==================== OIDC CLIENT SECRET ====================' -ForegroundColor Yellow
+    Write-Host 'COPY THIS NOW; SHOWN ONCE. It is stored nowhere, and Apply carries on below it.' -ForegroundColor Yellow
+    Write-Host 'Start-274LabEngine.ps1 asks for it at every start.' -ForegroundColor Yellow
     Write-Host "Client id: $clientId"
-    Write-Host 'The OIDC client secret follows ONCE. It is stored nowhere; Start-274LabEngine.ps1 asks for it.'
     Write-Host "CLIENT SECRET: $($ac.ClientSecret)"
+    Write-Host '============================================================' -ForegroundColor Yellow
     Write-Host ''
     $toml = New-LabEngineConfig @{
         Root = $EngineRoot; Port = $EnginePort; DcFqdn = $dc.Fqdn; LabDomain = $LabDomain; DomainDn = $dc.DomainDn; BindDn = $applied.BindDn
