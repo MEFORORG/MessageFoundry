@@ -176,23 +176,39 @@ def test_each_k8s_manifest_declares_one_https_probe_on_the_port_it_configures() 
         assert str(http_get.get("port")) == _TOPOLOGY_PORT, f"{manifest.name}: {http_get!r}"
 
 
-#: The least start time each k8s manifest's startupProbe must allow before liveness can kill the
-#: engine. The API port opens only after serve's lifespan startup (store open, WAL recovery,
-#: engine.start), so without a startupProbe liveness kills a start slower than about 70s.
-_MIN_STARTUP_BUDGET_SECONDS = 300
+#: The start time each k8s manifest's startupProbe allows before it kills the container itself
+#: (liveness is off until it first succeeds). The API port opens only after serve's lifespan
+#: startup (store open, WAL recovery, engine.start), so without one, liveness killed a slow start.
+#: The manifests and docs/CLOUD-DEPLOYMENT.md state this figure as 10 minutes.
+_STARTUP_BUDGET_SECONDS = 600
+
+
+def _startup_problem(container: dict) -> str | None:
+    """Why ``container`` does not hold liveness off during a slow start, or ``None``."""
+    startup = container.get("startupProbe")
+    if not startup:
+        return "livenessProbe with no startupProbe"
+    if startup.get("httpGet") != container["livenessProbe"].get("httpGet"):
+        return "startupProbe probes a different target from livenessProbe"
+    budget = int(startup.get("periodSeconds", 10)) * int(startup.get("failureThreshold", 3))
+    if budget != _STARTUP_BUDGET_SECONDS:
+        return f"startup budget {budget}s, documented {_STARTUP_BUDGET_SECONDS}s"
+    return None
+
+
+def test_the_startup_predicate_fires_on_the_pre_fix_probe_shape() -> None:
+    """Negative control: liveness alone, as both manifests shipped before BACKLOG #7200."""
+    liveness = {"httpGet": {"path": "/health", "port": 8443, "scheme": "HTTPS"}}
+    assert _startup_problem({"livenessProbe": liveness}) == "livenessProbe with no startupProbe"
+    short = {**liveness, "periodSeconds": 10, "failureThreshold": 30}
+    assert _startup_problem({"livenessProbe": liveness, "startupProbe": short})
 
 
 def test_each_k8s_manifest_holds_liveness_off_during_a_slow_start() -> None:
-    """BACKLOG #7200: a startupProbe on the liveness probe's own target, with a real budget."""
-    checked = 0
+    """BACKLOG #7200: per manifest, every liveness-probed container has a matching startupProbe."""
     for manifest in _K8S_MANIFESTS:
-        for c in _k8s_containers(manifest):
-            if "livenessProbe" not in c:
-                continue
-            checked += 1
-            startup = c.get("startupProbe")
-            assert startup, f"{manifest.name}: livenessProbe with no startupProbe"
-            assert startup.get("httpGet") == c["livenessProbe"].get("httpGet"), manifest.name
-            budget = int(startup.get("periodSeconds", 10)) * int(startup.get("failureThreshold", 3))
-            assert budget >= _MIN_STARTUP_BUDGET_SECONDS, f"{manifest.name}: {budget}s"
-    assert checked == len(_K8S_MANIFESTS)
+        probed = [c for c in _k8s_containers(manifest) if "livenessProbe" in c]
+        assert probed, f"{manifest.name}: no livenessProbe"
+        for c in probed:
+            problem = _startup_problem(c)
+            assert problem is None, f"{manifest.name}: {problem}"

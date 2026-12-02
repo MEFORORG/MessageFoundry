@@ -247,24 +247,24 @@ spec:
             - { name: tmp, mountPath: /tmp }               # writable tmpfs for the read-only root fs
           # /health is tokenless and always 200, but the API port opens only once serve's startup
           # (store open, WAL recovery, engine.start) has finished: uvicorn runs the lifespan before it
-          # binds. So with liveness alone, a start slower than about 70s (first probe at 10s, then
-          # three failures 30s apart) is killed and restarted, and a store that always takes that
-          # long never starts. The startupProbe holds liveness off until /health first answers,
-          # for up to 60 x 10s = 10 minutes (BACKLOG #7200); raise failureThreshold for a store
-          # whose recovery takes longer.
+          # binds. So with liveness alone (three failures 30s apart), a start slower than roughly 70
+          # to 100s was killed and restarted, and a store that always takes that long never started.
+          # The startupProbe disables liveness until /health first answers, and kills the container
+          # itself only after 60 x 10s = 10 minutes (BACKLOG #7200); raise its failureThreshold for
+          # a store whose recovery takes longer. It also keeps the pod out of the Service's
+          # endpoints (not Ready) until then, which is the readiness gate a start needs.
           #
-          # No readinessProbe. With one replica it would change nothing a partner sees: before the
-          # port opens, a connection is refused at the pod either way, and Kubernetes removes a
-          # terminating pod from the Service's endpoints with or without one. A tcpSocket probe on
-          # the MLLP port would do harm: this Service also carries the API, so a config with no
-          # listener on 2575 would leave the API unreachable through it.
+          # No readinessProbe beyond that. With one replica there is no other pod to send a partner
+          # to, so failing one later would only turn a connection the engine refuses or drops into
+          # one kube-proxy rejects; a partner retries either way. A tcpSocket probe on the MLLP port
+          # would do harm: this Service also carries the API, so a config with no listener on 2575
+          # would leave the API unreachable through it.
           startupProbe:
             httpGet: { path: /health, port: 8443, scheme: HTTPS }
             periodSeconds: 10
             failureThreshold: 60
           livenessProbe:
             httpGet: { path: /health, port: 8443, scheme: HTTPS }
-            initialDelaySeconds: 10
             periodSeconds: 30
       volumes:
         - name: tls                     # what the engine reads: copy-tls writes engine/, at 0600

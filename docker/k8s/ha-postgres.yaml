@@ -368,9 +368,13 @@ spec:
             # NOTE: NO store PVC here — durability is in the external Postgres, the pods are stateless.
           # /health is tokenless and always 200, but the API port opens only once serve's startup
           # (store open, engine.start) has finished: uvicorn runs the lifespan before it binds. So
-          # with liveness alone a start slower than about 70s is killed and restarted. The
-          # startupProbe holds liveness off until /health first answers, for up to 10 minutes
-          # (BACKLOG #7200). /health is up on EVERY node (leader + standbys), so it does NOT
+          # with liveness alone a start slower than roughly 70 to 100s was killed and restarted. The
+          # startupProbe disables liveness until /health first answers, and kills the container
+          # itself only after 60 x 10s = 10 minutes (BACKLOG #7200). Until then the pod is not Ready.
+          # If you raise its failureThreshold for a slow store, raise the Deployment's
+          # progressDeadlineSeconds (default 600) above the new budget too, or a rollout reports
+          # ProgressDeadlineExceeded while the pod is still starting. /health is up on EVERY node
+          # (leader + standbys), so it does NOT
           # distinguish primary from standby — that is the LB health check's job (TCP-connect to the
           # MLLP port, which is open only on the primary), NOT a probe's. No readinessProbe is wired:
           # a standby is intentionally "Ready" — it must be a warm failover target — and a tcpSocket
@@ -381,7 +385,6 @@ spec:
             failureThreshold: 60
           livenessProbe:
             httpGet: { path: /health, port: 8443, scheme: HTTPS }
-            initialDelaySeconds: 10
             periodSeconds: 30
           resources:
             requests: { cpu: "250m", memory: "256Mi" }
