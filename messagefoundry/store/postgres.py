@@ -567,7 +567,11 @@ _FINALIZE_LOCK_PREFIX = "mefor_finalize:"
 _FINALIZE_ISOLATION = "read_committed"
 #: The isolation a transaction that appends an ``audit_log`` row opens with (BACKLOG #5737 item 1);
 #: ``tests/test_postgres_audit_isolation.py`` checks the transactions its census can see, at least
-#: those a ``PostgresStore`` method opens directly or through a helper that yields inside one.
+#: those a ``PostgresStore`` method opens directly or through a helper that yields inside one. It is
+#: blind to at least a transaction bound to a name before its ``async with`` (``txn =
+#: conn.transaction(...)``, then ``async with txn:``) and an appender reached through
+#: ``functools.partial`` or any other call not spelled ``<obj>.<appender>(...)``; either would pass
+#: it unpinned, so a new append written that way needs its isolation checked by hand.
 #: ``_append_audit_row`` reads the chain head after taking the audit advisory lock and inserts
 #: ``head.seq + 1``. Under a REPEATABLE READ default the snapshot is taken when the transaction's
 #: first statement starts, before the lock wait, so an append would read a head another session
