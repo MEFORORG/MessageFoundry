@@ -1694,8 +1694,7 @@ only the second of them actually takes effect on today's interpreters:
   (measured: 3.14.6 / OpenSSL 3.5.7) the helper pins **nothing** and every built context inherits
   OpenSSL's default group list. That default *is* forward-secret — the property the TLS 1.2+ floor
   above exists to guarantee — but it is **wider than the approved list**: measured against the real API
-  context, it also accepts `ffdhe2048`, `ffdhe3072` and `secp521r1`. It refuses `secp224r1` and
-  `sect571r1`, so the gap is *wider than policy*, not *weak*. `harden_kex_groups` now **returns the
+  context, it also accepts `ffdhe2048`, `ffdhe3072` and `secp521r1`. `harden_kex_groups` now **returns the
   list it actually pinned** — `None` today — and `tests/test_tls_policy.py` asserts that `None`
   unconditionally, so the first interpreter with the API turns the test red instead of letting the
   claim drift back.
@@ -2747,9 +2746,9 @@ Properties of the anonymizer:
   removes one, is one in Unicode category Cc or Cf or a default-ignorable code point outside
   them, as `_is_invisible` in `surrogates.py` defines it (BACKLOG #5654). A reading
   or piece that is a site code whole counts. A part that holds no escape character is never split
-  at whitespace, so `Call 971234 today`, as a component with no escape character, is not found by
-  this check and is left by the scrub. A part that holds one is split at whitespace in its decoded
-  reading, so `Call 971234 today\.br\` is found. The test tables in `tests/test_anon_b224_5632.py` are the specification of
+  at whitespace or punctuation, so `Call 971234 today`, as a component with no escape character,
+  is not found by this check and is left by the scrub. A part that holds one is split in its
+  decoded reading at least at whitespace and punctuation, so `Call 971234 today\.br\` is found. The test tables in `tests/test_anon_b224_5632.py` are the specification of
   which forms are found and which are left; this paragraph does not restate them (BACKLOG
   #5632). A part that reads as a site code is replaced, escapes and all, by digits of the same
   width, and a component with subcomponents that reads as one whole is replaced whole, its
