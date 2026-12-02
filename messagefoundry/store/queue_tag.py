@@ -168,11 +168,14 @@ def set_aside_deadline(claim_now: float | None) -> float:
 #: other bugs are. A per-lane claim sets the row aside, with every later row of a FIFO claim, and
 #: returns the rows ahead of it; ``claim_fifo_heads`` returns that lane's rows from the failing one
 #: on as :class:`ClaimEngineFault` items for the pooled dispatcher's T17 path, and every other lane
-#: as normal. It stays loud: one ERROR record per occurrence, with the traceback's frames and source
-#: lines, never their locals and never the error's own text (:func:`engine_fault`). The per-lane
-#: set-aside backoff (:data:`TRANSIENT_OPEN_BACKOFF_SECONDS`) bounds that to one record per lane per
-#: backoff; T17's backoff bounds the pooled claim's. Any other ``Exception`` that is neither a
-#: :class:`CipherError` nor a store read error takes the same route (:func:`classify_open_failure`).
+#: as normal. It stays loud: one ERROR record per occurrence, with the traceback's frames (file,
+#: line, function), never source lines, their locals or the error's own text (:func:`engine_fault`).
+#: Nothing yet bounds how often: a FIFO lane writes one record per set-aside backoff
+#: (:data:`TRANSIENT_OPEN_BACKOFF_SECONDS`), an unordered ``claim_ready`` one per failing row per
+#: backoff, and the runner's log bound does not see them (the rate-limited per-lane alert check,
+#: design item 4, is not built). T17's backoff bounds the pooled claim's. Any other ``Exception``
+#: that is neither a :class:`CipherError` nor a store read error takes the same route
+#: (:func:`classify_open_failure`).
 PROGRAMMING_ERRORS: Final = (AssertionError, AttributeError, LookupError, NameError, TypeError)
 
 

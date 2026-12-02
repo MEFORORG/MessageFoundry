@@ -16403,7 +16403,8 @@ class MessageStore:
                         OutboxStatus.INFLIGHT.value,
                     ),
                 )
-            await self._commit()
+            if matched:  # a read alone opens no transaction, so committed_txns counts none
+                await self._commit()
         return repend_report(pairs, matched, current, owner=None)
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:

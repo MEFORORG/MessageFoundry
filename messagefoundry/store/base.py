@@ -686,10 +686,13 @@ class QueueStore(StoreLifecycle, Protocol):
         ``(id, stamp)``, into ``held_out``. The one error that can escape its open step is a
         set-aside write that failed or left a row unaccounted; the claim then writes nothing more,
         empties the opened bodies its frames hold, and raises that error with no cause or context.
-        The holder puts the rows back from ``held_out`` (:meth:`repend_held`). With ``held_out``
-        ``None`` they stay ``inflight`` until ``reset_stale_inflight`` (or, on Postgres, a lease
-        reclaim), as before this change; an engine call site that passes no list leaves them so. A
-        cancellation leaves them ``inflight``.
+        Only then does the holder owe the refs: it puts the rows back from ``held_out``
+        (:meth:`repend_held`). When the claim returns, ``held_out`` still names every claimed row,
+        the returned items' rows among them, which are now the caller's to deliver; a holder must
+        not re-pend those. With ``held_out`` ``None`` the rows stay ``inflight`` until
+        ``reset_stale_inflight`` (or, on Postgres, a lease reclaim). No engine call site passes a
+        list yet (the runner's holder, design M4, is not built). A cancellation leaves them
+        ``inflight``.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before
@@ -844,9 +847,10 @@ class QueueStore(StoreLifecycle, Protocol):
         own ref's stamp (BACKLOG #5723 design M2): ``status`` pending, ``attempts`` undone once
         (floored at 0), ``next_attempt_at = until`` for every re-pended row, owner and lease
         cleared, ``updated_at = now``. ``seq`` is never re-minted, so the rows keep their lane
-        position. On Postgres a row must also still be owned by this node, and on Postgres and SQL
-        Server the claims' leader-epoch guard applies while an epoch is held. One transaction,
-        chunked by bound variables.
+        position. On Postgres a row must also still be owned by this node. On Postgres and SQL
+        Server, while an epoch is held, the FAIL-OPEN terminal-resolve guard applies, not the
+        claims' fail-closed one: a missing lease row lets the write land, and only a newer epoch
+        declines it (``fenced``). One transaction, chunked by bound variables.
 
         It then reads every id the write did not match and returns a :class:`RependReport` sorting
         each ref: ``matched``, ``settled``, ``other_node`` (Postgres only), ``unaccounted`` or
@@ -860,8 +864,8 @@ class QueueStore(StoreLifecycle, Protocol):
         self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
     ) -> None:
         """Re-pend never-dispatched INFLIGHT rows to ``pending`` with a **durable backoff** — the
-        pooled T17 machinery-fault head path (ADR 0070 fix A), and the per-lane claims' set-aside
-        and failed-open paths (BACKLOG #5735, #5723). Identical to :meth:`release_claimed`'s
+        pooled T17 machinery-fault head path (ADR 0070 fix A). The per-lane claims' set-aside goes
+        through :meth:`repend_held` instead (BACKLOG #5723). Identical to :meth:`release_claimed`'s
         claim-increment undo (``attempts = MAX(attempts - 1, 0)``, ``status`` inflight→pending,
         owner/lease cleared, ``updated_at = now``) but sets ``next_attempt_at`` to the supplied
         **backoff deadline** instead of leaving it unchanged. This is the whole point of fix A: a plain
