@@ -2381,9 +2381,13 @@ USER_SEAL_REFUSED: Final = "the user record fails its integrity check, so it was
 
 class UserSealRefused(RuntimeError):
     """:meth:`AuthService.checked_user` found the account's row, and its record fails its integrity
-    seal (BACKLOG #5520). :meth:`AuthService.change_password` raises it too, from that read or
-    from the store write's own seal refusal, each reported the same way, and ``POST /me/password``
-    answers it 423 (BACKLOG #5902). The failure was handed to the seal-failure report, which
+    seal (BACKLOG #5520). The password change raises it too, each time reported the same way, and
+    ``POST /me/password`` answers it 423. :meth:`AuthService.change_password` raises it from that
+    read, from the store write's own seal refusal, and from a record Vault transit cannot verify
+    at the passkey read's re-read of it (BACKLOG #5902). The two checks the route asks first raise
+    it from a record Vault transit cannot verify: :meth:`AuthService.must_enrol_before_rotating`
+    and :meth:`AuthService.verify_current_password`, which also raises it from a record that fails
+    its seal (BACKLOG #8262). The failure was handed to the seal-failure report, which
     writes the audit row and raises the alert only for the first failure of the account in each
     report interval (:data:`~messagefoundry.store.row_seal.SEAL_FAILURE_REPORT_INTERVAL_SECONDS`)
     of this service's process, so a refusal inside that interval adds no row. Not "no such user":
@@ -2539,11 +2543,15 @@ def _role_write_refusal(
 
 
 def _reproof_refusal_reason(proof: _Reproof) -> str:
-    """The closed-set ``reason`` a refused password-change re-proof is audited with."""
+    """The closed-set ``reason`` a refused password-change re-proof is audited with. An account the
+    re-proof could not read as a checked record is ``account_unavailable``: its password was not
+    found wrong (BACKLOG #8262 item 5)."""
     if proof.session_revoked:
         return "session_revoked"
     if proof.session_gone:
         return "session_gone"
+    if proof.account_lost:
+        return "account_unavailable"
     return "bad_password"
 
 
@@ -2963,6 +2971,10 @@ class _Reproof:
     #: judge the password, or the account lost a role there (#3081); ``reason`` says why. Carried
     #: to ``Elevation.directory_refusal`` so a caller does not report the password as wrong.
     directory_unconfirmed: bool = False
+    #: The account's record could not be read as a checked record, before the verify or after a
+    #: right password: it is gone, or it fails its seal. The password-change leg audits this as
+    #: ``account_unavailable`` rather than as a wrong password (BACKLOG #8262 item 5).
+    account_lost: bool = False
 
 
 @dataclass(frozen=True)
@@ -14420,6 +14432,30 @@ class AuthService:
                 f" transit; the {refused} was refused"
             )
 
+    @asynccontextmanager
+    async def _password_change_seal_answers(
+        self, user_id: str, step: str = "password change"
+    ) -> AsyncIterator[None]:
+        """Answer a Vault transit refusal of the caller's own record met inside ``step`` of the
+        password change, its two checks before it included (BACKLOG #5902, #8262), as
+        :meth:`checked_user` answers one. A record Transit cannot verify, at a read or at the store
+        write, is reported by :meth:`_user_seal_unverifiable` and raised as
+        :class:`UserSealRefused`, which ``POST /me/password`` answers 423. An Outage is paged by
+        :meth:`_user_seal_outage`, naming ``step`` as the operation refused, and raised unchanged,
+        which the route answers 503. Wrap only reads that do not page an Outage themselves, so
+        none is paged twice: :meth:`checked_user` already pages its own. An unverifiable row of
+        another kind is raised unchanged."""
+        try:
+            yield
+        except (TransitSealUnverifiableError, RowSealUnverifiableError) as exc:
+            if exc.kind != USER_KIND:
+                raise
+            await self._user_seal_unverifiable(user_id, exc)
+            raise UserSealRefused(USER_SEAL_REFUSED) from exc
+        except TransitSealUnavailableError:
+            self._user_seal_outage(step)
+            raise
+
     async def identity_for_checked_user(self, user: VerifiedUser) -> Identity:
         """:meth:`identity_for_user_id` for an account the caller already read through
         :meth:`checked_user`, so the identity and the caller's record are one read (BACKLOG
@@ -16081,7 +16117,20 @@ class AuthService:
 
         ``EXPIRED`` answers a lapsed temporary credential (BACKLOG #2009), both before the verify
         and again after a good one, and ends the session (BACKLOG #2298); see
-        :meth:`_temporary_credential_lapsed`."""
+        :meth:`_temporary_credential_lapsed`.
+
+        **The caller's record is read through :meth:`checked_user` first** (BACKLOG #8262). One that
+        fails its seal, or that Vault transit cannot verify, raises :class:`UserSealRefused`,
+        reported, before any password is verified or charged, so it is never audited as a wrong
+        password. A Vault transit Outage raises
+        :class:`~messagefoundry.store.row_seal.TransitSealUnavailableError`, paged. The later reads
+        of the check answer Transit's refusals the same way (:meth:`_password_change_seal_answers`);
+        one at the re-proof's read comes after the verify; where that password was wrong it has
+        been charged to the session, and that attempt is neither audited nor counted on the
+        account. A record that
+        starts to fail, or an account deleted, after that first read is audited
+        ``reason=account_unavailable`` and answered ``WRONG``, unless the password was checked and
+        found wrong first, which stays ``bad_password``."""
         if token is None:
             # No session to charge a failure to, so no budget: refuse without verifying. Held apart
             # from a revocation in the audit row, because nothing was revoked.
@@ -16092,19 +16141,33 @@ class AuthService:
                 client=client,
             )
             return CurrentPasswordCheck.SESSION_ENDED
-        if await self._temporary_credential_lapsed(
-            identity, token=token, client=client, password_checked=False
-        ):
-            return CurrentPasswordCheck.EXPIRED
-        proof = await self._reproof(identity, password, directory=False, token=token, clear=False)
-        if proof.ok:
-            # Asked again after the verify: a request that passed the first check can wait in the
-            # per-account re-proof queue, and the deadline can pass while it waits.
+        # Raises UserSealRefused for a record that fails, reported, and pages an Outage itself.
+        try:
+            await self.checked_user(identity.user_id)
+        except UserSealRefused:
+            await self._audit(
+                "auth.password_change_failed",
+                actor=identity.username,
+                detail=_json({"reason": "seal_refused"}),
+                client=client,
+            )
+            raise
+        async with self._password_change_seal_answers(identity.user_id, "current-password check"):
             if await self._temporary_credential_lapsed(
-                identity, token=token, client=client, password_checked=True
+                identity, token=token, client=client, password_checked=False
             ):
                 return CurrentPasswordCheck.EXPIRED
-            return CurrentPasswordCheck.OK
+            proof = await self._reproof(
+                identity, password, directory=False, token=token, clear=False
+            )
+            if proof.ok:
+                # Asked again after the verify: a request that passed the first check can wait in
+                # the per-account re-proof queue, and the deadline can pass while it waits.
+                if await self._temporary_credential_lapsed(
+                    identity, token=token, client=client, password_checked=True
+                ):
+                    return CurrentPasswordCheck.EXPIRED
+                return CurrentPasswordCheck.OK
         await self._audit(
             "auth.password_change_failed",
             actor=identity.username,
@@ -16445,7 +16508,7 @@ class AuthService:
         """The body of :meth:`_reproof`, run under its per-account lock."""
         user = await self._load_user(identity.user_id)
         if user is None:
-            return _Reproof(ok=False)
+            return _Reproof(ok=False, account_lost=True)
         token_hash = hash_token(token)
         session = await self._load_session(token_hash)
         if session is None or session.revoked_at is not None or session.user_id != user.id:
@@ -16528,7 +16591,7 @@ class AuthService:
                 totp_state=failure.totp_state,
             )
         if current is None:
-            return _Reproof(ok=False, user=user)
+            return _Reproof(ok=False, user=user, account_lost=True)
         if directory:
             # BACKLOG #3081: the role test stated in _directory_roles_lost's docstring, on the
             # groups the bind just resolved and the roles of the row read AFTER it, as the other
@@ -17982,7 +18045,11 @@ class AuthService:
         caught: that change is reported as made. So is one whose ``auth.password_changed`` row the
         store refuses (:func:`~messagefoundry.store.base.audit_write_errors`), logged at ERROR. A
         session revoke that fails past its retries still raises, as :meth:`_revoke_after_commit`
-        says. The notice goes to the address the checked read held.
+        says, so that request writes no ``auth.password_changed`` row and sends no notice; its
+        ``auth.sessions_revoke_failed`` row, ``change`` ``password_changed``, records the change
+        where the store takes that row (BACKLOG #8262 item 6). The notice goes to the address the
+        checked read held. A Vault transit refusal of the record met at the early way-past check
+        or at the write is answered by :meth:`_password_change_seal_answers`.
         :class:`BreachCorpusUnavailable` propagates from the policy check unchanged: the password
         is refused, never accepted unscreened.
 
@@ -18014,30 +18081,21 @@ class AuthService:
         if violations:
             return violations
         covered = self._covered_by_requirement(user, identity.roles)
-        gone = False
         if covered:
-            try:
-                await self._refuse_rotation_without_way_past(user)
-            except FactorEnrolmentRequired:
-                # A row deleted meanwhile takes its factors with it, so it reads as one with no way
-                # past; it is answered as gone, not as an account that must enrol (BACKLOG #5902).
-                if await self.checked_user(identity.user_id) is not None:
-                    raise
-                gone = True
-        if gone:
-            raise ValueError("no such user")
+            await self._refuse_rotation_unless_gone(identity.user_id, user)
         # Without the [webauthn] extra no passkey can sign in, so the write counts none, as
         # _has_way_past counts none (BACKLOG #3948).
         passkey_counts = self._gate_counts if webauthn.available() else _passkey_counts_nothing
         try:
-            written = await self._store.set_password(
-                identity.user_id,
-                password_hash=await self._argon2(hash_password, new_password),
-                must_change_password=must_change,
-                password_generated=False,
-                require_way_past=_opened_totp_state if covered else None,
-                passkey_counts=passkey_counts,
-            )
+            async with self._password_change_seal_answers(user.id):
+                written = await self._store.set_password(
+                    identity.user_id,
+                    password_hash=await self._argon2(hash_password, new_password),
+                    must_change_password=must_change,
+                    password_generated=False,
+                    require_way_past=_opened_totp_state if covered else None,
+                    passkey_counts=passkey_counts,
+                )
         except RowSealError as exc:
             # The record passed its seal at the read above and failed it at the write, which wrote
             # nothing: refused and reported as the read refuses and reports it (BACKLOG #5902).
@@ -18045,14 +18103,6 @@ class AuthService:
                 raise
             await self._user_seal_failed(user.id)
             raise UserSealRefused(USER_SEAL_REFUSED) from exc
-        except RowSealUnverifiableError as exc:
-            if exc.kind != USER_KIND:
-                raise
-            await self._user_seal_unverifiable(user.id, exc)
-            raise UserSealRefused(USER_SEAL_REFUSED) from exc
-        except TransitSealUnavailableError:
-            self._user_seal_outage("password change")
-            raise
         if not written:
             # A row deleted between the read above and the write is told apart from a lost way
             # past, and a covered account that still has a way past lost only a compare to another
@@ -18063,16 +18113,7 @@ class AuthService:
             if after is None:
                 raise ValueError("no such user")
             if covered:
-                try:
-                    await self._refuse_rotation_without_way_past(after)
-                except FactorEnrolmentRequired:
-                    # As at the early check: a row deleted during this re-judge is gone, not an
-                    # account that must enrol (BACKLOG #5902).
-                    if await self.checked_user(identity.user_id) is not None:
-                        raise
-                    gone = True
-            if gone:
-                raise ValueError("no such user")
+                await self._refuse_rotation_unless_gone(identity.user_id, after)
             raise PasswordChangeNotApplied()
         await self._revoke_after_commit(
             identity.user_id, change="password_changed", actor=identity.username, client=client
@@ -18082,12 +18123,13 @@ class AuthService:
             await self._audit("auth.password_changed", actor=identity.username, client=client)
 
         # The change has committed, so a store refusal of its row must not report it as failed
-        # (BACKLOG #5902); the loss is logged, and a defect still raises.
+        # (BACKLOG #5902); the loss is logged, naming the account, and a defect still raises.
         await write_audit_soft(
             row,
             log=_log,
-            message="the auth.password_changed row of a committed password change could not be"
-            " written",
+            message="the auth.password_changed row of a committed password change of account %s"
+            " could not be written",
+            args=(scrub_log_argument(identity.user_id),),
             errors=audit_write_errors(),
             defects=AUDIT_WRITE_DEFECTS,
         )
@@ -18097,6 +18139,21 @@ class AuthService:
             PASSWORD_CHANGED, username=identity.username, email=user.notify_email, client=client
         )
         return []
+
+    async def _refuse_rotation_unless_gone(self, user_id: str, user: VerifiedUser) -> None:
+        """:meth:`_refuse_rotation_without_way_past` for :meth:`change_password`, at its early
+        check and at its re-judge after a write that matched no row. A row deleted meanwhile takes
+        its factors with it, so it reads as one with no way past; it raises ``ValueError("no such
+        user")``, as gone, not :class:`FactorEnrolmentRequired` (BACKLOG #5902)."""
+        gone = False
+        try:
+            await self._refuse_rotation_without_way_past(user)
+        except FactorEnrolmentRequired:
+            if await self.checked_user(user_id) is not None:
+                raise
+            gone = True
+        if gone:
+            raise ValueError("no such user")
 
     async def _refuse_rotation_without_way_past(self, user: VerifiedUser) -> None:
         """The rotation's early refusal, before the argon2 hash: raise
@@ -18108,9 +18165,11 @@ class AuthService:
         read, and elsewhere it reads the set through :meth:`_verified_passkeys`, so a row that does
         not parse is no exception and a set that fails its seal is reported. Such a set counts for
         nothing, and so does one with a cell the driver cannot decode while fetching
-        (:func:`passkey_cell_undecodable`), as the census counts it. A record that Vault transit
-        cannot verify when that read re-reads it raises :class:`UserSealRefused`, reported. Any
-        other read error raises, before the hash. Where the TOTP counts, the store's write confirms it under its lock and
+        (:func:`passkey_cell_undecodable`), as the census counts it. That read re-reads the record
+        on a digest mismatch; a Vault transit refusal there is answered by
+        :meth:`_password_change_seal_answers`, an Unverifiable record as
+        :class:`UserSealRefused`, reported, and an Outage paged. Any other read error raises,
+        before the hash. Where the TOTP counts, the store's write confirms it under its lock and
         reads no passkey (:func:`~messagefoundry.store.store.way_past_passkeys`); where it no
         longer counts there, the write reads the set, and one that cannot be read counts for
         nothing, so the write declines after the hash and ``change_password`` raises the
@@ -18119,14 +18178,9 @@ class AuthService:
         if judged.state != "refused":
             return
         try:
-            if await self._holds_gate_passkey(user):
-                return
-        except TransitSealUnverifiableError as exc:
-            # _verified_passkeys re-reads the record on a digest mismatch, and Vault transit may
-            # not verify it then: refused and reported as checked_user refuses and reports it, so
-            # the change answers the 423 rather than an unhandled error (BACKLOG #5902).
-            await self._user_seal_unverifiable(user.id, exc)
-            raise UserSealRefused(USER_SEAL_REFUSED) from exc
+            async with self._password_change_seal_answers(user.id):
+                if await self._holds_gate_passkey(user):
+                    return
         except UnicodeDecodeError:
             # The class name only: a decode error's message quotes the cell, so the arm binds no
             # name. Throttled per account, as _verified_passkeys throttles a row that does not parse.
@@ -18266,13 +18320,23 @@ class AuthService:
         on the row it locks, so the two can differ when a factor changes between them. The route
         and the console ask it FIRST, so they send the holder to enrolment before asking for a
         password the service would then refuse. The service still refuses on its own; this is a
-        courtesy, not the control."""
-        user = await self._load_user(identity.user_id)
-        return (
-            user is not None
-            and self._covered_by_requirement(user, identity.roles)
-            and not await self._has_way_past(user)
-        )
+        courtesy, not the control.
+
+        A record Vault transit cannot verify, at the account read or at the passkey read's re-read
+        of it, raises :class:`UserSealRefused`, reported, and a Vault transit Outage there raises
+        :class:`~messagefoundry.store.row_seal.TransitSealUnavailableError`, paged
+        (:meth:`_password_change_seal_answers`, BACKLOG #8262); ``POST /me/password`` answers them
+        423 and 503. A record that fails its seal reads as no account here, so the answer is
+        ``False`` and the current-password check refuses it."""
+        async with self._password_change_seal_answers(
+            identity.user_id, "password-change enrolment check"
+        ):
+            user = await self._load_user(identity.user_id)
+            return (
+                user is not None
+                and self._covered_by_requirement(user, identity.roles)
+                and not await self._has_way_past(user)
+            )
 
     async def lockable_account_census(self) -> LockableAccountCensus:
         """:func:`lockable_account_census` over this service's store and settings."""
