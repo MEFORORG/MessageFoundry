@@ -7882,26 +7882,41 @@ def _looks_like_url(value: str) -> bool:
     return _URL_SCHEME.match(value.strip().lower()) is not None
 
 
-#: The Win32 extended-length prefixes, ``\\?\`` and its forward-slash spelling, which a local path
-#: may carry before its drive letter.
-_EXTENDED_PATH_PREFIXES = ("\\\\?\\", "//?/")
+#: The Win32 prefixes a local path may carry before its drive letter: extended-length ``\\?\`` and
+#: the device namespace ``\\.\``, in either slash spelling.
+_WIN32_PATH_PREFIXES = ("\\\\?\\", "//?/", "\\\\?/", "\\\\.\\", "//./", "\\\\./")
+
+#: Characters Win32 refuses in a path component. A query (``?sig=``) is the one these settings met.
+_WIN32_INVALID_PATH_CHARS = frozenset('<>"|?*')
+
+#: A drive letter, two slashes, then a segment holding ``@``: a one-letter scheme with userinfo.
+_ONE_LETTER_SCHEME_USERINFO = re.compile(r"[a-z]:[\\/]{2}[^\\/]*@", re.IGNORECASE)
 
 
 def _is_local_or_unc_path(value: str) -> bool:
-    """Whether ``value``, stripped, has a local or UNC path's shape: not a ``<scheme>://`` URL
-    (:func:`_looks_like_url`), and a ``:`` only as a drive letter's, right after one ASCII letter
-    at the start, after any ``\\\\?\\`` prefix (vault BACKLOG #5110).
+    """Whether ``value``, stripped, has a local or UNC path's shape (vault BACKLOG #5110): not a
+    ``<scheme>://`` URL (:func:`_looks_like_url`, named first so the refusal reads the same for
+    one); a ``:`` only as a drive letter's, right after one ASCII letter at the start, after any
+    Win32 prefix in :data:`_WIN32_PATH_PREFIXES`; no character Win32 refuses in a path; and no
+    ``@`` in the segment after a drive letter's ``//``.
 
-    The positive half catches what the URL shape misses, at least a one-letter scheme with
-    userinfo (``x://u:pw@h``), a scheme holding a ``:`` (``KEY:pw://h``), a scheme-only value
-    (``s3:bucket?sig=...``) and a scheme starting with a digit (``1s://...``). It refuses a POSIX
-    path holding a ``:`` too, which these settings, read on Windows, do not need. An empty value
-    passes; the fields refuse a blank or padded one elsewhere."""
+    The positive half catches at least what the scheme test misses: a one-letter scheme with
+    userinfo (``x://u:pw@h``, ``x://token@h``), a scheme holding a ``:`` (``KEY:pw://h``), a
+    scheme-only value (``s3:bucket?sig=...``), a scheme starting with a digit (``1s://...``) and a
+    query after a drive (``C:/x?sig=...``). It also refuses a POSIX path holding a ``:`` or one of
+    those characters, which these settings, read on Windows, do not need. An empty value passes;
+    whether a blank or padded one is refused is each field's own rule."""
     if _looks_like_url(value):
         return False
     path = value.strip()
-    if path.startswith(_EXTENDED_PATH_PREFIXES):
-        path = path[len(_EXTENDED_PATH_PREFIXES[0]) :]
+    for prefix in _WIN32_PATH_PREFIXES:
+        if path.startswith(prefix):
+            path = path.removeprefix(prefix)
+            break
+    if any(char in _WIN32_INVALID_PATH_CHARS for char in path):
+        return False
+    if _ONE_LETTER_SCHEME_USERINFO.match(path):
+        return False
     colon = path.find(":")
     if colon == -1:
         return True
@@ -7925,7 +7940,8 @@ class BackupSettings(_Section):
     # Opt-in master switch; a deployment with no [backup] is unaffected (no-op default).
     enabled: bool = False
     # Operator-set LOCAL or UNC destination path, e.g. "D:/mefor-backups" or r"\\nas\mefor\backups".
-    # REQUIRED (non-empty) when enabled. A <scheme>:// URL (s3://, https://, sftp://, ...) is REJECTED.
+    # REQUIRED (non-empty) when enabled. A <scheme>:// URL (s3://, https://, sftp://, ...) is REJECTED,
+    # and so is any value without a local or UNC path's shape (_is_local_or_unc_path).
     destination: str = ""
     # Daily local "HH:MM" at which the scheduled backup runs (reusing the RetentionSettings clock parser).
     # "" = on-demand only (the `messagefoundry backup` CLI), no scheduled pass.

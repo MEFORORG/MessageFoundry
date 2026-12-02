@@ -1842,7 +1842,9 @@ class BackupRunner:
                 "DR backup destination %s is not writable at startup: %s "
                 "(the scheduled backup will fail until this is fixed)",
                 self._settings.destination_for_log,
-                exc.strerror or shown_class_name(exc),
+                safe_exc(OSError(exc.errno, exc.strerror))
+                if exc.strerror
+                else shown_class_name(exc),
             )
             return
         try:

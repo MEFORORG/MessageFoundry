@@ -351,6 +351,13 @@ _CREDENTIAL_URLS = {
     "scheme-past-the-old-fixed-list": f"sftp://user:{_CANARY}@host/seed?sig={_CANARY}",
     "before-the-separator": f"{_CANARY}://u@h",
     "before-the-separator-upper-case": f"{_CANARY.upper()}://u@h",
+    # Shapes the scheme test misses, refused by the positive path check (BACKLOG #5110).
+    "one-letter-scheme": f"x://u:{_CANARY}@h/x",
+    "one-letter-scheme-token": f"x://{_CANARY}@h/x",
+    "colon-in-scheme": f"KEY:{_CANARY}://host/x",
+    "scheme-only": f"s3:bucket?sig={_CANARY}",
+    "digit-first-scheme": f"1s://user:{_CANARY}@host/seed",
+    "query-after-a-drive": f"C:/c?sig={_CANARY}",
 }
 
 
