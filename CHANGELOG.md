@@ -20,6 +20,11 @@ All notable changes to MessageFoundry are documented here. The format follows
   `MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS` over a real TOML list loaded as empty and moved the
   UPN suffix check to `[auth].ad_domain`. To fall back to `ad_domain`, leave the setting unset or
   empty in the file and unset in the environment. (`BACKLOG #5131`)
+- **Three settings refusals no longer quote the value they refuse.** A
+  `[security].web_console_public_address` that does not parse as a URL, or names an IP-literal host
+  while a TLS posture is declared, is refused without the address, which can keep a password. An
+  `[auth]` OIDC endpoint whose host is not in `oidc_allowed_endpoints` is refused without the host;
+  the allow-list is still shown. (`BACKLOG #5109`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
