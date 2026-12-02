@@ -421,6 +421,17 @@ _MAX_GROWTH = 24
 #: readings in the junit file on every run so one can be.
 _WINDOW_BUDGET = 40
 
+#: The absolute ceiling on one window's thread CPU, in seconds, held BESIDE :data:`_WINDOW_BUDGET`
+#: so a slowdown that hits both arms, which the relative bound moves with, still has a line (BACKLOG
+#: #4899). Set from the hosted readings of CI run 46831284618 (head a2c146b, the junit property
+#: ``top_cpu_seconds``): the dearest shape on every runner was ``[json-deep]``, at 0.234 s on
+#: ubuntu-latest, 0.177 s on windows-2022 and 0.146 s on windows-2025, one reading each. 0.6 s is
+#: about 2.5 times the highest of them. It is thread CPU, read by the same sampler as the relative
+#: bound, not the wall-clock 0.5 s :data:`_WINDOW_BUDGET` replaced, so time a runner spends away is
+#: not charged to it. The window control's redactor arm read 1.81, 1.59 and 0.86 s on those runners,
+#: but it is not asserted over this line: that subject's cost in seconds moves with the runner.
+_WINDOW_CPU_CEILING_SECONDS = 0.6
+
 #: The yardstick's input, as a shape :func:`_hostile` reads: short JSON tokens, 64 KiB of them. A
 #: fixed size, not ``redaction._REDACT_WINDOW``, so a wider window reads as more walks.
 _YARDSTICK_SHAPE = ("", '"k": ["v", 1], ')
@@ -657,11 +668,19 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
     and sampler, it was about 8 at the commit that added this test (BACKLOG #1711) and 13 to 15 at
     the commit this form was written on: about 1.7 times. Its growth for 8x the input read about 8
     at every commit measured. Most of the rise came with the widened second stage (BACKLOG #2079),
-    and a smaller step with the stray-closer walk (BACKLOG #5814)."""
+    and a smaller step with the stray-closer walk (BACKLOG #5814).
+
+    **The window must also cost less than :data:`_WINDOW_CPU_CEILING_SECONDS` of thread CPU**, an
+    absolute line beside the relative one, so neither bound is dropped; that constant's comment
+    gives the hosted readings it was set from."""
     reading = _window_cost(redact, shape)
     _record(record_property, reading, _WINDOW_BUDGET, over=False, unit="yardstick_walks")
+    record_property("cpu_ceiling_seconds", _WINDOW_CPU_CEILING_SECONDS)
     assert reading.ratio < _WINDOW_BUDGET, (
         f"one window of {shape!r} cost {reading.ratio:.1f} yardstick walks"
+    )
+    assert reading.top < _WINDOW_CPU_CEILING_SECONDS, (
+        f"one window of {shape!r} cost {reading.top:.3f} s of thread CPU"
     )
 
 
