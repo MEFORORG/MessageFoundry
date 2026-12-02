@@ -5277,15 +5277,18 @@ cooldown applies on top, so the operator may see fewer notifications than refusa
 
 Once every preset has opened, `GET /search/layered` scans the messages, and a cipher error the
 store raises there is a refusal, not a 500 (BACKLOG #5523). The store withholds a message sealed
-under a key it does not hold, or one that fails its tag, rather than raising. A key-service
-outage answers 503 with `Retry-After`, logged at WARNING: retry later. Any other cipher error
-answers 423, logged at ERROR by its class name only; its causes include at least a malformed,
-truncated or unknown-format cell, which a value written outside the store or a damaged one can
-be, and a Vault Transit refusal that names no key version. Each log line is rate-limited to about
-one an hour per cause, and the store writes no `integrity.preset_tag_failed` row or alert for
-a scan refusal. The route tries to write its `preset.layered_search` refusal row for each, best effort as above, with
-`scan` where a preset id would be. Neither log line names the message, so finding the cell takes
-a store-side check.
+under a key it does not hold, one that fails its tag and one corrupt under a key it holds, rather
+than raising; a tag failure among them is still audited as `integrity.message_tag_failed` and
+alerted, as on any scan. A `CipherUnavailableError`, a key-service outage, answers 503 with
+`Retry-After`, logged at WARNING with the outage's text (a key id and a failure class): retry
+later. Any other cipher error answers 423, logged at ERROR by its class name only; its causes
+include at least a Vault Transit refusal that is neither the value's tag nor a key version the
+store does not hold, which a value written outside the store can raise. The ERROR is rate-limited
+to about one an hour per error class, and the WARNING to about one an hour per distinct outage
+text. The refusal itself writes no integrity row and raises no alert. The route tries to write its
+`preset.layered_search` refusal row for each, best effort as above, with `scan` where a preset id
+would be and the channel the presets named. Neither log line names the message, so finding the
+cell takes a store-side check.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested

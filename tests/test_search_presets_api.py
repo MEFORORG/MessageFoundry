@@ -801,9 +801,8 @@ async def test_a_cipher_error_in_the_layered_scan_is_a_refusal_not_a_500(
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
         h = await _login(c, "op")
-        r = await c.post(
-            "/search/presets", json={"name": "n", "criteria": {"content": "MRN999"}}, headers=h
-        )
+        criteria = {"content": "MRN999", "channel_id": "ch1"}
+        r = await c.post("/search/presets", json={"name": "n", "criteria": criteria}, headers=h)
         assert r.status_code == 200, r.text
         pid = str(r.json()["id"])
         r = await c.get("/search/layered", params={"presets": pid}, headers=h)
@@ -830,6 +829,9 @@ async def test_a_cipher_error_in_the_layered_scan_is_a_refusal_not_a_500(
     assert "unhandled error" not in caplog.text
     refused = {"presets": 1, "refused": "scan", "status": status, "cause": cause}
     assert await _refusal_audits(engine) == [refused, refused]
+    # Under the channel the preset named, as the search's own row is.
+    rows = await engine.store.list_audit(action="preset.layered_search")
+    assert {a["channel_id"] for a in rows if "refused" in (a["detail"] or "")} == {"ch1"}
 
 
 async def _layered_with_preset_read(

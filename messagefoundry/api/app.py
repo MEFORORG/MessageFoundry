@@ -10843,11 +10843,18 @@ def create_app(
             raise HTTPException(400, f"at most {_MAX_PRESET_LAYERS} presets may be layered")
 
         async def refuse(
-            preset_id: str, refusal: HTTPException, cause: str, *, what: str = "preset"
+            preset_id: str,
+            refusal: HTTPException,
+            cause: str,
+            *,
+            what: str = "preset",
+            channel_id: str | None = None,
         ) -> HTTPException:
             # BACKLOG #5523: a refused recall of a stored preset writes the route's own audit row,
             # naming the caller, the preset, the status and the error class, never a cipher text or
-            # a criterion. A drift refusal also has the store's tag-failed row; this one records
+            # a criterion. A refused content scan writes it too, with `preset_id` "scan" and
+            # `what` naming it for the log, under the channel the layers composed. A drift
+            # refusal also has the store's tag-failed row; this one records
             # who asked. The caller raises the refusal, after any except clause has ended. Best
             # effort, as the store's tag-failed row is: on a Vault Transit store the audit MAC is
             # Transit's, so during the outage the 503 arm answers, this write fails too, and the
@@ -10856,6 +10863,7 @@ def create_app(
                 await engine.store.record_audit(
                     "preset.layered_search",
                     actor=identity.username,
+                    channel_id=channel_id,
                     detail=json.dumps(
                         {
                             "presets": len(ids),
@@ -11015,6 +11023,7 @@ def create_app(
         spec, meta = _compose_preset_layers(criterias, scan_limit=scan_limit)
         allowed = _scope(identity)
         scan_refusal: HTTPException | None = None
+        scan_cause = ""
         try:
             result = await engine.store.search_messages(
                 spec,
@@ -11041,11 +11050,12 @@ def create_app(
                 headers={"Retry-After": str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)},
             )
         except CipherError as exc:
-            # Any other cipher error fails the read, as the store means it to: at least a
-            # malformed, truncated or unknown-format cell, and a Transit refusal that names no key
-            # version. A cell sealed under a key the store does not hold is withheld by the scan,
-            # never raised. The type name only: the text can echo fields cut from the stored
-            # value. ERROR, once per class per interval.
+            # Any other cipher error fails the read, as the store means it to: at least a Vault
+            # Transit refusal that is neither the value's tag nor a key version it does not hold.
+            # A cell that fails its tag, is corrupt under a held key, or is sealed under a key the
+            # store does not hold is withheld by the scan, never raised. The type name only: the
+            # text can echo fields cut from the stored value. ERROR, once per class per interval.
+            # Classed as the preset arm classes, so one error answers alike on both arms.
             scan_cause = type(exc).__name__
             if _layered_refusal_log.due(("scan", scan_cause)):
                 _log.error("layered search refused its content scan: %s", scan_cause)
@@ -11058,7 +11068,9 @@ def create_app(
         if scan_refusal is not None:
             # After the handler, so the refusal chains nothing (BACKLOG #1796). Audited as a
             # preset refusal is, naming "scan" where a preset id would be.
-            raise await refuse("scan", scan_refusal, scan_cause, what="the content")
+            raise await refuse(
+                "scan", scan_refusal, scan_cause, what="the content", channel_id=meta["channel_id"]
+            )
         messages = [_summary(r) for r in result.rows]
         messages = [redact_unauthorized(m, identity) for m in messages]
         await engine.store.record_audit(
