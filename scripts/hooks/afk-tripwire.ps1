@@ -9,9 +9,11 @@
 .DESCRIPTION
     A SPEED BUMP, NOT A GATE. It stops the shapes of command it reads, and an act written in a shape
     it does not read runs. Every list below of what it misses, over-stops or fails to approve is an
-    "at least" list: a shape on no list may run, or be stopped, all the same. The gaps known when
-    this was written are numbered under KNOWN BYPASSES and KNOWN OVER-STOPS, and the "known_bypass"
-    and "known_over_stop" tests in tests/test_afk_tripwire_stops.py pin each one as it stands.
+    "at least" list: a shape on no list may run, or be stopped, all the same. Some of the gaps
+    known when this was written are numbered under KNOWN BYPASSES and KNOWN OVER-STOPS, and the
+    "known_bypass" and "known_over_stop" tests in tests/test_afk_tripwire_stops.py pin each
+    numbered one as it stands; others, the broad `git add` forms among them, are named in the
+    lists below without a number or a pinning test.
 
     THIS HOOK NOW BLOCKS SOME CLAUDE CODE SHELL CALLS. It denies the call, so the command does not
     run, for some forms of the acts under WHAT IT STOPS below (BACKLOG #4408), with the gaps that
@@ -58,8 +60,8 @@
         `}`, and a block comment's open or close. THESE RULES ARE NOT EVERY WAY A SHELL READS A `#`:
         at least bypasses 1, 3 and 4 below are places where the shell's reading is none of them.
         The words after a block comment's close are also read as a command, as PowerShell runs
-        them after a comment that opens a command; where the comment is inline, or the close
-        follows a space, that is over-stop 11. A quoted
+        them after a comment that opens a command; where the comment is inline, or the close has
+        no open, that is over-stop 11. A quoted
         word shaped like an assignment at a command's head is read both as the program and as an
         assignment skipped. A PowerShell assignment's value is read as the command it is, at least
         for a plain variable or `$env:` name with `=` or `+=` (`$env:X = git commit`); other
@@ -79,12 +81,12 @@
         front of the command, quoted or not, exported or declared with a value, a bare assignment,
         `read`, `printf -v`, `$env:X = <not $null>` at a segment's head, `Set-Item env:X` and its
         kin, `Copy-Item`, `Move-Item` or `Rename-Item` and their `cpi`, `mi` and `rni` aliases with
-        such a destination, or `[Environment]::SetEnvironmentVariable`, the last anywhere in the
-        text, quoted text included, an over-stop), or that uses `--git-dir`, `--work-tree` or
-        `--bare`. This hook cannot read that repository or index. Bash passes a bare assignment, a
-        `declare`, `local` or `readonly` without `-x`, a `read` or a `printf -v` to git only for a
-        variable already exported, so those are over-stops (13). Other moves are bypass 8. A
-        mention that sets no value (`export GIT_DIR`, `declare -p`, `unset`, a read of its value,
+        such a destination (Move-Item cannot write the env: drive, so its stop is an over-stop), or
+        `[Environment]::SetEnvironmentVariable`, the last anywhere in the text, quoted text
+        included, an over-stop), or that uses `--git-dir`, `--work-tree` or `--bare`. This hook
+        cannot read that repository or index. Bash passes a value given without an export (at
+        least the forms over-stop 13 lists) to git only for a variable already exported, so those
+        are over-stops (13). Other moves are bypass 8. A mention that sets no value (`export GIT_DIR`, `declare -p`, `unset`, a read of its value,
         `$env:X = $null`) leaves the commit judged as any other. A dry run in a moved repository is
         not stopped. A merge after such a move is still judged against the directory's own origin.
         The plan also puts "the tightening and follow-on edits that Class B names" outside Class C;
@@ -142,8 +144,8 @@
     commit whose later diff read failed after an earlier one found a Class C path, whose code
     covers only the reads that succeeded (bypass 10). At least two things other than the owner's
     own most recent turn can approve: an app notice with no origin field that passes the
-    owner-turn test, and the owner turn before the most recent one, when the most recent does not
-    parse or holds no text, such as an image alone (each pinned by a test).
+    owner-turn test, and an earlier owner turn when every later owner entry does not parse, holds no
+    text (an image alone), or has no origin and opens with a tag (pinned by tests).
     NOTHING APPROVES A SUBAGENT'S STOPPED ACT, at least when the payload carries `agent_id`: when
     `agent_id` reads as a non-empty string, of any form, or the payload names an agent transcript,
     the approval reads no transcript at all, never the session's own, which holds the parent's
@@ -161,17 +163,18 @@
     THE REMEDY FOR AN OVER-STOP is the owner's: the approval code in the owner's own most recent
     turn, where the stop gives one and the call is not a subagent's (a repeated denial takes no
     code, and any owner turn with text starts its count again); otherwise the owner removes this
-    hook from the dispatcher's list in .claude/settings.json. A session has no sanctioned way to release a
-    stop: routing around one, through a known bypass or otherwise, is the act it is for.
+    hook from the dispatcher's list in .claude/settings.json. A session has no sanctioned way to
+    release a stop: routing around one, through a known bypass or otherwise, is the act it is for.
 
     UNREADABLE INPUT FAILS OPEN, as the rest of this hook does: a payload, transcript, cache, git
-    call or directory this hook cannot read stops nothing, and a stopping tripwire that fails says
-    so on stderr. THE EXCEPTION IS THE APPROVAL, at least in part: a transcript that is missing or
-    cannot be read at all approves nothing, so an act stopped on what git or the cache said stays
-    stopped, and stderr says so. A transcript line that does not parse is passed over, so an
-    unreadable most recent owner turn hands the approval to the turn before it (above), as one
-    holding no text does. Each git
-    call is bounded at 5 seconds, all of one tool call's git calls share a 6-second budget, past
+    call or directory this hook cannot read stops nothing. A stopping tripwire that throws says so
+    on stderr; at least a commit whose diff git cannot give an answer for is let through with
+    nothing on stderr and, where nothing else in the command is a hit, no record (bypass 10's
+    path-limited commit is one). THE EXCEPTION IS THE APPROVAL, at least in part: a transcript that
+    is missing or cannot be read at all approves nothing, so an act stopped on what git or the
+    cache said stays stopped, and stderr says so. A transcript line that does not parse is passed
+    over, so an unreadable most recent owner turn hands the approval to an earlier one (above), as
+    one holding no text does. Each git call is bounded at 5 seconds, all of one tool call's git calls share a 6-second budget, past
     which none is made, and the record runs in a child process bounded at 8 seconds.
 
     When a Bash or PowerShell command carries one of the acts below, it appends a `tripwire` record
@@ -244,11 +247,11 @@
         for the rest of the text, an over-stop.
       * A `cd` in a subshell, which is still followed after the subshell ends, and a
         `cd X && git commit` whose X does not exist, judged though it never commits.
-      * Generic read failures and dialect disagreement are record-only, at least: a git call that
-        fails or runs out of its budget (the repository root read for the files added earlier
-        included, which then leaves those files unjudged), a transcript or cache that cannot be
-        read, a stop that only a reading of another shell's escapes sees (any act it sees is still
-        recorded), and an unexpected error, which ends the hook with no answer. Each comment rule
+      * Generic read failures and dialect disagreement can let a stoppable act run, at least: a git
+        call that fails or runs out of its budget (the repository root read for the files added
+        earlier included, which then leaves those files unjudged), a transcript the same-denial
+        stop cannot read or a cache that cannot be read, a stop that only a reading of another
+        shell's escapes sees (any act it sees is still recorded), and an unexpected error, which ends the hook with no answer. Each comment rule
         above is a stop reading, not record-only; a place where the shell reads a `#` as none of
         those rules does is a bypass (1, 3 and 4 below).
       * Paths outside plan section 3's text as a path can say it (review finding 7): at least
@@ -275,23 +278,25 @@
     KNOWN BYPASSES, AT LEAST, numbered as BACKLOG #4408's third review round numbered them, each
     pinned as it stands by a test named test_known_bypass_<n>_...:
       1. A PowerShell `#` at least right after a closing quote, a `]`, a member name, an `=`, a
-         comma, an operator, a variable or a number opens a comment no rule here reads, so an
-         apostrophe in it opens a quote that hides the next lines.
+         variable or a number, or after a comma or an operator whose expression a later line
+         completes, opens a comment no rule here reads, so an apostrophe in it opens a quote that
+         hides the next lines.
       2. A command substitution in an argument (`echo $(git commit ...)`, bash backticks,
          `Write-Output $(git commit ...)`) is not read as a command.
       3. A bash `#` right after a `{` inside a word (`{#x`, `a{#b`) is read as a comment, where bash
          reads an ordinary word and runs what follows the next separator.
       4. A `#` in a `cmd /c` body is read as a comment, where cmd.exe has none.
       5. A PowerShell assignment in a form the hook does not skip, at least: typed
-         (`[string]$r = ...`), multiple (`$a, $b = ...`), member or index (`$o.p = ...`), and `??=`.
+         (`[string]$r = ...`), multiple (`$a, $b = ...`), member or index (`$o.p = ...`), `??=`,
+         and `-=`, `*=`, `/=` and `%=`.
       6. A commit in a moved repository: its code is the command text alone, so one approval
          releases the same text on any HEAD, with any content and in any repository or directory,
          until the owner's next turn with text.
       7. `git mv <file> <dir>` into a Class C directory, judged by its source name only, and
          `git stage`, which is not read as an add.
-      8. A repository move the hook does not read, at least: the PowerShell aliases `copy`, `cp`,
-         `move`, `mv` and `ren`; a chained `$null = $env:X = ...`; and a quoted `'$null'` value,
-         which is read as clearing the variable but sets it.
+      8. A repository move the hook does not read, at least: the PowerShell aliases `copy`, `cp`
+         and `ren`; a chained `$null = $env:X = ...`; and a quoted `'$null'` value, which is read
+         as clearing the variable but sets it.
       9. A shell body (`bash -c`, `sh -c`, `pwsh -Command`, `cmd /c` and the like) identical to
          one read earlier in the text is skipped, so a file added between the two is not judged
          with the second commit.
@@ -308,7 +313,7 @@
     test_known_over_stop_<n>_...; the remedy is the owner's (THE REMEDY FOR AN OVER-STOP, above):
      11. The words after a block comment's close are read as a command, though PowerShell reads an
          inline block comment as white space inside one command, and a close (a `#` then a `>`)
-         after a space opens a line comment.
+         with no open, after a space, opens a line comment in PowerShell and in bash alike.
      12. `git commit -z` or `--null`, which git runs as a `--porcelain` dry run, is judged as a
          commit.
      13. GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR given a bash value that is never
@@ -318,8 +323,8 @@
      14. `git commit -a` also reads the index, so a Class C change staged and then reverted in the
          work tree, which `-a` does not commit, stops it.
     Other over-stops named above, at least: the HEAD-as-is judging of a file added earlier, a quoted
-    `SetEnvironmentVariable`, an export inside a subshell, a stopped rebase, and the same-denial
-    match's marker cut.
+    `SetEnvironmentVariable`, an export inside a subshell, a Move-Item onto the env: drive, which
+    PowerShell refuses, a stopped rebase, and the same-denial match's marker cut.
 
     A KNOWN DUPLICATE. This is one more hand-written reading of shell text beside the ones in
     block-blanket-git-stage.ps1 and block-unbounded-fs-scan.ps1, whose header says the copies should
@@ -739,8 +744,8 @@ function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '
                 # `${env:X} = ...`) and the keywords that can stand in front of a command. A
                 # PowerShell assignment's value can itself be a command (`$env:X = git commit`,
                 # `$r=git commit`), which is read as the command (BACKLOG #4408). A typed, multiple,
-                # member or `??=` assignment stops this loop at its first word, so its value is not
-                # read (the header's bypass 5).
+                # member, `??=` or other compound assignment stops this loop at a word it does not
+                # skip, so its value is not read (the header's bypass 5).
                 while ($k -lt $seg.Count) {
                     $t = $seg[$k]
                     if ($t.Q) { break }
@@ -829,7 +834,7 @@ function Get-TripwireSegmentStarts($Seg) {
     # Where a segment's command may start: at its first word; after each unquoted word ending in a
     # block comment's close (a `#` then a `>`), since PowerShell runs what follows one that ends a
     # comment opened at a command's start (an over-stop where the comment is inline, or the close
-    # follows a space and so opens a line comment: the header's over-stop 11); and after
+    # has no open and so opens a line comment: the header's over-stop 11); and after
     # each quoted word shaped like an assignment at its head (`"X=1" git ...`), which bash runs as a
     # command when the name is quoted and skips as an assignment when only the value is. Reading
     # every start adds text; none is dropped.
@@ -859,9 +864,9 @@ function Get-GitPlaceAssignment($Seg) {
     # one for the rest of the text (`export GIT_DIR=x`, `declare -x`, a bare `GIT_DIR=x`, `read
     # GIT_DIR`, `printf -v GIT_DIR`, `$env:GIT_DIR = 'x'`, `Set-Item env:GIT_DIR x`, a Copy-Item,
     # Move-Item or Rename-Item by those names or `cpi`, `mi` and `rni` whose destination is one; the
-    # `copy`, `cp`, `move`, `mv` and `ren` aliases are not read, the header's bypass 8); $null when
-    # it only mentions one: `export GIT_DIR` with no value,
-    # `declare -p`, `unset`, a read of its value, or `$env:GIT_DIR = $null`, which clears it. Names
+    # `copy`, `cp` and `ren` aliases are not read, the header's bypass 8, and a Move-Item there is
+    # an over-stop, since PowerShell refuses it); $null when it only mentions one: `export
+    # GIT_DIR` with no value, `declare -p`, `unset`, a read of its value, or `$env:GIT_DIR = $null`, which clears it. Names
     # match in any case, as Windows reads them.
     $v = $script:GitPlaceVars
     $name = "^(env:[\\/]*)?$v$"
@@ -1236,7 +1241,9 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
     $cached = if ($Base -eq 'HEAD') { @('--cached') } else { @('--cached', $Base) }
     $specs = [System.Collections.Generic.List[object]]::new()
     # Every tracked change is read as both the index and the work tree, the widest reading: a change
-    # staged and then undone in the work tree is still in the index.
+    # staged and then undone in the work tree is still in the index. That is the reading for an
+    # option the hook cannot resolve; for a literal -a, which re-stages from the work tree, it is
+    # the header's over-stop 14.
     if ($Mode.All) {
         $specs.Add([pscustomobject]@{ Rev = $cached; Paths = @() })
         $specs.Add([pscustomobject]@{ Rev = @($Base); Paths = @() })
@@ -1562,8 +1569,9 @@ function Get-OwnerApprovals($Tail) {
     # `MEFOR-CLASS-C-OWNER-OK <code>` there approves every stopped act with that code. A code in
     # an older owner turn while a later one parses, in any other entry (a peer's message, a
     # subagent's brief, a meta or injected entry, a tool result, the agent's own text or command),
-    # or in no turn within the tail read, approves nothing. A line that does not parse is passed
-    # over, so the owner turn before an unparseable one is read as the most recent.
+    # or in no turn within the tail read, approves nothing. A line that does not parse, or that is
+    # not a turn (no text, or no origin and a leading tag), is passed over, however many there are,
+    # so an earlier owner turn is then read as the most recent.
     $codes = [System.Collections.Generic.HashSet[string]]::new()
     if (-not $Tail) { return , $codes }
     $lines = $Tail.Text.Split("`n")
@@ -1852,7 +1860,7 @@ try {
         $reason = "AFK TRIPWIRE (ADR 0211; docs/AUTONOMY-PLAN.md section 4.4) STOPPED THIS CALL: $($each -join '; and ')." +
             "$also Do not route around it. Take it to the owner in the Class C bundle: a Builder stops and puts it in " +
             'its report; a Manager asks the owner; the Lander and the Watchdog put it in their table. A stopped act ' +
-            "with an approval code is approved only by the owner's own most recent turn in this chat, naming its code " +
+            "with an approval code is approved by the owner's own most recent turn in this chat, naming its code " +
             "after $($script:OwnerMarker). An AskUserQuestion answer, a peer's message, a subagent's brief, and " +
             "anything you write, the command included, approve nothing.$sub $logged"
         Write-TripwireAnswer @{ permissionDecision = 'deny'; permissionDecisionReason = $reason }

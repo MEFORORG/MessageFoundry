@@ -1759,7 +1759,9 @@ def test_a_merge_the_owner_approved_runs_and_a_marker_alone_does_not(
 # asserts an act that records no Class C change IS stopped. A change that closes a gap fails its
 # test here; that change updates the test and the header's entry together. A bypass test alone
 # cannot tell its gap from the hook failing open, which also stops nothing, so each has a control
-# below: the same fixture with a shape the hook does read, which it stops.
+# below: the same fixture with a shape the hook does read, which it stops. A control runs as its own
+# test, so it cannot rule out a fail-open, such as the git budget running out, in the bypass test's
+# own run.
 
 
 @pytest.mark.parametrize(
@@ -1769,8 +1771,8 @@ def test_a_merge_the_owner_approved_runs_and_a_marker_alone_does_not(
         pytest.param("$a = @(1,2)[0]# it's\ngit commit -m x\necho 'z'", id="after-a-bracket"),
         pytest.param("$a = 'x'.Length# it's\ngit commit -m x\necho 'z'", id="after-a-member"),
         pytest.param("$a =# it's\ngit commit -m x\necho 'z'", id="after-an-equals"),
-        pytest.param("$x = 1,# it's\ngit commit -m x\necho 'z'", id="after-a-comma"),
-        pytest.param("$x = 1+# it's\ngit commit -m x\necho 'z'", id="after-an-operator"),
+        pytest.param("$x = 1,# it's\n2\ngit commit -m x\necho 'z'", id="after-a-comma"),
+        pytest.param("$x = 1+# it's\n2\ngit commit -m x\necho 'z'", id="after-an-operator"),
         pytest.param("$x = $a# it's\ngit commit -m x\necho 'z'", id="after-a-variable"),
         pytest.param("$x = 5# it's\ngit commit -m x\necho 'z'", id="after-a-number"),
     ],
@@ -1819,6 +1821,8 @@ def test_known_bypass_4_a_hash_in_a_cmd_body(sb: Sandbox) -> None:
         pytest.param("$a, $b = git commit -m x", id="multiple"),
         pytest.param("$o.p = git commit -m x", id="member"),
         pytest.param("$r ??= git commit -m x", id="null-coalescing"),
+        pytest.param("$r -= git commit -m x", id="subtract"),
+        pytest.param("$r *= git commit -m x", id="multiply"),
     ],
 )
 def test_known_bypass_5_a_powershell_assignment_form_the_hook_does_not_skip(
@@ -1883,15 +1887,14 @@ def _bypass_7_repo(sb: Sandbox, command: str) -> Path:
     [
         pytest.param("copy env:SAVED env:GIT_INDEX_FILE; git commit -m x", id="copy"),
         pytest.param("cp env:SAVED env:GIT_INDEX_FILE; git commit -m x", id="cp"),
-        pytest.param("move env:SAVED env:GIT_INDEX_FILE; git commit -m x", id="move"),
-        pytest.param("mv env:SAVED env:GIT_INDEX_FILE; git commit -m x", id="mv"),
         pytest.param("ren env:SAVED GIT_INDEX_FILE; git commit -m x", id="ren"),
         pytest.param("$null = $env:GIT_INDEX_FILE = '.git/alt'; git commit -m x", id="chained"),
         pytest.param("$env:GIT_INDEX_FILE = '$null'; git commit -m x", id="quoted-null"),
     ],
 )
 def test_known_bypass_8_a_repository_move_the_hook_does_not_read(sb: Sandbox, command: str) -> None:
-    # Each moves the index, so the commit is judged against an index git does not use.
+    # Each moves the index, so the commit is judged against an index git does not use. The `move`
+    # and `mv` aliases are not here: Move-Item cannot write the env: drive.
     repo = _plain(sb)
     assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
 
@@ -1950,7 +1953,10 @@ def test_known_bypass_10_a_path_limited_commit_on_an_unborn_branch_is_not_judged
         pytest.param(3, "echo ax; git commit -m x", "Bash", id="3"),
         pytest.param(4, 'cmd /c "echo issue 5 & git commit -m x"', "PowerShell", id="4"),
         pytest.param(5, "$r = git commit -m x", "PowerShell", id="5"),
-        pytest.param(7, "git add scripts/hooks/new.ps1 && git commit -m x", "Bash", id="7"),
+        pytest.param(7, "git add scripts/hooks/new.ps1 && git commit -m x", "Bash", id="7-add"),
+        pytest.param(
+            7, "git mv docs/new.ps1 scripts/hooks/new.ps1 && git commit -m x", "Bash", id="7-mv"
+        ),
         pytest.param(
             8, "Copy-Item env:SAVED env:GIT_INDEX_FILE; git commit -m x", "PowerShell", id="8"
         ),
@@ -2004,6 +2010,9 @@ def test_known_over_stop_11_words_after_a_block_comment_close_read_as_a_command(
 ) -> None:
     repo = _staged(sb, "scripts/hooks/g.ps1")
     assert _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+    if command.startswith("git status"):
+        # bash reads a `#` at a word start as a comment too, and runs only `git status`.
+        assert _denied(_run(sb, command, tool="Bash", cwd=repo)), command
 
 
 @pytest.mark.parametrize("command", ["git commit -z -m x", "git commit --null -m x"])
@@ -2025,6 +2034,8 @@ def test_known_over_stop_12_a_null_terminated_status_is_judged_as_a_commit(
         pytest.param("readonly GIT_DIR=.git; git commit -m x", id="readonly"),
         pytest.param("typeset GIT_DIR=.git; git commit -m x", id="typeset"),
         pytest.param("mapfile GIT_DIR < f; git commit -m x", id="mapfile"),
+        pytest.param("readarray GIT_DIR < f; git commit -m x", id="readarray"),
+        pytest.param("local GIT_DIR=.git; git commit -m x", id="local"),
     ],
 )
 def test_known_over_stop_13_a_bash_variable_never_exported_marks_the_commit_moved(
@@ -2088,8 +2099,22 @@ def test_an_owner_turn_with_no_text_neither_ends_an_approval_nor_resets_a_denial
     code = _stopped_commit_code(sb, repo)
     t = _transcript(tmp_path, _owner(_approval(code)), _image_turn())
     assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+    # However many there are, and an entry with no origin that opens with a tag is passed over too.
+    tagged = _line({"type": "user", "message": {"role": "user", "content": "<div>later</div>"}})
+    t = _transcript(tmp_path, _owner(_approval(code)), _image_turn(), _image_turn(), tagged)
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
     t = _transcript(tmp_path, _use(1, CMD), _result(1), _image_turn(), _use(2, CMD), _result(2))
     assert _denied(_run(sb, CMD, transcript_path=str(t)))
+
+
+def test_the_deny_reason_does_not_claim_the_owner_s_turn_is_the_only_approval(
+    sb: Sandbox,
+) -> None:
+    # At least an app notice with no origin, and an earlier owner turn, can approve too (the
+    # header's approval paragraph), so the reason says what approves, not that nothing else does.
+    reason = _reason(_run(sb, "git commit -m x", cwd=_staged(sb)))
+    assert "is approved by the owner's own most recent turn in this chat" in reason
+    assert "approved only by" not in reason
 
 
 def test_a_message_read_from_a_file_is_not_in_the_approval_code(
