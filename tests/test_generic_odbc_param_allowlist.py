@@ -909,6 +909,41 @@ def test_a_boolean_odbc_params_value_is_refused(keyword: str, value: bool) -> No
     assert f"{keyword}={spelled};" in _build(odbc_params={keyword: spelled})
 
 
+@pytest.mark.parametrize("setting", ["server", "database", "username"])
+@pytest.mark.parametrize("value", [True, False])
+def test_a_boolean_server_database_or_username_is_refused(setting: str, value: bool) -> None:
+    """The 0.5.3 changelog says these refuse a boolean. Red before BACKLOG #5033: ``database=True``
+    built ``DATABASE=True``, a ``False`` database or user name was left out, and ``server=True``
+    built ``SERVER=True``."""
+    with pytest.raises(ValueError, match=f"DATABASE {setting} must not be a boolean") as refused:
+        _build(**{setting: value})
+    message = str(refused.value)
+    assert _CONNECTION in message
+    assert "as a string" in message
+    # The control: the same setting as a string builds.
+    assert _build(**{setting: "results"})
+
+
+@pytest.mark.parametrize("server", [" db.test", "db.test ", " db.test "])
+def test_a_padded_server_is_refused(server: str) -> None:
+    """The 0.5.3 changelog says ``server`` refuses a padded value. Red before BACKLOG #5033, which
+    sent ``SERVER= db.test``; a driver may trim the space or keep it as part of the host name."""
+    with pytest.raises(ValueError, match="server must not start or end with a space") as refused:
+        _build(server=server)
+    message = str(refused.value)
+    assert _CONNECTION in message
+    assert "remove the space" in message
+    # The control: the trimmed name builds.
+    assert "SERVER=db.test;" in _build(server=server.strip())
+
+
+@pytest.mark.parametrize("server", ["", " ", "   "])
+def test_an_empty_or_blank_server_is_refused(server: str) -> None:
+    """The no-host check (BACKLOG #5512) refuses these before the padding check reads them."""
+    with pytest.raises(ValueError, match="server names no host"):
+        _build(server=server)
+
+
 _LIBPQ_MODES = ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
 # psqlODBC reads SSLmode by its first lower case byte, so each of these means disable to it, while
 # generic_odbc_tls_unenforced counts each as TLS addressed. `True` is the text a TOML `true` became.

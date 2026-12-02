@@ -743,6 +743,17 @@ def _refuse_none(value: object, *, what: str, connection: str | None) -> None:
         raise ValueError(f"{hop_name_prefix(connection)}DATABASE {what} must not be None")
 
 
+def _refuse_boolean(value: object, *, what: str, connection: str | None) -> None:
+    """A ValueError when ``value`` is a boolean (BACKLOG #2705, #5033). ``str()`` would send the text
+    ``True`` or ``False``, which no driver is known to spell its own way (psqlODBC reads
+    ``SSLmode=True`` as disable). A TOML ``true`` arrives as this same ``bool``."""
+    if isinstance(value, bool):
+        raise ValueError(
+            f"{hop_name_prefix(connection)}DATABASE {what} must not be a boolean; write the "
+            "driver's own spelling as a string"
+        )
+
+
 # The characters a value sent WITHOUT braces must not hold (BACKLOG #2705): the three that end a
 # value or open a braced one, ``=``, and both quote characters. The quotes sat inside braces on
 # main, and how a driver reads one in a plain value has not been measured.
@@ -755,13 +766,14 @@ def _odbc_literal(value: object, *, what: str, connection: str | None) -> str:
 
     Braced values were measured to be misread (psqlODBC ran ``SSLmode={verify-full}`` with no TLS).
     A plain value cannot be quoted, so at least these are refused instead: the characters in
-    :data:`_ODBC_UNBRACED_REFUSED`, a value that is not printable ASCII, ``None``, and an empty,
-    blank or padded value. docs/CONNECTIONS.md, *Values on the generic dialect*, holds the rules,
-    the reasons and the measurements; this docstring does not restate them.
+    :data:`_ODBC_UNBRACED_REFUSED`, a value that is not printable ASCII, ``None``, a boolean, and an
+    empty, blank or padded value. docs/CONNECTIONS.md, *Values on the generic dialect*, holds the
+    rules, the reasons and the measurements; this docstring does not restate them.
 
     The refusal names the setting and never the value. A password follows its own rule
     (:func:`_odbc_password`), and the driver name stays braced."""
     _refuse_none(value, what=what, connection=connection)
+    _refuse_boolean(value, what=what, connection=connection)
     text = str(value)
     _refuse_unsafe_text(text, what=what, connection=connection, refused=_ODBC_UNBRACED_REFUSED)
     if not text or text != text.strip():
@@ -778,15 +790,7 @@ def odbc_param_text(name: str, value: object, *, connection: str | None) -> str:
     ``None``, a boolean, and anything :func:`_odbc_literal` refuses. The one judgement the build and
     the lane check (``auth.trust_anchors.database_ca_anchor_spec``) both run, so the lane check
     refuses what the build refuses, in the build's words (vault BACKLOG #5197)."""
-    what = f"odbc_params value for '{name}'"
-    if isinstance(value, bool):
-        # str() would send True or False, which no driver is known to spell its own way
-        # (psqlODBC reads SSLmode=True as disable). BACKLOG #2705.
-        raise ValueError(
-            f"{hop_name_prefix(connection)}DATABASE {what} must not be a boolean; write the "
-            "driver's own spelling as a string"
-        )
-    return _odbc_literal(value, what=what, connection=connection)
+    return _odbc_literal(value, what=f"odbc_params value for '{name}'", connection=connection)
 
 
 # The ``sslmode`` values psqlODBC reads: libpq's six modes, exactly, in lower case (BACKLOG #2705).
@@ -2117,10 +2121,11 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
     Every value must be printable ASCII (STORE-5 injection guard). ``database``, ``username`` and
     every ``odbc_params`` value are sent WITHOUT braces (:func:`_odbc_literal`, BACKLOG #2705), so
     they refuse at least ``;``, ``{``, ``}``, ``=``, a quote, an empty or blank value and a leading
-    or trailing space. ``server`` and every ``odbc_params`` value also refuse ``None``, a ``server``
-    that :func:`~messagefoundry.hostlist.names_no_host` reads is refused whatever the
-    posture or declaration (BACKLOG #5512), an
-    ``odbc_params`` value refuses a boolean, and ``sslmode`` takes only the spellings
+    or trailing space. ``server`` refuses the same characters, a leading or trailing space,
+    and a ``server`` that :func:`~messagefoundry.hostlist.names_no_host` reads is refused whatever
+    the posture or declaration (BACKLOG #5512). ``server`` and every ``odbc_params`` value refuse
+    ``None``; an unset ``database`` or ``username`` is left out instead. All four refuse a boolean,
+    ``False`` included (BACKLOG #5033), and ``sslmode`` takes only the spellings
     :func:`_refuse_unread_sslmode` accepts for the driver. ``odbc_driver`` is braced and
     refuses ``;``, ``{`` and ``}``, and must be on the generic driver allowlist. ``password`` is
     always braced with the ``}}`` escape (:func:`_odbc_password`; the comment above
@@ -2149,6 +2154,7 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
     # SERVER is emitted UNBRACED (validated, not brace-quoted) so a driver that parses a ",port"/":port"
     # suffix in SERVER can resolve the host — mirrors the SQL Server preset's rationale.
     _refuse_none(s["server"], what="server", connection=connection)
+    _refuse_boolean(s["server"], what="server", connection=connection)
     server = str(s["server"])
     if _odbc_unsafe_text(server, _ODBC_UNBRACED_REFUSED):
         raise ValueError(
@@ -2161,6 +2167,12 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
         raise InsecureHopRefused(
             f"{where}DATABASE server names no host; name the host to connect to"
         )
+    # BACKLOG #5033: after the no-host check, which already refuses an empty or blank server. A
+    # padded one names a host, but a driver may trim the space or keep it as part of the name.
+    if server != server.strip():
+        raise ValueError(
+            f"{where}DATABASE server must not start or end with a space; remove the space"
+        )
     # The driver name stays braced: names hold spaces and parentheses, and no probe found a driver
     # manager that reads a braced DRIVER wrongly. The delimiters are still refused, not escaped.
     _refuse_unsafe_text(driver, what="odbc_driver", connection=connection, refused=";{}")
@@ -2170,11 +2182,13 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
     if family is None:
         raise ValueError(f"{where}DATABASE {GENERIC_DRIVER_REFUSAL}")
     parts = [f"DRIVER={odbc_brace(driver)}", f"SERVER={server}"]
-    if s.get("database"):
-        database = _odbc_literal(s["database"], what="database", connection=connection)
-        parts.append(f"DATABASE={database}")
+    # A boolean is checked even when false (BACKLOG #5033): an unset value is left out of the string,
+    # but a False was set, and _odbc_literal refuses it rather than leaving it out.
+    database = s.get("database")
+    if database or isinstance(database, bool):
+        parts.append(f"DATABASE={_odbc_literal(database, what='database', connection=connection)}")
     username = s.get("username")
-    if username:
+    if username or isinstance(username, bool):
         user_key = _odbc_credential_keyword(
             s.get("odbc_user_key", "UID"), "odbc_user_key", _ODBC_USER_KEYS, connection=connection
         )
