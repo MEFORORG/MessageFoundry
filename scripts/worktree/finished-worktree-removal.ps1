@@ -202,9 +202,10 @@ function Get-ContentRefusal {
     if (-not $clean.Clean) { return "not clean: $($clean.Reasons -join '; ')" }
 
     # The reading prune-merged.ps1 decides with (worktree-gates.ps1 Get-TreeActivity), so the two
-    # removals hold a tree to one idle reading.
+    # removals hold a tree to one idle reading. -RecentAfter keeps it cheap for a tree git already
+    # dates inside the window, as the two separate readings were.
     $cut = (Get-Date).AddHours(-1 * $IdleHours)
-    $act = Get-TreeActivity -Path $Path
+    $act = Get-TreeActivity -Path $Path -RecentAfter $cut
     if ($null -eq $act.When) { return "its activity could not be read: $($act.What)" }
     if ($act.When -gt $cut) { return "recently active: $($act.What) $([math]::Round(((Get-Date) - $act.When).TotalHours, 1)) h ago, inside the $IdleHours h window" }
 

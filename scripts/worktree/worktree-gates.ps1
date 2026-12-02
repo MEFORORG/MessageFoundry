@@ -420,9 +420,14 @@ function Get-WorkingTreeActivity {
 # when either cannot be read: an unreadable tree is never idle. ONE definition, here, so
 # prune-merged.ps1 and finished-worktree-removal.ps1 hold a tree to the same reading (#8251 item 44:
 # it lived only in prune-merged.ps1, and the nightly removal combined the two readings by hand).
-function Get-TreeActivity([string]$Path) {
+# -RecentAfter skips the working-tree walk when the git reading is already newer than it, for a
+# caller that only asks whether a tree is inside a window; the answer to that question is the same.
+function Get-TreeActivity([string]$Path, [Nullable[datetime]]$RecentAfter = $null) {
     $git = Get-WorktreeActivity -Path $Path
     if ($null -eq $git) { return [pscustomobject]@{ When = $null; What = 'git metadata unreadable' } }
+    if ($null -ne $RecentAfter -and $git -gt $RecentAfter) {
+        return [pscustomobject]@{ When = $git; What = 'git metadata was touched' }
+    }
     $tree = Get-WorkingTreeActivity -Path $Path
     if ($null -eq $tree) { return [pscustomobject]@{ When = $null; What = 'working tree unreadable, or a cache too big to date' } }
     if ($tree -gt $git) { return [pscustomobject]@{ When = $tree; What = 'the working tree was written' } }
