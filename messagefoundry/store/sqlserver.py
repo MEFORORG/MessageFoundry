@@ -185,6 +185,7 @@ from messagefoundry.store.privilege import (
     view_definition_grant,
 )
 from messagefoundry.store.queue_tag import (
+    CLAIM_ROW_SETTLED_ERRORS,
     LIVE_INLINE_ROW,
     PROGRAMMING_ERRORS,
     QUEUE_TAG_COLUMNS,
@@ -192,21 +193,26 @@ from messagefoundry.store.queue_tag import (
     TRANSIENT_OPEN_BACKOFF_SECONDS,
     UNOPENABLE_NOT_WRITTEN_OUTCOME,
     UNOPENABLE_WRITE_FAILED_OUTCOME,
+    DeadLetterBug,
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
+    no_retry,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
     release_unreturned,
+    report_after_log_error,
+    report_before_dead_letter,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    settle_unsettled_claim,
 )
 from messagefoundry.store.row_seal import (
     SEAL_PREFIX,
@@ -11919,7 +11925,8 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised."""
+        containment), not raised. An engine error or a ``CipherError`` that escapes a row's open
+        or that handling is contained to its row, as the base protocol says (BACKLOG #5723)."""
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
@@ -11960,27 +11967,66 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
         items = []
-        for row in rows:
-            d = dict(zip(columns, row))  # noqa: B905
-            try:
-                payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(d, stage, exc) is not None:
-                    await self._set_aside_claimed([d], now)
-                continue
-            items.append(
-                OutboxItem(
-                    id=d["id"],
-                    message_id=d["message_id"],
-                    channel_id=d["channel_id"],
-                    destination_name=d["destination_name"],
-                    handler_name=d["handler_name"],
-                    payload=payload,
-                    attempts=d["attempts"],
-                    stage=stage,
-                )
-            )
-        return items
+        unsettled: Exception | None = None
+        open_error: Exception | None = None
+        failed: Exception | None = None
+        try:
+            for row in rows:
+                d = dict(zip(columns, row))  # noqa: B905
+                open_error = failed = None
+                write_bug = DeadLetterBug(report_first=unsettled is not None)
+                try:
+                    try:
+                        payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
+                    except CipherError as exc:
+                        open_error = exc
+                        if await self._dead_letter_unopenable(d, stage, exc, write_bug) is not None:
+                            await self._set_aside_claimed([d], now)
+                        continue
+                    items.append(
+                        OutboxItem(
+                            id=d["id"],
+                            message_id=d["message_id"],
+                            channel_id=d["channel_id"],
+                            destination_name=d["destination_name"],
+                            handler_name=d["handler_name"],
+                            payload=payload,
+                            attempts=d["attempts"],
+                            stage=stage,
+                        )
+                    )
+                except CLAIM_ROW_SETTLED_ERRORS as caught:
+                    failed = caught
+                if failed is not None:
+                    # BACKLOG #5723: one row's failed handling must not throw away the rows already
+                    # opened, nor leave the rest of the batch inflight. The SQLite twin is the same,
+                    # run outside the handler too.
+                    await settle_unsettled_claim(
+                        self,
+                        self._cipher,
+                        {**d, "stage": stage},
+                        failed,
+                        open_error=open_error,
+                        write_bug=write_bug.hit,
+                        reported=write_bug.reported,
+                        dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry(), now),
+                    )
+                    if unsettled is None:
+                        unsettled = failed
+            if unsettled is not None and not items:
+                raise unsettled
+            return items
+        finally:
+            # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
+            # drop the references on every exit, a cancellation or an error that propagates
+            # included, rather than leave the cycle to the GC. Rebinding a local does not touch
+            # the list already returned.
+            unsettled = open_error = failed = None
+            items = []
+            payload = ""
+            rows = []
+            row = None
+            d = {}
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
         """A claimed row's body, opened under its routing tag (BACKLOG #2593).
@@ -11995,7 +12041,11 @@ class SqlServerStore(ServerCipherWalk):
         return open_queue_cell(self._cipher, {**d, "stage": stage, "body_ref": None})
 
     async def _dead_letter_unopenable(
-        self, d: dict[str, Any], stage: str, exc: CipherError
+        self,
+        d: dict[str, Any],
+        stage: str,
+        exc: CipherError,
+        write_bug: DeadLetterBug | None = None,
     ) -> QueueOpenFault | None:
         """Dead-letter a claimed row whose payload could not be opened. A row that failed its queue
         tag is also audited and alerted (BACKLOG #2593), a corrupt cell included, whose audit row
@@ -12004,34 +12054,53 @@ class SqlServerStore(ServerCipherWalk):
         A key service that gave no verdict (:func:`is_transient_open_failure`) says nothing about
         the row, so it is returned instead, with nothing written (BACKLOG #5735), and so is the
         error of a dead-letter write that fails, after a tag failure is still reported. An error in
-        the engine's own code (:data:`PROGRAMMING_ERRORS`) propagates. The SQLite twin says what
-        the caller does with it."""
+        the engine's own code (:data:`PROGRAMMING_ERRORS`) propagates, and one the dead-letter
+        write itself raised first sets ``write_bug``. The SQLite twin says what the caller does
+        with it, and what ``write_bug`` changes when it asks for the report first."""
         if is_transient_open_failure(exc):
             return queue_open_fault(exc)
         row = {**d, "stage": stage}
+        owed = True
+        if write_bug is not None and write_bug.report_first:
+            # An earlier row's error was contained, so this row is reported first (#5723).
+            if not await report_before_dead_letter(self, self._cipher, row, exc):
+                return None  # left inflight, to be recovered
+            write_bug.reported = True
+            owed = False
         try:
             wrote = await self.dead_letter_now(d["id"], f"undecryptable payload: {exc}")
         except PROGRAMMING_ERRORS:
+            if write_bug is not None:
+                write_bug.hit = True
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            log_unopenable_write_failed(log, d["id"], exc, failed)
-            if isinstance(exc, QueueTagError):
+            try:
+                log_unopenable_write_failed(log, d["id"], exc, failed)
+            except Exception:  # the row may be DEAD, so its report is not skipped
+                if owed:
+                    await report_after_log_error(self, self._cipher, row, exc, wrote=None)
+                raise
+            if owed and isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
                     self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
                 )
             return queue_open_fault(failed)
-        log_unopenable(log, d["id"], exc, wrote=wrote)
-        if isinstance(exc, QueueTagError):
+        try:
+            log_unopenable(log, d["id"], exc, wrote=wrote)
+        except Exception:  # nothing re-claims a DEAD row, so its report is not skipped
+            if owed:
+                await report_after_log_error(self, self._cipher, row, exc, wrote=wrote)
+            raise
+        if owed and isinstance(exc, QueueTagError):
             # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
             # written either way and its detail holds no outcome; only the WARNING and the alert
             # say what this call's write did.
-            await report_queue_tag_failure(
-                self,
-                self._cipher,
-                row,
-                error=exc,
-                **({} if wrote else {"outcome": UNOPENABLE_NOT_WRITTEN_OUTCOME}),
-            )
+            if wrote:
+                await report_queue_tag_failure(self, self._cipher, row, error=exc)
+            else:
+                await report_queue_tag_failure(
+                    self, self._cipher, row, error=exc, outcome=UNOPENABLE_NOT_WRITTEN_OUTCOME
+                )
         return None
 
     async def _set_aside_claimed(self, tail: Sequence[dict[str, Any]], now: float | None) -> None:
@@ -12039,7 +12108,8 @@ class SqlServerStore(ServerCipherWalk):
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
         too, its error propagates out of the claim, and on
         this backend only ``reset_stale_inflight`` at the next start re-pends the rows: a claim
-        here sets no lease."""
+        here sets no lease. ``claim_ready`` contains it to the one row and returns the rest
+        only when it is an engine error or a ``CipherError`` (BACKLOG #5723)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
             " its dead-letter write raised, for a reason the claim could not settle",

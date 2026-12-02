@@ -642,7 +642,38 @@ class QueueStore(StoreLifecycle, Protocol):
         stage: str = Stage.OUTBOUND.value,
         channel_id: str | None = None,
         destination_name: str | None = None,
-    ) -> list[OutboxItem]: ...
+    ) -> list[OutboxItem]:
+        """Claim up to ``limit`` due rows at ``stage`` (UNORDERED: it skips a backing-off row to
+        drain others), marking them ``inflight`` and bumping ``attempts``, then open each after the
+        claim commits. A row that does not open is settled as :meth:`claim_next_fifo` says, and the
+        rest are returned.
+
+        **An error of a type in** ``CLAIM_ROW_SETTLED_ERRORS`` (an engine error in
+        ``PROGRAMMING_ERRORS``, or a ``CipherError``) **that escapes a row's open or that settling**
+        is contained to its row (BACKLOG #5723,
+        :func:`~messagefoundry.store.queue_tag.settle_unsettled_claim` says how), so it does not
+        throw away the rows already opened or leave the rest of the batch ``inflight``. An ERROR
+        line names the row. When it is an engine error that :meth:`dead_letter_now` raised for a row
+        whose open raised a ``CipherError``, except one where a key service gave no verdict, the row
+        is a poison row. Its refusal is reported first: a tag failure with an audit row and an
+        alert, any other with an audit row. Nothing more is written unless the report's audit write
+        returns and no error escapes its alert step, which does not prove that an alert was
+        delivered. After a contained error, each later row of that claim is reported the same way
+        before its first dead-letter write. A poison row is then dead-lettered
+        through :meth:`mark_failed` with no retry, unless that write fails too or, on PostgreSQL and
+        SQL Server, the epoch fence declines it. Any other row an error is contained to is left as
+        the claim's writes left it: ``inflight``, unless a write the claim made had already settled
+        it, for example a dead-letter or a set-aside that committed before the error was raised. A
+        later row whose report's audit write raised is also left ``inflight``. So, on SQLite, is a
+        later row whose open raised anything but a ``CipherError``, a ``sqlite3.OperationalError``
+        or an ``OSError``; an ERROR line names it. A row left
+        ``inflight`` stays so until it is recovered, by at least :meth:`reset_stale_inflight` or, on
+        PostgreSQL with ``[cluster].enabled``, its lease expiry. The claim returns the rows that
+        opened, and raises the first such error only when none did, so it is a log line, not a
+        raise, when healthy rows come back. An error of any other type that escapes, a database
+        error for example, propagates out of the claim and leaves the rows it had neither returned
+        nor settled ``inflight``, as before that item."""
+        ...
 
     async def claim_next_fifo(
         self,
@@ -671,8 +702,10 @@ class QueueStore(StoreLifecycle, Protocol):
         failed is still alerted, and its audit row attempted. On the server backends, which contain only
         ``CipherError``, any other error propagates and leaves the row ``inflight`` until
         :meth:`reset_stale_inflight` or, on Postgres, its lease expiry re-pends it; the SQLite
-        claims dead-letter it as an unopenable row. :meth:`claim_ready` and
-        :meth:`claim_next_fifo_batch` settle a row the same way.
+        claims dead-letter it as an unopenable row. :meth:`claim_next_fifo_batch` settles a row
+        the same way. So does :meth:`claim_ready`, except that it contains an engine error or a
+        ``CipherError`` in the open or in that settling to the one row, and settles the rows after
+        it differently, as its own docstring says.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before

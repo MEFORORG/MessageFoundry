@@ -221,12 +221,19 @@ async def test_a_failed_dead_letter_write_still_reports_the_tag_failure(
         monkeypatch.setattr(store, "dead_letter_now", failing)
         assert await claim(store) == []
         assert _rows(db) == [("pending", 0), ("pending", 0)]  # set aside, not left inflight
-        assert _audited(db) >= 1  # the integrity report did not wait on the dead-letter
+        # One audit row per row the claim opened: claim_ready opens both tampered rows, the per-lane
+        # claims only the head. The row is set aside, so a later claim that opens it again reports
+        # it again; this one reports each row once.
+        assert _audited(db) == (2 if claim is _claim_ready else 1)
     finally:
         await store.close()
 
 
-@_ALL_CLAIMS
+@pytest.mark.parametrize(
+    "claim",
+    [_claim_next_fifo, _claim_next_fifo_batch, _claim_fifo_heads],
+    ids=["claim_next_fifo", "claim_next_fifo_batch", "claim_fifo_heads"],
+)
 async def test_a_programming_error_in_the_dead_letter_write_stays_loud(
     tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -240,6 +247,43 @@ async def test_a_programming_error_in_the_dead_letter_write_stays_loud(
         monkeypatch.setattr(store, "dead_letter_now", broken)
         with pytest.raises(TypeError):
             await claim(store)
+    finally:
+        await store.close()
+
+
+async def test_a_programming_error_in_claim_ready_s_dead_letter_write_is_settled_alone(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The unordered claim's twin (BACKLOG #5723). The tampered head's dead-letter write hits an
+    engine bug: the head is dead-lettered through ``mark_failed`` instead, with an ERROR line naming
+    the error's type, and the healthy row behind it is returned rather than thrown away. A claim
+    that meets only such a row still raises it."""
+    store, _cipher, db = await _open(tmp_path)
+    try:
+        _tamper_head(db)
+
+        async def broken(*_a: Any, **_kw: Any) -> None:
+            raise TypeError("dead_letter_now() got an unexpected keyword argument")
+
+        monkeypatch.setattr(store, "dead_letter_now", broken)
+        caplog.set_level(logging.ERROR, logger="messagefoundry.store.queue_tag")
+        items = await _claim_ready(store)
+        assert [i.payload for i in items] == ["B2"]
+        assert _rows(db) == [("dead", 1), ("inflight", 1)]
+        assert _audited(db) == 1  # the tag failure is still audited, as a dead-letter would
+        assert any(
+            "programming error (TypeError at " in r.getMessage() and r.levelno == logging.ERROR
+            for r in caplog.records
+        )
+
+        await store.enqueue_message(channel_id="IB", raw="MSH|r", deliveries=[(_DEST, "B3")])
+        _side(
+            db,
+            "UPDATE queue SET handler_name='MOVED' WHERE rowid=(SELECT MAX(rowid) FROM queue)",
+        )
+        with pytest.raises(TypeError):
+            await _claim_ready(store)
+        assert _rows(db) == [("dead", 1), ("inflight", 1), ("dead", 1)]
     finally:
         await store.close()
 
@@ -776,14 +820,15 @@ async def test_the_unopenable_warning_follows_the_write(
 
 def test_the_unwritten_outcomes_never_say_dead_lettered() -> None:
     """Lane B review F4: the wiring runner promises that a search for ``dead-lettered`` finds only
-    rows written. The two outcomes a queue-tag report carries when this call did not write the row,
-    or its write raised, keep that promise; the default, used only when the row was written, is the
-    control."""
+    rows written. The outcomes a queue-tag report carries when this call did not write the row, its
+    write raised, or the report comes before the write keep that promise; the default, used only
+    when the row was written, is the control."""
     from messagefoundry.store import queue_tag  # noqa: PLC0415
 
     for outcome in (
         queue_tag.UNOPENABLE_NOT_WRITTEN_OUTCOME,
         queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME,
+        queue_tag.UNOPENABLE_REPORTED_FIRST_OUTCOME,
     ):
         assert "dead-lettered" not in outcome, outcome
     default = inspect.signature(queue_tag.report_queue_tag_failure).parameters["outcome"].default

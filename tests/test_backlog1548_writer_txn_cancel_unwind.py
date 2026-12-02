@@ -42,6 +42,7 @@ from typing import Any
 
 import pytest
 
+from messagefoundry.store.queue_tag import no_retry
 from messagefoundry.store.store import (
     MessageStatus,
     MessageStore,
@@ -275,14 +276,16 @@ async def test_inline_writer_survives_a_second_cancellation(tmp_path: Path, poin
         await store.close()
 
 
+@pytest.mark.parametrize("writer", ["dead_letter_now", "mark_failed"])
 @pytest.mark.parametrize("arm", ARMS)
-async def test_standalone_dead_letter_writer_unwinds(tmp_path: Path, arm: str) -> None:
-    """``dead_letter_now(_standalone=True)`` is the ONE grouped writer that also owns a second, inline
-    transaction -- the undecryptable-payload path a standalone claim takes, which must never join a
-    batch. It is covered here because routing only ``_run_grouped`` would have left it behind with the
-    ``except Exception`` shape it was copied from."""
+async def test_standalone_dead_letter_writer_unwinds(tmp_path: Path, arm: str, writer: str) -> None:
+    """``dead_letter_now(_standalone=True)`` and ``mark_failed(_standalone=True)`` are the grouped
+    writers that also own a second, inline transaction: the first is the undecryptable-payload path
+    a standalone claim takes, the second the unordered claim's fallback dead-letter (BACKLOG #5723),
+    and neither may join a batch. Each is covered here because routing only ``_run_grouped`` would
+    have left it behind with the ``except Exception`` shape the first was copied from."""
     store = await MessageStore.open(
-        tmp_path / f"standalone-{arm}.db", group_commit_window_ms=GC_WINDOW_MS
+        tmp_path / f"standalone-{writer}-{arm}.db", group_commit_window_ms=GC_WINDOW_MS
     )
     try:
         mid = await store.enqueue_ingress(channel_id=CH, raw=RAW)
@@ -292,7 +295,14 @@ async def test_standalone_dead_letter_writer_unwinds(tmp_path: Path, arm: str) -
         trap.arm(COMMIT, raise_instead=arm == "control")
 
         async def _dead() -> None:
-            await store.dead_letter_now(item.id, "undecryptable payload: test", _standalone=True)
+            if writer == "dead_letter_now":
+                await store.dead_letter_now(
+                    item.id, "undecryptable payload: test", _standalone=True
+                )
+            else:
+                await store.mark_failed(
+                    item.id, "undecryptable payload: test", no_retry(), _standalone=True
+                )
 
         if arm == "cancel":
             task = asyncio.create_task(_dead())
@@ -304,7 +314,7 @@ async def test_standalone_dead_letter_writer_unwinds(tmp_path: Path, arm: str) -
             with pytest.raises(_Boom):
                 await _dead()
 
-        await _assert_connection_clean(store, probe=f"standalone-{arm}")
+        await _assert_connection_clean(store, probe=f"standalone-{writer}-{arm}")
         cur = await store._db.execute("SELECT status FROM queue WHERE id=?", (item.id,))
         row = await cur.fetchone()
         assert row is not None and row["status"] == OutboxStatus.INFLIGHT.value

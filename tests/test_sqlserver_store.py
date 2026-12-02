@@ -8181,3 +8181,23 @@ async def test_conditional_login_reset_reverifies_a_row_changed_under_it(store) 
             "u-carol", expected=expected, audits=[AuditAppend("auth.reauth", actor="carol")]
         )
     assert not await store.list_audit(action="auth.reauth")
+
+
+async def test_claim_ready_poison_rows_do_not_block_or_livelock_the_lane(
+    store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5723 on a live server: the scenario in tests/_claim_ready_poison_contract.py."""
+    from messagefoundry.store.crypto import CipherError  # noqa: PLC0415
+    from tests._claim_ready_poison_contract import run_poison_scenario  # noqa: PLC0415
+
+    opener = store._open_claimed
+
+    def patch_open(poison: set[str]) -> None:
+        def _open(d: dict[str, Any], stage: str) -> str:
+            if d["message_id"] in poison:
+                raise CipherError("bad cell")
+            return str(opener(d, stage))
+
+        monkeypatch.setattr(store, "_open_claimed", _open)
+
+    await run_poison_scenario(store, monkeypatch, patch_open)
