@@ -3278,9 +3278,9 @@ def _open_confined(
     ``_WIN_UNSUPPORTED``, which is raised as it came, as a step of the open. Once the file is
     open, each held folder, the root included, is checked again by its handle before it is
     released, and the file is refused if any of them now names another path
-    (:func:`_win_open_confined_rechecked`). That re-check sees one instant, so a folder swapped for
-    a link and back between the open and the re-check is not detected, nor is a folder above the
-    root. When the query for the final path then fails with a code in ``_WIN_UNSUPPORTED``, after
+    (:func:`_win_open_confined_rechecked`). That re-check sees one instant, so at least these go
+    undetected: a folder swapped for a link and back between the open and the re-check, and a
+    folder above the root. When the query for the final path then fails with a code in ``_WIN_UNSUPPORTED``, after
     the regular-file check passed, the descriptor is returned all the same and the query's error
     appended to ``unverified``; any other failure of that query is raised. A final path that is
     read and names another path is still refused.
