@@ -14,7 +14,14 @@ import pytest
 
 from messagefoundry.config.models import ConnectorType, Destination
 from messagefoundry.config.settings import EgressSettings
-from messagefoundry.config.wiring import FHIR, ConnectionSpec, Rest, Soap
+from messagefoundry.config.wiring import (
+    FHIR,
+    ConnectionSpec,
+    Rest,
+    Soap,
+    env,
+    resolve_env_settings,
+)
 from messagefoundry.transports import build_destination
 from messagefoundry.transports.http_auth import (
     HttpAuthError,
@@ -95,9 +102,10 @@ def test_a_value_that_is_not_a_string_is_refused_by_setting_type_and_remedy(
         message
     )
     assert "quote it in the environment TOML file" in message
-    # Vault BACKLOG #7016: no env() cast is offered, since a string cast rewrites a TOML boolean
+    assert "drop an env() cast= that returns one, and give an env() default= a string" in message
+    # Vault BACKLOG #7016: no string cast is offered as the fix, since it rewrites a TOML boolean
     # or a float rather than keeping the value as written.
-    assert "cast" not in message
+    assert "keeps only a plain decimal integer" not in message
     assert "1234" not in message and "svc" not in message
 
 
@@ -143,6 +151,31 @@ def test_each_http_destination_refuses_it_at_construction(
 ) -> None:
     with pytest.raises(HttpAuthError, match=refusal):
         _build(connector, with_http_digest(factory(), user=user, password=password))
+
+
+@pytest.mark.parametrize(
+    ("value", "refused"),
+    [
+        # An unquoted number or boolean in the environment TOML file arrives as one.
+        (1234, True),
+        (True, True),
+        # The remedy: quoted, the same value is a string and builds.
+        ("1234", False),
+    ],
+)
+def test_an_env_value_that_reads_as_a_number_is_refused_through_resolution(
+    value: object, refused: bool
+) -> None:
+    spec = with_http_digest(Rest(url=URL), user=env("digest_user"), password=env("digest_pw"))
+    settings = resolve_env_settings(spec.settings, {"digest_user": value, "digest_pw": "pw"})
+    destination = Destination(name="OB_DIGEST", type=ConnectorType.REST, settings=settings)
+    if not refused:
+        assert build_destination(destination, egress=EgressSettings(deny_by_default=False))
+        return
+    with pytest.raises(HttpAuthError) as ei:
+        build_destination(destination, egress=EgressSettings(deny_by_default=False))
+    assert "http_auth_user must be a string" in str(ei.value)
+    assert "quote it in the environment TOML file" in str(ei.value)
 
 
 @pytest.mark.parametrize(("connector", "factory"), _HTTP_FACTORIES)
