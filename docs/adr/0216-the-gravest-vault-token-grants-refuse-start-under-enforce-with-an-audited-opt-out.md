@@ -178,3 +178,28 @@ it the notifier, or the logging sink when no notifier is configured.
   audit-row sentence read "records every process's own reading", corrected the same day.
 - **Best effort.** A sink that raises is logged and never masks the finding, the audit row or the
   refusal.
+
+## Amendment B (2026-12-01): a grant on another hop's path refuses, and each probe is bounded
+
+Vault BACKLOG #4851. Status unchanged: Proposed. Two changes go past the owner's 2026-10-04 line
+*"Everything else warns, alerts and audits."* Both are deliberate. The Lander decided them under
+the owner's delegation of 2026-12-01 (US Central), record d20261202T053010258-eb19bb, after an
+adversarial review; that is a delegated decision, not an owner ruling.
+
+- **A cross-hop grant refuses.** When a token's reading (`privilege_probes.vault_hop`) finds a
+  grant on a path in `reading.other_paths`, a path another hop calls with its own token, the
+  engine judges it as part of `privilege_check.VAULT_REFUSING_CLASS`. On a Transit key's own path,
+  the grants that create, rewrite or delete the key refuse. On any other such path, any grant but
+  read or list refuses, so a capability string nobody recognises fails closed. The case the
+  ruling's words put in the warning class is a connector-secret token that holds, for example,
+  update on the store hop's Transit decrypt path. It now refuses a start under `enforce`, unless
+  `[security].allow_over_granted_vault_token` accepts it (audited), as the gravest grants do. It
+  still warns, never refuses, in at least two cases: read or list on such a path, and a grant on
+  a non-key path while whether the other hop holds this same token is unknown, because that hop's
+  token was not read.
+- **Each probe is bounded at 150 seconds** (`vault_preflight.VAULT_PROBE_TIMEOUT_S`). Before, the
+  preflight waited on a probe with no bound of its own. A probe still running at the bound reads
+  as a timeout, which warns under the 2026-10-04 ruling; it does not refuse.
+
+Undo for the first: judge the non-key cross-hop case as a warning again. That changes one case and
+nothing else in the refusing class.
