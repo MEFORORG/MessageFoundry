@@ -305,7 +305,8 @@ xml = ["lxml>=6.0.0", "xmlschema>=4.0.0", "signxml>=5.3.0"]
 # pyOpenSSL>=26.3.0 (maintenance-mode upstream; hard-caps cryptography<51 — kept OUT of core so
 # repo-wide cryptography upgrades stay uncoupled), cbor2>=6.1.2 (parses untrusted browser CBOR — its
 # advisory stream is WebAuthn-relevant supply chain; never let this floor drift down), and
-# pyasn1-modules>=0.4.2. pyasn1 rides in via ldap3 (0.6.3 was the CVE-2026-30922 decoder-DoS fix); the
+# pyasn1-modules>=0.4.2. pyasn1 rides in via ldap3 on a base install, and via webauthn and
+# pyasn1-modules under this extra (0.6.3 was the CVE-2026-30922 decoder-DoS fix); the
 # lock moved to pyasn1 0.6.4 for CVE-2026-59885/59886 (BER OID quadratic-decode + univ.Real float DoS,
 # both fixed in 0.6.4), then to 0.6.5 for CVE-2026-119194/119195/119196/119197 (quadratic CPU in BER/CER/
 # DER decoding of schema-less containers, constructed OCTET STRING/character strings/indefinite ANY,
@@ -321,7 +322,9 @@ xml = ["lxml>=6.0.0", "xmlschema>=4.0.0", "signxml>=5.3.0"]
 # never sets fast_decoder, and the one extended operation it calls, who_am_i, keeps the base class's
 # asn1_spec=None, so none of those calls is on the path read here. pyspnego does not depend on pyasn1. sigstore DER-decodes
 # a certificate extension as UTF8String (verify/policy.py), but it is only in the release-tools group.
-# OSV sweep 2026-07-03: all five pins CLEAR (webauthn/pyopenssl/pyasn1/pyasn1-modules/cbor2).
+# OSV sweep 2026-07-03: all five pins of that date CLEAR (webauthn/pyopenssl/pyasn1/pyasn1-modules/
+# cbor2). It PREDATES the 0.6.5 CVEs above, whose advisory is dated 2026-10-30, so it says nothing
+# about them; whether it saw the 0.6.4 ones is not recorded.
 webauthn = ["webauthn>=3.0.0,<4"]
 # HashiCorp Vault KeyProvider (ADR 0019 §3, BACKLOG #196): envelope-decrypt the store DEK via Vault
 # Transit. `hvac` is the OFFICIAL HashiCorp Vault Python client (Apache-2.0), named in ADR 0019 §3's
