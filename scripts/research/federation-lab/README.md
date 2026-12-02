@@ -33,8 +33,16 @@ Active Directory, AD FS, Hyper-V and PowerShell Direct calls have not run anywhe
 
 It never starts, stops, reverts or checkpoints a VM. It never touches the existing
 `MessageFoundry` service, the cluster, any pre-existing `C:\mefor*` path (its own
-`C:\mefor-274lab` it creates and Undo removes) or port 8765. Two pre-existing objects
-do change: a reused group's member list, and the forest's UPN suffix list. Undo reverts both.
+`C:\mefor-274lab` it creates and Undo removes) or port 8765. Pre-existing objects it does change
+include at least:
+
+- a reused group's member list;
+- the forest's UPN suffix list;
+- the engine VM's `LocalMachine\Root` certificate store, when that VM does not yet trust the AD FS
+  root;
+- the engine VM's hosts file, when you pass `-FederationAddress`.
+
+Undo reverts each of these. `Setup-274Lab.ps1`'s header is the fuller list.
 
 ## The owner's commands, in order
 
