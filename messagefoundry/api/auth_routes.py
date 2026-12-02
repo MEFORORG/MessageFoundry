@@ -931,7 +931,8 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
             )
         # BACKLOG #8262: both checks read the caller's record, so a record that fails its seal or
         # that Vault transit cannot verify is the change's own 423, reported, and an Outage the
-        # paged 503, not a 500. Nothing has been checked or set when either answers.
+        # paged 503, not a 500. Nothing has been set when either answers; docs/SECURITY.md says
+        # what a refusal after the verify has already charged.
         with _seal_refusals_answered():
             # ADR 0197 Amendment A, AC-A3: asked BEFORE the current password, so a holder who must
             # enrol first is not asked for a password the service would then refuse. The service

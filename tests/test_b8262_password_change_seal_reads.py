@@ -30,6 +30,7 @@ from messagefoundry.auth.service import (
     AUTHORITY_SEAL_UNVERIFIABLE_ACTION,
     USER_SEAL_REFUSED,
     AuthService,
+    CurrentPasswordCheck,
     UserSealRefused,
 )
 from messagefoundry.config.settings import AuthSettings, EgressSettings
@@ -235,7 +236,8 @@ async def test_an_account_the_check_cannot_read_is_not_audited_as_a_wrong_passwo
         return await real_load(user_id)
 
     monkeypatch.setattr(service, "_load_user", gone)
-    await service.verify_current_password(out.identity, _PASSWORD, token=out.token)
+    check = await service.verify_current_password(out.identity, _PASSWORD, token=out.token)
+    assert check is CurrentPasswordCheck.WRONG
     assert await _failed_reasons(sealed) == ['{"reason": "account_unavailable"}']
 
 
@@ -292,7 +294,8 @@ async def test_a_right_password_on_an_account_gone_after_the_verify_is_not_a_wro
         return await real_load(user_id)
 
     monkeypatch.setattr(service, "_load_user", gone_after_the_verify)
-    await service.verify_current_password(out.identity, _PASSWORD, token=out.token)
+    check = await service.verify_current_password(out.identity, _PASSWORD, token=out.token)
+    assert check is CurrentPasswordCheck.WRONG
     assert len(reads) == 2
     assert await _failed_reasons(sealed) == ['{"reason": "account_unavailable"}']
 
@@ -320,6 +323,8 @@ async def test_a_refusal_at_the_change_s_write_is_answered_on_the_route(
     assert r.status_code == status, r.text
     if status == 423:
         assert r.json()["detail"] == USER_SEAL_REFUSED
+        assert [p for p in pages if p.startswith(UNVERIFIABLE_SUBJECT_PREFIX)], pages
+        assert len(await sealed.list_audit(action=AUTHORITY_SEAL_UNVERIFIABLE_ACTION)) == 1
     else:
         assert "Retry-After" in r.headers and pages == [TRANSIT_OUTAGE_SUBJECT]
     assert await _changed_rows(sealed) == []

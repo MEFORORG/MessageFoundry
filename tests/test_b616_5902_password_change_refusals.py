@@ -567,6 +567,8 @@ async def test_an_outage_is_a_503_on_the_route(
     async def outage(_uid: str) -> Any:
         raise TransitSealUnavailableError()
 
+    # As above, answered at the current-password check's first read (BACKLOG #8262); the change's
+    # own write refusals are answered on the route in tests/test_b8262_password_change_seal_reads.py.
     monkeypatch.setattr(service, "checked_user", outage)
     try:
         r = await _post_change(c, headers)

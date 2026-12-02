@@ -16124,8 +16124,10 @@ class AuthService:
         reported, before any password is verified or charged, so it is never audited as a wrong
         password. A Vault transit Outage raises
         :class:`~messagefoundry.store.row_seal.TransitSealUnavailableError`, paged. The later reads
-        of the check answer Transit's refusals the same way (:meth:`_password_change_seal_answers`).
-        A record that starts to fail, or an account deleted, after that first read is audited
+        of the check answer Transit's refusals the same way (:meth:`_password_change_seal_answers`);
+        one at the re-proof's read after the verify comes once a wrong password has been charged to
+        the session, and that attempt is neither audited nor counted on the account. A record that
+        starts to fail, or an account deleted, after that first read is audited
         ``reason=account_unavailable`` and answered ``WRONG``, unless the password was checked and
         found wrong first, which stays ``bad_password``."""
         if token is None:
