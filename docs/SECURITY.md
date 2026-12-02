@@ -4189,6 +4189,17 @@ that accepts this sign-out during a Vault transit Outage, are stated once, in th
 amendment to the Outage row of
 [ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md).
 
+**A stamped session whose revoke the store refuses resolves nothing in the engine process that
+asked (BACKLOG #8289).** When the engine asks the store to revoke a session hash a ceremony has
+stamped, at least from a ceremony's stamp window, and the store refuses, the engine keeps that hash
+in memory. From then on that process resolves the token to no session without reading its row, and
+asks the store to revoke it again each time the token is presented, until that lands. This covers a
+re-auth whose stamp write committed and then raised while every later write was refused, which
+otherwise left the old token live, stamped and unrotated. The record is process-local: a restart
+forgets it, and another process serving the API never saw it, so until the store revoke lands the
+row stays live there until at least its own timers end it. It is dropped after one absolute session
+lifetime (`[auth].session_absolute_hours`).
+
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP
 step-up leg and the password re-bind below make this test. Each judges the groups a directory
