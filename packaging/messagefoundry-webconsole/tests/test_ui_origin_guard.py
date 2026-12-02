@@ -497,10 +497,12 @@ async def test_disagreeing_fetch_metadata_lines_get_one_ruling(name: str, method
         "sec-fetch-dest": "document",
         "sec-fetch-user": "?1",
     }
-    for site in ("cross-site", "same-origin"):
+    # None: no Sec-Fetch-Site line at all, which the refusal does not wait for.
+    for site in ("cross-site", "same-origin", None):
         others = [(h, v) for h, v in navigation.items() if h != name]
+        sites = [] if site is None else [("sec-fetch-site", site)]
         for lines in (_OTHER_FETCH_PAIRS[name], _OTHER_FETCH_PAIRS[name][::-1]):
-            headers = [("sec-fetch-site", site), *others, *((name, v) for v in lines)]
+            headers = [*sites, *others, *((name, v) for v in lines)]
             for path in ("/ui/sso", "/ui/oidc/start", "/ui/login"):
                 route = (method, path)
                 if name == "sec-fetch-mode" and route in webconsole_auth.SIGN_IN_MODE_AUDIT_ROUTES:

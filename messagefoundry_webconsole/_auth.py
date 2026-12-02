@@ -804,7 +804,7 @@ def _header_lines_disagree(values: Sequence[str]) -> bool:
 def conflicting_lines_refusal(name: str) -> str:
     """The 403 text for a request whose ``name`` lines disagree; ``name`` is a header name, in
     any case, normally a key of :data:`ONE_LINE_HEADERS`. The route and the middleware give the
-    same text. Another name is spelled as given, so a refusal never fails on its own text."""
+    same text. Another name is spelled in lower case, so a refusal never fails on its own text."""
     key = name.lower()
     return f"conflicting {ONE_LINE_HEADERS.get(key, key)} lines rejected"
 
@@ -833,8 +833,8 @@ def request_header_line(request: Request, name: str) -> str | None:
 #: a request whose ``Sec-Fetch-Mode`` lines disagree and whose ``Sec-Fetch-Site`` lines do not,
 #: where it passed that request before vault BACKLOG #3782, whatever its ``Sec-Fetch-Dest`` and
 #: ``Sec-Fetch-User`` lines do, so the route still audits it; :func:`sign_in_fetch_mode` then
-#: refuses it there. A leg that answers before that read (an unavailable provider, the limiter, the
-#: Kerberos challenge) answers as it did before #3782.
+#: refuses it there. A leg that answers before that read answers as it did before #3782; at least an
+#: unavailable provider, the limiter and the Kerberos challenge do.
 SIGN_IN_MODE_AUDIT_ROUTES: frozenset[tuple[str, str]] = frozenset(
     {
         ("GET", "/ui/sso"),
