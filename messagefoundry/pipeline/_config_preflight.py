@@ -9,7 +9,10 @@ the working directory fails here, once, before any engine shard is started.
 
 Exit 0 means the config loaded. :data:`EXIT_IMPORT` means an import failed; :data:`EXIT_OTHER`
 means the load failed some other way. Either way one line on stderr says what failed. It names the
-exception and its message and nothing else: no traceback, and no config source.
+exception and its message and nothing else: no traceback, and no config source. It starts with
+:data:`SUMMARY_PREFIX`, and the parent selects the last line that does. It is not always the last
+line: the last-resort unraisable hook can write after it, from an ``atexit`` callback for one
+(BACKLOG #4035).
 """
 
 from __future__ import annotations
@@ -20,16 +23,29 @@ import sys
 EXIT_IMPORT = 3
 #: The config did not load, for any other reason.
 EXIT_OTHER = 4
+#: The start of the one summary line, so the parent selects it rather than taking the last line.
+SUMMARY_PREFIX = "config-preflight: "
 
 
 def main(argv: list[str]) -> int:
+    # This process never goes through `run_cli`, so it installs the same last-resort hooks itself
+    # (BACKLOG #4035): an exception the catch below does not take, or one Python could not raise,
+    # is then logged redacted rather than printed as a raw traceback. First, so the config load
+    # below, which runs the operator's modules, already has them.
+    from messagefoundry.last_resort import install_process_hooks
+
+    install_process_hooks()
     from messagefoundry.config.wiring import load_config
 
     try:
         load_config(argv[1])
     except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent, none is raised
-        # ONE line, whatever the message holds: the parent reads the last line of this stream.
-        print(f"{type(exc).__name__}: {' '.join(str(exc).split())}", file=sys.stderr)
+        # ONE line, whatever the message holds: the parent selects it by its prefix.
+        summary = f"{type(exc).__name__}: {' '.join(str(exc).split())}"
+        # One write, newline included: print() makes two, and another thread's hook line could
+        # land between them and join the summary.
+        sys.stderr.write(f"{SUMMARY_PREFIX}{summary}\n")
+        sys.stderr.flush()
         # The loader wraps a config module's failure, so the import error is the cause.
         failed_import = isinstance(exc, ImportError) or isinstance(exc.__cause__, ImportError)
         return EXIT_IMPORT if failed_import else EXIT_OTHER

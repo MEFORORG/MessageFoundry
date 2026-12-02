@@ -584,7 +584,8 @@ async def test_a_failed_rollback_on_postgres_still_reports_the_rename_audit_appe
         async def fetchrow(self, *_a: object) -> None:
             return None  # nobody holds the name
 
-        def transaction(self) -> _Transaction:
+        def transaction(self, *, isolation: str | None = None) -> _Transaction:
+            # The rename's transaction names its isolation (BACKLOG #5737 item 1); unused here.
             return _Transaction()
 
     @asynccontextmanager
