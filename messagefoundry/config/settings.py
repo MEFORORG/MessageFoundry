@@ -2058,7 +2058,15 @@ class ApiSettings(_Section):
         the same-origin comparison is an exact match against the browser's ``Origin`` header."""
         if not v:
             return None
-        parts = urlsplit(v)
+        try:
+            parts = urlsplit(v)
+        except ValueError:
+            # urlsplit's own message can quote the netloc, userinfo included (BACKLOG #5109), so
+            # it is replaced, and `from None` keeps it off the chain.
+            raise ValueError(
+                "[security].web_console_public_address is not a URL that parses; it must be a "
+                "bare origin like 'https://ops.example.com'"
+            ) from None
         if (
             parts.scheme not in ("http", "https")
             or not parts.netloc
@@ -2253,8 +2261,10 @@ class ApiSettings(_Section):
             except ValueError:
                 pass  # a DNS name — HSTS is notable, nothing to refuse
             else:
+                # The value is not quoted: an origin may keep userinfo, and a password holding an
+                # unencoded '/' makes urlsplit read the user field as the host (BACKLOG #5109).
                 raise ValueError(
-                    f"[security].web_console_public_address {self.public_origin!r} is an IP literal "
+                    "[security].web_console_public_address names a host that is an IP literal "
                     "while a TLS posture is declared. RFC 6797 §8.1.1 forbids a browser from noting "
                     "an IP-literal host as "
                     "an HSTS host, so the Strict-Transport-Security header would be silently "
@@ -4965,10 +4975,9 @@ class AuthSettings(_Section):
             if parts.username is not None or parts.password is not None:
                 raise ValueError(f"[auth].{name} must not carry a user name or password")
             if parts.hostname not in allowed:
-                raise ValueError(
-                    f"[auth].{name} host {parts.hostname!r} is not in oidc_allowed_endpoints "
-                    f"{sorted(allowed)}"
-                )
+                # Neither the host nor the allow-list is quoted: the host is read from the value,
+                # and the reason above for not quoting the URL holds for it (BACKLOG #5109).
+                raise ValueError(f"[auth].{name} host is not in oidc_allowed_endpoints")
 
         # A gate that can never fire is worse than none: require at least one MFA family populated.
         if self.oidc_require_mfa_claim and not (
@@ -12282,8 +12291,7 @@ def settings_error_detail(exc: Exception) -> str:
 
     THE MESSAGE IS NOT HIDDEN, AND THIS FUNCTION RETURNS IT. A validator that quotes the value it
     refused still shows it, here and in ``str(exc)``: at least the ``[api].trusted_proxies`` entry
-    refusals do, several path and enum refusals, and the ``[auth]`` ``oidc_allowed_endpoints``
-    refusal, which quotes the host and the allow-list. A URL can carry a credential, so a validator
+    refusals do, and several path and enum refusals. A URL can carry a credential, so a validator
     message must name the setting and never quote a secret value. Callers print the returned text
     to at least stderr, a service log and ``security show``'s JSON. At least the ``[backup]`` and
     ``[dr]`` URL refusals quote no part of the URL for that reason, the text in front of ``://``
