@@ -212,8 +212,9 @@ _KEY_LINE = "MEFOR_X=b'\n" + pem_block("PRIVATE KEY", "\n", *_KEY_BODY) + ' toke
 
 def test_the_key_block_mask_reads_the_union_once() -> None:
     readings = sink_readings(_KEY_LINE)
-    # The floors: both body lines to look for, in every handler's reading, so an empty walk
-    # cannot pass.
+    # The floors: both body lines to look for, and every handler's reading, so an empty walk
+    # cannot pass. Only the first reading tests the key mask: on handlers 2 and 3 the MEFOR_X
+    # value runs over the escaped newline and hides the body whatever the mask does.
     assert len(_KEY_BODY) >= 2
     assert len(readings) >= 3, readings
     for n, out in enumerate(readings, start=1):
