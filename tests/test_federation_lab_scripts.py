@@ -31,6 +31,7 @@ from messagefoundry.config.settings import (
     StoreSettings,
     load_settings,
 )
+from messagefoundry.config.wiring import load_config
 from messagefoundry.store.keyprovider import provider_reads_a_configured_key
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -82,6 +83,7 @@ _SETUP_FUNCS = (
     "ConvertTo-TomlString",
     "ConvertTo-TomlList",
     "ConvertTo-LabServiceToml",
+    "ConvertTo-LabConnectionsToml",
 )
 
 _TOML_BODY = r"""
@@ -137,6 +139,17 @@ def test_service_config_loads_with_the_secrets_start_engine_sets(tmp_path: Path)
     # serve and provision-admin also run the keyless at-rest gate, which load_settings does not;
     # this is that gate's own test for "keyed".
     assert provider_reads_a_configured_key(settings.store)
+
+
+def test_lab_config_graph_loads(tmp_path: Path) -> None:
+    # serve refuses a graph with no connection; the one placeholder outbound must load.
+    outbox = (tmp_path / "outbox").as_posix()
+    config = tmp_path / "config"
+    config.mkdir()
+    text = _run(_SETUP, _SETUP_FUNCS, f"ConvertTo-LabConnectionsToml '{outbox}'\n", tmp_path)
+    (config / "connections.toml").write_text(text, encoding="utf-8")
+    registry = load_config(config)
+    assert not registry.declares_no_connections
 
 
 def test_redirect_uri_follows_the_port(tmp_path: Path) -> None:
@@ -203,15 +216,17 @@ def test_cell_verdicts(tmp_path: Path) -> None:
         r"""
 Get-L6aVerdict $true $true $true
 Get-L6aVerdict $true $true $false
-Get-L9Verdict $false $false $true $true 'idp'
-Get-L9Verdict $true $true $false $false 'not-reached'
-Get-L9Verdict $true $true $true $true 'idp'
-Get-L9Verdict $true $true $true $false 'permanent-403'
+Get-L9Verdict $false $false $true $true $true $true 'idp'
+Get-L9Verdict $true $true $false $false $false $false 'not-reached'
+Get-L9Verdict $true $true $true $true $true $true 'idp'
+Get-L9Verdict $true $true $true $true $true $false 'permanent-403'
 Get-L18Verdict $false $true $true
 Get-L18Verdict $true $true $true
 Get-L18Verdict $false $false $true
 Get-L18Verdict $false $true $false
-Get-L9Verdict $false $true $true $true 'idp'
+Get-L9Verdict $false $true $true $true $true $true 'idp'
+Get-L9Verdict $true $true $true $false $false $false 'not-reached'
+Get-L9Verdict $true $true $true $true $false $true 'none'
 """,
         tmp_path,
     ).splitlines()
@@ -229,6 +244,10 @@ Get-L9Verdict $false $true $true $true 'idp'
     assert out[9] == "FAIL - see the detail lines"
     # A write that went through with no prompt is a missing gate, not a failed step-up.
     assert "no step-up gate" in out[10]
+    # psmith refused by the engine at sign-in never reached a step-up.
+    assert out[11].startswith("INCONCLUSIVE") and "no session" in out[11]
+    # psmith's write going through with no prompt is a missing gate too, never "CAN step up".
+    assert "no step-up gate" in out[12] and "psmith" in out[12]
 
 
 _GUEST_BODIES = (

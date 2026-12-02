@@ -49,7 +49,7 @@ APP01** (Hyper-V Manager, Connect). A browser on CLIENT01 would send the callbac
    the engine repository (here `$HOME\mfsrc`), then plan:
 
    ```powershell
-   if ([Environment]::MachineName -ne 'MEFORHV01') { Write-Host "STOP     this must run on MEFORHV01, but this is $([Environment]::MachineName); nothing ran" } else { $d = Join-Path $env:TEMP ('fedlab-' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $d; $repo = Join-Path $HOME 'mfsrc'; git -C $repo fetch origin lab/274-hyperv-federation-lab; foreach ($f in 'Set-FederationLab.ps1', 'Run-274-LabCells.ps1') { git -C $repo show "origin/lab/274-hyperv-federation-lab:scripts/research/federation-lab/$f" | Set-Content -Encoding utf8 -LiteralPath (Join-Path $d $f) }; Set-Location $d; Write-Host "scripts in $d" }
+   if ([Environment]::MachineName -ne 'MEFORHV01') { Write-Host "STOP     this must run on MEFORHV01, but this is $([Environment]::MachineName); nothing ran" } else { $d = Join-Path $env:TEMP ('fedlab-' + [guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $d; $repo = Join-Path $HOME 'mfsrc'; git -C $repo fetch origin lab/274-hyperv-federation-lab; if ($LASTEXITCODE) { Write-Host 'STOP     git fetch failed, so the scripts could be stale; nothing ran' } else { foreach ($f in 'Set-FederationLab.ps1', 'Run-274-LabCells.ps1') { git -C $repo show "origin/lab/274-hyperv-federation-lab:scripts/research/federation-lab/$f" | Set-Content -Encoding utf8 -LiteralPath (Join-Path $d $f) }; if (@(Get-ChildItem -LiteralPath $d -Filter *.ps1 | Where-Object { $_.Length -gt 1000 }).Count -ne 2) { Write-Host 'STOP     the scripts did not arrive; nothing ran' } else { Set-Location $d; Write-Host "scripts in $d" } } }
    ```
 
    ```powershell
@@ -67,10 +67,14 @@ APP01** (Hyper-V Manager, Connect). A browser on CLIENT01 would send the callbac
    password and the bind account's password. At the end it prints `CLIENT ID` and
    `CLIENT SECRET`. **Copy the secret now**: it is shown once and written nowhere.
 
-3. **APP01 console, Windows PowerShell.** Create the lab engine's first administrator. It asks for
-   the bind password and the client secret (the config does not load without them), then for the
-   administrator's password, and enrols an authenticator app. It also mints the lab store's key
-   for the account you are signed in as, so run steps 3 to 5 as that same account:
+3. **APP01 console, signed in as a LOCAL administrator of APP01, PowerShell started with Run as
+   administrator.** Not a domain account: the lab store's key is held by the host key provider,
+   which refuses an account that is not local to the machine. `C:\mefor-274lab` is readable by
+   Administrators and SYSTEM only, hence the elevated window. Create the lab engine's first
+   administrator. It asks for the bind password and the client secret (the config does not load
+   without them), then for the administrator's password, and enrols an authenticator app. It
+   mints the store key for the account you are signed in as, so run steps 3 to 5 as that same
+   account:
 
    ```powershell
    C:\mefor-274lab\start-engine.ps1 -Mode ProvisionAdmin
@@ -123,5 +127,8 @@ with the new port, and copy the new secret.
   already. The engine's IdP and LDAPS hops both read the Windows machine store when no CA file is
   configured (`messagefoundry/auth/oidc_http.py`), and only at start, so restart the engine after
   a trust change.
-- **AD FS may sign you in silently** as the console user (Windows integrated sign-in). Use an
-  InPrivate window. The setup does not change the farm's authentication policy.
+- **Use a fresh InPrivate window for every principal.** Signing out of the engine does not end the
+  AD FS session, so a reused window signs the next principal in as the last one. The setup does
+  not change the farm's authentication policy.
+- **The lab engine's config holds one file outbound that nothing routes to**, because the engine
+  refuses to start with no connection at all.

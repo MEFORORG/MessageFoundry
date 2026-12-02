@@ -27,8 +27,8 @@
             l18attacker (UPN administrator@foreign.example) and svc-fedlab-bind (the engine's
             directory bind account); groups mefor-ops and mefor-admins, reused if they exist;
             the forest UPN suffix foreign.example. Marker: the Description starts with
-            MEFOR-FEDLAB-274. The suffix cannot carry one, so l18attacker's Description records
-            that this script added it.
+            MEFOR-FEDLAB-274. The suffix cannot carry one, so the OU's Description records that
+            this script added it.
     ADFS01  application group MEFOR-FEDLAB-274: a confidential Server Application with redirect
             URI https://localhost:<EnginePort>/ui/oidc/callback, and a Web API (identifier = the
             client id) whose rules issue preferred_username from the UPN and pass amr through.
@@ -148,6 +148,19 @@ function ConvertTo-TomlList([string[]]$Values) {
     '[' + ((@($Values) | ForEach-Object { ConvertTo-TomlString $_ }) -join ', ') + ']'
 }
 
+function ConvertTo-LabConnectionsToml([string]$OutboxDir) {
+    # The engine refuses a graph with no connection at all, and the lab needs none, so its config
+    # declares one file outbound that nothing routes to.
+    @(
+        '# LAB ONLY: BACKLOG #274 federation lab. The engine refuses an empty graph; nothing routes here.',
+        '[[outbound]]',
+        'name = "OB_FEDLAB_UNUSED"',
+        'transport = "file"',
+        '  [outbound.settings]',
+        "  directory = $(ConvertTo-TomlString $OutboxDir)"
+    ) -join "`n"
+}
+
 function ConvertTo-LabServiceToml($S) {
     # The engine's service config for the lab. Key names are StoreSettings, ApiSettings,
     # SecuritySettings and AuthSettings fields in messagefoundry/config/settings.py;
@@ -229,7 +242,12 @@ function Invoke-LabGuest([string]$Vm, $Credential, [string]$What, [string]$Body,
     }
     $errs = $null
     $out = Receive-Job -Job $job -ErrorAction SilentlyContinue -ErrorVariable errs
+    $state = [string]$job.State; $reason = $job.ChildJobs | ForEach-Object { $_.JobStateInfo.Reason } | Where-Object { $_ } | Select-Object -First 1
     Remove-Job -Job $job -Force
+    if (-not $errs -and $state -ne 'Completed') {
+        Write-Lines $out
+        throw "STOP     $What on $Vm ended $state with no error record ($reason) (the lines above are what it did first)"
+    }
     if ($errs) {
         # What the step already did, before the error, so a failed run does not hide its changes.
         Write-Lines $out
@@ -278,7 +296,9 @@ if ($P.Undo) {
         # Our OU's Description records the forest change that cannot carry a marker of its own.
         if ([string]$o.Description -match 'upn-suffix-added=([A-Za-z0-9.-]+)') {
             $sfx = $Matches[1]
-            Change "remove the UPN suffix $sfx this script added" { Set-ADForest -Identity $d.Forest -UPNSuffixes @{ Remove = $sfx } }
+            if (@((Get-ADForest).UPNSuffixes) -contains $sfx) {
+                Change "remove the UPN suffix $sfx this script added" { Set-ADForest -Identity $d.Forest -UPNSuffixes @{ Remove = $sfx } }
+            } else { "ABSENT   UPN suffix $sfx" }
         }
         $left = @(Get-ADObject -SearchBase $o.DistinguishedName -SearchScope OneLevel -Filter * -Properties Description | Where-Object { -not (Test-Marked ([string]$_.Description)) })
         if ($left.Count) { "HELD     OU $($o.DistinguishedName) still holds $($left.Count) object(s) this script did not make; it is left in place" }
@@ -394,6 +414,8 @@ if ($P.Undo) {
 if ($group) {
     $server = @(Get-AdfsServerApplication | Where-Object { $_.ApplicationGroupIdentifier -eq $marker })
     if ($server.Count -ne 1) { throw "STOP     application group $marker holds $($server.Count) Server Applications, not 1; nothing changed" }
+    $api = @(Get-AdfsWebApiApplication | Where-Object { $_.ApplicationGroupIdentifier -eq $marker })
+    if (-not (Test-Marked ([string]$group.Description)) -or $api.Count -ne 1) { throw "STOP     application group $marker is not this script's complete client (marker, one Web API); if it is this script's, run -Undo -Part Adfs and this again; nothing changed" }
     if (@($server[0].RedirectUri) -notcontains $P.RedirectUri) { throw "STOP     application group $marker is registered for '$(@($server[0].RedirectUri) -join ' ')', not $($P.RedirectUri); run -Undo -Part Adfs, then this again with the port you want; nothing changed" }
     Exists "application group $marker (client id $($server[0].Identifier); its secret was shown when it was made; for a new one run -Undo -Part Adfs, then this again)"
     [pscustomobject]@{ ClientId = [string]$server[0].Identifier; ClientSecret = '' }
@@ -401,10 +423,8 @@ if ($group) {
 }
 $clientId = [guid]::NewGuid().ToString()
 $rules = @"
-@RuleName = "$marker upn from AD"
-c:[Type == "http://schemas.microsoft.com/ws/2008/06/identity/claims/windowsaccountname", Issuer == "AD AUTHORITY"] => add(store = "Active Directory", types = ("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn"), query = ";userPrincipalName;{0}", param = c.Value);
-@RuleName = "$marker preferred_username"
-c:[Type == "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn"] => issue(Type = "preferred_username", Value = c.Value);
+@RuleName = "$marker preferred_username from the UPN"
+c:[Type == "http://schemas.microsoft.com/ws/2008/06/identity/claims/windowsaccountname", Issuer == "AD AUTHORITY"] => issue(store = "Active Directory", types = ("preferred_username"), query = ";userPrincipalName;{0}", param = c.Value);
 @RuleName = "$marker amr pass-through"
 c:[Type == "http://schemas.microsoft.com/claims/authnmethodsreferences"] => issue(Type = "amr", Value = c.Value);
 @RuleName = "$marker amr as a list"
@@ -422,13 +442,24 @@ else {
     $app = Add-AdfsServerApplication -Name "$marker server" -ApplicationGroupIdentifier $marker -Identifier $clientId -RedirectUri $P.RedirectUri -GenerateClientSecret -PassThru
     $secret = [string]$app.ClientSecret
     "DONE     $what"
-    if (-not $secret) { throw "STOP     AD FS made the Server Application but returned no client secret; run -Undo -Part Adfs and read Add-AdfsServerApplication's output on $env:COMPUTERNAME by hand" }
+    if (-not $secret) {
+        Remove-AdfsApplicationGroup -TargetApplicationGroupIdentifier $marker
+        throw "STOP     AD FS made the Server Application but returned no client secret, so the group was removed again; read Add-AdfsServerApplication's output on $env:COMPUTERNAME by hand"
+    }
 }
-Change "add Web API (identifier = client id) with the preferred_username and amr rules" {
-    Add-AdfsWebApiApplication -Name "$marker api" -ApplicationGroupIdentifier $marker -Identifier $clientId -IssuanceTransformRules $rules -AccessControlPolicyName 'Permit everyone'
-}
-Change "grant the client openid, profile and allatclaims on the Web API" {
-    Grant-AdfsApplicationPermission -ClientRoleIdentifier $clientId -ServerRoleIdentifier $clientId -ScopeNames @('openid', 'profile', 'allatclaims')
+# A failure after the secret was made removes the whole group again, so no half-made client with
+# a secret nobody saw is left behind for a re-run to report as EXISTS.
+try {
+    Change "add Web API (identifier = client id) with the preferred_username and amr rules" {
+        Add-AdfsWebApiApplication -Name "$marker api" -ApplicationGroupIdentifier $marker -Identifier $clientId -IssuanceTransformRules $rules -AccessControlPolicyName 'Permit everyone'
+    }
+    Change "grant the client openid, profile and allatclaims on the Web API" {
+        Grant-AdfsApplicationPermission -ClientRoleIdentifier $clientId -ServerRoleIdentifier $clientId -ScopeNames @('openid', 'profile', 'allatclaims')
+    }
+} catch {
+    $why = $_.Exception.Message
+    if (-not $P.Plan) { Remove-AdfsApplicationGroup -TargetApplicationGroupIdentifier $marker; "UNDONE   application group $marker removed again after the failure below" }
+    throw "STOP     the AD FS client setup failed: $why"
 }
 if (-not $P.Plan) { [pscustomobject]@{ ClientId = $clientId; ClientSecret = $secret } }
 '@
@@ -500,6 +531,10 @@ if (Test-Path -LiteralPath $markerFile) { Exists $P.Root }
 else {
     Change "create $($P.Root) and its marker file" {
         $null = New-Item -ItemType Directory -Force -Path $P.Root
+        # The engine refuses a config folder a broad group may write to, and C:\ grants Users that,
+        # so the folder takes Administrators and SYSTEM only, with no inherited entries.
+        & icacls.exe $P.Root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+        if ($LASTEXITCODE) { throw "icacls exited $LASTEXITCODE on $($P.Root)" }
         Set-Content -LiteralPath $markerFile -Value "$($P.Marker): made by Set-FederationLab.ps1; -Undo removes this folder" -Encoding ASCII
     }
 }
@@ -539,8 +574,17 @@ if ($P.Undo) {
 if ($P.HostsLine) {
     $hostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
     $have = @(Get-Content -LiteralPath $hostsFile | Where-Object { $_ -match ('#\s*' + [regex]::Escape($P.Marker) + '\s*$') })
+    if ($have.Count -and $have[0].Trim() -ne $P.HostsLine) { throw "STOP     the hosts file already holds this script's line '$($have[0])', not '$($P.HostsLine)'; run -Undo -Part Engine first; nothing more changed" }
     if ($have.Count) { Exists "the hosts-file line this script added ($($have[0]))" }
-    else { Change "add the hosts-file line '$($P.HostsLine)'" { Add-Content -LiteralPath $hostsFile -Value $P.HostsLine -Encoding ASCII } }
+    else {
+        Change "add the hosts-file line '$($P.HostsLine)'" {
+            # On its own line even when the file does not end with a line break.
+            $raw = [IO.File]::ReadAllText($hostsFile)
+            $lead = ''
+            if ($raw.Length -and -not $raw.EndsWith("`n")) { $lead = "`r`n" }
+            [IO.File]::AppendAllText($hostsFile, $lead + $P.HostsLine + "`r`n", [Text.Encoding]::ASCII)
+        }
+    }
 }
 
 if (Test-Path -LiteralPath ("Cert:\LocalMachine\Root\" + $P.RootThumbprint)) { Exists "AD FS root $($P.RootThumbprint) in LocalMachine\Root" }
@@ -564,14 +608,18 @@ else {
 }
 $venvPy = Join-Path $root 'venv\Scripts\python.exe'
 if (Test-Path -LiteralPath $venvPy) { Exists "$root\venv" }
-else { Change "create $root\venv" { & $py -m venv (Join-Path $root 'venv'); if ($LASTEXITCODE) { throw "venv exited $LASTEXITCODE" } } }
+# Continue, not Stop, around native commands: Windows PowerShell 5.1 turns any line they write to
+# stderr, such as a pip warning, into an error record. The exit code is the test.
+else { Change "create $root\venv" { $ErrorActionPreference = 'Continue'; & $py -m venv (Join-Path $root 'venv') 2>&1 | ForEach-Object { [string]$_ }; if ($LASTEXITCODE) { throw "venv exited $LASTEXITCODE" } } }
 Change "install $($P.Packages -join ', ') from the wheelhouse, offline" {
-    & $venvPy -m pip install --upgrade --no-index --find-links $P.WheelhouseInGuest @($P.Packages)
+    $ErrorActionPreference = 'Continue'
+    & $venvPy -m pip install --upgrade --no-index --find-links $P.WheelhouseInGuest @($P.Packages) 2>&1 | ForEach-Object { [string]$_ }
     if ($LASTEXITCODE) { throw "pip exited $LASTEXITCODE" }
 }
-Change "write $root\messagefoundry.toml, $root\config and start-engine.ps1 (no secret in either file)" {
-    $null = New-Item -ItemType Directory -Force -Path (Join-Path $root 'config'), (Join-Path $root 'data')
+Change "write $root\messagefoundry.toml, $root\config\connections.toml and start-engine.ps1 (no secret in any)" {
+    $null = New-Item -ItemType Directory -Force -Path (Join-Path $root 'config'), (Join-Path $root 'data\outbox')
     Set-Content -LiteralPath (Join-Path $root 'messagefoundry.toml') -Value $P.Toml -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $root 'config\connections.toml') -Value $P.Connections -Encoding ASCII
     Set-Content -LiteralPath (Join-Path $root 'start-engine.ps1') -Value $P.StartScript -Encoding ASCII
 }
 '@
@@ -734,6 +782,7 @@ function Invoke-FederationLab {
             StartScript = $StartEngineScript.Replace('__ENGINEVM__', $EngineVm)
             InstallerInGuest = "$stage\" + (Split-Path -Leaf $PythonInstaller); WheelhouseInGuest = "$stage\wheelhouse"
             HostsLine = ''
+            Connections = ConvertTo-LabConnectionsToml ("$EngineRoot\data\outbox".Replace('\', '/'))
         }
         if ($AdfsAddressForHostsFile) { $engP.HostsLine = "$AdfsAddressForHostsFile $($endpoints.Host) # $Marker" }
         Write-Lines (Invoke-LabGuest $EngineVm $cred 'the engine folder' $EngineFolderBody ($base + @{ Root = $EngineRoot; Stage = $stage }))
@@ -752,7 +801,7 @@ function Invoke-FederationLab {
         Write-Lines (Invoke-LabGuest $EngineVm $cred 'the engine setup' $EngineBody $engP)
         if ($Plan) { Write-Host '---- the service config it would write (client id filled in on the real run):'; Write-Host $toml }
     }
-    Write-Host "==== $mode done. Next: the README beside this script, section 'At the engine VM' ===="
+    Write-Host "==== $mode done. Next: the README beside this script, 'The commands, in order', step 3 ===="
 }
 
 Invoke-FederationLab
