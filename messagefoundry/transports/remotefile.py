@@ -835,9 +835,10 @@ def _ftps_ssl_context(
 
     ``tls_ciphers`` is the same kind of key: ``Ftp()`` does not take it, and a hand-built spec's
     value is applied through :func:`apply_connection_tls_ciphers`, as on MLLP and DICOM. A string
-    the shared validator refuses raises :class:`ValueError` naming the connection, before any
-    loosening WARNING below is logged (BACKLOG #6102). Unset, the context narrows to the approved
-    AEAD default.
+    the shared validator refuses raises :class:`ValueError` naming the connection. Unset, the
+    context narrows to the approved AEAD default. The suite assertion runs after the client
+    certificate load and the verify flags, and every refusal here is raised before any loosening
+    WARNING is logged (BACKLOG #6102).
 
     A ``username`` or ``password`` with either check off is refused (vault BACKLOG #2636). The rule
     is stated once, in docs/SECURITY-LOOSENING.md, *No escape sends a credential to an unverified
@@ -895,29 +896,9 @@ def _ftps_ssl_context(
     )
     ctx = build_verifying_client_context(anchor)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    # One label for every refusal this context raises, naming the connection (BACKLOG #6102).
-    label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
-    # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
-    # and DICOM builders do (BACKLOG #6102); then the assertion, on the next line, as they keep it.
-    # Before the loosening WARNINGs below, so a build refused for its suites has logged none.
-    apply_connection_tls_ciphers(ctx, settings, connector=label)
-    harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
     if verify:
         ctx.check_hostname = check_hostname
-        if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
-            warn_hostname_check_off(
-                connector="remote-file (FTPS) connection",
-                name=name,
-                host=str(settings.get("host", "")),
-            )
     else:
-        logger.warning(
-            "REMOTEFILE ftps TLS certificate verification is DISABLED (tls_verify=false, permitted "
-            "by %s at [security].enforcement = warn) — MITM-able; for a trusted-network dev/test "
-            "bind only.",
-            INSECURE_TLS_ESCAPE_ENV,
-        )
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     cert = settings.get("tls_cert_file")
@@ -930,13 +911,39 @@ def _ftps_ssl_context(
         )
     if verify:  # nothing to strict-validate on the CERT_NONE path (ASVS 12.1.4)
         harden_verify_flags(ctx)
+    # The label for the suite refusals below, naming the connection (BACKLOG #6102). The refusals
+    # above carry their own wording.
+    label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
+    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
+    # and DICOM builders do (BACKLOG #6102). Then the assertion, last, on the context as the
+    # connector will use it: the "assert last" order tls_policy.apply_connection_tls_ciphers states.
+    apply_connection_tls_ciphers(ctx, settings, connector=label)
+    harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
+    # Every refusal this function raises is above this line, so a loosening WARNING below is never
+    # logged for a build that is then refused (BACKLOG #6102).
+    if verify:
+        if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
+            warn_hostname_check_off(
+                connector="remote-file (FTPS) connection",
+                name=name,
+                host=str(settings.get("host", "")),
+            )
         # #129 (ADR 0094): opt-in granular expiry-only relaxation — accept an expired server cert while
         # STILL validating the chain's signatures and key usage, and the hostname unless
         # tls_check_hostname=false. At least the intermediates' and the trust anchor's validity periods,
         # and a CRL's own window, go unchecked too (vault BACKLOG #5089). Verify path only; default off
-        # = byte-identical.
+        # = byte-identical. It logs a WARNING too, so it sits below the assertion; it changes the
+        # verify flags only, never the suites the assertion checked.
         if allow_expired:
             relax_verify_expiry(ctx, host=str(settings.get("host", "")))
+    else:
+        logger.warning(
+            "REMOTEFILE ftps TLS certificate verification is DISABLED (tls_verify=false, permitted "
+            "by %s at [security].enforcement = warn) — MITM-able; for a trusted-network dev/test "
+            "bind only.",
+            INSECURE_TLS_ESCAPE_ENV,
+        )
     return ctx
 
 

@@ -192,3 +192,87 @@ def test_unset_tls_ciphers_still_narrows_to_the_approved_default() -> None:
     reference = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     narrow_to_approved_suites(reference)
     assert _suites(_ftps_ssl_context({"host": "ftps.example.invalid"})) == _suites(reference)
+
+
+# --- order: the suite assertion runs last, and no loosening is logged before a refusal ------------
+
+
+def _record_calls(monkeypatch: pytest.MonkeyPatch, calls: list[str], *names: str) -> None:
+    # Patched in remotefile's namespace, where the builder binds the names at import.
+    for fn_name in names:
+        real = getattr(remotefile, fn_name)
+
+        def _wrap(*args: Any, _real: Any = real, _name: str = fn_name, **kwargs: Any) -> Any:
+            calls.append(_name)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(remotefile, fn_name, _wrap)
+
+
+@pytest.mark.parametrize("verify", [True, False], ids=["verify-on", "verify-off"])
+def test_the_suite_assertion_runs_after_the_cert_chain_and_the_verify_flags(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, verify: bool
+) -> None:
+    """The "assert last" order tls_policy states for every seam (BACKLOG #6102): the assertion
+    reads the context after everything else that configures it."""
+    if not verify:
+        request.getfixturevalue("_verify_off_permitted")
+    calls: list[str] = []
+    _record_calls(
+        monkeypatch,
+        calls,
+        "harden_verify_flags",
+        "apply_connection_tls_ciphers",
+        "harden_cipher_suites",
+    )
+    # The chain load itself needs real files; recording the call is what this test measures.
+    monkeypatch.setattr(
+        remotefile, "load_connection_cert_chain", lambda *a, **k: calls.append("cert_chain")
+    )
+    _ftps_ssl_context(
+        {"host": "ftps.example.invalid", "tls_verify": verify, "tls_cert_file": "client.pem"}
+    )
+    expected = ["cert_chain"]
+    if verify:
+        expected.append("harden_verify_flags")
+    expected += ["apply_connection_tls_ciphers", "harden_cipher_suites"]
+    assert calls == expected
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({"tls_check_hostname": False}, id="hostname-off"),
+        pytest.param({"tls_allow_expired": True}, id="allow-expired"),
+        pytest.param({"tls_verify": False}, id="verify-off"),
+    ],
+)
+@pytest.mark.parametrize("refusal", ["cert-chain", "suites"])
+def test_no_loosening_warning_is_logged_before_a_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    settings: dict[str, Any],
+    refusal: str,
+) -> None:
+    """A refused build records no loosening that never took effect (BACKLOG #6102)."""
+    monkeypatch.setattr(remotefile, "weakened_tls_escape_permitted_here", lambda: True)
+    full = {"host": "ftps.example.invalid", **settings}
+    with caplog.at_level(logging.WARNING):
+        _ftps_ssl_context(full, name="OB_FTPS")
+    assert caplog.records, "control: these settings log a loosening when the build succeeds"
+    caplog.clear()
+
+    if refusal == "cert-chain":
+
+        def _refuse(*_a: Any, **_k: Any) -> None:
+            raise ValueError("cert chain refused")
+
+        monkeypatch.setattr(remotefile, "load_connection_cert_chain", _refuse)
+        full["tls_cert_file"] = "client.pem"
+        expected = "cert chain refused"
+    else:
+        full["tls_ciphers"] = "AES256-SHA"
+        expected = "tls_ciphers rejected"
+    with caplog.at_level(logging.WARNING), pytest.raises(ValueError, match=expected):
+        _ftps_ssl_context(full, name="OB_FTPS")
+    assert not caplog.records
