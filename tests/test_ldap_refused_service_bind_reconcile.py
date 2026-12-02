@@ -5,8 +5,8 @@ refusal to the session reconciler, not an outage (BACKLOG #3010, #3017 L3).
 
 The refusal's own text tells the operator to fix ``[auth].ad_bind_dn`` and its password. Read as an
 outage, the reconciler would page only once the run of outage passes reached
-``[auth].ad_reconcile_outage_passes``, although a wrong, locked or expired service password recurs on
-every pass until someone changes it. It now reads as ``MISCONFIGURED``, which alerts on every pass,
+``[auth].ad_reconcile_outage_passes``, although a wrong or expired service password, or a locked
+service account, recurs on every pass while it lasts. It now reads as ``MISCONFIGURED``, which alerts on every pass,
 like a bind refused with a code that names its DN. Neither reading strikes or revokes.
 
 The controls: an outage code on the same bind, and 49 on an operation that is not a bind, still
@@ -18,6 +18,7 @@ Synthetic data only; nothing here touches PHI.
 from __future__ import annotations
 
 import copy
+import logging
 import pickle
 from types import SimpleNamespace
 from typing import Any
@@ -28,6 +29,7 @@ from ldap3.core.results import (
     RESULT_BUSY,
     RESULT_INVALID_CREDENTIALS,
     RESULT_INVALID_DN_SYNTAX,
+    RESULT_STRONGER_AUTH_REQUIRED,
     RESULT_UNAVAILABLE,
 )
 
@@ -46,6 +48,10 @@ from tests.test_approval_requester_recheck import _Sink
 #: The service account the estate's settings bind as.
 _SERVICE_DN = _settings().ad_bind_dn
 
+#: Stands for the diagnostic text a directory sends with a refused bind. It must never reach an
+#: audit row, an alert or a log line.
+_LEAK = "80090308: LdapErr: synthetic-leak-refused-bind"
+
 
 @pytest.fixture(autouse=True)
 def _fresh_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -58,8 +64,11 @@ def _fresh_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         pytest.param("service-account bind", RESULT_INVALID_CREDENTIALS, True, True, id="bind-49"),
         pytest.param("service-account bind", RESULT_INVALID_DN_SYNTAX, True, True, id="bind-34"),
-        # THE CONTROLS: a code that judged nothing, and 49 on an operation that is not a bind.
+        # THE CONTROLS: codes that judged nothing, and 49 on an operation that is not a bind.
         pytest.param("service-account bind", RESULT_UNAVAILABLE, True, False, id="bind-52"),
+        pytest.param(
+            "service-account bind", RESULT_STRONGER_AUTH_REQUIRED, True, False, id="bind-8"
+        ),
         pytest.param("service-account bind", None, True, False, id="bind-no-code"),
         pytest.param("user search", RESULT_INVALID_CREDENTIALS, False, False, id="search-49"),
         pytest.param("user bind", RESULT_BUSY, False, False, id="user-bind-51"),
@@ -98,7 +107,13 @@ def _refuse_the_service_bind(monkeypatch: pytest.MonkeyPatch, code: int) -> None
 
         def bind(self) -> bool:
             if self._bind_dn == _SERVICE_DN:
-                self.result = {"result": code, "description": "x", "type": "bindResponse"}
+                self.result = {
+                    "result": code,
+                    "description": "x",
+                    "message": _LEAK,
+                    "dn": _LEAK,
+                    "type": "bindResponse",
+                }
                 return False
             return bool(super().bind())
 
@@ -114,13 +129,17 @@ def _refuse_the_service_bind(monkeypatch: pytest.MonkeyPatch, code: int) -> None
     ],
 )
 async def test_a_refused_service_bind_pages_on_every_pass_and_never_revokes(
-    monkeypatch: pytest.MonkeyPatch, code: int, misconfigured: bool
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    code: int,
+    misconfigured: bool,
 ) -> None:
     """Through the real authenticator and the real reconciler. Three signed-in accounts, and a
     service bind the directory refuses on every pass.
 
     RED before the fix for 49: each pass was a plain outage, which paged only once the run reached
     ``[auth].ad_reconcile_outage_passes``."""
+    caplog.set_level(logging.DEBUG, logger="messagefoundry")
     names = ["user00", "user01", "user02"]
     outage_passes = 2
     passes = 4
@@ -150,6 +169,10 @@ async def test_a_refused_service_bind_pages_on_every_pass_and_never_revokes(
         assert await _audited(store, "auth.ad_session_revoked") == []
         refused = await _audited(store, "auth.ad_reconcile_misconfigured")
         assert len(refused) == (passes if misconfigured else 0)
+        # The directory's diagnostic text reaches no row, page or log line.
+        assert all(_LEAK not in str(dict(r)["detail"]) for r in refused)
+        assert all(_LEAK not in str(e[2].get("detail", "")) for e in sink.events)
+        assert all(_LEAK not in r.getMessage() for r in caplog.records)
         pages = [e[1] for e in sink.events if e[0] == "ad_reconcile_aborted"]
         if misconfigured:
             assert pages == ["directory-reconciler-misconfigured"] * passes

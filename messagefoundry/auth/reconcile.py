@@ -49,7 +49,7 @@ of them lasts ``[auth].ad_reconcile_outage_passes`` passes (BACKLOG #3709).
 It too still strikes an UNKEYED row (BACKLOG #3170).
 
 A search the directory refused for a reason that points at the configuration is not an outage
-either (BACKLOG #3010). A :attr:`ProbeOutcome.MISCONFIGURED` account is left unjudged like an
+either (BACKLOG #3010), nor is a service-account bind it refused. A :attr:`ProbeOutcome.MISCONFIGURED` account is left unjudged like an
 unreachable one, and unlike one it alerts on every pass that probes it. A pass whose only answers
 are those refusals, faults and failures, at least one such refusal and no referral, aborts as
 ``directory_misconfigured``, which judges no account it asked about, alerts, and still strikes an
@@ -100,7 +100,8 @@ class ProbeOutcome(Enum):
     #: outcome whatever its account state, because it is not this account's entry.
     ABSENT = "absent"
     #: The directory could not be consulted (``LdapError`` — connectivity/bind/config — other than a
-    #: referral, a configuration code or a response ldap3 could not decode), or a network-class
+    #: referral, a configuration code, a service-account bind the directory refused or a response
+    #: ldap3 could not decode), or a network-class
     #: ``OSError`` escaped the directory layer (BACKLOG #3100). Contributes nothing: no strike, no
     #: revocation, no strike reset.
     UNAVAILABLE = "unavailable"
@@ -127,13 +128,13 @@ class ProbeOutcome(Enum):
     #: The directory refused the search with a result code that points at the configuration rather
     #: than at a passing load: noSuchObject, invalidDNSyntax or insufficientAccessRights
     #: (``LdapUnansweredError.configuration``, BACKLOG #3010), or refused the service-account bind,
-    #: such as with invalidCredentials for a wrong, locked or expired service password. A deleted or
-    #: moved search base, or one the service account may not read, or a refused service bind,
-    #: answers so for every account. Contributes nothing for this
-    #: account, like :attr:`UNAVAILABLE`: no strike, no revocation, no strike reset, no recorded
-    #: outcome, and it never moves the ADR 0195 hold. Unlike it, it alerts, because it recurs on
-    #: every pass until the configuration is fixed: read as unavailable, it would stop revocation
-    #: without a page. Before BACKLOG #3010 such a search read as "not found", so a deleted base
+    #: such as with invalidCredentials for a wrong or expired service password or a locked service
+    #: account. A deleted or moved search base, one the service account may not read, or a refused
+    #: service bind answers so for every account. Contributes nothing for this account, like
+    #: :attr:`UNAVAILABLE`: no strike, no revocation, no strike reset, no recorded outcome, and it
+    #: never moves the ADR 0195 hold. Unlike it, it alerts, because it recurs on every pass while
+    #: the configuration or the service account stays wrong: read as unavailable, it would stop
+    #: revocation without a page. Before BACKLOG #3010 such a search read as "not found", so a deleted base
     #: struck every account and could trip the breaker.
     MISCONFIGURED = "misconfigured"
     #: The row carries no ``directory_object_id``, so it was NOT probed (BACKLOG #2434). A name

@@ -6814,7 +6814,9 @@ probe is refused, faulted or fails, at least one refused and none referred, the 
 Like the fault's, that alert has no inverse; an operator resolves it, and a pass with such a
 refusal marks no alert clear. A service-account bind the directory refuses with one of those codes
 takes the same path, as a malformed `ad_bind_dn` does, and so does one it refuses with
-invalidCredentials, as a wrong, locked or expired service password does. **The cost:** while the
+invalidCredentials, as a wrong or expired service password or a locked service account does.
+Each probe still sends its own service bind, so a refused password is sent again for every
+account a pass probes, and each try counts toward the service account's lockout. **The cost:** while the
 refusal lasts, the refused accounts' sessions are never revoked by the reconciler, so they run to
 the absolute cap. Other result codes that are not an answer, such as busy or unavailable, are an
 outage. A second-factor step-up and a passkey assertion, which probe the directory before they

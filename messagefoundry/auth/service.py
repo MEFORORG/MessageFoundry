@@ -12223,9 +12223,8 @@ class AuthService:
         insufficientAccessRights says the configured base, or the service account's right to read
         it, is wrong, not that the account is gone (:attr:`~reconcile.ProbeOutcome.MISCONFIGURED`).
         So does a service-account bind the directory refused, such as with invalidCredentials for a
-        wrong, locked or expired service password, which is why the message names
-        ``[auth].ad_bind_dn`` and its password first.
-        It leaves that account unjudged: no strike and no revocation. A deleted or moved search base
+        wrong or expired service password or a locked service account, which is why the message
+        names ``[auth].ad_bind_dn`` and its password first. It leaves that account unjudged: no strike and no revocation. A deleted or moved search base
         refuses every account on every pass, so while it lasts nothing is revoked and the sessions
         run to the absolute cap. Before #3010 such a search read as "not found", which tripped the
         mass-revoke breaker on a large enough estate, and a plain outage would page nobody until
