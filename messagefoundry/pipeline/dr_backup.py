@@ -487,7 +487,7 @@ class RestoreCleanupError(BackupError):
     caller can still report what was restored, the audit time, the session count and the re-apply
     notice, rather than reading the refusal as a failed restore."""
 
-    def __init__(self, message: str, *, result: RestoreResult | None) -> None:
+    def __init__(self, message: str, *, result: RestoreResult) -> None:
         super().__init__("cleanup", message)
         self.result = result
 
@@ -6353,11 +6353,15 @@ def _restore_blocking(
                     spared_item = None
             finally:
                 leftover = work.release(spared=_spare_of(spared_item, spared_reason))
-            if leftover is not None and not completed:
+            if leftover is None:
+                pass
+            elif not completed or result is None:
+                # Logged as well as noted: no CLI arm prints a note.
+                log.error("the failed restore left its staging directory: %s", leftover)
                 in_flight = sys.exception()
                 if in_flight is not None:
                     _note_leftover(in_flight, leftover)
-            elif leftover is not None:
+            else:
                 intact: list[str] = []
                 if dest_store_path is not None:
                     intact.append(f"the restored store at {dest_store_path}")

@@ -14870,12 +14870,14 @@ def _restore(args: argparse.Namespace) -> int:
     refuses anything but a ``PASS``, then decrypts it and writes the store to ``--to``. A config-only
     archive carries no store, so ``--to`` refuses one, and ``--config-to`` alone writes its config
     bundle instead. **Never overwrites:** an existing destination is refused rather than clobbered.
-    It also refuses, before anything is written, an archive older than ``--max-age-days`` and one
-    whose age is unknown or in the future, unless ``--allow-old-archive`` is given (BACKLOG #2614).
+    It also refuses, before the store or bundle is placed, an archive older than
+    ``--max-age-days`` and one whose age is unknown or in the future, unless
+    ``--allow-old-archive`` is given (BACKLOG #2614).
     PHI-safe output (paths, counts, fingerprints — never a body or key bytes).
 
-    Exit 0 on a whole restore. A restore that completed but whose staging teardown failed still
-    prints what it restored and the re-apply notice, then the leftover, and exits 1 (BACKLOG #5097).
+    Exit 0 on a whole restore. A restore that completed but whose staging teardown left a file it
+    could neither remove nor empty still prints what it restored and the re-apply notice, then the
+    leftover, and exits 1 (BACKLOG #5097).
     A refusal, a failure and an OS error exit 1; a store key or cipher that cannot be resolved
     exits 2."""
     from messagefoundry.last_resort import run_guarded
@@ -14920,7 +14922,7 @@ def _restore(args: argparse.Namespace) -> int:
     except RestoreCleanupError as exc:
         # BACKLOG #5097: the restore is in place, so this is not "restore failed". What it restored
         # and what to re-apply print as on success; the leftover follows, and the exit stays 1.
-        return _report_restore_cleanup_failure(exc, as_json=args.json, archive=args.archive)
+        return _report_restore_cleanup_failure(exc, as_json=args.json)
     except BackupError as exc:
         # BACKLOG #2614: the primitive states the age; the override is this command's to name.
         hint = ""
@@ -14942,30 +14944,31 @@ def _restore(args: argparse.Namespace) -> int:
         # rather than the dispatch floor's uncaught-exception line.
         return _emit_error(f"restore failed (os): {safe_exc(exc)}", as_json=args.json)
 
-    payload = _restore_payload(result)
     if args.json:
-        _print_json(payload, compact=True)
+        _print_json(_restore_payload(result), compact=True)
     else:
-        _print_restore_summary(result, archive=args.archive)
+        _print_restore_summary(result)
     return 0
 
 
-def _report_restore_cleanup_failure(
-    exc: RestoreCleanupError, *, as_json: bool, archive: str
-) -> int:
+def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) -> int:
     """Report a restore that completed but whose staging teardown failed (BACKLOG #5097): what was
     restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
     the leftover needs the operator, and never as "restore failed", because the restore did not."""
     message = f"restore cleanup failed (cleanup): {exc}"
-    if exc.result is None:
-        return _emit_error(message, as_json=as_json, code="cleanup")
     if as_json:
         return _emit_error(
             message, as_json=True, code="cleanup", extra={"restored": _restore_payload(exc.result)}
         )
-    _print_restore_summary(exc.result, archive=archive)
-    # Flushed first, so a redirect of both streams to one file reads summary, then leftover.
-    sys.stdout.flush()
+    # The leftover line names a directory that can hold decrypted data, so no stdout failure (a
+    # closed pipe, a full volume, no stdout at all) may keep it from stderr.
+    try:
+        _print_restore_summary(exc.result, lead="RESTORED, CLEANUP FAILED")
+        # Flushed first, so a redirect of both streams to one file reads summary, then leftover.
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except OSError:
+        pass
     return _emit_error(message, as_json=False)
 
 
@@ -14995,9 +14998,11 @@ def _restore_payload(result: RestoreResult) -> dict[str, object]:
     }
 
 
-def _print_restore_summary(result: RestoreResult, *, archive: str) -> None:
+def _print_restore_summary(result: RestoreResult, *, lead: str = "OK") -> None:
     """Print the ``restore`` command's text summary: what was restored, the archive's age and,
-    on the store route, its newest audit time, and what to re-apply by hand."""
+    on the store route, its newest audit time, and what to re-apply by hand. ``lead`` starts its
+    first line, so a restore whose cleanup failed does not open with ``OK``."""
+    archive = result.archive_path
     from messagefoundry.pipeline.alerts import utc_or_unknown
     from messagefoundry.pipeline.dr_backup import restored_accounts_notice
     from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
@@ -15006,7 +15011,7 @@ def _print_restore_summary(result: RestoreResult, *, archive: str) -> None:
 
     if result.store_path is None:
         print(
-            f"OK: restored the config bundle of the CONFIG-ONLY archive {archive}: "
+            f"{lead}: restored the config bundle of the CONFIG-ONLY archive {archive}: "
             f"{result.config_files} file(s) into {result.config_dir}"
         )
         print(f"  encrypted={result.encrypted} key_id={result.key_id}")
@@ -15017,7 +15022,7 @@ def _print_restore_summary(result: RestoreResult, *, archive: str) -> None:
             f"{RESTORE_ROLLBACK_NOTICE}"
         )
     else:
-        print(f"OK: restored {result.store_path} ({result.store_bytes} bytes) from {archive}")
+        print(f"{lead}: restored {result.store_path} ({result.store_bytes} bytes) from {archive}")
         print(
             f"  encrypted={result.encrypted} key_id={result.key_id} row_counts={result.row_counts}"
         )
