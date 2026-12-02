@@ -201,6 +201,19 @@ async def test_an_inbound_str_enum_member_builds_and_starts_on_a_binary_type(
     await built.validate_startup()
 
 
+@pytest.mark.parametrize("content_type", [None, ContentType.HL7V2, ContentType.JSON], ids=repr)
+async def test_an_inbound_usable_encoding_starts_on_a_text_type(
+    content_type: ContentType | None,
+) -> None:
+    """The start-time refusal fires on a text type only for an unusable name: a plain, usable
+    codec name passes ``validate_startup`` there. Without this, a guard mutated to refuse every
+    text type would pass the suite."""
+    built = _build("inbound", "latin-1")
+    assert isinstance(built, RemoteFileSource)
+    built.content_type = content_type
+    await built.validate_startup()
+
+
 @pytest.mark.parametrize(("direction", "record"), _DIRECTIONS)
 def test_a_str_subclass_whose_plain_value_names_no_codec_is_refused(
     direction: str, record: str

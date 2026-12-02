@@ -413,8 +413,12 @@ meets what any empty body meets. What each source does with a non-empty one, at 
   the final class, since a text type refuses every Part-10 object even once the name is fixed.
 - **A `File()` source** records the row, which stores its input whole, and consumes the input; it
   does not hold the file for the fix.
-- **A `DatabasePoll()`, `Timer()` or remote-file source** fails to build on such a name, so it
-  never starts (BACKLOG #6400 for the remote-file source).
+- **A `DatabasePoll()` or `Timer()` source** fails to build on such a name, so it never starts.
+- **A remote-file source** acts by the value's shape (BACKLOG #6400). A value that is not a string,
+  or a string naming no usable text codec, fails to build, so it never starts. A `str` subclass
+  whose `str()` names no codec, such as a `(str, Enum)` member, builds: on a text `content_type`
+  the source refuses it at start and the connection shows failed, and on a binary or `dicom` type
+  it runs. `messagefoundry check` does not run that start-time step, so it does not report it.
 
 Bytes invalid in a usable charset are the body's own fault and final: `AR`, or `422`. So are
 bytes that decode to a UTF-16 surrogate code point, which at least `utf-7` decodes `+2D8-` to and
