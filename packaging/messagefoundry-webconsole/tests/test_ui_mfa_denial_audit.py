@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -351,6 +352,39 @@ async def test_a_step_up_route_refusal_writes_an_mfa_denial_row(
     assert len(rows) == 1, f"expected exactly one {_ACTION} row for one refusal, got {len(rows)}"
     assert rows[0]["actor"] == "op"
     assert path in str(rows[0]["detail"]), f"the row must name the refused path: {rows[0]!r}"
+
+
+@pytest.mark.parametrize(
+    ("path", "next_"),
+    [
+        # The control: a plain id comes back to its own action.
+        pytest.param("/ui/dead-letters/AB/replay", "/ui/dead-letters/AB/replay", id="plain"),
+        # An encoded "?" stays in its id. Also green before the fix on Starlette 1.10, whose
+        # request.url re-encodes a decoded "?"; kept so a change of reader cannot cut the path there.
+        pytest.param(
+            "/ui/dead-letters/A%3FB/replay", "/ui/dead-letters/A%3FB/replay", id="encoded-question"
+        ),
+        # An encoded "/" goes to the landing. Decoded it names another registered action, the
+        # replay of connection A's destination B, which the operator never clicked.
+        pytest.param(
+            "/ui/dead-letters/A%2FB/replay", ui_auth.ACCOUNT_REAUTH_LANDING, id="encoded-slash"
+        ),
+    ],
+)
+async def test_a_step_up_default_continuation_is_the_path_the_browser_sent(
+    engine: Engine, path: str, next_: str
+) -> None:
+    """RED when: a step-up factory with no ``reauth_next`` builds its continuation from the decoded
+    path (vault BACKLOG #3771). The new-address continuation already reads the encoded path
+    (#3052 item 8); this is the same rule on the factories' default."""
+    service = await _service(engine, require_mfa=True)
+    await _add(service, "op", Role.OPERATOR)
+
+    async with _client(engine, service) as c:
+        assert (await _login(c)).status_code == 303
+        r = await c.post(path, headers=_SAME_ORIGIN)
+        assert r.status_code == 303, f"expected the reauth redirect, got {r.status_code}"
+        assert r.headers["location"] == "/ui/reauth?next=" + quote(next_, safe="/")
 
 
 async def test_a_pending_session_cannot_learn_which_step_up_permissions_it_holds(
