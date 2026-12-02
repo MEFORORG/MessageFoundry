@@ -43,8 +43,9 @@ TIMEOUT = 120
 
 
 def seams() -> dict[str, str]:
-    """The test-seam environment, built when a test runs rather than at import, so it carries what
-    the session fixtures set, such as tests/conftest.py's private pwsh startup cache."""
+    """The test-seam environment, built at each launch rather than at import, so it carries what
+    the running test's fixtures set, such as tests/conftest.py's per-test pwsh startup cache. Do not
+    build it in a module- or session-scoped fixture: that runs before the per-test cache is set."""
     return {**os.environ, "MEFOR_WAIT_PR_TEST_SEAMS": "1"}
 
 

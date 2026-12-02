@@ -18,30 +18,39 @@ import pytest
 
 from tests._spawn_lock import run_single
 
-#: The value before any session fixture ran: this module is imported at collection, and session
-#: fixtures are set up at the first test.
+#: The value before any test's fixtures ran: this module is imported at collection.
 _AT_COLLECTION = os.environ.get("XDG_CACHE_HOME")
 
 _PROFILE = "StartupProfileData-NonInteractive"
 
+#: The folders the parametrized test below saw, one per run of it, in whichever order they ran.
+_SEEN: list[Path] = []
+
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the fixture changes nothing on Windows")
-def test_the_fixture_points_the_cache_at_this_process_temporary_folder(
-    tmp_path_factory: pytest.TempPathFactory,
+@pytest.mark.parametrize("run", ["one", "two"])
+def test_each_test_gets_its_own_cache_folder(
+    run: str, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     cache = Path(os.environ["XDG_CACHE_HOME"]).resolve()
-    base = tmp_path_factory.getbasetemp().resolve()
+    base = (tmp_path_factory.getbasetemp() / "xdg-cache").resolve()
     assert cache.is_dir(), cache
-    assert cache.is_relative_to(base), f"XDG_CACHE_HOME is {cache}, outside this run's {base}"
+    assert cache.parent == base, f"XDG_CACHE_HOME is {cache}, not a folder in {base}"
+    assert not any(cache.iterdir()), f"the per-test cache {cache} was not fresh"
+    _SEEN.append(cache)
+    # Whichever run comes second compares. A run that finds no other in this process (xdist
+    # `--dist load` or `-k` can split them) skips rather than passing with nothing compared.
+    if len(_SEEN) < 2:
+        pytest.skip(f"run {run}: no other run in this process yet, so nothing to compare")
+    assert len(set(_SEEN)) == len(_SEEN), f"two tests shared a cache folder: {_SEEN}"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="pwsh on Windows does not read XDG_CACHE_HOME")
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh (PowerShell 7) not on PATH")
 def test_pwsh_writes_its_startup_profile_under_xdg_cache_home() -> None:
     """The fixture's premise: pwsh keeps its startup profile under ``$XDG_CACHE_HOME/powershell``.
-    The profile is written at process exit, so it is looked for after pwsh has ended. Another pwsh
-    on this worker may have written it first; that still shows pwsh reads the variable, since
-    nothing else writes there."""
+    The folder is fresh for this test, so it is checked empty first, and whatever is there after
+    the launch ends (the profile is written at exit) was written by this launch."""
     # Recalled from the .NET runtime, not measured here: it records no multicore-JIT profile with
     # fewer than two usable processors, so an empty folder there would not show the premise false.
     # This reads CPU affinity only; a cgroup CPU quota or DOTNET_PROCESSOR_COUNT can still leave
@@ -49,6 +58,8 @@ def test_pwsh_writes_its_startup_profile_under_xdg_cache_home() -> None:
     if (os.process_cpu_count() or 1) < 2:
         pytest.skip("fewer than two usable processors: .NET records no startup profile")
     folder = Path(os.environ["XDG_CACHE_HOME"]) / "powershell"
+    before = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+    assert before == [], f"the per-test cache was not fresh: {folder} already holds {before}"
     proc = run_single(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", "1"],
         capture_output=True,
