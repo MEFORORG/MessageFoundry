@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.redaction import safe_exc
+from messagefoundry.secretscrub import scrub_credentials
 
 if TYPE_CHECKING:  # annotations only -- see the runtime note on install_loop_exception_handler
     import asyncio
@@ -196,14 +197,18 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
     """``sys.unraisablehook``: report an exception Python could not raise, PHI-redacted (BACKLOG
     #4035).
 
-    Python sends here an exception it has nowhere to raise: one from a ``__del__``, from a
-    generator's ``finally`` run when the generator is collected, from a weakref callback, or from an
-    audit hook. The stdlib default writes the exception's text and traceback to stderr, and either
-    can quote a value the code was holding. A refused ``accepts=`` verdict's ``finally`` is one such
-    case (``config.wiring.accepts_verdict``). This writes ONE line to the same stderr instead: the
-    type and the redacted text from :func:`safe_exc`, and the place by :func:`_where`, never by
-    ``err_msg`` or an object's ``repr``, which is author code and can render a field value. CR, LF
-    and the other control characters are escaped, so the line stays one line.
+    Python sends here an exception it has nowhere to raise: at least one from a ``__del__``, from a
+    generator's ``finally`` run when the generator is collected, from a weakref callback, from an
+    audit hook, or from an ``atexit`` callback. The stdlib default writes the exception's text and
+    traceback to stderr, and either can quote a value the code was holding. A refused ``accepts=``
+    verdict's ``finally`` is one such case (``config.wiring.accepts_verdict``). This writes ONE line
+    to the same stderr instead: the type and the redacted text from :func:`safe_exc`, and the place
+    by :func:`_where`, never by ``err_msg`` or an object's ``repr``, which is author code and can
+    render a field value. The line then takes the credential pass the log handlers apply,
+    :func:`~messagefoundry.secretscrub.scrub_credentials`, because it never reaches a handler. CR,
+    LF and the other control characters are escaped, so the line stays one line, and it is written
+    as ASCII with backslash escapes, so a stream with a strict narrow encoding, such as cp1252,
+    cannot refuse it.
 
     IT WRITES TO STDERR, NOT THROUGH ``logging``, AND AT ONCE. Python calls it wherever a
     collection or a decref lands, which can be inside code holding a lock that is not reentrant,
@@ -211,9 +216,11 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
     thread forever. A buffered stream raises on a reentrant write rather than waiting, which is the
     path the stdlib default takes too. Writing at once, rather than from a reporter thread, keeps a
     report made during interpreter shutdown, and keeps the order the default had relative to other
-    stderr output: the config-preflight child's last line is still its own summary. The cost is
-    that a configured log handler, the forwarder included, does not see the line. Where stderr is
-    None, as under ``pythonw``, nothing is written, as with the default.
+    stderr output. That order puts a report made after the config-preflight child's summary, from an
+    ``atexit`` callback for one, below the summary, so the supervisor finds the summary by its
+    prefix, not by its position. The cost is that a configured log handler, the forwarder included,
+    does not see the line. Where stderr is None, as under ``pythonw``, nothing is written, as with
+    the default.
 
     It never raises: a raise from here would reach the stdlib default, which prints it raw. Any
     failure to render, a ``BaseException`` from author code included, leaves a fixed line naming
@@ -224,7 +231,7 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
         exc = unraisable.exc_value
         text = safe_exc(exc) if exc is not None else unraisable.exc_type.__name__
         line = scrub_log_argument(
-            f"last-resort: unraisable exception in {_where(unraisable)}: {text}"
+            scrub_credentials(f"last-resort: unraisable exception in {_where(unraisable)}: {text}")
         )
     except BaseException:  # noqa: BLE001 - never-raise: see the docstring
         line = "last-resort: unraisable exception (its text and place could not be rendered)"
@@ -232,7 +239,7 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
     if stream is None:
         return
     try:
-        stream.write(line + "\n")
+        stream.write(line.encode("ascii", "backslashreplace").decode("ascii") + "\n")
         stream.flush()
     except Exception:  # noqa: BLE001, S110 - never-raise: a closed or reentered stream drops the line
         pass

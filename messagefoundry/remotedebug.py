@@ -365,14 +365,16 @@ def put_beneath_quiet_wrapper(hook: Callable[[sys.UnraisableHookArgs], object]) 
     other report reaches ``hook``. Nothing changes, and the answer is False, where no quiet wrapper
     is the hook in place, or where the hook beneath the wrappers is not the stdlib default: someone
     else's hook is left alone. Two wrappers stand where a cut-off probe made a later install wrap
-    again; the innermost one is the one changed. Taken under the install's lock, so it does not
+    again; the innermost one is the one changed. A None beneath them counts as the default, since
+    Python then uses the same raw writer. Taken under the install's lock, so it does not
     interleave with an install's own changes to the hook."""
     with _install_lock:
         outer: QuietUnraisableHook | None = None
         current: object = sys.unraisablehook
         while isinstance(current, QuietUnraisableHook):
             outer, current = current, current.__wrapped__
-        if outer is None or current is not sys.__unraisablehook__:
+        # None beneath the wrapper makes Python use the same raw writer as the default.
+        if outer is None or (current is not None and current is not sys.__unraisablehook__):
             return False
         outer.__wrapped__ = hook
         return True
@@ -468,8 +470,10 @@ def install_remote_debug_guard() -> None:
     the refusal, so the quiet wrapper passes it on rather than hide the one record that exists.
     Where the stdlib default stands beneath the wrapper, that report is raw, on standard error,
     with the script's full path. Every command line puts the redacting hook of
-    :mod:`messagefoundry.last_resort` there instead (BACKLOG #4035), and its one stderr line names
-    the other hook's exception type and the frames, and not the path.
+    :mod:`messagefoundry.last_resort` there instead (BACKLOG #4035). Its one stderr line names the
+    other hook's exception type, that exception's text as
+    :func:`~messagefoundry.redaction.safe_exc` leaves it, and the frames, with no traceback. That
+    text can still hold the script's path, where the other hook's exception message quotes it.
     """
     global _adding_on, _quiet
     if not sys.is_remote_debug_enabled():

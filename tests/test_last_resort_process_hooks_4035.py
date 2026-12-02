@@ -174,6 +174,44 @@ def test_the_hook_never_raises_when_the_exception_cannot_be_rendered(
     assert "DOE" not in err
 
 
+def test_the_hook_scrubs_credentials_from_the_line(capsys: pytest.CaptureFixture[str]) -> None:
+    """``safe_exc`` keeps an exception's message, and the line never reaches a log handler's
+    credential pass, so the hook applies that pass itself."""
+    _unraisablehook(
+        _unraisable(
+            ConnectionError("connect failed: postgresql://svc:S3cretPw9@db:5432/x password=hunter2")
+        )
+    )
+    err = capsys.readouterr().err
+    assert "ConnectionError" in err
+    assert "S3cretPw9" not in err and "hunter2" not in err, err
+
+
+class _Cp1252Strict:
+    """A stderr whose encoding refuses what cp1252 cannot hold, as a strict console stream does."""
+
+    def __init__(self) -> None:
+        self.written: list[str] = []
+
+    def write(self, text: str) -> int:
+        text.encode("cp1252", "strict")
+        self.written.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+def test_a_strict_narrow_stderr_still_gets_the_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = _Cp1252Strict()
+    monkeypatch.setattr(sys, "stderr", stream)
+    _unraisablehook(_unraisable(ValueError("中文 \U0001f600 failed")))
+    assert len(stream.written) == 1
+    line = stream.written[0]
+    assert line.startswith("last-resort: unraisable exception") and line.endswith("\n")
+    assert line.isascii()
+
+
 def test_the_hook_writes_nothing_where_stderr_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "stderr", None)  # pythonw
     _unraisablehook(_unraisable(ValueError(PHI)))
@@ -248,6 +286,15 @@ def test_install_goes_beneath_the_remote_debug_guards_quiet_wrapper(
     assert "ValueError" in err and "DOE" not in err
 
 
+def test_install_goes_beneath_a_quiet_wrapper_over_none(stock_hooks: None) -> None:
+    """None beneath the wrapper makes Python use the raw default writer, so it is replaced like
+    the default."""
+    wrapper = remotedebug.QuietUnraisableHook(None)  # type: ignore[arg-type]
+    sys.unraisablehook = wrapper
+    install_unraisablehook()
+    assert sys.unraisablehook is wrapper and wrapper.__wrapped__ is _unraisablehook
+
+
 def test_install_leaves_a_quiet_wrapper_over_someone_elses_hook(stock_hooks: None) -> None:
     def theirs(unraisable: sys.UnraisableHookArgs) -> None:
         pass
@@ -319,6 +366,50 @@ def test_the_config_preflight_child_reports_an_unraisable_exception_redacted(
     assert "last-resort" in err and "ValueError" in err, err
     assert "_Dies.__del__" in err, err  # the place, read from the traceback
     assert "DOE" not in err and "JANE" not in err, err
+
+
+async def test_the_supervisor_reads_the_summary_past_a_late_unraisable_line(
+    tmp_path: Path,
+) -> None:
+    """An ``atexit`` callback runs after the child prints its summary, and the unraisable hook
+    writes its line then, below the summary. The supervisor must still report the summary."""
+    from messagefoundry.pipeline import _config_preflight
+    from messagefoundry.pipeline.supervisor import preflight_shard_config
+
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "graph.py").write_text(
+        textwrap.dedent(
+            """
+            import atexit
+
+            class _Dies:
+                def __del__(self):
+                    raise ValueError("late on purpose")
+
+            atexit.register(lambda: _Dies())
+            import no_such_helper_4035
+            """
+        ),
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [*python_child_argv("messagefoundry.pipeline._config_preflight"), str(config)],
+        capture_output=True,
+        env=engine_environment(),
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == _config_preflight.EXIT_IMPORT
+    lines = [ln for ln in done.stderr.decode("utf-8", "replace").splitlines() if ln.strip()]
+    # The case reproduces: the hook's line is the child's last, below the summary.
+    assert lines[-1].startswith("last-resort: unraisable exception"), lines
+    assert any(ln.startswith(_config_preflight.SUMMARY_PREFIX) for ln in lines[:-1]), lines
+
+    refusal = await preflight_shard_config(str(config))
+    assert refusal is not None
+    assert "no_such_helper_4035" in refusal, refusal
+    assert "last-resort" not in refusal and _config_preflight.SUMMARY_PREFIX not in refusal
 
 
 def test_the_sandbox_worker_child_installs_the_hooks_and_reports_redacted() -> None:
