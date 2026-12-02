@@ -214,7 +214,7 @@ At least these gaps remain:
   the exporter meant: so is text holding a `<...>` run or an entity, a legacy one with no
   semicolon included. There a `MsgSend` is refused like a send of an unknown handle, a field write
   the flat reading would map is left unmapped, and the handle scan counts the send as a delivery of
-  no known handle and a `MsgTreeCopy` as holding nothing.
+  no known handle and a `MsgTreeCopy` or a `MsgCreate` as holding nothing.
 - A field write that takes the flat reading checks no handle: the flat reading keeps only a path's
   leaf, so `ItemClear %OUT/PID-19`, read flat, writes `msg`, even in a list that delivers two
   handles. `ItemClear %OUT/MSH-2` and `ItemClear %OUT/OBX-5`, read flat, also map onto `msg`.
@@ -581,8 +581,18 @@ At least these limits remain:
   90 characters is cut. Under a `@Disabled` ancestor the preview shows only the verb.
 - A statement with no role markup names no handle the scan can read. So a write that takes the
   flat reading still maps onto `msg` and such a send still sends it, in such a list as in any
-  other. The same holds for such a `MsgTreeCopy` on a `<Line>`. Which statements take the flat
-  reading is stated once, in the first gap under §2(b″) (BACKLOG #5556).
+  other. A `MsgTreeCopy` or a `MsgCreate` with no role markup is the exception: the scan cannot
+  name the tree it replaces, so the list holds nothing, and its role-parsed sends raise. Its
+  markup-free sends do not, so a list that replaces its input and sends it markup-free still
+  renders a send of `msg` (BACKLOG #313). Which statements take the flat reading is stated once,
+  in the first gap under §2(b″) (BACKLOG #5556).
+- The handle scan counts a `MsgCreate` into a handle as a foreign overwrite of it, and an
+  overwrite of a spelling that differs only in case as one of the handle. It holds nothing where
+  it cannot name the tree a role-parsed copy or `MsgCreate` replaces: a copy without exactly two
+  operands, a copy into a path in no handle, or a `MsgCreate` naming no whole tree first. A copy
+  into a node inside a handle, and a `MsgTreeMerge`, write into a tree without replacing it, so
+  the scan does not count them; the render leaves each a TODO (BACKLOG #313). The scan's
+  docstring, `_message_handles` in `corepoint_import.py`, is the full statement.
 - The refusal at a send on a `<Line>`, and the reason on a declined write, still name the two
   older causes: no single input handle, or an overwritten input. The marker carries the true one.
   A send in a Block's or a Call's `@Data` names its own cause in its refusal.
