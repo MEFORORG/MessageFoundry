@@ -4346,7 +4346,10 @@ scrypt passes at its Appendix C floor.
 - PBKDF2 under its floor. **The common tools write 2048 iterations by default**: `openssl req`
   without `-nodes`, `openssl genpkey -aes256`, and `cryptography`'s `BestAvailableEncryption`. A key
   made any of those ways is refused until you re-wrap it;
-- an encrypted key where the loader has no passphrase to give, before any library can prompt.
+- an encrypted key where the loader has no passphrase to give, before any library can prompt. At
+  the TLS loaders an empty passphrase setting (`""`) counts as none, so an encrypted key with an
+  empty `tls_key_password` or `MEFOR_API_TLS_KEY_PASSWORD` is refused here too, including one
+  wrapped under an empty passphrase.
 
 **Re-wrap a PEM or PKCS#8 key** at the floor, then point the setting at the new file:
 
