@@ -3269,12 +3269,11 @@ def test_serve_notify_quiet_in_synthetic_dev(
 # the send, and since #5088 the notifier refuses to build, so the serve gate names the allowlist.
 _OFF_ALLOWLIST = 'smtp_allowed_hosts = ["relay.example.org"]\n'  # omits smtp.example.org
 
-# BACKLOG #6600: the refusal says what was refused, why, and the primary remedy (add the relay to
-# the allowlist), and points to ONE doc row for the full steps. These are the long remedy's steps
-# the CLI text used to carry; none may come back.
+# BACKLOG #6600: the refusal says what was refused, why, and the primary remedy (check
+# email_smtp_host, then add the relay to the allowlist), and points to ONE doc row for the full
+# steps. These are the steps to send no mail to the relay, which the CLI text used to carry; none
+# may come back.
 _RELAY_REMEDY_STEPS = (
-    "List the relay",
-    "point [alerts].email_smtp_host at",
     "turn [auth].notify_security_events off",
     "replace email with",
     "mute = true",
@@ -3293,12 +3292,19 @@ def _assert_relay_refusal_shape(err: str) -> None:
     assert "[alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts" in err
     assert "would refuse to build" in err
     assert "at every [security].enforcement level" in err
-    assert "Remedy: add the relay host to [alerts].smtp_allowed_hosts." in err
+    assert (
+        "Remedy: check that [alerts].email_smtp_host (or MEFOR_ALERTS_EMAIL_SMTP_HOST; an env var "
+        "overrides the TOML) names the relay you meant; if it does, add that host to "
+        "[alerts].smtp_allowed_hosts (or MEFOR_ALERTS_SMTP_ALLOWED_HOSTS)." in err
+    )
     assert "The later start checks still apply." in err
     assert (
-        "follow the steps in the smtp_allowed_hosts row of the [alerts] table in "
-        "docs/CONFIGURATION.md" in err
+        "To send no alert mail to it instead, see the smtp_allowed_hosts row of the [alerts] "
+        "table in docs/CONFIGURATION.md" in err
     )
+    # The remedy rides the error: line, so a reader that keeps only that line keeps it.
+    error_lines = [line for line in err.splitlines() if line.startswith("error:")]
+    assert any("Remedy:" in line for line in error_lines), error_lines
     assert "smtp.example.org" not in err  # names the setting, never its value
     present = [step for step in _RELAY_REMEDY_STEPS if step in err]
     assert not present, present
@@ -3437,7 +3443,8 @@ def test_serve_alert_email_relay_refusal_comes_first_and_points_to_the_remedy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # No waiver, notify off: the relay refusal runs before the channel check, so that check never
-    # prints. The remedy, and the later checks it must mention, live in the doc row it points to.
+    # prints. The refusal names the primary remedy and that later checks still apply; the doc row
+    # it points to holds the full steps, including those to send no mail to the relay.
     rc, _ = _run_secure_serve(
         tmp_path,
         monkeypatch,

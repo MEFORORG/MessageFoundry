@@ -23,8 +23,8 @@ All notable changes to MessageFoundry are documented here. The format follows
   (`security_notifications_required = false`), the start went on and failed with a traceback when
   the alert notifier refused to build. The exception was an SMTP CA refusal: it dropped the email
   transport before that build, and the start was refused naming the CA. It now exits 2 before the
-  API listens, naming the settings and pointing to the `smtp_allowed_hosts` row of the `[alerts]`
-  table in `docs/CONFIGURATION.md`, which states the remedy. (`BACKLOG #6600`)
+  API listens, naming the settings and the primary remedy, and pointing to the `smtp_allowed_hosts` row of
+  the `[alerts]` table in `docs/CONFIGURATION.md` for the full steps. (`BACKLOG #6600`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

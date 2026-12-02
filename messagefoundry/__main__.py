@@ -5038,17 +5038,19 @@ def _serve(args: argparse.Namespace) -> int:
             else "the [alerts] email transport cannot send; refusing to start"
         )
         # What was refused, why, and the primary remedy. The CLI names only that remedy; the
-        # full steps, including those to stop sending alert mail to the relay instead, live in
-        # the smtp_allowed_hosts row of the [alerts] table in docs/CONFIGURATION.md.
+        # full steps, including those to send no alert mail to the relay instead, live in the
+        # smtp_allowed_hosts row of the [alerts] table in docs/CONFIGURATION.md. One stderr line,
+        # so a line-oriented reader that keeps the error: line keeps the remedy too.
         print(
             f"error: {lead}. [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, so "
             f"{' and '.join(users)} would refuse to build and every message to that relay would "
             "be refused, at every [security].enforcement level and whatever "
-            "[alerts].security_notifications_required says.\n"
-            "Remedy: add the relay host to [alerts].smtp_allowed_hosts. The later start checks "
-            "still apply. To stop sending alert mail to it instead, follow the steps in the "
-            "smtp_allowed_hosts row of the [alerts] table in docs/CONFIGURATION.md (in the source "
-            "repository): turning off a channel can trigger other start checks.",
+            "[alerts].security_notifications_required says. "
+            "Remedy: check that [alerts].email_smtp_host (or MEFOR_ALERTS_EMAIL_SMTP_HOST; an "
+            "env var overrides the TOML) names the relay you meant; if it does, add that host to "
+            "[alerts].smtp_allowed_hosts (or MEFOR_ALERTS_SMTP_ALLOWED_HOSTS). The later start "
+            "checks still apply. To send no alert mail to it instead, see the smtp_allowed_hosts "
+            "row of the [alerts] table in docs/CONFIGURATION.md in the source repository.",
             file=sys.stderr,
         )
         return 2
