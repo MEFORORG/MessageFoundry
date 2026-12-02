@@ -515,6 +515,10 @@ NOT_GUARDED = {
     "hooks/claim_check.py": "reader, commit-msg hook",
     "hooks/ledger_check.py": "reader, pre-commit hook",
     "hooks/precompact-reprime.ps1": "reader, project hook",
+    # Reads only this clone's pr-state.json cache, whose absence in a VM reads as main not red. It
+    # records only through decision.ps1, which carries the refusal and which it skips under
+    # CLAUDE_CODE_REMOTE.
+    "hooks/afk-tripwire.ps1": "reader, project hook; records only through guarded decision.ps1",
     "hooks/worktree_gate.ps1": "reader; writes only its own log, outside mefor-coord",
     "worktree/prune-merged.ps1": "reader; decides about this clone's worktrees only",
     # Reads only this machine's own OFF switch (ADR 0212), whose absence is the right answer in a VM
