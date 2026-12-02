@@ -3500,9 +3500,10 @@ def _naming_the_ca_setting(anchor: TrustAnchor) -> Iterator[None]:
         #
         # A [tls].crl_file refusal on the same hop still names its file, and the two shapes are
         # kept by Manager decision (BACKLOG #3096 item 11). This CA setting is per connection. The
-        # CRL file is the instance's one [tls] setting: settings load refuses a missing one, path
-        # and all, and harden_crl_check's refusals at hop build name it too. So the CRL path can
-        # still reach a connection test's text. One rule for both is not decided here.
+        # CRL file is the instance's one [tls] setting. Settings load and harden_crl_check refuse a
+        # missing one by its setting, without its path (BACKLOG #5111), but harden_crl_check's other
+        # refusals at hop build, on a file that is there, quote the path through crl_label. So the
+        # CRL path can still reach a connection test's text. One rule for both is not decided here.
         setting = anchor.cafile_setting or "the CA file setting"
         if isinstance(exc, ssl.SSLError):
             # OpenSSL's text names no path. reason is None for some errors, such as a bad PEM body,

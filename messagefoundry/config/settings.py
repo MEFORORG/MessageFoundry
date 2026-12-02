@@ -372,10 +372,10 @@ def refuse_a_non_canonical_issuer(issuer: str, setting: str) -> None:
 def _refuse_a_missing_crl_file(value: str | None, setting: str) -> str | None:
     """Refuse a CRL path that names no file, at load, naming ``setting`` (BACKLOG #1997).
 
-    ``harden_crl_check`` would catch it when the hop's context is built, but its refusals hard-code
-    the prefix ``[tls] crl file`` for every call site, so a bad path on any other CRL knob would be
-    reported against the wrong config section. The refusal does not quote the value: one that is
-    not a file has not been shown to be a path, and could be a pasted secret (BACKLOG #5111).
+    ``harden_crl_check`` would catch it only when the hop's context is built; this refuses it at
+    load, led by the setting the operator wrote, so a bad path on any CRL knob is reported against
+    its own config section. The refusal does not quote the value: one that is not a file has not
+    been shown to be a path, and could be a pasted secret (BACKLOG #5111).
 
     A blank value is refused too, as ``refuse_a_blank_anchor_pin`` refuses a blank pin. ``None`` is
     the only spelling of "no CRL": some consumers test ``is not None`` and would hand ``""`` to
@@ -7878,8 +7878,9 @@ def _looks_like_url(value: str) -> bool:
     """Whether ``value``, stripped and lower-cased, starts with ``<scheme>://``, where the scheme is
     an ASCII letter and then at least one more ASCII letter, digit, ``+``, ``.`` or ``-``. These
     settings take a LOCAL or UNC path. A fixed list of seven cloud schemes let ``sftp://`` or
-    ``s3a://`` load as a bogus local path (vault BACKLOG #2600). A value with any other shape once
-    stripped and lower-cased is not detected, and can load as a path.
+    ``s3a://`` load as a bogus local path (vault BACKLOG #2600). This detects that one shape only;
+    the settings refuse through :func:`_is_local_or_unc_path`, which calls it and also refuses the
+    URL shapes it misses (BACKLOG #5110).
 
     It hands back no text, because a refusal quotes no part of the value: see
     :func:`settings_error_detail`."""
@@ -8206,8 +8207,8 @@ class DrSettings(_Section):
         # for THIS platform, the one that will resolve it: a rooted path with no drive is relative
         # on Windows.
         if value and not os.path.isabs(value):
-            # The value is not quoted: a URL that _looks_like_url missed could carry a
-            # credential (vault BACKLOG #2600).
+            # The value is not quoted: it could still carry a credential, since a value that
+            # passes _is_local_or_unc_path is only path-shaped (vault BACKLOG #2600, #5110).
             raise ValueError("[dr].seed_dir must be an absolute path, or omitted")
         return value
 
@@ -12376,7 +12377,7 @@ def settings_error_detail(exc: Exception) -> str:
     to at least stderr, a service log and ``security show``'s JSON. At least the ``[backup]`` and
     ``[dr]`` URL refusals quote no part of the URL for that reason, the text in front of ``://``
     included, because that text is the value's own and not a known word (vault BACKLOG #2850,
-    :func:`_looks_like_url`).
+    :func:`_is_local_or_unc_path`).
 
     NOT COVERED: A MESSAGE NO VALIDATOR WROTE. At least the ``AuthSettings`` OIDC endpoint loop lets
     the ``ValueError`` from ``urlsplit`` pass, and that message quotes the URL's netloc, its

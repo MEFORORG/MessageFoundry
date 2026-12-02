@@ -989,8 +989,9 @@ def test_a_cloud_url_refusal_in_the_partial_reason_quotes_no_part_of_the_url(
     table: str, key: str, scheme: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A URL can carry a credential, and the reason prints each validator's message. The cloud-URL
-    refusals refuse the ``<scheme>://`` shape ``_looks_like_url`` reads (vault BACKLOG #2600) and
-    quote no part of the URL, the scheme included (vault BACKLOG #2850)."""
+    refusals refuse a value ``_is_local_or_unc_path`` does not read as a local or UNC path, the
+    ``<scheme>://`` shape included (vault BACKLOG #2600, #5110), and quote no part of the URL, the
+    scheme included (vault BACKLOG #2850)."""
     planted = "canary-canary-canary"
     toml = tmp_path / "mf.toml"
     toml.write_text(
