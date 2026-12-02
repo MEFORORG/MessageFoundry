@@ -108,7 +108,9 @@ def test_the_bundle_prints_no_word_its_reading_without_the_escapes_hid(at: int) 
     """Failed on round four of this change: a run-on value met a later label holding an escaped
     quote, the bundle's own first layer and member mask read the label the escape reading wrote,
     and ``Ck2`` printed, which ``origin/main``'s bundle hid. ``redact_log_line`` now keeps the
-    escape reading only where it prints no word the reading without it hid."""
+    reading without the escapes where the escape reading prints a value word it hid, label words
+    and label prefixes left out of that count; a label prefix it hid is masked in the escape
+    reading instead. A value word spelled as a label word is not compared, a known miss."""
     line = _bundle_run_ons()[at]
     assert "Ck2" not in redact_log_line(line), (line, redact_log_line(line))
 
@@ -131,7 +133,22 @@ def test_a_prefixed_label_word_does_not_send_the_bundle_to_the_reading_without_e
     assert "Ck2" not in redact_log_line(line), redact_log_line(line)
 
 
-# --- The differential: no surface prints a value the reading before this change hid ------------
+@pytest.mark.parametrize("glue", ["_", "."])
+@pytest.mark.parametrize(("label", "sep"), [("token", " = "), ("secret", ":"), ("password", "=")])
+def test_an_atom_the_escape_reading_made_a_label_prefix_stays_hidden(
+    glue: str, label: str, sep: str
+) -> None:
+    """Failed on 4b6657994f0 (Lander hold on PR 3543, item 1): the escape reading wrote ``Ck2``
+    as the prefix of a label, _value_words left a prefix word out, so the bundle kept that reading
+    and printed ``Ck2``, which the reading without the escapes masked. The reading without them
+    prints ``vq6`` here, so neither reading alone hides both."""
+    line = ";pwd=A,B pwd={}Ck2" + glue + label + '\\"' + sep + '\\"vq6\\"'
+    out = redact_log_line(line)
+    assert "Ck2" not in out, (line, out)
+    assert "vq6" not in out, (line, out)
+
+
+# --- The differential: on a generated corpus, no surface prints a value the reading before hid --
 
 _ESCAPED_LABELS = (
     *('\\"password\\"', '\\"token\\"', '\\"private_key\\"', '\\"session\\"', '"secret"'),

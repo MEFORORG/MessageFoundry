@@ -67,6 +67,7 @@ from messagefoundry.secretscrub import (
     _KV_TAILS,
     _MEFOR_GLUED_BRANCH,
     _MEFOR_TAILS,
+    _MEMBER_ALNUM_MASK,
     _SHIPPED_TAILS,
     _TOKEN_WORDS,
     _bare_token_repl,
@@ -728,7 +729,9 @@ def redact_log_line(line: str) -> str:
     comparison below says why). A final long-base64 sweep catches any residual key/token run, and
     after it secretscrub's bare self-identifying token pattern (BACKLOG #6131). A line holding a
     backslash escape is read twice, with and without BACKLOG #6297's escape readings, and the
-    reading without them is kept where the other prints a value word it hid.
+    reading without them is kept where the other prints a value word it hid, label words and label
+    prefixes left out of that count; a label prefix it hid is masked in the escape reading instead.
+    A value word spelled as a label word is not compared, a known miss.
     The leading log timestamp is carved off first so the engine's date pass doesn't scrub it. This errs
     toward over-redaction (e.g. a capitalized two-word phrase in ordinary log text may be scrubbed) —
     the correct trade-off for a file that leaves the box."""
@@ -812,7 +815,8 @@ def redact_log_line(line: str) -> str:
         return _BARE_TOKEN.sub(_BARE_REPL, body)
 
     # BACKLOG #6297's escape readings, kept only where they print no value word the reading without
-    # them hid. This module's first layer and member mask read the label an escape reading wrote, so
+    # them hid, as _value_words counts one, and with each label prefix that reading hid masked.
+    # A value word spelled as a label word is not counted, a known miss. This module's first layer and member mask read the label an escape reading wrote, so
     # ``password = {v}w_-token\" = \"u\"`` printed ``w``, which the code before masked (code review,
     # round four of this change). secretscrub's ``without_escape_readings`` is that reading. The
     # two take the token-key union together or not at all, as the masked tails' pair does.
@@ -826,7 +830,38 @@ def redact_log_line(line: str) -> str:
 
     shipped, plain = token_key_decided_once(both)
     printed = _value_words(shipped) - _value_words(plain)
-    return prefix + (plain if printed else shipped)
+    if printed:
+        return prefix + plain
+    # A word the escape reading turned into a label's prefix, as ``Ck2`` in ``{}Ck2_token\\"``,
+    # which the reading without it masked inside a run-on value: _value_words leaves it out, so it
+    # is masked here rather than printed. Not by keeping the reading without the escapes, which
+    # prints the label's value on the same lines (Lander hold on PR 3543, item 1).
+    masked = _mask_prefix_words(shipped, plain)
+    if _prefix_words_printed(masked, plain):
+        return prefix + plain
+    return prefix + masked
+
+
+def _prefix_words_printed(shipped: str, plain: str) -> set[str]:
+    """The label-prefix words ``shipped`` prints more often than ``plain`` does, mask runs left
+    out."""
+    prefixes = _label_prefix_words(shipped)
+    extra = _words(shipped, REDACTION_PLACEHOLDER) - _words(plain, REDACTION_PLACEHOLDER)
+    return {word for word in extra if word.lower() in prefixes and set(word) - set("xX0")}
+
+
+def _mask_prefix_words(shipped: str, plain: str) -> str:
+    """``shipped`` with every run of a word :func:`_prefix_words_printed` names written as a mask,
+    letters as "x" and digits as "0"."""
+    words = _prefix_words_printed(shipped, plain)
+    if not words:
+        return shipped
+    return _WORD_RUN.sub(
+        lambda run: (
+            run.group().translate(_MEMBER_ALNUM_MASK) if run.group() in words else run.group()
+        ),
+        shipped,
+    )
 
 
 #: The pieces of every label word, which :func:`_value_words` leaves out.
