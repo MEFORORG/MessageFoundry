@@ -17,6 +17,7 @@ endpoints and keys are synthetic.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gc
 import inspect
 import ssl
@@ -88,9 +89,16 @@ async def _chat(app: object) -> int:
     return r.status_code
 
 
-async def _chat_and_join_workers(app: object) -> int:
-    """``_chat``, with the route's ``asyncio.to_thread`` calls run on a pool of their own that is
-    shut down and joined before this returns, for a test that then asks whether anything still
+#: The pool a default-pool call made from this request's context goes to, while
+#: ``_chat_and_join_workers`` runs it. ``None`` everywhere else.
+_REQUEST_POOL: contextvars.ContextVar[Executor | None] = contextvars.ContextVar(
+    "test_ai_request_pool", default=None
+)
+
+
+async def _chat_and_join_workers(app: object, monkeypatch: pytest.MonkeyPatch) -> int:
+    """``_chat``, with the request's ``asyncio.to_thread`` calls run on a pool of their own that
+    is shut down and joined before this returns, for a test that then asks whether anything still
     holds what the route built.
 
     A ``to_thread`` worker completes the call's future and only then drops its work item, which
@@ -101,30 +109,30 @@ async def _chat_and_join_workers(app: object) -> int:
     join a liveness check races that worker. Joining the pool's threads ends their frames, so only
     what the engine and the app hold can keep the context alive afterwards.
 
-    Only calls made for the loop's default pool while the request runs are sent to this pool. The
-    loop's own pool is never replaced: the loop is shared by the whole session. The routing is
-    taken off before the join, and the join runs on the loop's own pool, so the event loop never
-    blocks on it."""
+    Only a default-pool call made in this request's context goes to the pool: the context
+    variable is set around the request alone, and the tasks the request makes inherit it. A
+    call from any other task on the loop, which the whole session shares, still goes to the
+    loop's own pool, which is never replaced, so the join waits on nothing else. The join runs on
+    the loop's own pool, so the event loop never blocks on it."""
     loop = asyncio.get_running_loop()
-    pool = ThreadPoolExecutor(thread_name_prefix="test-ai-chat")
     real = loop.run_in_executor
-    # Put back exactly what was there: an earlier test's patch may have left its own attribute.
-    shadowed = "run_in_executor" in vars(loop)
 
-    def to_the_pool(
+    def to_the_request_pool(
         executor: Executor | None, func: Callable[..., object], *args: object
     ) -> asyncio.Future[object]:
-        return real(pool if executor is None else executor, func, *args)
+        pool = _REQUEST_POOL.get()
+        if executor is None and pool is not None:
+            executor = pool
+        return real(executor, func, *args)
 
-    loop.run_in_executor = to_the_pool  # type: ignore[method-assign,assignment]
+    monkeypatch.setattr(loop, "run_in_executor", to_the_request_pool)
+    pool = ThreadPoolExecutor(thread_name_prefix="test-ai-chat")
+    token = _REQUEST_POOL.set(pool)
     try:
         return await _chat(app)
     finally:
-        if shadowed:
-            loop.run_in_executor = real  # type: ignore[method-assign]
-        else:
-            del loop.run_in_executor
-        await real(None, pool.shutdown, True)
+        _REQUEST_POOL.reset(token)
+        await loop.run_in_executor(None, pool.shutdown, True)
 
 
 async def test_two_apps_each_hold_their_own_anchored_opener(
@@ -168,10 +176,10 @@ async def test_an_app_whose_anchor_stops_narrowing_lets_its_held_context_go(
     app = create_app(
         engine, ai_settings=ai, allow_no_auth=True, tls_settings=TlsSettings(crl_file=pki.crl_file)
     )
-    assert await _chat_and_join_workers(app) == 200
+    assert await _chat_and_join_workers(app, monkeypatch) == 200
     assert _still_held(seen[0])  # the control: held while the app's anchor narrows
     app.state.tls_settings = TlsSettings()
-    assert await _chat_and_join_workers(app) == 200
+    assert await _chat_and_join_workers(app, monkeypatch) == 200
     assert not _still_held(seen[0])
 
 
@@ -192,7 +200,7 @@ async def test_nothing_outside_the_app_holds_its_anchored_opener(
         allow_no_auth=True,
         tls_settings=TlsSettings(crl_file=pki.crl_file),
     )
-    assert await _chat_and_join_workers(app) == 200
+    assert await _chat_and_join_workers(app, monkeypatch) == 200
     assert _still_held(seen[0])  # the control: held while the app holds it
     app.state.ai_opener_slot = None
     assert not _still_held(seen[0])

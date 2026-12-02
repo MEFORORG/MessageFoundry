@@ -1277,25 +1277,33 @@ async def _run_until_a_timeout_once_the_child_waits(
     or stopped.
 
     The scope's initial 10 s deadline is a backstop only, never the expiry a passing run takes. If
-    the supervisor never waits on ``proc``, it still ends the run, with no child stopped, so the
-    test fails on that well inside its 30 s ``pytest-timeout``, which would end the whole worker
-    process instead."""
-    async with asyncio.timeout(10) as deadline:
+    it fires first, as when the supervisor does not wait on ``proc`` within it, this raises an
+    AssertionError saying so rather than the TimeoutError the tests expect, well inside their 30 s
+    ``pytest-timeout``, which would end the whole worker process instead."""
+    expired_on_the_child = False
+    try:
+        async with asyncio.timeout(10) as deadline:
 
-        async def expire_once_the_child_waits() -> None:
-            await proc.waiting.wait()
-            deadline.reschedule(asyncio.get_running_loop().time())
+            async def expire_once_the_child_waits() -> None:
+                nonlocal expired_on_the_child
+                await proc.waiting.wait()
+                if not deadline.expired():  # the backstop may have got there first
+                    expired_on_the_child = True
+                    deadline.reschedule(asyncio.get_running_loop().time())
 
-        expiry = asyncio.create_task(expire_once_the_child_waits())
-        try:
-            return await _run_supervisor(
-                sup, specs, install_signal_handlers=install_signal_handlers
-            )
-        finally:
-            if expiry.done():
-                expiry.result()  # an error from the expiry itself is the test's to report
-            else:
+            expiry = asyncio.create_task(expire_once_the_child_waits())
+            try:
+                return await _run_supervisor(
+                    sup, specs, install_signal_handlers=install_signal_handlers
+                )
+            finally:
                 expiry.cancel()
+    except TimeoutError as timeout:
+        if not expired_on_the_child:
+            raise AssertionError(
+                "the 10 s backstop expired before the supervisor waited on the child"
+            ) from timeout
+        raise
 
 
 @pytest.mark.timeout(30)
