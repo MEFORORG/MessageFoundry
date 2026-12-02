@@ -1215,8 +1215,12 @@ def _stderr_line(text: str) -> None:
     """Print ``text`` to stderr. A stderr that raises is ignored here: these lines are printed on
     the way to ``main`` returning 2, and a raise out of them would exit 1 instead, which the canary
     loop reads as a detection."""
-    # OSError for a broken stream, ValueError for a closed one; nowhere is left to report either.
-    with contextlib.suppress(OSError, ValueError):
+    # Any Exception, not only OSError (a broken stream) or ValueError (a closed one): every caller
+    # is on a path that must end in exit 2, some outside any ``try`` and one inside the reporting
+    # ``except Exception`` arm of ``main``, so nothing raised by this print may leave here, whatever
+    # its type. Nowhere is left to report it. BaseException (KeyboardInterrupt, SystemExit) still
+    # propagates.
+    with contextlib.suppress(Exception):
         print(text, file=sys.stderr)
 
 

@@ -64,7 +64,7 @@ from scripts.security.dast_ingress_target import (
     PLANES,
     ingress_target,
 )
-from tests.test_dast_policy_shape_5443 import _RaisingStream
+from tests.test_dast_policy_shape_5443 import _STDERR_ERRORS, _RaisingStream
 
 _REPO = Path(__file__).resolve().parents[1]
 _POLICY_PATH = _REPO / "scripts" / "security" / "dast-ingress-policy.json"
@@ -379,9 +379,10 @@ def test_an_ingress_receipt_holding_a_lone_surrogate_keeps_its_verdict(
     assert written["echo"] == "\ud800"
 
 
+@_STDERR_ERRORS
 @pytest.mark.parametrize("fired", [0, 3], ids=["blind", "detecting"])
 def test_a_raising_stderr_with_an_ingress_canary_exits_2(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fired: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fired: int, error: type[Exception]
 ) -> None:
     """BACKLOG #8278: a stderr that raises while the run reports must not turn the canary's exit
     into CPython's 1 beside a receipt, which the canary loop accepts as a detection. The run exits
@@ -400,7 +401,7 @@ def test_a_raising_stderr_with_an_ingress_canary_exits_2(
     monkeypatch.setattr(
         ingress_sweep, "receipt_lines", lambda receipt, verdict: [f"## DAST ingress: {verdict}"]
     )
-    monkeypatch.setattr(sys, "stderr", _RaisingStream())
+    monkeypatch.setattr(sys, "stderr", _RaisingStream(error))
     out = tmp_path / "receipt.json"
     argv = ["--policy", str(_POLICY_PATH), "--canary", "no-reply", "--receipt", str(out)]
     assert main(argv) == 2

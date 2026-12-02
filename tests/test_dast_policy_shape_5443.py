@@ -299,16 +299,25 @@ def test_a_reporting_crash_after_the_receipt_marks_it_could_not_measure(
 
 
 class _RaisingStream:
-    """A stderr whose every write raises OSError, in process. It has no buffer, so it shows only
-    what ``main`` returns, not how a real broken pipe ends the process."""
+    """A stderr whose every write raises ``error`` (OSError by default), in process. It has no
+    buffer, so it shows only what ``main`` returns, not how a real broken pipe ends the process."""
+
+    def __init__(self, error: type[Exception] = OSError) -> None:
+        self.error = error
 
     def write(self, text: str) -> int:
-        raise OSError("synthetic stderr failure")
+        raise self.error("synthetic stderr failure")
 
 
+#: What a raising stderr may raise: a broken stream's OSError, and any other Exception, which the
+#: reporting ``try`` in ``main`` catches too and so must not escape the stderr print.
+_STDERR_ERRORS = pytest.mark.parametrize("error", [OSError, RuntimeError], ids=lambda e: e.__name__)
+
+
+@_STDERR_ERRORS
 @pytest.mark.parametrize("detecting", [False, True], ids=["blind", "detecting"])
 def test_a_raising_stderr_with_a_canary_exits_2(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detecting: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detecting: bool, error: type[Exception]
 ) -> None:
     """BACKLOG #8278: a stderr that raises while the sweep reports must not turn the canary's exit
     into CPython's 1 beside a receipt, which the canary loop accepts as a detection. The run exits
@@ -329,7 +338,7 @@ def test_a_raising_stderr_with_a_canary_exits_2(
             }
         ]
     _stub_sweep(monkeypatch, receipt)
-    monkeypatch.setattr(sys, "stderr", _RaisingStream())
+    monkeypatch.setattr(sys, "stderr", _RaisingStream(error))
     out = tmp_path / "receipt.json"
     assert _main(tmp_path, policy, "--canary", "bfla", "--receipt", str(out)) == 2
     if detecting or out.exists():
