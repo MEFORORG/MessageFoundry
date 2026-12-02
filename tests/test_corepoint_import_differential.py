@@ -61,7 +61,7 @@ that handle, and holds nothing where it cannot name the tree
 a copy or a ``MsgCreate`` replaces. It counts a markup-free ``MsgTreeCopy <source> to <handle>[/]``
 as an overwrite of that handle from a source it does not read, and skips a copy the role layer
 splits past two operands at one ``to`` into a node inside a handle, as main did. In a list holding
-a markup-free send it counts only what main counted, and a send refused where nothing is held
+a markup-free send its subject is the one main's reading gives, and a send refused where nothing is held
 names no cause. ``test_the_scan_amendment_is_never_quieter`` holds it to the
 same never-quieter rule over the battery and the lists drawn with no grammar, on lists holding a
 copy or a ``MsgCreate`` only.
@@ -732,9 +732,17 @@ _REFUSAL_NOT_HELD = (
     ' (it "\n'
     '            f"has no single input handle, or another tree overwrites its input); {refuse}"\n'
 )
+_SCAN_DEF = "def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[str]]:\n"
 _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
-    # What only #313 counts is kept apart: beside a markup-free send, which ``held`` does not
-    # gate, it would only turn writes that send carries into TODOs, so there the scan is main's.
+    # What only #313 counts is kept apart. Beside a markup-free send, which ``held`` does not
+    # gate, the subject is the one main's reading gives (``narrow`` false), so no write that send
+    # carries goes unmapped; ``held``, which gates the role-parsed sends, keeps the #313 rules.
+    (
+        _SCAN_DEF,
+        "def _message_handles(\n"
+        "    action_list: Element, narrow: bool = True, split: bool = True\n"
+        ") -> tuple[frozenset[str], frozenset[str]]:\n",
+    ),
     (
         _SCAN_ROOT_COPIES,
         _SCAN_ROOT_COPIES + "    created: list[tuple[str, str]] = []\n"
@@ -745,9 +753,12 @@ _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
         _SCAN_ONE_INPUT,
         "    if len(inputs) != 1:\n"
         "        return frozenset(), frozenset()\n"
-        "    if unnamed and not flat_send:\n"
+        "    if narrow and split and flat_send:\n"
+        "        main_subject = _message_handles(action_list, False)[0]\n"
+        "        return main_subject, _message_handles(action_list, True, False)[1]\n"
+        "    if narrow and unnamed:\n"
         "        return frozenset(), frozenset()\n"
-        "    if not flat_send:\n"
+        "    if narrow:\n"
         "        root_copies.extend(created)\n"
         "    source = next(iter(inputs))\n",
     ),
@@ -823,11 +834,11 @@ _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
         "            else:\n"
         '                created.append(("", dst))\n',
     ),
-    # A handle overwritten under a spelling that differs only in case is overwritten, except
-    # beside a markup-free send, for the reason above.
+    # A handle overwritten under a spelling that differs only in case is overwritten, except in
+    # main's reading.
     (
         _SCAN_FOREIGN_INPUT,
-        "        key = (lambda h: h) if flat_send else str.casefold\n"
+        "        key = str.casefold if narrow else (lambda h: h)\n"
         "        foreign = {key(dst) for src, dst in root_copies if src not in same}\n"
         "        if key(source) in foreign:\n"
         "            return frozenset(), frozenset()\n"
@@ -3916,7 +3927,7 @@ def _no_flat_send_mutant() -> Any:
 
 def test_the_scan_bound_sees_a_write_lost_beside_a_live_send() -> None:
     """Clause (d) of :func:`_scan_313_breaches`. Beside a markup-free send, which ``held`` does not
-    gate, the #313 scan counts only what main counted, so both lists of the hold render as main
+    gate, writes map against main's reading, so both lists of the hold render as main
     in the baseline and in the head. A mutant that never sees that send is red on both, and on
     the battery (23 shapes when written; the lists drawn with no grammar reach it on none)."""
     mutant = _no_flat_send_mutant()

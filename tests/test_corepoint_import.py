@@ -1831,17 +1831,22 @@ def test_a_markup_free_msgcreate_beside_role_lines_holds_nothing() -> None:
     ],
 )
 def test_a_markup_free_send_keeps_the_write_it_carries(data: str) -> None:
-    """A markup-free send is not gated by ``held``, so beside one the scan counts only what main
-    counted: narrowing there would leave the role-parsed write a TODO while the send still goes,
-    without it. The write maps and the send is live, as on main."""
+    """A markup-free send is not gated by ``held``, so beside one the subject is the reading
+    without the #313 overwrites: narrowing it would leave the role-parsed write a TODO while that
+    send still goes, without it. The write maps and the send is live, as on main; where the
+    statement replaced the input, that is still the #313 gap the ADR names, not a correct render.
+    ``held`` keeps the #313 rules, so a role-parsed send in the same list is still refused."""
     send = '<Line Data="MsgSend %ADT to connection &quot;OB_IN&quot;"/>'
     body = f'<Line Data="{data}"/>' + _WRITE_INPUT + send
-    assert _scan(body) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+    assert _scan(body) == (frozenset({"%ADT"}), frozenset())
     handler = _handler_body(_handler_source(body))
     assert 'set_field(msg, "MSH-6", "X")' in handler
     assert 'sends.append(Send("OB_IN", msg.copy()))' in handler
-    # The control: with the send role-parsed, the same statement empties the set, and the send
-    # is refused.
+    both = _handler_body(_handler_source(body + _SEND_INPUT))
+    assert both.count("Send(") == 1
+    assert "raise NotImplementedError" in both
+    # The control: with the send role-parsed alone, the same statement empties the set, and the
+    # send is refused.
     refused = _handler_body(_handler_source(f'<Line Data="{data}"/>' + _WRITE_INPUT + _SEND_INPUT))
     assert "Send(" not in refused
     assert "raise NotImplementedError" in refused
@@ -1854,7 +1859,7 @@ def test_a_markup_free_send_keeps_the_write_it_carries(data: str) -> None:
         pytest.param("MsgCreate %OUT as &quot;ADT^A04&quot;", id="msgcreate"),
     ],
 )
-def test_a_send_refused_where_an_unread_copy_empties_the_set_names_no_cause(data: str) -> None:
+def test_a_send_refused_where_an_unnamed_tree_empties_the_set_names_no_cause(data: str) -> None:
     """Where the scan holds nothing because it cannot name the tree a statement replaces, the
     refusal does not say the list has no single input handle or an overwritten input: it names
     no cause, since the scan established none."""

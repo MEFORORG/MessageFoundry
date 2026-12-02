@@ -200,9 +200,10 @@ empties the set are stated once, in `_message_handles`; they include at least a 
 the scan counts as overwritten from outside the clone set drops out of the set, and an overwritten
 input empties it. A role-parsed copy the role layer splits into more than two operands is skipped
 where `_copies_into_a_node` passes it, and otherwise empties the set; that reader checks spans,
-not that the copy has one destination. In a list holding a markup-free send, which the scan does
-not gate (the first gap below), the scan counts only what main counted: there the newer overwrites
-would only turn the writes that send carries into TODOs while it still sends. Any replacement the
+not that the copy has one destination. In a list holding a markup-free send, which the set does
+not gate (the first gap below), role-parsed writes are mapped against the reading without the
+#313 overwrites, as main mapped them, so none that send carries is left a TODO while it sends;
+the set that gates role-parsed sends keeps them. Any replacement the
 scan does not count may leave a handle held, so a role-parsed send of it stays live and sends the
 unchanged input; the gaps below give examples. A
 role-parsed send of anything outside the set renders as a TODO marker and
@@ -615,7 +616,7 @@ At least these limits remain:
   §2(b″), anchored to `_message_handles` in `corepoint_import.py`. A replacement it does not
   count may leave the handle held (BACKLOG #313).
 - A send on a `<Line>` refused where the scan holds nothing names no cause. The reason on a
-  declined write there may still say the list works on several messages, whatever emptied it.
+  declined write may still say the list works on several messages, whatever left nothing to map.
   A send in a Block's or a Call's `@Data` names its own cause in its refusal.
 - A construct carrying a statement counts twice: once as the construct, as before, and once
   unmapped for the statement. A `<Call>` carrying one counts once, for the statement. A send in

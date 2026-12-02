@@ -917,7 +917,9 @@ def _role_verb(tokens: tuple[RoleToken, ...]) -> str:
     return ""
 
 
-def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[str]]:
+def _message_handles(
+    action_list: Element, *, narrow: bool = True
+) -> tuple[frozenset[str], frozenset[str]]:
     """``(subject, held)`` for an action-list: the handles its steps may be mapped against, and the
     handles known to hold ``msg``.
 
@@ -956,9 +958,10 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     not map. A ``MsgTreeMerge`` and the other verbs that write into a tree without replacing it are
     not counted either. Holding nothing gates only role-parsed statements: a markup-free send or
     write takes the flat reading and is not gated by ``held`` (ADR 0086 §2(b″)). So in a list
-    holding a markup-free send, the scan counts only what main counted: no ``MsgCreate``, no
-    markup-free copy, no ``unnamed`` tree and no case folding, which there would only turn writes
-    that send carries into TODOs while it still sends. That gap stays with #313 step 2.
+    holding a markup-free send, ``subject`` is the one ``narrow=False`` gives, the reading without
+    the ``MsgCreate``, markup-free copy, ``unnamed`` and case-folding rules above, while ``held``
+    keeps them: role-parsed sends are still refused by them, and no write the markup-free send
+    carries is left a TODO while it still sends. That gap stays with #313 step 2.
 
     ``subject`` is ``held`` when the scan reads no send (it skips a markup-free one), the handle the
     live sends it reads deliver when every one of them delivers that same handle and it is held, and
@@ -983,7 +986,7 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     inputs: set[str] = set()
     delivered: set[str] = set()
     root_copies: list[tuple[str, str]] = []  # (source handle, destination handle)
-    # The #313 overwrites, kept apart from main's so a list with a markup-free send can drop them.
+    # The #313 overwrites, kept apart so the ``narrow=False`` reading can leave them out.
     created: list[tuple[str, str]] = []
     unnamed = flat_send = False  # a replaced tree not named; a send the flat reading renders
     for elem in _live_elements(action_list):
@@ -1046,30 +1049,20 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
                 unnamed = True  # which tree it replaces is not known (#313)
     if len(inputs) != 1:
         return frozenset(), frozenset()
-    if not flat_send:
-        # The #313 overwrites narrow what is held. A markup-free send is not gated by ``held``, so
-        # beside one they would only turn writes that send carries into TODOs: they are left out.
-        if unnamed:
-            return frozenset(), frozenset()
-        root_copies += created
-    # Whether Corepoint folds case is unverified, so a handle overwritten under any spelling that
-    # differs only in case counts as overwritten, the input and every clone alike. Not beside a
-    # markup-free send, for the reason above.
-    fold: Callable[[str], str] = str if flat_send else str.casefold
     source = next(iter(inputs))
-    same = _clones_of(source, root_copies)
-    while True:
-        # A handle overwritten from outside the clone set may hold that other tree instead. Drop it,
-        # and every copy into or out of it, until nothing more drops.
-        foreign = {fold(dst) for src, dst in root_copies if src not in same}
-        if fold(source) in foreign:
-            return frozenset(), frozenset()
-        kept = [(s, d) for s, d in root_copies if fold(s) not in foreign and fold(d) not in foreign]
-        narrowed = _clones_of(source, kept)
-        if narrowed == same:
-            break
-        same = narrowed
-    held = frozenset(same)
+    if not narrow:
+        held = _held_from(source, root_copies, str)
+    elif unnamed:
+        held = frozenset()
+    else:
+        # Whether Corepoint folds case is unverified, so a handle overwritten under any spelling
+        # that differs only in case counts as overwritten, the input and every clone alike.
+        held = _held_from(source, root_copies + created, str.casefold)
+    if narrow and flat_send:
+        # A markup-free send is not gated by ``held``. So beside one, writes are mapped against
+        # the reading without the #313 overwrites, and only the role-parsed sends are gated by
+        # them: no write that send carries is left a TODO while it still sends.
+        return _message_handles(action_list, narrow=False)[0], held
     if not delivered:
         return held, held
     # Only the ONE delivered tree is msg. A write to another held handle (the input after it was
@@ -1077,6 +1070,25 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     return (
         frozenset(delivered) if len(delivered) == 1 and delivered <= held else frozenset()
     ), held
+
+
+def _held_from(
+    source: str, root_copies: list[tuple[str, str]], fold: Callable[[str], str]
+) -> frozenset[str]:
+    """``source`` and its clones, less every handle overwritten from outside the clone set, compared
+    under ``fold``; empty where ``source`` itself is so overwritten."""
+    same = _clones_of(source, root_copies)
+    while True:
+        # A handle overwritten from outside the clone set may hold that other tree instead. Drop it,
+        # and every copy into or out of it, until nothing more drops.
+        foreign = {fold(dst) for src, dst in root_copies if src not in same}
+        if fold(source) in foreign:
+            return frozenset()
+        kept = [(s, d) for s, d in root_copies if fold(s) not in foreign and fold(d) not in foreign]
+        narrowed = _clones_of(source, kept)
+        if narrowed == same:
+            return frozenset(same)
+        same = narrowed
 
 
 def _clones_of(source: str, root_copies: list[tuple[str, str]]) -> set[str]:
