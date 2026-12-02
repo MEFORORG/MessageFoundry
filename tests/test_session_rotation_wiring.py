@@ -19,6 +19,7 @@ The five sites: ``reauth``, ``verify_mfa``, ``confirm_mfa_enrollment``, ``finish
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 from _totp_clock import fresh_totp, pin_totp_clock
@@ -36,7 +37,7 @@ async def _store() -> MessageStore:
     return await MessageStore.open(":memory:")
 
 
-async def _service(**settings: object) -> tuple[AuthService, MessageStore]:
+async def _service(**settings: Any) -> tuple[AuthService, MessageStore]:
     store = await _store()
     settings.setdefault("login_rate_limit_enabled", False)
     settings.setdefault("mfa_verify_min_elapsed_seconds", 0)  # machine-speed factor (BACKLOG #2301)
@@ -304,8 +305,8 @@ async def test_the_passkey_legs_rotate_the_session() -> None:
         )
         assert registration.ok
         await _assert_rotated(service, token, registration.token)
+        assert registration.token is not None
         token = registration.token
-        assert token is not None
 
         # A fresh MFA-pending session, then the assertion leg.
         out = await service.login(ADMIN_USERNAME, password)

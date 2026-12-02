@@ -770,12 +770,12 @@ ignore_missing_imports = true
 # gate, and they are NOT type-checked at all: ignore_errors drops every error in the module, so new
 # code written into one of them is unchecked too. That is the cost of a module-level exemption, and
 # it is why the list may only shrink. Measured 2026-09-25 under the profile above, --platform linux:
-# 1,464 errors across these 177 modules (arg-type 503, index 281, unused-ignore 227, attr-defined 200,
+# 1,464 errors across the 177 modules then listed (arg-type 503, index 281, unused-ignore 227, attr-defined 200,
 # the rest under 70 each). The list is the UNION of the linux and win32 passes, so it does not depend
 # on which platform ran it. The dominant shapes: indexing an Optional fetch result with no
 # `is not None` check, and a fake passed where a Protocol is expected. Re-measured 2026-09-29 with
 # the exemption switched off, scripts/ci/mypy_ratchet_check.py's method: the 177 gave 1,559 errors
-# on linux and 1,551 on native win32 before any fix, and the 28 still listed give 568 and 569. The
+# on linux and 1,551 on native win32 before any fix, and the 28 then listed gave 568 and 569. The
 # two linux counts for the same 177 differ (1,464 against 1,559): main moved in between, and the two
 # runs need not share a method, so compare only numbers one method produced.
 # RULES: never ADD a module here -- a new test module must pass. REMOVE one when you fix it, in the
@@ -786,32 +786,22 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = [
     "tests.test_ad_group_scope",
-    "tests.test_api_auth",
     "tests.test_api_tls",
     "tests.test_auth_hardening",
-    "tests.test_ci_step_margin",
-    "tests.test_cli",
     "tests.test_connscale_cpu_probe",
-    "tests.test_connscale_empty_claims_per_msg",
     "tests.test_delivery_document_reattach",
     "tests.test_hop_refusal_rawtcp",
     "tests.test_hop_refusal_revocation",
-    "tests.test_inbound_http_sync_reply",
     "tests.test_outbound_batch",
-    "tests.test_outbound_forward_proxy",
     "tests.test_outbound_signing",
     "tests.test_pool_warm",
     "tests.test_security_posture_defaults",
     "tests.test_service_control",
-    "tests.test_session_rotation_wiring",
     "tests.test_shardcert_ladder_two_box",
-    "tests.test_soap_wssecurity",
     "tests.test_sqlserver_store",
     "tests.test_sqlserver_sync_handoff_offline",
     "tests.test_startup_attestation",
     "tests.test_store_ssl",
-    "tests.test_sync_reply_cross_registry",
-    "tests.test_transform_state",
     "tests.test_wiring_engine",
 ]
 ignore_errors = true
