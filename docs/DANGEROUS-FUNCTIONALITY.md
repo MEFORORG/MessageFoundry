@@ -55,7 +55,7 @@ on its own.
 |---|---|---|---|
 | 1 | Executing your Python | Routers and Handlers | In-process, no isolation |
 | 2 | Loading config by file path | Config loader | Loads every non-`_` module it finds |
-| 3 | Loading a module by name or path | Two provider seams, the publish guard's scanner, the child-process bootstrap | Seams: off unless you name an external provider. Bootstrap, engine: only with `[sandbox].mode = "subprocess"` or under `messagefoundry supervise`. Bootstrap, tray: each time autostart starts the tray from a checkout, and each time the tray can build its branded launcher |
+| 3 | Loading a module by name or path | Two provider seams, the publish guard's scanner, the child-process bootstrap | Seams: off unless you name an external provider. Bootstrap, engine: only with `[sandbox].mode` set to `"subprocess"` or `"isolated"` (corrected 2026-12-01: this named `"subprocess"` alone), or under `messagefoundry supervise`. Bootstrap, tray: each time autostart starts the tray from a checkout, and each time the tray can build its branded launcher |
 | 4 | Starting processes | 13 modules | Varies, see below |
 | 5 | Calling native libraries | 24 modules, mostly Windows-only paths | On where the platform needs it |
 | 6 | Changing thread identity | Windows alternate credentials | Off unless configured |
@@ -91,6 +91,9 @@ Read the trade before you flip it. The sanctioned live lookups -- `db_lookup` an
 the read-only enrichment carve-out in ADR 0010 and ADR 0043 -- do not cross the isolation boundary.
 A Handler that needs live enrichment runs with the sandbox off today. Turning isolation on would
 break that Handler rather than protect it.
+*Corrected 2026-12-01 (vault BACKLOG #6595):* that holds for `"subprocess"` only. Since engine PR
+2620, `[sandbox].mode = "isolated"` runs the same worker with the parent brokering both lookups,
+within the limits [CONFIGURATION.md](CONFIGURATION.md#sandbox) states under `mode="isolated"`.
 
 ---
 
