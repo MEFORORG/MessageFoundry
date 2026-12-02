@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from messagefoundry.audit_write import write_audit_soft
 from messagefoundry.controlchars import scrub_log_argument
+from messagefoundry.exception_origin import exception_chain
 from messagefoundry.privilege_check import (
     VAULT_OVER_GRANT_OPT_OUT,
     VAULT_REFUSING_CLASS,
@@ -195,6 +196,18 @@ def _probe_failed(consumer: VaultConsumer, exc: BaseException) -> VaultTokenRead
     return VaultTokenReading(problems=(problem,), unexcused=unexcused)
 
 
+def _clear_tracebacks(exc: BaseException) -> None:
+    """Drop the traceback of ``exc`` and of every exception it carries, whose tracebacks reach the
+    same probe frames, so those frames are freed now rather than at a collector pass. Best effort:
+    a chain that cannot be walked whole keeps what it did not reach until that pass."""
+    exc.__traceback__ = None
+    try:
+        for link in exception_chain(exc):
+            link.__traceback__ = None
+    except Exception:  # noqa: BLE001 - freeing early is best effort; it judges nothing
+        log.debug("vault privilege preflight: a raise's chain could not be walked whole")
+
+
 async def _probe_all(
     consumers: list[VaultConsumer], probe: Callable[[VaultConsumer], VaultTokenReading]
 ) -> list[VaultTokenReading]:
@@ -285,10 +298,11 @@ async def _probe_all(
             try:
                 return _probe_failed(consumer, outcome)
             finally:
-                # Its traceback holds the probe's frames, the token among them, and this
-                # thread's frame, which reaches it back through ``done``: a cycle only a
-                # collector pass would free. Cleared once read, they are freed here.
-                outcome.__traceback__ = None
+                # Its traceback, and those of the raises it carries, hold the probe's frames, the
+                # token among them, and the probe thread's ``run`` frame, which reaches it back
+                # through ``done``: a cycle only a collector pass would free. Cleared once read,
+                # they are freed here.
+                _clear_tracebacks(outcome)
         return outcome
 
     return list(await asyncio.gather(*(one(c) for c in consumers)))

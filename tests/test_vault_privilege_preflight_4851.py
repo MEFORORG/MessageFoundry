@@ -728,9 +728,11 @@ class _Held:
     """Something a probe holds while it runs, as it would hold the token and its client."""
 
 
-async def test_a_failed_probes_frames_are_freed_without_the_collector() -> None:
+@pytest.mark.parametrize("chained", [False, True], ids=["a lone raise", "a chained raise"])
+async def test_a_failed_probes_frames_are_freed_without_the_collector(chained: bool) -> None:
     """A delivered raise's traceback holds the probe's frames, the token among them: once the
-    preflight returns, none is reachable, with no collector pass to break a cycle."""
+    preflight returns, none is reachable, with no collector pass to break a cycle. A raise inside
+    an ``except`` block carries the first raise, whose traceback reaches the same frames."""
     import gc
     import weakref
 
@@ -739,7 +741,12 @@ async def test_a_failed_probes_frames_are_freed_without_the_collector() -> None:
     def fail(consumer: VaultConsumer) -> VaultTokenReading:
         held = _Held()
         refs.append(weakref.ref(held))
-        raise ValueError("synthetic probe failure")
+        if not chained:
+            raise ValueError("synthetic probe failure")
+        try:
+            raise KeyError("synthetic first failure")
+        except KeyError:
+            raise ValueError("synthetic probe failure")  # noqa: B904 - the implicit chain is the case
 
     was_enabled = gc.isenabled()
     gc.disable()
@@ -791,14 +798,17 @@ def test_a_raise_after_the_loop_closed_is_a_warning_naming_only_its_type(
 
     loop = asyncio.new_event_loop()
     try:
-        loop.run_until_complete(cancel_the_start())
+        try:
+            loop.run_until_complete(cancel_the_start())
+        finally:
+            loop.close()
+        with caplog.at_level(logging.DEBUG, logger=vault_preflight.log.name):
+            release.set()
+            [thread] = ran_on
+            thread.join(10)
+            assert not thread.is_alive()
     finally:
-        loop.close()
-    with caplog.at_level(logging.DEBUG, logger=vault_preflight.log.name):
         release.set()
-        [thread] = ran_on
-        thread.join(10)
-        assert not thread.is_alive()
     late_lines = [r for r in caplog.records if r.name == vault_preflight.log.name]
     assert [(r.levelno, "ValueError" in r.getMessage()) for r in late_lines] == [
         (logging.WARNING, True)
@@ -816,7 +826,13 @@ def test_no_probe_raise_text_reaches_any_log_in_asyncio_debug_mode(
         raise ValueError("synthetic secret text")
 
     async def start() -> None:
-        asyncio.get_running_loop().slow_callback_duration = 0
+        loop = asyncio.get_running_loop()
+        loop.slow_callback_duration = 0
+        # The negative control, kept apart from the preflight's text: a raise handed over as an
+        # argument does reach the log, so the searches below would see one.
+        handed = asyncio.Event()
+        loop.call_soon(lambda exc: handed.set(), ValueError("synthetic control text"))
+        await handed.wait()
         with pytest.raises(VaultPrivilegeError):
             await run_vault_privilege_preflight(
                 _VAULT_SETTINGS,
@@ -830,8 +846,10 @@ def test_no_probe_raise_text_reaches_any_log_in_asyncio_debug_mode(
         asyncio.run(start(), debug=True)
     # The positive control: debug mode logged the slow callbacks, so a quiet logger cannot pass.
     assert any(r.name == "asyncio" and "Executing" in r.getMessage() for r in caplog.records)
-    # The asyncio log shortens a long argument to its two ends, so look for each end.
-    assert "synthetic" not in caplog.text
+    # The asyncio log shortens a long argument to its two ends, so look for each end; the control
+    # shows the tail end survives the shortening.
+    assert "control text" in caplog.text
+    assert "synthetic secret" not in caplog.text
     assert "secret text" not in caplog.text
 
 
