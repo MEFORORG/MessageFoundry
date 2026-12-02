@@ -398,6 +398,11 @@ _LONG_NAME = "N" * 600
         pytest.param(
             "POST", "/ui/dead-letters/%2e%2e/replay", ui_auth.ACCOUNT_REAUTH_LANDING, id="dot-dot"
         ),
+        # ".." inside a segment: the registry refuses any "..", so /ui/reauth would bounce it to
+        # /ui with no re-auth form.
+        pytest.param(
+            "POST", "/ui/dead-letters/a..b/replay", ui_auth.ACCOUNT_REAUTH_LANDING, id="inner-dots"
+        ),
         pytest.param(
             "POST",
             f"/ui/dead-letters/{_LONG_NAME}/replay",
