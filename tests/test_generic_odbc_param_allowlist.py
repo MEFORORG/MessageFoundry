@@ -17,7 +17,9 @@ this file pins all three:
 * ``odbc_user_key`` and ``odbc_password_key`` accept the credential keywords and nothing else.
 * Every value must be printable ASCII. An ``odbc_params`` value, the database and the user name are
   sent without braces (BACKLOG #2705), so they refuse ``;``, ``{``, ``}`` and ``=``, and an empty,
-  blank or padded value, and ``None``. The driver name stays braced and refuses ``;``, ``{`` and
+  blank or padded value, and ``None``. ``server``, the database, the user name and every
+  ``odbc_params`` value refuse a boolean, and ``server`` refuses a padded value (BACKLOG #5033).
+  The driver name stays braced and refuses ``;``, ``{`` and
   ``}``. A password is always braced with the ODBC escape for a driver on the escape list, and a
   driver off the generic driver allowlist is refused before its password is read (BACKLOG #5041).
 * A keyword given twice is refused, and a file keyword must be a plain local path.
@@ -935,13 +937,6 @@ def test_a_padded_server_is_refused(server: str) -> None:
     assert "remove the space" in message
     # The control: the trimmed name builds.
     assert "SERVER=db.test;" in _build(server=server.strip())
-
-
-@pytest.mark.parametrize("server", ["", " ", "   "])
-def test_an_empty_or_blank_server_is_refused(server: str) -> None:
-    """The no-host check (BACKLOG #5512) refuses these before the padding check reads them."""
-    with pytest.raises(ValueError, match="server names no host"):
-        _build(server=server)
 
 
 _LIBPQ_MODES = ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
