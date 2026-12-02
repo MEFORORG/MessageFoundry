@@ -1627,6 +1627,31 @@ async def test_a_name_gone_or_swapped_after_a_failed_final_path_or_root_hold_is_
     assert result.config_skipped_files == expected
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the final-path query is Windows-only")
+@pytest.mark.parametrize("winerror", [53, 67], ids=["bad-netpath", "bad-net-name"])
+async def test_a_final_path_query_on_an_unreachable_share_fails_the_backup_whatever_the_screen(
+    tmp_path, key_b64, monkeypatch, winerror
+) -> None:
+    """A final-path query that fails because the share cannot be reached is a fault, as the open
+    that meets it is, so the backup fails naming the file even when the screen of the name then
+    reads it as gone, rather than leaving the file out unrecorded (vault BACKLOG #6573). The
+    query's failure comes wrapped in the class that names its step, which must not hide it."""
+    from messagefoundry.transports import file as file_mod
+
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    share = _os_error(2, "The network path was not found", winerror)
+    faulted = _fault_the_open_and_its_screen(
+        monkeypatch,
+        checked,
+        file_mod._FinalPathUnread.from_error(share),
+        _os_error(2, "No such file or directory"),
+    )
+    with pytest.raises(BackupError, match="swapped.toml"):
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted == [checked], "the fault ran"
+
+
 @pytest.mark.parametrize("winerror", [53, 67], ids=["bad-netpath", "bad-net-name"])
 async def test_a_config_file_on_an_unreachable_share_fails_the_backup(
     tmp_path, key_b64, monkeypatch, winerror
@@ -2158,11 +2183,12 @@ def test_a_config_refusal_keeps_its_cause_and_remedy_through_the_200_character_c
 
     name, text = rendered(survives)
     assert kept in text and text.endswith(f": {name}"), text
+    # Dropped whole: no part of the name, which is all "c", follows its colon.
     name, text = rendered(survives + 1)
-    assert kept in text and name not in text, text
+    assert kept in text and ": c" not in text, text
     # Long, but short enough that the file's path stays under MAX_PATH under tmp_path.
     name, text = rendered(120)
-    assert kept in text and name not in text, text
+    assert kept in text and ": c" not in text, text
 
 
 def _fail_the_root_hold(monkeypatch: pytest.MonkeyPatch, exc: OSError) -> list[Path]:

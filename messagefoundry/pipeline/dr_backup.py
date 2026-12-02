@@ -114,6 +114,7 @@ from messagefoundry.transports.file import (
     _FLAG_OPEN_REPARSE_POINT,
     _NAME_SURROGATE,
     _SHARE_ALL,
+    _WIN_PATH_NOT_FOUND,
     _WIN_UNSUPPORTED,
     _attribute_tag,
     _fd_for,
@@ -3784,11 +3785,6 @@ class _Unchecked(NamedTuple):
     error: OSError
 
 
-#: Windows ERROR_PATH_NOT_FOUND, which at least a volume with no drive letter gives for a query of
-#: a file's final path.
-_ERROR_PATH_NOT_FOUND = 3
-
-
 def _open_config_file(
     path: Path, base: Path, root_real: Path
 ) -> tuple[int, _Unchecked | None] | Literal["gone", "passed-over"]:
@@ -3835,7 +3831,9 @@ def _open_config_file(
         failed: OSError = exc
         dir_step = True
     except OSError as exc:
-        if isinstance(exc, FileNotFoundError) and not is_absent(exc):
+        # The final-path query's own failure is wrapped in the class that names its step.
+        cause = exc.error if isinstance(exc, _FinalPathUnread) else exc
+        if isinstance(cause, FileNotFoundError) and not is_absent(cause):
             # A share or network path that cannot be reached, which Windows maps to ENOENT: the
             # file was there at the screen, so this is a fault, as the add by name met it before.
             raise _config_file_error(path, base, exc) from exc
@@ -3857,7 +3855,7 @@ def _open_config_file(
     if winerror in _WIN_UNSUPPORTED:
         # The volume does not do what a step of the open asked.
         return _open_where_no_link_can_be(path, base, root_real, failed, dir_step=dir_step)
-    if isinstance(failed, _FinalPathUnread) and winerror == _ERROR_PATH_NOT_FOUND:
+    if isinstance(failed, _FinalPathUnread) and winerror == _WIN_PATH_NOT_FOUND:
         # The file was open and regular; only the query for its final path failed, which at least
         # a volume with no drive letter does for every file, so the text names that and a remedy,
         # before the name (_open_where_no_link_can_be says which cut that is for). As safe_exc
@@ -3893,7 +3891,7 @@ def _open_where_no_link_can_be(
 
     def refused(reason: str) -> OSError:
         if dir_step:
-            return _refusal(exc, "config dir not held", reason, scrub_log_argument(str(base)))
+            return _config_dir_error(base, exc, reason)
         return _refusal(exc, "config file not added", reason, _rel_name(path, base))
 
     try:
@@ -3974,13 +3972,13 @@ def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
     return _error_like(exc, what, None)
 
 
-def _config_dir_error(base: Path, exc: OSError) -> OSError:
+def _config_dir_error(base: Path, exc: OSError, reason: str | None = None) -> OSError:
     """The error that fails the backup when the config dir ``base`` itself could not be held as
     itself (vault BACKLOG #6573), naming the dir rather than a file under it, and keeping
-    ``exc``'s codes and text, less the period Windows ends it with. The dir comes after that text
-    (:func:`_refusal`), so the 200-character cut the ``dr_backup`` audit row's error makes takes a
-    long path before the cause."""
-    cause = exc.strerror if exc.strerror is not None else str(exc)
+    ``exc``'s codes. It gives ``reason``, else ``exc``'s text less the period Windows ends it
+    with. The dir comes after that (:func:`_refusal`), so the 200-character cut the ``dr_backup``
+    audit row's error makes takes a long path before the cause."""
+    cause = reason if reason is not None else exc.strerror if exc.strerror is not None else str(exc)
     return _refusal(
         exc, "config dir not held", cause.rstrip().removesuffix("."), scrub_log_argument(str(base))
     )
