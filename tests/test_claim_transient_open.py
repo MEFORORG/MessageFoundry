@@ -532,19 +532,23 @@ async def test_the_set_aside_deadline_runs_from_the_fault_not_the_claim(
 async def test_the_server_set_aside_deadline_runs_from_the_fault(
     backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The server backends compute the deadline the same way, from the clock at the write."""
+    """The server backends compute the deadline the same way, from the clock at the write, and
+    write it through ``repend_held`` under the claim's stamp (#5723 design M2)."""
+    from messagefoundry.store.queue_tag import RependReport  # noqa: PLC0415
+
     store = _server_store(backend, _FakeServer(None))
-    written: list[tuple[list[str], float]] = []
+    written: list[tuple[list[tuple[str, float]], float]] = []
 
-    async def reschedule(ids: Any, when: float) -> None:
-        written.append((list(ids), when))
+    async def repend_held(refs: Any, *, until: float, now: float | None = None) -> RependReport:
+        written.append((list(refs), until))
+        return RependReport(matched=frozenset(i for i, _s in refs))
 
-    store.reschedule_claimed = reschedule
+    store.repend_held = repend_held
     monkeypatch.setattr(time, "time", lambda: 1060.0)
-    await store._set_aside_claimed([{"id": "row-1"}], 1000.0)  # the claim started at 1000
-    assert written == [(["row-1"], 1065.0)]
-    await store._set_aside_claimed([{"id": "row-2"}], 2000.0)  # an injected later claim time
-    assert written[-1] == (["row-2"], 2005.0)
+    await store._set_aside_claimed([{"id": "row-1"}], 1000.0, 7.0)  # the claim started at 1000
+    assert written == [([("row-1", 7.0)], 1065.0)]
+    await store._set_aside_claimed([{"id": "row-2"}], 2000.0, 8.0)  # an injected later claim time
+    assert written[-1] == ([("row-2", 8.0)], 2005.0)
 
 
 # --- the pooled claim hands the fault to the dispatcher's T17 path --------------------------------

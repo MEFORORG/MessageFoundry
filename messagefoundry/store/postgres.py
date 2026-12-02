@@ -196,22 +196,26 @@ from messagefoundry.store.queue_tag import (
     QUEUE_TAG_COLUMNS,
     QUEUE_TAG_SELECT,
     TRANSIENT_OPEN_BACKOFF_SECONDS,
+    ClaimRef,
     QueueOpenFault,
     QueueTagError,
+    RependReport,
     alert_queue_tag_failure,
     check_claim_limit,
     is_transient_open_failure,
+    next_claim_stamp,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
     raise_bare,
-    release_failed_claim,
     release_unreturned,
+    repend_report,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    set_aside_held,
     settle_open_failure,
 )
 from messagefoundry.store.row_seal import (
@@ -481,6 +485,9 @@ log = logging.getLogger(__name__)
 # ADR 0066 §3.4: claim_fifo_heads lane-chunk clamp — bounds the lane array + per-txn row locks per
 # claim call; the caller covers the remainder with a second call.
 _FIFO_HEADS_LANE_CHUNK = 500
+# BACKLOG #5723: refs per repend_held statement. The refs ride as two array parameters, so the
+# statement binds nine values at most whatever the chunk; this bounds the statement's row count.
+_REPEND_REFS_PER_CHUNK = 500
 # ADR 0066 §3.1: release_claimed id-chunk bound (ids per UPDATE statement).
 _RELEASE_CHUNK = 500
 # BACKLOG #3256: the database server's clock as epoch seconds, the unit `upload_reservation.since` holds.
@@ -2152,6 +2159,10 @@ async def _share_account_row_pg(conn: Any, user_id: str) -> None:
 
 class PostgresStore(ServerCipherWalk):
     """PostgreSQL-backed durable queue (the :class:`Store` protocol). Open with :meth:`open`."""
+
+    #: The last claim stamp this instance wrote (BACKLOG #5723 design M1); the next claim moves past
+    #: it. A float, so the class default is never shared mutable state.
+    _last_claim_stamp: float = 0.0
 
     #: Keys published to ``_state_cache`` while a :meth:`purge_state` pass runs, from its start to its
     #: post-release eviction, one set per pass in flight (BACKLOG #5734). Empty, so free, otherwise.
@@ -5566,32 +5577,36 @@ class PostgresStore(ServerCipherWalk):
         stage: str = Stage.OUTBOUND.value,
         channel_id: str | None = None,
         destination_name: str | None = None,
+        held_out: list[ClaimRef] | None = None,
     ) -> list[OutboxItem]:
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
         undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
-        A negative ``limit`` is refused (BACKLOG #5723)."""
+        A negative ``limit`` is refused (BACKLOG #5723). ``updated_at`` is the claim's stamp, and
+        ``held_out`` receives its refs (BACKLOG #5723 design M1 and M3, :meth:`_open_per_lane`)."""
         check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
+        stamp = self._stamp(now)
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
             stage,  # $1
             OutboxStatus.PENDING.value,  # $2
-            now,  # $3 (due cutoff + updated_at)
+            now,  # $3 (due cutoff)
             channel_id,  # $4
             destination_name,  # $5
             limit,  # $6
             OutboxStatus.INFLIGHT.value,  # $7
             self._owner,  # $8
             lease_until,  # $9
+            stamp,  # $10 (updated_at: the claim stamp, BACKLOG #5723)
         ]
         # H1 FENCING TOKEN (ADR 0157 C5) — the UNORDERED claim is fenced exactly like the three FIFO
         # claims: a superseded ex-leader's UPDATE matches 0 rows and it claims nothing. When fenced, the
-        # lease key + held epoch ride as $10/$11.
+        # lease key + held epoch ride as $11/$12.
         epoch_guard = ""
         if self._leader_epoch is not None:
-            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=10, h=11)
+            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=11, h=12)
             claim_args.extend([self._lease_key, self._leader_epoch])
         # All filters are bound; explicit ::text casts let asyncpg type the optional-filter idiom.
         # The guard rides the UPDATE, not the CTE: that is placement parity with all three FIFO claims,
@@ -5607,40 +5622,59 @@ class PostgresStore(ServerCipherWalk):
             " AND ($5::text IS NULL OR destination_name=$5)"
             " ORDER BY next_attempt_at LIMIT $6 FOR UPDATE SKIP LOCKED"
             ")"
-            " UPDATE queue q SET status=$7, attempts=attempts+1, updated_at=$3,"
+            " UPDATE queue q SET status=$7, attempts=attempts+1, updated_at=$10,"
             " owner=$8, lease_expires_at=$9"
             f" FROM due WHERE q.id=due.id{epoch_guard} RETURNING q.*"
         )
         rows = await self._fetchall(sql, *claim_args)
-        return await self._open_per_lane(rows, now, fifo=False)
+        return await self._open_per_lane(rows, now, stamp, fifo=False, held_out=held_out)
+
+    def _stamp(self, now: float) -> float:
+        """The next claim stamp (BACKLOG #5723 design M1), unique within this store instance."""
+        stamp = self._last_claim_stamp = next_claim_stamp(self._last_claim_stamp, now)
+        return stamp
 
     async def _open_per_lane(
-        self, rows: Sequence[Any], now: float, *, fifo: bool
+        self,
+        rows: Sequence[Any],
+        now: float,
+        stamp: float,
+        *,
+        fifo: bool,
+        held_out: list[ClaimRef] | None,
     ) -> list[OutboxItem]:
-        """Open the rows a per-lane claim committed, in order, after its commit (BACKLOG #5723);
-        the SQLite twin, :meth:`MessageStore._open_per_lane`, gives the full contract. A row
-        refused for its own content is dead-lettered (its own txn) and dropped; one that could not
-        be opened for a reason that is not the row is set aside, with every later row when
-        ``fifo``. An ``Exception`` that escapes sends every claimed row through
-        :func:`~messagefoundry.store.queue_tag.release_failed_claim` before it is re-raised."""
+        """Open the rows a per-lane claim committed under ``stamp``, in order, after its commit
+        (BACKLOG #5723); the SQLite twin, :meth:`MessageStore._open_per_lane`, gives the full
+        contract. Every claimed ref goes into ``held_out`` first. A row refused for its own
+        content is dead-lettered (its own txn) and dropped; any other open failure sets the row
+        aside, with every later row when ``fifo``. An ``Exception`` that escapes, a failed set-aside
+        write, leaves every row for the holder and is raised with no cause or context."""
+        if held_out is not None:
+            held_out.extend((r["id"], stamp) for r in rows)
         items: list[OutboxItem] = []
-        at = 0  # the row being opened when an error escapes
+        item: OutboxItem | None = None
+        escaped: Exception | None = None
         try:
             for i, row in enumerate(rows):
-                at = i
                 try:
-                    items.append(await cipher_call(self._cipher, self._outbox_item, row))
+                    item = await cipher_call(self._cipher, self._outbox_item, row)
+                    items.append(replace(item, claim_stamp=stamp))
                 except Exception as exc:  # noqa: BLE001 -- settled by the shared rule (#5723)
                     if await self._dead_letter_unopenable(row, exc) is None:
                         continue
                     if fifo:
-                        await self._set_aside_claimed(rows[i:], now)
+                        await self._set_aside_claimed(rows[i:], now, stamp)
                         break  # set aside with the rest of the lane: never deliver past it
-                    await self._set_aside_claimed([row], now)
-        except Exception:
-            items.clear()  # no opened body stays reachable from the re-raised error's frames
-            await release_failed_claim(self, rows, at, fifo=fifo, now=now)
-            raise
+                    await self._set_aside_claimed([row], now, stamp)
+        except Exception as exc:  # noqa: BLE001 -- raised bare below, after the bodies are gone
+            items.clear()  # no opened body stays reachable from the error's frames
+            item = None
+            escaped = exc
+        if escaped is not None:
+            try:
+                raise_bare(escaped)
+            finally:
+                escaped = None
         return items
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
@@ -5659,6 +5693,7 @@ class PostgresStore(ServerCipherWalk):
         now: float | None = None,
         *,
         stage: str = Stage.OUTBOUND.value,
+        held_out: list[ClaimRef] | None = None,
     ) -> OutboxItem | None:
         """Claim the single oldest *due* pending row for one lane at ``stage`` (strict FIFO — the head
         blocks the lane while it backs off). Lane key is stage-aware (``destination_name`` outbound,
@@ -5701,8 +5736,11 @@ class PostgresStore(ServerCipherWalk):
         been processing since, so the TTL must exceed the longest legitimate claim-to-terminal-write
         hold, not merely the claim cadence. The wall-clock lease also shares Track B Step 2's NTP
         assumption. Note this reclaim statement is NOT covered by the H1 epoch guard appended to the
-        claim below — it is a separate, unguarded statement in the same transaction."""
+        claim below — it is a separate, unguarded statement in the same transaction.
+        ``updated_at`` is the claim's stamp, and ``held_out`` receives its ref (BACKLOG #5723
+        design M1 and M3, :meth:`_open_per_lane`)."""
         now = time.time() if now is None else now
+        stamp = self._stamp(now)
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         lane_col = self._lane_col(stage)  # code-controlled literal
         # H1 FENCING TOKEN. When the engine has pushed a held leader epoch (this node is a fenced
@@ -5716,13 +5754,13 @@ class PostgresStore(ServerCipherWalk):
         # `NULL <= $held` is false → fail-closed (no claim) rather than racing without a fence.
         epoch_guard = ""
         if self._leader_epoch is not None:
-            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=8, h=9)
+            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=9, h=10)
         head_sql = (
             "WITH head AS ("
             f" SELECT id, next_attempt_at FROM queue WHERE stage=$1 AND {lane_col}=$2 AND status=$3"
             " ORDER BY seq LIMIT 1 FOR UPDATE SKIP LOCKED"
             ")"
-            " UPDATE queue q SET status=$4, attempts=attempts+1, updated_at=$5,"
+            " UPDATE queue q SET status=$4, attempts=attempts+1, updated_at=$8,"
             " owner=$6, lease_expires_at=$7"
             f" FROM head WHERE q.id=head.id AND head.next_attempt_at<=$5{epoch_guard} RETURNING q.*"
         )
@@ -5746,7 +5784,8 @@ class PostgresStore(ServerCipherWalk):
                     OutboxStatus.INFLIGHT.value,
                 )
                 # THEN claim the head in the SAME txn, stamping the queue row's own owner + row lease.
-                # When fenced, $8/$9 carry the lease key + held epoch the guard validates (H1).
+                # $8 is the claim stamp (BACKLOG #5723). When fenced, $9/$10 carry the lease key +
+                # held epoch the guard validates (H1).
                 claim_args: list[Any] = [
                     stage,
                     name,
@@ -5755,6 +5794,7 @@ class PostgresStore(ServerCipherWalk):
                     now,
                     self._owner,
                     lease_until,
+                    stamp,
                 ]
                 if self._leader_epoch is not None:
                     claim_args.extend([self._lease_key, self._leader_epoch])
@@ -5790,10 +5830,10 @@ class PostgresStore(ServerCipherWalk):
                         await self._maybe_finalize_message(conn, row["message_id"], now)
                         row = None
         # Decode AFTER the claim txn; an undecryptable head is dead-lettered so the next poll
-        # advances, and an escaping error releases the head (BACKLOG #5723).
+        # advances, and an escaping error leaves the head for the holder (BACKLOG #5723).
         if row is None:
             return None  # nothing pending, or the head is backing off: block the lane
-        items = await self._open_per_lane([row], now, fifo=True)
+        items = await self._open_per_lane([row], now, stamp, fifo=True, held_out=held_out)
         return items[0] if items else None
 
     async def claim_next_fifo_batch(
@@ -5803,9 +5843,11 @@ class PostgresStore(ServerCipherWalk):
         *,
         stage: str,
         limit: int,
+        held_out: list[ClaimRef] | None = None,
     ) -> list[OutboxItem]:
         """Claim the **contiguous DUE head-prefix** (up to ``limit`` rows) for one lane at ``stage`` in
         ONE commit — the batched cousin of :meth:`claim_next_fifo` (ADR 0058), INGRESS/ROUTED only.
+        ``updated_at`` is the claim's stamp, and ``held_out`` receives its refs (BACKLOG #5723).
 
         The same-txn per-lane **stranded-head reclaim** runs FIRST (identical to the single claim) so a
         crashed/fenced predecessor's expired-lease inflight rows are re-pended before the window — the
@@ -5834,24 +5876,27 @@ class PostgresStore(ServerCipherWalk):
         A negative ``limit`` is refused (BACKLOG #5723)."""
         check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
+        stamp = self._stamp(now)
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         lane_col = self._lane_col(stage)  # code-controlled literal
-        # Positional args, in order. $1..$7 are fixed; the batch LIMIT and the optional H1 fence follow.
+        # Positional args, in order. $1..$7 are fixed; the batch LIMIT, the claim stamp and the
+        # optional H1 fence follow.
         claim_args: list[Any] = [
             stage,  # $1
             name,  # $2
             OutboxStatus.PENDING.value,  # $3
             OutboxStatus.INFLIGHT.value,  # $4
-            now,  # $5 (updated_at + the not-due cutoff)
+            now,  # $5 (the not-due cutoff)
             self._owner,  # $6
             lease_until,  # $7
             limit,  # $8 (batch LIMIT)
+            stamp,  # $9 (updated_at: the claim stamp, BACKLOG #5723)
         ]
         # H1 FENCING TOKEN — identical to the single claim: a fenced ex-leader's UPDATE matches 0 rows.
-        # When fenced, the lease key + held epoch are $9/$10 (after the fixed args + the LIMIT $8).
+        # When fenced, the lease key + held epoch are $10/$11 (after the fixed args, LIMIT and stamp).
         epoch_guard = ""
         if self._leader_epoch is not None:
-            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=9, h=10)
+            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=10, h=11)
             claim_args.extend([self._lease_key, self._leader_epoch])
         # Two-level CTE: the inner FOR UPDATE locks the N oldest pending rows (no window, no SKIP LOCKED ->
         # BLOCK on a producer-locked head, never skip — strict per-lane FIFO #285); the outer window
@@ -5873,7 +5918,7 @@ class PostgresStore(ServerCipherWalk):
             " SELECT id FROM ordered"
             " WHERE rn < COALESCE((SELECT min(rn) FROM ordered WHERE next_attempt_at > $5), 2147483647)"
             ")"
-            " UPDATE queue q SET status=$4, attempts=attempts+1, updated_at=$5,"
+            " UPDATE queue q SET status=$4, attempts=attempts+1, updated_at=$9,"
             " owner=$6, lease_expires_at=$7"
             f" FROM head WHERE q.id=head.id{epoch_guard} RETURNING q.*"
         )
@@ -5897,7 +5942,9 @@ class PostgresStore(ServerCipherWalk):
         # insert-commit order) to be certain the worker iterates oldest-first. This is the THIRD of the
         # three lockstep ordering refs (see the prefix_sql comment). An undecryptable interior row is
         # dead-lettered (its own txn) and dropped; the surviving tail keeps its order.
-        return await self._open_per_lane(sorted(rows, key=lambda r: r["seq"]), now, fifo=True)
+        return await self._open_per_lane(
+            sorted(rows, key=lambda r: r["seq"]), now, stamp, fifo=True, held_out=held_out
+        )
 
     async def claim_fifo_heads(
         self,
@@ -6222,18 +6269,71 @@ class PostgresStore(ServerCipherWalk):
             dead_letter=lambda: self.dead_letter_now(row["id"], f"undecryptable payload: {exc}"),
         )
 
-    async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
+    async def _set_aside_claimed(
+        self, tail: Sequence[Any], now: float | None, stamp: float
+    ) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
-        (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim
-        (:func:`~messagefoundry.store.queue_tag.release_unreturned`)."""
+        (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim, through
+        :meth:`repend_held` under the claim's ``stamp`` (BACKLOG #5723). If this write fails, or
+        leaves a row unaccounted, the error escapes the claim and the holder re-pends its refs."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
             " its dead-letter write raised, for a reason the claim could not settle",
             len(tail),
             TRANSIENT_OPEN_BACKOFF_SECONDS,
         )
-        await self.reschedule_claimed([r["id"] for r in tail], set_aside_deadline(now))
+        await set_aside_held(self, [(r["id"], stamp) for r in tail], set_aside_deadline(now))
+
+    async def repend_held(
+        self, refs: Sequence[ClaimRef], *, until: float, now: float | None = None
+    ) -> RependReport:
+        """Put back each held ref's row that is still ``inflight`` under the ref's own stamp, owned
+        by this node, under the claims' leader-epoch guard while an epoch is held, in one
+        transaction (BACKLOG #5723 design M2; the base protocol states the contract). One
+        ``unnest`` statement per :data:`_REPEND_REFS_PER_CHUNK` refs with ``RETURNING`` the ids it
+        matched, then one read of every id it did not match, to sort it."""
+        now = time.time() if now is None else now
+        pairs = list(dict.fromkeys((str(rid), float(stamp)) for rid, stamp in refs))
+        if not pairs:
+            return RependReport()
+        epoch_guard = ""
+        extra: list[Any] = []
+        if self._leader_epoch is not None:
+            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=8, h=9)
+            extra = [self._lease_key, self._leader_epoch]
+        sql = (
+            "UPDATE queue q SET status=$1, attempts=GREATEST(q.attempts - 1, 0),"
+            " next_attempt_at=$2, updated_at=$3, owner=NULL, lease_expires_at=NULL"
+            " FROM unnest($4::text[], $5::float8[]) AS r(id, stamp)"
+            " WHERE q.id=r.id AND q.status=$6 AND q.updated_at=r.stamp"
+            f" AND q.owner IS NOT DISTINCT FROM $7{epoch_guard} RETURNING q.id"
+        )
+        matched: list[str] = []
+        current: dict[str, tuple[str, float, str | None]] = {}
+        async with self._timed_acquire() as conn, conn.transaction():
+            for i in range(0, len(pairs), _REPEND_REFS_PER_CHUNK):
+                chunk = pairs[i : i + _REPEND_REFS_PER_CHUNK]
+                rows = await conn.fetch(
+                    sql,
+                    OutboxStatus.PENDING.value,
+                    until,
+                    now,
+                    [rid for rid, _s in chunk],
+                    [s for _r, s in chunk],
+                    OutboxStatus.INFLIGHT.value,
+                    self._owner,
+                    *extra,
+                )
+                matched.extend(r["id"] for r in rows)
+            put_back = set(matched)
+            rest = list(dict.fromkeys(rid for rid, _s in pairs if rid not in put_back))
+            for i in range(0, len(rest), _REPEND_REFS_PER_CHUNK):
+                for r in await conn.fetch(
+                    "SELECT id, status, updated_at, owner FROM queue WHERE id = ANY($1::text[])",
+                    rest[i : i + _REPEND_REFS_PER_CHUNK],
+                ):
+                    current[r["id"]] = (r["status"], float(r["updated_at"]), r["owner"])
+        return repend_report(pairs, matched, current, owner=self._owner)
 
     async def _open_queue_body(self, conn: Any, row: Any, *, alert: bool = True) -> str:
         """The body of queue ``row``, opened under the row's own tag (BACKLOG #2593); the SQLite

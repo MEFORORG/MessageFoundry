@@ -191,22 +191,26 @@ from messagefoundry.store.queue_tag import (
     QUEUE_TAG_COLUMNS,
     QUEUE_TAG_SELECT,
     TRANSIENT_OPEN_BACKOFF_SECONDS,
+    ClaimRef,
     QueueOpenFault,
     QueueTagError,
+    RependReport,
     alert_queue_tag_failure,
     check_claim_limit,
     is_transient_open_failure,
+    next_claim_stamp,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
     raise_bare,
-    release_failed_claim,
     release_unreturned,
+    repend_report,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    set_aside_held,
     settle_open_failure,
 )
 from messagefoundry.store.row_seal import (
@@ -498,6 +502,10 @@ log = logging.getLogger(__name__)
 _FIFO_HEADS_LANE_CHUNK = 500
 # ADR 0066 §3.1: release_claimed id-chunk bound (ids per UPDATE statement).
 _RELEASE_CHUNK = 500
+# BACKLOG #5723 approval change 3: refs per repend_held statement, sized by bound variables. Each ref
+# binds two values (id, stamp), plus four fixed values and two for the epoch guard: 900 refs bind
+# 1806, under the 2100-parameter cap, and 900 VALUES rows stay under the 1000-row cap.
+_REPEND_REFS_PER_CHUNK = 900
 # BACKLOG #3256: the database server's clock as epoch seconds, the unit `upload_reservation.since` holds.
 # Microseconds since the epoch fit a BIGINT for about 292,000 years. Each reference to
 # SYSUTCDATETIME() is read on its own, so two references in one statement can disagree: two
@@ -3757,6 +3765,10 @@ def _any_grant(answers: str) -> str:
 
 class SqlServerStore(ServerCipherWalk):
     """SQL Server-backed durable queue (the :class:`Store` protocol). Open with :meth:`open`."""
+
+    #: The last claim stamp this instance wrote (BACKLOG #5723 design M1); the next claim moves past
+    #: it. A float, so the class default is never shared mutable state.
+    _last_claim_stamp: float = 0.0
 
     #: Keys published to ``_state_cache`` while a :meth:`purge_state` pass runs, from its start to its
     #: post-release eviction, one set per pass in flight (BACKLOG #5734). Empty, so free, otherwise.
@@ -11920,14 +11932,17 @@ class SqlServerStore(ServerCipherWalk):
         stage: str = Stage.OUTBOUND.value,
         channel_id: str | None = None,
         destination_name: str | None = None,
+        held_out: list[ClaimRef] | None = None,
     ) -> list[OutboxItem]:
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised. A negative ``limit`` is refused (BACKLOG #5723)."""
+        containment), not raised. A negative ``limit`` is refused (BACKLOG #5723). ``updated_at``
+        is the claim's stamp, and ``held_out`` receives its refs (BACKLOG #5723 design M1, M3)."""
         check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
+        stamp = self._stamp(now)
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
         if channel_id is not None:
@@ -11956,7 +11971,7 @@ class SqlServerStore(ServerCipherWalk):
             " inserted.destination_name, inserted.handler_name, inserted.payload,"
             f" inserted.attempts{epoch_where}"
         )
-        args = (limit, *filters, OutboxStatus.INFLIGHT.value, now, *epoch_args)
+        args = (limit, *filters, OutboxStatus.INFLIGHT.value, stamp, *epoch_args)
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 await cur.execute(sql, args)
@@ -11967,41 +11982,44 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
         claimed = [dict(zip(columns, row)) for row in rows]  # noqa: B905
-        return await self._open_per_lane(claimed, stage, now, fifo=False)
+        return await self._open_per_lane(claimed, stage, now, stamp, fifo=False, held_out=held_out)
 
     async def _open_per_lane(
         self,
         claimed: Sequence[dict[str, Any]],
         stage: str,
         now: float,
+        stamp: float,
         *,
         fifo: bool,
+        held_out: list[ClaimRef] | None,
         with_created_at: bool = False,
     ) -> list[OutboxItem]:
-        """Open the rows a per-lane claim committed, in order, after its commit (BACKLOG #5723);
-        the SQLite twin, :meth:`MessageStore._open_per_lane`, gives the full contract. A row
-        refused for its own content is dead-lettered and dropped; one that could not be opened for
-        a reason that is not the row is set aside, with every later row when ``fifo``. An
-        ``Exception`` that escapes sends every claimed row through
-        :func:`~messagefoundry.store.queue_tag.release_failed_claim` before it is re-raised. Only
-        the single FIFO claim's OUTPUT projects ``created_at``, which ADR 0082's batch window and
-        BHS-7 read, so it passes ``with_created_at`` and a missing column fails loudly; the other
-        claims' items carry ``None``."""
+        """Open the rows a per-lane claim committed under ``stamp``, in order, after its commit
+        (BACKLOG #5723); the SQLite twin, :meth:`MessageStore._open_per_lane`, gives the full
+        contract. Every claimed ref goes into ``held_out`` first. A row refused for its own
+        content is dead-lettered and dropped; any other open failure sets the row aside, with every
+        later row when ``fifo``. An ``Exception`` that escapes, a failed set-aside write, leaves
+        every row for the holder and is raised with no cause or context. Only the single FIFO
+        claim's OUTPUT projects ``created_at``, which ADR 0082's batch window and BHS-7 read, so it
+        passes ``with_created_at`` and a missing column fails loudly; the other claims' items carry
+        ``None``."""
+        if held_out is not None:
+            held_out.extend((d["id"], stamp) for d in claimed)
         items: list[OutboxItem] = []
         payload = ""
-        at = 0  # the row being opened when an error escapes
+        escaped: Exception | None = None
         try:
             for i, d in enumerate(claimed):
-                at = i
                 try:
                     payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
                 except Exception as exc:  # noqa: BLE001 -- settled by the shared rule (#5723)
                     if await self._dead_letter_unopenable(d, stage, exc) is None:
                         continue
                     if fifo:
-                        await self._set_aside_claimed(claimed[i:], now)
+                        await self._set_aside_claimed(claimed[i:], now, stamp)
                         break  # set aside with the rest of the lane: never deliver past it
-                    await self._set_aside_claimed([d], now)
+                    await self._set_aside_claimed([d], now, stamp)
                     continue
                 items.append(
                     OutboxItem(
@@ -12014,14 +12032,19 @@ class SqlServerStore(ServerCipherWalk):
                         attempts=d["attempts"],
                         stage=stage,
                         created_at=d["created_at"] if with_created_at else None,
+                        claim_stamp=stamp,
                     )
                 )
-        except Exception:
-            # No opened body stays reachable from the re-raised error's frames.
+        except Exception as exc:  # noqa: BLE001 -- raised bare below, after the bodies are gone
+            # No opened body stays reachable from the error's frames.
             items.clear()
-            payload = ""  # noqa: F841 -- drops the last opened body this frame still holds
-            await release_failed_claim(self, claimed, at, fifo=fifo, now=now)
-            raise
+            payload = ""
+            escaped = exc
+        if escaped is not None:
+            try:
+                raise_bare(escaped)
+            finally:
+                escaped = None
         return items
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
@@ -12053,19 +12076,87 @@ class SqlServerStore(ServerCipherWalk):
             dead_letter=lambda: self.dead_letter_now(d["id"], f"undecryptable payload: {exc}"),
         )
 
-    async def _set_aside_claimed(self, tail: Sequence[dict[str, Any]], now: float | None) -> None:
+    async def _set_aside_claimed(
+        self, tail: Sequence[dict[str, Any]], now: float | None, stamp: float
+    ) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
-        (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim
-        (:func:`~messagefoundry.store.queue_tag.release_unreturned`); a claim here sets no lease,
-        so only ``reset_stale_inflight`` recovers a row that release leaves ``inflight``."""
+        (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim, through
+        :meth:`repend_held` under the claim's ``stamp`` (BACKLOG #5723). If this write fails, or
+        leaves a row unaccounted, the error escapes the claim and the holder re-pends its refs; a
+        claim here sets no lease, so nothing else recovers them before ``reset_stale_inflight``."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
             " its dead-letter write raised, for a reason the claim could not settle",
             len(tail),
             TRANSIENT_OPEN_BACKOFF_SECONDS,
         )
-        await self.reschedule_claimed([d["id"] for d in tail], set_aside_deadline(now))
+        await set_aside_held(self, [(d["id"], stamp) for d in tail], set_aside_deadline(now))
+
+    def _stamp(self, now: float) -> float:
+        """The next claim stamp (BACKLOG #5723 design M1), unique within this store instance."""
+        stamp = self._last_claim_stamp = next_claim_stamp(self._last_claim_stamp, now)
+        return stamp
+
+    async def repend_held(
+        self, refs: Sequence[ClaimRef], *, until: float, now: float | None = None
+    ) -> RependReport:
+        """Put back each held ref's row that is still ``inflight`` under the ref's own stamp, under
+        the claims' leader-epoch guard while an epoch is held, in one transaction (BACKLOG #5723
+        design M2; the base protocol states the contract). One ``UPDATE ... FROM`` a ``VALUES`` list
+        per chunk, ``OUTPUT inserted.id`` naming what it matched, then one read of every id it did
+        not match. Each ref binds two values, so a chunk is :data:`_REPEND_REFS_PER_CHUNK` refs:
+        under the 1000-row ``VALUES`` cap and, with the four fixed values and the two epoch-guard
+        values, under the 2100-parameter cap. This backend's claims write no ``owner``, so a row in
+        flight under another stamp is ``unaccounted``, never ``other_node``."""
+        now = time.time() if now is None else now
+        pairs = list(dict.fromkeys((str(rid), float(stamp)) for rid, stamp in refs))
+        if not pairs:
+            return RependReport()
+        epoch_guard = ""
+        epoch_args: tuple[Any, ...] = ()
+        if self._leader_epoch is not None:
+            epoch_guard = _EPOCH_GUARD_CLAIM
+            epoch_args = (self._lease_key, self._leader_epoch)
+        matched: list[str] = []
+        current: dict[str, tuple[str, float, str | None]] = {}
+        async with self._acquire() as conn, self._cursor(conn) as cur:
+            try:
+                for i in range(0, len(pairs), _REPEND_REFS_PER_CHUNK):
+                    chunk = pairs[i : i + _REPEND_REFS_PER_CHUNK]
+                    values = ",".join("(?,?)" for _ in chunk)
+                    await cur.execute(
+                        "UPDATE q SET status=?,"
+                        " attempts=CASE WHEN q.attempts > 0 THEN q.attempts - 1 ELSE 0 END,"
+                        " next_attempt_at=?, updated_at=?, owner=NULL, lease_expires_at=NULL"
+                        " OUTPUT inserted.id"
+                        f" FROM queue q JOIN (VALUES {values}) AS r(id, stamp) ON q.id = r.id"
+                        f" WHERE q.status=? AND q.updated_at = r.stamp{epoch_guard}",
+                        (
+                            OutboxStatus.PENDING.value,
+                            until,
+                            now,
+                            *(v for pair in chunk for v in pair),
+                            OutboxStatus.INFLIGHT.value,
+                            *epoch_args,
+                        ),
+                    )
+                    matched.extend(str(r[0]) for r in await cur.fetchall())
+                put_back = set(matched)
+                rest = list(dict.fromkeys(rid for rid, _s in pairs if rid not in put_back))
+                for i in range(0, len(rest), _REPEND_REFS_PER_CHUNK):
+                    part = rest[i : i + _REPEND_REFS_PER_CHUNK]
+                    await cur.execute(
+                        "SELECT id, status, updated_at FROM queue"
+                        f" WHERE id IN ({','.join('?' * len(part))})",
+                        tuple(part),
+                    )
+                    for r in await cur.fetchall():
+                        current[str(r[0])] = (str(r[1]), float(r[2]), None)
+                await self._commit(conn)
+            except Exception:
+                await conn.rollback()
+                raise
+        return repend_report(pairs, matched, current, owner=None)
 
     async def _open_queue_body(self, cur: Any, row: dict[str, Any], *, alert: bool = True) -> str:
         """The body of queue ``row``, opened under the row's own tag (BACKLOG #2593); the SQLite
@@ -12105,9 +12196,11 @@ class SqlServerStore(ServerCipherWalk):
         now: float | None = None,
         *,
         stage: str = Stage.OUTBOUND.value,
+        held_out: list[ClaimRef] | None = None,
     ) -> OutboxItem | None:
         """Claim the single oldest *due* pending row for one lane at ``stage`` (strict FIFO — the head
-        blocks the lane while it backs off, via the WHERE on the UPDATE). The lane key is stage-aware
+        blocks the lane while it backs off, via the WHERE on the UPDATE). ``updated_at`` is the
+        claim's stamp, and ``held_out`` receives its ref (BACKLOG #5723). The lane key is stage-aware
         (``destination_name`` outbound, ``channel_id`` ingress/routed); ordering is ``seq`` alone
         (seq-only per-lane FIFO, ADR 0059): ``seq`` is a ``BIGINT IDENTITY`` the DB assigns
         monotonically at INSERT (never the random uuid ``id``), so among a lane's live pending rows
@@ -12154,13 +12247,14 @@ class SqlServerStore(ServerCipherWalk):
             " inserted.attempts, inserted.created_at"
             f" WHERE next_attempt_at<=?{epoch_guard}"
         )
+        stamp = self._stamp(now)
         args = (
             stage,
             name,
             OutboxStatus.PENDING.value,
             OutboxStatus.INFLIGHT.value,
-            now,
-            now,
+            stamp,  # updated_at: the claim stamp (BACKLOG #5723)
+            now,  # the due cutoff
             *epoch_args,
         )
         async with self._acquire() as conn, self._cursor(conn) as cur:
@@ -12213,7 +12307,9 @@ class SqlServerStore(ServerCipherWalk):
         # ADR 0082 (#134): the batch delivery body reads the head's created_at for the
         # deterministic BHS-7 (re-run-stable) and the max_wait_ms coalescing deadline, so this
         # claim's OUTPUT projects it and the item carries it.
-        items = await self._open_per_lane([d], stage, now, fifo=True, with_created_at=True)
+        items = await self._open_per_lane(
+            [d], stage, now, stamp, fifo=True, held_out=held_out, with_created_at=True
+        )
         return items[0] if items else None
 
     async def claim_next_fifo_batch(
@@ -12223,6 +12319,7 @@ class SqlServerStore(ServerCipherWalk):
         *,
         stage: str,
         limit: int,
+        held_out: list[ClaimRef] | None = None,
     ) -> list[OutboxItem]:
         """Claim the **contiguous DUE head-prefix** (up to ``limit`` rows) for one lane at ``stage`` in
         ONE commit — the batched cousin of :meth:`claim_next_fifo` (ADR 0058). SQL Server runs the full
@@ -12268,9 +12365,11 @@ class SqlServerStore(ServerCipherWalk):
         every later claimed row aside (BACKLOG #5735). The outbound/delivery lane is never batched — callers pass an
         ingress/routed ``stage`` (the H2 skip-and-complete that the single outbound claim runs in-txn is
         deliberately absent here; ingress/routed rows have ``destination_name`` NULL and never hit it).
-        A negative ``limit`` is refused (BACKLOG #5723)."""
+        A negative ``limit`` is refused (BACKLOG #5723). ``updated_at`` is the claim's stamp, and
+        ``held_out`` receives its refs (BACKLOG #5723 design M1 and M3, :meth:`_open_per_lane`)."""
         check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
+        stamp = self._stamp(now)
         lane_col = self._lane_col(stage)  # code-controlled literal
         # H1 FENCING TOKEN — identical to the single claim: gate the UPDATE on the held leader epoch still
         # being current so a paused/superseded ex-leader claims 0 rows. epoch=None disables the guard.
@@ -12322,7 +12421,7 @@ class SqlServerStore(ServerCipherWalk):
                 )
                 update_args = (
                     OutboxStatus.INFLIGHT.value,
-                    now,  # updated_at
+                    stamp,  # updated_at: the claim stamp (BACKLOG #5723)
                     *due_ids,
                     OutboxStatus.PENDING.value,
                     *epoch_args,
@@ -12346,7 +12445,7 @@ class SqlServerStore(ServerCipherWalk):
         # extra OUTPUT field over the single claim; it is the plaintext FIFO key, never PHI, and is not
         # read as created_at. The worker then iterates strictly oldest-first (it never re-sorts).
         decoded = sorted((dict(zip(columns, r)) for r in rows), key=lambda d: d["seq"])  # noqa: B905
-        return await self._open_per_lane(decoded, stage, now, fifo=True)
+        return await self._open_per_lane(decoded, stage, now, stamp, fifo=True, held_out=held_out)
 
     async def claim_fifo_heads(
         self,

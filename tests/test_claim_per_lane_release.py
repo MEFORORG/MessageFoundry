@@ -101,42 +101,6 @@ def _start_at_two_attempts(tmp_path: pathlib.Path) -> None:
 # --- SQLite: an escaping error re-pends every claimed row ------------------------------------------
 
 
-@_CLAIMS
-async def test_a_failed_set_aside_write_re_pends_every_claimed_row(
-    tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The first claimed row opens; the key service gives no verdict on the next, so the claim sets
-    it aside, and that write fails. The claim re-raises the write's error, and every row it claimed,
-    the one it already opened included, is back to ``pending`` with its attempts undone once. Only
-    the row the error escaped at (with every later row, in a FIFO batch) takes the backoff."""
-    store, cipher = await _open(tmp_path)
-    try:
-        _start_at_two_attempts(tmp_path)
-        cipher.healthy_opens = 0 if claim is _claim_next_fifo else 1
-        real = store.reschedule_claimed
-        calls: list[int] = []
-
-        async def fails_once(*a: Any, **kw: Any) -> None:
-            calls.append(1)
-            if len(calls) == 1:
-                raise OSError("disk I/O error")
-            await real(*a, **kw)
-
-        monkeypatch.setattr(store, "reschedule_claimed", fails_once)
-        with pytest.raises(OSError, match="disk I/O error"):
-            await claim(store)
-        assert _rows(tmp_path) == [("pending", 2)] * 3
-        deferred = _deferred(tmp_path)
-        if claim is _claim_ready:  # rows tie on due time, so which one failed is not fixed
-            assert sorted(deferred) == [False, False, True]
-        elif claim is _claim_next_fifo:
-            assert deferred == [True, False, False]
-        else:  # row one opened and is due again; row two and the row behind it are held
-            assert deferred == [False, True, True]
-    finally:
-        await store.close()
-
-
 async def test_an_unordered_lane_drains_the_rows_claimed_with_a_row_that_always_raises(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -418,12 +382,12 @@ def _server_store(backend: str, released: list[tuple[str, str]]) -> Any:
     return store
 
 
-async def _server_claim(which: str, store: Any) -> Any:
+async def _server_claim(which: str, store: Any, held: list[Any] | None = None) -> Any:
     if which == "claim_ready":
-        return await store.claim_ready(10, stage="ingress", channel_id=_LANE)
+        return await store.claim_ready(10, stage="ingress", channel_id=_LANE, held_out=held)
     if which == "claim_next_fifo":
-        return await store.claim_next_fifo(_LANE, stage="ingress")
-    return await store.claim_next_fifo_batch(_LANE, stage="ingress", limit=10)
+        return await store.claim_next_fifo(_LANE, stage="ingress", held_out=held)
+    return await store.claim_next_fifo_batch(_LANE, stage="ingress", limit=10, held_out=held)
 
 
 def _open_attr(backend: str) -> str:
@@ -461,15 +425,15 @@ def _prepare(backend: str, which: str, store: Any) -> list[str]:
 @_SERVER
 @_SERVER_CLAIMS
 @pytest.mark.parametrize("fault", ["escaping", "set-aside-fails"])
-async def test_a_server_per_lane_claim_releases_every_row_on_an_escaping_error(
+async def test_a_server_per_lane_claim_holds_every_row_for_the_holder_on_an_escaping_error(
     backend: str, which: str, fault: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The error escapes at row two (at row one, for the single FIFO claim). That row, and in a
-    FIFO batch the row behind it, is re-pended with the backoff; every other claimed row is
-    released due at once, the opened row one included."""
+    """The error escapes at row two (at row one, for the single FIFO claim). The claim writes
+    nothing more: it raises the error bare, releases no row, and has already handed every claimed
+    ref to ``held_out``, so the holder's ``repend_held`` puts them back (#5723 design M3)."""
     released: list[tuple[str, str]] = []
     store = _server_store(backend, released)
-    _prepare(backend, which, store)
+    ids = _prepare(backend, which, store)
     # Row one opens and row two is refused; the single FIFO claim takes only row one, refused.
     first = "row-0" if which == "claim_next_fifo" else "row-1"
     monkeypatch.setattr(store, _open_attr(backend), _opener(backend, refuse=lambda i: i != first))
@@ -487,26 +451,19 @@ async def test_a_server_per_lane_claim_releases_every_row_on_an_escaping_error(
         async def no_verdict(*_a: Any, **_kw: Any) -> Any:
             return queue_open_fault(CipherUnavailableError("down"))
 
-        record = store.reschedule_claimed
-        calls: list[int] = []
-
-        async def fails_once(*a: Any, **kw: Any) -> None:
-            calls.append(1)
-            if len(calls) == 1:
-                raise error  # the set-aside write; the re-pend after it lands
-            await record(*a, **kw)
+        async def failing_set_aside(*_a: Any, **_kw: Any) -> Any:
+            raise error
 
         monkeypatch.setattr(store, "_dead_letter_unopenable", no_verdict)
-        monkeypatch.setattr(store, "reschedule_claimed", fails_once)
+        monkeypatch.setattr(store, "repend_held", failing_set_aside)
+    held: list[tuple[str, float]] = []
     with pytest.raises(type(error)) as raised:
-        await _server_claim(which, store)
+        await _server_claim(which, store, held)
     assert raised.value is error
-    expected = {
-        "claim_ready": [("later", "row-2"), ("now", "row-1"), ("now", "row-3")],
-        "claim_next_fifo": [("later", "row-1")],
-        "claim_next_fifo_batch": [("later", "row-2"), ("later", "row-3"), ("now", "row-1")],
-    }[which]
-    assert released == expected
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert released == []
+    assert [i for i, _stamp in held] == ids
+    assert len({stamp for _i, stamp in held}) == 1
 
 
 @_SERVER
@@ -798,11 +755,7 @@ async def test_a_server_pooled_claim_makes_an_engine_error_that_lanes_t17_fault(
 
 # --- the claim stamp, the held refs and the put-back write (#5723 design M1 to M3) -----------------
 
-#: Marks a test of M1 to M3 while the commit it is in has not built them; removed with the build.
-_UNBUILT = pytest.mark.xfail(strict=True, reason="#5723 M1 to M3 are not built at this commit")
 
-
-@_UNBUILT
 async def test_two_claims_of_one_row_in_one_store_never_share_a_stamp(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -825,7 +778,6 @@ async def test_two_claims_of_one_row_in_one_store_never_share_a_stamp(
         await store.close()
 
 
-@_UNBUILT
 @_CLAIMS
 async def test_a_failed_set_aside_write_leaves_every_claimed_row_held_for_the_holder(
     tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
@@ -865,7 +817,6 @@ async def _claim_holding(store: MessageStore, claim: Claim, held: list[Any]) -> 
     return await store.claim_next_fifo_batch(_DEST, stage="outbound", limit=10, held_out=held)
 
 
-@_UNBUILT
 @_CLAIMS
 async def test_an_escaping_claim_error_carries_no_cause_or_context(
     tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
@@ -972,7 +923,6 @@ async def any_store(request: pytest.FixtureRequest, tmp_path: pathlib.Path) -> A
         await opened.close()
 
 
-@_UNBUILT
 async def test_repend_held_reports_each_id(any_store: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """One ref per state: put back by this write (``matched``), already settled or gone
     (``settled``), and in flight under a stamp this holder did not write (``unaccounted``, or on

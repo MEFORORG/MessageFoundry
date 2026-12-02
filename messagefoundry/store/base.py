@@ -90,6 +90,7 @@ from messagefoundry.store.privilege import (
     probe_failure,
     sqlite_not_applicable,
 )
+from messagefoundry.store.queue_tag import ClaimRef, RependReport
 from messagefoundry.store.row_seal import AnyRowSealer, ResealOutcome
 from messagefoundry.store.store import (
     ANY_CLAIM_OWNER,
@@ -642,6 +643,7 @@ class QueueStore(StoreLifecycle, Protocol):
         stage: str = Stage.OUTBOUND.value,
         channel_id: str | None = None,
         destination_name: str | None = None,
+        held_out: list[ClaimRef] | None = None,
     ) -> list[OutboxItem]: ...
 
     async def claim_next_fifo(
@@ -650,6 +652,7 @@ class QueueStore(StoreLifecycle, Protocol):
         now: float | None = None,
         *,
         stage: str = Stage.OUTBOUND.value,
+        held_out: list[ClaimRef] | None = None,
     ) -> OutboxItem | None:
         """Claim the single oldest *due* pending row for one lane at ``stage`` (strict FIFO; the head
         blocks the lane while it backs off). The lane key is stage-aware: ``destination_name`` for
@@ -674,12 +677,19 @@ class QueueStore(StoreLifecycle, Protocol):
         message: the row is set aside the same way and logged at ERROR with its traceback, on every
         backend (BACKLOG #5723 decisions C1 and C2,
         :func:`~messagefoundry.store.queue_tag.classify_open_failure`). :meth:`claim_ready` and
-        :meth:`claim_next_fifo_batch` settle a row the same way. An ``Exception`` that escapes the open step, a failed set-aside write or an
-        engine error included, puts back every row the claim took that is still ``inflight``,
-        with ``attempts`` undone, before it is re-raised (BACKLOG #5723): the row it escaped at,
-        with every later row in a FIFO claim, takes that same backoff, and the others are due at
-        once. A cancellation leaves them ``inflight``. ``queue_tag.release_failed_claim`` says
-        what each leaves where.
+        :meth:`claim_next_fifo_batch` settle a row the same way.
+
+        **The claim stamp and the held refs (BACKLOG #5723 design M1 and M3).** Every per-lane
+        claim (this one, :meth:`claim_ready`, :meth:`claim_next_fifo_batch`) writes ``updated_at``
+        as a stamp unique within the store instance (``max(now, nextafter(last stamp))``), and its
+        items carry it as ``claim_stamp``. Right after its commit it writes each claimed row's ref,
+        ``(id, stamp)``, into ``held_out``. The one error that can escape its open step is a
+        set-aside write that failed or left a row unaccounted; the claim then writes nothing more,
+        empties the opened bodies its frames hold, and raises that error with no cause or context.
+        The holder puts the rows back from ``held_out`` (:meth:`repend_held`). With ``held_out``
+        ``None`` they stay ``inflight`` until ``reset_stale_inflight`` (or, on Postgres, a lease
+        reclaim), as before this change; an engine call site that passes no list leaves them so. A
+        cancellation leaves them ``inflight``.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before
@@ -688,7 +698,13 @@ class QueueStore(StoreLifecycle, Protocol):
         ...
 
     async def claim_next_fifo_batch(
-        self, name: str, now: float | None = None, *, stage: str, limit: int
+        self,
+        name: str,
+        now: float | None = None,
+        *,
+        stage: str,
+        limit: int,
+        held_out: list[ClaimRef] | None = None,
     ) -> list[OutboxItem]:
         """Claim the **contiguous DUE head-prefix** (up to ``limit`` rows) for one lane at ``stage`` in
         ONE commit — the batched cousin of :meth:`claim_next_fifo` (ADR 0058). It takes the ``limit``
@@ -819,6 +835,25 @@ class QueueStore(StoreLifecycle, Protocol):
         never inflate (rows are never processed out of order and never burn retries they didn't
         use). Rows not currently ``inflight`` (already re-pended / dead / done / unknown ids) are
         left untouched — idempotent. Chunked <=500 ids per statement."""
+        ...
+
+    async def repend_held(
+        self, refs: Sequence[ClaimRef], *, until: float, now: float | None = None
+    ) -> RependReport:
+        """Put back the rows a holder claimed, each only while it is still ``inflight`` under its
+        own ref's stamp (BACKLOG #5723 design M2): ``status`` pending, ``attempts`` undone once
+        (floored at 0), ``next_attempt_at = until`` for every re-pended row, owner and lease
+        cleared, ``updated_at = now``. ``seq`` is never re-minted, so the rows keep their lane
+        position. On Postgres a row must also still be owned by this node, and on Postgres and SQL
+        Server the claims' leader-epoch guard applies while an epoch is held. One transaction,
+        chunked by bound variables.
+
+        It then reads every id the write did not match and returns a :class:`RependReport` sorting
+        each ref: ``matched``, ``settled``, ``other_node`` (Postgres only), ``unaccounted`` or
+        ``fenced``. A list mixing refs from several claims is safe, since each ref carries its own
+        stamp. A write that committed and then raised is safe to retry: its rows read as
+        ``settled`` then. The pooled T17 writes do not use this; they keep
+        :meth:`reschedule_claimed` and :meth:`release_claimed`, guarded on status only."""
         ...
 
     async def reschedule_claimed(

@@ -33,9 +33,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Protocol
 
@@ -66,16 +68,19 @@ __all__ = [
     "UNOPENABLE_NOT_WRITTEN_OUTCOME",
     "UNOPENABLE_WRITE_FAILED_OUTCOME",
     "ClaimEngineFault",
+    "ClaimRef",
     "OpenFailureRoute",
     "QueueOpenFault",
+    "RependReport",
     "check_claim_limit",
     "classify_open_failure",
     "engine_fault",
     "fault_text",
+    "next_claim_stamp",
     "no_verdict_fault",
     "queue_open_fault",
-    "release_failed_claim",
     "release_unreturned",
+    "repend_report",
     "set_aside_deadline",
     "CorruptQueueCellError",
     "QueueTagCause",
@@ -91,6 +96,7 @@ __all__ = [
     "raise_bare",
     "report_queue_tag_failure",
     "reseal_unless_tag_failure",
+    "set_aside_held",
     "settle_open_failure",
     "unopenable_log_text",
 ]
@@ -294,23 +300,112 @@ def check_claim_limit(name: str, value: int, floor: int) -> None:
         raise ValueError(f"{name} must be >= {floor}, got {value}")
 
 
+#: One claimed row as its holder knows it (BACKLOG #5723 design M1): the row's ``id`` and the
+#: claim's stamp, the exact ``updated_at`` the claim wrote when it moved the row to ``inflight``.
+#: Nothing rewrites ``updated_at`` while the row stays in flight, so a row still in flight under
+#: that stamp is still this claim's.
+type ClaimRef = tuple[str, float]
+
+
+def next_claim_stamp(last: float, now: float) -> float:
+    """The stamp a claim writes: ``max(now, nextafter(last))``, where ``last`` is the previous
+    stamp this store instance wrote (BACKLOG #5723 approval change 4). So two claims of one row in
+    one store instance never share a stamp, even when the clock or an injected ``now`` repeats."""
+    return max(now, math.nextafter(last, math.inf))
+
+
+@dataclass(frozen=True, slots=True)
+class RependReport:
+    """What one :meth:`~messagefoundry.store.base.QueueStore.repend_held` call found for each ref
+    (BACKLOG #5723 design M2), every id in exactly one set.
+
+    ``matched``: in flight under its own stamp, and put back by this write. ``settled``: no longer
+    in flight, or gone (an earlier write landed, an unknown commit among them). ``other_node``: in
+    flight under another stamp, and Postgres ``owner`` names another node. ``unaccounted``: in
+    flight under another stamp, with no proof another node holds it; always so on SQLite and SQL
+    Server, whose claims write no owner. ``fenced``: in flight under its own stamp, but the write's
+    guard refused it (the leader epoch, or on Postgres the owner)."""
+
+    matched: frozenset[str] = frozenset()
+    settled: frozenset[str] = frozenset()
+    other_node: frozenset[str] = frozenset()
+    unaccounted: frozenset[str] = frozenset()
+    fenced: frozenset[str] = frozenset()
+
+    @property
+    def landed(self) -> bool:
+        """Every ref is put back, settled, or held by another node: nothing is left in flight that
+        this holder may still owe."""
+        return not self.unaccounted and not self.fenced
+
+
+def repend_report(
+    refs: Sequence[ClaimRef],
+    matched: Iterable[str],
+    current: Mapping[str, tuple[str, float, str | None]],
+    *,
+    owner: str | None,
+) -> RependReport:
+    """Sort ``refs`` into a :class:`RependReport` from the ids the write ``matched`` and the
+    ``current`` ``(status, updated_at, owner)`` of each unmatched id, read after the write in the
+    same transaction. ``owner`` is this store's owner where its claims write one (Postgres), else
+    ``None``, and then no row is ever ``other_node``."""
+    put_back = frozenset(matched)
+    settled: set[str] = set()
+    other_node: set[str] = set()
+    unaccounted: set[str] = set()
+    fenced: set[str] = set()
+    for rid, stamp in refs:
+        if rid in put_back:
+            continue
+        row = current.get(rid)
+        if row is None or row[0] != "inflight":
+            settled.add(rid)
+        elif row[1] == stamp:
+            fenced.add(rid)
+        elif owner is not None and row[2] is not None and row[2] != owner:
+            other_node.add(rid)
+        else:
+            unaccounted.add(rid)
+    # A ref whose id another ref of the same call settled or put back is not left owed.
+    unaccounted -= put_back | settled
+    return RependReport(
+        matched=put_back,
+        settled=frozenset(settled),
+        other_node=frozenset(other_node - put_back),
+        unaccounted=frozenset(unaccounted),
+        fenced=frozenset(fenced - put_back),
+    )
+
+
+class _Repender(Protocol):
+    async def repend_held(
+        self, refs: Sequence[ClaimRef], *, until: float, now: float | None = None
+    ) -> RependReport: ...
+
+
+async def set_aside_held(store: _Repender, refs: Sequence[ClaimRef], until: float) -> None:
+    """A per-lane claim's set-aside write (BACKLOG #5735), through ``store.repend_held`` under the
+    claim's own refs (BACKLOG #5723 design M2). A report that is not complete is an error, raised
+    as a failed write is, so it escapes the claim and the holder re-pends the claim's refs."""
+    report = await store.repend_held(refs, until=until)
+    if not report.landed:
+        raise QueueOpenFault(
+            f"the set-aside write left {len(report.unaccounted) + len(report.fenced)} claimed"
+            " row(s) in flight that it could not account for"
+        )
+
+
 class _Releaser(Protocol):
     async def release_claimed(self, ids: Sequence[str], now: float | None = None) -> None: ...
 
-    async def reschedule_claimed(
-        self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
-    ) -> None: ...
 
-
-async def release_unreturned(
-    store: _Releaser, lanes: Iterable[Iterable[Any]], *, until: float | None = None
-) -> None:
-    """Return every row of ``lanes`` that a claim committed but will not return to ``pending``
-    before the claim re-raises an ``Exception`` that escaped its decode, with the claim's
-    ``attempts`` increment undone: through ``store.release_claimed``, due at once, or with
-    ``until`` through ``store.reschedule_claimed``, not due before ``until``.
-    ``claim_fifo_heads`` (BACKLOG #5735) releases every row due at once; the per-lane claims call
-    it through :func:`release_failed_claim` (BACKLOG #5723). The claim committed before it decoded, so without
+async def release_unreturned(store: _Releaser, lanes: Iterable[Iterable[Any]]) -> None:
+    """Return every row of ``lanes`` that ``claim_fifo_heads`` committed but will not return to
+    ``pending`` before the claim re-raises an ``Exception`` that escaped its decode (BACKLOG
+    #5735), through ``store.release_claimed``, due at once, with the claim's ``attempts`` increment
+    undone. The per-lane claims never put rows back themselves: they hand their refs to the holder
+    (BACKLOG #5723 design M3). The claim committed before it decoded, so without
     this every lane's rows stay ``inflight`` and the next claim delivers past them. A cancellation,
     or any other ``BaseException`` that is not an ``Exception``, that escapes the decode never
     reaches this: the claim leaves its rows ``inflight`` then, as the pooled dispatcher's teardown
@@ -329,36 +424,14 @@ async def release_unreturned(
     ids: list[str] = []
     try:
         ids = [str(row["id"]) for rows in lanes for row in rows]
-        if until is None:
-            await store.release_claimed(ids)
-        else:
-            await store.reschedule_claimed(ids, until)
+        await store.release_claimed(ids)
     except Exception as failed:  # noqa: BLE001 -- the error being re-raised must stay the caller's
         _log.error(
             "could not release %d claimed queue row(s) after an error in the claim (%s);"
-            " they stay inflight until lease expiry or the next start",
+            " they stay inflight until the next start, or on Postgres their lease expiry",
             len(ids),
             type(failed).__name__,
         )
-
-
-async def release_failed_claim(
-    store: _Releaser, rows: Sequence[Any], at: int, *, fifo: bool, now: float | None
-) -> None:
-    """Put back the rows of a per-lane claim (``claim_ready``, ``claim_next_fifo``,
-    ``claim_next_fifo_batch``) whose open step an ``Exception`` escaped at ``rows[at]``, before
-    the claim re-raises it (BACKLOG #5723), through :func:`release_unreturned`. The row the error
-    escaped at, and in a FIFO claim every later row, is re-pended with the set-aside backoff
-    (:func:`set_aside_deadline`), so a lane does not re-claim it at once; a FIFO lane stays held
-    behind it, as for any set-aside head. Every other row, the rows ahead of it in a FIFO claim and
-    an unordered claim's other rows, is released due at once, so a row whose handling always
-    raises never traps the rows claimed with it. Nothing caps the retries of that row: it is
-    re-pended with its ``attempts`` undone for as long as its error recurs, and the error
-    re-raised each pass is the only signal."""
-    held = list(rows[at:] if fifo else rows[at : at + 1])
-    rest = list(rows[:at] if fifo else [*rows[:at], *rows[at + 1 :]])
-    await release_unreturned(store, [held], until=set_aside_deadline(now))
-    await release_unreturned(store, [rest])
 
 
 #: The audit action written when a claimed queue row is refused by :func:`open_queue_cell` or a
