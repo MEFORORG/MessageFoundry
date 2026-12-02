@@ -741,10 +741,10 @@ _USERINFO_SPAN = len(_USERINFO_OPENER) + _USERINFO_TAIL_MAX + 1
 #: 65 ms on the worst shapes in ``tests/test_redaction_structured_shapes.py``, against about 5 ms for
 #: the HL7 passes alone. They cost more now: measured for BACKLOG #4899 on one 32-CPU Windows
 #: workstation, one process, the worst shape there (``json-deep``) took 0.18 to 0.21 s a window. That
-#: file pins a linear-growth ratio, and a bound per window counted in walks of a test-owned yardstick
-#: rather than seconds; ``_WINDOW_BUDGET`` there says what it comes to in seconds, and that it moves
-#: with the runner. A line carrying no structured shape pays a few microseconds for their
-#: prefilters and nothing more.
+#: file pins a linear-growth ratio, and a bound per window counted in walks of a test-owned
+#: yardstick, and beside it an absolute thread-CPU ceiling (``_WINDOW_CPU_CEILING_SECONDS``);
+#: ``_WINDOW_BUDGET`` there says what it comes to in seconds, and that it moves with the runner. A
+#: line carrying no structured shape pays a few microseconds for their prefilters and nothing more.
 #:
 #: **BACKLOG #2079 added a second stage (:func:`redact`), which roughly doubles these on text that
 #: carries one of its triggers** (:func:`_needs_widened_stage`: an ``mrn``, a ``0010``, a ``name`` or

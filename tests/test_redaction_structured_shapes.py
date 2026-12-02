@@ -426,17 +426,19 @@ _WINDOW_BUDGET = 40
 #: #4899). Set from the hosted readings of CI run 46831284618 (head a2c146b, the junit property
 #: ``top_cpu_seconds``), where the dearest shape on every runner was ``[json-deep]``. The window
 #: test read it at 0.234 s on ubuntu-latest, 0.177 s on windows-2022 and 0.146 s on windows-2025;
-#: the growth test's large arm, the same 64 KiB of the same shape, read 0.382, 0.240 and 0.188 s.
-#: 1.0 s is about 2.6 times the highest of those six readings. It also sits above what 40 walks
-#: cost in every window reading of that run, 0.35 to 0.82 s, so on those runners the relative
-#: bound fails first and this line binds only where a walk itself costs more than 25 ms.
+#: 0.5 s is about 2.1 times the highest of those three. The growth test's large arm read the same
+#: 64 KiB of the same shape at 0.382, 0.240 and 0.188 s, but those readings belong to a different
+#: test, which does not assert this ceiling. In the window readings of that run, 40 walks cost 0.35
+#: to 0.82 s, so this line binds first on a runner whose 40 walks cost more than 0.5 s, that is
+#: where one walk costs more than 12.5 ms, and the relative bound binds first elsewhere.
 #:
-#: It is thread CPU, read by the same sampler as the relative bound, not the wall-clock 0.5 s that
-#: :data:`_WINDOW_BUDGET` replaced: time the thread spends descheduled is not charged to it. A
-#: shared core's cache and SMT contention, a hypervisor's stolen time, and coverage tracing of
-#: ``messagefoundry`` still are, and the per-call figure is a mean over the passes, not a minimum.
+#: 0.5 s is the number the test on ``main`` asserted, the wall-clock bound :data:`_WINDOW_BUDGET`
+#: replaced, now read on the thread clock by the same sampler as the relative bound: time the
+#: thread spends descheduled is not charged to it. A shared core's cache and SMT contention, a
+#: hypervisor's stolen time, and coverage tracing of ``messagefoundry`` still are, and the per-call
+#: figure is a mean over the passes, not a minimum.
 #: ``test_the_window_cpu_ceiling_fails_a_subject_over_it`` is its control.
-_WINDOW_CPU_CEILING_SECONDS = 1.0
+_WINDOW_CPU_CEILING_SECONDS = 0.5
 
 #: The yardstick's input, as a shape :func:`_hostile` reads: short JSON tokens, 64 KiB of them. A
 #: fixed size, not ``redaction._REDACT_WINDOW``, so a wider window reads as more walks.
