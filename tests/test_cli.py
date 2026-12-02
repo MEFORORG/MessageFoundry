@@ -3341,7 +3341,7 @@ def test_serve_refuses_a_relay_the_smtp_allowlist_omits_at_every_posture(
     captured = capsys.readouterr()
     assert "refusing to start" in captured.err and "[alerts].smtp_allowed_hosts" in captured.err
     assert "Configure the [alerts] SMTP transport" not in captured.err  # it is configured
-    assert "Then clear [alerts].email_to" not in captured.err  # no email_to here, so no such advice
+    assert "MEFOR_ALERTS_EMAIL_TO" not in captured.err  # no email_to here, so no such advice
     assert not [
         line
         for line in (captured.out + captured.err).splitlines()
@@ -3420,16 +3420,18 @@ def test_serve_alert_email_relay_refusal_comes_first_and_names_the_later_checks(
     assert "the security-notification channel check" in err
     # Rules and tiers first, then email_to, in the file and in the environment.
     assert "replace email with webhook" in err
-    assert "never leave a rule's transports = []" in err
-    assert "set its transports = []" in err  # a tier has no mute
+    assert "set mute = true and remove its transports key" in err
+    assert "a tier's transports list overrides the mute" in err  # a tier has no mute of its own
+    assert "Never leave a rule's transports = []" in err
+    assert "cooldown_seconds" in err
     assert err.index("replace email with") < err.index("Then clear [alerts].email_to")
     assert "in the file and in MEFOR_ALERTS_EMAIL_TO" in err
-    # No webhook here, so the none-remains branch applies: mute does nothing, every rule is inert,
-    # and the remedy there is to remove email or delete the rule.
+    # The message prints both branches whatever the config; pin the no-transport one: nothing
+    # sends or acts there, and the remedy drops the transports key rather than leaving [].
     none_remains = err[err.index("Where no transport remains") :]
-    assert "no notifier is built and every rule is inert" in none_remains
-    assert "control_action, escalation tiers and alert instances" in none_remains
-    assert "so mute does nothing there; remove email from each rule and tier" in none_remains
+    assert "no alert notifier is built, so no rule sends or runs its control_action" in none_remains
+    assert "no escalation or alert instance is recorded" in none_remains
+    assert "remove the transports key from each rule and tier that names email" in none_remains
 
 
 def test_serve_starts_with_an_alert_email_relay_the_smtp_allowlist_lists(
