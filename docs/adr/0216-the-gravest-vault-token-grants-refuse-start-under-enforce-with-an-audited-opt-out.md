@@ -215,7 +215,8 @@ this amendment records the decision.
   d20261202T053010258-eb19bb. Such a limit would have turned a probe slow for a reason the Decision
   does not excuse, a code defect or a hung read of the token file among them, into a warning, and
   a slow probe on a token holding root into a pass under `enforce`. So, as before this amendment,
-  elapsed time alone never turns a probe into a reading. Only the Vault client's own per-request
+  the preflight's own clock never turns a probe into a reading; a request the Vault client's
+  timeout ends still reads as a timeout, which only warns. Only the Vault client's own per-request
   timeouts end a request, as they do for the store open, and they do not end everything: at least
   a DNS server that never answers, a reply that trickles in, or a hung read of the token file holds
   the start for as long as it lasts.

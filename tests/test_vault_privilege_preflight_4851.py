@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -650,6 +651,38 @@ async def test_a_probe_raising_a_base_exception_refuses() -> None:
             ),
             10,
         )
+
+
+async def test_a_probe_thread_whose_logging_raises_still_refuses() -> None:
+    """Delivered whatever raises, logging included: with every log call on a probe thread raising,
+    the probe's own failure and the thread's fallback warning both raise, and the start must still
+    get a reading, which refuses under enforce rather than leaving the start waiting."""
+
+    class RaiseOnProbeThreads(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            if threading.current_thread().name.startswith("vault-privilege-probe-"):
+                raise RuntimeError("synthetic logging failure")
+            return True
+
+    def fail(consumer: VaultConsumer) -> VaultTokenReading:
+        raise ValueError("synthetic probe failure")
+
+    raising = RaiseOnProbeThreads()
+    vault_preflight.log.addFilter(raising)
+    try:
+        with pytest.raises(VaultPrivilegeError, match="vault.store"):
+            await asyncio.wait_for(
+                run_vault_privilege_preflight(
+                    _VAULT_SETTINGS,
+                    _AuditStore(),
+                    enforcing=True,
+                    over_grant_accepted=False,
+                    probe=fail,
+                ),
+                5,
+            )
+    finally:
+        vault_preflight.log.removeFilter(raising)
 
 
 async def test_a_cancelled_start_does_not_wait_on_a_probe_thread() -> None:
