@@ -36,7 +36,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -903,6 +903,31 @@ _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 #: control arm scales its own budget to what the runner measures rather than using the real one.
 _KEYWORD_OVERRUN_MS = 500
 
+#: The most room a slow runner gets. Hosted runs read 2519 to 2661 ms on 2026-12-02, on both shapes,
+#: on changes nowhere near the guard. The unit being read at expiry takes longer on a slower runner,
+#: which likely explains them, so the room follows the no-budget control. The cap keeps an absolute
+#: bound however slow the runner is.
+_KEYWORD_OVERRUN_CAP_MS = 1000
+
+
+def _keyword_room_ms(control: int) -> int:
+    """Room past the budget on a runner whose no-budget run spent ``control`` ms: a tenth of it, no
+    less than the floor and no more than the cap."""
+    return min(_KEYWORD_OVERRUN_CAP_MS, max(_KEYWORD_OVERRUN_MS, control // 10))
+
+
+def test_the_keyword_room_never_lets_a_budget_that_does_nothing_pass() -> None:
+    """The room leaves its floor only once the control is past 5000 ms. From there the line, at the
+    2000 ms budget ceiling, is at most six tenths of the control, which is what a budget that does
+    nothing would read."""
+    for control in range(200, 5001, 100):
+        assert _keyword_room_ms(control) == 500
+    for control in range(5010, 60_000, 10):
+        assert 500 < _keyword_room_ms(control) <= 1000
+        assert 2000 + _keyword_room_ms(control) <= control * 6 // 10
+    assert _keyword_room_ms(60_000) == 1000
+
+
 #: The fewest milliseconds the no-budget copy must spend before a budget a fifth of it can be told
 #: apart from noise. Under it the command is too small for this runner, and the test fails rather
 #: than passing on a reading that proves nothing.
@@ -961,9 +986,11 @@ def _with_keyword_budget(source: str, budget: int, replacement: str) -> str:
 # Five runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
 @pytest.mark.timeout(960)
 @pytest.mark.parametrize("shape", sorted(_KEYWORD_GLUED_SHAPES))
-def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str) -> None:
-    """The keyword passes must stop within their budget on a 64K keyword-glued command, on the least
-    of up to three readings.
+def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
+    shape: str, record_property: Callable[[str, object], None]
+) -> None:
+    """The keyword passes must stop within their budget, and the room ``_keyword_room_ms`` gives, on
+    a 64K keyword-glued command. The least of up to three readings is judged.
 
     The real budget's reading alone proves nothing on a runner fast enough to finish under it, so
     the control is scaled to the runner. A copy with no budget measures what the passes spend here;
@@ -976,25 +1003,27 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str
     assert budget <= 2000, f"the keyword budget is {budget} ms, over the hold's ceiling"
     command = _keyword_glued_command(shape)
     assert 65_000 < len(command) <= 65_536
-    # Judge the least of up to three readings. A stall on a shared runner after the budget expires
-    # only adds time, and a guard that ignored its budget would overrun every time: with no budget,
-    # the least of three read 3593 ms here and 9446 on the quoted shape (local, 2026-12-02). An
-    # overrun on only some runs can pass. Hosted windows-2025 runs read 2519 to 2636 ms on no-quote
-    # that day, on changes nowhere near the guard; that a stall caused them is inferred.
-    line = budget + _KEYWORD_OVERRUN_MS
+    control = _keyword_clock_ms(_with_keyword_budget(source, budget, "[long]::MaxValue"), command)
+    record_property("keyword_control_ms", control)
+    assert control >= _KEYWORD_CONTROL_FLOOR_MS, (
+        f"with no budget the keyword passes ran only {control} ms, under the "
+        f"{_KEYWORD_CONTROL_FLOOR_MS} ms floor, so the command does not test the budget here"
+    )
+    # Judge the least of up to three readings, since a stall after the budget expires only adds
+    # time. A guard that ignored its budget reads near the control every time, so wherever the
+    # control is over the line it still fails. An overrun on only some runs can pass.
+    room = _keyword_room_ms(control)
+    line = budget + room
     readings: list[int] = []
     for _ in range(3):
         readings.append(_keyword_clock_ms(source, command))
         if readings[-1] < line:
             break
+    record_property("keyword_budget_readings_ms", readings)
+    record_property("keyword_line_ms", line)
     assert min(readings) < line, (
-        f"the keyword passes ran {readings} ms, each past {budget} ms and "
-        f"{_KEYWORD_OVERRUN_MS} ms of room"
-    )
-    control = _keyword_clock_ms(_with_keyword_budget(source, budget, "[long]::MaxValue"), command)
-    assert control >= _KEYWORD_CONTROL_FLOOR_MS, (
-        f"with no budget the keyword passes ran only {control} ms, under the "
-        f"{_KEYWORD_CONTROL_FLOOR_MS} ms floor, so the command does not test the budget here"
+        f"the keyword passes ran {readings} ms, each past {budget} ms and {room} ms of room, "
+        f"against {control} ms with no budget"
     )
     scaled = control // 5
     scaled_spent = _keyword_clock_ms(_with_keyword_budget(source, budget, str(scaled)), command)
