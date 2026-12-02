@@ -39,6 +39,7 @@ import socket
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from messagefoundry.controlchars import scrub_log_argument, strip_control_chars
 from messagefoundry.exception_origin import (
@@ -48,7 +49,7 @@ from messagefoundry.exception_origin import (
     raised_by_the_engine,
     raised_through,
 )
-from messagefoundry.privilege_check import vault_admin_paths
+from messagefoundry.privilege_check import transit_key_paths, vault_admin_paths
 from messagefoundry.transports.bounded_read import TruncatedResponseError
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,11 @@ class VaultTokenReading:
     problems: tuple[str, ...] = ()
     unexcused: tuple[str, ...] = ()
     token_ref: str | None = field(default=None, repr=False, compare=False)
+    #: The Transit key paths among the paths asked about, this hop's and another's, named by the
+    #: probe rather than guessed from a path's shape (vault BACKLOG #4851).
+    transit_keys: tuple[str, ...] = ()
+    #: The paths another hop calls that this token was asked about (vault BACKLOG #4851).
+    other_paths: tuple[str, ...] = ()
 
     def same_token_as(self, other: VaultTokenReading) -> bool:
         """Whether both readings were taken with the same token. ``False`` when either has no
@@ -285,7 +291,7 @@ def read_vault_token(
     address: Callable[[], str],
     build_client: Callable[[str, str], Any],
     required: Callable[[], Mapping[str, frozenset[str]]],
-    other_keys: Callable[[], Iterable[str]] | None = None,
+    other_required: Callable[[], Iterable[str]] | None = None,
 ) -> VaultTokenReading:
     """Read one token's own policies and capabilities through the engine's client for that hop.
 
@@ -297,10 +303,10 @@ def read_vault_token(
     ``config/secretprovider_vault.py``). The variables and the paths are all read before anything
     is returned, so one run names every one that is missing.
 
-    ``other_keys`` returns the Transit key paths another hop requires, so this token is asked
-    about their own, control and export paths too (vault BACKLOG #4851). A failure to name them is
-    recorded as a problem, not as unexcused, since the other hop's own reading names the cause; the
-    token is then asked about its own keys alone.
+    ``other_required`` returns the paths another hop calls, so this token is asked about them, and
+    about their Transit keys' control and export paths, too (vault BACKLOG #4851). A failure to
+    name them is a problem; it is also unexcused unless it is the engine's own refusal of an unset
+    name, which the other hop's reading names. The token is then asked about its own paths alone.
 
     Every failure is recorded as a problem. One that :func:`excused_failure` does not excuse is
     also named in ``unexcused``, so a code defect swallowed here still refuses an enforcing start."""
@@ -378,23 +384,30 @@ def read_vault_token(
     except Exception as exc:  # Vault answered and refused, or answered in an unexpected shape
         problems.append(_problem(f"token lookup-self failed: {why(exc)}"))
 
+    from messagefoundry.config.secretprovider import SecretProviderError
+    from messagefoundry.store.keyprovider import KeyProviderError
     from messagefoundry.store.keyprovider_vault import TRANSIT_MOUNT
 
     foreign: tuple[str, ...] = ()
-    if other_keys is not None:
+    if other_required is not None:
         try:
-            foreign = tuple(other_keys())
-        except Exception as exc:  # recorded: this token was then not asked about those keys
-            # Not in ``unexcused``: the cause is the other hop's (an unset key name or address),
-            # and that hop's own reading names it. It is a problem here, so this hop never reads
-            # clean, nor resolves an open warning, on a read that skipped the store keys.
+            foreign = tuple(dict.fromkeys(other_required()))
+        except Exception as exc:  # recorded: this token was then not asked about those paths
+            # The engine's own refusal of an unset key name or address is the other hop's cause,
+            # which that hop's own reading names, so it is a problem here and not unexcused. Any
+            # other failure, a code defect included, is unexcused, as everywhere in this probe.
+            # Either way this hop never reads clean on a read that skipped the store's paths.
+            fail_closed = isinstance(exc, (KeyProviderError, SecretProviderError))
+            text = _why(exc) if fail_closed else why(exc)
             problems.append(
                 _problem(
-                    "the store hop's Transit keys could not be named, so this token was not asked "
-                    f"whether it can export or delete them: {_why(exc)}"
+                    "the store hop's Vault paths could not be named, so this token was not asked "
+                    f"whether it can use, export or delete the store key: {text}"
                 )
             )
-    admin = vault_admin_paths(needed, policies, transit_mount=TRANSIT_MOUNT, other_keys=foreign)
+    admin = vault_admin_paths(needed, policies, transit_mount=TRANSIT_MOUNT, other_required=foreign)
+    other_paths = tuple(p for p in foreign if p not in needed)
+    transit_keys = transit_key_paths([*needed, *other_paths], transit_mount=TRANSIT_MOUNT)
     capabilities: dict[str, tuple[str, ...]] = {}
     paths = [*needed, *admin]
     try:
@@ -428,6 +441,8 @@ def read_vault_token(
         problems=tuple(problems),
         unexcused=tuple(unexcused),
         token_ref=token_ref,
+        transit_keys=transit_keys,
+        other_paths=other_paths,
     )
 
 
@@ -462,7 +477,7 @@ def probe_vault(
                 posture=posture,
             ),
             lambda: kv_required_capabilities(consumer.refs),
-            other_keys=functools.partial(_store_transit_keys, settings),
+            other_required=functools.partial(_store_paths, settings),
         )
     from messagefoundry.store.keyprovider_vault import (
         store_vault_address,
@@ -489,28 +504,37 @@ def probe_vault(
 
 def _store_required(kind: str) -> Mapping[str, frozenset[str]]:
     """The paths the store consumer of ``kind`` calls, from the provider's own helper. One map for
-    :func:`probe_vault` and :func:`_store_transit_keys`, so the two cannot disagree."""
+    :func:`probe_vault` and :func:`_store_paths`, so the two cannot disagree."""
     if kind == "transit":
         from messagefoundry.store.crypto_transit import transit_cipher_required_capabilities
 
         return transit_cipher_required_capabilities()
-    from messagefoundry.store.keyprovider_vault import kek_required_capabilities
+    if kind == "kek":
+        from messagefoundry.store.keyprovider_vault import kek_required_capabilities
 
-    return kek_required_capabilities()
+        return kek_required_capabilities()
+    # A new store kind must be routed here, not defaulted to the KEK's paths.
+    raise ValueError(f"no store Vault paths for consumer kind {kind!r}")
 
 
 def _same_vault(a: str, b: str) -> bool:
-    """Whether two configured Vault addresses name one server, read as written: the case and a
-    trailing slash are ignored, and nothing is resolved. Two spellings of one server read as two,
-    and the cost is that the store keys go unasked of the other token, never a false refusal."""
-    return a.rstrip("/").casefold() == b.rstrip("/").casefold()
+    """Whether two configured Vault addresses name one server, read as written: the scheme and
+    host are compared without case, the port and path as written, a trailing slash ignored, and
+    nothing is resolved. Two spellings of one server read as two, and the store's paths then go
+    unasked of the other token: a residual, never a false refusal."""
+    sa, sb = urlsplit(a.rstrip("/")), urlsplit(b.rstrip("/"))
+    return (sa.scheme.casefold(), sa.netloc.casefold(), sa.path) == (
+        sb.scheme.casefold(),
+        sb.netloc.casefold(),
+        sb.path,
+    )
 
 
-def _store_transit_keys(settings: ServiceSettings) -> tuple[str, ...]:
-    """The Transit key paths the store hop requires, when the connector-secret token talks to the
-    same Vault; otherwise none. The connector-secret token is asked about these keys' own, control
-    and export paths too, so a token that never calls the store key still reads over-granted when
-    it can export or delete it (vault BACKLOG #4851). The store consumer is the one
+def _store_paths(settings: ServiceSettings) -> tuple[str, ...]:
+    """The paths the store hop calls, when the connector-secret token talks to the same Vault;
+    otherwise none. The connector-secret token is asked about them, and about their keys' control
+    and export paths, so a token that never calls the store key still reads over-granted when it
+    can decrypt with, export or delete it (vault BACKLOG #4851). The store consumer is the one
     :func:`~messagefoundry.privilege_check.vault_consumers` names, so the dispatch is that
     function's. Raises as the store's helpers do, for an unset address or key name."""
     from messagefoundry.privilege_check import vault_consumers

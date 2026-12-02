@@ -11931,7 +11931,7 @@ def security_loosenings(
                 "allow_over_granted_vault_token",
                 "a Vault token holding a grant in the refusing class (the root policy, or a grant "
                 "on an administrative path or on a Transit key's control, export, backup or "
-                "restore) is permitted to start an enforcing instance (ADR 0216) — the refusal the startup "
+                "restore path, or one that creates, rewrites or deletes a Transit key) is permitted to start an enforcing instance (ADR 0216) — the refusal the startup "
                 "Vault privilege preflight would otherwise raise is acknowledged away",
             )
         )

@@ -32,6 +32,7 @@ from messagefoundry.privilege_check import (
     serve_verdict,
     vault_admin_paths,
     vault_hop,
+    vault_hops,
     vault_preflight_outcome,
 )
 from messagefoundry.privilege_probes import VaultTokenReading, probe_vault, read_vault_token
@@ -122,20 +123,20 @@ def test_a_kv_path_holding_delete_is_not_read_as_a_transit_key() -> None:
 # --- a connector-secret token holding export on the store key ----------------------------------
 
 
-def _kv_reading(vault: _FakeVault, other_keys: Any = None) -> VaultTokenReading:
+def _kv_reading(vault: _FakeVault, other_required: Any = None) -> VaultTokenReading:
     return read_vault_token(
         lambda: _TOKEN,
         lambda: _VAULT_ADDR,
         lambda a, t: vault,
         lambda: {_KV_PATH: frozenset({"read"})},
-        other_keys=other_keys,
+        other_required=other_required,
     )
 
 
 def test_a_secrets_token_that_can_export_the_store_key_refuses() -> None:
     export = f"transit/export/encryption-key/{_KEK}"
     vault = _FakeVault(caps={_KV_PATH: ["read"], export: ["read"]})
-    hop = vault_hop(_KV, _kv_reading(vault, other_keys=lambda: [f"transit/keys/{_KEK}"]))
+    hop = vault_hop(_KV, _kv_reading(vault, other_required=lambda: [f"transit/keys/{_KEK}"]))
     assert any(r.startswith(f"{export} grants read") for r in hop.refusing)
     # The control: without the store's key named, the same grant is never asked about.
     alone = vault_hop(_KV, _kv_reading(_FakeVault(caps={_KV_PATH: ["read"], export: ["read"]})))
@@ -146,35 +147,82 @@ def test_a_secrets_token_that_can_export_the_store_key_refuses() -> None:
 def test_a_secrets_token_that_can_delete_or_rewrite_the_store_key_refuses(cap: str) -> None:
     key = f"transit/keys/{_KEK}"
     vault = _FakeVault(caps={_KV_PATH: ["read"], key: [cap]})
-    hop = vault_hop(_KV, _kv_reading(vault, other_keys=lambda: [key]))
+    hop = vault_hop(_KV, _kv_reading(vault, other_required=lambda: [key]))
     assert any(r.startswith(f"{key} grants {cap}, which creates") for r in hop.refusing)
 
 
 def test_a_secrets_token_reading_the_store_key_only_warns() -> None:
     key = f"transit/keys/{_KEK}"
     vault = _FakeVault(caps={_KV_PATH: ["read"], key: ["read"]})
-    hop = vault_hop(_KV, _kv_reading(vault, other_keys=lambda: [key]))
+    hop = vault_hop(_KV, _kv_reading(vault, other_required=lambda: [key]))
     assert hop.state is HopState.OVER_GRANTED and hop.refusing == ()
-    assert f"{key} grants read; the engine never calls it with this token" in hop.detail
+    assert f"{key} grants read; the engine calls it only with another hop's token" in hop.detail
 
 
-def test_a_failure_naming_the_other_hops_keys_is_a_problem_not_a_clean_read() -> None:
+def test_a_secrets_token_that_can_decrypt_with_the_store_key_refuses() -> None:
+    decrypt = f"transit/decrypt/{_KEK}"
+    vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]})
+    paths = [f"transit/keys/{_KEK}", decrypt]
+    hop = vault_hop(_KV, _kv_reading(vault, other_required=lambda: paths))
+    assert any(r.startswith(f"{decrypt} grants update, which uses another") for r in hop.refusing)
+
+
+def test_one_token_on_both_hops_reports_the_store_grants_once_and_only_warns() -> None:
+    """The owner ruling's shared-token case stays in the warning class with the store's paths
+    asked of the secrets token too: they are the same token's own grants."""
+    caps = _least_caps() | {_KV_PATH: ["read"]}
+    store = _reading(_FakeVault(caps=caps))
+    secrets = _kv_reading(_FakeVault(caps=caps), other_required=lambda: list(_least_caps()))
+    hops = vault_hops([_STORE, _KV], [store, secrets])
+    assert [h.refusing for h in hops] == [(), ()]
+    assert hops[1].detail.count(f"transit/decrypt/{_KEK}") == 1
+
+
+def test_a_failure_naming_the_store_paths_is_a_problem_not_a_clean_read() -> None:
+    from messagefoundry.store.keyprovider import KeyProviderError
+
     def unset() -> list[str]:
-        raise ValueError("no key name")
+        raise KeyProviderError("the store key name is not set")
 
-    reading = _kv_reading(_FakeVault(caps={_KV_PATH: ["read"]}), other_keys=unset)
+    reading = _kv_reading(_FakeVault(caps={_KV_PATH: ["read"]}), other_required=unset)
     assert reading.capabilities
-    assert any("store hop's Transit keys could not be named" in p for p in reading.problems)
+    assert any("store hop's Vault paths could not be named" in p for p in reading.problems)
     assert reading.unexcused == ()
     hop = vault_hop(_KV, reading)
     assert hop.state is HopState.UNOBSERVABLE and hop.partial
 
 
+def test_a_code_defect_naming_the_store_paths_is_unexcused() -> None:
+    def broken() -> list[str]:
+        raise AttributeError("renamed")
+
+    reading = _kv_reading(_FakeVault(caps={_KV_PATH: ["read"]}), other_required=broken)
+    assert reading.unexcused == ("AttributeError",)
+    hop = vault_hop(_KV, reading)
+    assert vault_preflight_outcome(hop, enforcing=True, over_grant_accepted=False) is (
+        PreflightOutcome.REFUSE
+    )
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "same"),
+    [
+        ("https://Vault.Example:8200", "https://vault.example:8200/", True),
+        ("https://vault.example:8200/Proxy", "https://vault.example:8200/proxy", False),
+        ("https://vault.example:8200", "https://other.example:8200", False),
+    ],
+)
+def test_same_vault_reads_addresses_as_written(a: str, b: str, same: bool) -> None:
+    from messagefoundry.privilege_probes import _same_vault
+
+    assert _same_vault(a, b) is same
+
+
 def _probe_kv_keys(monkeypatch: pytest.MonkeyPatch) -> Any:
     seen: dict[str, Any] = {}
 
-    def fake(*args: Any, other_keys: Any = None) -> VaultTokenReading:
-        seen["keys"] = other_keys() if other_keys is not None else None
+    def fake(*args: Any, other_required: Any = None) -> VaultTokenReading:
+        seen["keys"] = other_required() if other_required is not None else None
         return VaultTokenReading()
 
     monkeypatch.setattr("messagefoundry.privilege_probes.read_vault_token", fake)
@@ -190,7 +238,7 @@ def test_probe_vault_hands_the_store_keys_to_the_secrets_probe(
     monkeypatch.setenv("MEFOR_SECRETS_VAULT_ADDR", _VAULT_ADDR + "/")
     keys = _probe_kv_keys(monkeypatch)
     assert f"transit/keys/{_KEK}" in keys
-    assert set(vault_admin_paths({}, (), transit_mount="transit", other_keys=keys)) >= {
+    assert set(vault_admin_paths({}, (), transit_mount="transit", other_required=keys)) >= {
         f"transit/keys/{_KEK}",
         f"transit/export/encryption-key/{_KEK}",
     }
@@ -265,6 +313,26 @@ async def test_the_audit_row_caps_the_refusing_reasons() -> None:
 
 
 # --- the probes are bounded and run side by side -----------------------------------------------
+
+
+async def test_a_probe_raising_a_base_exception_refuses_rather_than_timing_out() -> None:
+    class Stop(BaseException):
+        pass
+
+    def stop(consumer: VaultConsumer) -> VaultTokenReading:
+        raise Stop
+
+    started = time.monotonic()
+    with pytest.raises(VaultPrivilegeError, match="Stop"):
+        await run_vault_privilege_preflight(
+            _VAULT_SETTINGS,
+            _AuditStore(),
+            enforcing=True,
+            over_grant_accepted=False,
+            probe=stop,
+            probe_timeout=30,
+        )
+    assert time.monotonic() - started < 10
 
 
 async def test_a_probe_that_hangs_is_cut_off_and_only_warns() -> None:

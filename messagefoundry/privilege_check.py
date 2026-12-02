@@ -81,6 +81,7 @@ __all__ = [
     "serve_verdict",
     "settings_hops",
     "store_hop",
+    "transit_key_paths",
     "vault_consumers",
     "vault_admin_paths",
     "vault_hop",
@@ -220,18 +221,25 @@ def store_hop(report: StorePrivilegeReport, store: StoreSettings) -> HopPrivileg
 #: write a policy (``sys/policies/acl/`` and the older ``sys/policy/``), attach a policy through an
 #: identity group, mount a secrets or auth engine, mint a token, turn an audit device off, seal
 #: Vault, read or write its storage raw, or reach the root-token generation and rekey endpoints
-#: (vault BACKLOG #4851). Vault serves those two without a token unless
-#: ``disable_unauthed_rekey_endpoints`` is set, so a token clean there does not mean nobody can
-#: start one; a grant there is still a grant nobody needs. The names after the last slash are
-#: placeholders no deployment uses; Vault answers with the policy that would apply to them.
+#: (vault BACKLOG #4851); and attach a policy through an identity entity or alias, write a token
+#: role, or register a plugin. Vault serves the root-generation and rekey endpoints without a
+#: token (``disable_unauthed_rekey_endpoints`` closes only the rekey one to unauthenticated
+#: callers), so a token clean there does not mean nobody can start one; a grant there is still a
+#: grant nobody needs. The names after the last slash are placeholders no deployment uses; Vault
+#: answers with the policy that would apply to them.
 VAULT_ADMIN_PATHS: tuple[str, ...] = (
     "sys/policies/acl/messagefoundry-check-privileges",
     "sys/policy/messagefoundry-check-privileges",
     "identity/group",
     "identity/group/name/messagefoundry-check-privileges",
+    "identity/entity",
+    "identity/entity/name/messagefoundry-check-privileges",
+    "identity/entity-alias",
     "sys/mounts/messagefoundry-check-privileges",
     "sys/auth/messagefoundry-check-privileges",
     "auth/token/create",
+    "auth/token/roles/messagefoundry-check-privileges",
+    "sys/plugins/catalog/messagefoundry-check-privileges",
     "sys/audit/messagefoundry-check-privileges",
     "sys/seal",
     "sys/raw/messagefoundry-check-privileges",
@@ -273,41 +281,46 @@ VAULT_REFUSING_CLASS = (
 )
 
 
+def transit_key_paths(paths: Iterable[str], *, transit_mount: str) -> tuple[str, ...]:
+    """Each of ``paths`` that is a Transit key's own path, ``<mount>/keys/<key>`` with no further
+    segment: a KV path whose mount happens to contain "keys" is not a Transit key. ``transit_mount``
+    is the caller's, so this module stays free of the Vault provider imports."""
+    prefix = f"{transit_mount}/keys/"
+    out = []
+    for path in paths:
+        key = path.removeprefix(prefix)
+        if path.startswith(prefix) and key and "/" not in key:
+            out.append(path)
+    return tuple(dict.fromkeys(out))
+
+
 def vault_admin_paths(
     required: Mapping[str, frozenset[str]],
     policies: Iterable[str],
     *,
     transit_mount: str,
-    other_keys: Iterable[str] = (),
+    other_required: Iterable[str] = (),
 ) -> tuple[str, ...]:
-    """Every path to ask a token about that the engine never calls, in a fixed order.
+    """Every path to ask a token about that the engine never calls with it, in a fixed order.
 
     :data:`VAULT_ADMIN_PATHS`, then a write of each policy the token carries (``sys/policies/acl/``
     and ``sys/policy/``), which the placeholder names cannot catch when a policy grants writes only
-    on names like its own, then each Transit key's control, export, backup and restore paths
-    (:data:`_TRANSIT_KEY_ADMIN`), which would let the token make the store key exportable and read
-    it out. The keys are the ones ``required`` names, and the ones ``other_keys`` names: the Transit
-    key paths ANOTHER hop requires, so a token that never calls the store key is still asked
-    whether it can export it (vault BACKLOG #4851). Such a key's own path is asked about too, so a
-    grant that deletes or rewrites it is seen; :func:`vault_hop` judges that path by
-    :data:`_TRANSIT_KEY_CONTROL_CAPS` alone. At least these: grants on other paths are not read."""
+    on names like its own, then each path ``other_required`` names that ``required`` does not: the
+    paths ANOTHER hop calls (vault BACKLOG #4851), so a connector-secret token is asked whether it
+    can decrypt with, delete or rewrite the store key. Then each Transit key's control, export,
+    backup and restore paths (:data:`_TRANSIT_KEY_ADMIN`), for the keys either set names, which
+    would let the token make the store key exportable and read it out. At least these: grants on
+    other paths are not read."""
     out = list(VAULT_ADMIN_PATHS)
     for policy in policies:
         if policy != "root":  # root is judged on its own, and has no path to write
             out += [f"sys/policies/acl/{policy}", f"sys/policy/{policy}"]
-    # ``transit_mount`` is the caller's: the Transit mount the providers call, so this module stays
-    # free of the Vault provider imports.
+    other = [p for p in other_required if p not in required]
+    out += other
     prefix = f"{transit_mount}/keys/"
-    for path, foreign in [*((p, False) for p in required), *((p, True) for p in other_keys)]:
-        # Only the Transit mount's key metadata path, <mount>/keys/<key> with no further segment:
-        # a KV path whose mount happens to contain "keys" is not a Transit key.
+    for path in transit_key_paths([*required, *other], transit_mount=transit_mount):
         key = path.removeprefix(prefix)
-        if path.startswith(prefix) and key and "/" not in key:
-            if foreign and path not in required:
-                out.append(path)
-            out += [
-                template.format(mount=transit_mount, key=key) for template in _TRANSIT_KEY_ADMIN
-            ]
+        out += [template.format(mount=transit_mount, key=key) for template in _TRANSIT_KEY_ADMIN]
     return tuple(dict.fromkeys(out))
 
 
@@ -482,9 +495,7 @@ def vault_hop(
         got = set(reading.capabilities[path])
         excess = got - needed - {"deny"}  # needed never holds root, so a root grant is excess
         missing = set() if "root" in got else needed - got
-        # A Transit key's own path is one whose config path was asked about too, so no mount name
-        # is needed here to tell it from a KV path.
-        is_key = f"{path}/config" in reading.admin_paths
+        is_key = path in reading.transit_keys
         control = excess & _TRANSIT_KEY_CONTROL_CAPS if is_key else set()
         if control:
             grave.append(
@@ -495,23 +506,33 @@ def vault_hop(
             over.append(f"{path} also grants {_caps(excess - control)} (needs {_caps(needed)})")
         if missing:
             notes.append(f"{path} lacks {_caps(missing)}, so the engine's own call would fail")
+    # A path a hop holding this same token calls is that hop's grant: the shared-token loop below
+    # reports it, in the warning class the owner ruling puts a shared token in.
+    shared_paths = {p for other in (shared or {}).values() for p in other.required}
     for path in reading.admin_paths:
         extra = set(reading.capabilities.get(path, ())) - {"deny"}
-        if f"{path}/config" in reading.admin_paths:
+        if path in shared_paths or not extra:
+            continue
+        if path in reading.other_paths and path in reading.transit_keys:
             # Another hop's Transit key: only a grant that creates, rewrites or deletes it is in
             # the refusing class, as on the hop's own key path above; any other grant warns.
             control = extra & _TRANSIT_KEY_CONTROL_CAPS
             if control:
                 grave.append(
                     f"{path} grants {_caps(control)}, which creates, rewrites or deletes the key; "
-                    "the engine never calls it with this token"
+                    "the engine calls it only with another hop's token"
                 )
             if extra - control:
                 over.append(
-                    f"{path} grants {_caps(extra - control)}; the engine never calls it with this "
-                    "token"
+                    f"{path} grants {_caps(extra - control)}; the engine calls it only with "
+                    "another hop's token"
                 )
-        elif extra:
+        elif path in reading.other_paths:
+            grave.append(
+                f"{path} grants {_caps(extra)}, which uses another hop's key; the engine calls it "
+                "only with that hop's token"
+            )
+        else:
             grave.append(f"{path} grants {_caps(extra)}; the engine never calls it")
     for other_hop, other in (shared or {}).items():
         for path in other.required:
@@ -552,7 +573,8 @@ def vault_hop(
     else:
         state = HopState.CLEAN
     # What could not be read comes right after the refusing reasons, so a detail cut to a length
-    # cap (the log line, the audit row) still says the token was read only in part.
+    # cap (the log line, the audit row) keeps it unless those reasons alone fill the cap; the
+    # audit row and the log line also carry ``partial`` on their own.
     parts = [
         *(f"over-granted, refusing class: {g}" for g in grave),
         *(f"could not observe: {p}" for p in unread),

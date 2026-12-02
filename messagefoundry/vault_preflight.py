@@ -44,6 +44,7 @@ sent.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import threading
@@ -198,13 +199,26 @@ async def _probe_all(
 
     async def bounded(consumer: VaultConsumer) -> VaultTokenReading:
         done: asyncio.Future[VaultTokenReading] = loop.create_future()
+        context = contextvars.copy_context()
 
         def deliver(reading: VaultTokenReading) -> None:
             if not done.done():  # cancelled by the bound, so nobody reads it
                 done.set_result(reading)
 
         def run() -> None:
-            reading = _probe_one(consumer, probe)
+            try:
+                # Under the caller's context, as asyncio.to_thread would run it.
+                reading = context.run(_probe_one, consumer, probe)
+            except BaseException as exc:  # noqa: BLE001 - _probe_one catches Exception; this is the rest
+                # Delivered rather than lost, so it is not read as a timeout, which only warns: a
+                # BaseException is not one the ruling excuses, so it refuses under enforce.
+                name = type(exc).__name__
+                log.warning(
+                    "vault privilege preflight: %s: the probe raised %s", consumer.hop, name
+                )
+                reading = VaultTokenReading(
+                    problems=(f"the probe raised {name}",), unexcused=(name,)
+                )
             try:
                 loop.call_soon_threadsafe(deliver, reading)
             except RuntimeError:  # the loop closed after the bound gave up on this probe
@@ -268,10 +282,11 @@ async def run_vault_privilege_preflight(
             log.info("vault privilege preflight: %s %s", hop.hop, hop.state.value)
         else:
             log.warning(
-                "vault privilege preflight: %s %s, enforcing=%s: %s%s",
+                "vault privilege preflight: %s %s, enforcing=%s, partial=%s: %s%s",
                 hop.hop,
                 hop.state.value,
                 enforcing,
+                hop.partial,
                 scrub_log_argument(hop.detail[:_AUDIT_DETAIL_LIMIT]),
                 "; REFUSING to start" if refusing else "",
             )

@@ -13939,8 +13939,8 @@ def create_managed_app(
             # server principal), so the default single-node path is a log line and nothing else.
             # BACKLOG #2903 (ADR 0216, ASVS 13.2.2): then probe each Vault token the engine uses, with the
             # probe check-privileges runs and a client from the provider's own constructor, in the same
-            # try and so under the same teardown. Under [security].enforcement=enforce the root policy or any grant
-            # on an administrative path refuses unless [security].allow_over_granted_vault_token accepts
+            # try and so under the same teardown. Under [security].enforcement=enforce a grant in the refusing
+            # class (privilege_check.VAULT_REFUSING_CLASS) refuses unless [security].allow_over_granted_vault_token accepts
             # it (audited), and so does a probe failure that is not a network failure, a timeout or a
             # 403, which the opt-out does not lift; every other finding warns and audits
             # (vault_preflight_outcome). Every finding raises vault_privilege_warning, and a clean read
