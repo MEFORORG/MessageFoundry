@@ -64,7 +64,7 @@ POST /ui/approvals/{approval_id}/approve	approval_id	path	-	-
 POST /ui/approvals/{approval_id}/reject	approval_id	path	-	-
 POST /ui/approvals/{approval_id}/resolve/{outcome}	approval_id	path	-	-
 POST /ui/approvals/{approval_id}/resolve/{outcome}	outcome	path	-	-
-POST /ui/connections/{name}/flag	name	path	connection	422
+POST /ui/connections/{name}/flag	name	path	-	-
 POST /ui/connections/{name}/purge/{scope}	name	path	connection	422
 POST /ui/connections/{name}/purge/{scope}	scope	path	-	-
 POST /ui/connections/{name}/restart	name	path	connection	422

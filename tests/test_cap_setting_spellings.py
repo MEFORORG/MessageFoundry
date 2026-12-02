@@ -681,7 +681,7 @@ def _timer(over: dict[str, Any]) -> TimerSource:
 
 
 def _ftp(over: dict[str, Any]) -> RemoteFileSource:
-    settings = {**Ftp(host="ftp.example.com", remote_dir="/in").settings, **over}
+    settings = {**Ftp(host="127.0.0.1", remote_dir="/in").settings, **over}
     src = build_source(
         Source(type=ConnectorType.REMOTEFILE, settings=settings),
         egress=EgressSettings(deny_by_default=False),

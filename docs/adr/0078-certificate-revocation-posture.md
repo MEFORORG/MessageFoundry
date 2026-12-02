@@ -239,7 +239,9 @@ are **byte-identical**. This reuses `config/tls_policy.py`, mirroring the #200/A
   `HopPosture` (`current_hop_posture`, stamped by `build_check_registry`'s `active_hop_posture` scope,
   and by the runner around its live builds when `serve` starts the graph) and reads the blanket
   `MEFOR_TLS_REVOCATION_ATTESTED` env into a field of its own. No-op when the posture is unstamped (a
-  direct test build, or an embedding that stamps none), identical to the #200 `InsecureHopGuard`.
+  direct test build, or an embedding that stamps none). *(Until 2026-12-02 this added "identical to the
+  #200 `InsecureHopGuard`". That guard judges an unstamped posture as enforcing since BACKLOG #4527, so
+  the two now differ.)*
   *(Until 2026-10-26 this said the guard folds the env into the per-connection attestation, which
   BACKLOG #299 undid, and that it no-ops in "a live serve build after the pre-flight", with the
   build-check gate as the authority there. `serve` runs no such pre-flight, and its live builds are

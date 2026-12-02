@@ -532,6 +532,30 @@ two hospital engines and the DR engine. Give each an **identical config dir** an
   identical-config check** below (a divergent DR config dead-letters rows on promotion). This cold
   posture is the deliberate counterpart to the cross-WAN-leadership hazard above; the two hospital
   engines, both warm and active-eligible, are what actually cover in-hospital engine failover.
+  **Stopped is not enough: set the DR engine's service to manual start.** `install-service.ps1`
+  sets the service to start automatically (`SERVICE_AUTO_START`) on every run, a re-run over an
+  existing service included, so a stopped DR engine starts by itself at its next reboot, against the
+  cold posture. A manual start type lasts only until the installer's next run, so set it again after
+  every run of the installer: run this on the DR engine VM, in an elevated PowerShell, because
+  changing a service's start type needs one. It matches
+  the service by its exact name, as the installer does, because `-Name` also matches a display name;
+  put your `-ServiceName` in `$n` if you changed it from the default `MessageFoundry`. If the change
+  fails, for example in a shell that is not elevated, `-ErrorAction Stop` ends the line at the error,
+  so it never prints the readback as if the change had been made:
+
+  ```powershell
+  if ([Environment]::MachineName -ne '<DR-ENGINE-HOST>') { Write-Host "STOP     this must run on <DR-ENGINE-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { $n = 'MessageFoundry'; $svc = Get-Service | Where-Object { $_.Name -eq $n }; if (-not $svc) { Write-Host "STOP     no service is named $n here; nothing changed" } else { Set-Service -InputObject $svc -StartupType Manual -ErrorAction Stop; Get-Service | Where-Object { $_.Name -eq $n } | Select-Object Name, Status, StartType } }
+  ```
+
+  A manual start type stops only the start at boot. A manual service still starts on demand, so the
+  §6 runbook's start step starts it, and so do at least these: the `Restart-Service` and
+  `Start-Service` lines in [SERVICE.md](SERVICE.md), the `Start-Service` line the installer prints
+  as its next step, and the restart after a re-run of the installer in
+  [REMOTE-CONSOLE.md](REMOTE-CONSOLE.md). While a §6 activation has the DR engine carrying the
+  traffic, a manual start type means a reboot of its VM leaves no engine running: run the same line
+  with `-StartupType Automatic` once it is up (§6 runbook step 5), and with `Manual` again at
+  failback. Setting `Manual` does not stop the service; the line in failback's engine-side step 2
+  sets it and stops the service.
 - Timing defaults (`[…]` = `[cluster]`, with the invariant `heartbeat < fence < ttl` enforced at
   config load): `heartbeat_seconds = 10`, `leader_fence_timeout_seconds = 20`,
   `leader_lease_ttl_seconds = 30`, `node_timeout_seconds = 30`. `[store].pool_size ≥ 2` is
@@ -673,7 +697,7 @@ Document which pattern you chose; the §6 runbook's sender-repoint step executes
 | Failure | Automatic behavior | Operator action |
 |---|---|---|
 | **Hypervisor host holding the SQL primary dies** | AG fails over automatically to the local sync secondary. Detection is bounded by the 20–30 s default timeouts plus redo drain, and runs longer if you raised the WSFC thresholds (§7.3), so substitute your own numbers. The engine rides the outage per §5.2, likely a self-fence and listener bounce that self-heals. Anti-affinity guarantees the engine and the other replica were elsewhere. | Verify `/cluster/nodes` and AG dashboard; check for stuck in-flight (§5.3) and restart the active engine service if any; restore host → replica rejoins and catches up. |
-| **Hypervisor host holding the active engine dies** | A non-leader acquires the lease after ≤ `leader_lease_ttl_seconds` (30 s) — the **surviving hospital engine or the DR engine, whichever renews first**, unless you have made the DR engine non-promotable (`[cluster].promotable = false`, §5.1); on-promotion recovery re-pends the dead node's in-flight rows (~7 s measured functional failover). VIP/route follows via the TCP health check. Hypervisor HA also restarts the dead VM (minutes, crash-consistent) — it comes back as a non-leader. DB untouched. | **Verify which engine won** (`/cluster/nodes`). With a second hospital engine present, promotion should stay in-hospital — confirm it did. **If the DR engine took the lease while the AG primary is still hospital-local, you now have a cross-WAN active engine** (§5.1/§3.3): execute **engine failback** — clean-restart the DR engine service so a hospital engine re-acquires (§6 *Failback*), then stop the DR engine cold again (§5.1). Confirm the VIP/route followed and dispositions are flowing. |
+| **Hypervisor host holding the active engine dies** | A non-leader acquires the lease after ≤ `leader_lease_ttl_seconds` (30 s) — the **surviving hospital engine or the DR engine, whichever renews first**, unless you have made the DR engine non-promotable (`[cluster].promotable = false`, §5.1); on-promotion recovery re-pends the dead node's in-flight rows (~7 s measured functional failover). VIP/route follows via the TCP health check. Hypervisor HA also restarts the dead VM (minutes, crash-consistent) — it comes back as a non-leader. DB untouched. | **Verify which engine won** (`/cluster/nodes`). With a second hospital engine present, promotion should stay in-hospital — confirm it did. **If the DR engine took the lease while the AG primary is still hospital-local, you now have a cross-WAN active engine** (§5.1/§3.3): execute **engine failback** — stop the DR engine cold, with §6 *Failback* engine-side step 2, its `/cluster/nodes` check first, so its clean stop releases the lease and a hospital engine re-acquires it (§6 *Failback*, routine case). Confirm the VIP/route followed and dispositions are flowing. |
 | **Planned local AG failover (patching)** | Planned manual failover between R1↔R2, no data loss. Engine sees a short DB outage — §5.2's 10 s case if quick. | Schedule in a quiet window; afterwards check stuck in-flight; drill this quarterly (it doubles as the §5.3 reconnect drill). |
 | **Local sync secondary lost** (host/storage) | After the ~10 s session timeout the primary marks it `NOT SYNCHRONIZING` and keeps committing (`REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0`). **Running exposed:** no local automatic failover until it's back and resynchronized. | Alert + restore redundancy promptly. If it's *slow* rather than dead, commits are waiting on it (`HADR_SYNC_COMMIT`) — consider flipping it async while remediating. |
 | **Both local DB replicas lost, engines alive** (partial site loss — storage/rack; R1 *and* R2 gone, the hospital engines still up) | No automatic failover: with both sync replicas gone the AG has no synchronized local target, and R3 is async (no auto-failover). Ingress commits fail, so the engines stop ACKing and run their store-error retry loops (§5.2); nothing is accepted-and-dropped. | Do **not** let the engines thrash a half-dead AG. In order: **(1) stop the engine services** (both hospital engines) to quiesce commit retries; **(2) force the AG** to R3 (`FORCE_FAILOVER_ALLOW_DATA_LOSS`, forcing quorum first per §4.3/§6 if quorum was lost); **(3) verify via `/cluster/nodes`** that exactly one engine holds the lease, then start it against the now-DR primary — accepting this is cross-WAN operation (§9). RPO per the §6 forced-failover loss statement. |
@@ -707,8 +731,28 @@ Document which pattern you chose; the §6 runbook's sender-repoint step executes
 5. **Start the DR engine service.** In steady state the DR engine runs **cold** (§5.1), so it is
    *not* already competing for the lease — **start its NSSM service now**, after (a) confirming the
    listener resolves to the DR subnet (step 4) and (b) running the **identical-config check** (§5.1)
-   so promotion does not dead-letter rows. On start it acquires the lease within ≈ one heartbeat and
-   on-promotion `reset_stale_inflight` re-pends in-flight rows. Repoint senders per the §5.4 pattern:
+   so promotion does not dead-letter rows. On start it acquires the lease within ≈ one heartbeat
+   and on-promotion `reset_stale_inflight` re-pends in-flight rows. Any
+   `[cluster].acquire_delay_seconds` set on it (§5.1) counts from when the dead leader's lease
+   expired, on the database's clock, not from this start: if the lease expired less than that delay
+   ago, the claim waits out the remainder. If that is too long, lower it in its service config before the start, since a node reads it once,
+   at start; a
+   `MEFOR_CLUSTER_ACQUIRE_DELAY_SECONDS` in the service's environment wins over the file, so change
+   or remove it there if one is set.
+   Edit the service's environment with the read, edit and write-back steps in
+   [SERVICE.md](SERVICE.md#start--stop--status), because `nssm set AppEnvironmentExtra` replaces the whole list.
+   A service reads its environment only when it starts, so if it is running, restart it after you change it.
+   The claim holds only for a promotable
+   node: a DR engine set `[cluster].promotable = false` (§5.1) never acquires or renews the lease,
+   so this start leaves it a non-leader and, with the hospital engines down, the cluster with no
+   leader. So if you set it non-promotable, make it promotable before you start it: set
+   `[cluster].promotable = true` in the service config its service reads (the installer's
+   `-ServiceConfig`, [SERVICE.md](SERVICE.md)). A `MEFOR_CLUSTER_PROMOTABLE` variable in the
+   service's environment wins over the file, so change or remove it there if one is set, and after
+   the start confirm the node shows `promotable: true` on `/cluster/nodes`. A node reads that setting
+   once, when it starts, so if its service is already running, restart it rather than start it. Once the service is up,
+   set its start type to automatic with the §5.1 line, written with `-StartupType Automatic`, so a
+   reboot of its VM while it carries the traffic starts it again. Repoint senders per the §5.4 pattern:
    a global LB / GSLB follows automatically via the health check *once the service is up*; per-DC
    VIPs execute the sender cutover list; with RHI, **advertise the DR /32** now.
 6. **Verify the hospital-side /32 was withdrawn.** If the hospital site advertised the MLLP VIP as a
@@ -729,8 +773,10 @@ engine** (the #2 hospital engine, or worse the DR engine) win the lease while th
 left the hospital. Nothing on the SQL side moved, so there is nothing to resync — **just move
 leadership back**: confirm the configs are identical (§5.1), then **cleanly restart the misplaced
 engine service**. Its clean stop releases the lease immediately and the intended engine promotes in
-≈ one heartbeat (§5.3). If the misplaced engine was the **DR** engine, **stop it cold again**
-afterward (§5.1). Use this whenever §6's active-engine-death row flags a cross-WAN leader; the full
+≈ one heartbeat (§5.3). If the misplaced engine was the **DR** engine, **stop it cold instead of
+restarting it**, with engine-side step 2 below, its `/cluster/nodes` check first; its line sets manual start and stops it. Its
+clean stop releases the lease the same way, and a stopped engine cannot race for it again; the §5.1
+line alone sets manual start and leaves it running. Use this whenever §6's active-engine-death row flags a cross-WAN leader; the full
 SQL + engine sequence below applies only after an actual DR *database* activation.
 
 **SQL side.** Microsoft's forced-failover doc covers the sequence. In outline: rejoin and resume
@@ -755,9 +801,24 @@ So **before you RESUME** the old primary:
 
 1. Confirm the two engine configs are **identical** before promoting (§5.1; a divergent config can
    dead-letter rows on promotion).
-2. **Cleanly restart the DR engine service.** The clean stop releases the lease immediately, and
-   the primary-DC standby promotes in ≈ one heartbeat. This is §5.3's recovery mechanism, used
-   deliberately as the failback lever.
+2. **Stop the DR engine cold (§5.1).** First confirm on `/cluster/nodes` that a primary-DC engine
+   is running and promotable: with none, stopping the DR engine leaves the cluster with no leader.
+   If you made the DR engine promotable at activation (runbook step 5), set `[cluster].promotable =
+   false` in its service config again, so a later stray start cannot take the lease. Also undo
+   any activation change to `acquire_delay_seconds` in the file, and to `MEFOR_CLUSTER_PROMOTABLE`
+   or `MEFOR_CLUSTER_ACQUIRE_DELAY_SECONDS` in the service's environment
+   ([SERVICE.md](SERVICE.md#start--stop--status)). Then run this
+   on the DR engine VM, in an elevated PowerShell, with the same `$n` as the §5.1 line. It sets the
+   start type back to manual and stops the service. The clean stop releases the lease immediately,
+   and the primary-DC standby promotes in ≈ one heartbeat: this is §5.3's recovery mechanism, used
+   deliberately as the failback lever. A stopped engine cannot race for the lease again, as a
+   restarted one can. If either change fails, `-ErrorAction Stop` ends the line at that error, so
+   the readback prints only once both are made:
+
+   ```powershell
+   if ([Environment]::MachineName -ne '<DR-ENGINE-HOST>') { Write-Host "STOP     this must run on <DR-ENGINE-HOST>, but this is $([Environment]::MachineName); nothing ran" } else { $n = 'MessageFoundry'; $svc = Get-Service | Where-Object { $_.Name -eq $n }; if (-not $svc) { Write-Host "STOP     no service is named $n here; nothing changed" } else { Set-Service -InputObject $svc -StartupType Manual -ErrorAction Stop; Stop-Service -InputObject $svc -ErrorAction Stop; Get-Service | Where-Object { $_.Name -eq $n } | Select-Object Name, Status, StartType } }
+   ```
+
 3. Verify the primary-DC node reports `role == "primary"` on `/cluster/nodes`, and that the
    listener DNS has flipped back to the primary subnet (the step-4 `Resolve-DnsName` check, run
    from the primary-DC engine VM).

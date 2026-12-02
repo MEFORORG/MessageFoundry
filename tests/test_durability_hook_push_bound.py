@@ -102,9 +102,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+#: How far below ``time.time()`` a census starts. On Linux psutil builds a creation time from
+#: ``/proc/stat``'s ``btime``, which the kernel truncates to whole seconds, plus the start time
+#: truncated to clock ticks, so a process can read up to about 1.01s EARLIER than it started. A 1.0s
+#: margin then misses one started within a tick of the cut, and psutil caches the value per process,
+#: so every later poll misses it too: CI run 46868850826, "the teardown census did not see the frozen
+#: process". A wall-clock step back by more than the margin is not covered. The needles alone tie a
+#: process to its test, so a wider margin admits no other test's process.
+CENSUS_MARGIN = 3.0
 #: Nothing this file starts predates its import, so older processes are skipped unread: see
 #: ``_ours`` for what a full command-line walk costs on a loaded box.
-_IMPORTED = time.time() - 1.0
+_IMPORTED = time.time() - CENSUS_MARGIN
 
 
 def _matching(token: str) -> list[str]:
@@ -300,7 +308,7 @@ def token(tmp_path: Path, jobs: list[int]) -> Iterator[str]:
     outlives it -- on failure as well as on success."""
     value = uuid.uuid4().hex[:12]
     # A margin below now, so a process started in this same instant still counts as this test's.
-    since = time.time() - 1.0
+    since = time.time() - CENSUS_MARGIN
     try:
         yield value
     finally:
@@ -497,7 +505,7 @@ def test_the_TEARDOWN_ends_a_SUSPENDED_process_frozen_before_it_ran(
     job. On Windows it is created suspended and never resumed, which is what a shell killed between
     ``CreateProcess(CREATE_SUSPENDED)`` and the resume leaves; elsewhere it is stopped on start. The
     census must SEE it first, or "nothing survived" would only mean nothing was found."""
-    since = time.time() - 1.0
+    since = time.time() - CENSUS_MARGIN
     frozen = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
         [sys.executable, "-c", "import time; time.sleep(60)", token],
         cwd=tmp_path,

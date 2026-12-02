@@ -3038,12 +3038,15 @@ def _with_source(result: CheckResult, note: str | None) -> CheckResult:
 
 
 def _settings_error(exc: Exception) -> str:
-    """A ``load_settings`` failure for a check detail, with no configured value in it.
+    """A ``load_settings`` failure for a check detail, without pydantic's ``input`` in it.
 
-    ``str(exc)`` on a pydantic error prints ``input_value=``, so an unquoted numeric password would land
-    in check output and any CI log (BACKLOG #1182). Every check's settings arm goes through the one
-    designated renderer, :func:`~messagefoundry.config.settings.settings_error_detail`. Imported
-    lazily, as every engine import in this module is."""
+    ``str(exc)`` on a pydantic error from a model that does not hide its input prints
+    ``input_value=``, so an unquoted numeric password could land in check output and any CI log
+    (BACKLOG #1182); the settings models hide it themselves since BACKLOG #296, and this is the
+    second layer. Every check's settings arm goes through the one designated renderer,
+    :func:`~messagefoundry.config.settings.settings_error_detail`, which drops pydantic's ``input``
+    but not a value an error's own message quotes; its docstring names at least some messages that
+    quote one. Imported lazily, as every engine import in this module is."""
     from messagefoundry.config.settings import settings_error_detail
 
     return settings_error_detail(exc)

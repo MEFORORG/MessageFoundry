@@ -116,7 +116,8 @@ listed, so a new family is a new file and never an edit to a shared table:
 - **Endpoints** (`harness/endpoints/<family>.py`) -- the ports and directories a graph under
   `harness/config/` binds. The graph reads each one through the engine's own `env("harness_<key>",
   default=...)` and imports nothing from the harness; the harness resolves the same name as
-  `--endpoint KEY=VALUE`, then the `MEFOR_VALUE_HARNESS_<KEY>` environment variable, then the
+  `--endpoint KEY=VALUE`, then the `MEFOR_VALUE_HARNESS_<KEY>` environment variable (set blank, it
+  is refused rather than defaulted, because the engine reads a blank as a value), then the
   documented default (`mllp_in` is 2575, `file_in` is `./harness_io/in`, and so on). A test holds
   every graph default equal to its endpoint default (or, where a graph casts a port into a URL, to
   that cast of it). The engine applies `MEFOR_VALUE_*` only with an
