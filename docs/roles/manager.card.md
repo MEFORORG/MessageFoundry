@@ -78,7 +78,7 @@ least-privilege spelling is the broken one, which is why it survives review.
    korus's wiki scripts by path with the stores CLAUDE.md section 5 names: the defaults fail here.
    How: korus `roles/WIKI.md`.
 3. Read the ledger at the vault's `origin/main` before briefing. Here it is a stub.
-4. A Repair Manager reads `docs/roles/GOVERNANCE.md` on arrival.
+4. Repair Manager: read `docs/roles/GOVERNANCE.md` on arrival.
 
 ## Before you claim it works
 
@@ -110,7 +110,7 @@ working tree:
     git -C <korus clone> show origin/main:roles/COMMON.md
     git -C <korus clone> show origin/main:roles/MANAGER.md
 
-CLAUDE.md section 5 governs where korus disagrees with it about this repository. Where a korus
+CLAUDE.md section 5 wins where `COMMON.md` and it disagree about this repository. Where a korus
 playbook and `COMMON.md` disagree, CLAUDE.md section 5 says which wins.
 
 Apply the driver and empower rules by default; load both skills at session start. While

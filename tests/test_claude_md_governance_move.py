@@ -17,6 +17,10 @@ with a control that runs it on a changed copy in memory and shows it fails:
      finding aid, the header text, a card pointer or the Lander card's five safeguards go missing.
   4. Banned phrases appear in the header or a stub: text saying the standing delegation governs who
      decides, or the refusal section an earlier revision carried.
+  5. The always-loaded text stops warning that a write-access push leaves auto-merge armed, or
+     loses the ``--disable-auto`` step, or the cards, METHOD.md or AUTONOMY-PLAN.md stop naming
+     ``docs/roles/GOVERNANCE.md`` where the Lander's hold of 2026-12-02 asked.
+  6. The manager card gains an arrival step beyond its one line scoped to the Repair Manager.
 """
 
 from __future__ import annotations
@@ -132,7 +136,19 @@ METHOD_TEXT = (
 #: outside both stubs, as well as in the moved text.
 ALWAYS_LOADED = (
     "**A write-access push leaves auto-merge armed**",
-    "disarm first with `gh pr merge <N> --disable-auto` and read the state back",
+    "the Lander first disarms with `gh pr merge <N> --disable-auto` and reads the state back",
+)
+#: METHOD.md's four "current rules win" lines, each naming GOVERNANCE.md, and the form they replaced.
+METHOD_RULES_WIN = (
+    "disagrees with the current rules in `CLAUDE.md` or `docs/roles/GOVERNANCE.md`, the current "
+    "rules win."
+)
+METHOD_RULES_WIN_COUNT = 4
+METHOD_STALE = "`CLAUDE.md` now disagree, `CLAUDE.md` wins"
+AUTONOMY = _REPO / "docs" / "AUTONOMY-PLAN.md"
+AUTONOMY_LIVE = (
+    "**What is live:** each section 3 change listed above applies, including the Class C row's "
+    "listing of `docs/roles/GOVERNANCE.md` from engine PR 3505."
 )
 CARD_POINTER = "Before a stub-listed act, read `docs/roles/GOVERNANCE.md`."
 ARRIVAL_STEP = {
@@ -143,9 +159,16 @@ ARRIVAL_STEP = {
 }
 #: The manager card's one arrival line, scoped to the Repair Manager. Any other arrival step there
 #: is refused.
-REPAIR_MANAGER_ARRIVAL = "4. A Repair Manager reads `docs/roles/GOVERNANCE.md` on arrival."
-#: Any arrival step naming the file, matched case-insensitively once the one allowed line is removed.
-_ARRIVAL_STEP = re.compile(r"governance\.md`? on arrival", re.IGNORECASE)
+REPAIR_MANAGER_ARRIVAL = "4. Repair Manager: read `docs/roles/GOVERNANCE.md` on arrival."
+#: Once the one allowed line is removed, the file named in one sentence with an arrival or
+#: session-start time, either order, case-insensitively. ``card_problems`` also refuses the file
+#: anywhere in the manager card's On arrival section.
+_ARRIVAL_STEP = re.compile(
+    r"governance\.md`?[^.]{0,80}?(?:on arrival|start of each session)"
+    r"|(?:on arrival|start of each session)[^.]{0,80}?governance\.md",
+    re.IGNORECASE,
+)
+_ON_ARRIVAL = "## On arrival"
 LANDER_REREAD = (
     "Read `docs/roles/GOVERNANCE.md` again after a compaction and before any stub-listed act."
 )
@@ -382,7 +405,21 @@ def header_telling_problems(governance: str) -> list[str]:
 
 def method_telling_problems(method: str) -> list[str]:
     folded = _fold(method)
-    return [f"METHOD.md lacks: {m[:60]}" for m in METHOD_TEXT if _fold(m) not in folded]
+    problems = [f"METHOD.md lacks: {m[:60]}" for m in METHOD_TEXT if _fold(m) not in folded]
+    if folded.count(METHOD_RULES_WIN) != METHOD_RULES_WIN_COUNT:
+        problems.append(
+            f"METHOD.md has {folded.count(METHOD_RULES_WIN)} lines naming GOVERNANCE.md as current "
+            f"rules, not {METHOD_RULES_WIN_COUNT}"
+        )
+    if METHOD_STALE in folded:
+        problems.append("METHOD.md still says only CLAUDE.md wins")
+    return problems
+
+
+def autonomy_problems(plan: str) -> list[str]:
+    if _fold(AUTONOMY_LIVE) in _fold(plan):
+        return []
+    return ["AUTONOMY-PLAN.md 'What is live' does not say the GOVERNANCE.md listing applies"]
 
 
 def card_problems(cards: dict[str, str]) -> list[str]:
@@ -397,7 +434,9 @@ def card_problems(cards: dict[str, str]) -> list[str]:
     manager = folded["manager"]
     if manager.count(REPAIR_MANAGER_ARRIVAL) != 1:
         problems.append("manager card lacks the one Repair Manager arrival line")
-    if _ARRIVAL_STEP.search(manager.replace(REPAIR_MANAGER_ARRIVAL, "", 1)):
+    rest = manager.replace(REPAIR_MANAGER_ARRIVAL, "", 1)
+    arrival = rest.split(_ON_ARRIVAL, 1)[1].split(" ## ", 1)[0] if _ON_ARRIVAL in rest else ""
+    if _ARRIVAL_STEP.search(rest) or "governance.md" in arrival.lower():
         problems.append("manager card has an arrival step")
     if LANDER_REREAD not in folded["lander"]:
         problems.append("lander card lacks the reread line")
@@ -493,6 +532,7 @@ def test_a_re_pasted_paragraph_fails_the_left_check() -> None:
 
 def test_every_seat_is_still_told() -> None:
     assert telling_problems(_read(CLAUDE_MD), _read(GOVERNANCE), _read(METHOD)) == []
+    assert autonomy_problems(_read(AUTONOMY)) == []
 
 
 def test_each_telling_fails_when_removed() -> None:
@@ -519,6 +559,13 @@ def test_each_telling_fails_when_removed() -> None:
         assert header_telling_problems(broken_gov), h
     for m in METHOD_TEXT:
         assert method_telling_problems(_fold(method).replace(_fold(m), "")), m
+    # Reverting any one of the four lines to the CLAUDE.md-only form fails.
+    folded = _fold(method)
+    assert folded.count(METHOD_RULES_WIN) == METHOD_RULES_WIN_COUNT
+    reverted = folded.replace(f"a block {METHOD_RULES_WIN}", f"a block and {METHOD_STALE}.", 1)
+    assert reverted != folded and method_telling_problems(reverted)
+    assert autonomy_problems(_read(AUTONOMY)) == []
+    assert autonomy_problems(_read(AUTONOMY).replace("applies, including", "applies; see", 1))
 
 
 def test_the_push_warning_stays_in_always_loaded_text() -> None:
@@ -526,14 +573,28 @@ def test_the_push_warning_stays_in_always_loaded_text() -> None:
 
 
 def test_the_push_warning_check_fails_when_removed_or_moved_into_a_stub() -> None:
+    # Mutations run on the raw file, so stub_texts finds the real stub boundaries.
     claude = _read(CLAUDE_MD)
-    folded = _fold(claude)
-    for a in ALWAYS_LOADED:
-        assert folded.count(a) == 1, a
-        assert always_loaded_problems(folded.replace(a, "")), f"removed: {a[:40]}"
-        into_stub = folded.replace(a, "").replace(FIRST_STUB_AFTER, f"{FIRST_STUB_AFTER} {a}", 1)
-        assert into_stub != folded.replace(a, ""), a
-        assert always_loaded_problems(into_stub), f"moved into a stub: {a[:40]}"
+    start = claude.find(ALWAYS_LOADED[0])
+    tail = "before telling an author to push again."
+    end = claude.find(tail, start) + len(tail)
+    assert 0 <= start < end - len(tail), "the warning's text was not found"
+    chunk = claude[start:end]
+    assert all(a in _fold(chunk) for a in ALWAYS_LOADED)
+    cut = claude[:start] + claude[end:]
+    assert always_loaded_problems(cut), "removed"
+    asvs = "\n\n**ASVS record work"
+    into_stub_1 = cut.replace(asvs, f"\n{chunk}{asvs}", 1)
+    every_seat = "\n\n**Every seat but Special runs"
+    into_stub_2 = cut.replace(every_seat, f"\n{chunk}{every_seat}", 1)
+    for label, text in (("stub 1", into_stub_1), ("stub 2", into_stub_2)):
+        assert text != cut, label
+        assert always_loaded_problems(text), f"moved into {label}"
+    # Placed outside both stubs, as in the roster's neighbourhood, it passes: the boundary is real.
+    roster = "\n\n### The KORUS roster"
+    assert claude.count(roster) == 1
+    outside = cut.replace(roster, f"\n\n{chunk}{roster}", 1)
+    assert always_loaded_problems(outside) == []
 
 
 def test_every_card_carries_its_pointer_and_the_lander_its_safeguards() -> None:
@@ -566,10 +627,19 @@ def test_each_card_check_fails_when_its_text_is_removed() -> None:
         " read `docs/roles/GOVERNANCE.md` on arrival.",
         " " + REPAIR_MANAGER_ARRIVAL,
         " 5. Every Manager reads `docs/roles/GOVERNANCE.md` on arrival.",
+        " On arrival, read `docs/roles/GOVERNANCE.md`.",
+        " Read `docs/roles/GOVERNANCE.md` at the start of each session.",
     ):
         broken = dict(cards, manager=cards["manager"] + extra)
         assert card_problems(broken), extra
-    unscoped = cards["manager"].replace("A Repair Manager reads", "Read", 1)
+    # An unscoped step in the On arrival list, with no time word, fails too.
+    assert cards["manager"].count(REPAIR_MANAGER_ARRIVAL) == 1
+    listed = cards["manager"].replace(
+        REPAIR_MANAGER_ARRIVAL, f"{REPAIR_MANAGER_ARRIVAL} 5. Read `docs/roles/GOVERNANCE.md`.", 1
+    )
+    assert "manager card has an arrival step" in card_problems(dict(cards, manager=listed))
+    unscoped = cards["manager"].replace("Repair Manager: read", "Read", 1)
+    assert unscoped != cards["manager"]
     assert "manager card has an arrival step" in card_problems(dict(cards, manager=unscoped))
     # The bare file name the root GOVERNANCE.md shares fails the lander's reread check.
     bare = cards["lander"].replace(LANDER_REREAD, LANDER_REREAD.replace("docs/roles/", "", 1))
