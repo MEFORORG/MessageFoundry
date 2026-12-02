@@ -423,11 +423,36 @@ async def test_scp_stop_runs_off_loop_and_lets_in_flight_cstore_finish() -> None
         await release_commit.wait()  # park mid-commit until the test releases it
         return IngressReceipt.accepted("mid-gated")  # the receipt: committed
 
+    def cstore_then_abort(port: int, data: bytes) -> tuple[bool, int | None]:
+        # _scu_cstore, ended with an A-ABORT instead of a release. The SCP is stopping by then, so
+        # it ends a release with an abort at once, and pynetdicom 3.0.4's requestor can lose that:
+        # release() pauses the reactor by trusting _is_paused, which still reads True for the
+        # reactor send_c_store has just woken. That reactor's next pass takes the abort off the
+        # queue, and release() waits out the SCU's 30 s ACSE timeout (CI run 46854824199). Nothing
+        # this test proves rides on how the SCU ends; the C-STORE status is read before it does.
+        from pydicom import dcmread
+        from pynetdicom import AE
+
+        ds = dcmread(BytesIO(data))
+        ae = AE(ae_title="MODALITY1")
+        ae.add_requested_context(ds.SOPClassUID, ds.file_meta.TransferSyntaxUID)
+        assoc = ae.associate("127.0.0.1", port, ae_title=_SCP_AE)
+        if not assoc.is_established:
+            return (False, None)
+        try:
+            status = assoc.send_c_store(ds)
+            # No Status when the association ended before the reply, as a stop that aborted would.
+            return (True, int(status.Status) if "Status" in status else None)
+        finally:
+            assoc.abort()
+
     scp = _build_scp(captured)
     await scp.start(receipt_handler(gated_handler))
     try:
         # Fire the SCU C-STORE off-thread; it parks inside send_c_store awaiting the reply.
-        cstore = asyncio.create_task(asyncio.to_thread(_scu_cstore, scp.sockport, make_sr_part10()))
+        cstore = asyncio.create_task(
+            asyncio.to_thread(cstore_then_abort, scp.sockport, make_sr_part10())
+        )
         await asyncio.wait_for(commit_begun.wait(), timeout=15)
         assert len(captured) == 1, "the in-flight commit must have begun before we stop"
 
