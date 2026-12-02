@@ -3269,8 +3269,9 @@ def test_serve_notify_quiet_in_synthetic_dev(
 # the send, and since #5088 the notifier refuses to build, so the serve gate names the allowlist.
 _OFF_ALLOWLIST = 'smtp_allowed_hosts = ["relay.example.org"]\n'  # omits smtp.example.org
 
-# BACKLOG #6600: the refusal says what was refused, why, and points to ONE doc row, which alone
-# states the remedy. These are remedy steps the CLI text used to carry; none may come back.
+# BACKLOG #6600: the refusal says what was refused, why, and the primary remedy (add the relay to
+# the allowlist), and points to ONE doc row for the full steps. These are the long remedy's steps
+# the CLI text used to carry; none may come back.
 _RELAY_REMEDY_STEPS = (
     "List the relay",
     "point [alerts].email_smtp_host at",
@@ -3283,19 +3284,20 @@ _RELAY_REMEDY_STEPS = (
     "control_action",
     "clear [alerts].email_to",
     "MEFOR_ALERTS_EMAIL_TO",
-    "later start checks",
 )
 
 
 def _assert_relay_refusal_shape(err: str) -> None:
-    """The reason and the doc pointer are there, and no remedy step is."""
+    """The reason, the primary remedy and the doc pointer are there, and no long-remedy step is."""
     assert "refusing to start" in err
     assert "[alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts" in err
     assert "would refuse to build" in err
     assert "at every [security].enforcement level" in err
+    assert "Remedy: add the relay host to [alerts].smtp_allowed_hosts." in err
+    assert "The later start checks still apply." in err
     assert (
-        "For the remedy, see the smtp_allowed_hosts row of the [alerts] table in "
-        "docs/CONFIGURATION.md." in err
+        "follow the steps in the smtp_allowed_hosts row of the [alerts] table in "
+        "docs/CONFIGURATION.md" in err
     )
     assert "smtp.example.org" not in err  # names the setting, never its value
     present = [step for step in _RELAY_REMEDY_STEPS if step in err]
