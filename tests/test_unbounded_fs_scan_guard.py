@@ -887,28 +887,32 @@ def test_what_keyword_arithmetic_reads_as_data_is_allowed(command: str) -> None:
     assert_allowed(run_guard(bash(command)))
 
 
-# THE KEYWORD PASSES SHARE ONE WALL-CLOCK BUDGET (PR 3557's Lander hold). On a 64K keyword-glued
-# command they added about 11 to 21 s to main's time, against the 75 s timeout this guard shares in
-# shell-guard-dispatch.ps1 with afk-tripwire and the other guards after it. The test reads the
-# guard's own clock, which starts when the first keyword pass starts, so main's share of the run,
-# whose time varies by seconds between runs, does not enter the reading.
+# THE KEYWORD PASSES SHARE ONE WALL-CLOCK BUDGET (PR 3557's Lander hold); $KEYWORD_BUDGET_MS in the
+# guard says why. The tests read the guard's own clock, which starts when the first keyword pass
+# starts, so main's share of the run, whose time varies by seconds between runs, does not enter the
+# reading.
 _KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (\d+)$", re.MULTILINE)
 
 #: The guard's last allow. The instrumented copy prints the keyword clock just before it.
 _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 
 #: Room past the budget for the one text, or the one view's bounds, a pass is reading when it
-#: expires. Measured locally on 2026-12-02 on `_keyword_glued_command`, the clock read 2056 and
-#: 2060 ms at a 2000 ms budget, and 13689 ms with no budget.
-_KEYWORD_OVERRUN_MS = 2000
+#: expires. Measured locally on 2026-12-02 at a 2000 ms budget, the clock read 2029 to 2060 ms on the
+#: quoted shape below and 2023 on the other; with no budget, 13361 to 13689 and 4291.
+_KEYWORD_OVERRUN_MS = 1000
+
+#: The two shapes, each the largest that fits in 65,536 characters, the most
+#: block-blanket-git-stage.ps1 lets through. Each holds `find` and no walk, so every pass runs and
+#: the guard allows it. With a quote, the keyword refined view spends the budget; with none, that
+#: view returns at once, and Get-SiteTexts, the site texts and the loop's drop spend it.
+_KEYWORD_GLUED_SHAPES = {
+    "quoted": ('echo "find"; ', "if((x << y)); then :; fi; "),
+    "no-quote": ("find_x=1; ", "while((0)); do((1)); done; "),
+}
 
 
-def _keyword_glued_command(limit: int = 65_536) -> str:
-    """The largest `if((x << y))` command that fits in ``limit`` characters, the most
-    block-blanket-git-stage.ps1 lets through. It holds `find` and no walk, so every pass runs and
-    the guard allows it, on main and here alike."""
-    unit = "if((x << y)); then :; fi; "
-    lead = 'echo "find"; '
+def _keyword_glued_command(shape: str, limit: int = 65_536) -> str:
+    lead, unit = _KEYWORD_GLUED_SHAPES[shape]
     return lead + unit * ((limit - len(lead)) // len(unit))
 
 
@@ -929,7 +933,7 @@ def _keyword_clock_ms(source: str, command: str) -> int:
             input=json.dumps(bash(command)),
             capture_output=True,
             text=True,
-            timeout=280,
+            timeout=180,
         )
     assert proc.returncode == 0, proc.stderr
     match = re.fullmatch(r"keyword-ms=(\d+)", proc.stdout.strip())
@@ -937,8 +941,10 @@ def _keyword_clock_ms(source: str, command: str) -> int:
     return int(match.group(1))
 
 
-@pytest.mark.timeout(300)
-def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command() -> None:
+# Two runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("shape", sorted(_KEYWORD_GLUED_SHAPES))
+def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str) -> None:
     """The keyword passes must stop within their budget on a 64K keyword-glued command. The control
     runs a copy with no budget on the same command, and must read past budget and room, or the
     command never kept the passes busy that long and the first reading proves nothing."""
@@ -946,8 +952,8 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command() -> None:
     budgets = _KEYWORD_BUDGET_LINE.findall(source)
     assert len(budgets) == 1, "the keyword budget's line moved; re-anchor it"
     budget = int(budgets[0])
-    assert budget <= 2000, f"the keyword budget is {budget} ms, over the 2 s the hold allows"
-    command = _keyword_glued_command()
+    assert budget <= 2000, f"the keyword budget is {budget} ms, over the hold's ceiling"
+    command = _keyword_glued_command(shape)
     assert 65_000 < len(command) <= 65_536
     spent = _keyword_clock_ms(source, command)
     assert spent < budget + _KEYWORD_OVERRUN_MS, (
@@ -961,6 +967,14 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command() -> None:
     assert control >= budget + _KEYWORD_OVERRUN_MS, (
         f"with no budget the keyword passes ran only {control} ms, so the command does not test it"
     )
+
+
+@pytest.mark.timeout(300)
+def test_a_walk_main_denies_after_a_64k_keyword_glued_command_stays_denied() -> None:
+    """The budget is the keyword passes' alone. Main's views take seconds on this command and judge
+    its walk last, so a budget that also cut their judging would allow it."""
+    walk = "find /proc"
+    assert_denied(run_guard(bash(_keyword_glued_command("quoted", 65_536 - len(walk)) + walk)))
 
 
 # EACH ROW IS DENIED ON origin/main BY THE VIEWS JUDGED BEFORE THE REFINED ONE, so they pin that
