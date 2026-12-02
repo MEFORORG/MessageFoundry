@@ -1143,17 +1143,20 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   refusals write no row of their own: a second refusal on the same request inside the interval,
   by any operator; one whose attempt fell in an interval a failed or untried write already spent,
   though the append may work again by then; one whose slot the gate's own read-back after a failed
-  write spent, which tries the row though no caller was refused; and every one whose check met a
-  connection error, a timeout, or a gateway or server timeout reply (HTTP 408 or 504). Under
+  write spent, which tries the row though no caller was refused; and every one whose check met an
+  error that chains an `OSError` (at least a connection error, a timeout, a TLS handshake or
+  certificate-verification failure, a missing CA file, or a reply head the HTTP client could not
+  parse) or a gateway or server timeout reply (HTTP 408 or 504). Under
   `vault_transit` the audit append's MAC goes through Transit too, under the store's writer lock,
-  so where the Outage's error is a connection error, a timeout, or a gateway or server timeout
-  reply (HTTP 408 or 504) (`TransitSealUnavailableError.unreachable`) the row is not tried, so the
+  so where the Outage's error is one of those (`TransitSealUnavailableError.unreachable`) the row
+  is not tried, so the
   refusal does not hold the store's writer lock for an audit MAC; it is logged at ERROR and paged
   as lost. Otherwise the row is tried, as a task the gate tracks
   and its shutdown drain waits for, which the 503 does not wait on, so no caller drops it; it may
   still fail, and a Vault that replies slowly with a failure, or stops replying between the check
-  and the append, can hold the store's writer lock until Transit's timeout, at most once per request
-  per throttle interval; before this change no append ran on this path. A failed or untried write
+  and the append, can hold the store's writer lock for as long as the Transit call takes, which Transit's
+  timeout does not bound (`TRANSIT_REQUEST_TIMEOUT_S`), once per request per throttle interval in
+  each gate; before this change no append ran on this path. A failed or untried write
   is logged and paged as the gate's other soft rows are, under the key `approval:<id>:seal-check`.
   A write cancelled when the loop stops is logged at ERROR, not paged. Its page,
   WARNING and 503 text no longer say the request was refused, that nothing was done, or that Vault
