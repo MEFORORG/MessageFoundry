@@ -23,6 +23,13 @@ EXIT_OTHER = 4
 
 
 def main(argv: list[str]) -> int:
+    # This process never goes through `run_cli`, so it installs the same last-resort hooks itself
+    # (BACKLOG #4035): an exception the catch below does not take, or one Python could not raise,
+    # is then logged redacted rather than printed as a raw traceback. First, so the config load
+    # below, which runs the operator's modules, already has them.
+    from messagefoundry.last_resort import install_process_hooks
+
+    install_process_hooks()
     from messagefoundry.config.wiring import load_config
 
     try:

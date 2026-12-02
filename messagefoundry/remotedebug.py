@@ -125,6 +125,7 @@ __all__ = [
     "REMOTE_DEBUG_ACCEPTANCE_KEY",
     "REMOTE_DEBUG_ACCEPTANCE_LOOSENING",
     "REMOTE_SCRIPT_EVENT",
+    "QuietUnraisableHook",
     "RemoteDebugPosture",
     "RemoteScriptRefused",
     "install_remote_debug_guard",
@@ -336,18 +337,30 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
-def _without_own_refusals(
-    previous: Callable[[sys.UnraisableHookArgs], object],
-) -> Callable[[sys.UnraisableHookArgs], None]:
+class QuietUnraisableHook:
     """An unraisable hook that drops the interpreter's report of :class:`RemoteScriptRefused` and
-    hands everything else to ``previous``. The module docstring says why."""
+    hands everything else to ``__wrapped__``. The module docstring says why.
 
-    def hook(unraisable: sys.UnraisableHookArgs) -> None:
+    ``__wrapped__`` is read at every call, not bound once, so
+    :func:`messagefoundry.last_resort.install_unraisablehook` can put its redacting hook where the
+    stdlib default stood beneath this one, and this one stays in front (BACKLOG #4035)."""
+
+    __slots__ = ("__wrapped__",)
+
+    def __init__(self, previous: Callable[[sys.UnraisableHookArgs], object]) -> None:
+        self.__wrapped__ = previous
+
+    def __call__(self, unraisable: sys.UnraisableHookArgs) -> None:
         if isinstance(unraisable.exc_value, RemoteScriptRefused):
             return
-        previous(unraisable)
+        self.__wrapped__(unraisable)
 
-    return hook
+
+def _without_own_refusals(
+    previous: Callable[[sys.UnraisableHookArgs], object],
+) -> QuietUnraisableHook:
+    """The quiet wrapper over ``previous``: :class:`QuietUnraisableHook`."""
+    return QuietUnraisableHook(previous)
 
 
 def _probe() -> bool | None:

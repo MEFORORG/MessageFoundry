@@ -86,15 +86,18 @@ def run_cli(
     # LATE IMPORT, DELIBERATELY. Two `tests/test_config_anchoring.py` monkeypatches target the module
     # attribute `messagefoundry.last_resort.install_excepthook`; importing the name at module scope
     # here would bind it before they can patch it, and they would silently stop applying.
-    from messagefoundry.last_resort import install_excepthook, install_thread_excepthook
+    #
+    # `install_process_hooks` installs `sys.excepthook`, the sibling hook for every OTHER thread
+    # (BACKLOG #1055), which had the identical serve-only gap, and `sys.unraisablehook` (BACKLOG
+    # #4035). sys.excepthook does not cover other threads, and the engine runs non-asyncio threads
+    # whose except clauses are deliberately narrow -- the sandbox session's raw stdout reader catches
+    # only OSError -- so anything else would otherwise reach the stdlib default and print an
+    # unredacted traceback to the NSSM-captured stderr. The unraisable hook covers what Python could
+    # not raise, such as a raise in a collected generator's `finally`. A shipped process that does
+    # not come through here calls the same function itself.
+    from messagefoundry.last_resort import install_process_hooks
 
-    install_excepthook()
-    # The sibling hook for every OTHER thread (BACKLOG #1055), which had the identical serve-only gap.
-    # sys.excepthook does not cover them, and the engine runs non-asyncio threads whose except clauses
-    # are deliberately narrow -- the sandbox session's raw stdout reader catches only OSError -- so
-    # anything else would otherwise reach the stdlib default and print an unredacted traceback to the
-    # NSSM-captured stderr.
-    install_thread_excepthook()
+    install_process_hooks()
 
     parser, dispatch = build_parser()
     args = parser.parse_args(argv)
