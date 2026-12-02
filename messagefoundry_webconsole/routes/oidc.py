@@ -342,6 +342,11 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             return RedirectResponse("/ui/login?e=oidc_unavailable", status_code=303)
         if not _interstitial_needed():
             return await ui_oidc_start(request)
+        # The middleware passes this GET disagreeing Sec-Fetch-Mode lines for the skipped page's
+        # audit above; the page itself writes none, so it only refuses them (BACKLOG #3782).
+        _mode, conflicting = sign_in_fetch_mode(request)
+        if conflicting is not None:
+            raise conflicting
         live = await has_live_session(request, auth)
         # The host SHOWN is the one the predicate judged, read as a browser reads the URL, so a
         # configured string that only looks internal is shown as where it goes (vault BACKLOG #2790).
@@ -408,14 +413,14 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             return RedirectResponse("/ui/login?e=rate_limited", status_code=303)
         # Disagreeing lines are refused, after the audit their first line earns (BACKLOG #3782).
         mode, conflicting = sign_in_fetch_mode(request)
-        if mode is not None and mode != "navigate":
+        non_navigation = mode is not None and mode != "navigate"
+        if non_navigation:
             # A non-navigation fetch of a login leg is drive-by probing. Audited (behind the limiter).
             await auth.audit_oidc_reject("non_navigation_fetch", client=client)
-            if conflicting is not None:
-                raise conflicting
-            return RedirectResponse("/ui/login?e=oidc_failed", status_code=303)
         if conflicting is not None:
             raise conflicting
+        if non_navigation:
+            return RedirectResponse("/ui/login?e=oidc_failed", status_code=303)
         public_origin = getattr(request.app.state, "public_origin", None)
         if not public_origin:
             # The redirect_uri is derived from public_origin, never from the Host header — a
@@ -594,7 +599,8 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             return RedirectResponse("/ui/login?e=rate_limited", status_code=303)
         # Disagreeing lines are refused, after the audit their first line earns (BACKLOG #3782).
         mode, conflicting = sign_in_fetch_mode(request)
-        if mode is not None and mode != "navigate":
+        non_navigation = mode is not None and mode != "navigate"
+        if non_navigation:
             # On a step-up return the row also draws that return's audit budget, kept per user
             # with a backstop across all users (BACKLOG #3965). Over it the refusal is the same and
             # is logged, not audited. A sign-in return was already charged to the sign-in window.
@@ -608,12 +614,11 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                     "budget is spent, so no row is written",
                     scrub_log_argument(client or "<unknown>"),
                 )
-            if conflicting is not None:
-                raise conflicting
-            # Consumed nothing, so the cookie stays for the real IdP return (BACKLOG #3198).
-            return _fail(request, "oidc_failed", keep_flow=True)
         if conflicting is not None:
             raise conflicting
+        if non_navigation:
+            # Consumed nothing, so the cookie stays for the real IdP return (BACKLOG #3198).
+            return _fail(request, "oidc_failed", keep_flow=True)
         # NOTE: no assert_same_origin here. Sec-Fetch-Site on this leg is legitimately "cross-site",
         # or "same-site" when the IdP is on the console's site; the middleware then demands
         # Sec-Fetch-User: ?1 (docs/BROWSER-SUPPORT.md, federated sign-in).

@@ -827,11 +827,21 @@ def request_header_line(request: Request, name: str) -> str | None:
 
 
 #: The sign-in legs whose own ``Sec-Fetch-Mode`` read writes an audited ``non_navigation_fetch``
-#: refusal, behind their rate limiter, as ``(method, path)``. The fetch-metadata middleware passes
-#: these a request whose only fault is disagreeing ``Sec-Fetch-Mode`` lines, so the route still
-#: audits it (vault BACKLOG #3782); :func:`sign_in_fetch_mode` then refuses it there.
+#: refusal, behind their rate limiter, as ``(method, path)``. ``GET /ui/oidc/start`` is one when its
+#: interstitial is skipped, because it then runs the POST leg; when it is shown, the GET refuses
+#: the conflict without an audit, as it wrote none before. The fetch-metadata middleware passes these
+#: a request whose ``Sec-Fetch-Mode`` lines disagree and whose ``Sec-Fetch-Site`` lines do not,
+#: where it passed that request before vault BACKLOG #3782, whatever its ``Sec-Fetch-Dest`` and
+#: ``Sec-Fetch-User`` lines do, so the route still audits it; :func:`sign_in_fetch_mode` then
+#: refuses it there. A leg that answers before that read (an unavailable provider, the limiter, the
+#: Kerberos challenge) answers as it did before #3782.
 SIGN_IN_MODE_AUDIT_ROUTES: frozenset[tuple[str, str]] = frozenset(
-    {("GET", "/ui/sso"), ("POST", "/ui/oidc/start"), ("GET", "/ui/oidc/callback")}
+    {
+        ("GET", "/ui/sso"),
+        ("GET", "/ui/oidc/start"),
+        ("POST", "/ui/oidc/start"),
+        ("GET", "/ui/oidc/callback"),
+    }
 )
 
 

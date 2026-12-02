@@ -32,7 +32,7 @@ from messagefoundry.api import create_app
 from messagefoundry.auth import Role
 from messagefoundry.auth.passwords import hash_password
 from messagefoundry.auth.service import AuthService
-from messagefoundry.config.settings import AuthSettings, EgressSettings
+from messagefoundry.config.settings import AuthSettings, EgressSettings, SecuritySettings
 from messagefoundry.pipeline import Engine
 
 # --- W4-5 (ADR 0142): the browser federated-login legs ---------------------------------------------
@@ -378,7 +378,7 @@ async def test_every_other_oidc_route_reject_records_the_client(
     assert rows[0]["client"] == "192.0.2.47"
 
 
-@pytest.mark.parametrize("leg", ["start", "callback"])
+@pytest.mark.parametrize("leg", ["start", "callback", "get-skipped", "get-page"])
 @pytest.mark.parametrize(
     ("modes", "audited"), [(("cors", "navigate"), 1), (("navigate", "cors"), 0)]
 )
@@ -390,13 +390,25 @@ async def test_oidc_disagreeing_mode_lines_keep_their_audit(
     BACKLOG #3782; or when such a request is let through un-refused.
 
     Both orders are refused with the disagreeing-lines 403. A first line of ``navigate`` was never
-    audited, so that arm is the negative control: the row is restored, not added."""
+    audited, so that arm is the negative control: the row is restored, not added. ``GET
+    /ui/oidc/start`` runs the POST leg when its interstitial is skipped, so it audits as that leg
+    does; when the interstitial is shown it never audited, and it is only refused."""
     service = _oidc_service(engine)
     await service.initialize()
     headers = [("Sec-Fetch-Site", "same-origin"), *(("Sec-Fetch-Mode", m) for m in modes)]
-    async with _oidc_client(engine, service, peer="192.0.2.47") as c:
+    app = create_app(
+        engine,
+        auth=service,
+        serve_ui=True,
+        public_origin="https://ops.example",
+        security_settings=SecuritySettings(external_link_interstitial=leg == "get-page"),
+    )
+    transport = httpx.ASGITransport(app=app, client=("192.0.2.47", 123))
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
         if leg == "start":
             r = await c.post("/ui/oidc/start", headers=headers, follow_redirects=False)
+        elif leg.startswith("get-"):
+            r = await c.get("/ui/oidc/start", headers=headers, follow_redirects=False)
         else:
             r = await c.get(
                 "/ui/oidc/callback?code=abc&state=xyz", headers=headers, follow_redirects=False
@@ -408,7 +420,7 @@ async def test_oidc_disagreeing_mode_lines_keep_their_audit(
         for a in await engine.store.list_audit(action="auth.login_failed")
         if json.loads(a["detail"] or "{}").get("reason") == "non_navigation_fetch"
     ]
-    assert len(rows) == audited, rows
+    assert len(rows) == (0 if leg == "get-page" else audited), rows
 
 
 @pytest.mark.parametrize(

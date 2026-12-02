@@ -381,9 +381,10 @@ class UiFetchMetadataMiddleware:
     ``Sec-Fetch-Site`` but two different ``Sec-Fetch-Mode`` lines was passed before vault BACKLOG
     #3782 and is refused now, so the absence rule above no longer covers a request carrying two
     values of one header; no browser sends one. The refusal is this walk's 403, except on a sign-in
-    leg (``_auth.SIGN_IN_MODE_AUDIT_ROUTES``), which this walk passes a request whose only fault is
-    disagreeing ``Sec-Fetch-Mode`` lines, where it passed that request before #3782: the leg refuses
-    it with the same text after the audit it wrote then (``_auth.sign_in_fetch_mode``). The route
+    leg (``_auth.SIGN_IN_MODE_AUDIT_ROUTES``), which this walk passes a request whose
+    ``Sec-Fetch-Mode`` lines disagree, where it passed that request before #3782, whatever its
+    ``Sec-Fetch-Dest`` and ``Sec-Fetch-User`` lines do: the leg refuses it with the same text after
+    the audit it wrote then (``_auth.sign_in_fetch_mode``), or answers first as it did then. The route
     reads of ``Sec-Fetch-Site`` (``_auth.request_header_line``) refuse disagreeing lines with the same
     403 (vault BACKLOG #3316 item 2). No route reads ``Sec-Fetch-Dest`` or ``Sec-Fetch-User``.
 

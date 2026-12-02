@@ -567,7 +567,7 @@ def test_no_console_module_reads_a_fetch_metadata_header_by_its_first_line() -> 
         text = module.read_text(encoding="utf-8")
         assert not _FIRST_LINE_READ_RE.search(text), module
     routes = package / "routes"
-    for module, reads in (("sso.py", 1), ("oidc.py", 2)):
+    for module, reads in (("sso.py", 1), ("oidc.py", 3)):
         text = (routes / module).read_text(encoding="utf-8")
         assert text.count("sign_in_fetch_mode(request)") == reads, module
 

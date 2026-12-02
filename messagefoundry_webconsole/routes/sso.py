@@ -72,13 +72,13 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # fixation, ADR 0068 §9 threat model).
         # Disagreeing lines are refused, after the audit their first line earns (BACKLOG #3782).
         mode, conflicting = sign_in_fetch_mode(request)
-        if mode is not None and mode != "navigate":
+        non_navigation = mode is not None and mode != "navigate"
+        if non_navigation:
             await auth.audit_kerberos_reject("non_navigation_fetch", client=client)
-            if conflicting is not None:
-                raise conflicting
-            return RedirectResponse("/ui/login?e=sso_failed", status_code=303)
         if conflicting is not None:
             raise conflicting
+        if non_navigation:
+            return RedirectResponse("/ui/login?e=sso_failed", status_code=303)
         try:
             token_bytes = base64.b64decode(header[len("Negotiate ") :], validate=True)
         except (binascii.Error, ValueError):
