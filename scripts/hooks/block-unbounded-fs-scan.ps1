@@ -59,15 +59,22 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# WHERE A GLUED `((` STILL OPENS ARITHMETIC (#8251 item 50), read at a `((` that does not start a
-# word, by the refined view of Hide-QuotedSpans and by Get-SiteTexts, so the quoted and the
-# quote-free readings agree. Bash reads `if((x << y))` as `if ((x << y))`. Matched, ending where
-# the `((` starts: a reserved word a command may follow with no blank (if, then, else, elif, do,
-# while, until, `{` and `!`), itself starting a word or following a `)` (`))do((`); or the `()` of
-# a function definition glued to its name (`f()((`). Built once, as the hook runs on every shell
-# call. A `((` glued to any other word (`time((`, at least) is still not read as arithmetic.
+# WHERE A GLUED `((` STILL OPENS ARITHMETIC (#8251 item 50). Bash reads `if((x << y))` as
+# `if ((x << y))`. Matched, ending where the `((` starts: a reserved word a command may follow with
+# no blank (if, then, else, elif, do, while, until, `{` and `!`), itself starting a word or
+# following a `)` (`))do((`); or the `()` of a function definition glued to its name (`f()((`). A
+# `((` glued to any other word (`time((`, `coproc((`, a spaced `f ()((` and a case pattern's
+# `x)((`, at least) is still not read as arithmetic.
+# IT IS AN ADDED READING, NEVER A CHANGE TO ONE. Read in place, it moved the views main reads: a
+# `((` nested in a keyword site was no longer a site of its own, and nested keyword sites spent the
+# refined view's budget, so walks main denied were allowed (review round-8628aed6a1). So the
+# refined view and Get-SiteTexts read it only under -Keyword, and the loop below builds those
+# readings as extra views, after every view main builds, only for a command $KEYWORD_GLUED_ARITHMETIC
+# matches. Like every added view, they can only add a deny.
 $KEYWORD_BEFORE_ARITHMETIC = [regex]::new(
     '\G(?<=(?:(?:\A|[\s;&|(`)])(?:if|then|else|elif|do|while|until|\{|!))|[A-Za-z0-9_]\(\))')
+$KEYWORD_GLUED_ARITHMETIC = [regex]::new(
+    '(?:(?:\A|[\s;&|(`)])(?:if|then|else|elif|do|while|until|\{|!)|[A-Za-z0-9_]\(\))\(\(')
 
 function Deny {
     param([string]$Reason)
@@ -438,8 +445,8 @@ function Add-BodySubstitutions([string]$Body, $Into, $Seen, $Spent, [int]$Cap) {
 # opened on a line gets its own body, and each terminator line stays visible. The delimiter is read in place, never from a
 # slice of the text. Past a processed-character budget it gives up and returns $null, and the
 # caller then adds nothing. It still does not read at least these, which stay as the bash view
-# reads them: a spaced shift in a command with no quote, `((` glued to a word
-# $KEYWORD_BEFORE_ARITHMETIC does not match (#8251 item 50; `time((`, at least), a
+# reads them: a spaced shift in a command with no quote, `((` glued to a word (read, with
+# -Keyword only, after the words $KEYWORD_BEFORE_ARITHMETIC matches; #8251 item 50), a
 # substitution in the body of a heredoc whose delimiter is unquoted, a glued opener after a bare
 # `(` or later on a line that opened arithmetic, a `$((cmd) )` nested inside arithmetic, a case
 # pattern's `)`, a terminator compared after trimming, delimiters such as `<<END-X` and
@@ -448,7 +455,7 @@ function Add-BodySubstitutions([string]$Body, $Into, $Seen, $Spent, [int]$Cap) {
 # and a `$((cmd) )` nested inside arithmetic, and for some nestings past this view's budget; this
 # view is unchanged. Add-HeredocSubstitutions, above, reads a third, a substitution in the body
 # of a heredoc whose delimiter is unquoted, with the limits its own comment names.
-function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
+function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined, [switch]$Keyword) {
     if ($Text.IndexOf('"') -lt 0 -and $Text.IndexOf("'") -lt 0) { return $Text }
     if ($Plain) {
         $sb = [System.Text.StringBuilder]::new($Text.Length)
@@ -709,7 +716,7 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
                 }
             }
             if ($ch -ceq '(' -and $next -ceq '(') {
-                $atWord = $wordStart -or $KEYWORD_BEFORE_ARITHMETIC.IsMatch($Text, $n)
+                $atWord = $wordStart -or ($Keyword -and $KEYWORD_BEFORE_ARITHMETIC.IsMatch($Text, $n))
                 $key = if ($atWord -and $braceDepth -eq 0) { & $siteKey $n } else { $null }
                 if ($null -ne $key -and -not $subshellSites.Contains($key)) {
                     $saves.Add((& $newSave $n $key))
@@ -1055,7 +1062,8 @@ function Hide-PowerShellSpans([string]$Text) {
 # single-quoted text, `$'...'` text, and the body of a heredoc whose delimiter is quoted. This pass
 # skips all three, and it also skips the body of a heredoc whose delimiter is unquoted. It still does
 # not read at least these:
-#   - a case pattern's `)`, and a `((` glued to a word $KEYWORD_BEFORE_ARITHMETIC does not match;
+#   - a case pattern's `)`, and a `((` glued to a word (with -Keyword, a word
+#     $KEYWORD_BEFORE_ARITHMETIC does not match);
 #   - a `$'...'` inside arithmetic. Bash drops its `$` and decodes its escapes before the expansion,
 #     so a substitution in it runs, including one spelled with escapes such as `\x24(`;
 #   - a `'` in the word of a `${x:-...}`, `${x:+...}` or `${x:=...}` within double quotes, or of the
@@ -1070,7 +1078,7 @@ function Hide-PowerShellSpans([string]$Text) {
 #     Add-HeredocSubstitutions, above, reads at least some of these, with the limits it names.
 # Past its step budget it returns $null, and the caller then adds nothing. With -From, it reads a
 # command from that offset inside an open `(` and returns where that `(` closes.
-function Get-SiteTexts([string]$Text, [int]$From = -1) {
+function Get-SiteTexts([string]$Text, [int]$From = -1, [switch]$Keyword) {
     $len = $Text.Length
     $steps = 0
     $budget = 8 * $len + 4096
@@ -1199,7 +1207,7 @@ function Get-SiteTexts([string]$Text, [int]$From = -1) {
             $wordStart = $false; $n += 2; continue
         }
         if ($ch -ceq '(') {
-            if ($next -ceq '(' -and ($wordStart -or $KEYWORD_BEFORE_ARITHMETIC.IsMatch($Text, $n)) -and
+            if ($next -ceq '(' -and ($wordStart -or ($Keyword -and $KEYWORD_BEFORE_ARITHMETIC.IsMatch($Text, $n))) -and
                 $k -cne 'brace' -and -not $f.U) {
                 $s = @{ Brk = $false; S = $n; ILo = $n + 1; IHi = $len; Dec = $null; Unc = $false; NoText = $false
                     Sh = [System.Collections.Generic.List[int]]::new(); Q = [System.Collections.Generic.List[object]]::new() }
@@ -1246,7 +1254,7 @@ function Get-SiteTexts([string]$Text, [int]$From = -1) {
     foreach ($s in $sites) {
         if ($s.Brk -or $s.NoText -or $s.Dec -ceq 'arith' -or -not ($s.Unc -or $null -eq $s.Dec)) { continue }
         if (++$reread -gt 16) { $s.NoText = $true; continue }
-        $end = Get-SiteTexts $Text $s.ILo
+        $end = Get-SiteTexts $Text $s.ILo -Keyword:$Keyword
         if ($null -eq $end) { $s.NoText = $true; continue }
         $s.IHi = [int]$end
         foreach ($t in $sites) {
@@ -1455,10 +1463,25 @@ try {
     $refinedPending = @{ Value = ($tool -cne 'PowerShell' -and
         ($cmd.IndexOf('((', [StringComparison]::Ordinal) -ge 0 -or $cmd.IndexOf('<<', [StringComparison]::Ordinal) -ge 0 -or
          $cmd.IndexOf('$[', [StringComparison]::Ordinal) -ge 0)) }
+    # The keyword readings (#8251 item 50; $KEYWORD_BEFORE_ARITHMETIC says why they are added views).
+    $keywordGlued = $tool -cne 'PowerShell' -and $KEYWORD_GLUED_ARITHMETIC.IsMatch($cmd)
+    $keywordRefinedPending = @{ Value = $keywordGlued }
     function Add-RefinedBounds {
         if (-not $refinedPending.Value) { return $false }
         $refinedPending.Value = $false
         $refinedMask = Hide-QuotedSpans $cmd -Refined
+        if ($null -eq $refinedMask) { return $false }
+        $refinedScan = Hide-HeredocBodies $cmd $refinedMask
+        if ($scans -ccontains $refinedScan) { return $false }
+        $before = $bounds.Count
+        Add-ScanBounds $refinedScan
+        return $bounds.Count -gt $before
+    }
+    # The refined view again under -Keyword, judged only once every bound main's views make allows.
+    function Add-KeywordRefinedBounds {
+        if (-not $keywordRefinedPending.Value) { return $false }
+        $keywordRefinedPending.Value = $false
+        $refinedMask = Hide-QuotedSpans $cmd -Refined -Keyword
         if ($null -eq $refinedMask) { return $false }
         $refinedScan = Hide-HeredocBodies $cmd $refinedMask
         if ($scans -ccontains $refinedScan) { return $false }
@@ -1476,12 +1499,12 @@ try {
     # next is read. Built only for a command holding `((` or `$[`.
     $sitePending = @{ Value = ($tool -cne 'PowerShell' -and
         ($cmd.IndexOf('((', [StringComparison]::Ordinal) -ge 0 -or $cmd.IndexOf('$[', [StringComparison]::Ordinal) -ge 0))
-        Site = $null; Next = 0; Spent = 0 }
+        Site = $null; Next = 0; Spent = 0; Keyword = $false }
     function Add-SiteBounds {
         if (-not $sitePending.Value) { return $false }
         if ($null -eq $sitePending.Site) {
-            $sitePending.Site = Get-SiteTexts $cmd
-            if ($null -eq $sitePending.Site) { $sitePending.Value = $false; return $false }
+            $sitePending.Site = Get-SiteTexts $cmd -Keyword:($sitePending.Keyword)
+            if ($null -eq $sitePending.Site) { return (Step-KeywordSitePass) }
         }
         $texts = $sitePending.Site.Texts
         $cap = 16 * $cmd.Length + 65536
@@ -1502,7 +1525,7 @@ try {
             $v = Hide-HeredocBodies $t (Hide-QuotedSpans $t)
             if (-not $views.Contains($v)) { $views.Add($v) }
             if ($refine) {
-                $r = Hide-QuotedSpans $t -Refined
+                $r = Hide-QuotedSpans $t -Refined -Keyword:($sitePending.Keyword)
                 if ($null -ne $r) {
                     $v = Hide-HeredocBodies $t $r
                     if (-not $views.Contains($v)) { $views.Add($v) }
@@ -1510,12 +1533,29 @@ try {
             }
             # The whole-command copy is read against the command itself, untagged, so each of its
             # bounds the earlier views already judged is skipped; it differs only at blanked shifts.
+            $tag = if ($sitePending.Keyword) { 'keyword site' } else { 'site' }
             if ($entry.Whole) { foreach ($v in $views) { Add-ScanBounds $v $cmd '' } }
-            else { foreach ($v in $views) { Add-ScanBounds $v $t "site $($sitePending.Next)|" } }
+            else { foreach ($v in $views) { Add-ScanBounds $v $t "$tag $($sitePending.Next)|" } }
             return $true
         }
+        return (Step-KeywordSitePass)
+    }
+    function Step-KeywordSitePass {
         $sitePending.Value = $false
         return $false
+    }
+    # The site texts read again under the keyword reading, as added texts with a budget of their own,
+    # for a command $KEYWORD_GLUED_ARITHMETIC matches (#8251 item 50). Last of all, so a slow path in
+    # it can delay only the allow every pass main builds reached, never one of their denies.
+    $keywordSiteStarted = @{ Value = $false }
+    function Add-KeywordSiteBounds {
+        if (-not $keywordGlued) { return $false }
+        if (-not $keywordSiteStarted.Value) {
+            $keywordSiteStarted.Value = $true
+            $sitePending.Value = $true; $sitePending.Keyword = $true
+            $sitePending.Site = $null; $sitePending.Next = 0; $sitePending.Spent = 0
+        }
+        return (Add-SiteBounds)
     }
     # THE UNQUOTED HEREDOC BODIES (BACKLOG #5607) COME LAST, under the same rule as the per-site
     # texts: read only once every earlier bound has been judged and allowed, appended, and a throw
@@ -1622,7 +1662,8 @@ try {
 
     # A segment both views mask alike is checked once.
     $checked = [System.Collections.Generic.HashSet[string]]::new()
-    for ($bi = 0; $bi -lt $bounds.Count -or (Add-PowerShellBounds) -or (Add-RefinedBounds) -or (Add-SiteBounds) -or (Add-HeredocBounds) -or (Add-BashHeredocBounds); $bi++) {
+    for ($bi = 0; $bi -lt $bounds.Count -or (Add-PowerShellBounds) -or (Add-RefinedBounds) -or (Add-SiteBounds) -or (Add-HeredocBounds) -or (Add-BashHeredocBounds) -or
+        (Add-KeywordRefinedBounds) -or (Add-KeywordSiteBounds); $bi++) {
         $b = $bounds[$bi]
         if ($b[2] -le 0) { continue }
         $seg = $b[0].Substring($b[1], $b[2])

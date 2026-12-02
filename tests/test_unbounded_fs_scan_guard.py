@@ -840,16 +840,45 @@ def test_a_walk_after_arithmetic_glued_to_a_keyword_is_denied(command: str) -> N
     assert_denied(run_guard(bash(command)))
 
 
-# THE CONTROLS: the same commands with no walk after the arithmetic, and a word that only ends in a
-# keyword's letters. `if(( find / 2 ))` is not one: views judged before the refined one deny it on
-# origin/main too, so it cannot show what this reading adds.
+# THE CONTROLS: the same commands with the walk only named, as an argument to echo. Each holds
+# `find`, so the guard's substring pre-check does not end the run before any view is read.
 KEYWORD_ARITHMETIC_CONTROL_ALLOW = [
     pytest.param(
-        'echo "$(if((x << y)); then :; fi\necho done)"', id="no-walk-after-keyword-arithmetic"
+        'echo "$(if((x << y)); then :; fi\necho find /proc)"',
+        id="named-walk-after-keyword-arithmetic",
     ),
-    pytest.param('echo "$(echo xif((1)))"', id="a-word-ending-in-if-is-not-a-keyword"),
-    pytest.param("if((x << y)); then :; fi\necho done", id="no-walk-with-no-quote"),
+    pytest.param("if((x << y)); then :; fi\necho find /proc", id="named-walk-with-no-quote"),
 ]
+
+
+# EACH ROW IS DENIED ON origin/main, and an in-place keyword reading allowed it (review
+# round-8628aed6a1): a `((` nested in a keyword-glued subshell stopped being a site of its own, so its
+# shift opened a heredoc or its single-quoted substitution was dropped; and nested `!((` subshells
+# spent the refined view's budget. The keyword reading is now an added view, so main's views still
+# deny each.
+KEYWORD_ARITHMETIC_FLOOR_DENY = [
+    pytest.param(
+        "if((true; (( a << b )); echo x) ); then :; fi\nfind /proc",
+        id="nested-arithmetic-in-a-keyword-subshell",
+    ),
+    pytest.param(
+        "if((true; (( '$(find /proc)' )); echo x) ); then :; fi",
+        id="quoted-substitution-in-nested-arithmetic",
+    ),
+    pytest.param(
+        'echo "$('
+        + "!((" * 60
+        + "echo a"
+        + ") )" * 60
+        + ")\"; echo \"$(cat<<'EOF'\ndon't\nEOF\n) $(find /proc)\"",
+        id="deep-keyword-subshells-before-a-glued-heredoc",
+    ),
+]
+
+
+@pytest.mark.parametrize("command", KEYWORD_ARITHMETIC_FLOOR_DENY)
+def test_a_walk_main_denies_beside_keyword_arithmetic_stays_denied(command: str) -> None:
+    assert_denied(run_guard(bash(command)))
 
 
 @pytest.mark.parametrize("command", KEYWORD_ARITHMETIC_CONTROL_ALLOW)
@@ -2240,7 +2269,8 @@ EXPECTED_ROW_COUNTS = {
     "REFINED_CONTROL_ALLOW": 2,
     "REFINED_FALSE_DENY_ALLOW": 14,
     "KEYWORD_ARITHMETIC_DENY": 15,
-    "KEYWORD_ARITHMETIC_CONTROL_ALLOW": 3,
+    "KEYWORD_ARITHMETIC_CONTROL_ALLOW": 2,
+    "KEYWORD_ARITHMETIC_FLOOR_DENY": 3,
     "SITE_TEXT_DENY": 16,
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,
