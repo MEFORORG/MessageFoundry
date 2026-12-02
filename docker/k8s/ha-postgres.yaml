@@ -366,12 +366,19 @@ spec:
             - { name: tmp, mountPath: /tmp }               # writable tmpfs for the read-only root fs
             - { name: log-spool, mountPath: /var/lib/mefor/log-spool }   # the forwarder's spool, above
             # NOTE: NO store PVC here — durability is in the external Postgres, the pods are stateless.
-          # Liveness only. /health is tokenless + always 200 and answers BEFORE the engine finishes
-          # starting — a pure liveness signal, not readiness. It is up on EVERY node (leader + standbys),
-          # so it does NOT distinguish primary from standby — that is the LB health check's job (TCP-connect
-          # to the MLLP port, which is open only on the primary), NOT this probe's. There is no
-          # unauthenticated readiness endpoint, so no readinessProbe is wired (one would mark a pod Ready
-          # prematurely); a standby is intentionally "Ready" — it must be a warm failover target.
+          # /health is tokenless and always 200, but the API port opens only once serve's startup
+          # (store open, engine.start) has finished: uvicorn runs the lifespan before it binds. So
+          # with liveness alone a start slower than about 70s is killed and restarted. The
+          # startupProbe holds liveness off until /health first answers, for up to 10 minutes
+          # (BACKLOG #7200). /health is up on EVERY node (leader + standbys), so it does NOT
+          # distinguish primary from standby — that is the LB health check's job (TCP-connect to the
+          # MLLP port, which is open only on the primary), NOT a probe's. No readinessProbe is wired:
+          # a standby is intentionally "Ready" — it must be a warm failover target — and a tcpSocket
+          # probe on the MLLP port would mark every standby unready.
+          startupProbe:
+            httpGet: { path: /health, port: 8443, scheme: HTTPS }
+            periodSeconds: 10
+            failureThreshold: 60
           livenessProbe:
             httpGet: { path: /health, port: 8443, scheme: HTTPS }
             initialDelaySeconds: 10

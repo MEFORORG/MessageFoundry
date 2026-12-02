@@ -174,3 +174,25 @@ def test_each_k8s_manifest_declares_one_https_probe_on_the_port_it_configures() 
         assert http_get.get("scheme") == "HTTPS", f"{manifest.name}: {http_get!r}"
         assert env.get("MEFOR_API_PORT") == _TOPOLOGY_PORT, f"{manifest.name}: {env!r}"
         assert str(http_get.get("port")) == _TOPOLOGY_PORT, f"{manifest.name}: {http_get!r}"
+
+
+#: The least start time each k8s manifest's startupProbe must allow before liveness can kill the
+#: engine. The API port opens only after serve's lifespan startup (store open, WAL recovery,
+#: engine.start), so without a startupProbe liveness kills a start slower than about 70s.
+_MIN_STARTUP_BUDGET_SECONDS = 300
+
+
+def test_each_k8s_manifest_holds_liveness_off_during_a_slow_start() -> None:
+    """BACKLOG #7200: a startupProbe on the liveness probe's own target, with a real budget."""
+    checked = 0
+    for manifest in _K8S_MANIFESTS:
+        for c in _k8s_containers(manifest):
+            if "livenessProbe" not in c:
+                continue
+            checked += 1
+            startup = c.get("startupProbe")
+            assert startup, f"{manifest.name}: livenessProbe with no startupProbe"
+            assert startup.get("httpGet") == c["livenessProbe"].get("httpGet"), manifest.name
+            budget = int(startup.get("periodSeconds", 10)) * int(startup.get("failureThreshold", 3))
+            assert budget >= _MIN_STARTUP_BUDGET_SECONDS, f"{manifest.name}: {budget}s"
+    assert checked == len(_K8S_MANIFESTS)
