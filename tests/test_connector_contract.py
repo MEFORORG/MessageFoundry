@@ -190,7 +190,9 @@ def test_re_registering_a_built_in_destination_raises_and_keeps_the_original() -
     with pytest.raises(ValueError, match="already registered for 'mllp'"):
         register_destination(ConnectorType.MLLP, _impostor)
     built = build_destination(
-        Destination(name="OB_MLLP", type=ConnectorType.MLLP, settings={"host": "h", "port": 2575}),
+        Destination(
+            name="OB_MLLP", type=ConnectorType.MLLP, settings={"host": "127.0.0.1", "port": 2575}
+        ),
         egress=EgressSettings(deny_by_default=False),
     )
     assert isinstance(built, MLLPDestination)

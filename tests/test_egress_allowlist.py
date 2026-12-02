@@ -12,6 +12,7 @@ import pytest
 
 from messagefoundry.config.models import ConnectorType, Destination, Source
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.tls_policy import HopPosture
 from messagefoundry.config.wiring import (
     ConnectionSpec,
     InboundConnection,
@@ -86,7 +87,14 @@ async def test_build_check_refuses_disallowed_outbound(tmp_path: Path) -> None:
         with pytest.raises(WiringError, match="allowed_mllp"):
             bad.build_check(bad.registry)
         # An allowed destination build-checks cleanly.
-        good = RegistryRunner(_registry(tmp_path, "good.partner.org"), store, egress=egress)
+        good = RegistryRunner(
+            _registry(tmp_path, "good.partner.org"),
+            store,
+            egress=egress,
+            hop_posture=HopPosture(
+                enforcing=False
+            ),  # unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527)
+        )
         good.build_check(good.registry)  # no raise
     finally:
         await store.close()
@@ -155,6 +163,9 @@ async def test_build_check_deny_by_default_refuses_unlisted(tmp_path: Path) -> N
             _registry(tmp_path, "good.partner.org"),
             store,
             egress=EgressSettings(deny_by_default=True, allowed_mllp=["good.partner.org:2575"]),
+            hop_posture=HopPosture(
+                enforcing=False
+            ),  # unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527)
         )
         allowed.build_check(allowed.registry)  # no raise
     finally:
