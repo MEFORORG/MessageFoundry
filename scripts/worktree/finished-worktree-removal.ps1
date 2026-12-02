@@ -201,13 +201,13 @@ function Get-ContentRefusal {
     $clean = Test-WorktreeClean -Path $Path -AllUntracked -StatusOnly
     if (-not $clean.Clean) { return "not clean: $($clean.Reasons -join '; ')" }
 
+    # The reading prune-merged.ps1 decides with (worktree-gates.ps1 Get-TreeActivity), so the two
+    # removals hold a tree to one idle reading. -RecentAfter keeps it cheap for a tree git already
+    # dates inside the window, as the two separate readings were.
     $cut = (Get-Date).AddHours(-1 * $IdleHours)
-    $act = Get-WorktreeActivity -Path $Path
-    if ($null -eq $act) { return 'its git metadata activity could not be read' }
-    if ($act -gt $cut) { return "recently active: git metadata touched $([math]::Round(((Get-Date) - $act).TotalHours, 1)) h ago, inside the $IdleHours h window" }
-    $wact = Get-WorkingTreeActivity -Path $Path
-    if ($null -eq $wact) { return 'its working-tree activity could not be read' }
-    if ($wact -gt $cut) { return "recently active: the working tree was written $([math]::Round(((Get-Date) - $wact).TotalHours, 1)) h ago, inside the $IdleHours h window" }
+    $act = Get-TreeActivity -Path $Path -RecentAfter $cut
+    if ($null -eq $act.When) { return "its activity could not be read: $($act.What)" }
+    if ($act.When -gt $cut) { return "recently active: $($act.What) $([math]::Round(((Get-Date) - $act.When).TotalHours, 1)) h ago, inside the $IdleHours h window" }
 
     # After the idle readings, which are cheap: these cost a second git status and a whole-tree walk.
     $ops = Get-InProgressOperation $Path

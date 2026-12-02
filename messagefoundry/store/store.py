@@ -196,6 +196,7 @@ from messagefoundry.store.queue_tag import (
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
+    check_claim_limit,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
@@ -276,6 +277,10 @@ _READ_POOL_SIZE = 4
 _FIFO_HEADS_LANE_CHUNK = 200
 # ADR 0066 §3.1: release_claimed id-chunk bound (ids per UPDATE statement).
 _RELEASE_CHUNK = 500
+# BACKLOG #5723: the claims' id-chunk bound (ids per UPDATE and re-SELECT). A claim's limit is the
+# caller's, so an unchunked IN list could pass SQLite's bound-variable limit (999 before 3.32) and
+# fail the claim with OperationalError.
+_CLAIM_ID_CHUNK = 500
 # ADR 0073: ownership-scoped reset lane-chunk bound (lane names per UPDATE's IN list). Keeps every
 # statement under the legacy SQLite 999-variable floor (and SQL Server's 2100) with room for the
 # fixed parameters; the chunks run inside the reset's single transaction, so atomicity is unchanged.
@@ -16124,7 +16129,10 @@ class MessageStore:
         ``channel_id`` / ``destination_name`` scope the claim so a per-lane worker only takes its own
         rows; omitting both claims across all lanes at the stage (tests / single-dispatcher). This is
         the UNORDERED claim — it skips a backing-off row to drain others; :meth:`claim_next_fifo` is
-        the strict-order variant."""
+        the strict-order variant. On this backend the rows come back in the order they fall due;
+        the protocol promises no order, and the server backends return theirs unsorted. A negative
+        ``limit`` is refused: SQLite reads a negative ``LIMIT`` as no limit (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         params: list[object] = [stage, OutboxStatus.PENDING.value, now]
@@ -16143,14 +16151,7 @@ class MessageStore:
             ids = [r["id"] for r in await cur.fetchall()]
             if not ids:
                 return []
-            placeholders = ",".join("?" * len(ids))
-            await self._db.execute(
-                f"UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
-                f" WHERE id IN ({placeholders})",
-                (OutboxStatus.INFLIGHT.value, now, *ids),
-            )
-            cur = await self._db.execute(f"SELECT * FROM queue WHERE id IN ({placeholders})", ids)
-            rows = await cur.fetchall()
+            rows = await self._claim_ids(ids, now)
             await self._commit()
         # Decrypt per row (outside the lock): a single undecryptable payload (corrupt blob, or a
         # rotated MEFOR_STORE_ENCRYPTION_KEY) must not blow up the whole claim — that would strand
@@ -16166,6 +16167,29 @@ class MessageStore:
                 if await self._dead_letter_unopenable(row, exc) is not None:
                     await self._set_aside_claimed([row], now)
         return items
+
+    async def _claim_ids(self, ids: Sequence[str], now: float) -> list[aiosqlite.Row]:
+        """Flip the claimed ``ids`` to ``inflight`` with ``attempts+1`` and ``updated_at`` ``now``,
+        and re-read them so each row carries the POST-increment ``attempts`` the G6 ceiling reads,
+        in the order of ``ids`` (BACKLOG #5723): an ``IN`` re-read has no order of its own. The
+        caller holds the write lock and commits. Chunked by :data:`_CLAIM_ID_CHUNK`, so a large
+        claim stays inside SQLite's bound-variable limit."""
+        rows: list[aiosqlite.Row] = []
+        for i in range(0, len(ids), _CLAIM_ID_CHUNK):
+            chunk = ids[i : i + _CLAIM_ID_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            await self._db.execute(
+                f"UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
+                f" WHERE id IN ({placeholders})",
+                (OutboxStatus.INFLIGHT.value, now, *chunk),
+            )
+            cur = await self._db.execute(
+                f"SELECT * FROM queue WHERE id IN ({placeholders})", tuple(chunk)
+            )
+            rows.extend(await cur.fetchall())
+        # Under the write lock every id is still there; an id the re-read did not return is dropped.
+        by_id = {r["id"]: r for r in rows}
+        return [by_id[rid] for rid in ids if rid in by_id]
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
         """Build an :class:`OutboxItem` from a claimed queue row, dereferencing a shared body if any.
@@ -16433,7 +16457,9 @@ class MessageStore:
         stalls the lane and never reorders the surviving tail), mirroring :meth:`claim_ready`. A row
         that could not be opened for a reason that is not the row (BACKLOG #5735) ends the list
         instead, and it and every later claimed row are set aside (:meth:`_set_aside_claimed`).
+        A negative ``limit`` is refused (BACKLOG #5723).
         """
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         # Lane column is a code-controlled literal (chosen by stage), never user input — same mapping as
         # claim_next_fifo. ingress/routed/response key by channel_id; outbound by destination_name (the
@@ -16459,20 +16485,10 @@ class MessageStore:
                 due_ids.append(row["id"])
             if not due_ids:
                 return []  # head not due / nothing pending — block the lane (== single-claim None)
-            placeholders = ",".join("?" * len(due_ids))
-            await self._db.execute(
-                f"UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
-                f" WHERE id IN ({placeholders})",
-                (OutboxStatus.INFLIGHT.value, now, *due_ids),
-            )
-            # RE-SELECT so OutboxItem.attempts is the POST-increment value (the G6 poison ceiling reads
-            # it); reusing the pre-UPDATE snapshot would shift the ceiling by one pass. Re-order by the
-            # lane total order so the returned list stays oldest-first (the worker never re-sorts).
-            cur = await self._db.execute(
-                f"SELECT * FROM queue WHERE id IN ({placeholders}) ORDER BY rowid",
-                due_ids,
-            )
-            claimed_rows = await cur.fetchall()
+            # The re-read carries the POST-increment attempts the G6 poison ceiling reads; reusing
+            # the pre-UPDATE snapshot would shift the ceiling by one pass. It keeps due_ids' rowid
+            # order, so the returned list stays oldest-first (the worker never re-sorts).
+            claimed_rows = await self._claim_ids(due_ids, now)
             await self._commit()
         # Decrypt per row OUTSIDE the lock; a single undecryptable payload (corrupt blob / rotated key)
         # must not blow up the whole claim — dead-letter the bad row STANDALONE and deliver the rest
@@ -16525,7 +16541,8 @@ class MessageStore:
             if stage in (Stage.INGRESS.value, Stage.ROUTED.value, Stage.RESPONSE.value)
             else "destination_name"
         )
-        assert per_lane_limit >= 1, "per_lane_limit must be >= 1"  # nosec B101 — caller contract
+        # A caller contract, refused explicitly so ``python -O`` cannot strip it (BACKLOG #5723).
+        check_claim_limit("per_lane_limit", per_lane_limit, 1)
         if stage not in (Stage.INGRESS.value, Stage.ROUTED.value):
             # HARD-1 for OUTBOUND/RESPONSE (ADR 0066 §3.2 STEP 6): H2 atomicity + the single-
             # outstanding-head retry semantics — exactly as ADR 0058 excludes them from batching.
@@ -16555,21 +16572,10 @@ class MessageStore:
                     due_ids.append(row["id"])
                 if not due_ids:
                     continue  # lane EMPTY — head not due / nothing pending; tail rows untouched
-                placeholders = ",".join("?" * len(due_ids))
-                await self._db.execute(
-                    f"UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
-                    f" WHERE id IN ({placeholders})",
-                    (OutboxStatus.INFLIGHT.value, now, *due_ids),
-                )
-                # RE-SELECT so OutboxItem.attempts is the POST-increment value (the G6 poison
-                # ceiling reads it), re-ordered by the lane total order — the shipped
-                # claim_next_fifo_batch pattern.
-                cur = await self._db.execute(
-                    f"SELECT * FROM queue WHERE id IN ({placeholders}) ORDER BY rowid",
-                    due_ids,
-                )
+                # The re-read carries the POST-increment attempts (the G6 poison ceiling reads
+                # them), in the lane total order — the claim_next_fifo_batch pattern.
                 kept: list[aiosqlite.Row] = []
-                for claimed in await cur.fetchall():
+                for claimed in await self._claim_ids(due_ids, now):
                     # H2 SKIP-AND-COMPLETE in the SAME claim txn — code-identical to
                     # claim_next_fifo's (the only _maybe_finalize call site in this primitive; the
                     # same caller class and txn discipline as the single claim). The consumed head

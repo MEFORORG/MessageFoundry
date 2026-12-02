@@ -1282,11 +1282,12 @@ async def _validate_strictly(ic: InboundConnection, text: str) -> ValidationResu
     timeout = _strict_validate_timeout(ic)
     # The same expression wait_for's own timer is set from, read just before it, so the run's deadline
     # is the timer's or earlier. On asyncio's own loops loop.time() IS time.monotonic(), the clock the
-    # worker reads. On uvloop (CPython outside Windows) it is libuv's loop time, in milliseconds and
-    # updated by the loop rather than read fresh, so it can read behind time.monotonic(), and the
-    # timer is set from it; time.monotonic() + timeout there could be later than the timer. That the
-    # two share a base on uvloop, and libuv's sub-millisecond timer rounding, are read from the
-    # libraries' design, not measured: no uvloop runs on the Windows machine this was built on.
+    # worker reads. On uvloop (which serve's uvicorn runs the engine on wherever uvloop is installed;
+    # see mllp._upgrades_tls_itself) it is libuv's loop time, in milliseconds and updated by the
+    # loop rather than read fresh, so it can read behind time.monotonic(), and the timer is set from
+    # it; time.monotonic() + timeout there could be later than the timer. That the two share a base on uvloop, and libuv's
+    # sub-millisecond timer rounding, are read from the libraries' design, not measured: no uvloop
+    # runs on the Windows machine this was built on.
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     run = _StrictValidateRun(deadline)
     try:
@@ -2341,10 +2342,13 @@ class RegistryRunner:
         # Required, with no fallback (vault BACKLOG #2605): an embedder that omitted it used to get
         # allow-all. Every connector this runner builds goes through a seam that checks this policy.
         self._egress = egress
-        # #200 (ADR 0092): the instance's derived security posture (PHI? production?), stamped as the
-        # active hop posture for the whole connector-construction block in build_check so each cell keys
-        # its posture-keyed insecure-hop refusal on this config's posture. None (a test/embedding that
-        # derives none) leaves it unstamped → a cell fail-closes (treats the hop as prod-PHI).
+        # #200 (ADR 0092): the instance's derived security posture, stamped as the active hop posture
+        # around every connector this runner builds (build_check and the live builds), so each cell
+        # keys its posture-keyed insecure-hop refusal on this config's posture. None (a test/embedding
+        # that derives none; serve always passes one, see create_managed_app) stamps None, which clears
+        # any posture an enclosing active_hop_posture set, so the build is unstamped. The
+        # cleartext-hop guard (InsecureHopGuard) then judges the hop as enforcing (BACKLOG #4527), but
+        # not every cell fails closed: at least RevocationHopGuard does nothing with no posture.
         self._hop_posture = hop_posture
         # #190 (ADR 0093): the instance-wide [tls] client trust-anchor policy, threaded onto every
         # outbound Destination by _dest_config so the internal-outbound TLS context builders (MLLP/DICOM/
@@ -7250,12 +7254,13 @@ class RegistryRunner:
             await self._check_lane_anchor("outbound", name, dest.settings)
             # #200 (ADR 0092): stamp the derived instance posture for the connector build so each cell's
             # posture-keyed insecure-hop refusal decides against THIS config's posture — NOT the unstamped
-            # fail-closed/no-op default. engine.start() never calls build_check (add_registry has already
-            # set the runner), so without this the raw/MLLP/DB guards no-op (a prod-PHI plaintext outbound
-            # would ship cleartext) and the HTTP guards fail-closed (a legit non-prod cleartext lane would
-            # wrongly refuse) on the primary serve path. Mirrors _start_inbound_unsafe threading posture
-            # into the exposure checks. None in a test/embedding that derives no posture: the guards no-op
-            # there, and a weakened-TLS escape is refused (vault BACKLOG #2354). Off the event loop
+            # fail-closed default. engine.start() never calls build_check (add_registry has already set
+            # the runner), so without this the cleartext-hop guards would judge every hop as enforcing (a
+            # legit non-prod cleartext lane would wrongly refuse) on the primary serve path. Mirrors
+            # _start_inbound_unsafe threading posture into the exposure checks. None in a test/embedding
+            # that derives no posture: see self._hop_posture in __init__ for what then fails closed and
+            # what does not (at least RevocationHopGuard does nothing), and a weakened-TLS escape is
+            # refused (vault BACKLOG #2354). Off the event loop
             # (engine PR 2815, hold F2). The step above has logged the warning, so the egress check
             # does not repeat it.
             connector = await _build_off_loop(
@@ -16351,8 +16356,11 @@ def build_check_registry(
     as the active hop posture for the whole connector-construction block so each cell keys its
     posture-keyed insecure-hop refusal on the LOADED config's posture rather than guessing — the ENFORCED
     construction-time gate that fires at ``messagefoundry check`` and on a reload, dry run included. ``None`` (an
-    embedding/test that doesn't derive a posture) leaves the posture unstamped: a cell then fail-closes
-    (treats each hop as prod-PHI). Every ``serve``/``reload`` caller passes the config's real posture.
+    embedding/test that doesn't derive a posture) stamps ``None``, which clears any posture an enclosing
+    ``active_hop_posture`` set, so the build is unstamped. The cleartext-hop guard
+    (``InsecureHopGuard``) then judges each hop as enforcing (BACKLOG #4527), but not every cell fails
+    closed: at least ``RevocationHopGuard`` does nothing with no posture. Every ``serve``/``reload``
+    caller passes the config's real posture.
 
     ``trust_anchor_policy`` (#190, ADR 0093) is the instance ``[tls]`` client trust-anchor policy the
     internal-outbound TLS context builders resolve their org internal-CA fallback against. ``None`` → the
@@ -17144,7 +17152,10 @@ def _allowlist_weighed(settings: Mapping[str, Any]) -> bool:
     ``intake_auth`` value but a mode judged alone, ``none`` or one ``Http()`` would have refused.
     One reading, so :func:`check_http_intake_auth` names the list's shortfall exactly when
     :func:`_has_effective_peer_control` weighed the list."""
-    return str(settings.get("intake_auth") or "none") not in _INTAKE_MODES_JUDGED_ALONE
+    mode = settings.get("intake_auth") or "none"
+    # Only a plain str is judged alone, as only a plain str passes Http() and the listener
+    # (BACKLOG #6979); str() of an enum member equal to a mode may read as that mode.
+    return type(mode) is not str or mode not in _INTAKE_MODES_JUDGED_ALONE
 
 
 def _has_effective_peer_control(settings: Mapping[str, Any]) -> bool:

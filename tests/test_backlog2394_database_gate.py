@@ -526,7 +526,15 @@ async def test_a_retried_close_waits_on_the_close_already_in_flight(
     assert await asyncio.wait_for(sending, WAIT) is None
     await asyncio.wait_for(retry, WAIT)
     assert destination._pool is None and rig.pools[0].waits == 1
-    assert rig.pools[0] not in database._CLOSING, "a finished close is still tracked"
+    # The close forgets itself in a done callback, queued when wait_closed ends. On a loaded runner
+    # the retry's tick timer can wake it in that same pass, ahead of the close's last step, so the
+    # retry ends before that callback runs. If the send also ended then, this task resumes between
+    # the two, finds ``retry`` already done, and the await above returns without yielding: read at
+    # once the entry is still there (CI run 46876329705). A close that never forgets itself still
+    # fails here, once WAIT runs out.
+    assert await wait_until(lambda: rig.pools[0] not in database._CLOSING), (
+        "a finished close is still tracked"
+    )
 
 
 class _FailingClose:

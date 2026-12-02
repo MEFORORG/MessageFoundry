@@ -125,8 +125,8 @@ async def test_flag_direction_refusal_row_carries_its_marker(
     """BACKLOG #3378: a flag request refused for its direction can name an inbound inside the
     actor's own scope, which a wrong-engine-shard request does too. Its denial row carries
     ``flag_direction_not_inbound`` so the two are told apart. The control: an out-of-scope inbound
-    refused with the right direction carries no marker. A direction that is neither side is a 422
-    with no denial row, before any scope check."""
+    refused with the right direction carries no marker. A direction that is neither side is the
+    same audited 403, before any validation could answer 422 (BACKLOG #6638)."""
     service = await _service(toml_engine, admin_write_rate_limit=False)
     await _user(service, "own", Role.DEPLOYMENT, ["IB_TOML"])
     async with httpx.AsyncClient(
@@ -136,16 +136,102 @@ async def test_flag_direction_refusal_row_carries_its_marker(
         h = await _login(c, "own")
         assert (await _flag(c, toml_engine, h, "IB_TOML", "outbound"))[:2] == (403, _DENIED)
         assert (await _flag(c, toml_engine, h, "IB_NOPE", "inbound"))[:2] == (403, _DENIED)
-        status, _, audit = await _flag(c, toml_engine, h, "IB_TOML", "sideways")
+        assert (await _flag(c, toml_engine, h, "IB_TOML", "sideways"))[:2] == (403, _DENIED)
+    rows = await toml_engine.store.list_audit(actor="own", action="auth.channel_denied")
+    details = sorted(
+        (json.loads(row["detail"]) for row in rows), key=lambda d: json.dumps(d, sort_keys=True)
+    )
+    marked = {"channel": "IB_TOML", "flag_direction_not_inbound": True}
+    assert details == [{"channel": "IB_NOPE"}, marked, marked], details
+    assert await toml_engine.store.list_connection_flags() == set()
+
+
+async def _raw_flag(
+    c: httpx.AsyncClient, eng: Engine, h: dict[str, str], name: str, content: bytes
+) -> tuple[int, list[tuple[str, str | None]]]:
+    """A flag request with a raw body, its status and the audit rows it wrote."""
+    latest = await eng.store.list_audit(limit=1)
+    last_id = latest[0]["id"] if latest else 0
+    r = await c.post(
+        f"/connections/{name}/flag",
+        headers={**h, "content-type": "application/json"},
+        content=content,
+    )
+    rows = [row for row in await eng.store.list_audit(limit=50) if row["id"] > last_id]
+    return r.status_code, [(row["action"], row["channel_id"]) for row in rows]
+
+
+async def test_flag_scope_refusal_runs_before_request_validation(
+    toml_engine: Engine,  # noqa: F811
+) -> None:
+    """BACKLOG #6638: a channel-scoped caller's malformed request is the audited 403, not an
+    unaudited 422. That covers an empty body, a body that is not an object, a direction that is not
+    a string, a missing direction, and a name that fails the connection-name rule, whose row names
+    no channel. The control: an all-channels caller still gets the 422 for each, with no denial
+    row, and a scoped caller's well-formed request on its own inbound with a bad ``flagged`` is a
+    422, since nothing there is refused. A body sent as ``application/json`` that does not parse is
+    refused by FastAPI before any dependency runs, so it stays an unaudited 422 for every caller;
+    pinned here so a change to that is seen. A body sent as any other type is not parsed, so a
+    scoped caller gets the audited 403 for it, and its row carries no direction marker, since its
+    direction was never read (BACKLOG #6638)."""
+    service = await _service(toml_engine, admin_write_rate_limit=False)
+    await _user(service, "own", Role.DEPLOYMENT, ["IB_TOML"])
+    await _user(service, "wide", Role.DEPLOYMENT, [ALL_CHANNELS])
+    cases = [
+        ("IB_TOML", b""),
+        ("IB_TOML", b'{"direction": 7, "flagged": true}'),
+        ("IB_TOML", b'{"flagged": true}'),
+        ("IB_TOML", b"[]"),
+        ("IB-%20BAD", b'{"direction": "inbound", "flagged": true}'),
+    ]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(toml_engine, auth=service)),
+        base_url="http://t",
+    ) as c:
+        h = await _login(c, "own")
+        for name, content in cases:
+            status, audit = await _raw_flag(c, toml_engine, h, name, content)
+            assert status == 403, (name, content)
+            assert [a for a in audit if a[0] == "auth.channel_denied"], (name, content, audit)
+        status, audit = await _raw_flag(
+            c, toml_engine, h, "IB_TOML", b'{"direction": "inbound", "flagged": "maybe"}'
+        )
         assert status == 422
         assert not [a for a in audit if a[0] == "auth.channel_denied"], audit
+        status, audit = await _raw_flag(c, toml_engine, h, "IB_NOPE", b"{not json")
+        assert status == 422
+        assert not [a for a in audit if a[0] == "auth.channel_denied"], audit
+        # A body not sent as JSON is not parsed, so it names no direction: refused for a scoped
+        # caller, and the framework's 422 for an all-channels one.
+        good = b'{"direction": "inbound", "flagged": true}'
+        plain = {"content-type": "text/plain"}
+        r = await c.post("/connections/IB_TOML/flag", headers={**h, **plain}, content=good)
+        assert r.status_code == 403, r.text
+        # A type that looks like +json but that FastAPI does not read as JSON, with a body that
+        # does not parse: the audited 403, never a 500 (BACKLOG #6638).
+        odd = {"content-type": "application/x/y+json"}
+        r = await c.post("/connections/IB_TOML/flag", headers={**h, **odd}, content=b"{not json")
+        assert r.status_code == 403, r.text
+        hw = await _login(c, "wide")
+        r = await c.post("/connections/IB_TOML/flag", headers={**hw, **plain}, content=good)
+        assert r.status_code == 422, r.text
+        for name, content in cases:
+            status, audit = await _raw_flag(c, toml_engine, hw, name, content)
+            assert status == 422, (name, content)
+            assert not [a for a in audit if a[0] == "auth.channel_denied"], audit
+    # The malformed name's row names no channel (BACKLOG #3031), and its direction is inbound,
+    # so it carries no direction marker. The four bad bodies name no inbound direction, so each of
+    # those rows carries the marker. The text/plain and application/x/y+json bodies were never
+    # read, so their direction is unknown and their rows carry no marker (BACKLOG #6638).
     rows = await toml_engine.store.list_audit(actor="own", action="auth.channel_denied")
-    assert len(rows) == 2, rows
-    details = {row["channel_id"]: json.loads(row["detail"]) for row in rows}
-    assert details == {
-        "IB_TOML": {"channel": "IB_TOML", "flag_direction_not_inbound": True},
-        "IB_NOPE": {"channel": "IB_NOPE"},
-    }
+    details = [json.loads(row["detail"]) for row in rows]
+    assert len(details) == 7, details
+    assert [d for d in details if d.get("malformed_name") is True] == [
+        {"channel": None, "malformed_name": True}
+    ], details
+    marked = {"channel": "IB_TOML", "flag_direction_not_inbound": True}
+    assert details.count(marked) == 4, details
+    assert details.count({"channel": "IB_TOML"}) == 2, details
     assert await toml_engine.store.list_connection_flags() == set()
 
 
@@ -267,9 +353,12 @@ async def test_alert_rules_id_cannot_name_a_connection_outside_the_scope(
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
         wide = await c.get("/alerts/rules", headers=await _login(c, "wide"))
         assert [r["id"] for r in wide.json()["rules"]] == ["page OB_SECRET on IB_A"]
+        # BACKLOG #6638: a null id says whether it was withheld or the rule has none.
+        assert [r["id_withheld"] for r in wide.json()["rules"]] == [False]
         scoped = await c.get("/alerts/rules", headers=await _login(c, "scoped"))
         assert scoped.status_code == 200, scoped.text
         assert [(r["id"], r["connection"]) for r in scoped.json()["rules"]] == [(None, "IB_A")]
+        assert [r["id_withheld"] for r in scoped.json()["rules"]] == [True]
         assert "OB_SECRET" not in scoped.text
     # The rule itself is shown, so nothing was withheld and no count row is written.
     assert await engine.store.list_audit(action="alert_rules_withheld") == []

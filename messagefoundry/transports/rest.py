@@ -2701,9 +2701,11 @@ def proxy_config_from_settings(
         )
     proxy_scheme = url_scheme(proxy_url, "proxy_url", use="proxy_user/proxy_password")
     if proxy_scheme not in ("http", "https"):
+        from messagefoundry.urlscreen import setting_must_be  # BACKLOG #5111
+
         raise ValueError(
-            f"proxy_url must be 'default' or an http(s):// address, got scheme {proxy_scheme!r} "
-            "(ADR 0126)"
+            f"{hop_name_prefix(connection)}"
+            + setting_must_be("proxy_url", "'default' or an http(s):// address (ADR 0126)")
         )
     # The credential first, so a URL that holds one is refused for it, with the advice that fits,
     # even where the parse below would refuse its shape too.
@@ -2980,7 +2982,12 @@ class RestDestination(DestinationConnector):
             raise ValueError("REST destination requires a 'url' setting")
         scheme = url_scheme(url, "REST destination 'url'")
         if scheme not in ("http", "https"):
-            raise ValueError(f"REST destination 'url' must be http or https, got scheme {scheme!r}")
+            from messagefoundry.urlscreen import setting_must_be  # BACKLOG #5111
+
+            raise ValueError(
+                f"{hop_name_prefix(config.name)}"
+                + setting_must_be("REST destination 'url'", "http or https")
+            )
         refuse_url_credentials(url, "REST destination 'url'")
         self.url = url
         # BACKLOG #2060: names this hop in a bounded-read refusal, which never carries the URL.

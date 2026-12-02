@@ -142,6 +142,7 @@ from messagefoundry.transports.rest import (
     url_scheme,
 )
 from messagefoundry.transports.signing import MessageSigner, signer_from_destination
+from messagefoundry.urlscreen import setting_must_be
 
 __all__ = ["SoapDestination"]
 
@@ -786,7 +787,10 @@ class SoapDestination(DestinationConnector):
             raise ValueError("SOAP destination requires a 'url' setting")
         scheme = url_scheme(url, "SOAP destination 'url'")
         if scheme not in ("http", "https"):
-            raise ValueError(f"SOAP destination 'url' must be http or https, got scheme {scheme!r}")
+            raise ValueError(
+                f"{hop_name_prefix(config.name)}"
+                + setting_must_be("SOAP destination 'url'", "http or https")
+            )
         refuse_url_credentials(url, "SOAP destination 'url'")
         self.url = url
         # BACKLOG #2060: names this hop in a bounded-read refusal, which never carries the URL.

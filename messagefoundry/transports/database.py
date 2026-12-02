@@ -2268,9 +2268,9 @@ def _warn_generic_tls_unenforced(
     **This line is visibility, not the control.** It never gates or changes the connection, and until
     BACKLOG #1178 it was the whole of what stood between a generic PHI connection with no TLS keyword
     and a plaintext crossing. The refusal now lives in :func:`generic_cleartext_hop_guard`, which puts
-    the same classifier's verdict through the shared hop authority. This still fires beside that gate,
-    and it is the ONLY report on the arm the gate no-ops: an unstamped posture, such as a direct
-    embedding or test build. The runner stamps its live serve builds, so they reach the gate.
+    the same classifier's verdict through the shared hop authority. This still fires beside that gate.
+    An unstamped posture, such as a direct embedding or test build, does not bypass the gate: it is
+    judged as enforcing there (BACKLOG #4527).
 
     ``connection`` names the declaring connection (#333). Without it a site running several generic DB
     connections gets a line it cannot act on — the remedy is per-connection, so the report must be too.

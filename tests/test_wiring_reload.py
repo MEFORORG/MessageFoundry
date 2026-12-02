@@ -20,6 +20,7 @@ import pytest
 from messagefoundry.config.environments import load_environment_values
 from messagefoundry.config.models import ConnectorType
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.tls_policy import HopPosture
 from messagefoundry.config.wiring import (
     ConnectionSpec,
     InboundConnection,
@@ -756,6 +757,9 @@ async def test_reload_regathers_env_values_no_restart(tmp_path: Path) -> None:
         poll_interval=0.02,
         env_values_provider=lambda: dict(values),
         egress_settings=EgressSettings(deny_by_default=False),
+        hop_posture=HopPosture(
+            enforcing=False
+        ),  # unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527)
     )
     await eng.start()
     try:
@@ -781,6 +785,9 @@ async def test_engine_reload_dry_run_resolves_present_env_value(tmp_path: Path) 
         poll_interval=0.02,
         env_values={"peer_host": "10.0.0.9", "peer_port": "6661"},
         egress_settings=EgressSettings(deny_by_default=False),
+        hop_posture=HopPosture(
+            enforcing=False
+        ),  # unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527)
     )
     await eng.start()  # no graph yet
     try:

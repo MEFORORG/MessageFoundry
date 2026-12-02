@@ -8,6 +8,7 @@ what stops a graph and its scenarios drifting apart.
 
 Each value resolves in this order: an explicit override (a scenario run's ``--endpoint KEY=VALUE``,
 or a test's own mapping), then the environment variable ``MEFOR_VALUE_HARNESS_<KEY>``, then the default.
+An override or a variable that is set but blank is refused rather than defaulted (BACKLOG #7328).
 The defaults are the fixed ports and directories the harness has always documented, so
 ``python -P -X disable-remote-debug -m messagefoundry serve --config harness/config`` behaves as before. Tests set the
 environment variables to ephemeral ports and temporary directories, so the REAL graph runs under
@@ -91,10 +92,28 @@ class Endpoints:
             raise KeyError(f"unknown harness endpoint(s): {', '.join(unknown)}")
 
     def value(self, key: str) -> str:
+        """``key``'s value: its override, else its environment variable, else its default.
+        Raises :class:`ValueError` when the override or the variable is set but blank."""
         endpoint = registry()[key]
         if key in self._overrides:
-            return self._overrides[key]
-        return self._environ.get(endpoint.env, "") or endpoint.default
+            found, source = self._overrides[key], "its override"
+        else:
+            env = self._environ.get(endpoint.env)
+            if env is None:
+                return endpoint.default
+            found, source = env, endpoint.env
+        if not found.strip():
+            # Set but blank is not unset. Under an active environment the engine keeps
+            # MEFOR_VALUE_<KEY>="" as a value (config/environments.py,
+            # environment_values_from_bytes), so its graph does not fall back to its env()
+            # default: a port fails to cast, a path reads as the working directory. Defaulting
+            # here could split the harness from the graph; using the blank would aim a driver or
+            # sink at the working directory. Refused here, so a caller that never runs validate()
+            # is refused too.
+            raise ValueError(
+                f"harness endpoint {key!r} is set blank by {source}: unset it, or give it a value"
+            )
+        return found
 
     def port(self, key: str) -> int:
         raw = self.value(key)
@@ -119,8 +138,8 @@ class Endpoints:
         for key, endpoint in registry().items():
             if endpoint.shape == PORT:
                 self.port(key)
-            elif not self.value(key):
-                raise ValueError(f"harness endpoint {key!r} is empty")
+            else:
+                self.value(key)
 
 
 def value(key: str) -> str:

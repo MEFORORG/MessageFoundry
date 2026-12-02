@@ -435,20 +435,23 @@ def test_build_odbc_dsn_rejects_reserved_param_key(reserved: str) -> None:
 
 def test_generic_destination_builds_without_database() -> None:
     # The generic dialect may omit `database` (not every driver takes one) — the destination still builds.
-    d = build_destination(
-        Destination(
-            name="OB_DB_GEN",
-            type=ConnectorType.DATABASE,
-            settings=Database(
-                server="db.example",
-                dialect="generic",
-                odbc_driver="PostgreSQL Unicode",
-                statement=INSERT,
-                odbc_params={"PORT": "5432"},
-            ).settings,
-        ),
-        egress=EgressSettings(deny_by_default=False),
-    )
+    # A non-enforcing posture, as serve's runner would stamp at [security].enforcement = warn:
+    # unstamped, the generic cleartext hop is now refused at construction (BACKLOG #4527).
+    with active_hop_posture(HopPosture(enforcing=False)):
+        d = build_destination(
+            Destination(
+                name="OB_DB_GEN",
+                type=ConnectorType.DATABASE,
+                settings=Database(
+                    server="db.example",
+                    dialect="generic",
+                    odbc_driver="PostgreSQL Unicode",
+                    statement=INSERT,
+                    odbc_params={"PORT": "5432"},
+                ).settings,
+            ),
+            egress=EgressSettings(deny_by_default=False),
+        )
     assert isinstance(d, DatabaseDestination)
     assert d._dialect == "generic"
     assert d._weakened_tls is False  # generic never crosses the weakened-TLS machinery
@@ -458,7 +461,12 @@ def test_generic_destination_warning_names_the_connection(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """#333 step 2 — with several generic DB connections an anonymous line is not actionable."""
-    with caplog.at_level(logging.WARNING, logger="messagefoundry.transports.database"):
+    # A non-enforcing posture, as serve's runner would stamp at [security].enforcement = warn:
+    # unstamped, the generic cleartext hop is now refused at construction (BACKLOG #4527).
+    with (
+        caplog.at_level(logging.WARNING, logger="messagefoundry.transports.database"),
+        active_hop_posture(HopPosture(enforcing=False)),
+    ):
         build_destination(
             Destination(
                 name="OB_DB_GEN",
@@ -839,7 +847,12 @@ def test_generic_source_warning_names_the_connection(caplog: pytest.LogCaptureFi
     also pins that the model field exists and reaches the connector — without it the poll link would
     warn anonymously while the destination named itself, which is the drift that makes a report
     untrustworthy."""
-    with caplog.at_level(logging.WARNING, logger="messagefoundry.transports.database"):
+    # A non-enforcing posture, as serve's runner would stamp at [security].enforcement = warn:
+    # unstamped, the generic cleartext hop is now refused at construction (BACKLOG #4527).
+    with (
+        caplog.at_level(logging.WARNING, logger="messagefoundry.transports.database"),
+        active_hop_posture(HopPosture(enforcing=False)),
+    ):
         build_source(
             Source(
                 name="IB_DB_GEN",
@@ -871,7 +884,10 @@ def test_sqlserver_destination_still_requires_database() -> None:
 
 
 def test_generic_destination_dsn_has_no_sqlserver_tls() -> None:
-    d = _dest(dialect="generic", odbc_driver="PostgreSQL Unicode", database="mefor")
+    # A non-enforcing posture, as serve's runner would stamp at [security].enforcement = warn:
+    # unstamped, the generic cleartext hop is now refused at construction (BACKLOG #4527).
+    with active_hop_posture(HopPosture(enforcing=False)):
+        d = _dest(dialect="generic", odbc_driver="PostgreSQL Unicode", database="mefor")
     assert "Encrypt=" not in d._dsn and "DRIVER={PostgreSQL Unicode}" in d._dsn
 
 

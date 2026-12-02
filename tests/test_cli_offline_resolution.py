@@ -840,12 +840,12 @@ def _settings_failure_output(
 
 
 #: Settings that fail on a validator whose message quotes the value it refused, with a password in
-#: the value: a trusted_proxies URL, and a public address urlsplit refuses under NFKC.
+#: the value: a trusted_proxies URL, and an [update_check].mode. The public-address NFKC case left
+#: this table when that refusal stopped quoting the value (BACKLOG #5109), so its control could
+#: no longer fire; a case here must be a refusal that still quotes.
 _QUOTING_FAILURES = {
     "trusted-proxies": f'[api]\ntrusted_proxies = ["https://u:{_URL_PASSWORD}@host/"]\n',
-    "public-address-nfkc": (
-        f'[security]\nweb_console_public_address = "https://u:{_URL_PASSWORD}@host\\uff0fx"\n'
-    ),
+    "update-check-mode": f'[update_check]\nmode = "https://u:{_URL_PASSWORD}@host/"\n',
 }
 
 

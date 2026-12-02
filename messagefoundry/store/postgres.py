@@ -200,6 +200,7 @@ from messagefoundry.store.queue_tag import (
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
+    check_claim_limit,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
@@ -566,6 +567,23 @@ _FINALIZE_LOCK_PREFIX = "mefor_finalize:"
 #: database or role default of REPEATABLE READ must not decide it. Pinned per transaction rather
 #: than as a pool startup parameter, which a stock PgBouncer refuses.
 _FINALIZE_ISOLATION = "read_committed"
+#: The isolation a transaction that appends an ``audit_log`` row opens with (BACKLOG #5737 item 1);
+#: ``tests/test_postgres_audit_isolation.py`` checks the transactions its census can see, those a
+#: ``PostgresStore`` method opens as an ``async with conn.transaction(...)`` item or through a
+#: helper that yields inside one. It is blind to at least a transaction bound to a name before its
+#: ``async with`` (``txn = conn.transaction(...)``, then ``async with txn:``) and an appender
+#: reached through ``functools.partial`` or any other call not spelled ``<obj>.<appender>(...)``;
+#: either can pass it unpinned, so a new append written that way needs its isolation checked by
+#: hand.
+#: ``_append_audit_row`` reads the chain head after taking the audit advisory lock and inserts
+#: ``head.seq + 1``. Under a REPEATABLE READ default the snapshot is taken when the transaction's
+#: first statement starts, before the lock wait, so an append would read a head another session
+#: had since moved and fail on the unique ``seq``; only READ COMMITTED sees the previous holder's
+#: commit. Pinned per transaction, as :data:`_FINALIZE_ISOLATION` is, for the same PgBouncer reason.
+#: An audit append inside a finalizing transaction, at least ``resend_to``'s and ``cancel_queued``'s,
+#: runs under :data:`_FINALIZE_ISOLATION` instead, so retuning that constant moves those appends too;
+#: ``test_the_pinned_levels_are_read_committed`` pins both to READ COMMITTED.
+_AUDIT_ISOLATION = "read_committed"
 _OUTBOUND_LANE_LOCK_PREFIX = "mefor_outlane:"
 
 #: SQLSTATE lock_not_available: a statement waited out lock_timeout (BACKLOG #1726).
@@ -3578,7 +3596,8 @@ class PostgresStore(ServerCipherWalk):
         borrows, and pins which methods use it."""
         conn = await self._pool.acquire()
         try:
-            async with conn.transaction():
+            # ``revoke_user_sessions`` appends its audit row in here (BACKLOG #5737 item 1).
+            async with conn.transaction(isolation=_AUDIT_ISOLATION):
                 yield conn
         finally:
             await self._pool.release(conn)
@@ -5138,7 +5157,11 @@ class PostgresStore(ServerCipherWalk):
         # Sorted, so the increfs below take the attachment header locks in content-address order,
         # the order a child's inheritance takes them in (BACKLOG #5099, _inherit_attachments).
         refs = sorted(set(attachment_refs or ()))
-        async with AuditedWrite(now) as written, self._timed_acquire() as conn, conn.transaction():
+        async with (
+            AuditedWrite(now) as written,
+            self._timed_acquire() as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             await self._insert_message(
                 conn,
                 mid,
@@ -5567,7 +5590,9 @@ class PostgresStore(ServerCipherWalk):
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
-        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised."""
+        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5799,7 +5824,9 @@ class PostgresStore(ServerCipherWalk):
         ``created_at`` (Postgres surfaces it). Decode runs AFTER the claim txn: an undecryptable row is
         dead-lettered (its own txn) and dropped, mirroring the single claim. The outbound/delivery lane is
         never batched — callers pass an ingress/routed ``stage`` (ingress/routed rows have a NULL
-        ``destination_name`` and never reach the H2 skip-and-complete the single outbound claim runs)."""
+        ``destination_name`` and never reach the H2 skip-and-complete the single outbound claim runs).
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         lane_col = self._lane_col(stage)  # code-controlled literal
@@ -5915,7 +5942,8 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         lane_col = self._lane_col(stage)  # code-controlled literal
-        assert per_lane_limit >= 1, "per_lane_limit must be >= 1"  # nosec B101 — caller contract
+        # A caller contract, refused explicitly so ``python -O`` cannot strip it (BACKLOG #5723).
+        check_claim_limit("per_lane_limit", per_lane_limit, 1)
         if stage not in (Stage.INGRESS.value, Stage.ROUTED.value):
             # HARD-1 for OUTBOUND/RESPONSE (ADR 0066 §3.2 STEP 6): H2 atomicity + the single-
             # outstanding-head retry semantics — exactly as ADR 0058 excludes them from batching.
@@ -7833,7 +7861,7 @@ class PostgresStore(ServerCipherWalk):
         async with (
             AuditedWrite(now) as written,
             self._timed_acquire(record=False) as conn,
-            conn.transaction(),
+            conn.transaction(isolation=_AUDIT_ISOLATION),
         ):
             applied = _rowcount(await conn.execute(sql, *params)) > 0
             await self._append_operator_audit(conn, written, audit_row, applied)
@@ -8970,14 +8998,22 @@ class PostgresStore(ServerCipherWalk):
         ``done`` rows. ``cancelled`` rows are never touched. Returns rows requeued.
 
         A row whose body retention has ERASED is never re-queued (:data:`_REPLAYABLE_BODY`, BACKLOG
-        #1560), and the ``delivered_keys`` DELETE carries the same predicate so it never drops the
-        idempotency entry of a row the UPDATE skipped. Mirrors :meth:`MessageStore.replay`, whose
-        docstring carries the reasoning — including why the ``stuck`` count deliberately does not.
-        A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
+        #1560). In the re-send branch the ``delivered_keys`` DELETE takes its ids from the UPDATE's
+        ``RETURNING``, so at any isolation level it never drops the idempotency entry of a row the
+        UPDATE skipped, and never leaves the entry of a DONE row it re-pended. The recover branch
+        drops no entry: a DEAD or PENDING row that has one was already delivered, and the claim's
+        skip-and-complete relies on it. Mirrors :meth:`MessageStore.replay`, whose
+        docstring carries the reasoning — including why the ``stuck`` count deliberately does not
+        carry :data:`_REPLAYABLE_BODY` or :data:`_NOT_PT_MARKER`. A pass-through completion
+        marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
         ``audit``'s row commits with the replay (BACKLOG #2624)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, self._timed_acquire() as conn, conn.transaction():
+        async with (
+            AuditedWrite(now) as written,
+            self._timed_acquire() as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             stuck_row = await conn.fetchrow(
                 "SELECT COUNT(*) AS n FROM queue WHERE message_id=$1 AND status = ANY($2::text[])",
                 message_id,
@@ -8989,27 +9025,29 @@ class PostgresStore(ServerCipherWalk):
                 if stuck
                 else [OutboxStatus.DONE.value]
             )
-            if not stuck:
-                # RE-SEND branch (H2): drop the idempotency-ledger entries of THIS message's DONE
-                # rows (the exact set re-pended below) so a deliberate re-send is NOT skip-and-
-                # completed as a crash-re-run duplicate. Scoped to this message only.
-                await conn.execute(
-                    "DELETE FROM delivered_keys WHERE outbox_id IN"
-                    " (SELECT id FROM queue WHERE message_id=$1 AND status=$2"
-                    f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER})",
-                    message_id,
-                    OutboxStatus.DONE.value,
-                )
-            result = await conn.execute(
+            requeued = await conn.fetch(
                 "UPDATE queue SET status=$1, attempts=0, worker_deaths=0, next_attempt_at=$2,"
                 f" last_error=NULL, updated_at=$2 WHERE message_id=$3 AND status = ANY($4::text[])"
-                f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}",
+                f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER} RETURNING id",
                 OutboxStatus.PENDING.value,
                 now,
                 message_id,
                 replay_from,
             )
-            count = _rowcount(result)
+            count = len(requeued)
+            if not stuck and requeued:
+                # RE-SEND branch (H2): drop the idempotency-ledger entries of exactly the rows the
+                # UPDATE above re-pended, so a deliberate re-send is NOT skip-and-completed as a
+                # crash-re-run duplicate. The ids come from its RETURNING, not from a second read
+                # of the queue: under READ COMMITTED each statement takes a fresh snapshot, so a
+                # row a delivery completed between a separate read and the UPDATE would be
+                # re-pended with its entry left in place. This statement's own snapshot sees every
+                # entry committed before the UPDATE, and the UPDATE's row locks keep any other
+                # completion of these rows out until this transaction commits.
+                await conn.execute(
+                    "DELETE FROM delivered_keys WHERE outbox_id = ANY($1::text[])",
+                    [r["id"] for r in requeued],
+                )
             if count:
                 # RECEIVED only for a pending INGRESS row; a re-pended routed row is ROUTED, or the
                 # finalizer could never settle it (vault BACKLOG #2723; MessageStore.replay says why).
@@ -9279,7 +9317,7 @@ class PostgresStore(ServerCipherWalk):
         audit = require_mutation_audit(audit, "store.reingress")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with AuditedWrite(now) as written, self._timed_acquire() as conn:  # noqa: SIM117
-            async with conn.transaction():
+            async with conn.transaction(isolation=_AUDIT_ISOLATION):
                 orow = await conn.fetchrow(
                     "SELECT channel_id, source_type, message_type, metadata FROM messages WHERE id=$1",
                     origin_message_id,
@@ -9419,37 +9457,29 @@ class PostgresStore(ServerCipherWalk):
         ``pending`` with attempts reset, revert each affected message from ``error`` to ``routed``.
         Scoped to ``stage='outbound'`` to match the dead-letter view. Returns rows requeued.
 
-        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560).
-        Unlike the SQLite and SQL Server backends this spells its two statements out separately, so the
-        predicate is written TWICE on purpose: the affected message set comes from the ``SELECT
-        DISTINCT``, and guarding only the UPDATE would revert a purged message from ``ERROR`` to
-        ``ROUTED`` with nothing re-queued. ``tests/test_replay_erased_body_scope.py`` pins both. The
-        pass-through marker exclusion (:data:`_NOT_PT_MARKER`, BACKLOG #1580) is written twice for the
-        same reason, and the same file pins it. ``audit``'s row commits with the replay, zero
-        included (BACKLOG #2624)."""
+        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560),
+        and so are pass-through completion markers (:data:`_NOT_PT_MARKER`, BACKLOG #1580);
+        ``tests/test_replay_erased_body_scope.py`` pins both on the UPDATE. Unlike the SQLite and SQL
+        Server backends, the affected message set is the UPDATE's own ``RETURNING message_id``
+        rather than a separate read, so it is exactly the messages whose rows were re-pended, at
+        any isolation level. ``audit``'s row commits with the replay, zero included (BACKLOG
+        #2624)."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, self._timed_acquire() as conn, conn.transaction():
-            ids = await conn.fetch(
-                "SELECT DISTINCT message_id FROM queue WHERE stage=$1 AND status=$2"
-                " AND ($3::text IS NULL OR channel_id=$3)"
-                f" AND ($4::text IS NULL OR destination_name=$4) AND ({_REPLAYABLE_BODY})"
-                f" AND {_NOT_PT_MARKER}",
-                Stage.OUTBOUND.value,
-                OutboxStatus.DEAD.value,
-                channel_id,
-                destination_name,
-            )
-            message_ids = [r["message_id"] for r in ids]
-            if not message_ids:
-                await self._append_operator_audit(conn, written, audit, 0)
-                return 0
-            result = await conn.execute(
+        async with (
+            AuditedWrite(now) as written,
+            self._timed_acquire() as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
+            # The affected messages are the ones the UPDATE's own RETURNING names. A separate read
+            # before it would, under READ COMMITTED, miss a row that went DEAD in between, and the
+            # UPDATE would re-pend that row while its message stayed ERROR.
+            requeued = await conn.fetch(
                 "UPDATE queue SET status=$1, attempts=0, worker_deaths=0, next_attempt_at=$2,"
                 " last_error=NULL, updated_at=$2 WHERE stage=$3 AND status=$4"
                 " AND ($5::text IS NULL OR channel_id=$5)"
                 f" AND ($6::text IS NULL OR destination_name=$6) AND ({_REPLAYABLE_BODY})"
-                f" AND {_NOT_PT_MARKER}",
+                f" AND {_NOT_PT_MARKER} RETURNING message_id",
                 OutboxStatus.PENDING.value,
                 now,
                 Stage.OUTBOUND.value,
@@ -9457,8 +9487,8 @@ class PostgresStore(ServerCipherWalk):
                 channel_id,
                 destination_name,
             )
-            count = _rowcount(result)
-            for message_id in message_ids:
+            count = len(requeued)
+            for message_id in sorted({r["message_id"] for r in requeued}):
                 await conn.execute(
                     "UPDATE messages SET status=$1, error=NULL WHERE id=$2 AND status=$3",
                     MessageStatus.ROUTED.value,
@@ -10047,7 +10077,7 @@ class PostgresStore(ServerCipherWalk):
         :func:`~messagefoundry.store.audit_tee.emit_audit_tee` (sec-offbox-log) — the same redaction
         path the SQLite and SQL Server backends use."""
         now = time.time() if now is None else now
-        async with self._timed_acquire() as conn, conn.transaction():
+        async with self._timed_acquire() as conn, conn.transaction(isolation=_AUDIT_ISOLATION):
             appended = await self._append_audit_row(
                 conn,
                 action,
@@ -10143,7 +10173,10 @@ class PostgresStore(ServerCipherWalk):
         if not audits:
             await self._execute(sql, *params)
             return
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             await conn.execute(sql, *params)
             appended = await self._append_audits(conn, audits, now=now)
         tee_audits(audits, appended, ts=now)
@@ -10368,7 +10401,10 @@ class PostgresStore(ServerCipherWalk):
         held, append = approval_id, audit
         # vault BACKLOG #2255. The audit row joins the INSERT's transaction, so a failed append
         # rolls the request back. `record=False` as `_execute` passes: not a pipeline borrow.
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             joined = None
             if on_repeat is not None:
                 await self._advisory_lock(conn, _LOCK_CLASS_AUDIT, _AUDIT_LOCK)
@@ -10456,7 +10492,10 @@ class PostgresStore(ServerCipherWalk):
         ``claim_owner`` contracts (vault BACKLOG #2255, BACKLOG #1562). The row is read ``FOR
         UPDATE``, so a concurrent decision waits for this one and then finds the row moved."""
         now = time.time()
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             found = await conn.fetchrow(
                 _PG_APPROVAL_SELECT + " WHERE id = $1 FOR UPDATE", approval_id
             )
@@ -10495,7 +10534,10 @@ class PostgresStore(ServerCipherWalk):
         #3638); the Store protocol states the contract. The row is read ``FOR UPDATE``, as
         :meth:`decide_pending_approval` reads it, so a concurrent decision waits for this one."""
         now = time.time()
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             found = await conn.fetchrow(
                 _PG_APPROVAL_SELECT + " WHERE id = $1 FOR UPDATE", approval_id
             )
@@ -10719,7 +10761,10 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         audit = transit_attested_audit(key_name=key_name, reason=reason, actor=actor)
         # `record=False` as `create_user` passes: a CLI write is not a pipeline borrow.
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             [appended] = await self._append_audits(conn, (audit,), now=now)
             await conn.execute(
                 "INSERT INTO transit_bound_attestation (id, key_name, reason, actor, attested_at,"
@@ -10750,7 +10795,10 @@ class PostgresStore(ServerCipherWalk):
         """See the SQLite twin. ``DELETE ... RETURNING`` reads and removes the row in one statement,
         and the audit row commits in the same transaction."""
         now = time.time() if now is None else now
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             # The audit lock FIRST, the order `record_transit_bound_attestation` takes them in (its
             # append, then the row), so a concurrent attest and withdraw cannot deadlock. The
             # append below re-takes it, which a transaction-scoped advisory lock allows.
@@ -10979,7 +11027,10 @@ class PostgresStore(ServerCipherWalk):
         # BACKLOG #5968: the account, its role rows and its audits in ONE transaction, so no
         # account commits without the roles it was created with. A role deleted after the check
         # below fails the user_roles foreign key, which rolls the whole create back.
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             present = await conn.fetch("SELECT id FROM roles")
             refuse_unknown_birth_roles(sealed, [str(r["id"]) for r in present])
             await conn.execute(_PG_USER_INSERT, *user_insert_params(sealed))
@@ -11237,6 +11288,9 @@ class PostgresStore(ServerCipherWalk):
         # default and nothing else to the race, so it transfers -- but that step is inference.
         # Everything above is PostgreSQL 16 at its DEFAULT isolation, and READ COMMITTED is the
         # mechanism, so a deployment running a different default may behave differently again.
+        # (The measurement predates BACKLOG #2592, which made this an explicit transaction, and
+        # BACKLOG #5737 item 1, which pins that transaction to READ COMMITTED whatever the default;
+        # the shape measured is the guard and write statements, now inside that transaction.)
         #
         # The residual is absorbed at the call site (`_refresh_cached_username`), by MRO name, the
         # way the ADR 0068 section 4 duplicate-label race and the BACKLOG #1256 federated-subject
@@ -11254,7 +11308,10 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         lost: UsernameAuditAppendError | None = None
         try:
-            async with self._timed_acquire(record=False) as conn, conn.transaction():
+            async with (
+                self._timed_acquire(record=False) as conn,
+                conn.transaction(isolation=_AUDIT_ISOLATION),
+            ):
                 taken = await conn.fetchrow(
                     "SELECT 1 FROM users WHERE username=$1 AND id<>$2", username, user_id
                 )
@@ -11470,7 +11527,10 @@ class PostgresStore(ServerCipherWalk):
             now=now,
         )
         # `record=False` as `create_user` passes: a CLI write is not a pipeline borrow.
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             if await self._write_user(conn, user_id, change) is None:
                 return None  # nothing written, so nothing is revoked or audited
             revoked = await conn.execute(_PG_REVOKE_USER_SESSIONS_SQL, now, user_id)
@@ -11561,7 +11621,10 @@ class PostgresStore(ServerCipherWalk):
         back and restore the defect the split removes. ``audits``: see
         ``AuthStore.update_user_profile``."""
         now = time.time() if now is None else now
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             await self._write_user(
                 conn,
                 user_id,
@@ -11942,7 +12005,10 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         write = FullAuthenticationWrite(now, expected)
         appended: list[AppendedAuditRow] = []
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             written = await self._write_user(conn, user_id, write)
             if written is not None and audits:
                 appended = await self._append_audits(conn, audits, now=now)
@@ -11961,7 +12027,10 @@ class PostgresStore(ServerCipherWalk):
         """See the SQLite twin (BACKLOG #5633): the clear and ``audit`` share one transaction. This
         leg is CI-only, so a divergence from the SQLite and SQL Server bodies surfaces first in CI."""
         now = time.time() if now is None else now
-        async with self._timed_acquire(record=False) as conn, conn.transaction():
+        async with (
+            self._timed_acquire(record=False) as conn,
+            conn.transaction(isolation=_AUDIT_ISOLATION),
+        ):
             if (
                 await self._write_user(
                     conn, user_id, lambda r: lockout_clear(r, reset_cycles=reset_cycles, now=now)
@@ -12123,7 +12192,7 @@ class PostgresStore(ServerCipherWalk):
         audits: Sequence[AuditAppend],
     ) -> None:
         now = time.time() if now is None else now
-        async with self._timed_acquire() as conn, conn.transaction():
+        async with self._timed_acquire() as conn, conn.transaction(isolation=_AUDIT_ISOLATION):
             await self._write_user(
                 conn, user_id, lambda r: r.with_roles(role_ids, assigned_by=assigned_by, now=now)
             )
@@ -12151,7 +12220,7 @@ class PostgresStore(ServerCipherWalk):
         change = roles_if_held(
             role_ids, expected_role_ids=expected_role_ids, assigned_by=assigned_by, now=now
         )
-        async with self._timed_acquire() as conn, conn.transaction():
+        async with self._timed_acquire() as conn, conn.transaction(isolation=_AUDIT_ISOLATION):
             if await self._write_user(conn, user_id, change) is None:
                 return False
             appended = await self._append_audits(conn, audits, now=now)

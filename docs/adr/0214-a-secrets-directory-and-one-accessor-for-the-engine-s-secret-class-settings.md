@@ -153,6 +153,48 @@ names ADR 0019 declared and nobody built. Also not moved: the store key's own re
 
 ## Amendments
 
+- **2026-12-01, every junction or link above the directory is refused, and each file is read
+  through a handle that does not follow a link (vault BACKLOG #4708).**
+  - `open_secrets_directory` reads each folder above the directory without following it, from
+    below the drive, share or root down, before any other probe, and refuses the directory when
+    any of them is a junction or link, **whoever can change it**. On Windows that includes a
+    folder another volume is mounted on, which carries a junction's reparse tag, and a reparse
+    point whose kind could not be read, as a cloud-synced folder can be; that refusal says to move
+    the directory out of it. A directory on a Windows `subst` drive is refused too, since the
+    folder that drive stands for is not on the path as written, and so is one on any drive letter
+    whose device answer names a folder past its device, as a raw NT target defined without `subst`
+    can, rather than a whole volume or a network redirector answering for that same drive letter
+    with a logon id; a redirector answering in another form is refused too. A device path that is
+    not a drive letter, share or volume path, such as `\\?\GLOBALROOT`, whose folders the walk
+    cannot read, is refused with a remedy to name a drive or share path; a volume path is walked
+    as a volume. So are a part below the drive with a stream suffix (`:`), which the walk could
+    not join as written, and a path with a
+    `..` part, which Windows reads by spelling. A refusal names a folder by its place on the
+    path, never its spelling. The 2026-11-13 and 2026-11-17 amendments' link rule, which passes a junction or link
+    only trusted accounts can change, still runs, but no longer decides for a folder above this
+    directory. A link such as `C:\Users\All Users` (a directory symbolic link), a macOS `/var` or
+    `/tmp`, or a Linux `/var/run` on the path is therefore refused: name the directory by its real
+    path. The directory itself and each file were already refused when they are a link. A network
+    share's own folders, on its server, are not read by this walk. The custody directory
+    (`MEFOR_CUSTODY_DIRECTORY`) does not get this refusal; a junction or link above it is still
+    judged by who can change it.
+  - Each file is opened without following a link (POSIX `O_NOFOLLOW`; Windows
+    `FILE_FLAG_OPEN_REPARSE_POINT`, sharing read and write but not delete; on POSIX `O_NONBLOCK`
+    too, cleared once the file is open, so the read blocks as before) and judged through that
+    handle before it is read: a regular file with no reparse point, the file the name names now,
+    and its own access, read through the handle (Windows: its owner and access list, by the rule
+    the access check applies to a file; POSIX: its owner and mode). A file swapped in after the
+    first check is therefore judged before it is read, and refused when that judgment fails; one
+    that passes it is read. Not closed, at least: the directory that holds each file is judged by
+    name, the directory itself is listed by name, not through a handle, and the folders above it
+    are judged when it is opened, not again at each read.
+  - On Windows `broad_access_problem` reads a reparse point's tag. A tag that names another path
+    (`IsReparseTagNameSurrogate`: a symbolic link, a junction, a WSL link and others) is refused as
+    a link; any other reparse point, such as a deduplicated, cloud-backed or tiered file, is still
+    refused, now named as a reparse point that is not a link rather than called a link. Python's
+    `os.lstat` follows such a reparse point and may answer no tag, so the refusal prints a tag only
+    where one was read. Nothing it refused before passes.
+
 - **2026-11-22, the host key provider's files get a custody directory of their own (vault
   BACKLOG #3411).** Under `[store].key_provider = 'host'` the service's first start writes its own
   key file, `master.key`, beside the `handoff.key` an administrator's `provision-admin

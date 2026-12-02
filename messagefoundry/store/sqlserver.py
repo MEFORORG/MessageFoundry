@@ -195,6 +195,7 @@ from messagefoundry.store.queue_tag import (
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
+    check_claim_limit,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
@@ -11931,7 +11932,8 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised."""
+        containment), not raised. A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
@@ -12275,7 +12277,9 @@ class SqlServerStore(ServerCipherWalk):
         containment); the surviving tail keeps its order. Any other open failure sets that row and
         every later claimed row aside (BACKLOG #5735). The outbound/delivery lane is never batched — callers pass an
         ingress/routed ``stage`` (the H2 skip-and-complete that the single outbound claim runs in-txn is
-        deliberately absent here; ingress/routed rows have ``destination_name`` NULL and never hit it)."""
+        deliberately absent here; ingress/routed rows have ``destination_name`` NULL and never hit it).
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lane_col = self._lane_col(stage)  # code-controlled literal
         # H1 FENCING TOKEN — identical to the single claim: gate the UPDATE on the held leader epoch still
@@ -12435,7 +12439,8 @@ class SqlServerStore(ServerCipherWalk):
         ``channel_id`` lanes are unaffected (an uncommitted N implies no committed N+1 exists)."""
         now = time.time() if now is None else now
         lane_col = self._lane_col(stage)  # code-controlled literal
-        assert per_lane_limit >= 1, "per_lane_limit must be >= 1"  # nosec B101 — caller contract
+        # A caller contract, refused explicitly so ``python -O`` cannot strip it (BACKLOG #5723).
+        check_claim_limit("per_lane_limit", per_lane_limit, 1)
         if stage not in (Stage.INGRESS.value, Stage.ROUTED.value):
             # HARD-1 for OUTBOUND/RESPONSE (ADR 0066 §3.2 STEP 6): H2 atomicity + the single-
             # outstanding-head retry semantics — exactly as ADR 0058 excludes them from batching.

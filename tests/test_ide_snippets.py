@@ -155,3 +155,38 @@ def test_no_snippet_teaches_a_refused_fhir_search_value() -> None:
                 )
     # Positive control: this must not become vacuous if the snippet stops passing structured params.
     assert inspected >= 1, "no fhir_lookup params value found -- the check scanned nothing"
+
+
+class _Fields(dict[str, str]):
+    """A message stand-in: an absent field reads as empty, as ``Message`` does."""
+
+    def __missing__(self, key: str) -> str:
+        return ""
+
+
+@pytest.mark.parametrize(
+    ("zone", "expected"),
+    [
+        # The default: UTC, as the engine stamps an ingest time (``_hl7_batch_timestamp``).
+        (None, "20010909014640+0000"),
+        # A named zone the author picks. Two zones with different answers make the test fail on ANY
+        # host for a body that reads the host's clock instead of the zone it names.
+        ("America/Chicago", "20010908204640-0500"),
+        ("Asia/Tokyo", "20010909104640+0900"),
+    ],
+)
+def test_ingest_time_snippet_writes_a_host_independent_stamp_with_its_offset(
+    zone: str | None, expected: str
+) -> None:
+    # BACKLOG #7236: the body formatted with a naive ``fromtimestamp(ts)``, so the stamp was the
+    # host's wall clock with no offset -- different on two hosts, and ambiguous across a DST change.
+    raw = "\n".join(_load()["MEFOR default a field to the ingest time"]["body"])
+    if zone is not None:
+        assert "${3:UTC}" in raw, "the zone tabstop moved -- this test no longer sets the zone"
+        raw = raw.replace("${3:UTC}", zone)
+    source = _expand(raw)
+    msg = _Fields()
+    namespace: dict[str, Any] = {"current_ingest_time": lambda: 1_000_000_000.0, "msg": msg}
+    # The body is this repository's own snippet text, run against stand-ins only.
+    exec(compile(source, "<meforingesttime>", "exec"), namespace)  # noqa: S102  # nosec B102
+    assert msg["OBR-7"] == expected

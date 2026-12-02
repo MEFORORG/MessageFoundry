@@ -24,6 +24,7 @@ from messagefoundry.__main__ import main
 from messagefoundry.api.app import create_managed_app
 from messagefoundry.config.models import ConnectorType, Destination, Source
 from messagefoundry.config.settings import EgressSettings, load_settings
+from messagefoundry.config.tls_policy import HopPosture, active_hop_posture
 from messagefoundry.config.wiring import (
     ConnectionSpec,
     InboundConnection,
@@ -63,13 +64,20 @@ def _mllp(host: str) -> Destination:
     return Destination(name="OB", type=ConnectorType.MLLP, settings={"host": host, "port": 2575})
 
 
+#: A non-enforcing posture, as serve stamps at [security].enforcement = warn. These controls build an
+#: off-box cleartext MLLP hop, which an unstamped build refuses at construction (BACKLOG #4527); the
+#: hop gate is not their subject.
+_WARN = HopPosture(enforcing=False)
+
+
 def test_the_settings_model_denies_an_unlisted_destination() -> None:
     assert EgressSettings().deny_by_default is True
     with pytest.raises(WiringError, match="block_unlisted_outbound"):
         build_destination(_mllp("unlisted.example"), egress=EgressSettings())
     # Control: the audited opt-out still restores the per-list posture, so the refusal above is the
     # default speaking and not a host the seam refuses for some other reason.
-    build_destination(_mllp("unlisted.example"), egress=EgressSettings(deny_by_default=False))
+    with active_hop_posture(_WARN):
+        build_destination(_mllp("unlisted.example"), egress=EgressSettings(deny_by_default=False))
 
 
 def test_settings_loaded_with_no_security_section_deny(tmp_path: Path) -> None:
@@ -92,7 +100,8 @@ def test_every_seam_requires_an_explicit_policy(
 
 def test_the_build_seam_refuses_with_a_listed_control() -> None:
     policy = EgressSettings(allowed_mllp=["partner.example:2575"])
-    build_destination(_mllp("partner.example"), egress=policy)  # listed: builds
+    with active_hop_posture(_WARN):
+        build_destination(_mllp("partner.example"), egress=policy)  # listed: builds
     with pytest.raises(WiringError, match="allowed_mllp"):
         build_destination(_mllp("other.example"), egress=policy)
     db_source = Source(
@@ -140,6 +149,7 @@ async def test_a_stock_runner_policy_denies(tmp_path: Path) -> None:
             _registry(tmp_path),
             store,
             egress=EgressSettings(allowed_mllp=["partner.example"]),
+            hop_posture=_WARN,
         )
         listed.build_check(listed.registry)
     finally:

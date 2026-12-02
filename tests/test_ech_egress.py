@@ -327,10 +327,14 @@ _NON_ECH_IDS = [label for label, _ in _NON_ECH_OUTBOUND]
 def _dest(spec: ConnectionSpec, label: str, **extra: object) -> DestinationConnector:
     settings = dict(spec.settings)
     settings.update(extra)
-    return build_destination(
-        Destination(name=f"OB_{label.upper()}", type=spec.type, settings=settings),
-        egress=permitting(settings),
-    )
+    # A non-enforcing posture, as serve's runner would stamp at [security].enforcement = warn, so the
+    # cleartext partner hops above build: unstamped they are refused (BACKLOG #4527), which would
+    # leave the negative control below unable to attribute a refusal to the ech key alone.
+    with active_hop_posture(HopPosture(enforcing=False)):
+        return build_destination(
+            Destination(name=f"OB_{label.upper()}", type=spec.type, settings=settings),
+            egress=permitting(settings),
+        )
 
 
 @pytest.mark.parametrize(("label", "make"), _NON_ECH_OUTBOUND, ids=_NON_ECH_IDS)

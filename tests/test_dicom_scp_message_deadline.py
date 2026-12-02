@@ -41,7 +41,11 @@ from tests._dicom_sample import make_sr_part10  # noqa: E402
 from tests.test_dicom_scp import _SCP_AE, _build_scp, _scu_cstore  # noqa: E402
 from tests.test_dicom_scp_admission import _LOG, _running_scp, _send_slowly, _until  # noqa: E402
 from tests.test_dicom_scp_disposition import _big_sr  # noqa: E402
-from tests.test_dicom_scp_pre_association import _a_held_association  # noqa: E402
+from tests.test_dicom_scp_pre_association import (  # noqa: E402
+    _IDLE_TIMER_OUT_OF_THE_WAY,
+    _a_held_association,
+    _idle_timer_out_of_the_way,
+)
 from tests.test_dicom_scp_receipt_bounds import _c_store_command, _p_data  # noqa: E402
 from tests.test_dicom_scu import _carry, _scu  # noqa: E402
 
@@ -134,13 +138,18 @@ async def test_slow_fragments_of_one_object_end_the_association_and_free_its_slo
     # The reading the row was filed on: a peer that finishes each PDU inside the per-read deadline,
     # and never finishes the message, held its max_associations slot for as long as it sent. Here
     # each PDU takes about 0.6 s to dribble in, a byte every 0.03 s, against a 2 s read deadline,
-    # and pynetdicom's idle timer restarts on each one.
+    # and pynetdicom's idle timer restarts on each one (test_pynetdicoms_idle_timer_restarts_on_
+    # each_pdu). That timer is not the control here, and is moved out of the way, so the
+    # per-message deadline is the only thing that can end the slow peer: at 2 s it can otherwise
+    # run out in a stall on a loaded runner, as it once did in the CONTROL below.
     monkeypatch.setattr(dicom_module, "_DEFAULT_MESSAGE_BYTES_PER_SECOND", _TEST_FLOOR)
     timeout = 2.0
     fragment_pdu = _p_data(0x00, b"\x00" * 8)
     pending = fragment_pdu * 200  # far more than the bound lets through
     async with _running_scp({"timeout_seconds": timeout, "max_associations": 1}) as scp:
+        idle_raised = _idle_timer_out_of_the_way(scp)
         sock = await _a_held_association(scp.sockport)
+        assert idle_raised == [_IDLE_TIMER_OUT_OF_THE_WAY], idle_raised
         try:
             with caplog.at_level(logging.WARNING, logger=_LOG):
                 started = time.monotonic()
@@ -164,6 +173,7 @@ async def test_slow_fragments_of_one_object_end_the_association_and_free_its_slo
             True,
             0x0000,
         )
+        assert idle_raised == [_IDLE_TIMER_OUT_OF_THE_WAY] * 2, idle_raised
     ended = [
         r.getMessage() for r in caplog.records if r.name == _LOG and "ended an" in r.getMessage()
     ]
@@ -175,13 +185,19 @@ async def test_an_object_sent_at_normal_speed_completes_under_the_same_floor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The CONTROL for the test above: the same patched floor and timeout, and an object sent at
-    # loopback speed, which completes long before its deadline and is stored.
+    # loopback speed, which completes long before its deadline and is stored. pynetdicom's idle
+    # timer is moved out of the way here and above, as it is not the control: at 2 s a stall on a
+    # loaded windows-2022 runner once ran it out before the C-STORE arrived. The per-message
+    # deadline, the read and send deadlines and the commit wait still run at ``timeout_seconds``.
     monkeypatch.setattr(dicom_module, "_DEFAULT_MESSAGE_BYTES_PER_SECOND", _TEST_FLOOR)
     captured: list[bytes] = []
     async with _running_scp(
         {"timeout_seconds": 2.0, "max_associations": 1}, captured=captured
     ) as scp:
-        assert await asyncio.to_thread(_scu_cstore, scp.sockport, make_sr_part10()) == (True, 0)
+        idle_raised = _idle_timer_out_of_the_way(scp)
+        sent = await asyncio.to_thread(_scu_cstore, scp.sockport, make_sr_part10())
+        assert idle_raised == [_IDLE_TIMER_OUT_OF_THE_WAY], idle_raised
+        assert sent == (True, 0)
         assert scp._ended_log.refusals == 0
     assert len(captured) == 1
 

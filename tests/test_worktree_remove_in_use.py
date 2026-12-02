@@ -464,19 +464,42 @@ def test_an_unset_cache_list_refuses(rig: Rig) -> None:
 
 
 def test_a_cache_too_big_to_date_refuses(rig: Rig) -> None:
-    """A cannot-tell of the working-tree signal: past the cap the cache is not sampled."""
+    """A cannot-tell of the working-tree signal: past the cap the cache is not sampled.
+
+    The cap is worktree-gates.ps1's, the one Get-WorkingTreeActivity reads to (#8251 item 45). This
+    copy capped at 5000, so 2001 entries, which the other removals cannot date, were dated here.
+    """
     wt = _sibling(rig, "bigcache")
     cache = wt / ".ruff_cache"
     cache.mkdir()
-    for i in range(5001):
+    for i in range(2001):
         (cache / f"{i}").write_bytes(b"")
 
-    # Not settled: the cap refuses before any write time is read, and dating 5001 files is slow.
+    # Not settled: the cap refuses before any write time is read, and dating 2001 files is slow.
     proc = rig.run("-Path", str(wt), "-Force", settle=False)
 
     assert proc.returncode != 0
-    assert "more than 5000 entries" in _out(proc), _out(proc)
+    assert "more than 2000 entries" in _out(proc), _out(proc)
     assert wt.exists()
+
+
+def test_an_unset_cache_cap_refuses(rig: Rig) -> None:
+    """#8251 item 45. The cap comes from worktree-gates.ps1. Lost, it would read as no cap at all."""
+    wt = _sibling(rig, "nocap")
+    copy_real_scripts(rig.root / "copy")
+    gates = rig.root / "copy" / "scripts" / "worktree" / "worktree-gates.ps1"
+    src = gates.read_text(encoding="utf-8")
+    line = re.search(r"^\$WORKING_TREE_ACTIVITY_CACHE_CAP = .*$", src, re.M)
+    assert line, "the instrument found no cap to unset"
+    gates.write_text(
+        src.replace(line.group(0), "$WORKING_TREE_ACTIVITY_CACHE_CAP = $null"), "utf-8"
+    )
+
+    script = rig.root / "copy" / "scripts" / "worktree" / "remove.ps1"
+    proc = rig.run("-Path", str(wt), script=script, repo_root=rig.primary)
+    assert proc.returncode != 0
+    assert "cache cap" in _out(proc), _out(proc)
+    assert wt.exists() and rig.is_registered(wt)
 
 
 # --- vault BACKLOG #2985, part B item 3: mefor.claimsRoot ---------------------------------------------

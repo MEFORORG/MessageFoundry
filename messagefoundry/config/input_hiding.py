@@ -62,9 +62,10 @@ def _refuse_without_input(value: Any, handler: ValidatorFunctionWrapHandler) -> 
     validator's own ``PydanticCustomError`` keeps its rendered message only). THIS HIDES THE INPUT
     ONLY. The message and ``ctx`` stay as raised, and they can quote the value: a validator that
     quotes what it refused still shows it there, and so does at least one error a library raised
-    inside a validator. :func:`settings_error_detail` names at least the ones known. None is meant
-    to hold a secret, but a URL can carry one, so a validator message must name the setting, never
-    quote a secret value.
+    inside a validator. :func:`settings_error_detail`'s docstring names some of each, as examples
+    and not a census: nothing lists every message that quotes a value. None is meant to hold a
+    secret, but a URL can carry one, so a validator message must name the setting, never quote a
+    secret value.
     """
     try:
         return handler(value)
