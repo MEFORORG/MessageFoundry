@@ -804,6 +804,47 @@ def test_a_walk_the_refined_view_finds_inside_double_quotes_is_denied(command: s
     assert_denied(run_guard(bash(command)))
 
 
+# A `((` GLUED TO A RESERVED WORD IS ARITHMETIC (#8251 item 50). Bash reads `if((x << y))` as
+# `if ((x << y))`, but the refined view opened arithmetic only at a word start, so the spaced shift
+# opened a heredoc whose body blanked the walk on the next line. Each row but the last was allowed
+# on origin/main; the first is the deny row of the unmerged w1-482-5607-fsscan branch that still
+# failed there. The last is denied on both, and pins that the subshell re-read still runs.
+KEYWORD_ARITHMETIC_DENY = [
+    pytest.param('echo "$(if((x << y)); then :; fi\nfind /proc)"', id="glued-to-if"),
+    pytest.param('echo "$(while((x << y)); do :; done\nfind /proc)"', id="glued-to-while"),
+    pytest.param('echo "$(until((x << y)); do :; done\nfind /proc)"', id="glued-to-until"),
+    pytest.param('echo "$(for i in 1; do((x << y)); done\nfind /proc)"', id="glued-to-do"),
+    pytest.param('echo "$(if true; then((x << y)); fi\nfind /proc)"', id="glued-to-then"),
+    pytest.param('echo "$(if :; then :; else((x << y)); fi\nfind /proc)"', id="glued-to-else"),
+    pytest.param(
+        'echo "$(if :; then :; elif((x << y)); then :; fi\nfind /proc)"', id="glued-to-elif"
+    ),
+    # A subshell glued to a keyword is still read again as one, so its walk stays visible.
+    pytest.param('echo "$(if((find /proc) ); then :; fi)"', id="subshell-glued-to-if"),
+]
+
+
+@pytest.mark.parametrize("command", KEYWORD_ARITHMETIC_DENY)
+def test_a_walk_after_arithmetic_glued_to_a_keyword_is_denied(command: str) -> None:
+    assert_denied(run_guard(bash(command)))
+
+
+# THE CONTROLS: the same commands with no walk after the arithmetic, and a word that only ends in a
+# keyword's letters. `if(( find / 2 ))` is not one: views judged before the refined one deny it on
+# origin/main too, so it cannot show what this reading adds.
+KEYWORD_ARITHMETIC_CONTROL_ALLOW = [
+    pytest.param(
+        'echo "$(if((x << y)); then :; fi\necho done)"', id="no-walk-after-keyword-arithmetic"
+    ),
+    pytest.param('echo "$(echo xif((1)))"', id="a-word-ending-in-if-is-not-a-keyword"),
+]
+
+
+@pytest.mark.parametrize("command", KEYWORD_ARITHMETIC_CONTROL_ALLOW)
+def test_what_keyword_arithmetic_reads_as_data_is_allowed(command: str) -> None:
+    assert_allowed(run_guard(bash(command)))
+
+
 # EACH ROW IS DENIED ON origin/main BY THE VIEWS JUDGED BEFORE THE REFINED ONE, so they pin that
 # adding it keeps those denies. The first is the long-delimiter row an earlier cut of this change
 # allowed: it read the delimiter from a 1024-character slice, in code the bash view runs, so the
@@ -2186,6 +2227,8 @@ EXPECTED_ROW_COUNTS = {
     "REFINED_FLOOR_DENY": 3,
     "REFINED_CONTROL_ALLOW": 2,
     "REFINED_FALSE_DENY_ALLOW": 14,
+    "KEYWORD_ARITHMETIC_DENY": 8,
+    "KEYWORD_ARITHMETIC_CONTROL_ALLOW": 2,
     "SITE_TEXT_DENY": 16,
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,

@@ -428,7 +428,8 @@ function Add-BodySubstitutions([string]$Body, $Into, $Seen, $Spent, [int]$Cap) {
 # opened on a line gets its own body, and each terminator line stays visible. The delimiter is read in place, never from a
 # slice of the text. Past a processed-character budget it gives up and returns $null, and the
 # caller then adds nothing. It still does not read at least these, which stay as the bash view
-# reads them: a spaced shift in a command with no quote, `((` glued to a keyword (`do((`), a
+# reads them: a spaced shift in a command with no quote, `((` glued to a keyword other than if,
+# then, else, elif, do, while and until (#8251 item 50 added those seven; `time((` is not read), a
 # substitution in the body of a heredoc whose delimiter is unquoted, a glued opener after a bare
 # `(` or later on a line that opened arithmetic, a `$((cmd) )` nested inside arithmetic, a case
 # pattern's `)`, a terminator compared after trimming, delimiters such as `<<END-X` and
@@ -498,6 +499,11 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
         $steps = 0
         $budget = 8 * $Text.Length + 4096
         $delimRe = [regex]::new('\G-?[ \t]*(?:''([^''\n]+)''|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))')
+        # A reserved word that a command may follow with no blank, whole and starting a word, ending
+        # where the match starts: bash reads `if((x << y))` as `if ((x << y))`, so a `((` there opens
+        # arithmetic as one starting a word does (#8251 item 50). Read only at a `((`, so its cost is
+        # paid where a `((` is not at a word start.
+        $keywordBefore = [regex]::new('\G(?<=(?:\A|[\s;&|(`])(?:if|then|else|elif|do|while|until))')
         $newSave = {
             param([int]$Site, [string]$Key)
             @{
@@ -698,7 +704,8 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
                 }
             }
             if ($ch -ceq '(' -and $next -ceq '(') {
-                $key = if ($wordStart -and $braceDepth -eq 0) { & $siteKey $n } else { $null }
+                $atWord = $wordStart -or $keywordBefore.IsMatch($Text, $n)
+                $key = if ($atWord -and $braceDepth -eq 0) { & $siteKey $n } else { $null }
                 if ($null -ne $key -and -not $subshellSites.Contains($key)) {
                     $saves.Add((& $newSave $n $key))
                     $arithOnLine = $true
