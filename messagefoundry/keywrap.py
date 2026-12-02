@@ -1275,10 +1275,23 @@ def key_wrap_refusal(
     if encrypted and not passphrase_given:
         fix = _DECRYPT if unlock_setting is None else f"Set {unlock_setting}"
         return (
-            f"{setting}: the private key is encrypted and no passphrase is configured for it. It "
-            f"is refused before any library can try to open it. {fix}"
+            f"{setting}: {_NO_PASSPHRASE_REFUSAL}. It is refused before any library can try to "
+            f"open it. {fix}"
         )
     return None
+
+
+#: The heart of :func:`key_wrap_refusal`'s text for an encrypted key given no passphrase.
+_NO_PASSPHRASE_REFUSAL: Final = (
+    "the private key is encrypted and no passphrase is configured for it"
+)
+
+#: What :func:`load_checked_cert_chain` adds to that refusal when the passphrase it was given was
+#: empty, so an operator who did set the setting, to ``""``, is not told only to set it.
+_EMPTY_PASSPHRASE_NOTE: Final = (
+    "The passphrase setting is empty, and an empty passphrase counts as none: give the real "
+    "passphrase, or re-wrap a key encrypted under an empty passphrase under a non-empty one"
+)
 
 
 def refuse_weak_key_wrap(
@@ -1376,20 +1389,25 @@ def load_checked_cert_chain(
     check; the empty-passphrase callback passed for ``password=None`` is what keeps a swapped-in
     encrypted key off a terminal prompt then.
 
-    An empty ``password`` counts as none given (BACKLOG #6182). A Kubernetes Secret or an env var
-    set to ``""`` means "no passphrase", and passing ``""`` on would let an encrypted key past the
-    refusal above to fail inside OpenSSL with a raw SSL error instead of the clean refusal."""
-    if not password:
-        password = None
-    refuse_weak_cert_chain_key(
-        certfile,
-        keyfile,
-        cert_setting=cert_setting,
-        key_setting=key_setting,
-        unlock_setting=unlock_setting,
-        passphrase_given=password is not None,
-    )
-    ctx.load_cert_chain(certfile, keyfile, password if password is not None else _no_passphrase)
+    An empty ``password`` counts as none given (BACKLOG #6182): a Kubernetes Secret or an env var
+    set to ``""`` reads as "no passphrase". So an encrypted key with ``""`` gets the wrap check's
+    no-passphrase refusal rather than a raw OpenSSL error on a wrong passphrase. A key wrapped
+    under an empty passphrase, which OpenSSL would load with ``""``, is refused the same way, and
+    the refusal says so: its wrap protects nothing."""
+    try:
+        refuse_weak_cert_chain_key(
+            certfile,
+            keyfile,
+            cert_setting=cert_setting,
+            key_setting=key_setting,
+            unlock_setting=unlock_setting,
+            passphrase_given=bool(password),
+        )
+    except KeyWrapRefused as exc:
+        if password is None or password or _NO_PASSPHRASE_REFUSAL not in str(exc):
+            raise
+        raise KeyWrapRefused(f"{exc}. {_EMPTY_PASSPHRASE_NOTE}") from None
+    ctx.load_cert_chain(certfile, keyfile, password or _no_passphrase)
 
 
 def load_connection_cert_chain(
