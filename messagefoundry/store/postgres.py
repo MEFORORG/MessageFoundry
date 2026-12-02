@@ -200,6 +200,7 @@ from messagefoundry.store.queue_tag import (
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
+    check_claim_limit,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
@@ -5586,7 +5587,9 @@ class PostgresStore(ServerCipherWalk):
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
-        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised."""
+        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5818,7 +5821,9 @@ class PostgresStore(ServerCipherWalk):
         ``created_at`` (Postgres surfaces it). Decode runs AFTER the claim txn: an undecryptable row is
         dead-lettered (its own txn) and dropped, mirroring the single claim. The outbound/delivery lane is
         never batched — callers pass an ingress/routed ``stage`` (ingress/routed rows have a NULL
-        ``destination_name`` and never reach the H2 skip-and-complete the single outbound claim runs)."""
+        ``destination_name`` and never reach the H2 skip-and-complete the single outbound claim runs).
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         lane_col = self._lane_col(stage)  # code-controlled literal
@@ -5934,7 +5939,8 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         lane_col = self._lane_col(stage)  # code-controlled literal
-        assert per_lane_limit >= 1, "per_lane_limit must be >= 1"  # nosec B101 — caller contract
+        # A caller contract, refused explicitly so ``python -O`` cannot strip it (BACKLOG #5723).
+        check_claim_limit("per_lane_limit", per_lane_limit, 1)
         if stage not in (Stage.INGRESS.value, Stage.ROUTED.value):
             # HARD-1 for OUTBOUND/RESPONSE (ADR 0066 §3.2 STEP 6): H2 atomicity + the single-
             # outstanding-head retry semantics — exactly as ADR 0058 excludes them from batching.
