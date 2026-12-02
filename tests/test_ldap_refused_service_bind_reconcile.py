@@ -6,8 +6,9 @@ refusal to the session reconciler, not an outage (BACKLOG #3010, #3017 L3).
 The refusal's own text tells the operator to fix ``[auth].ad_bind_dn`` and its password. Read as an
 outage, the reconciler would page only once the run of outage passes reached
 ``[auth].ad_reconcile_outage_passes``, although a wrong or expired service password, or a locked
-service account, recurs on every pass while it lasts. It now reads as ``MISCONFIGURED``, which alerts on every pass,
-like a bind refused with a code that names its DN. Neither reading strikes or revokes.
+service account, recurs on every pass while it lasts. It now reads as ``MISCONFIGURED``, which
+alerts on every pass, like a bind refused with a code that names its DN. Neither reading strikes or
+revokes.
 
 The controls: an outage code on the same bind, and 49 on an operation that is not a bind, still
 read as the directory not answering.
@@ -172,7 +173,7 @@ async def test_a_refused_service_bind_pages_on_every_pass_and_never_revokes(
         # The directory's diagnostic text reaches no row, page or log line.
         assert all(_LEAK not in str(dict(r)["detail"]) for r in refused)
         assert all(_LEAK not in str(e[2].get("detail", "")) for e in sink.events)
-        assert all(_LEAK not in r.getMessage() for r in caplog.records)
+        assert _LEAK not in caplog.text  # formatted records, tracebacks included
         pages = [e[1] for e in sink.events if e[0] == "ad_reconcile_aborted"]
         if misconfigured:
             assert pages == ["directory-reconciler-misconfigured"] * passes

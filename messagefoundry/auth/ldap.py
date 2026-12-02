@@ -251,10 +251,9 @@ class LdapUnansweredError(LdapError):
     the engine's for the case, never text the directory sent. ``operation`` is the engine's own
     name for what was refused, such as ``service-account bind`` or ``user search``, or empty when
     the raiser named none, so a refused bind DN and a refused search base read apart.
-    ``refused_bind`` says the directory refused a bind the raiser named a bind with one of
-    :data:`_REFUSING_BIND_CODES` (:func:`_unanswered`); the service-account bind is the only
-    caller that names one, and a user bind must not, since its refused password is no
-    configuration fault. All four default, so the exception survives
+    ``refused_bind`` is true when the raiser passed ``bind=True`` to :func:`_unanswered` and the
+    code is in :data:`_REFUSING_BIND_CODES`. Only the service-account bind passes it; a user bind
+    must not, since a user's wrong password is no configuration fault. All four default, so the exception survives
     a copy or a pickle, which rebuild it from its message and then restore them from its
     ``__dict__``.
     """
@@ -283,7 +282,7 @@ class LdapUnansweredError(LdapError):
         service password or a locked service account. Such a refusal recurs on every attempt while
         it lasts, so the session reconciler reads it as misconfigured, which alerts, and not as
         unavailable, which pages only once an outage lasts (BACKLOG #3010, #3709)."""
-        return self.refused_bind or self.code in _CONFIGURATION_CODES
+        return _reads_as_configuration(self.code, refused_bind=self.refused_bind)
 
 
 class LdapUndecodableError(LdapError):
@@ -1013,6 +1012,12 @@ _UNANSWERED_HINTS: dict[int, str] = {
 _CONFIGURATION_CODES = frozenset({32, 34, 50})
 
 
+def _reads_as_configuration(code: int | None, *, refused_bind: bool) -> bool:
+    """Whether a refusal ending with ``code`` points at the configuration: the one rule both the
+    refusal's wording (:func:`_unanswered`) and :attr:`LdapUnansweredError.configuration` read."""
+    return refused_bind or code in _CONFIGURATION_CODES
+
+
 def _refuse_unanswered(
     conn: Any, operation: str, *, answers: frozenset[int] | None = None, bind: bool = False
 ) -> None:
@@ -1058,8 +1063,8 @@ def _refuse_unanswered(
     without one. Only a test double can.
 
     ``answers`` is a parameter so an operation whose answers differ, such as a bind, can reuse this
-    with its own set; ``bind`` names the operation a bind, for the refusal's wording
-    (:func:`_unanswered`). A referral is refused first, as a referral, whatever ``answers`` holds, so
+    with its own set; ``bind`` names the operation the service-account bind, for the refusal's
+    wording and its configuration reading (:func:`_unanswered`). A referral is refused first, as a referral, whatever ``answers`` holds, so
     the reconciler still reads it as referred (BACKLOG #2538).
     """
     from ldap3.core.results import RESULT_SUCCESS  # lazy, like every ldap3 import here
@@ -1084,8 +1089,10 @@ _REFUSING_BIND_CODES = frozenset({49}) | _CONFIGURATION_CODES
 
 def _unanswered(operation: str, code: int | None, *, bind: bool = False) -> LdapUnansweredError:
     """The refusal for ``operation`` ending with ``code``, warned once per operation and code name.
-    ``bind`` says the operation was a bind, whose refusing codes (:data:`_REFUSING_BIND_CODES`)
-    are named as a refusal rather than as no answer.
+    ``bind`` says the operation was the service-account bind, whose refusing codes
+    (:data:`_REFUSING_BIND_CODES`) are named as a refusal rather than as no answer and read as a
+    configuration refusal (:attr:`LdapUnansweredError.refused_bind`). Never pass it for a user
+    bind: a user's wrong password would then page as a misconfiguration.
 
     The text carries the code, ldap3's name for it and the operation, never directory text.
     """
@@ -1103,7 +1110,7 @@ def _unanswered(operation: str, code: int | None, *, bind: bool = False) -> Ldap
     # refusal too: a wrong or expired service password, or a locked service account, recurs on every
     # pass while it lasts, so read as an outage it would page only once the outage run grew long.
     refused = bind and code in _REFUSING_BIND_CODES
-    if code in _CONFIGURATION_CODES or refused:
+    if _reads_as_configuration(code, refused_bind=refused):
         reading = "the engine reads it as a fault in the configuration"
     else:
         reading = "the engine reads it as the directory not answering"

@@ -10221,9 +10221,10 @@ class AuthService:
                 # read, refuses every probe on every pass, and so does a service-account bind the
                 # directory refused, such as for a wrong service password. Read as UNAVAILABLE it
                 # would stop revocation without a page; MISCONFIGURED alerts instead, and never
-                # strikes or revokes this account. DEBUG here, as for a referral: the reconciler logs one
-                # ERROR per pass carrying the first refusal's text. That text is the engine's own,
-                # naming the operation and the code, never the directory's diagnostic message.
+                # strikes or revokes this account. DEBUG here, as for a referral: the reconciler
+                # logs one ERROR per pass carrying the first refusal's text. That text is the
+                # engine's own, naming the operation and the code, never the directory's
+                # diagnostic message.
                 _log.debug("directory probe of %s was refused: %s", user.username, exc)
                 return reconcile.Probe(
                     user.id, user.username, reconcile.ProbeOutcome.MISCONFIGURED, detail=str(exc)
@@ -12224,7 +12225,8 @@ class AuthService:
         it, is wrong, not that the account is gone (:attr:`~reconcile.ProbeOutcome.MISCONFIGURED`).
         So does a service-account bind the directory refused, such as with invalidCredentials for a
         wrong or expired service password or a locked service account, which is why the message
-        names ``[auth].ad_bind_dn`` and its password first. It leaves that account unjudged: no strike and no revocation. A deleted or moved search base
+        names ``[auth].ad_bind_dn`` and its password first. It leaves that account unjudged: no
+        strike and no revocation. A deleted or moved search base, or a refused service bind,
         refuses every account on every pass, so while it lasts nothing is revoked and the sessions
         run to the absolute cap. Before #3010 such a search read as "not found", which tripped the
         mass-revoke breaker on a large enough estate, and a plain outage would page nobody until
@@ -15136,7 +15138,8 @@ class AuthService:
         """Log the certificate path's directory refusals without logging one line per request.
 
         An outage is a refusal that says the directory could not be asked: unreachable, referring,
-        refusing the search for its configuration (``misconfigured``, BACKLOG #3010), or the probe
+        refusing the search or the service-account bind for its configuration (``misconfigured``,
+        BACKLOG #3010), or the probe
         cap full. It logs one WARNING per outage and, if that
         WARNING was logged, one INFO on the next answer the directory actually gave, whatever it
         said about the account. WARNINGs are at least :data:`_CERT_OUTAGE_LOG_INTERVAL_SECONDS`

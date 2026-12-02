@@ -13144,8 +13144,9 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
 
     A search the directory refused for its configuration (BACKLOG #3010) is not an outage either: a
     search base that was deleted or moved, or that the service account may not read, ends every
-    search with noSuchObject, invalidDNSyntax or insufficientAccessRights on every pass. Any pass
-    with such a refusal is ``auth.ad_reconcile_misconfigured`` and becomes one
+    search with noSuchObject, invalidDNSyntax or insufficientAccessRights on every pass, and a
+    service-account bind the directory refuses, as for a wrong password, refuses every probe.
+    Any pass with such a refusal is ``auth.ad_reconcile_misconfigured`` and becomes one
     ``ad_reconcile_aborted`` alert with reason ``directory_misconfigured``, under its own source
     label (:data:`_MISCONFIGURED_ALERT_SOURCE`). Like the fault's, it has no inverse. Before #3010
     such a base read as "not found" for every account, so it tripped the breaker on an estate

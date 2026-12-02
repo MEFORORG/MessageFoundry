@@ -49,11 +49,11 @@ of them lasts ``[auth].ad_reconcile_outage_passes`` passes (BACKLOG #3709).
 It too still strikes an UNKEYED row (BACKLOG #3170).
 
 A search the directory refused for a reason that points at the configuration is not an outage
-either (BACKLOG #3010), nor is a service-account bind it refused. A :attr:`ProbeOutcome.MISCONFIGURED` account is left unjudged like an
-unreachable one, and unlike one it alerts on every pass that probes it. A pass whose only answers
-are those refusals, faults and failures, at least one such refusal and no referral, aborts as
-``directory_misconfigured``, which judges no account it asked about, alerts, and still strikes an
-UNKEYED row.
+either (BACKLOG #3010), nor is a service-account bind it refused. A
+:attr:`ProbeOutcome.MISCONFIGURED` account is left unjudged like an unreachable one, and unlike one
+it alerts on every pass that probes it. A pass whose only answers are those refusals, faults and
+failures, at least one such refusal and no referral, aborts as ``directory_misconfigured``, which
+judges no account it asked about, alerts, and still strikes an UNKEYED row.
 
 The pass also re-diffs channel scope (ADR 0198, BACKLOG #1957). It revokes when the directory would
 withdraw or narrow a principal's scope, and it never writes the scope: the next login does, through
@@ -134,8 +134,8 @@ class ProbeOutcome(Enum):
     #: :attr:`UNAVAILABLE`: no strike, no revocation, no strike reset, no recorded outcome, and it
     #: never moves the ADR 0195 hold. Unlike it, it alerts, because it recurs on every pass while
     #: the configuration or the service account stays wrong: read as unavailable, it would stop
-    #: revocation without a page. Before BACKLOG #3010 such a search read as "not found", so a deleted base
-    #: struck every account and could trip the breaker.
+    #: revocation without a page. Before BACKLOG #3010 such a search read as "not found", so a
+    #: deleted base struck every account and could trip the breaker.
     MISCONFIGURED = "misconfigured"
     #: The row carries no ``directory_object_id``, so it was NOT probed (BACKLOG #2434). A name
     #: probe could read another account's entry. No sign-in or step-up admits such a row, so a
@@ -430,7 +430,8 @@ class ReconcilePlan:
         configuration, faulted or failed, at least one refused for its configuration and none
         referred (BACKLOG #3010). It judged nothing, like an outage, but it alerts: a deleted or
         moved search base, or one the service account may not read, stays wrong until someone
-        fixes it. A pass with such a refusal beside other answers is NOT this; only
+        fixes it, and a refused service-account bind stays refused while its password is wrong or
+        expired or the account is locked. A pass with such a refusal beside other answers is NOT this; only
         ``misconfigured`` says it saw one."""
         return self.aborted == MISCONFIGURED_ABORT
 
