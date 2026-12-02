@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import email.message
 import json
 import logging
 import os
@@ -6759,7 +6760,13 @@ def create_app(
         )
 
     async def _refuse_connection_flag(
-        engine: Engine, identity: Identity, name: str, direction: object, client: str | None
+        engine: Engine,
+        identity: Identity,
+        name: str,
+        direction: object,
+        client: str | None,
+        *,
+        direction_read: bool = True,
     ) -> None:
         """The flag routes' one scope refusal: :func:`_deny_connection` for a channel-scoped
         caller's target it may not flag, and nothing for any other caller (BACKLOG #1152, #3378).
@@ -6767,7 +6774,10 @@ def create_app(
         ``direction`` is whatever the request carried, unvalidated, so a caller's direction that
         names neither side is refused here, audited, before any validation can answer 422 (BACKLOG
         #6638). The JSON route and the web console's flag route both call this, the console across
-        the seam, so the refusal is written once."""
+        the seam, so the refusal is written once. ``direction_read`` is false when the request's
+        body was not read as JSON, so its direction is unknown: the request is still refused, but
+        its row carries no ``flag_direction_not_inbound`` marker, since it may have asked for
+        ``inbound`` (BACKLOG #6638)."""
         if identity.allowed_channels is None:
             return
         rr = engine.registry_runner
@@ -6784,8 +6794,9 @@ def create_app(
                 identity,
                 name,
                 client,
-                # The row's marker, for a row that names an in-scope inbound (BACKLOG #3378).
-                flag_direction_not_inbound=wrong_direction,
+                # The row's marker, for a row that names an in-scope inbound (BACKLOG #3378), set
+                # only for a direction actually read (BACKLOG #6638).
+                flag_direction_not_inbound=wrong_direction and direction_read,
             )
 
     # One dependency object, so the scope gate below and the handler share one admission and one
@@ -6800,24 +6811,45 @@ def create_app(
         """Run :func:`_refuse_connection_flag` on the request's raw name and direction (BACKLOG
         #6638). FastAPI raises a path or body validation error only after a route's dependencies
         have run, so a channel-scoped caller's malformed name or direction is the audited 403 here,
-        not the 422. A body sent as JSON that does not parse is refused by FastAPI before any
-        dependency runs, so that one is still a 422 with no row. A body not sent as JSON is not
-        parsed there or here: it names no direction, so this refuses it. This only ever refuses;
-        validation follows for anything it lets by."""
+        not the 422. A body whose Content-Type FastAPI reads as JSON and that does not parse is
+        refused by FastAPI before any dependency runs, so that one is still a 422 with no row. A
+        body of any other type is not parsed there or here: its direction is unknown, so this
+        refuses it, with a row that carries no direction marker. A parse failure here is caught the
+        same way, so this never answers 500. This only ever refuses; validation follows for
+        anything it lets by."""
         if identity.allowed_channels is None:
             return
         body: object = None
-        # FastAPI's own test for a JSON body, so a body it would not parse is not parsed here.
-        media = request.headers.get("content-type", "").split(";")[0].strip().lower()
-        is_json = media == "application/json" or (
-            media.startswith("application/") and media.endswith("+json")
-        )
-        if is_json and await request.body():
-            # FastAPI parsed a non-empty JSON body already, so this reads its cached result.
-            body = await request.json()
+        read = False
+        body_bytes = await request.body()
+        content_type = request.headers.get("content-type")
+        if body_bytes and content_type:
+            # FastAPI's own test for a JSON body (fastapi.routing, strict content type), so a body
+            # it would not parse is not parsed here.
+            message = email.message.Message()
+            message["content-type"] = content_type
+            subtype = message.get_content_subtype()
+            if message.get_content_maintype() == "application" and (
+                subtype == "json" or subtype.endswith("+json")
+            ):
+                try:
+                    body = json.loads(body_bytes)
+                    read = True
+                except ValueError:
+                    # JSONDecodeError and UnicodeDecodeError: FastAPI answers such a body 422
+                    # before this runs, so this is defence in depth, and it refuses, never 500s.
+                    body = None
+        elif not body_bytes:
+            # No body names no direction, as a JSON body without one does.
+            read = True
         direction = body.get("direction") if isinstance(body, dict) else None
         await _refuse_connection_flag(
-            engine, identity, request.path_params.get("name", ""), direction, client_ip(request)
+            engine,
+            identity,
+            request.path_params.get("name", ""),
+            direction,
+            client_ip(request),
+            direction_read=read,
         )
 
     @app.post("/connections/{name}/flag")
@@ -6897,6 +6929,11 @@ def create_app(
         """Static metadata for one connection (operability Tier 4): operator labels + a secret-scrubbed
         settings view. No live probe — see ``POST /connections/{name}/test``.
 
+        A channel-scoped reader gets no labels, with ``metadata_withheld`` true, and an inbound's
+        ``settings["reply_from"]`` as null, with ``reply_from_withheld`` true: the labels are
+        operator free text and ``reply_from`` names an outbound, so either may name a connection
+        outside its scope (BACKLOG #6638).
+
         ``error`` is gated and masked as on ``GET /connections`` (BACKLOG #2443): null without
         ``messages:view_summary``, the fixed mask with it. ``reveal=true`` returns it whole; that
         needs ``messages:view_summary``, charges the PHI-read budget, and is audited as
@@ -6939,6 +6976,11 @@ def create_app(
         if direction == "in":
             ic = rr.registry.inbound[name]
             in_failed, in_filtered = rr.inbound_failed(name), rr.inbound_filtered(name)
+            settings = redacted_settings(ic.spec.settings)
+            if withheld and settings.get("reply_from") is not None:
+                # BACKLOG #6638: an Http inbound's reply_from names an outbound, which a
+                # channel-scoped caller may not reach, so it is withheld as the labels are.
+                settings["reply_from"] = None
             return ConnectionMetadata(
                 name=name,
                 direction="in",
@@ -6947,7 +6989,8 @@ def create_app(
                 router=ic.router,
                 metadata=None if withheld or not ic.metadata else dict(ic.metadata),
                 metadata_withheld=withheld,
-                settings=redacted_settings(ic.spec.settings),
+                reply_from_withheld=withheld,
+                settings=settings,
                 # ADR 0031 failure reason, or the #61 (ADR 0048) DR-parked reason — whichever applies.
                 error=in_failed or in_filtered,
                 fault=_fault(in_failed, in_filtered),

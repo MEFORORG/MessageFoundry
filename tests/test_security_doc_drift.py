@@ -361,6 +361,8 @@ _MAPPED_MODEL_NON_PHI_FIELDS: dict[str, frozenset[str]] = {
             "metadata_withheld",
             "method",
             "name",
+            # A boolean: whether a scoped reader's reply_from was withheld (BACKLOG #6638).
+            "reply_from_withheld",
             "router",
             "running",
             "settings",

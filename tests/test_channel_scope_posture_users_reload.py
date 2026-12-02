@@ -300,6 +300,37 @@ async def test_connection_metadata_withholds_the_labels_from_a_scoped_reader(
     assert THEIRS not in scoped.text
 
 
+async def test_connection_metadata_withholds_reply_from_from_a_scoped_reader(
+    engine: Engine,
+) -> None:
+    """BACKLOG #6638: an Http inbound's ``reply_from`` setting names an outbound, which a
+    channel-scoped reader may not reach, so such a reader of its own inbound gets it null, with
+    ``reply_from_withheld`` saying why. The control: an all-channels reader reads the name whole,
+    and its flag is false."""
+    reg = Registry()
+    reg.add_inbound(
+        build_inbound_connection(
+            MINE,
+            ConnectionSpec(ConnectorType.HTTP, {"port": 0, "reply_from": SHARED}),
+            router="r",
+        )
+    )
+    engine.add_registry(reg)
+    service = await _service(engine)
+    await _user(service, "scoped", [Role.VIEWER.value], [MINE])
+    await _user(service, "wide", [Role.VIEWER.value], [ALL_CHANNELS])
+    async with _client(engine, service) as c:
+        scoped = await c.get(f"/connections/{MINE}/metadata", headers=await _login(c, "scoped"))
+        wide = await c.get(f"/connections/{MINE}/metadata", headers=await _login(c, "wide"))
+    assert scoped.status_code == 200, scoped.text
+    assert wide.status_code == 200, wide.text
+    assert wide.json()["settings"]["reply_from"] == SHARED
+    assert wide.json()["reply_from_withheld"] is False
+    assert scoped.json()["settings"]["reply_from"] is None
+    assert scoped.json()["reply_from_withheld"] is True
+    assert SHARED not in scoped.text
+
+
 # --- GET /users ----------------------------------------------------------------------------------
 
 

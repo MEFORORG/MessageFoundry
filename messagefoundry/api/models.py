@@ -1822,6 +1822,10 @@ class ConnectionMetadata(PhiGatedModel):
     # True when ``metadata`` is null because it was withheld from a channel-scoped caller: it is
     # operator free text, which may name a connection outside that caller's scope (BACKLOG #6638).
     metadata_withheld: bool = False
+    # True when an inbound's ``settings["reply_from"]``, if the inbound has one, is null because it
+    # was withheld from a channel-scoped caller: it names an outbound, which that caller may not
+    # reach (BACKLOG #6638). Set on every inbound row such a caller is shown, with or without one.
+    reply_from_withheld: bool = False
     settings: dict[str, Any]  # secret-scrubbed view
     simulated: bool | None = None  # outbound only; True = egress-suppressed shadow lane (#15)
     # Why this connection failed to start (ADR 0031) or was DR-parked (ADR 0048). Rated in

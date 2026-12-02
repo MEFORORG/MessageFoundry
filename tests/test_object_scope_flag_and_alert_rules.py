@@ -169,9 +169,11 @@ async def test_flag_scope_refusal_runs_before_request_validation(
     a string, a missing direction, and a name that fails the connection-name rule, whose row names
     no channel. The control: an all-channels caller still gets the 422 for each, with no denial
     row, and a scoped caller's well-formed request on its own inbound with a bad ``flagged`` is a
-    422, since nothing there is refused. A body that is not JSON at all is refused by FastAPI
-    before any dependency runs, so it stays an unaudited 422 for every caller; pinned here so a
-    change to that is seen."""
+    422, since nothing there is refused. A body sent as ``application/json`` that does not parse is
+    refused by FastAPI before any dependency runs, so it stays an unaudited 422 for every caller;
+    pinned here so a change to that is seen. A body sent as any other type is not parsed, so a
+    scoped caller gets the audited 403 for it, and its row carries no direction marker, since its
+    direction was never read (BACKLOG #6638)."""
     service = await _service(toml_engine, admin_write_rate_limit=False)
     await _user(service, "own", Role.DEPLOYMENT, ["IB_TOML"])
     await _user(service, "wide", Role.DEPLOYMENT, [ALL_CHANNELS])
@@ -205,6 +207,11 @@ async def test_flag_scope_refusal_runs_before_request_validation(
         plain = {"content-type": "text/plain"}
         r = await c.post("/connections/IB_TOML/flag", headers={**h, **plain}, content=good)
         assert r.status_code == 403, r.text
+        # A type that looks like +json but that FastAPI does not read as JSON, with a body that
+        # does not parse: the audited 403, never a 500 (BACKLOG #6638).
+        odd = {"content-type": "application/x/y+json"}
+        r = await c.post("/connections/IB_TOML/flag", headers={**h, **odd}, content=b"{not json")
+        assert r.status_code == 403, r.text
         hw = await _login(c, "wide")
         r = await c.post("/connections/IB_TOML/flag", headers={**hw, **plain}, content=good)
         assert r.status_code == 422, r.text
@@ -213,16 +220,18 @@ async def test_flag_scope_refusal_runs_before_request_validation(
             assert status == 422, (name, content)
             assert not [a for a in audit if a[0] == "auth.channel_denied"], audit
     # The malformed name's row names no channel (BACKLOG #3031), and its direction is inbound,
-    # so it carries no direction marker. The four bad bodies and the text/plain one name no
-    # inbound direction, so each of those rows carries the marker.
+    # so it carries no direction marker. The four bad bodies name no inbound direction, so each of
+    # those rows carries the marker. The text/plain and application/x/y+json bodies were never
+    # read, so their direction is unknown and their rows carry no marker (BACKLOG #6638).
     rows = await toml_engine.store.list_audit(actor="own", action="auth.channel_denied")
     details = [json.loads(row["detail"]) for row in rows]
-    assert len(details) == 6, details
+    assert len(details) == 7, details
     assert [d for d in details if d.get("malformed_name") is True] == [
         {"channel": None, "malformed_name": True}
     ], details
     marked = {"channel": "IB_TOML", "flag_direction_not_inbound": True}
-    assert details.count(marked) == 5, details
+    assert details.count(marked) == 4, details
+    assert details.count({"channel": "IB_TOML"}) == 2, details
     assert await toml_engine.store.list_connection_flags() == set()
 
 
