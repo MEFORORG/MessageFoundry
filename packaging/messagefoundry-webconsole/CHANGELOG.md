@@ -45,10 +45,11 @@ this line.**
   continuation built its `next` from `request.url.path`, which keeps a decoded `%`. An id sent as
   `A%252FB` therefore came back from the re-auth as `A%2FB`, which the server decoded again: the
   continuation named the replay of connection `A`'s destination `B`, not the action refused. The
-  continuation is now the routed path, encoded once, so it decodes to that path and no other. A
-  path with a `.` or `..` segment, which the browser would remove before following the redirect,
-  or one past the re-auth page's 512-character cap on `next`, continues to the account page
-  instead. A seam change. (`BACKLOG #3771`)
+  continuation is now the routed path, encoded once, so it decodes to that path and no other.
+  Only a request path built by hand reaches the defect: no id the console generates holds a `%`.
+  A path holding `..`, or a `.` segment, which the browser would remove before following the
+  redirect, or one past the re-auth page's 512-character cap on `next`, continues to the account
+  page instead. A seam change. (`BACKLOG #3771`)
 
 ### Changed
 
