@@ -4192,23 +4192,27 @@ amendment to the Outage row of
 **A stamped session whose revoke does not land resolves nothing in the engine process that asked
 (BACKLOG #8289).** The revokes covered are the stamped ones `AuthService._revoke_stamped_shielded`
 asks the store for: at least a stamp window's revoke of the hash a ceremony stamped, the revoke by
-the rotation or its lapse check on an Unverifiable answer, and the revoke of a rotated session that is never handed back
-after a raise (the paragraph *When the rotated session stays live* below). Before each such revoke
-the engine records the hash in memory, and it drops the record only when that revoke lands. So a
-refusal, any other exception and a cancel all leave it recorded. From then on that process resolves
-the token to no session without reading its row, and asks the store to revoke it again each time the
-token is presented, until that lands. This covers a re-auth whose stamp write committed and then
-raised while every later write was refused, which otherwise left the old token live, stamped and
-unrotated. Other revokes are not covered, at least the revoke after a refused rotation or a refused
-lapse check, where a stamp that landed cleanly is followed by a refused re-key and a refused revoke
-and the old token stays live, stamped and unrotated, as on the code before this change; the revoke
-of a row that fails its seal; and the post-commit revokes of vault BACKLOG #3023. The record is process-local: a restart forgets it, and another
-process serving the API never saw it, so until the store revoke lands the row stays live there until
-at least its own timers end it. The store is asked again only when the token is presented, so in the
-process that holds the record too the row stays live in the store until then: the account's own
-session list still shows it as active, and a sign-out of it from that list answers not found,
-though the retry that sign-out triggers ends the row if the store accepts it. It is dropped after one absolute session lifetime
-(`[auth].session_absolute_hours`).
+the rotation or its lapse check on an Unverifiable answer, and the revoke of a rotated session that
+is never handed back after a raise (the paragraph *When the rotated session stays live* below).
+Before each such revoke the engine records the hash in memory. The record ends when that revoke, or
+the engine's own retry below, lands, or after one absolute session lifetime (`[auth].session_absolute_hours`), whichever comes
+first, so a refusal, any other exception and a cancel all leave it recorded. A rotation that re-keys
+a recorded hash carries the record to the new hash. From then on that process resolves the token to
+no session without reading its row, and asks the store to revoke it again each time the token is
+presented, until that lands. This covers a re-auth whose stamp write committed and then raised while
+every later write was refused, which otherwise left the old token live, stamped and unrotated.
+
+Other revokes are not covered, at least: the revoke after a refused lapse-check read, a refused
+load or a refused re-key in the rotation, where a stamp that landed cleanly and a refused revoke
+leave the old token live, stamped and unrotated, as on the code before this change; the revoke of a
+row that fails its seal; and the post-commit revokes of vault BACKLOG #3023. The record is
+process-local: a restart forgets it, and another process serving the API never saw it, so until the
+store revoke lands the row stays live there until at least its own timers end it. The store is
+asked again only when the token is presented, so in the process that holds the record too the row
+stays live in the store until then, and a token nobody presents, such as a rotated session never
+handed back, is never asked again. The account's own session list still shows such a session as
+active, and a sign-out of it from that list answers not found, though the retry that sign-out
+triggers ends the row if the store accepts it.
 
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP
@@ -4537,10 +4541,7 @@ rotation case just named. It is never handed back, and counts as a full session 
 can: its own timers, a later session-cap run that ranks it out, the account's owner signing out
 other sessions (`DELETE /me/sessions`), an administrator's `DELETE /users/{user_id}/sessions`,
 which ends the account's sessions without resetting its MFA, and an administrator's
-`POST /users/{id}/reset-mfa`, which also revokes them. In the engine process that asked, the
-session whose revokes after a raise did not land resolves nothing meanwhile, under the BACKLOG #8289
-paragraph above. The refused confirm's revokes, which ask the store directly, and the rotation case
-are not covered by it, so those sessions are left as this paragraph says.
+`POST /users/{id}/reset-mfa`, which also revokes them.
 
 **When TOTP is on with recovery codes nobody saw.** Once the confirm has learned from
 `enable_totp` that TOTP is on, it attempts the `MFA_ENABLED` notice first, best effort, so a

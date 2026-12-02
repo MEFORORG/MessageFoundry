@@ -113,11 +113,19 @@ class _StampFault:
         self.holding = False
 
 
-async def _reauth_under_the_fault(service: AuthService, identity: Identity, token: str) -> None:
+async def _reauth_under_the_fault(
+    service: AuthService,
+    identity: Identity,
+    token: str,
+    *,
+    may_raise: tuple[type[Exception], ...] = (),
+) -> None:
+    """Re-auth under the fault. The default ``OSError`` fault must be answered ``session_lost``;
+    only a fault named in ``may_raise`` may propagate instead, which hands back no token either."""
     try:
         out = await service.reauth(identity, GOOD, token=token, client="10.0.0.4")
-    except (OSError, ValueError):
-        return  # A raise hands back no token either.
+    except may_raise:
+        return
     assert out.session_lost and not out.ok and out.token is None
 
 
@@ -172,7 +180,7 @@ async def test_a_revoke_that_fails_outside_the_refusal_tuple_is_owed_too(
     try:
         service, identity, token = await _setup(store)
         fault = _StampFault(store, monkeypatch, revoke_error=ValueError)
-        await _reauth_under_the_fault(service, identity, token)
+        await _reauth_under_the_fault(service, identity, token, may_raise=(ValueError,))
         assert fault.stamped == [hash_token(token)], "the fault did not reach the stamp"
         fault.recover()
         assert not await service.has_recent_step_up(token), (
@@ -233,6 +241,33 @@ async def test_a_revoke_owed_while_the_read_is_in_flight_still_refuses(
         monkeypatch.setattr(store, "get_session", owed_meanwhile)
         assert await service.identity_for_token(token) is None
         assert token_hash in service._revokes_owed
+    finally:
+        await store.close()
+
+
+async def test_a_debt_recorded_while_a_rotation_waits_moves_to_the_new_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rotation that loaded the session before the hash was owed, and re-keys it after, carries
+    the debt to the new hash, so the stamped row does not live on unowed under the new one."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _identity, token = await _setup(store)
+        old_hash = hash_token(token)
+        real_rotate = store.rotate_session
+
+        async def owed_meanwhile(h: str, *args: Any, **kwargs: Any) -> Any:
+            service._owe_revoke(h)  # recorded after the rotation's load, before its re-key
+            return await real_rotate(h, *args, **kwargs)
+
+        monkeypatch.setattr(store, "rotate_session", owed_meanwhile)
+        new_token = await service._rotate_session_token(token)
+        assert new_token is not None, "the setup did not rotate"
+        assert old_hash not in service._revokes_owed
+        assert hash_token(new_token) in service._revokes_owed, "the debt stayed on the old hash"
+        assert await service.identity_for_token(new_token) is None
+        row = await store.get_session(hash_token(new_token))
+        assert row is not None and row.revoked_at is not None, "the re-keyed row was left live"
     finally:
         await store.close()
 
