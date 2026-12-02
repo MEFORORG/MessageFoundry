@@ -1017,9 +1017,9 @@ from typing import Any
 #: ``--write``, from ``4033184244d47e90`` to ``67ad337f8aa09bae``.
 #:
 #: Vault BACKLOG #3782: ``_fetch_site_lines_disagree`` became ``_header_lines_disagree``, read
-#: through the new ``request_header_line``, which ``_sec_fetch_site`` and ``assert_same_origin``'s
-#: ``Origin`` read now call, and through ``sign_in_fetch_mode``, which the sign-in routes'
-#: ``Sec-Fetch-Mode`` reads call; the fetch-metadata middleware refuses disagreeing lines of all
+#: through the new ``request_header_line``, which ``_sec_fetch_site`` now calls, by
+#: ``assert_same_origin``'s ``Origin`` read, and through ``sign_in_fetch_mode``, which the
+#: sign-in routes' fetch-metadata reads call; the fetch-metadata middleware refuses disagreeing lines of all
 #: four ``Sec-Fetch-*`` headers, except those it passes to a sign-in leg; ``assert_same_origin``
 #: can defer its disagreeing-``Origin`` refusal to after a leg's audit row. The snapshot hashes
 #: the helpers a gate calls, so the digest moved. No engine surface changed. Re-derived with

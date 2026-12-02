@@ -823,7 +823,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # cookie yet), so this origin check is the only login-CSRF control available here.
         # Disagreeing Origin lines whose first line it accepts run the sign-in as before vault
         # BACKLOG #3782, so its auth.login_failed row is written, and the decorator then refuses
-        # them; a session minted for such a request is ended below, never handed over.
+        # them; it ends a session minted for such a request, which is never handed over.
         assert_same_origin(request, after_audit=True)
         refused_after = deferred_origin_conflict(request) is not None
         auth = get_auth(request)
@@ -921,10 +921,6 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             passkey_challenge=staged.challenge if staged is not None else None,
         )
         if not outcome.ok or outcome.token is None:
-            return _refused()
-        if refused_after:
-            # The decorator refuses this request, so the session never reaches the browser.
-            await auth.logout(outcome.token, client=client, proven_at=None)
             return _refused()
         # A must-change account goes straight to the browser rotation page (L4b) — every other
         # /ui route would bounce it there anyway (require_ui). An MFA-pending session lands on the
@@ -2144,7 +2140,8 @@ def register(app: FastAPI, deps: UiDeps) -> None:
     @origin_conflict_refused_after
     async def ui_reauth(request: Request) -> Response:
         # Disagreeing Origin lines whose first line this accepts run the ceremony as before vault
-        # BACKLOG #3782, so its audit rows are written, and the decorator then refuses them.
+        # BACKLOG #3782, so its audit rows are written, and the decorator then refuses them,
+        # ending the session where the ceremony re-keyed it.
         assert_same_origin(request, after_audit=True)
         auth = get_auth(request)
         token = session_token(request)
@@ -2385,7 +2382,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
     @origin_conflict_refused_after
     async def ui_reauth_webauthn(request: Request) -> Response:
         # As at POST /ui/reauth: disagreeing Origin lines are refused after the ceremony's audit
-        # rows (vault BACKLOG #3782).
+        # rows, and a session the ceremony re-keyed is ended (vault BACKLOG #3782).
         assert_same_origin(request, after_audit=True)
         auth = get_auth(request)
         token = session_token(request)

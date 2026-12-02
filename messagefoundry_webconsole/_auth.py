@@ -786,7 +786,8 @@ def _origin_matches(app_state: object, origin: str, host: str | None) -> bool:
 #: wire name (ASGI lower-case), each with the name its refusal gives (vault BACKLOG #3316 item 2
 #: for ``Sec-Fetch-Site``, #3782 for the rest). :class:`._security.UiFetchMetadataMiddleware` walks
 #: the four ``Sec-Fetch-*`` headers whole and refuses disagreeing lines with the same text. It does
-#: not walk ``Origin``: :func:`assert_same_origin` reads it here, and the WebSocket gates
+#: not walk ``Origin``: :func:`assert_same_origin` reads its lines itself, with the same
+#: :func:`_header_lines_disagree` and refusal text, and the WebSocket gates
 #: (:func:`authorize_ui_ws`, the engine's own) read it by their own rule, which refuses any repeat.
 ONE_LINE_HEADERS: Mapping[str, str] = MappingProxyType(
     {
@@ -857,6 +858,11 @@ SIGN_IN_MODE_AUDIT_ROUTES: frozenset[tuple[str, str]] = frozenset(
 )
 
 
+#: The four ``Sec-Fetch-*`` keys of :data:`ONE_LINE_HEADERS`, in its order, which is the order
+#: :class:`._security.UiFetchMetadataMiddleware` judges them in and so the header a refusal names.
+_FETCH_METADATA_HEADERS: tuple[str, ...] = tuple(h for h in ONE_LINE_HEADERS if h != "origin")
+
+
 #: The closed-set audit reason a sign-in leg writes for a request it refuses for disagreeing lines
 #: of one header, when the request earns no ``non_navigation_fetch`` row (vault BACKLOG #3782).
 CONFLICTING_LINES_AUDIT_REASON = "conflicting_header_lines"
@@ -873,7 +879,7 @@ def sign_in_fetch_mode(request: Request) -> tuple[str | None, HTTPException | No
     raises the refusal, with the text :func:`request_header_line` gives for the first header, in
     the middleware's order, whose lines disagree."""
     refusal = None
-    for name in ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user"):
+    for name in _FETCH_METADATA_HEADERS:
         if _header_lines_disagree(request.headers.getlist(name)):
             refusal = HTTPException(status.HTTP_403_FORBIDDEN, conflicting_lines_refusal(name))
             break
@@ -1066,15 +1072,38 @@ def origin_conflict_refused_after(
     """Wrap a leg that calls ``assert_same_origin(request, after_audit=True)``: the leg runs as it
     did before vault BACKLOG #3782, writing whatever audit row it wrote then, and a deferred
     disagreeing-``Origin``-lines refusal then replaces whatever it answered. A refusal the leg
-    raises itself propagates as it is. Apply it below ``public_route``."""
+    raises itself propagates as it is. Apply it below ``public_route``; every caller that passes
+    ``after_audit`` outside ``require_ui`` carries it, so an exit that forgets to raise the
+    deferred refusal still ends in it.
+
+    **A session the leg handed over is ended before the refusal.** A correct sign-in mints one,
+    and a correct step-up re-keys the browser's session, retiring the token it presented. Neither
+    may outlive a refused request, so the session the answer's cookie named is signed out, and the
+    browser holds none: a refused re-authentication ends the session it was proving."""
 
     @functools.wraps(handler)
     async def leg(request: Request) -> Response:
         response = await handler(request)
-        refuse_deferred_origin_conflict(request)
+        conflict = deferred_origin_conflict(request)
+        if conflict is not None:
+            token = _session_cookie_set_by(response, session_cookie_name(request))
+            auth = get_auth(request)
+            if token and auth is not None:
+                await auth.logout(token, client=client_ip(request), proven_at=None)
+            raise conflict
         return response
 
     return leg
+
+
+def _session_cookie_set_by(response: Response, name: str) -> str | None:
+    """The value ``response`` sets the cookie ``name`` to, or ``None`` when it sets none."""
+    for header in response.headers.getlist("set-cookie"):
+        pair = header.split(";", 1)[0]
+        key, sep, value = pair.partition("=")
+        if sep and key.strip() == name:
+            return value.strip() or None
+    return None
 
 
 @dataclass(frozen=True, slots=True)

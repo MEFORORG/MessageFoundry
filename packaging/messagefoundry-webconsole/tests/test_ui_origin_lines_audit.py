@@ -21,11 +21,13 @@ from _ui_clients import PW, SAME_ORIGIN, held_totp_code, provision
 from _webui_support import _client, _service
 from fastapi import FastAPI
 
+import messagefoundry_webconsole._auth as ui_auth
 from messagefoundry.api import create_app
 from messagefoundry.auth import Role
 from messagefoundry.auth.service import AuthService
 from messagefoundry.config.settings import AuthSettings
 from messagefoundry.pipeline import Engine
+from messagefoundry_webconsole._security import UiFetchMetadataMiddleware
 
 _OWN = "http://t"
 _FOREIGN = "https://evil.example"
@@ -70,18 +72,52 @@ async def test_a_right_password_with_disagreeing_origin_lines_is_refused_and_its
     leaves the session it minted live, or loses the sign-in's own audit row.
 
     The sign-in runs as it did before vault BACKLOG #3782, so its row is written; the session it
-    minted is ended at once (``auth.logout``) and no cookie is set."""
+    minted is ended at once and no cookie is set."""
     service = await _service(engine)
-    await provision(service, "op", [Role.OPERATOR.value])
+    user_id = await provision(service, "op", [Role.OPERATOR.value])
     async with _client(engine, service) as c:
         r = await c.post(
             "/ui/login", data={"username": "op", "password": PW}, headers=_origins(True)
         )
         assert r.status_code == 403 and _REFUSAL in r.text, (r.status_code, r.text)
         assert "set-cookie" not in r.headers
-        assert (await c.get("/ui", follow_redirects=False)).status_code == 303
     assert await _actions(engine, "auth.login_success") == 1
-    assert await _actions(engine, "auth.logout") == 1
+    # The control: the minted session existed, and nothing of it is live now.
+    assert await service.list_sessions(user_id) == []
+
+
+async def test_a_right_step_up_password_with_disagreeing_origin_lines_ends_the_session(
+    engine: Engine,
+) -> None:
+    """RED when: a correct step-up carrying disagreeing ``Origin`` lines leaves the session it
+    re-keyed live, so a refused request keeps an elevated session nobody was handed, or loses the
+    step-up's own ``auth.reauth`` row.
+
+    Control: before the refused step-up the account holds exactly one live session."""
+    service = await _service(engine)
+    user_id = await provision(service, "op", [Role.OPERATOR.value])
+    async with _client(engine, service) as c:
+        r = await c.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.status_code == 303, r.text
+        await c.post(_REVOKE_OTHERS, headers=SAME_ORIGIN)
+        assert len(await service.list_sessions(user_id)) == 1
+        before = await _actions(engine, "auth.reauth")
+        r = await c.post(
+            "/ui/reauth",
+            data={"next": _REVOKE_OTHERS, "password": PW},
+            headers=_origins(True),
+        )
+    assert r.status_code == 403 and _REFUSAL in r.text, (r.status_code, r.text)
+    assert "set-cookie" not in r.headers
+    assert await _actions(engine, "auth.reauth") - before == 1
+    assert await service.list_sessions(user_id) == []
+
+
+def test_the_sign_in_legs_judge_the_headers_the_middleware_walks_in_its_order() -> None:
+    """RED when: the sign-in legs' list of fetch-metadata headers, or its order, drifts from the
+    middleware's, so the two name different headers in the 403 for one request."""
+    walked = tuple(n.decode() for n in UiFetchMetadataMiddleware._FETCH_METADATA)
+    assert walked == ui_auth._FETCH_METADATA_HEADERS
 
 
 @pytest.mark.parametrize("own_first", [True, False])

@@ -1086,7 +1086,7 @@ async def test_sso_audits_disagreeing_fetch_metadata_then_refuses(
     assert "set-cookie" not in r.headers
     rows = await _kerberos_audits(engine)
     assert len(rows) == 1 and json.loads(rows[0])["reason"] == reason, rows
-    assert not await engine.store.list_audit(action="auth.login")
+    assert not await engine.store.list_audit(action="auth.login_success")
 
 
 async def test_sso_rate_limits_token_leg_only(

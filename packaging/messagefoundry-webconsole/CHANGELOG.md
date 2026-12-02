@@ -63,8 +63,9 @@ this line.**
   `navigate`, passed the middleware and was refused by the route. Both checks must pass, so no
   request got through that either refused. The middleware now refuses lines of one `Sec-Fetch-*`
   header that carry different values with a 403, as it did for `Sec-Fetch-Site`. The form-POST
-  origin check reads `Sec-Fetch-Site` and `Origin` through one helper that refuses the same way,
-  and the sign-in routes read `Sec-Fetch-Mode` through another. Repeated lines with one value are
+  origin check reads `Sec-Fetch-Site` through one helper that refuses the same way, and its
+  `Origin` lines by the same rule; the sign-in routes read the four `Sec-Fetch-*` headers through
+  another. Repeated lines with one value are
   that value. A request with disagreeing `Sec-Fetch-Mode`, `Sec-Fetch-Dest` or `Sec-Fetch-User`
   lines that the middleware passed to a sign-in route before still goes there: the route answers
   it as it did then where it answers before reading the headers, and otherwise writes one audited
@@ -74,8 +75,11 @@ this line.**
   same way on `POST /ui/oidc/start`; on `POST /ui/login`, `POST /ui/reauth`,
   `POST /ui/reauth/webauthn` and a pending session's refused write, the leg runs as before, so a
   row such as `auth.login_failed`, `auth.reauth`, `auth.webauthn_failed` or `auth.mfa_denied` is
-  still written, and the 403 then replaces its answer. A sign-in refused that way ends the session it minted and keeps the one the
-  browser held. The `/ws/stats` handshake keeps its own rule, which refuses any repeated `Origin`.
+  still written, and the 403 then replaces its answer. Where that leg handed the browser a
+  session, the sign-in's new one or the step-up's re-keyed one, it is signed out first, so a
+  refused re-authentication ends the session it was proving. A refused sign-in keeps the session
+  the browser already held; minting and ending its own still has the effects of a sign-in that
+  succeeded, at least the session cap and the sign-in notices, as before #3782. The `/ws/stats` handshake keeps its own rule, which refuses any repeated `Origin`.
   A seam change. (`BACKLOG #3782`)
 
 ### Changed

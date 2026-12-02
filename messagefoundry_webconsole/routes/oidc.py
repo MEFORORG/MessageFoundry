@@ -89,6 +89,7 @@ from .._auth import (
     lookup_ui_action,
     must_change_target,
     oidc_flow_cookie_name,
+    origin_conflict_refused_after,
     reauth_landing,
     refuse_deferred_origin_conflict,
     session_token,
@@ -374,6 +375,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
 
     @app.post("/ui/oidc/start")
     @public_route("the federated sign-in start; a session does not exist yet")
+    @origin_conflict_refused_after
     async def ui_oidc_start(request: Request) -> Response:
         """Confirmed: mint the flow and hand the browser to the IdP.
 
