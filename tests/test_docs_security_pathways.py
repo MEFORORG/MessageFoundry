@@ -636,12 +636,7 @@ def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> N
         "verify_mfa no longer has exactly one `if directory:` branch; re-derive this guard and the "
         "pathway rows it protects."
     )
-    branch_names = {
-        n.attr
-        for stmt in directory_branches[0].body
-        for n in ast.walk(stmt)
-        if isinstance(n, ast.Attribute)
-    }
+    branch_names = set().union(*(_attrs(stmt) for stmt in directory_branches[0].body))
     missing = {"_mfa_lock_refused", "_mfa_lapsed", "totp_enabled"} - branch_names
     assert not missing, (
         f"verify_mfa's directory branch no longer asks {sorted(missing)}, which the local path "

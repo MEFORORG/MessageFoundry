@@ -3986,9 +3986,9 @@ directory was asked by and is not refused. **A change put back before the in-que
 refused.** The read judges the row as it finds it, so at least a lock or a disable cleared again, a
 rename, rebind or re-key put back, and an account record that failed its seal and was repaired, are
 not refused when they are put back before that read, where the re-read right after the lookup that
-the code leg ran before BACKLOG #3780 item 2 could refuse them. That narrowing rests on a class B seat decision
-(d20261115T094952511-9613d3, amending d20261115T060617206-4b0db2), not an owner ruling, and is on
-the owner's queue.
+the code leg ran before BACKLOG #3780 item 2 could refuse them. That narrowing rests on a class B
+seat decision (d20261115T094952511-9613d3, amending d20261115T060617206-4b0db2), not an owner
+ruling, and is on the owner's queue.
 
 **The passkey leg asks the same question before it marks the factor (BACKLOG #2239).** A passkey
 marks the factor met. So without the check, an account disabled in the

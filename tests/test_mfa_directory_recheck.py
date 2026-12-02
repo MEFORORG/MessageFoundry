@@ -774,6 +774,9 @@ async def test_a_directory_account_renamed_after_the_role_test_is_refused_as_a_l
         return
     assert answer.ok is False and answer.session_lost is True and answer.locked is False
     assert checks == 0, "the code was checked, so its TOTP step was spent"
+    # Vault BACKLOG #8242 item 1: the route answers "session ended; sign in again" and the browser
+    # drops its token, so the session is ended too. RED when: the refusal leaves it live.
+    assert not await _live_session(store, e.token), "the session called lost was left live"
     rows = await store.list_audit(action="auth.mfa_failed")
     assert [(r["actor"], json.loads(r["detail"])) for r in rows] == [
         ("jdoe-renamed", {"reason": "session_lost"})
@@ -917,57 +920,14 @@ async def test_a_key_move_with_a_lapse_ends_the_session(
     answer = await e.service.verify_mfa(e.token, totp.totp(e.secret, now=_T1))
 
     assert answer.ok is False and answer.session_lost is True
+    # Ended either way; vault BACKLOG #8242 item 1 for the control's key-move refusal.
+    assert not await _live_session(store, e.token), "the session called lost was left live"
     expired = await store.list_audit(action="auth.temp_password_expired")
     if lapsed:
         assert len(expired) == 1
-        assert not await _live_session(store, e.token), "the lapsed session was not ended"
     else:
         assert expired == []
-        # Vault BACKLOG #8242 item 1: the key-move refusal ends the session it calls lost.
-        assert not await _live_session(store, e.token)
         assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
-
-
-@pytest.mark.parametrize("window", ["role-test", "while-queued"])
-async def test_a_key_move_refused_as_a_lost_session_ends_the_session(
-    store: MessageStore, monkeypatch: pytest.MonkeyPatch, window: str
-) -> None:
-    """Vault BACKLOG #8242 item 1. A directory account's lookup keys move after the role test, so
-    the in-queue read refuses the attempt as ``session_lost``. The route answers that with "session
-    ended; sign in again", and the browser drops its token on it. The session is ended too, so the
-    answer is true and the dropped token no longer authenticates. RED when: the refusal leaves the
-    session live, so the token the caller was told had ended still authenticates."""
-    e = await _enrolled_directory_session(store, monkeypatch)
-    real_roles_lost = e.service._directory_roles_lost
-    real_lock = e.service._account_credential_lock
-
-    async def _rename() -> None:
-        assert await store.set_user_username(
-            e.user_id, "jdoe-renamed", expected_username="jdoe", audits=()
-        )
-
-    async def _roles_lost(*args: Any, **kwargs: Any) -> str | None:
-        if window == "role-test":
-            await _rename()
-        return await real_roles_lost(*args, **kwargs)
-
-    @asynccontextmanager
-    async def _queue(username: str) -> AsyncIterator[None]:
-        if window == "while-queued":
-            await _rename()
-        async with real_lock(username):
-            yield
-
-    monkeypatch.setattr(e.service, "_directory_roles_lost", _roles_lost)
-    monkeypatch.setattr(e.service, "_account_credential_lock", _queue)
-    assert await _live_session(store, e.token)
-
-    answer = await e.service.verify_mfa(e.token, totp.totp(e.secret, now=_T1))
-
-    assert answer.ok is False and answer.session_lost is True and answer.locked is False
-    assert not await _live_session(store, e.token), "the session called lost was left live"
-    assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
-    assert await store.list_audit(action="auth.mfa_verified") == []
 
 
 @pytest.mark.parametrize("change", ["rename", "re-key"])
