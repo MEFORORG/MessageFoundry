@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import traceback
 from typing import Any
 
 import pytest
@@ -356,3 +357,68 @@ async def test_a_handler_fault_gives_the_share_back() -> None:
         assert source._inflight_body_bytes == 0
     finally:
         await source.stop()
+
+
+def _read_exactly_locals(exc: BaseException) -> dict[str, Any]:
+    """The locals ``_read_exactly`` still holds through ``exc``'s traceback.
+
+    A refusal gives the request's share back as soon as it is caught, while the exception, and with
+    it the frame that read the body, lives on through the refusal's event and audit writes. Whatever
+    that frame still holds is resident payload the budget no longer counts."""
+    for frame, _ in traceback.walk_tb(exc.__traceback__):
+        if frame.f_code is http_listener._read_exactly.__code__:
+            return dict(frame.f_locals)
+    raise AssertionError("_read_exactly is not on the traceback")
+
+
+def _resident(locals_: dict[str, Any]) -> int:
+    return sum(len(v) for v in locals_.values() if isinstance(v, (bytes, bytearray)))
+
+
+async def test_a_body_that_stops_short_leaves_no_bytes_behind_its_refusal() -> None:
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"a" * 300)
+    reader.feed_eof()
+    with pytest.raises(http_listener.HttpRequestError) as caught:
+        await http_listener._read_exactly(reader, 1000)
+    assert _resident(_read_exactly_locals(caught.value)) == 0
+
+
+async def test_a_mid_body_budget_refusal_leaves_no_bytes_behind_it() -> None:
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"a" * 300)
+    charged: list[int] = []
+
+    def charge(size: int) -> None:
+        if charged:
+            raise http_listener.HttpRequestError(503, "max_inflight_body_bytes", kind="at_capacity")
+        charged.append(size)
+
+    async def feed_more() -> None:
+        await asyncio.sleep(0.05)
+        reader.feed_data(b"b" * 300)
+
+    feeder = asyncio.create_task(feed_more())
+    with pytest.raises(http_listener.HttpRequestError) as caught:
+        await http_listener._read_exactly(reader, 1000, charge=charge)
+    await feeder
+    assert charged == [300]
+    assert _resident(_read_exactly_locals(caught.value)) == 0
+
+
+async def test_a_body_read_cancelled_by_the_receive_timeout_leaves_no_bytes_behind() -> None:
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"a" * 300)
+    caught: list[BaseException] = []
+
+    async def read() -> bytes:
+        try:
+            return await http_listener._read_exactly(reader, 1000)
+        except asyncio.CancelledError as exc:
+            caught.append(exc)
+            raise
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(read(), 0.1)
+    assert len(caught) == 1
+    assert _resident(_read_exactly_locals(caught[0])) == 0

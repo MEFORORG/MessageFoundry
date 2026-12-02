@@ -771,17 +771,29 @@ async def _read_exactly(
     ``charge``, when given, is called with each chunk's size as it arrives, before it is kept
     (BACKLOG #6978). So a share of the in-flight budget is bytes received, never bytes promised: a
     peer that declares a large body and sends none of it holds nothing. One buffer rather than a
-    list of chunks, so a peer sending tiny segments costs no per-segment object the charge misses."""
+    list of chunks, so a peer sending tiny segments costs no per-segment object the charge misses.
+
+    On any exception, a refusal, a cancellation by ``receive_timeout`` or a failed read, the bytes
+    read so far are released before it propagates. The caller gives the request's share back as
+    soon as it catches the exception, and the exception's traceback keeps this frame alive through
+    the refusal's event and audit writes; a buffer still held there would be resident payload the
+    budget no longer counts."""
     if n == 0:
         return b""
     body = bytearray()
-    while len(body) < n:
-        chunk = await reader.read(min(n - len(body), _BODY_CHUNK_BYTES))
-        if not chunk:
-            raise HttpRequestError(400, "incomplete request body", kind="framing_error")
-        if charge is not None:
-            charge(len(chunk))
-        body += chunk
+    chunk = b""
+    try:
+        while len(body) < n:
+            chunk = await reader.read(min(n - len(body), _BODY_CHUNK_BYTES))
+            if not chunk:
+                raise HttpRequestError(400, "incomplete request body", kind="framing_error")
+            if charge is not None:
+                charge(len(chunk))
+            body += chunk
+    except BaseException:
+        body.clear()
+        chunk = b""
+        raise
     return bytes(body)
 
 
@@ -2176,7 +2188,9 @@ class HttpSource(SourceConnector):
             # for every other kind. Marked answering, as a request read in full is below, so a stop()
             # during the event or audit write leaves the refusal its writer.
             self._answering.add(writer)
-            self._give_body_share(writer)  # the body was dropped; free its share before the writes
+            # No body reached the engine, and _read_exactly released any bytes it had read, so the
+            # share is given back before the event and audit writes, which may be slow (#6978).
+            self._give_body_share(writer)
             reason = _with_forwarded(exc.reason, exc)
             await self._emit_event(exc.kind, peer_host=peer_host, reason=reason)
             await self._audit_intake_refusal(exc, peer_host)
