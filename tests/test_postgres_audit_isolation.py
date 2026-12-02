@@ -2,14 +2,16 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """BACKLOG #5737 item 1: Postgres transactions that append an audit row pin READ COMMITTED.
 
-The census below covers at least every ``PostgresStore`` method that appends inside a transaction
-it opens itself or through a store helper that yields inside one, and fails on an appending method
-nothing in the class calls, whose transaction it cannot see.
+The census below covers every ``PostgresStore`` method that appends inside a
+``conn.transaction(...)`` call written as an ``async with`` item, directly or through a store helper
+that yields inside one, and fails on an appending method nothing in the class calls, whose
+transaction it cannot see.
 
-It is blind to at least two shapes, and an append in either passes it unpinned: a transaction bound
-to a name before its ``async with`` (``txn = conn.transaction(...)``, then ``async with txn:``), whose
-``with`` item is a bare name rather than a call; and an appender reached through ``functools.partial``
-or any other call not spelled ``<obj>.<appender>(...)``, which ``_calls_to`` does not match.
+It is blind to at least two shapes, and an append in either can pass it unpinned: a transaction
+bound to a name before its ``async with`` (``txn = conn.transaction(...)``, then ``async with
+txn:``), whose ``with`` item is a bare name rather than a call; and an appender reached through
+``functools.partial`` or any other call not spelled ``<obj>.<appender>(...)``, which ``_calls_to``
+does not match.
 
 ``_append_audit_row`` takes the audit advisory lock, then reads the chain head and inserts
 ``head.seq + 1``. Only under READ COMMITTED does that head read see the row the previous lock
