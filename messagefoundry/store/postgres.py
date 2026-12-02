@@ -8984,8 +8984,9 @@ class PostgresStore(ServerCipherWalk):
         ``done`` rows. ``cancelled`` rows are never touched. Returns rows requeued.
 
         A row whose body retention has ERASED is never re-queued (:data:`_REPLAYABLE_BODY`, BACKLOG
-        #1560), and the ``delivered_keys`` DELETE carries the same predicate so it never drops the
-        idempotency entry of a row the UPDATE skipped. Mirrors :meth:`MessageStore.replay`, whose
+        #1560), and the ``delivered_keys`` DELETE takes its ids from the UPDATE's ``RETURNING``, so it
+        never drops the idempotency entry of a row the UPDATE skipped, and never leaves the entry of
+        a row it re-pended, at any isolation level. Mirrors :meth:`MessageStore.replay`, whose
         docstring carries the reasoning — including why the ``stuck`` count deliberately does not.
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
         ``audit``'s row commits with the replay (BACKLOG #2624)."""
@@ -9007,27 +9008,29 @@ class PostgresStore(ServerCipherWalk):
                 if stuck
                 else [OutboxStatus.DONE.value]
             )
-            if not stuck:
-                # RE-SEND branch (H2): drop the idempotency-ledger entries of THIS message's DONE
-                # rows (the exact set re-pended below) so a deliberate re-send is NOT skip-and-
-                # completed as a crash-re-run duplicate. Scoped to this message only.
-                await conn.execute(
-                    "DELETE FROM delivered_keys WHERE outbox_id IN"
-                    " (SELECT id FROM queue WHERE message_id=$1 AND status=$2"
-                    f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER})",
-                    message_id,
-                    OutboxStatus.DONE.value,
-                )
-            result = await conn.execute(
+            requeued = await conn.fetch(
                 "UPDATE queue SET status=$1, attempts=0, worker_deaths=0, next_attempt_at=$2,"
                 f" last_error=NULL, updated_at=$2 WHERE message_id=$3 AND status = ANY($4::text[])"
-                f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}",
+                f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER} RETURNING id",
                 OutboxStatus.PENDING.value,
                 now,
                 message_id,
                 replay_from,
             )
-            count = _rowcount(result)
+            count = len(requeued)
+            if not stuck and requeued:
+                # RE-SEND branch (H2): drop the idempotency-ledger entries of exactly the rows the
+                # UPDATE above re-pended, so a deliberate re-send is NOT skip-and-completed as a
+                # crash-re-run duplicate. The ids come from its RETURNING, not from a second read
+                # of the queue: under READ COMMITTED each statement takes a fresh snapshot, so a
+                # row a delivery completed between a separate read and the UPDATE would be
+                # re-pended with its entry left in place. This statement's own snapshot sees every
+                # entry committed before the UPDATE, and the UPDATE's row locks keep any other
+                # completion of these rows out until this transaction commits.
+                await conn.execute(
+                    "DELETE FROM delivered_keys WHERE outbox_id = ANY($1::text[])",
+                    [r["id"] for r in requeued],
+                )
             if count:
                 # RECEIVED only for a pending INGRESS row; a re-pended routed row is ROUTED, or the
                 # finalizer could never settle it (vault BACKLOG #2723; MessageStore.replay says why).
@@ -9437,14 +9440,13 @@ class PostgresStore(ServerCipherWalk):
         ``pending`` with attempts reset, revert each affected message from ``error`` to ``routed``.
         Scoped to ``stage='outbound'`` to match the dead-letter view. Returns rows requeued.
 
-        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560).
-        Unlike the SQLite and SQL Server backends this spells its two statements out separately, so the
-        predicate is written TWICE on purpose: the affected message set comes from the ``SELECT
-        DISTINCT``, and guarding only the UPDATE would revert a purged message from ``ERROR`` to
-        ``ROUTED`` with nothing re-queued. ``tests/test_replay_erased_body_scope.py`` pins both. The
-        pass-through marker exclusion (:data:`_NOT_PT_MARKER`, BACKLOG #1580) is written twice for the
-        same reason, and the same file pins it. ``audit``'s row commits with the replay, zero
-        included (BACKLOG #2624)."""
+        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560),
+        and so are pass-through completion markers (:data:`_NOT_PT_MARKER`, BACKLOG #1580);
+        ``tests/test_replay_erased_body_scope.py`` pins both on the UPDATE. Unlike the SQLite and SQL
+        Server backends, the affected message set is the UPDATE's own ``RETURNING message_id``
+        rather than a separate read, so it is exactly the messages whose rows were re-pended, at
+        any isolation level. ``audit``'s row commits with the replay, zero included (BACKLOG
+        #2624)."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with (
@@ -9452,26 +9454,15 @@ class PostgresStore(ServerCipherWalk):
             self._timed_acquire() as conn,
             conn.transaction(isolation=_AUDIT_ISOLATION),
         ):
-            ids = await conn.fetch(
-                "SELECT DISTINCT message_id FROM queue WHERE stage=$1 AND status=$2"
-                " AND ($3::text IS NULL OR channel_id=$3)"
-                f" AND ($4::text IS NULL OR destination_name=$4) AND ({_REPLAYABLE_BODY})"
-                f" AND {_NOT_PT_MARKER}",
-                Stage.OUTBOUND.value,
-                OutboxStatus.DEAD.value,
-                channel_id,
-                destination_name,
-            )
-            message_ids = [r["message_id"] for r in ids]
-            if not message_ids:
-                await self._append_operator_audit(conn, written, audit, 0)
-                return 0
-            result = await conn.execute(
+            # The affected messages are the ones the UPDATE's own RETURNING names. A separate read
+            # before it would, under READ COMMITTED, miss a row that went DEAD in between, and the
+            # UPDATE would re-pend that row while its message stayed ERROR.
+            requeued = await conn.fetch(
                 "UPDATE queue SET status=$1, attempts=0, worker_deaths=0, next_attempt_at=$2,"
                 " last_error=NULL, updated_at=$2 WHERE stage=$3 AND status=$4"
                 " AND ($5::text IS NULL OR channel_id=$5)"
                 f" AND ($6::text IS NULL OR destination_name=$6) AND ({_REPLAYABLE_BODY})"
-                f" AND {_NOT_PT_MARKER}",
+                f" AND {_NOT_PT_MARKER} RETURNING message_id",
                 OutboxStatus.PENDING.value,
                 now,
                 Stage.OUTBOUND.value,
@@ -9479,8 +9470,8 @@ class PostgresStore(ServerCipherWalk):
                 channel_id,
                 destination_name,
             )
-            count = _rowcount(result)
-            for message_id in message_ids:
+            count = len(requeued)
+            for message_id in sorted({r["message_id"] for r in requeued}):
                 await conn.execute(
                     "UPDATE messages SET status=$1, error=NULL WHERE id=$2 AND status=$3",
                     MessageStatus.ROUTED.value,
