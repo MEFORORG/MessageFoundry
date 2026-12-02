@@ -157,9 +157,12 @@ names ADR 0019 declared and nobody built. Also not moved: the store key's own re
   through a handle that does not follow a link (vault BACKLOG #4708).**
   - `open_secrets_directory` reads each folder above the directory without following it, from
     below the drive, share or root down, before any other probe, and refuses the directory when
-    any of them is a junction or link, **whoever can change it**. On Windows a directory on a
-    `subst` drive is refused too, since the folder that drive stands for is not on the path as
-    written. The 2026-11-13 and 2026-11-17 amendments' link rule, which passes a junction or link
+    any of them is a junction or link, **whoever can change it**. On Windows that includes a
+    folder another volume is mounted on, which carries a junction's reparse tag, and a reparse
+    point whose kind could not be read. A directory on a Windows `subst` drive is refused too,
+    since the folder that drive stands for is not on the path as written, and so is a path with a
+    `..` part, which Windows reads by spelling. A refusal names a folder by its place on the
+    path, never its spelling. The 2026-11-13 and 2026-11-17 amendments' link rule, which passes a junction or link
     only trusted accounts can change, still runs, but no longer decides for a folder above this
     directory. A link such as `C:\Users\All Users` (a directory symbolic link), a macOS `/var` or
     `/tmp`, or a Linux `/var/run` on the path is therefore refused: name the directory by its real
