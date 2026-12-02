@@ -169,9 +169,12 @@ def test_a_refused_encoded_credential_names_the_encoding_and_post(
 ) -> None:
     # BACKLOG #7015: encoding changed a half, so the refusal says so and names the post style.
     message = _refusal(client_id, client_secret, status)
-    assert f"returned HTTP {status}" in message
-    assert "basic encoding changed the id or secret" in message
-    assert 'set auth_style (oauth2_auth_style) to "post"' in message
+    # The plain refusal comes first, unchanged, and the hint is appended to it.
+    assert message == (
+        f"OAuth2 token endpoint {_TOKEN_URL} returned HTTP {status}; {_BASIC_ENCODING_HINT}"
+    )
+    assert "percent-encoded" in message
+    assert 'set oauth2_auth_style "post"' in message
     # Neither value is named, as written or encoded.
     for value in (client_id, client_secret):
         assert value not in message
@@ -197,22 +200,44 @@ def test_no_hint_where_the_encoding_changed_nothing_or_cannot_be_the_cause(
     assert "oauth2_auth_style" not in message
 
 
+# The stored last_error, the connection_lost alert and the test-connection detail all go through
+# safe_exc, which cuts at 200 characters.
+_KEYCLOAK_STYLE_URL = (
+    "https://sso.partner.example.invalid/realms/partner-realm/protocol/openid-connect/token"
+)
+_B2C_STYLE_URL = (
+    "https://partnertenant.b2clogin.example.invalid/partnertenant.onmicrosoft.example.invalid/"
+    "b2c_1a_signup_signin_policy/oauth2/v2.0/token"
+)
+
+
 @pytest.mark.parametrize(
-    "token_url",
+    ("token_url", "host"),
     [
-        "https://login.partner.example.invalid/oauth2/v2.0/token",
-        # A long, B2C-style path: the URL is the part the bound may cut, never the hint.
-        "https://partnertenant.b2clogin.example.invalid/partnertenant.onmicrosoft.example.invalid/"
-        "b2c_1a_signup_signin_policy/oauth2/v2.0/token",
+        (
+            "https://login.partner.example.invalid/oauth2/v2.0/token",
+            "login.partner.example.invalid",
+        ),
+        (_KEYCLOAK_STYLE_URL, "sso.partner.example.invalid"),
+        # A long, B2C-style path: the hint may be cut here, never the host or the status.
+        (_B2C_STYLE_URL, "partnertenant.b2clogin.example.invalid"),
     ],
 )
-def test_the_status_and_the_whole_hint_survive_the_stored_error_bound(token_url: str) -> None:
-    # The stored last_error, the connection_lost alert and the test-connection detail all go through
-    # safe_exc, which cuts at 200 characters. The status and the hint, condition before remedy, must
-    # land inside that whatever the token URL's length.
+def test_the_token_host_and_status_survive_the_stored_error_bound(
+    token_url: str, host: str
+) -> None:
+    # The hint follows the host and the status, so it cannot push them past the cut.
     shown = safe_exc(_refused("tenant:client", "synthetic-secret", 401, token_url=token_url))
+    assert shown.startswith(f"DeliveryError: OAuth2 token endpoint https://{host}/")
     assert "returned HTTP 401" in shown
-    assert _BASIC_ENCODING_HINT in shown
+
+
+@pytest.mark.parametrize(
+    "token_url", ["https://login.partner.example.invalid/oauth2/v2.0/token", _KEYCLOAK_STYLE_URL]
+)
+def test_the_whole_hint_survives_after_a_token_url_of_ordinary_length(token_url: str) -> None:
+    shown = safe_exc(_refused("tenant:client", "synthetic-secret", 401, token_url=token_url))
+    assert shown.endswith(f"returned HTTP 401; {_BASIC_ENCODING_HINT}")
 
 
 def test_the_encoded_halves_count_against_the_header_length_limit() -> None:
