@@ -668,10 +668,13 @@ class QueueStore(StoreLifecycle, Protocol):
         to ``pending`` with ``attempts`` undone and ``next_attempt_at`` five seconds past the fault
         (:meth:`reschedule_claimed`), and is retried no sooner than that, for as long as the
         failure lasts, with no cap and no alert of its own. A tag failure whose dead-letter write
-        failed is still alerted, and its audit row attempted. On the server backends, which contain only
-        ``CipherError``, any other error propagates; the SQLite claims dead-letter it as an
-        unopenable row. :meth:`claim_ready` and :meth:`claim_next_fifo_batch` settle a row the
-        same way. An ``Exception`` that escapes the open step, a failed set-aside write or an
+        failed is still alerted, and its audit row attempted. Any other error, an engine bug
+        (:data:`~messagefoundry.store.queue_tag.PROGRAMMING_ERRORS`) or an error that is neither a
+        cipher error nor a store read error, is the engine's fault and never a verdict on the
+        message: the row is set aside the same way and logged at ERROR with its traceback, on every
+        backend (BACKLOG #5723 decisions C1 and C2,
+        :func:`~messagefoundry.store.queue_tag.classify_open_failure`). :meth:`claim_ready` and
+        :meth:`claim_next_fifo_batch` settle a row the same way. An ``Exception`` that escapes the open step, a failed set-aside write or an
         engine error included, puts back every row the claim took that is still ``inflight``,
         with ``attempts`` undone, before it is re-raised (BACKLOG #5723): the row it escaped at,
         with every later row in a FIFO claim, takes that same backoff, and the others are due at
@@ -764,10 +767,13 @@ class QueueStore(StoreLifecycle, Protocol):
         lane, as an item whose ``open_fault`` is set and whose ``payload`` is empty and must not be
         read: the caller treats it as an infra fault at that item (ADR 0070 T17). The claim writes
         nothing for it, except where the row failed its queue tag and the dead-letter write then
-        failed: that tag failure is still alerted, and its audit row attempted. An ``Exception``
-        that escapes the decode releases every claimed row back to ``pending`` before it is
-        re-raised; a cancellation leaves them ``inflight`` (``queue_tag.release_unreturned`` says
-        why).
+        failed: that tag failure is still alerted, and its audit row attempted. An engine error at
+        a row (BACKLOG #5723 decisions C1 and C2) is returned the same way, for that lane only,
+        with ``open_fault`` a :class:`~messagefoundry.store.queue_tag.ClaimEngineFault`, and logged
+        at ERROR; every other lane is returned as normal. An ``Exception`` that still escapes the
+        decode releases every claimed row back to ``pending`` before it is re-raised with no cause
+        or context, and with no opened body left in the claim's frames; a cancellation leaves them
+        ``inflight`` (``queue_tag.release_unreturned`` says why).
 
         **The lane set is always explicit** (the caller's ready-lane subset, registry-intersected).
         There is deliberately no all-lanes-of-stage claim form: disjoint-inbound sharding runs

@@ -191,25 +191,23 @@ from messagefoundry.store.queue_tag import (
     QUEUE_TAG_COLUMNS,
     QUEUE_TAG_SELECT,
     TRANSIENT_OPEN_BACKOFF_SECONDS,
-    UNOPENABLE_NOT_WRITTEN_OUTCOME,
-    UNOPENABLE_WRITE_FAILED_OUTCOME,
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
     check_claim_limit,
     is_transient_open_failure,
-    log_unopenable,
-    log_unopenable_write_failed,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
+    raise_bare,
     release_failed_claim,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    settle_open_failure,
 )
 from messagefoundry.store.row_seal import (
     ADSET_KIND,
@@ -16263,47 +16261,27 @@ class MessageStore:
     async def _dead_letter_unopenable(
         self, row: aiosqlite.Row, exc: Exception
     ) -> QueueOpenFault | None:
-        """Dead-letter a claimed row whose payload could not be opened, standalone (Hazard A: this
-        runs after the claim committed, so it must never join a group batch). A row that failed its
-        queue tag is also reported: a WARNING, an audit row and an ``integrity_drift`` alert
-        (BACKLOG #2593), a corrupt cell included, whose audit row names its cause as corrupt
-        (BACKLOG #5884). Returns ``None`` then.
-
-        A failure that says nothing about the row is returned instead, with nothing written
-        (BACKLOG #5735): a key service that gave no verdict (:func:`is_transient_open_failure`) or
-        a failed read of the store. So is the error of a dead-letter write that fails, after a tag
-        failure is still reported; an error in the engine's own code (:data:`PROGRAMMING_ERRORS`)
-        propagates. The caller keeps the row from being delivered past: ``claim_fifo_heads`` hands
-        it to the dispatcher's T17 path, and the other claims set it aside
+        """Settle a claimed row whose payload could not be opened, by the rule every backend
+        shares (:func:`~messagefoundry.store.queue_tag.settle_open_failure`, BACKLOG #5735, #5723).
+        A verdict on the row dead-letters it, standalone (Hazard A: this runs after the claim
+        committed, so it must never join a group batch), and a tag failure is also audited and
+        alerted (BACKLOG #2593, #5884); ``None`` is returned then. Otherwise the fault is returned
+        with nothing written: a key service's silence or a failed store read, a dead-letter write
+        that failed, or an engine error (:class:`~messagefoundry.store.queue_tag.ClaimEngineFault`,
+        logged at ERROR). The caller keeps the row from being delivered past: ``claim_fifo_heads``
+        hands it to the dispatcher's T17 path, and the other claims set it aside
         (:meth:`_set_aside_claimed`)."""
-        if is_transient_open_failure(exc) or isinstance(exc, (sqlite3.OperationalError, OSError)):
-            return queue_open_fault(exc)
-        try:
-            wrote = await self.dead_letter_now(
+        return await settle_open_failure(
+            self,
+            self._cipher,
+            row,
+            exc,
+            logger=log,
+            store_read_errors=(sqlite3.OperationalError, OSError),
+            dead_letter=lambda: self.dead_letter_now(
                 row["id"], f"undecryptable payload: {exc}", _standalone=True
-            )
-        except PROGRAMMING_ERRORS:
-            raise
-        except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            log_unopenable_write_failed(log, row["id"], exc, failed)
-            if isinstance(exc, QueueTagError):
-                await report_queue_tag_failure(
-                    self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
-                )
-            return queue_open_fault(failed)
-        log_unopenable(log, row["id"], exc, wrote=wrote)
-        if isinstance(exc, QueueTagError):
-            # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
-            # written either way and its detail holds no outcome; only the WARNING and the alert
-            # say what this call's write did.
-            await report_queue_tag_failure(
-                self,
-                self._cipher,
-                row,
-                error=exc,
-                **({} if wrote else {"outcome": UNOPENABLE_NOT_WRITTEN_OUTCOME}),
-            )
-        return None
+            ),
+        )
 
     async def _set_aside_claimed(self, tail: Sequence[aiosqlite.Row], now: float | None) -> None:
         """Re-pend claimed rows with a durable backoff (BACKLOG #5735): ``attempts`` loses the
@@ -16615,16 +16593,19 @@ class MessageStore:
         # A row that is not refused for its own content is returned with its lane's tail as unopened
         # items for the dispatcher's T17 path (#5735).
         by_lane: dict[str, list[OutboxItem]] = {}
+        items: list[OutboxItem] = []
+        escaped: Exception | None = None
         try:
             for lane, lane_rows in claimed_by_lane.items():
-                items: list[OutboxItem] = []
+                items = []
                 for i, row in enumerate(lane_rows):
                     try:
                         items.append(await self._outbox_item_from_row(row))
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 -- settled by the shared rule (#5723)
                         fault = await self._dead_letter_unopenable(row, exc)
                         if fault is not None:
-                            # The dispatcher's ADR 0070 T17 path takes it from here (#5735).
+                            # The dispatcher's ADR 0070 T17 path takes it from here (#5735), an
+                            # engine error included, for this lane only (#5723 item 3).
                             items.extend(
                                 replace(OutboxItem.from_row(r, ""), open_fault=fault)
                                 for r in lane_rows[i:]
@@ -16634,12 +16615,21 @@ class MessageStore:
                     by_lane[lane] = items
                 else:
                     rearm.add(lane)  # whole prefix consumed (poison) — re-arm the lane
-        except Exception:
-            # Nothing is returned, so no lane's claimed rows may stay inflight behind the error, a
-            # bug or any other escaping error (#5735). A cancellation is not caught, so it leaves
-            # them inflight; release_unreturned says why.
+        except Exception as exc:  # noqa: BLE001 -- released, then raised bare below
+            # Nothing is returned, so no lane's claimed rows may stay inflight behind the error
+            # (#5735). No opened body stays reachable from the error's frames (#6706, #5723).
+            for opened in by_lane.values():
+                opened.clear()
+            by_lane.clear()
+            items = []
+            # A cancellation is not caught, so it leaves them inflight; release_unreturned says why.
             await release_unreturned(self, claimed_by_lane.values())
-            raise
+            escaped = exc
+        if escaped is not None:
+            try:
+                raise_bare(escaped)  # no cause or context (#5723 item 3)
+            finally:
+                escaped = None
         return ClaimedHeads(by_lane=by_lane, rearm=frozenset(rearm))
 
     async def list_fifo_lanes(

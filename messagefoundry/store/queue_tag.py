@@ -34,9 +34,10 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Iterable, Mapping, Sequence
+import traceback
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Protocol
 
 from messagefoundry.store.crypto import (
     NO_STORE_ID,
@@ -64,8 +65,12 @@ __all__ = [
     "TRANSIENT_OPEN_BACKOFF_SECONDS",
     "UNOPENABLE_NOT_WRITTEN_OUTCOME",
     "UNOPENABLE_WRITE_FAILED_OUTCOME",
+    "ClaimEngineFault",
+    "OpenFailureRoute",
     "QueueOpenFault",
     "check_claim_limit",
+    "classify_open_failure",
+    "engine_fault",
     "fault_text",
     "no_verdict_fault",
     "queue_open_fault",
@@ -83,8 +88,10 @@ __all__ = [
     "open_queue_cell",
     "queue_payload_aad",
     "queue_row_aad",
+    "raise_bare",
     "report_queue_tag_failure",
     "reseal_unless_tag_failure",
+    "settle_open_failure",
     "unopenable_log_text",
 ]
 
@@ -147,8 +154,19 @@ def set_aside_deadline(claim_now: float | None) -> float:
     return max(fault_at, claim_now or fault_at) + TRANSIENT_OPEN_BACKOFF_SECONDS
 
 
-#: The errors a claim never contains as a failed dead-letter write (BACKLOG #5735): each names a
-#: fault in the engine's own code, which must stay loud, never one in the store or the key service.
+#: The errors that name a fault in the engine's own code, never one in the store or the key service
+#: (BACKLOG #5735, #5723). From a claim's open step (the opener, the dead-letter write or the
+#: tag-failure report) such an error is **never dead-lettered, never reported as a store or
+#: key-service fault, never raised out of the claim and never swallowed silently**
+#: (:func:`settle_open_failure`): it is the lane's own fault at that row, handled where the lane's
+#: other bugs are. A per-lane claim sets the row aside, with every later row of a FIFO claim, and
+#: returns the rows ahead of it; ``claim_fifo_heads`` returns that lane's rows from the failing one
+#: on as :class:`ClaimEngineFault` items for the pooled dispatcher's T17 path, and every other lane
+#: as normal. It stays loud: one ERROR record per occurrence, with the traceback's frames and source
+#: lines, never their locals and never the error's own text (:func:`engine_fault`). The per-lane
+#: set-aside backoff (:data:`TRANSIENT_OPEN_BACKOFF_SECONDS`) bounds that to one record per lane per
+#: backoff; T17's backoff bounds the pooled claim's. Any other ``Exception`` that is neither a
+#: :class:`CipherError` nor a store read error takes the same route (:func:`classify_open_failure`).
 PROGRAMMING_ERRORS: Final = (AssertionError, AttributeError, LookupError, NameError, TypeError)
 
 
@@ -163,6 +181,79 @@ class QueueOpenFault(Exception):
     the handoff's frames from that traceback and its own copies of the reply and the values peeked
     from it. The worker and dispatcher frames left hold that lane's response tokens, whose payloads
     are references to the reply rather than its body."""
+
+
+class ClaimEngineFault(QueueOpenFault):
+    """A claimed queue row whose open step hit an error in the engine's own code, or any other
+    error that is neither a :class:`CipherError` nor a store read error (BACKLOG #5723, decisions
+    C1 and C2). It says nothing about the message, so the row is never dead-lettered: a per-lane
+    claim sets it aside, and ``claim_fifo_heads`` hands it to T17 for its lane only. Built by
+    :func:`engine_fault` with no cause, context or traceback, and named by the error's type alone."""
+
+
+#: What a claim's open step does with an error: dead-letter the row (a verdict on it), set it aside
+#: (a key service's silence or a failed store read), or take the engine route (anything else).
+OpenFailureRoute = Literal["dead_letter", "set_aside", "engine"]
+
+
+def classify_open_failure(
+    exc: BaseException, store_read_errors: tuple[type[BaseException], ...]
+) -> OpenFailureRoute:
+    """The one rule every backend's claims settle an open failure by (BACKLOG #5723 item 5).
+
+    A :class:`CipherError` is tested first, so an error that is both a cipher error and a
+    programming error, such as :class:`~messagefoundry.store.crypto.AADComponentError`, is a verdict
+    on the row: dead-lettered unless the key service gave no verdict
+    (:func:`is_transient_open_failure`), which sets it aside. Then :data:`PROGRAMMING_ERRORS` take
+    the engine route, the backend's own ``store_read_errors`` are set aside, and every other
+    ``Exception`` takes the engine route too: every content defect is already a
+    :class:`CipherError`, so an error that is not one says nothing about the message."""
+    if isinstance(exc, CipherError):
+        return "set_aside" if is_transient_open_failure(exc) else "dead_letter"
+    if isinstance(exc, PROGRAMMING_ERRORS):
+        return "engine"
+    if isinstance(exc, store_read_errors):
+        return "set_aside"
+    return "engine"
+
+
+def engine_fault(logger: logging.Logger, row_id: object, exc: BaseException) -> ClaimEngineFault:
+    """Log ``exc``, an engine error from a claim's open step, at ERROR with its traceback, and
+    return a fresh :class:`ClaimEngineFault` for it (BACKLOG #5723 item 3).
+
+    The traceback is formatted here, from its frame summaries: file, line, function and source line
+    for each frame, never a local, and the error is named by its type, never its text, which can
+    echo a value. The record holds only that text, never the error or its traceback, so no handler
+    that keeps records keeps the claim's frames, and other rows' opened bodies in them, alive."""
+    named = type(exc).__name__
+    frames = "".join(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
+    logger.error(
+        "engine error opening claimed queue row %s (%s): not a store or key-service fault; the row"
+        " is held back from delivery and never dead-lettered\nTraceback (most recent call last):"
+        "\n%s%s",
+        row_id,
+        named,
+        frames,
+        named,
+    )
+    return ClaimEngineFault(
+        f"engine error opening a claimed row ({named}); not a store or key-service fault"
+    )
+
+
+def raise_bare(error: BaseException) -> NoReturn:
+    """Raise ``error`` with no cause and no context, keeping its own traceback (BACKLOG #5723 item
+    3): nothing a claim hands on carries a chain, so a key service's error it was raised under
+    (BACKLOG #2318) never travels with it. Call it outside any ``except`` block, so raising does not
+    chain the error being handled there; the caller drops its own reference to ``error`` in a
+    ``finally``, or the traceback's frame keeps it, and every local of that frame, alive."""
+    error.__cause__ = None
+    error.__context__ = None
+    error.__suppress_context__ = False
+    try:
+        raise error
+    finally:
+        del error
 
 
 def fault_text(exc: BaseException) -> str:
@@ -821,6 +912,66 @@ async def report_queue_tag_failure(
             _error_code(exc),
         )
     alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+
+
+async def settle_open_failure(
+    store: _AuditSink,
+    cipher: object,
+    row: Any,
+    exc: Exception,
+    *,
+    logger: logging.Logger,
+    store_read_errors: tuple[type[BaseException], ...],
+    dead_letter: Callable[[], Awaitable[bool]],
+) -> QueueOpenFault | None:
+    """Settle a claimed ``row`` whose open raised ``exc``, by :func:`classify_open_failure`, the
+    same way on every backend (BACKLOG #5735, #5723 items 3 and 5). Returns ``None`` when the row
+    was dead-lettered (or the store declined the write because the row was already settled), else
+    the fault the caller holds the row back for: a per-lane claim sets it aside, and
+    ``claim_fifo_heads`` hands it to T17. Never raises an ``Exception``.
+
+    * A verdict on the row is dead-lettered through ``dead_letter`` and logged
+      (:func:`log_unopenable`); a tag failure is also audited and alerted
+      (:func:`report_queue_tag_failure`).
+    * A key service's silence or a failed store read returns its :class:`QueueOpenFault`, with
+      nothing written.
+    * An engine error returns a :class:`ClaimEngineFault`, logged at ERROR (:func:`engine_fault`).
+    * A dead-letter write that fails returns its own fault, after a tag failure is still reported:
+      a :class:`ClaimEngineFault` when it is a :data:`PROGRAMMING_ERRORS` instance, else a
+      :class:`QueueOpenFault` named by its type.
+    * An ``Exception`` from the logging or the tag-failure report is an engine error too."""
+    route = classify_open_failure(exc, store_read_errors)
+    if route == "set_aside":
+        return queue_open_fault(exc)
+    if route == "engine":
+        return engine_fault(logger, row["id"], exc)
+    try:
+        try:
+            wrote = await dead_letter()
+        except Exception as failed:  # noqa: BLE001 -- contained below, by its class
+            log_unopenable_write_failed(logger, row["id"], exc, failed)
+            if isinstance(exc, QueueTagError):
+                await report_queue_tag_failure(
+                    store, cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
+                )
+            if isinstance(failed, PROGRAMMING_ERRORS):
+                return engine_fault(logger, row["id"], failed)
+            return queue_open_fault(failed)
+        log_unopenable(logger, row["id"], exc, wrote=wrote)
+        if isinstance(exc, QueueTagError):
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
+            # written either way and its detail holds no outcome; only the WARNING and the alert
+            # say what this call's write did.
+            await report_queue_tag_failure(
+                store,
+                cipher,
+                row,
+                error=exc,
+                **({} if wrote else {"outcome": UNOPENABLE_NOT_WRITTEN_OUTCOME}),
+            )
+    except Exception as bug:  # noqa: BLE001 -- the report's own engine error; logged, never raised
+        return engine_fault(logger, row["id"], bug)
+    return None
 
 
 def alert_queue_tag_failure(

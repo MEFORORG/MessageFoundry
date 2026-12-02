@@ -20,7 +20,7 @@ import contextlib
 import pathlib
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
@@ -32,7 +32,17 @@ from messagefoundry.store.crypto import (
     generate_key,
     make_cipher,
 )
-from messagefoundry.store.queue_tag import QueueTagError, queue_open_fault
+from messagefoundry.store.queue_tag import QueueOpenFault, QueueTagError, queue_open_fault
+from tests.test_claim_fifo_heads import (
+    _BACKEND_MODULE,
+    _POSTGRES_ON,
+    _SQLSERVER_ON,
+    _exec,
+    _open_postgres,
+    _open_sqlserver,
+    _query,
+    _seed_ingress,
+)
 from tests.test_claim_transient_open import (
     _CLAIMS,
     _DEST,
@@ -127,41 +137,18 @@ async def test_a_failed_set_aside_write_re_pends_every_claimed_row(
         await store.close()
 
 
-@_CLAIMS
-async def test_an_engine_error_in_the_dead_letter_path_re_pends_every_claimed_row(
-    tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The head fails its tag and its dead-letter write hits an engine bug, which stays loud. No
-    claimed row is left ``inflight`` behind it; the head is not due again at once."""
-    store, _cipher = await _open(tmp_path)
-    try:
-        _start_at_two_attempts(tmp_path)
-        _tamper_head(tmp_path / "claim.db")
-        monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
-        with pytest.raises(TypeError):
-            await claim(store)
-        assert _rows(tmp_path) == [("pending", 2)] * 3
-        deferred = _deferred(tmp_path)
-        assert deferred[0]
-        if claim is _claim_ready:  # the rows claimed with the bad head are due again at once
-            assert deferred[1:] == [False, False]
-    finally:
-        await store.close()
-
-
 async def test_an_unordered_lane_drains_the_rows_claimed_with_a_row_that_always_raises(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A row whose dead-letter path always raises must not trap the rows claimed with it: the next
-    ``claim_ready`` of the same size takes and returns them."""
+    """A row whose dead-letter path always hits an engine bug must not trap the rows claimed with
+    it: the same claim sets that row aside and returns the others (#5723 decision C1)."""
     store, _cipher = await _open(tmp_path)
     try:
         _tamper_head(tmp_path / "claim.db")
         monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
-        with pytest.raises(TypeError):
-            await store.claim_ready(10, destination_name=_DEST)  # takes all three
-        items = await store.claim_ready(10, destination_name=_DEST)
+        items = await store.claim_ready(10, destination_name=_DEST)  # takes all three
         assert sorted(i.payload for i in items) == ["B1", "B2"]
+        assert _rows(tmp_path)[0] == ("pending", 0) and _deferred(tmp_path)[0]
     finally:
         await store.close()
 
@@ -169,8 +156,8 @@ async def test_an_unordered_lane_drains_the_rows_claimed_with_a_row_that_always_
 async def test_a_fifo_batch_delivers_the_rows_ahead_of_a_row_that_always_raises(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The bad row is the batch's second. The row ahead of it is due again at once and the next
-    batch returns it; the bad row then holds the lane, as any set-aside head does."""
+    """The bad row is the batch's second. The same claim returns the row ahead of it, and sets the
+    bad row aside with the row behind it, so it then holds the lane as any set-aside head does."""
     store, _cipher = await _open(tmp_path)
     try:
         _side(
@@ -180,10 +167,9 @@ async def test_a_fifo_batch_delivers_the_rows_ahead_of_a_row_that_always_raises(
             (_DEST,),
         )
         monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
-        with pytest.raises(TypeError):
-            await store.claim_next_fifo_batch(_DEST, stage="outbound", limit=10)
         items = await store.claim_next_fifo_batch(_DEST, stage="outbound", limit=10)
         assert [i.payload for i in items] == ["B0"]
+        assert _deferred(tmp_path)[1:] == [True, True]
     finally:
         await store.close()
 
@@ -419,8 +405,16 @@ def _server_store(backend: str, released: list[tuple[str, str]]) -> Any:
         when = "later" if next_attempt_at > time.time() else "past"
         released.extend((when, i) for i in ids)
 
+    async def repend_held(refs: Any, *, until: float, now: float | None = None) -> Any:
+        from messagefoundry.store.queue_tag import RependReport  # noqa: PLC0415 -- new name
+
+        when = "later" if until > time.time() else "past"
+        released.extend((when, i) for i, _stamp in refs)
+        return RependReport(matched=frozenset(i for i, _stamp in refs))
+
     store.release_claimed = release_claimed
     store.reschedule_claimed = reschedule_claimed
+    store.repend_held = repend_held
     return store
 
 
@@ -558,3 +552,473 @@ async def test_a_server_claim_refuses_a_negative_limit(backend: str) -> None:
         await store.claim_ready(-1, stage="ingress", channel_id=_LANE)
     with pytest.raises(ValueError, match="limit"):
         await store.claim_next_fifo_batch(_LANE, stage="ingress", limit=-1)
+
+
+# --- one rule for the open step, on every backend (#5723 design items 3 and 5) ----------------------
+
+#: The text an engine error carries in these tests. It must never reach a log record: a traceback
+#: prints the raising line's source, so each raise names this constant rather than spelling it.
+_SECRET = "words the error carries"
+
+
+def _open_failures() -> list[tuple[str, Callable[[], Exception], str]]:
+    """Each kind of error an opener can raise, and the route every backend must take for it."""
+    from messagefoundry.store.crypto import AADComponentError, CipherError  # noqa: PLC0415
+
+    return [
+        ("tag", lambda: QueueTagError("t"), "dead"),
+        ("cipher-verdict", lambda: CipherError("bad cell"), "dead"),
+        # Both a CipherError and a TypeError: a corrupt row, so the verdict wins (approval change 1).
+        ("aad-component", lambda: AADComponentError("bad aad"), "dead"),
+        ("no-verdict", lambda: CipherUnavailableError("down"), "set-aside"),
+        ("store-read", lambda: OSError("disk I/O error"), "set-aside"),
+        ("programming", lambda: TypeError(_SECRET), "engine"),
+        ("unclassified", lambda: ValueError(_SECRET), "engine"),
+    ]
+
+
+class _Writes:
+    """Records the dead-letter and audit writes a classifier makes, for any backend."""
+
+    def __init__(self) -> None:
+        self.dead: list[str] = []
+        self.audited: list[str] = []
+
+    async def dead_letter_now(self, outbox_id: str, *_a: Any, **_kw: Any) -> bool:
+        self.dead.append(outbox_id)
+        return True
+
+    async def record_audit(self, action: str, **_kw: Any) -> None:
+        self.audited.append(action)
+
+
+async def _settle(backend: str, tmp_path: pathlib.Path, exc: Exception) -> tuple[Any, _Writes]:
+    """Hand ``exc`` to ``backend``'s open-step classifier for one claimed row; return its result."""
+    writes = _Writes()
+    row = {"id": "row-1", "message_id": "m", "stage": "outbound", "channel_id": "IB"}
+    if backend == "sqlite":
+        store, _cipher = await _open(tmp_path, 0)
+        try:
+            store.dead_letter_now = writes.dead_letter_now  # type: ignore[method-assign]
+            store.record_audit = writes.record_audit  # type: ignore[method-assign]
+            return await store._dead_letter_unopenable(row, exc), writes
+        finally:
+            await store.close()
+    store = _server_store(backend, [])
+    store.dead_letter_now = writes.dead_letter_now
+    store.record_audit = writes.record_audit
+    if backend == "sqlserver":
+        return await store._dead_letter_unopenable(row, "outbound", exc), writes
+    return await store._dead_letter_unopenable(row, exc), writes
+
+
+_EVERY_BACKEND = pytest.mark.parametrize("backend", ["sqlite", "postgres", "sqlserver"])
+
+
+@_EVERY_BACKEND
+@pytest.mark.parametrize("kind", [k for k, _e, _r in _open_failures()])
+async def test_every_backend_settles_an_open_failure_the_same_way(
+    backend: str, kind: str, tmp_path: pathlib.Path
+) -> None:
+    """A verdict on the row dead-letters it; a key service's silence or a failed store read sets it
+    aside; any other error is the engine's, and sets it aside as an engine fault. Never raised."""
+    make, route = next((e, r) for k, e, r in _open_failures() if k == kind)
+    fault, writes = await _settle(backend, tmp_path, make())
+    if route == "dead":
+        assert fault is None
+        assert writes.dead == ["row-1"]
+    else:
+        assert writes.dead == []
+        assert isinstance(fault, QueueOpenFault)
+        # Imported after the behaviour is asserted, so a head without the name fails on behaviour.
+        from messagefoundry.store.queue_tag import ClaimEngineFault  # noqa: PLC0415
+
+        assert isinstance(fault, ClaimEngineFault) is (route == "engine")
+        assert _SECRET not in str(fault)
+        assert fault.__cause__ is None and fault.__context__ is None
+
+
+def _engine_records(caplog: pytest.LogCaptureFixture) -> list[Any]:
+    return [r for r in caplog.records if r.levelno >= 40 and "Traceback" in r.getMessage()]
+
+
+def _assert_one_loud_record(caplog: pytest.LogCaptureFixture, raiser: str) -> None:
+    """One ERROR record with a traceback through ``raiser``, naming the error's type and never
+    its text. The record holds the formatted text only, never the error or its frames, so a
+    handler that keeps records keeps no claim frame alive."""
+    import logging  # noqa: PLC0415
+
+    records = _engine_records(caplog)
+    assert len(records) == 1, [r.getMessage() for r in caplog.records]
+    text = logging.Formatter().format(records[0])
+    assert "TypeError" in text
+    assert _SECRET not in text
+    assert f"in {raiser}" in text  # the frame that raised, with its source line
+    assert records[0].exc_info is None
+
+
+@_CLAIMS
+async def test_a_programming_error_opening_a_row_is_logged_and_never_dead_lettered(
+    tmp_path: pathlib.Path,
+    claim: Claim,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """SQLite, each per-lane claim: the opener raises an engine bug on the lane's head. The row is
+    set aside with the backoff, never dead-lettered, and the claim does not raise."""
+    store, _cipher = await _open(tmp_path)
+    try:
+        real = store._outbox_item_from_row
+        first = True
+
+        async def raising_opener(row: Any) -> Any:
+            nonlocal first
+            if first:
+                first = False
+                raise TypeError(_SECRET)
+            return await real(row)
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", raising_opener)
+        caplog.set_level(30)
+        got = await claim(store)
+        statuses = [s for s, _a in _rows(tmp_path)]
+        assert "dead" not in statuses
+        assert _deferred(tmp_path)[0]  # the head is set aside with the backoff
+        if claim is _claim_ready:
+            assert len(got) == 2  # the unordered lane's other rows still deliver
+        else:
+            assert got == []  # a FIFO lane holds behind its set-aside head
+        _assert_one_loud_record(caplog, "raising_opener")
+    finally:
+        await store.close()
+
+
+async def test_a_programming_error_opening_a_pooled_row_is_that_lanes_engine_fault(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """SQLite ``claim_fifo_heads``: lane B's head raises an engine bug on open. Lane A is returned
+    opened; lane B's rows come back as engine-fault items for T17, and nothing is dead-lettered."""
+    store, _cipher = await _open(tmp_path, 0)
+    try:
+        for t, lane in enumerate(["IB_A", "IB_B"]):
+            for k in range(2):
+                await store.enqueue_ingress(channel_id=lane, raw=f"MSH|{lane}{k}", now=100.0 + t)
+        real = store._outbox_item_from_row
+
+        async def raising_opener(row: Any) -> Any:
+            if row["channel_id"] == "IB_B":
+                raise TypeError(_SECRET)
+            return await real(row)
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", raising_opener)
+        caplog.set_level(30)
+        heads = await store.claim_fifo_heads("ingress", ["IB_A", "IB_B"], per_lane_limit=10)
+        assert [i.payload for i in heads.by_lane["IB_A"]] == ["MSH|IB_A0", "MSH|IB_A1"]
+        dead = _side(tmp_path / "claim.db", "SELECT COUNT(*) FROM queue WHERE status='dead'")
+        assert dead == [(0,)]
+        lane_b = heads.by_lane["IB_B"]
+        assert len(lane_b) == 2
+        from messagefoundry.store.queue_tag import ClaimEngineFault  # noqa: PLC0415 -- new name
+
+        assert all(isinstance(i.open_fault, ClaimEngineFault) for i in lane_b)
+        _assert_one_loud_record(caplog, "raising_opener")
+    finally:
+        await store.close()
+
+
+@_SERVER
+@_SERVER_CLAIMS
+async def test_a_server_per_lane_claim_sets_an_engine_error_aside(
+    backend: str, which: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The server twins, offline: the opener raises an engine bug at the first claimed row. The
+    claim does not raise; that row (and in a FIFO claim every later row) is set aside with the
+    backoff, nothing is dead-lettered, and an unordered claim returns its other rows."""
+    released: list[tuple[str, str]] = []
+    store = _server_store(backend, released)
+    claimed = _prepare(backend, which, store)
+    writes = _Writes()
+    store.dead_letter_now = writes.dead_letter_now
+    store.record_audit = writes.record_audit
+
+    def raising_opener(r: Any, *_a: Any) -> Any:
+        if r["id"] == claimed[0]:
+            raise TypeError(_SECRET)
+        return "body" if backend == "sqlserver" else OutboxItem.from_row(r, "body")
+
+    monkeypatch.setattr(store, _open_attr(backend), raising_opener)
+    caplog.set_level(30)
+    got = await _server_claim(which, store)
+    items = [] if got is None else ([got] if which == "claim_next_fifo" else got)
+    assert writes.dead == []
+    if which == "claim_ready":
+        assert [i.id for i in items] == claimed[1:]
+        assert released == [("later", claimed[0])]
+    else:
+        assert items == []
+        assert released == [("later", i) for i in claimed]
+    _assert_one_loud_record(caplog, "raising_opener")
+
+
+@_SERVER
+async def test_a_server_pooled_claim_makes_an_engine_error_that_lanes_t17_fault(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline: lane B's opener raises an engine bug. Lane A is returned; lane B's rows carry
+    ``ClaimEngineFault``; nothing is released or dead-lettered."""
+    released: list[tuple[str, str]] = []
+    store = _server_store(backend, released)
+    writes = _Writes()
+    store.dead_letter_now = writes.dead_letter_now
+    store.record_audit = writes.record_audit
+    by_lane_rows = {
+        "A": [_server_row(1, payload=True), _server_row(2, payload=True)],
+        "B": [_server_row(3, payload=True), _server_row(4, payload=True)],
+    }
+    for r in by_lane_rows["B"]:
+        r["channel_id"] = "B"
+
+    def raising_opener(r: Any, *_a: Any) -> Any:
+        if r["channel_id"] == "B":
+            raise TypeError(_SECRET)
+        return "body" if backend == "sqlserver" else OutboxItem.from_row(r, "body")
+
+    monkeypatch.setattr(store, _open_attr(backend), raising_opener)
+    if backend == "sqlserver":
+        by_lane = await store._open_claimed_heads(by_lane_rows, "ingress", set())
+    else:
+        by_lane = await store._open_claimed_heads(by_lane_rows, set())
+    assert [i.id for i in by_lane["A"]] == ["row-1", "row-2"]
+    assert [i.id for i in by_lane["B"]] == ["row-3", "row-4"]
+    assert released == [] and writes.dead == []
+    from messagefoundry.store.queue_tag import ClaimEngineFault  # noqa: PLC0415 -- new name
+
+    assert all(isinstance(i.open_fault, ClaimEngineFault) for i in by_lane["B"])
+
+
+# --- the claim stamp, the held refs and the put-back write (#5723 design M1 to M3) -----------------
+
+#: Marks a test of M1 to M3 while the commit it is in has not built them; removed with the build.
+_UNBUILT = pytest.mark.xfail(strict=True, reason="#5723 M1 to M3 are not built at this commit")
+
+
+@_UNBUILT
+async def test_two_claims_of_one_row_in_one_store_never_share_a_stamp(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A claim stamps ``updated_at`` with a value unique within the store instance, even when the
+    caller passes the same ``now`` twice (approval change 4)."""
+    store, _cipher = await _open(tmp_path, 1)
+    try:
+        at = time.time() + 10.0  # due, and the same value for both claims
+        first = await store.claim_next_fifo(_DEST, now=at)
+        assert first is not None
+        await store.release_claimed([first.id])
+        second = await store.claim_next_fifo(_DEST, now=at)
+        assert second is not None and second.id == first.id
+        assert second.claim_stamp > first.claim_stamp >= at
+        stored = _side(
+            tmp_path / "claim.db", "SELECT updated_at FROM queue WHERE id=?", (first.id,)
+        )
+        assert stored == [(second.claim_stamp,)]
+    finally:
+        await store.close()
+
+
+@_UNBUILT
+@_CLAIMS
+async def test_a_failed_set_aside_write_leaves_every_claimed_row_held_for_the_holder(
+    tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The claim writes its refs to ``held_out`` right after its commit. When its set-aside write
+    fails, the claim writes nothing more: every claimed row stays ``inflight``, and the holder's
+    ``repend_held`` of those refs puts each back with its attempts undone once."""
+    store, cipher = await _open(tmp_path)
+    try:
+        _start_at_two_attempts(tmp_path)
+        cipher.healthy_opens = 0 if claim is _claim_next_fifo else 1
+
+        async def failing(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("disk I/O error")
+
+        monkeypatch.setattr(store, "repend_held", failing)
+        held: list[tuple[str, float]] = []
+        with pytest.raises(OSError):
+            await _claim_holding(store, claim, held)
+        claimed = 1 if claim is _claim_next_fifo else 3
+        assert len(held) == claimed
+        assert _rows(tmp_path) == [("inflight", 3)] * claimed + [("pending", 2)] * (3 - claimed)
+        monkeypatch.undo()
+        report = await store.repend_held(held, until=time.time() + 60.0)
+        assert report.matched == frozenset(i for i, _s in held) and report.landed
+        assert _rows(tmp_path) == [("pending", 2)] * 3
+    finally:
+        await store.close()
+
+
+async def _claim_holding(store: MessageStore, claim: Claim, held: list[Any]) -> list[Any]:
+    if claim is _claim_ready:
+        return await store.claim_ready(10, destination_name=_DEST, held_out=held)
+    if claim is _claim_next_fifo:
+        one = await store.claim_next_fifo(_DEST, held_out=held)
+        return [] if one is None else [one]
+    return await store.claim_next_fifo_batch(_DEST, stage="outbound", limit=10, held_out=held)
+
+
+@_UNBUILT
+@_CLAIMS
+async def test_an_escaping_claim_error_carries_no_cause_or_context(
+    tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed set-aside write is the one error a per-lane claim raises. It leaves with no cause
+    and no context, so the key service's error it was raised under (BACKLOG #2318) never travels
+    with it, and it keeps its own traceback."""
+    store, cipher = await _open(tmp_path)
+    try:
+        cipher.healthy_opens = 0
+
+        async def failing(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("disk I/O error")
+
+        monkeypatch.setattr(store, "reschedule_claimed", failing)
+        monkeypatch.setattr(store, "repend_held", failing, raising=False)
+        with pytest.raises(OSError) as raised:
+            await claim(store)
+        assert raised.value.__cause__ is None
+        assert raised.value.__context__ is None
+        assert raised.value.__traceback__ is not None
+    finally:
+        await store.close()
+
+
+def _reachable_locals(exc: BaseException) -> list[Any]:
+    """Every local of every frame ``exc``'s traceback passes through, containers flattened once."""
+    import traceback  # noqa: PLC0415
+
+    seen: list[Any] = []
+    for frame, _line in traceback.walk_tb(exc.__traceback__):
+        for value in frame.f_locals.values():
+            seen.append(value)
+            if isinstance(value, dict):
+                seen.extend(value.values())
+            elif isinstance(value, (list, tuple, set)):
+                seen.extend(value)
+    flat: list[Any] = []
+    for value in seen:
+        flat.append(value)
+        if isinstance(value, (list, tuple)):
+            flat.extend(value)
+    return flat
+
+
+def _holds_plaintext(values: list[Any], text: str) -> bool:
+    for value in values:
+        if isinstance(value, str) and text in value:
+            return True
+        if isinstance(value, OutboxItem) and text in value.payload:
+            return True
+    return False
+
+
+async def test_no_opened_body_is_reachable_from_a_pooled_claim_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lane A's rows open; an error then escapes lane B's handling. No frame the error passes
+    through still holds lane A's opened bodies (BACKLOG #6706)."""
+    store, cipher = await _open(tmp_path, 0)
+    try:
+        for t, lane in enumerate(["IB_A", "IB_B"]):
+            await store.enqueue_ingress(channel_id=lane, raw=f"MSH|SENTINEL-{lane}", now=100.0 + t)
+        real = store._outbox_item_from_row
+
+        async def raising_opener(row: Any) -> Any:
+            if row["channel_id"] == "IB_B":
+                raise CipherUnavailableError("down")
+            return await real(row)
+
+        async def escaping(*_a: Any, **_kw: Any) -> Any:
+            raise ValueError("escapes")
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", raising_opener)
+        monkeypatch.setattr(store, "_dead_letter_unopenable", escaping)
+        with pytest.raises(ValueError) as raised:
+            await store.claim_fifo_heads("ingress", ["IB_A", "IB_B"], per_lane_limit=10)
+        assert not _holds_plaintext(_reachable_locals(raised.value), "SENTINEL-IB_A")
+        assert raised.value.__context__ is None
+    finally:
+        await store.close()
+
+
+# --- repend_held on every backend: live arms run under MEFOR_TEST_POSTGRES / MEFOR_TEST_SQLSERVER --
+
+
+@pytest.fixture(params=["sqlite", "sqlserver", "postgres"])
+async def any_store(request: pytest.FixtureRequest, tmp_path: pathlib.Path) -> AsyncIterator[Any]:
+    """A store on each backend; the server arms run only where CI's live legs set their env."""
+    backend = request.param
+    if backend == "sqlserver" and not _SQLSERVER_ON:
+        pytest.skip("set MEFOR_TEST_SQLSERVER=1 (+ MEFOR_STORE_* env) to run the SQL Server case")
+    if backend == "postgres" and not _POSTGRES_ON:
+        pytest.skip("set MEFOR_TEST_POSTGRES=1 (+ MEFOR_STORE_* env) to run the Postgres case")
+    opened: Any
+    if backend == "sqlite":
+        opened = await MessageStore.open(tmp_path / "heads.db")
+    else:
+        opened = await (_open_sqlserver if backend == "sqlserver" else _open_postgres)(tmp_path)
+    opened._test_backend = backend
+    try:
+        yield opened
+    finally:
+        await opened.close()
+
+
+@_UNBUILT
+async def test_repend_held_reports_each_id(any_store: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One ref per state: put back by this write (``matched``), already settled or gone
+    (``settled``), and in flight under a stamp this holder did not write (``unaccounted``, or on
+    Postgres ``other_node`` when the row's ``owner`` names another node). Chunked one ref per
+    statement, so the write spans several chunks. A retry after the write landed reads the rows it
+    put back as ``settled``, which is how an unknown commit resolves."""
+    import importlib  # noqa: PLC0415
+
+    store = any_store
+    backend = store._test_backend
+    monkeypatch.setattr(
+        importlib.import_module(_BACKEND_MODULE[backend]), "_REPEND_REFS_PER_CHUNK", 1
+    )
+    await _seed_ingress(store, "IB_R", [100.0, 101.0, 102.0, 103.0])
+    held: list[tuple[str, float]] = []
+    items = await store.claim_next_fifo_batch("IB_R", stage="ingress", limit=10, held_out=held)
+    assert [i.id for i in items] == [i for i, _s in held]
+    assert [i.claim_stamp for i in items] == [s for _i, s in held]
+    a, b, c, d = held
+    await _exec(store, "UPDATE queue SET status=? WHERE id=?", ("done", b[0]))
+    await _exec(store, "UPDATE queue SET updated_at=? WHERE id=?", (c[1] + 1.0, c[0]))
+    if backend == "postgres":
+        await _exec(store, "UPDATE queue SET owner=? WHERE id=?", ("another-node", c[0]))
+    until = time.time() + 300.0
+    report = await store.repend_held([a, b, c, d, ("no-such-row", 1.0)], until=until)
+    assert report.matched == {a[0], d[0]}
+    assert report.settled == {b[0], "no-such-row"}
+    assert report.fenced == frozenset()
+    if backend == "postgres":
+        assert report.other_node == {c[0]} and report.unaccounted == frozenset()
+        assert report.landed
+    else:
+        assert report.unaccounted == {c[0]} and report.other_node == frozenset()
+        assert not report.landed
+    rows = {
+        r["id"]: r
+        for r in await _query(
+            store,
+            "SELECT id, status, attempts, next_attempt_at FROM queue WHERE channel_id=?",
+            ("IB_R",),
+        )
+    }
+    for put_back in (a[0], d[0]):
+        assert rows[put_back]["status"] == "pending"
+        assert rows[put_back]["attempts"] == 0
+        assert float(rows[put_back]["next_attempt_at"]) == until
+    assert rows[c[0]]["status"] == "inflight" and rows[c[0]]["attempts"] == 1
+    again = await store.repend_held([a, d], until=until)
+    assert again.settled == {a[0], d[0]} and again.matched == frozenset() and again.landed

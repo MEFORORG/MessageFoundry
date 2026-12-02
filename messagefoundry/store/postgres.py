@@ -119,6 +119,7 @@ from messagefoundry.store.base import (
     check_walk_identifiers,
     driver_sqlstate,
     seed_filter_clause,
+    store_driver_errors,
     warm_pool_connections,
     warm_pool_target,
     warn_stale_schema_read_only,
@@ -195,25 +196,23 @@ from messagefoundry.store.queue_tag import (
     QUEUE_TAG_COLUMNS,
     QUEUE_TAG_SELECT,
     TRANSIENT_OPEN_BACKOFF_SECONDS,
-    UNOPENABLE_NOT_WRITTEN_OUTCOME,
-    UNOPENABLE_WRITE_FAILED_OUTCOME,
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
     check_claim_limit,
     is_transient_open_failure,
-    log_unopenable,
-    log_unopenable_write_failed,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
+    raise_bare,
     release_failed_claim,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    settle_open_failure,
 )
 from messagefoundry.store.row_seal import (
     SEAL_PREFIX,
@@ -595,6 +594,11 @@ _DDL_LOCK_TIMEOUT_SQL: Final = (
 _EPOCH_GUARD_CLAIM = (
     " AND (SELECT ll.leader_epoch FROM leader_lease ll WHERE ll.lease_key=${k}) <= ${h}"
 )
+
+#: The errors a claim's open step reads as a failed store read rather than an engine error
+#: (BACKLOG #5723 item 5): the drivers' own and ``OSError`` (``TimeoutError`` among them). The
+#: opener does no I/O today, so this is the shared rule's backend half, not an observed path.
+_OPEN_READ_ERRORS: Final[tuple[type[BaseException], ...]] = (OSError, *store_driver_errors())
 
 #: TERMINAL-RESOLVE guard — FAIL-OPEN, and the inversion is the whole point. Rejecting a resolve leaves
 #: the row INFLIGHT; reusing the claim idiom here would mass-strand every in-flight row the moment the
@@ -5626,7 +5630,7 @@ class PostgresStore(ServerCipherWalk):
                 at = i
                 try:
                     items.append(await cipher_call(self._cipher, self._outbox_item, row))
-                except CipherError as exc:
+                except Exception as exc:  # noqa: BLE001 -- settled by the shared rule (#5723)
                     if await self._dead_letter_unopenable(row, exc) is None:
                         continue
                     if fifo:
@@ -6081,14 +6085,16 @@ class PostgresStore(ServerCipherWalk):
     ) -> dict[str, list[OutboxItem]]:
         """Open each lane's committed ``claim_fifo_heads`` rows, oldest first (see the caller)."""
         by_lane: dict[str, list[OutboxItem]] = {}
+        items: list[OutboxItem] = []
+        escaped: Exception | None = None
         try:
             for lane, lane_rows in by_lane_rows.items():
-                items: list[OutboxItem] = []
+                items = []
                 in_order = sorted(lane_rows, key=lambda r: r["seq"])
                 for i, row in enumerate(in_order):
                     try:
                         items.append(await cipher_call(self._cipher, self._outbox_item, row))
-                    except CipherError as exc:
+                    except Exception as exc:  # noqa: BLE001 -- settled by the shared rule (#5723)
                         fault = await self._dead_letter_unopenable(row, exc)
                         if fault is not None:
                             # The dispatcher's ADR 0070 T17 path takes it from here (#5735).
@@ -6098,12 +6104,21 @@ class PostgresStore(ServerCipherWalk):
                     by_lane[lane] = items
                 else:
                     rearm.add(lane)  # whole prefix consumed (poison) — re-arm the lane
-        except Exception:
-            # Nothing is returned, so no lane's claimed rows may stay inflight behind the error, a
-            # bug or any other escaping error (#5735). A cancellation is not caught, so it leaves
-            # them inflight; release_unreturned says why.
+        except Exception as exc:  # noqa: BLE001 -- released, then raised bare below
+            # Nothing is returned, so no lane's claimed rows may stay inflight behind the error
+            # (#5735). No opened body stays reachable from the error's frames (#6706, #5723).
+            for opened in by_lane.values():
+                opened.clear()
+            by_lane.clear()
+            items = []
+            # A cancellation is not caught, so it leaves them inflight; release_unreturned says why.
             await release_unreturned(self, by_lane_rows.values())
-            raise
+            escaped = exc
+        if escaped is not None:
+            try:
+                raise_bare(escaped)  # no cause or context (#5723 item 3)
+            finally:
+                escaped = None
         return by_lane
 
     async def list_fifo_lanes(
@@ -6192,42 +6207,20 @@ class PostgresStore(ServerCipherWalk):
                     OutboxStatus.INFLIGHT.value,
                 )
 
-    async def _dead_letter_unopenable(self, row: Any, exc: CipherError) -> QueueOpenFault | None:
-        """Dead-letter a claimed row whose payload could not be opened. A row that failed its queue
-        tag is also audited and alerted (BACKLOG #2593), a corrupt cell included, whose audit row
-        names its cause as corrupt (BACKLOG #5884). Returns ``None`` then.
-
-        A key service that gave no verdict (:func:`is_transient_open_failure`) says nothing about
-        the row, so it is returned instead, with nothing written (BACKLOG #5735), and so is the
-        error of a dead-letter write that fails, after a tag failure is still reported. An error in
-        the engine's own code (:data:`PROGRAMMING_ERRORS`) propagates. The SQLite twin says what
-        the caller does with it."""
-        if is_transient_open_failure(exc):
-            return queue_open_fault(exc)
-        try:
-            wrote = await self.dead_letter_now(row["id"], f"undecryptable payload: {exc}")
-        except PROGRAMMING_ERRORS:
-            raise
-        except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            log_unopenable_write_failed(log, row["id"], exc, failed)
-            if isinstance(exc, QueueTagError):
-                await report_queue_tag_failure(
-                    self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
-                )
-            return queue_open_fault(failed)
-        log_unopenable(log, row["id"], exc, wrote=wrote)
-        if isinstance(exc, QueueTagError):
-            # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
-            # written either way and its detail holds no outcome; only the WARNING and the alert
-            # say what this call's write did.
-            await report_queue_tag_failure(
-                self,
-                self._cipher,
-                row,
-                error=exc,
-                **({} if wrote else {"outcome": UNOPENABLE_NOT_WRITTEN_OUTCOME}),
-            )
-        return None
+    async def _dead_letter_unopenable(self, row: Any, exc: Exception) -> QueueOpenFault | None:
+        """Settle a claimed row whose payload could not be opened, by the rule every backend
+        shares (:func:`~messagefoundry.store.queue_tag.settle_open_failure`, BACKLOG #5735, #5723
+        item 5); the SQLite twin says what each outcome is and what the caller does with it. This
+        backend's store read errors are its driver's and ``OSError``."""
+        return await settle_open_failure(
+            self,
+            self._cipher,
+            row,
+            exc,
+            logger=log,
+            store_read_errors=_OPEN_READ_ERRORS,
+            dead_letter=lambda: self.dead_letter_now(row["id"], f"undecryptable payload: {exc}"),
+        )
 
     async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
