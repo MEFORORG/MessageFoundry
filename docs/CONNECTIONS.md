@@ -4646,8 +4646,12 @@ again once it finishes; the engine does not retry by itself. If the entry is sti
 
 1. Fix first any other finding the refusal lists as making the path replaceable, on any part of
    the path or link you will keep using.
-2. Restore a copy of the CA that you have checked against the CA itself.
-3. Point the setting, or the link on the path, at the restored copy.
+2. Restore a copy of the anchor that you have checked against its source: a CA against the CA
+   itself, a CRL against the CRL its CA publishes, and the SQL Server `[store].ssl_root_cert` pin
+   against the certificate installed on the server, obtained from its administrator rather than
+   from a connection to it.
+3. Point the setting, or the link on the path, at the restored copy. For a CRL, whatever
+   refreshes it must then write the restored copy.
 
 Do not change the shared folder's mode for it: no command for another finding fixes the missing
 entry. Where the copy can go depends on the mounts its whole path crosses, and it must still
@@ -4661,8 +4665,10 @@ the engine's account. A trusted mount does not lift that owner check.
 | `/` itself is a type the check cannot vouch for, such as overlay in most containers, or the mount table cannot be read | **No location passes.** Restoring the file in a safe folder clears the missing entry, but not the mount finding, so the path is not settled: the pin rule under *Two kinds of result* then decides, and an anchor read again by path cannot pass at `enforce`. For an overlay `/`, [docker/README.md](../docker/README.md#residuals--gotchas) says more. |
 
 **A path that continues past a file is not settled, and a type or write-bit finding on that file
-is definite.** Examples are `/etc/ca.pem/x`, `/etc/ca.pem/` and `/etc/ca.pem/.`, in the setting or
-in a link target on the path.
+is definite.** Examples are `/etc/ca.pem/x`, `/etc/ca.pem/` and `/etc/ca.pem/.`. The read refuses
+such a path first, as *The order of the checks* says, whether the setting or a link target on the
+path spells it. So the path check sees one only where the path changed between the read and the
+path check: at least a link on it pointed elsewhere, or a file put where a folder was.
 
 - On its own, such a path is `path_indeterminate`.
 - A finding that the file is not a regular file, or that a group or other can write it, is
@@ -4670,15 +4676,18 @@ in a link target on the path.
   `path_insecure`, with the past-a-file reason beside it, and no pin clears it.
 - A finding that another account owns the file is a confirmed one, as anywhere on a path.
 
-**The fix, in this order**, under any mount:
+**The fix.** If the path may still be changing, such as during a package or volume update, check
+again once that is done, as *Checking again* below says. If the check then refuses the file as
+unreadable, or still reports this, fix it in this order, under any mount:
 
-1. Correct the path, or the link target, so it names the CA file itself and nothing after it.
-2. Check again, as *Checking again* below says.
+1. Correct the path, or the link target, so it names the anchor's own file, the CA, CRL or pinned
+   server certificate, and nothing after it.
+2. Check again.
 3. Fix only the permissions it still reports. A permission change made first could change the
    wrong file.
 
-The check cannot tell a trailing `/` from a trailing `/.`, or whether it is in the setting or in a
-link target. Remove it from whichever holds it.
+The check cannot tell a trailing `/` from a trailing `/.`, or where on the path as it now resolves
+it is. Remove it from whichever link target holds it.
 
 **Checking again.** A restart checks every anchor, and is the action that always checks the
 corrected path. A changed path or pin in the service settings, such as an `[api]` or `[auth]`
@@ -4718,7 +4727,7 @@ checks.
 | `tls_ca_pin` is set and the file's SHA-256 does not match it | Refused, whatever `[security].enforcement` says. |
 | An account other than the owner can write the file, or replace it through a folder on its path | Refused under `[security].enforcement = enforce`. A WARNING under `warn`. |
 | The engine cannot read the file's permissions or its path | Refused under `enforce`, **even with a matching pin**. A WARNING under `warn`. Move the file into a folder whose permissions the engine can read, except in the two POSIX cases in the next row, whose fixes come first. |
-| On POSIX, an entry missing from a shared sticky folder, or a path that continues past a file | Under `enforce`, refused; a WARNING under `warn`. Do not move the file first. For a missing entry, restore a checked copy and point the setting at it; for a path past a file, correct the path first, check again, then fix only the permissions still reported. [How the trust-anchor path check judges a POSIX path](#how-the-trust-anchor-path-check-judges-a-posix-path) gives each fix and its limits. |
+| On POSIX, an entry missing from a shared sticky folder, or a path that continues past a file | Under `enforce`, refused; a WARNING under `warn`. Do not move the file first. For a missing entry, restore a checked copy and point the setting at it; for a path past a file, which changed while it was checked, check again, and if it is still refused, correct the path, check again, then fix only the permissions still reported. [How the trust-anchor path check judges a POSIX path](#how-the-trust-anchor-path-check-judges-a-posix-path) gives each fix and its limits. |
 | The file cannot be read at all | Refused, naming the connection and the path. |
 | The file names a PEM label ending in `PRIVATE KEY` anywhere after its first `-----BEGIN ` (BACKLOG #3745) | Refused, whatever `[security].enforcement` says, with a `pem_refused` audit row. A CA file is public trust material; keep the key in its own file. |
 | The file's SHA-256 differs from the one the last check saw | An `auth.trust_anchor` audit row with `event` set to `changed`. |

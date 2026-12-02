@@ -319,14 +319,15 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
   substitute for the follow-up. The rest of this bullet is why. The Linux path check reads the file system type of every
   directory from `/` down, and does not vouch for overlay (the `POSIX_TRUSTED_FS` comment in
   `messagefoundry/auth/anchor_path.py` says why). So no anchor there can pass. A file the
-  engine cannot read is refused first, in either mode. Of the files it reads, three kinds have a
-  definite finding: one whose path others can write, an entry missing from a shared sticky folder
-  such as `/tmp`, and a type or write-bit finding on a file the path continues past. At
-  `enforce` each of those is refused whatever the pin; at `warn` each only warns.
+  engine cannot read is refused first, in either mode. Of the files it reads, at least these have
+  a definite finding: one where another account owns the file or a folder on its path, one whose
+  path others can write, an entry missing from a shared sticky folder such as `/tmp`, and a type
+  or write-bit finding on a file the path continues past. At `enforce` each of those is refused
+  whatever the pin; at `warn` each only warns.
   [How the trust-anchor path check judges a POSIX path](../docs/CONNECTIONS.md#how-the-trust-anchor-path-check-judges-a-posix-path)
-  states the last two, with the fix for each and where no location passes. Every other file it
-  reads answers *could not settle*, even one on a bind-mounted ext4 volume, and moving the file
-  does not clear it. For that uncertain result only, `enforce`
+  states the last two, with the fix for each and where no location passes. A file it reads with
+  no definite finding still answers *could not settle*, even one on a bind-mounted ext4 volume,
+  and moving the file does not clear it. For that uncertain result only, `enforce`
   refuses it, unless the refusal offers a pin, naming the setting and the file's digest, and you
   set that pin; check the digest against the CA first. An anchor the engine reads again by path
   (`loads_verified_bytes=False` in `messagefoundry/auth/trust_anchors.py`) takes no pin escape, so

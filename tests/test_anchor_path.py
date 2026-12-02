@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -1212,6 +1213,87 @@ def test_a_missing_entry_beside_a_replaceable_folder_fixes_the_folder_before_the
     assert low.index("chmod go-w /srv/ww") < low.index("restore a copy of the ca"), low
 
 
+def _kind_spec(kind: str, anchor: str) -> AnchorSpec:
+    """The spec of each anchor kind the fix text names: a CA, the API listener's CRL, and the SQL
+    Server store's server-certificate pin, the last two from their own factories."""
+    from messagefoundry.config.settings import ApiSettings, StoreBackend, StoreSettings
+
+    spec: AnchorSpec | None
+    if kind == "ca":
+        spec = AnchorSpec("t", "[x]", anchor, None, "[x].pin")
+    elif kind == "crl":
+        spec = ta.api_client_crl_spec(ApiSettings.model_construct(tls_client_crl_file=anchor))
+    else:
+        spec = ta.store_pin_anchor_spec(
+            StoreSettings.model_construct(backend=StoreBackend.SQLSERVER, ssl_root_cert=anchor)
+        )
+    assert spec is not None
+    return spec
+
+
+def _kind_text(kind: str, verdict: ap.PathVerdict, anchor: str) -> str:
+    found = ta.AnchorVerdict(_FINGERPRINT, True, None, verdict.ok, verdict)
+    return ta._path_message(_kind_spec(kind, anchor), found)
+
+
+_KIND_NOUN = {"ca": "the ca", "crl": "the crl", "pin": "the pinned server certificate"}
+
+
+@pytest.mark.parametrize("kind", ["ca", "crl", "pin"])
+def test_the_missing_entry_fix_names_the_anchor_kind(kind: str) -> None:
+    """Lander hold at a76af56c3, item 1: ``[api].tls_client_crl_file`` and the SQL Server
+    ``[store].ssl_root_cert`` pin reach the missing-entry fix too, so "restore a copy of the CA" is
+    false for them. The fix names the kind the spec is. Red for the CRL and the pin under the text
+    that said "the CA" for every anchor."""
+    v = _posix("/tmp/ca.pem", {})
+    low = _kind_text(kind, v, "/tmp/ca.pem").lower()
+    assert f"restore a copy of {_KIND_NOUN[kind]}" in low, low
+    if kind != "ca":
+        assert not re.search(r"\bthe ca\b", low), low
+    # A pin is checked against the server's installed certificate, never a connection's; a CRL
+    # restored elsewhere must still be refreshed there.
+    assert ("installed on the server" in low) is (kind == "pin"), low
+    assert ("whatever refreshes the crl" in low) is (kind == "crl"), low
+
+
+@pytest.mark.parametrize("kind", ["crl", "pin"])
+def test_the_missing_entry_fix_under_an_untrusted_mount_offers_no_pin_to_a_pinless_anchor(
+    kind: str,
+) -> None:
+    """The CRL and the SQL Server pin have no pin setting and are read again by path, so under a
+    mount the check cannot vouch for the fix says no pin helps rather than describing a pin of
+    the CRL or the certificate."""
+    v = _missing_under({"/": "overlay"})
+    low = _kind_text(kind, v, "/tmp/ca.pem").lower()
+    assert "no pin helps" in low and "pin made from" not in low, low
+
+
+@pytest.mark.parametrize("kind", ["ca", "crl", "pin"])
+def test_the_past_a_file_fix_names_the_anchor_kind(kind: str) -> None:
+    """Lander hold at a76af56c3, item 1: the past-a-file fix names the kind's own file. Red for the
+    CRL and the pin under "names the CA file itself"."""
+    v = _posix("/srv/a.pem/x", {"/srv": (0, D777), "/srv/a.pem": (0, F644)})
+    low = _kind_text(kind, v, "/srv/a.pem/x").lower()
+    assert f"names {_KIND_NOUN[kind]} file itself" in low, low
+    if kind != "ca":
+        assert not re.search(r"\bthe ca\b", low), low
+
+
+@pytest.mark.parametrize(
+    "anchor", ["/srv/a.pem/x", "/srv/a.pem/"], ids=["name-after-file", "trailing-slash"]
+)
+def test_the_past_a_file_fix_names_a_path_that_changed_while_checked(anchor: str) -> None:
+    """Lander hold at a76af56c3, item 2: the read refuses a setting that continues past a file
+    before the walk runs, so only a path that changed between the read and the walk reaches this
+    refusal. The fix names that cause and says to check again; it does not present the setting's
+    spelling as the cause. Red under the text that named neither."""
+    v = _posix(anchor, {"/srv": (0, D777), "/srv/a.pem": (0, F644)})
+    low = _kind_text("ca", v, anchor).lower()
+    assert "changed while it was checked" in low, low
+    assert "check again" in low, low
+    assert "in the setting or in the target of a link" not in low, low
+
+
 def test_the_second_warning_names_or_points_to_the_findings_its_fix_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1228,8 +1310,8 @@ def test_the_second_warning_names_or_points_to_the_findings_its_fix_names(
             AnchorSpec("t", "[x]", str(_pem(tmp_path)), None, "[x].pin"), enforcing=False
         )
     second = next(r.message for r in caplog.records if "could not settle" in r.message)
-    if "named above" in second:
-        assert "'/srv/ww'" in second or "path warning" in second.lower(), second
+    assert "named above" in second, second
+    assert "'/srv/ww'" in second or "path warning" in second.lower(), second
 
 
 @pytest.mark.parametrize("mode", [0o1722, 0o1757, 0o1772, 0o1703], ids=oct)

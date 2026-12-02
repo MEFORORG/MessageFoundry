@@ -1728,24 +1728,50 @@ def _shown_findings(verdict: AnchorVerdict, *, insecure: bool) -> list[ChainFind
     return found
 
 
-def _past_a_file_fix(verdict: AnchorVerdict) -> list[str]:
-    """The fix where the path continues past a file, or ``[]``: correct the path first, check
-    again, and only then fix the permissions still reported, since a permission change made first
-    could change the wrong file (vault BACKLOG #6063)."""
+def _anchor_kind(spec: AnchorSpec) -> tuple[str, str]:
+    """What the anchor file holds, for a fix's text, and what a restored copy is checked against:
+    the SQL Server store's server-certificate pin (``server_pin``), the API listener's CRL
+    (:func:`api_client_crl_spec`), or else a CA. A fix that said "the CA" of every anchor was
+    false for the other two (vault BACKLOG #6063). A pin is checked against the certificate
+    installed on the server, never the one a connection presents, which is what the pin guards
+    against."""
+    if spec.server_pin:
+        return (
+            "pinned server certificate",
+            "the certificate installed on the server, obtained from its administrator rather "
+            "than from a connection to it",
+        )
+    if spec.label == API_CLIENT_CRL_LABEL:
+        return "CRL", "the CRL its CA publishes"
+    return "CA", "the CA itself"
+
+
+def _past_a_file_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
+    """The fix where the path continues past a file, or ``[]``. The engine reads the file before
+    it checks the path, and that read refuses a path that continues past a file, so this is
+    reached only where the path changed between the read and the walk: check again first. Then
+    correct the path, check again, and only then fix the permissions still reported, since a
+    permission change made first could change the wrong file (vault BACKLOG #6063)."""
     found = _past_a_file(verdict)
     if not found:
         return []
+    noun, _ = _anchor_kind(spec)
     lines = [
-        "Fix, in this order. First, correct the path, or the target of the link on it, so it "
-        "names the CA file itself and nothing after it. Next, run the check again. Then fix only "
-        "the permissions it still reports: a permission change made first could change the wrong "
-        "file."
+        "The engine read the file before it checked the path, and that read refuses a path that "
+        "continues past a file, so the path changed while it was checked: at least a link on it "
+        "may have been pointed elsewhere, or a file put where a folder was. If it may still be "
+        "changing, such as during a package or volume update, check again once that is done.",
+        "If the check then refuses the file as unreadable, or still reports this, fix it in this "
+        "order. First, correct the path, or the target of the link on it, so it names the "
+        f"{noun} file itself and nothing after it. Next, run the check again. Then fix only the "
+        "permissions it still reports: a permission change made first could change the wrong file.",
     ]
     if any(f.reason == TRAILING_AFTER_A_FILE for f in found):
         lines.append(
-            "A '/' or '/.' follows the file, in the setting or in the target of a link on the "
-            "path; the check cannot tell which of the two, or where. Remove it from whichever "
-            "holds it."
+            "A '/' or '/.' follows the file as the path now resolves; the check cannot tell which "
+            "of the two, or where. The read refuses one in the setting itself, so when you "
+            "correct the path, look in the target of each link on it and remove it from "
+            "whichever holds it."
         )
     return lines
 
@@ -1755,18 +1781,33 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
     rule). It never suggests changing the shared folder's mode, and says that no command for
     another finding fixes it (vault BACKLOG #6063). The limits an untrusted mount sets are said
     only of a copy that stays under it, or of every copy where no location passes."""
+    noun, source = _anchor_kind(spec)
+    refresh = (
+        " Whatever refreshes the CRL must then write the restored copy, or the engine keeps a CRL "
+        "that no longer changes."
+        if noun == "CRL"
+        else ""
+    )
     lines = [
         "If an update may be replacing the file, such as a package or volume update, check again "
         "after it finishes; if the entry is still missing, take the steps below.",
-        "Fix the missing entry: restore a copy of the CA that you have checked against the CA "
-        "itself, then point the setting, or the link on the path, at the restored copy. Do not "
-        "change the shared folder's mode for it: no command for another finding fixes the missing "
-        "entry.",
+        f"Fix the missing entry: restore a copy of the {noun} that you have checked against "
+        f"{source}, then point the setting, or the link on the path, at the restored copy.{refresh} "
+        "Do not change the shared folder's mode for it: no command for another finding fixes the "
+        "missing entry.",
     ]
-    pin = (
-        "a pin made from the verified CA helps only an anchor that loads the checked bytes, and "
-        "only if its permission check does not refuse it"
-    )
+    if not spec.loads_verified_bytes:
+        # Named for this anchor, which a pin never helps, rather than as a pin of the CRL or
+        # server certificate that has no setting (vault BACKLOG #6063).
+        pin = (
+            "no pin helps: a pin helps only an anchor that loads the checked bytes, and only if "
+            f"its permission check does not refuse it, and this {noun} is read again by path"
+        )
+    else:
+        pin = (
+            f"a pin made from the verified {noun} helps only an anchor that loads the checked "
+            "bytes, and only if its permission check does not refuse it"
+        )
     if mount is None:
         lines.append(
             "Restore it into a folder only administrators and the engine's account can change, "
@@ -1937,7 +1978,7 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
     # Both are the regular file the walk reached, resolved as the kernel resolves the path; a path
     # that names no regular file has neither.
     mount = _untrusted_mount(verdict)
-    past = _past_a_file_fix(verdict)
+    past = _past_a_file_fix(spec, verdict)
     if past:
         # The path continues past a file: no command comes first, since it could change the wrong
         # file, and no pin is offered (vault BACKLOG #6063).
@@ -2405,6 +2446,11 @@ def api_client_anchor_spec(api: ApiSettings) -> AnchorSpec | None:
     )
 
 
+#: The audit label of the ``[api].tls_client_crl_file`` spec, which a fix's text reads to name the
+#: file a CRL rather than a CA (:func:`_anchor_kind`).
+API_CLIENT_CRL_LABEL = "api_client_crl"
+
+
 def api_client_crl_spec(api: ApiSettings) -> AnchorSpec | None:
     """The ``[api].tls_client_crl_file`` spec, or ``None`` when unset (vault BACKLOG #5627).
 
@@ -2416,7 +2462,7 @@ def api_client_crl_spec(api: ApiSettings) -> AnchorSpec | None:
     if not api.tls_client_crl_file:
         return None
     return AnchorSpec(
-        "api_client_crl",
+        API_CLIENT_CRL_LABEL,
         "[api].tls_client_crl_file",
         api.tls_client_crl_file,
         loads_verified_bytes=False,
