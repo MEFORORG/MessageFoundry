@@ -1135,7 +1135,8 @@ question is not whether the work finished but whether something durable has repl
 > **SUPERSEDED** = the item exists in the backlog namespace on `origin/main` **and** its banner there
 > already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing where
 > no OPEN status line stands — in every copy of the row the ledger holds. A banner line that opens
-> with an emoji or other symbol (Unicode category So) the tool does not know holds the claim, reported as `UNKNOWN-STATUS/U+<code point>`.
+> with at least a symbol of Unicode category So, an unassigned code point or a lone surrogate, where
+> the tool does not know it, holds the claim, reported as `UNKNOWN-STATUS/U+<code point>`.
 
 Nothing else is ever proposed for release. Not age, not quiet, not a note saying the work is done.
 The tool has **no `-Apply`** and will not grow one: `claim.ps1` owns the `.history` ledger and writes
