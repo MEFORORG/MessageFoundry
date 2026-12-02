@@ -17,7 +17,9 @@ the readers of those settings go through. The design is ADR 0214.
   setting, because a channel built to be protected has no reason to read an unprotected file: a
   relative path or one that is not a directory; a directory, or a file in it, that a known broad
   group can read or change (:func:`messagefoundry.restricted_file.broad_access_problem`, the check
-  the store key file already gets); a file whose name is not a setting the directory supplies, so a
+  the store key file already gets); a junction or link in any folder above the directory, whoever
+  can change it, or on Windows a ``subst`` drive under it (vault BACKLOG #4708); a file whose name
+  is not a setting the directory supplies, so a
   mistyped name does not silently fall back to the environment; an empty file, one that is not
   UTF-8, or one over :data:`MAX_FILE_BYTES`.
 * **The store key is not read from here as a setting.** A file named for the store key, or for its
@@ -124,13 +126,14 @@ MAX_FILE_BYTES: Final = 64 * 1024
 #: The remedy every access refusal ends with.
 _REMEDY: Final = (
     "Restrict it to SYSTEM, Administrators and the account the engine runs as, as real files and "
-    "directories rather than links, with no junction or link above them, or folder holding or "
-    "above one, that an account the check does not trust can change (it trusts at least SYSTEM "
-    "and Administrators on Windows, root on POSIX, and the engine's own account unless it is "
-    "Local service or Network service, or cannot be read) (Windows: "
-    "in a folder no broad group may delete a file in or change the access list of; POSIX: the "
-    "engine's own account, mode 0700 for the directory and 0600 for a file, in a folder that "
-    "account or root owns and only it may write, or that has the sticky bit)"
+    "directories rather than links (Windows: in a folder no broad group may delete a file in or "
+    "change the access list of; POSIX: the engine's own account, mode 0700 for the directory and "
+    "0600 for a file, in a folder that account or root owns and only it may write, or that has "
+    "the sticky bit), with no junction, link or subst drive above them at all. The key-file check "
+    "alone passes a junction or link, and the folder holding or above one, that no account the "
+    "check does not trust can change (it trusts at least SYSTEM and Administrators on Windows, "
+    "root on POSIX, and the engine's own account unless it is Local service or Network service, "
+    "or cannot be read), but the secrets directory refuses every one"
 )
 
 
@@ -205,16 +208,35 @@ def _reason(exc: OSError) -> str:
     return exc.strerror or type(exc).__name__
 
 
-def _link_above(path: Path) -> str | None:
-    """Why a folder above ``path`` is a junction or link, or could not be examined, or ``None``.
+#: A drive letter as ``Path.drive`` ends with it, after any ``\\?\`` or ``\\.\`` prefix.
+_DRIVE_LETTER = re.compile(r"(?:[\\/]{2}[?.][\\/])?([A-Za-z]:)")
 
-    Each folder from below the drive, share or root down to the one that holds ``path`` is read
-    without following it, top down, so each read passes only through folders already shown not to
-    be links. Any junction or link there is refused, whoever can change it (vault BACKLOG #4708).
-    ``path`` itself is the access check's to judge. A folder that is missing ends the walk with
-    ``None``, so the probe that follows reports a path that does not exist as it always has."""
+#: The remedy a junction, link or ``subst`` drive on the directory's path ends with.
+_REAL_PATH: Final = "Name it by its real path, with no junction, link or subst drive on it"
+
+
+def _link_above(path: Path) -> str | None:
+    """Why the folders above ``path`` cannot be used, with its remedy, or ``None``.
+
+    On Windows a ``subst`` drive stands for another folder, whose own path is not on ``path``, so
+    a directory on one is refused. Then each folder from below the drive, share or root down to the
+    one that holds ``path`` is read without following it, top down, so each read passes only
+    through folders already shown not to be links. Any junction or link there is refused, whoever
+    can change it (vault BACKLOG #4708). ``path`` itself is the access check's to judge. A folder
+    that is missing ends the walk with ``None``, so the probe that follows reports a path that does
+    not exist as it always has. A network share's own folders, on its server, are not read here."""
     from messagefoundry.restricted_file import names_another_path
 
+    letter = _DRIVE_LETTER.fullmatch(path.drive)
+    if sys.platform == "win32" and letter is not None:
+        from messagefoundry.auth.anchor_path import query_drive_target
+
+        try:
+            target = query_drive_target(letter.group(1))
+        except OSError as exc:
+            return f"its drive could not be read ({_reason(exc)}). {_REAL_PATH}"
+        if target is not None:
+            return f"it is on a subst drive, which stands for another folder. {_REAL_PATH}"
     folder = Path(path.anchor)
     for part in path.parts[1:-1]:
         folder = folder / part
@@ -223,9 +245,12 @@ def _link_above(path: Path) -> str | None:
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
-            return f"the folder {folder} on its path could not be examined ({_reason(exc)})"
+            return (
+                f"the folder {folder} on its path could not be examined ({_reason(exc)}). Give "
+                "the account the engine runs as the right to read that folder's attributes"
+            )
         if names_another_path(status):
-            return f"the folder {folder} on its path is a junction or link"
+            return f"the folder {folder} on its path is a junction or link. {_REAL_PATH}"
     return None
 
 
@@ -254,11 +279,17 @@ def _utf8(raw: bytes) -> str | None:
 def _read_unfollowed(path: Path, what: str) -> bytes:
     """The capped bytes of ``path``, read through a descriptor opened without following a link
     (:func:`~messagefoundry.restricted_file.open_unfollowed_for_read`) and judged through it
-    before the read: a regular file and no reparse point, the file the name names now, and on
-    POSIX an owner and mode the access check passes. On Windows the name cannot change while the descriptor is open, so the access check is
-    run again by name and judges the file that was opened. ``what`` names the file in a refusal,
-    which is raised outside any handler, so it carries no ``__context__`` naming the file."""
-    from messagefoundry.restricted_file import _posix_own_problem, open_unfollowed_for_read
+    before the read: a regular file and no reparse point, the file the name names now, and the
+    file's own access, read through the descriptor: on Windows its owner and access list
+    (:func:`~messagefoundry.restricted_file.handle_access_problem`), on POSIX its owner and mode.
+    The directory that holds it is judged by name, as the access check before the open judged it.
+    ``what`` names the file in a refusal, which is raised outside any handler, so it carries no
+    ``__context__`` naming the file."""
+    from messagefoundry.restricted_file import (
+        _posix_own_problem,
+        handle_access_problem,
+        open_unfollowed_for_read,
+    )
 
     problem: str | None = None
     # lstat does not follow a link. A FIFO or a device named for a setting would block the read
@@ -289,13 +320,18 @@ def _read_unfollowed(path: Path, what: str) -> bytes:
     try:
         opened = os.fstat(fd)
         if getattr(opened, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            problem = "was replaced by a link or another reparse point after it was checked"
+            # Opened as itself: a link swapped in after the check, or a reparse point the probe by
+            # name did not show, which this check does not pass either way.
+            problem = "is a link or another reparse point, which is not read"
         elif not stat.S_ISREG(opened.st_mode):
             problem = "is not a regular file"
-        elif sys.platform == "win32":
-            _check(path, what)
         else:
-            own = _posix_own_problem(mode=opened.st_mode, uid=opened.st_uid, euid=os.geteuid())
+            if sys.platform == "win32":
+                import msvcrt
+
+                own = handle_access_problem(msvcrt.get_osfhandle(fd))
+            else:
+                own = _posix_own_problem(mode=opened.st_mode, uid=opened.st_uid, euid=os.geteuid())
             if own is not None:
                 problem = f"is not restricted: {own}. {_REMEDY}"
         if problem is None and not os.path.samestat(os.lstat(path), opened):
@@ -400,9 +436,7 @@ def open_secrets_directory(environ: Mapping[str, str] | None = None) -> SecretsD
     # First, so no probe below passes through a junction or link above the directory.
     above = _link_above(path)
     if above is not None:
-        raise SecretsDirectoryError(
-            f"{what} is refused: {above}. Name it by a path with no junction or link on it"
-        )
+        raise SecretsDirectoryError(f"{what} is refused: {above}")
     # The order SecretsDirectory._read_file keeps, for the reason its comment gives: only probes that
     # do not follow a link on the named path itself run before the access check, and they say first
     # what is missing or a plain file.

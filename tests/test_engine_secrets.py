@@ -872,13 +872,10 @@ def test_the_folders_above_the_directory_are_read_for_it_and_not_again_for_each_
     assert opened is not None
     assert opened.read("MEFOR_STORE_PASSWORD") == opened.read("MEFOR_AI_API_KEY") == _FROM_FILE
     assert walked == ["secrets"]  # the directory's folders are walked once, and no file's
-    # On Windows each file is checked again by name once it is open, when the name can no longer
-    # change, so the check judges the file that was opened (vault BACKLOG #4708).
-    again = 2 if sys.platform == "win32" else 1
     assert asked == [
         ("secrets", True, False),
-        *[("MEFOR_STORE_PASSWORD", False, True)] * again,
-        *[("MEFOR_AI_API_KEY", False, True)] * again,
+        ("MEFOR_STORE_PASSWORD", False, True),
+        ("MEFOR_AI_API_KEY", False, True),
     ]
 
 

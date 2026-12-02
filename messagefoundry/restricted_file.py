@@ -115,6 +115,7 @@ __all__ = [
     "custody_engine_problem",
     "custody_non_local_account_problem",
     "delete_through_handle",
+    "handle_access_problem",
     "handoff_grantee_problem",
     "key_directory_volume_problem",
     "key_file_handle_problem",
@@ -1640,12 +1641,34 @@ def windows_reparse_problem(status: os.stat_result | Any) -> str | None:
         return None
     if names_another_path(status):
         return "it is a link, so the access list of the file behind it was not read"
+    # Python's lstat follows a reparse point whose tag names no other path, and may then answer no
+    # tag at all, so a tag of 0 is not printed as though it were read.
     tag = getattr(status, "st_reparse_tag", 0)
+    shown = f" (tag {tag:#010x})" if tag else ""
     return (
-        f"it is a reparse point of a kind that names no other path (tag {tag:#010x}), such as a "
-        "deduplicated, cloud-backed or tiered file, which this check does not pass; keep it as a "
-        "plain file"
+        f"it is a reparse point that is not a link{shown}, such as a deduplicated, cloud-backed "
+        "or tiered file or folder, which this check does not pass; keep it as a plain file or "
+        "folder"
     )
+
+
+def handle_access_problem(handle: int) -> str | None:
+    """Windows: why a known broad group or an application package can read or change the file
+    open as ``handle``, or ``None`` (:func:`_windows_access_problem`, the rule
+    :func:`broad_access_problem` applies to a file). The owner and access list are read through
+    the handle (:func:`_read_handle_security`), so what is judged is the file that was opened,
+    whatever its name reaches now (vault BACKLOG #4708). Windows only."""
+    from messagefoundry.config.wiring import _WinPathSecurity
+
+    read = _read_handle_security(handle)
+    if read.error is not None:
+        return f"its owner and access list could not be read ({read.error})"
+    security = _WinPathSecurity(
+        dacl_present=read.dacl_present,
+        owner_sid=read.owner_sid,
+        aces=tuple((ace_type, mask, sid) for ace_type, _flags, mask, sid in read.aces),
+    )
+    return _windows_access_problem(security, _REACH_MASK)
 
 
 def open_unfollowed_for_read(path: Path) -> int:

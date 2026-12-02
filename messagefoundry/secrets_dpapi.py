@@ -150,15 +150,15 @@ def load_protected_key(path: str | Path) -> str:
     Every command that opens the store reads the key here, so this is where a key file a broad
     group can read or change is WARNED about, whatever the command (vault BACKLOG #2601). Each file
     is checked once in a process, before it is read, so the warning is given even when the read or
-    the unprotect then fails (vault BACKLOG #4708); a file that does not exist is not checked, and
-    the read says it is missing. ``serve`` and ``supervise`` know
-    ``[security].enforcement``, so under ``enforce`` they refuse such a file before they open the
-    store."""
+    the unprotect then fails (vault BACKLOG #4708). It runs on Windows only, where DPAPI is; a
+    file that does not exist is not checked, and the read says it is missing. ``serve`` and
+    ``supervise`` know ``[security].enforcement``, so under ``enforce`` they refuse such a file
+    before they open the store."""
     from messagefoundry.restricted_file import broad_access_problem
 
     p = Path(path)
     # The check before the read, which follows a link. It only warns, so the read still runs.
-    if str(p) not in _checked_key_files and os.path.lexists(p):
+    if sys.platform == "win32" and str(p) not in _checked_key_files and os.path.lexists(p):
         _checked_key_files.add(str(p))
         problem = broad_access_problem(p)
         if problem is not None:

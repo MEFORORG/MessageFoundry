@@ -53,6 +53,29 @@ def test_a_link_above_the_directory_is_refused_even_when_only_the_engine_can_cha
     assert _FROM_FILE not in str(refused.value)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="a subst drive is a Windows drive letter")
+def test_a_directory_on_a_subst_drive_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subst drive stands for another folder, whose own path, and any link on it, the walk of
+    the path as written never reads, so a directory on one is refused. The drive's answer is
+    faked; the directory is real, and opens when its drive is a real volume."""
+    from messagefoundry.auth import anchor_path
+
+    directory = _directory(tmp_path)
+    assert open_secrets_directory(_env(directory)) is not None  # the control: a real volume
+    asked: list[str] = []
+
+    def subst(drive: str) -> str | None:
+        asked.append(drive)
+        return "\\??\\C:\\Users\\All Users\\synthetic"
+
+    monkeypatch.setattr(anchor_path, "query_drive_target", subst)
+    with pytest.raises(SecretsDirectoryError, match="is on a subst drive"):
+        open_secrets_directory(_env(directory))
+    assert asked == [directory.drive]
+
+
 def test_a_missing_folder_above_the_directory_is_reported_as_a_missing_directory(
     tmp_path: Path,
 ) -> None:
@@ -156,8 +179,13 @@ def test_a_reparse_point_that_names_no_other_path_is_refused_by_its_tag_not_as_a
     status = _windows_status(_DEDUP)
     assert not restricted_file.names_another_path(status)
     problem = restricted_file.windows_reparse_problem(status)
-    assert problem is not None and "names no other path (tag 0x80000013)" in problem
-    assert "link" not in problem
+    assert (
+        problem is not None and "is a reparse point that is not a link (tag 0x80000013)" in problem
+    )
+    assert not problem.startswith("it is a link")
+    # A tag Python's lstat did not read (it follows such a reparse point) is not printed as 0.
+    unread = restricted_file.windows_reparse_problem(_windows_status(0))
+    assert unread is not None and "not a link, such as" in unread and "tag" not in unread
     # Controls: no reparse point is no problem, and a POSIX link is a link.
     assert (
         restricted_file.windows_reparse_problem(
@@ -192,7 +220,9 @@ def test_the_access_check_names_a_non_link_reparse_point_by_its_tag(
     tags["tag"] = _MOUNT_POINT
     as_link = restricted_file.broad_access_problem(target, holder_judged=True)
     monkeypatch.undo()
-    assert problem is not None and "names no other path (tag 0x80000013)" in problem
+    assert (
+        problem is not None and "is a reparse point that is not a link (tag 0x80000013)" in problem
+    )
     assert as_link == "it is a link, so the access list of the file behind it was not read"
 
 
@@ -217,6 +247,7 @@ def test_the_key_file_is_checked_before_it_is_read_and_warned_even_when_unprotec
     monkeypatch.setattr(restricted_file, "broad_access_problem", check)
     monkeypatch.setattr(secrets_dpapi, "dpapi_unprotect", unprotect)
     monkeypatch.setattr(secrets_dpapi, "_checked_key_files", set())
+    monkeypatch.setattr(sys, "platform", "win32")  # the check runs where DPAPI is
     with (
         caplog.at_level(logging.WARNING, logger=secrets_dpapi.__name__),
         pytest.raises(secrets_dpapi.DpapiError),
@@ -233,6 +264,30 @@ def test_a_missing_key_file_is_not_checked(tmp_path: Path, monkeypatch: pytest.M
         restricted_file, "broad_access_problem", lambda path, **_k: checked.append(path)
     )
     monkeypatch.setattr(secrets_dpapi, "_checked_key_files", set())
+    monkeypatch.setattr(sys, "platform", "win32")
     with pytest.raises(secrets_dpapi.DpapiError, match="cannot read encryption_key_file"):
         secrets_dpapi.load_protected_key(tmp_path / "absent.key")
+    assert checked == []
+
+
+def test_the_key_file_is_not_checked_off_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off Windows there is no DPAPI, so the check does not run and no warning with a Windows
+    remedy is given before the unprotect refuses."""
+    key_file = tmp_path / "store.key"
+    key_file.write_bytes(b"synthetic-blob")
+    checked: list[Path] = []
+    monkeypatch.setattr(
+        restricted_file, "broad_access_problem", lambda path, **_k: checked.append(path)
+    )
+    monkeypatch.setattr(secrets_dpapi, "_checked_key_files", set())
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def unavailable(blob: bytes) -> bytes:
+        raise secrets_dpapi.DpapiUnavailable("synthetic: no DPAPI here")
+
+    monkeypatch.setattr(secrets_dpapi, "dpapi_unprotect", unavailable)
+    with pytest.raises(secrets_dpapi.DpapiUnavailable):
+        secrets_dpapi.load_protected_key(key_file)
     assert checked == []
