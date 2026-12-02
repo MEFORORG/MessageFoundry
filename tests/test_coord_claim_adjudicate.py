@@ -22,13 +22,11 @@ no ``-Apply`` and the suite asserts that the registry is byte-identical afterwar
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -193,13 +191,15 @@ def test_a_closed_banner_supersedes_the_claim(
     assert r["banner"] == expected
 
 
-def test_a_do_not_rebuild_banner_supersedes_even_while_the_item_reads_open(
+def test_a_do_not_rebuild_banner_supersedes_an_item_with_no_status_line(
     repo: Path, tmp_path: Path
 ) -> None:
-    """#1010's exact shape, and the case the branch-level tool structurally cannot reach.
+    """#1010's shape as the script's .NOTES record it, and the case the branch-level tool
+    structurally cannot reach.
 
-    The item is LANDED, the banner says so in prose, and it carries NO status line at all, because
-    the flip was written on a branch that has not merged. reconcile sees 74 unmerged commits on the
+    The item is LANDED, the banner says so in prose ("STILL READS OPEN" means no flip has landed),
+    and it carries NO status line at all, because the flip was written on a branch that has not
+    merged. reconcile sees 74 unmerged commits on the
     seat branch and holds. What actually matters is on origin/main and says DO NOT REBUILD.
 
     An explicit OPEN status line is a different shape and holds the claim
@@ -1111,7 +1111,7 @@ def test_an_explicit_open_status_line_outranks_a_landing_phrase(repo: Path, tmp_
     """MUST TRIP on the unfixed script (item 1). An item whose status line reads OPEN and whose
     banner quotes a capitalised landing phrase -- vault #1393 once quoted "DO NOT REBUILD" while
     open -- is open by the vault's own verdict. The landing phrase stands in only where no status
-    line does (#1010's shape, test_a_do_not_rebuild_banner_supersedes_even_while_the_item_reads_open).
+    line does (#1010's shape, test_a_do_not_rebuild_banner_supersedes_an_item_with_no_status_line).
     """
     backlog(
         repo,
@@ -1205,32 +1205,32 @@ def test_json_reference_is_the_ledger_ref_the_verdicts_were_read_at(
     }, report["sources"]
 
 
-def test_the_glyph_vocabulary_is_owed_ledger_acts_own() -> None:
-    """Item 9: the banner grammar is restated here rather than shared, because sharing it would make
-    a PowerShell tool load a Python module. So the two copies' glyph sets are held equal instead."""
-    path = ROOT / "scripts" / "coord" / "owed_ledger_acts.py"
-    spec = importlib.util.spec_from_file_location("owed_ledger_acts_for_adjudicate", path)
-    assert spec is not None and spec.loader is not None
-    oa = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = oa
-    spec.loader.exec_module(oa)
+# Item 9's guard, that this script's glyph sets equal owed_ledger_acts.py's, lives in
+# tests/test_owed_ledger_acts.py: it needs neither pwsh nor Windows, which this module skips without.
 
-    text = ADJUDICATE.read_text(encoding="utf-8")
 
-    def points(pattern: str) -> set[str]:
-        return {chr(int(h, 16)) for h in re.findall(pattern, text)}
+def test_an_unknown_status_glyph_is_named_by_code_point(repo: Path, tmp_path: Path) -> None:
+    """The report says which symbol held the claim, without printing it."""
+    backlog(repo, f"## 76. A thing\n\n> {SHIPPED} shipped\n> \N{SQUARED NEW} reopened\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "76", tmp_path / "gone", "seat")
+    assert rows(repo)["76"]["banner"] == "UNKNOWN-STATUS/U+1F195"
 
-    assert points(r"\$CLOSED_GLYPH\[\[char\]::ConvertFromUtf32\((0x[0-9A-Fa-f]+)\)\]") == set(
-        oa._CLOSED_GLYPHS
+
+def test_a_heading_with_a_leading_zero_is_a_copy_of_the_same_row(
+    repo: Path, tmp_path: Path
+) -> None:
+    """owed_ledger_acts.py keys a row by int(), so `## 077.` is row 77, and an OPEN copy there holds a
+    claim on 77 whose other copy reads CLOSED."""
+    _publish(
+        repo,
+        "docs/archive/backlog/BACKLOG-CLOSED.md",
+        f"# Closed\n\n## 77. Moved thing\n\n> {SHIPPED} shipped\n\nbody\n",
     )
-    assert points(r"\$OPEN_GLYPH\[\[char\]::ConvertFromUtf32\((0x[0-9A-Fa-f]+)\)\]") == set(
-        oa._OPEN_GLYPHS
-    )
-    decoration = re.search(r"(?m)^\$DECORATION_CODEPOINTS = @\(([^)]*)\)", text)
-    assert decoration is not None, "claim-adjudicate.ps1 has no $DECORATION_CODEPOINTS list"
-    assert {chr(int(h, 16)) for h in re.findall(r"0x[0-9A-Fa-f]+", decoration.group(1))} == set(
-        oa._DECORATION
-    )
+    backlog(repo, f"## 077. Moved thing\n\n> {PRIORITIZED} open\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "77", tmp_path / "gone", "seat")
+    assert verdicts(repo)["77"] == "BLOCKING"
 
 
 def test_a_ledger_repo_that_is_this_repository_refuses(repo: Path, tmp_path: Path) -> None:
@@ -1251,6 +1251,85 @@ def test_a_ledger_repo_that_is_this_repository_refuses(repo: Path, tmp_path: Pat
     assert proc.returncode != 0, combined
     assert "same repository" in combined, combined
     assert '"claims"' not in proc.stdout, combined
+
+
+@pytest.mark.parametrize("spelling", ["file-url", "unrelated-url"])
+def test_a_clone_of_this_repository_spelled_another_way_still_refuses(
+    repo: Path, tmp_path: Path, spelling: str
+) -> None:
+    """A clone of this repository whose origin is spelled as a file URL keys equal to the plain path;
+    one whose origin names some other URL altogether is caught by this repository's own engine
+    package in the tree the ledger would be read from."""
+    _publish(repo, "messagefoundry/__main__.py", "# engine entry point\n")
+    backlog(repo, f"## 70. Shipped thing\n\n> {SHIPPED} SHIPPED\n\nbody\n")
+    write_claim(repo, "70", tmp_path / "gone", "seat")
+    origin = tmp_path / "origin.git"
+    source = origin.resolve().as_uri() if spelling == "file-url" else str(origin)
+    clone = tmp_path / "old-engine-clone"
+    subprocess.run(
+        ["git", "clone", "-q", source, str(clone)], check=True, capture_output=True, timeout=TIMEOUT
+    )
+    if spelling == "unrelated-url":
+        git(clone, "remote", "set-url", "origin", "https://example.invalid/some/other.git")
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(clone))
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "same repository" in combined, combined
+    sign = "has the same origin" if spelling == "file-url" else "messagefoundry/__main__.py"
+    assert sign in combined, combined
+    assert '"claims"' not in proc.stdout, combined
+
+
+def _write_fetch_head(vault: Path, url: str, age_hours: float = 0) -> None:
+    """A FETCH_HEAD as `git fetch` writes one for main, ``age_hours`` old."""
+    sha = git(vault, "rev-parse", "origin/main").strip()
+    fh = vault / ".git" / "FETCH_HEAD"
+    fh.write_text(f"{sha}\t\tbranch 'main' of {url}\n", encoding="utf-8")
+    stamp = fh.stat().st_mtime - age_hours * 3600
+    os.utime(fh, (stamp, stamp))
+
+
+@pytest.mark.parametrize(
+    "url_of,age_hours,fresh",
+    [
+        ("origin", 0, True),  # a fetch of origin's main: fresh, no warning
+        ("other", 0, False),  # main fetched from another remote says nothing about origin's
+        ("origin", 72, False),  # three days old: reported, with its time
+    ],
+)
+def test_fetch_head_counts_only_a_recent_fetch_of_origins_main(
+    repo: Path, vault: Path, tmp_path: Path, url_of: str, age_hours: float, fresh: bool
+) -> None:
+    """FETCH_HEAD is written by every fetch, even one that moved nothing, so it is the record of a
+    fetch the reflog misses; but only a line holding main from origin's own URL counts."""
+    backlog(repo, STUB)
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    git(vault, "reflog", "expire", "--expire=all", "--all")
+    url = str(tmp_path / "vault-origin.git") if url_of == "origin" else "https://example.invalid/x"
+    _write_fetch_head(vault, url, age_hours)
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    assert proc.returncode == 0, proc.stderr
+    fetched = json.loads(proc.stdout)["sources"]["ledger"]["fetched"]
+    warned = "Fetch the ledger checkout" in _flat(proc.stderr)
+    assert warned is not fresh, proc.stderr
+    if url_of == "other":
+        assert fetched is None, proc.stdout
+    else:
+        assert fetched, proc.stdout
+    if age_hours:
+        assert "last at" in _flat(proc.stderr), proc.stderr
+
+
+def test_the_text_report_prints_when_the_ledger_was_fetched(
+    repo: Path, vault: Path, tmp_path: Path
+) -> None:
+    """Not only -Json: the human report says how old the banners it read are."""
+    backlog(repo, STUB)
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    proc = adjudicate(repo, "-LedgerRepo", str(vault))
+    assert proc.returncode == 0, proc.stderr
+    line = next((ln for ln in proc.stdout.splitlines() if ln.strip().startswith("fetched :")), "")
+    assert "no record" not in line and "(UTC)" in line, proc.stdout
 
 
 def test_a_ledger_checkout_with_no_recorded_fetch_warns(

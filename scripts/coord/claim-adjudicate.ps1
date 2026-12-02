@@ -85,9 +85,12 @@
     item. -LedgerRepo names a vault checkout. The namespace is then read there, at that checkout's
     origin/main resolved once to a SHA, while the claims, the branch ahead counts and the delivery
     citations stay this repository's. Without -LedgerRepo the namespace is read here, which refuses
-    on the stub. A -LedgerRepo that is a checkout of THIS repository refuses too, and a ledger
-    checkout with no recorded fetch of its origin/main in the last day draws a warning: a stale one
-    can show a row reopened since as CLOSED (BACKLOG #5480 item 10).
+    on the stub. A -LedgerRepo that shows it is a checkout of THIS repository refuses too, on at
+    least these signs: the same origin URL however spelled, the same git directory, or this
+    repository's messagefoundry/__main__.py in its origin/main tree. One that shows none of them is
+    not thereby proven to be the vault. A ledger checkout with no recorded fetch of its origin/main
+    in the last day draws a warning, and the report prints when it last fetched: a stale one can
+    show a row reopened since as CLOSED (BACKLOG #5480 item 10).
 
 .EXAMPLE
     pwsh -NoProfile -File scripts\coord\claim-adjudicate.ps1 -LedgerRepo <vault checkout>
@@ -238,28 +241,39 @@ $mainRef = $pinned.Ref; $mainSha = $pinned.Sha; $mainIsRemote = $pinned.IsRemote
 # citations stay this repository's: the branches and the landed commits live here, not in the
 # ledger's history. Without -LedgerRepo the namespace is read here, which refuses below on the stub.
 # ---------------------------------------------------------------------------------------------
-# Which repository a checkout is a clone of, as a comparable key: its origin URL with the scheme,
-# the user and a trailing .git dropped, so https and scp spellings of one remote compare equal. ""
-# when it has no origin URL, which the caller reads as "cannot tell", never as "different".
-function Get-OriginKey([string]$In) {
-    $PSNativeCommandUseErrorActionPreference = $false
-    $u = "$(& git -C $In config --get remote.origin.url 2>$null)".Trim().ToLowerInvariant() -replace '\\', '/'
+# A remote URL as a comparable key: the scheme, the user and a trailing .git dropped, a file URL
+# read as its path, so https, scp and file spellings of one remote compare equal.
+function ConvertTo-UrlKey([string]$Url) {
+    $u = $Url.Trim().ToLowerInvariant() -replace '\\', '/'
     if (-not $u) { return "" }
-    $u = $u -replace '^[a-z][a-z0-9+.-]*://', '' -replace '^[^@/]+@', '' -replace '^([^/:]+):(?!/)', '$1/'
+    $u = $u -replace '^[a-z][a-z0-9+.-]*://', '' -replace '^/([a-z]:/)', '$1' -replace '^[^@/]+@', '' -replace '^([^/:]+):(?!/)', '$1/'
     ($u.TrimEnd('/') -replace '\.git$', '').TrimEnd('/')
 }
 
+# Which repository a checkout is a clone of, as that key, with insteadOf expanded (`git remote
+# get-url` does). "" when it has no origin, which the caller reads as "cannot tell", never as
+# "different".
+function Get-OriginKey([string]$In) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    ConvertTo-UrlKey "$(& git -C $In remote get-url origin 2>$null)"
+}
+
 # When the checkout last fetched its origin/main, or $null when nothing records it. Two records, the
-# newer taken: FETCH_HEAD, written by every fetch even when nothing changed, counted only where it
-# holds origin's main; and the remote-tracking ref's reflog, written when a fetch, a clone or a push
-# moved it. A display and a warning, so a git that fails here yields $null, never a throw.
+# newer taken: FETCH_HEAD, written by every fetch even when nothing changed, counted only where a
+# line holds `main` from origin's own URL (a fetch of main from another remote writes it too); and
+# the remote-tracking ref's reflog, written when a fetch, a clone or a push moved it. FETCH_HEAD is
+# the checkout's own, so a fetch run in a sibling worktree that moved nothing is not seen: that
+# reads older, the warning's safe direction. A display and a warning, so a git that fails here
+# yields $null, never a throw.
 function Get-LastFetch([string]$In) {
     $PSNativeCommandUseErrorActionPreference = $false
     $times = @()
+    $originKey = Get-OriginKey $In
     $fetchHead = "$(& git -C $In rev-parse --path-format=absolute --git-path FETCH_HEAD 2>$null)".Trim()
-    if ($fetchHead -and (Test-Path -LiteralPath $fetchHead -PathType Leaf)) {
-        $heldMain = @(Get-Content -LiteralPath $fetchHead -EA SilentlyContinue |
-                Where-Object { $_ -match "\tbranch 'main' of " }).Count
+    if ($originKey -and $fetchHead -and (Test-Path -LiteralPath $fetchHead -PathType Leaf)) {
+        $heldMain = @(Get-Content -LiteralPath $fetchHead -EA SilentlyContinue | Where-Object {
+                $_ -match "\tbranch 'main' of (?<url>.+)$" -and (ConvertTo-UrlKey $Matches['url']) -eq $originKey
+            }).Count
         if ($heldMain) { $times += (Get-Item -LiteralPath $fetchHead).LastWriteTimeUtc }
     }
     $sel = "$(& git -C $In reflog show -n 1 --date=unix --format=%gd refs/remotes/origin/main 2>$null)".Trim()
@@ -274,24 +288,32 @@ if ($LedgerRepo) {
     $ledgerRoot = (@(Invoke-NamespaceGit $ledgerPath @('rev-parse', '--path-format=absolute', '--show-toplevel') "-LedgerRepo $ledgerPath as a git repository" "not read") -join '').Trim()
     $remedy = " Check that -LedgerRepo names a checkout of the ledger repository (the vault)."
 
+    $ledgerPinned = Resolve-PinnedMain $ledgerRoot
+
     # A CHECKOUT OF THIS REPOSITORY IS NOT THE LEDGER (BACKLOG #5480 item 10). Its origin/main holds
     # the stub, which refuses below, but a clone not fetched since 2026-09-13 still holds the ledger
-    # as it stood then, and every banner read there would be that old. The same origin, or the same
-    # git directory (a worktree of this clone), refuses before any banner is read.
+    # as it stood then, and every banner read there would be that old. Three signs, any one refusing
+    # before a banner is read: the same origin, however spelled; the same git directory (a worktree
+    # of this clone); or this repository's own engine package in the tree the ledger would be read
+    # from, which catches a clone whose origin is spelled in a way no key here matches. A ledger
+    # checkout that shows none of them is still not proven to be the vault.
     $engineKey = Get-OriginKey $repo
     $sameOrigin = $engineKey -and ($engineKey -eq (Get-OriginKey $ledgerRoot))
     $commonOf = { param($p) ConvertTo-Norm "$(& git -C $p rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim() }
     $engineCommon = & $commonOf $repo
     $sameDir = $engineCommon -and ($engineCommon -eq (& $commonOf $ledgerRoot))
-    if ($sameOrigin -or $sameDir) {
-        $how = if ($sameDir) { "shares this checkout's git directory" } else { "has the same origin ($engineKey)" }
+    $engineMark = 'messagefoundry/__main__.py'
+    $sameTree = [bool]"$(& git -C $ledgerRoot ls-tree --name-only $ledgerPinned.Sha -- $engineMark 2>$null)".Trim()
+    if ($sameOrigin -or $sameDir -or $sameTree) {
+        $how = if ($sameDir) { "shares this checkout's git directory" }
+               elseif ($sameOrigin) { "has the same origin ($engineKey)" }
+               else { "carries this repository's $engineMark at origin/main" }
         throw ("-LedgerRepo $ledgerRoot $how, so it is a checkout of the same repository as this one, " +
             "not of the ledger's. The ledger left this repository on 2026-09-13: its origin/main holds a stub, " +
             "or on a clone not fetched since, the ledger as it stood then. Refusing rather than read those " +
             "banners as the ledger's.$remedy")
     }
 
-    $ledgerPinned = Resolve-PinnedMain $ledgerRoot
     # One token, so the BLOCKING roll-up's strip of the why-string's lead stays anchored.
     $ledgerAt = "ledger:$($ledgerPinned.Ref)@$($ledgerPinned.Sha.Substring(0, [Math]::Min(12, $ledgerPinned.Sha.Length)))"
 
@@ -408,32 +430,47 @@ $LANDED_BANNER = @(
 # cost about 1.5 s a key on the 35 MB vault ledger. One pass here records where each item's block
 # starts and ends: from its `## N. ` heading to the next `## ` heading, the bounds the per-key search
 # used. A number may stand more than once -- a row mid-move between the two files, or a duplicate in
-# one -- and every copy is kept, because the verdict must read all of them (item 2).
-$itemIndex = @{}
-$numberedHeading = [regex]'\G##\s+(?<n>\d+)\.\s'
-foreach ($f in $corpusFiles) {
-    $text = $corpus[$f]
-    $heads = [regex]::Matches($text, '(?m)^##\s')
-    for ($i = 0; $i -lt $heads.Count; $i++) {
-        $m = $numberedHeading.Match($text, $heads[$i].Index)
-        if (-not $m.Success) { continue }
-        # The next heading after this one's own `## N. `, as the per-key search measured it.
-        $j = $i + 1
-        while ($j -lt $heads.Count -and $heads[$j].Index -lt $m.Index + $m.Length) { $j++ }
-        $end = if ($j -lt $heads.Count) { $heads[$j].Index } else { $text.Length }
-        $n = $m.Groups['n'].Value
-        if (-not $itemIndex.ContainsKey($n)) { $itemIndex[$n] = New-Object System.Collections.Generic.List[object] }
-        $itemIndex[$n].Add([pscustomobject]@{ File = $f; Start = $m.Index; Length = $end - $m.Index })
+# one -- and every copy is kept, because the verdict must read all of them (item 2). A number is
+# keyed by its value, as owed_ledger_acts.py's int() keys it, so `## 072.` is a copy of row 72. Built
+# on the first lookup, so a run whose every claim is HELD or ELSEWHERE never pays for it.
+$itemIndex = $null
+function ConvertTo-ItemNumber([string]$Digits) {
+    $v = $Digits.TrimStart('0')
+    if ($v) { $v } else { '0' }
+}
+
+function Get-ItemIndex {
+    if ($null -ne $script:itemIndex) { return $script:itemIndex }
+    $index = @{}
+    $numberedHeading = [regex]'\G##\s+(?<n>\d+)\.\s'
+    foreach ($f in $corpusFiles) {
+        $text = $corpus[$f]
+        $heads = [regex]::Matches($text, '(?m)^##\s')
+        for ($i = 0; $i -lt $heads.Count; $i++) {
+            $m = $numberedHeading.Match($text, $heads[$i].Index)
+            if (-not $m.Success) { continue }
+            # The next heading after this one's own `## N. `, as the per-key search measured it.
+            $j = $i + 1
+            while ($j -lt $heads.Count -and $heads[$j].Index -lt $m.Index + $m.Length) { $j++ }
+            $end = if ($j -lt $heads.Count) { $heads[$j].Index } else { $text.Length }
+            $n = ConvertTo-ItemNumber $m.Groups['n'].Value
+            if (-not $index.ContainsKey($n)) { $index[$n] = New-Object System.Collections.Generic.List[object] }
+            $index[$n].Add([pscustomobject]@{ File = $f; Start = $m.Index; Length = $end - $m.Index })
+        }
     }
+    $script:itemIndex = $index
+    $index
 }
 
 function Get-ItemBlock([string]$ItemKey) {
     # Every copy of the item -- its text and the file it came from -- or $null. Only a whole-number
     # key can name a backlog item; anything else belongs to a different namespace and must not be
-    # pattern-matched into this one. The key is matched as written, as the per-key search matched it.
+    # pattern-matched into this one.
     if ($ItemKey -notmatch '^\d+$') { return $null }
-    if (-not $itemIndex.ContainsKey($ItemKey)) { return $null }
-    , @($itemIndex[$ItemKey] | ForEach-Object {
+    $index = Get-ItemIndex
+    $n = ConvertTo-ItemNumber $ItemKey
+    if (-not $index.ContainsKey($n)) { return $null }
+    , @($index[$n] | ForEach-Object {
             [pscustomobject]@{ File = $_.File; Text = $corpus[$_.File].Substring($_.Start, $_.Length) } })
 }
 
@@ -455,7 +492,9 @@ function Get-BannerState([string]$Lead) {
     $lines = @($Lead -split "`n")
     $unknown = @($lines | Where-Object { Test-UnknownGlyph $_ })
     if ($unknown.Count) {
-        return [pscustomobject]@{ State = "UNKNOWN-STATUS"; Why = "" }
+        # Named by code point, so the report says which symbol held the claim without printing it.
+        $rune = [Text.Rune]::GetRuneAt($BANNER_SHAPE.Match($unknown[0]).Groups['g'].Value, 0)
+        return [pscustomobject]@{ State = ("UNKNOWN-STATUS/U+{0:X4}" -f $rune.Value); Why = "" }
     }
     $status = @($lines | ForEach-Object { $s = $STATUS_LINE.Match($_); if ($s.Success) { $s.Groups['g'].Value } })
     $openAt = @($status | Where-Object { $OPEN_GLYPH.Contains($_) })
@@ -731,6 +770,10 @@ if (-not $mainIsRemote) {
 Write-Host "CLAIM ADJUDICATION -- per key, against the durable protection on $ledgerRef" -ForegroundColor Cyan
 Write-Host "  claims  : $claimsDir"
 Write-Host "  ledger  : $ledgerRoot at $ledgerRef $ledgerSha"
+if ($LedgerRepo) {
+    $fetchedTxt = if ($ledgerFetched) { "$($ledgerFetched.ToString('u')) (UTC)" } else { "no record of any fetch" }
+    Write-Host "  fetched : $fetchedTxt -- the banners below are as of then"
+}
 Write-Host "  backlog : $($corpusFiles -join ', ')"
 Write-Host "  writes  : NONE. This tool has no -Apply. The release lines below are for you to run."
 Write-Host ""
