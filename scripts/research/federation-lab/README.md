@@ -51,12 +51,15 @@ deleted.
 The engine VM installs offline, from this folder only, with the lock's hashes.
 
 ```powershell
-if ([Environment]::MachineName -ne 'MEFORDEV01') { Write-Host "STOP     this must run on MEFORDEV01, but this is $([Environment]::MachineName); nothing ran" } else { $sha = 'eab6fe564afee19819403351247f55c63cfd15a9'; $repo = 'D:\Code\MessageFoundry'; git -C $repo fetch origin $sha; $w = Join-Path $env:TEMP ('mefor-274-' + [guid]::NewGuid().ToString('N')); $src = Join-Path $w 'src'; $wh = Join-Path $w 'wheelhouse'; $null = New-Item -ItemType Directory -Path $src, $wh; git -C $repo archive --format=zip -o (Join-Path $w 'src.zip') $sha; Expand-Archive -LiteralPath (Join-Path $w 'src.zip') -DestinationPath $src; py -3.14 -m pip download --require-hashes -r (Join-Path $src 'requirements.lock') -d $wh; py -3.14 -m pip wheel --no-deps $src -w $wh; py -3.14 -m pip wheel --no-deps (Join-Path $src 'packaging\messagefoundry-webconsole') -w $wh; Copy-Item -LiteralPath (Join-Path $src 'requirements.lock') -Destination $wh; if ((Test-Path -LiteralPath (Join-Path $wh 'requirements.lock')) -and @(Get-ChildItem -LiteralPath $wh -Filter 'messagefoundry*.whl').Count -ge 2) { Write-Host "wheelhouse: $wh" } else { Write-Host "STOP     the wheelhouse is incomplete; read the errors above: $wh" } }
+if ([Environment]::MachineName -ne 'MEFORDEV01') { Write-Host "STOP     this must run on MEFORDEV01, but this is $([Environment]::MachineName); nothing ran" } else { $sha = 'eab6fe564afee19819403351247f55c63cfd15a9'; $repo = 'D:\Code\MessageFoundry'; git -C $repo fetch origin $sha; $w = Join-Path $env:TEMP ('mefor-274-' + [guid]::NewGuid().ToString('N')); $src = Join-Path $w 'src'; $wh = Join-Path $w 'wheelhouse'; $null = New-Item -ItemType Directory -Path $src, $wh; git -C $repo archive --format=zip -o (Join-Path $w 'src.zip') $sha; Expand-Archive -LiteralPath (Join-Path $w 'src.zip') -DestinationPath $src; py -3.14 -m pip download --require-hashes -r (Join-Path $src 'requirements.lock') -d $wh; $dl = $LASTEXITCODE; py -3.14 -m pip wheel --no-deps $src -w $wh; $w1 = $LASTEXITCODE; py -3.14 -m pip wheel --no-deps (Join-Path $src 'packaging\messagefoundry-webconsole') -w $wh; $w2 = $LASTEXITCODE; Copy-Item -LiteralPath (Join-Path $src 'requirements.lock') -Destination $wh; if ($dl -ne 0 -or $w1 -ne 0 -or $w2 -ne 0) { Write-Host "STOP     pip failed (download exit $dl, engine wheel exit $w1, web console wheel exit $w2); this wheelhouse is NOT usable, read the errors above: $wh" } elseif ((Test-Path -LiteralPath (Join-Path $wh 'requirements.lock')) -and @(Get-ChildItem -LiteralPath $wh -Filter 'messagefoundry*.whl').Count -ge 2) { Write-Host "wheelhouse: $wh" } else { Write-Host "STOP     the wheelhouse is incomplete; read the errors above: $wh" } }
 ```
 
 Success: it prints `wheelhouse: <folder>`, and that folder holds `requirements.lock`, a
-`messagefoundry-*.whl` and a `messagefoundry_webconsole-*.whl` beside the dependency files. Copy the
-folder to MEFORHV01, for example to `D:\stage\mefor-274-wheelhouse`.
+`messagefoundry-*.whl` and a `messagefoundry_webconsole-*.whl` beside the dependency files. A
+`STOP` line means a pip step failed, so do not copy that folder. Copy the folder to MEFORHV01, for
+example to `D:\stage\mefor-274-wheelhouse`. Step 3 also checks it: Apply runs a pip dry run of the
+offline install on the engine VM, with `-GuestPython`, and refuses before it changes anything if
+the wheelhouse cannot satisfy it.
 
 ### 2. Fetch the scripts and run the plan (MEFORHV01, PowerShell 7 started with Run as administrator)
 

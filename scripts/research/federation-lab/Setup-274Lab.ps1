@@ -58,6 +58,11 @@
   PhysicalHostName under HKLM\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters), so a guest step
   can only run inside the VM the host aimed it at.
 
+  WHEELHOUSE CHECK. With -Wheelhouse and a Python 3.14 -GuestPython, Plan and Apply copy the
+  wheelhouse to a fresh folder in the engine VM's TEMP, run `pip install --dry-run --no-index
+  --find-links` there with -GuestPython (the lock with --require-hashes, then the two project wheels),
+  and remove the folder. A failed dry run refuses Apply before it changes anything.
+
   THE README beside this file gives the owner's commands in order.
 
 .EXAMPLE
@@ -204,6 +209,20 @@ function Get-UndoPortRefusal([int]$Typed, [int]$Recorded, [bool]$Answered, [obje
     if ($Answered) { return "the lab engine answers on port $port; stop it with Ctrl+C in its window, then run Undo again" }
     if (@($Listeners).Count) { return "something listens on port $port ($(@($Listeners)[0])), most likely the lab engine; stop it with Ctrl+C in its window, then run Undo again" }
     ''
+}
+
+function Get-WheelhouseRefusals($Check, [string]$Vm) {
+    # Turns the engine VM's pip dry runs into refusals; a missing or failed check refuses too.
+    if (-not $Check) { return @("the offline install check of the wheelhouse did not run on $Vm") }
+    $r = @()
+    foreach ($leg in @(@('Deps', 'requirements.lock'), @('Own', 'the messagefoundry and messagefoundry-webconsole wheels'))) {
+        $exit = $Check."$($leg[0])Exit"
+        if ($null -eq $exit -or [int]$exit -ne 0) {
+            $tail = (@(([string]$Check."$($leg[0])Text") -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 3) -join ' | '
+            $r += "the wheelhouse cannot install $($leg[1]) offline on $Vm (pip dry run exit '$exit'): $tail"
+        }
+    }
+    $r
 }
 
 function Get-LabPlan($Dc, $Adfs, $Engine, [hashtable]$Want) {
@@ -664,6 +683,32 @@ function Step-InstallEngine {
     "engine installed in $venv (messagefoundry, messagefoundry-webconsole: $version)"
 }
 
+function Invoke-NativeResult([string]$File, [string[]]$Arguments) {
+    # A step whose failure is a finding to report, not a throw: the exit code and the output. Cleared
+    # first, as Invoke-Native does, so a command that never ran cannot pass on an earlier 0.
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = $null
+    $text = ((& $File @Arguments 2>&1) | Out-String).Trim()
+    $exit = $LASTEXITCODE
+    if ($null -eq $exit) { $exit = -1 }
+    [pscustomobject]@{ Exit = [int]$exit; Text = $text }
+}
+
+function Step-CheckWheelhouse {
+    # Plan's offline install check: a pip dry run with the engine VM's own -GuestPython against the
+    # copy the host just put in this user's TEMP, the way InstallEngine installs. Installs nothing,
+    # and removes the copy.
+    $dir = [string]$Data.Dir
+    if (-not $dir.StartsWith((Join-Path $env:TEMP 'mefor-274lab-wheelcheck-'), [StringComparison]::OrdinalIgnoreCase)) { throw "the wheelhouse check folder is not this script's: $dir" }
+    try {
+        $common = @('-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--no-index', '--no-cache-dir', '--disable-pip-version-check', '--find-links', $dir)
+        $deps = Invoke-NativeResult $Data.Python ($common + @('--require-hashes', '-r', (Join-Path $dir 'requirements.lock')))
+        $wheels = @(Get-ChildItem -LiteralPath $dir -Filter 'messagefoundry*.whl' | ForEach-Object { $_.FullName })
+        $own = Invoke-NativeResult $Data.Python ($common + @('--no-deps') + $wheels)
+        [pscustomobject]@{ DepsExit = $deps.Exit; DepsText = $deps.Text; OwnExit = $own.Exit; OwnText = $own.Text }
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 function Step-UndoEngine {
     $root = $Data.Root
     $marker = Get-EngineMarkerPath
@@ -716,6 +761,7 @@ function Invoke-GuestStep([string]$Name) {
         'ReadDiscovery' { Step-ReadDiscovery }
         'PrepareEngine' { Step-PrepareEngine }
         'InstallEngine' { Step-InstallEngine }
+        'CheckWheelhouse' { Step-CheckWheelhouse }
         'UndoEngine' { Step-UndoEngine }
         default { throw "unknown guest step '$Name'" }
     }
@@ -767,6 +813,28 @@ function Write-Facts($Dc, $Adfs, $Engine) {
     Write-Host "  $($FederationHost):443 answers=$($Engine.FederationAnswers); openid-configuration read=$([bool]$Engine.Discovery) $($Engine.DiscoveryError)"
     Write-Host "  $($Dc.Fqdn):636 answers=$($Engine.LdapsAnswers)"
     Write-Host "  $($EngineRoot): exists=$($Engine.RootExists) marked=$($Engine.RootMarked)"
+}
+
+function Test-WheelhouseOffline($Credential) {
+    # Copies -Wheelhouse to a fresh folder in the engine VM's TEMP, runs the CheckWheelhouse dry run
+    # there, and removes the folder whatever happens. Nothing else on the VM changes.
+    $session = New-PSSession -VMName $EngineVM -Credential $Credential
+    try {
+        $dir = Invoke-Command -Session $session -ScriptBlock {
+            $d = Join-Path $env:TEMP ('mefor-274lab-wheelcheck-' + [guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $d
+            $d
+        }
+        try {
+            Copy-Item -ToSession $session -Path (Join-Path $Wheelhouse '*') -Destination $dir -Recurse
+            Invoke-Guest $Credential $EngineVM 'CheckWheelhouse' @{ Dir = $dir; Python = $GuestPython }
+        } finally {
+            Invoke-Command -Session $session -ArgumentList $dir -ScriptBlock {
+                param($d)
+                if ($d -like '*\mefor-274lab-wheelcheck-*' -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Recurse -Force }
+            }
+        }
+    } finally { Remove-PSSession -Session $session }
 }
 
 function Test-SuffixAddedHere {
@@ -824,6 +892,12 @@ function Invoke-HostAction {
         FederationAddress = $FederationAddress; GuestPython = $GuestPython; WheelhouseOk = $wheelOk
     }
     $plan = Get-LabPlan $dc $adfs $engine $want
+    # A wheelhouse that only looks complete is not enough: pip on the engine VM must install it
+    # offline, before Apply changes anything.
+    if ($wheelOk -and $GuestPython -and $engine.PythonOk) {
+        Write-Host "checking the wheelhouse with a pip dry run on $EngineVM (a TEMP copy, removed after)..."
+        foreach ($r in @(Get-WheelhouseRefusals (Test-WheelhouseOffline $cred) $EngineVM)) { $plan.Refusals += $r }
+    } elseif ($Wheelhouse) { $plan.Notes += 'the wheelhouse was not checked with a pip dry run: that needs a complete -Wheelhouse and a Python 3.14 -GuestPython' }
     $endpoints = $null
     if ($engine.Discovery) {
         try { $endpoints = Get-LabEndpoints $engine.Discovery $FederationHost }

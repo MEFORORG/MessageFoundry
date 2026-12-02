@@ -338,6 +338,52 @@ def test_undo_engine_checks_the_recorded_port_and_prepare_records_it() -> None:
     assert "'PrepareEngine' @{ Root = $EngineRoot; Port = $EnginePort;" in text
 
 
+def test_wheelhouse_refusals(tmp_path: Path) -> None:
+    body = r"""
+$ok = [pscustomobject]@{ DepsExit = 0; DepsText = 'Would install a'; OwnExit = 0; OwnText = 'Would install b' }
+$bad = [pscustomobject]@{ DepsExit = 1; DepsText = "x`nERROR: No matching distribution found for cffi==2.1.1"; OwnExit = 0; OwnText = '' }
+$own = [pscustomobject]@{ DepsExit = 0; DepsText = ''; OwnExit = 1; OwnText = 'ERROR: wheel is not supported' }
+ConvertTo-Json -Compress -InputObject @(Get-WheelhouseRefusals $ok 'APP01')
+ConvertTo-Json -Compress -InputObject @(Get-WheelhouseRefusals $bad 'APP01')
+ConvertTo-Json -Compress -InputObject @(Get-WheelhouseRefusals $own 'APP01')
+ConvertTo-Json -Compress -InputObject @(Get-WheelhouseRefusals $null 'APP01')
+"""
+    out = _ps(_SETUP, body, tmp_path, functions=("Get-WheelhouseRefusals",)).splitlines()
+    got = [json.loads(line) for line in out]
+    assert got[0] == []
+    assert len(got[1]) == 1 and "cannot install requirements.lock offline on APP01" in got[1][0]
+    assert "No matching distribution found for cffi" in got[1][0]
+    assert len(got[2]) == 1 and "messagefoundry-webconsole wheels" in got[2][0]
+    assert got[3] == ["the offline install check of the wheelhouse did not run on APP01"]
+
+
+def test_the_wheelhouse_dry_run_runs_before_the_apply_prompt() -> None:
+    text = _SETUP.read_text(encoding="utf-8")
+    host = text[text.index("function Invoke-HostAction") :]
+    assert host.index("Test-WheelhouseOffline $cred") < host.index("Type APPLY")
+    check = text[
+        text.index("function Step-CheckWheelhouse") : text.index("function Step-UndoEngine")
+    ]
+    for flag in ("'--dry-run'", "'--no-index'", "'--find-links'", "'--require-hashes'"):
+        assert flag in check, flag
+
+
+def test_the_wheelhouse_readme_command_parses_and_stops_on_a_pip_failure(tmp_path: Path) -> None:
+    readme = (_LAB / "README.md").read_text(encoding="utf-8")
+    section = readme[readme.index("### 1. Build the wheelhouse") : readme.index("### 2.")]
+    command = section.split("```powershell\n", 1)[1].split("```", 1)[0]
+    assert "$dl = $LASTEXITCODE" in command and "pip failed" in command
+    arg = tmp_path / "cmd.ps1"
+    arg.write_text(command, encoding="utf-8")
+    body = r"""
+$errors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile($Arg, [ref]$null, [ref]$errors)
+"errors=$($errors.Count)"
+"""
+    out = _ps(_SETUP, body, tmp_path, arg=str(arg))
+    assert out.strip() == "errors=0", out
+
+
 _FACTS = r"""
 function New-Facts([scriptblock]$Override) {
     $users = @{}; foreach ($u in $LabUsers) { $users[$u.Sam] = [pscustomobject]@{ Exists = $false; Marked = $false; Upn = '' } }
