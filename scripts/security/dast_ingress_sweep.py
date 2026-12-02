@@ -1307,6 +1307,15 @@ def main(argv: list[str] | None = None) -> int:
             f"::error::{_PREFIX}: cannot evaluate the run: {exc!r} (fail closed)", file=sys.stderr
         )
         return 2
+    # The receipt is on disk BEFORE any verdict is printed or summarised, so the job page can never
+    # show a PASS that a missing receipt and exit 2 contradict (BACKLOG #8278).
+    if args.receipt is not None:
+        try:
+            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
+            return 2
     print("\n".join(lines))
     if args.summary is not None:
         try:
@@ -1317,12 +1326,6 @@ def main(argv: list[str] | None = None) -> int:
     level = annotation_level(canary=args.canary, code=code)
     for message in messages:
         print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
-    if args.receipt is not None:
-        try:
-            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        except OSError as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            return 2
     return code
 
 

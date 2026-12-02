@@ -1610,12 +1610,22 @@ def test_the_canary_step_demands_exit_code_1_specifically() -> None:
         "the canary step must CAPTURE the exit code to compare it; an `if <command>` condition can "
         "only distinguish zero from non-zero"
     )
-    # The receipt is the canary's other half of the evidence. On the fail-closed paths main() returns
-    # before writing one, and `if-no-files-found: error` on the upload fires only when EVERY glob is
-    # empty — so a missing canary receipt would otherwise ride along invisibly beside the real one.
+    # The receipt is the canary's other half of the evidence. main() returns before writing one when
+    # the sweep stopped early, and `if-no-files-found: error` on the upload fires only when EVERY glob
+    # is empty — so a missing canary receipt would otherwise ride along invisibly beside the real one.
+    # A receipt alone proves nothing: a finished run that could not measure writes one and exits 2.
     assert 'canary-$c.json" ]' in canary_run or 'canary-$c.json" ];' in canary_run, (
         "the canary step does not verify that the canary wrote its receipt"
     )
+
+
+def test_the_canary_comment_does_not_say_every_fail_closed_path_writes_no_receipt() -> None:
+    """BACKLOG #8278: the canary comment said the runner returns before writing a receipt on the
+    fail-closed paths, but a finished run that cannot measure writes one and exits 2. Only the
+    withdrawn claim is pinned, not new wording."""
+    text = (_REPO / ".github" / "workflows" / "dast.yml").read_text(encoding="utf-8")
+    flat = " ".join(line.strip().lstrip("#").strip() for line in text.splitlines())
+    assert "on the fail-closed paths the runner returns before writing one" not in flat
 
 
 async def _unparseable_request_head(port: int) -> str:

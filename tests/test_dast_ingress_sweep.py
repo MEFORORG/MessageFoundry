@@ -29,6 +29,7 @@ from messagefoundry.mllpcodec import frame
 from messagefoundry.pipeline import Engine
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT, MLLPSource
+from scripts.security import dast_ingress_sweep as ingress_sweep
 from scripts.security.dast_ingress_sweep import (
     _ISA_LEN,
     HEADER_ONLY_CASES,
@@ -271,6 +272,49 @@ def test_a_blind_log_watch_exits_2(clean_run: tuple[int, dict[str, Any]]) -> Non
 
 def test_a_missing_policy_fails_closed(tmp_path: Path) -> None:
     assert main(["--policy", str(tmp_path / "absent.json")]) == 2
+
+
+def _stub_clean_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No live engine: the sweep hands back a receipt that judges clean, so only the reporting
+    order under test can change what is printed."""
+
+    def run(coro: Any) -> dict[str, Any]:
+        coro.close()  # never started: nothing is measured
+        return {"findings": [], "canary": None}
+
+    monkeypatch.setattr(ingress_sweep, "_run", run)
+    monkeypatch.setattr(ingress_sweep, "evaluate", lambda receipt, policy: (0, []))
+    monkeypatch.setattr(
+        ingress_sweep, "receipt_lines", lambda receipt, verdict: [f"## DAST ingress: {verdict}"]
+    )
+
+
+def test_no_verdict_is_reported_before_the_receipt_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BACKLOG #8278: a clean run whose receipt cannot be written printed and summarised PASS,
+    then exited 2. The receipt is written first now, so a failed write reports no verdict."""
+    _stub_clean_sweep(monkeypatch)
+    summary = tmp_path / "summary.md"
+    unwritable = tmp_path / "a-directory"
+    unwritable.mkdir()
+    argv = ["--policy", str(_POLICY_PATH), "--receipt", str(unwritable), "--summary", str(summary)]
+    assert main(argv) == 2
+    captured = capsys.readouterr()
+    assert "could not write" in captured.err
+    assert "PASS" not in captured.out
+    assert not summary.exists()
+
+
+def test_control_a_written_ingress_receipt_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Control: with the receipt written, the same stubbed run reports PASS and exits 0."""
+    _stub_clean_sweep(monkeypatch)
+    out = tmp_path / "receipt.json"
+    assert main(["--policy", str(_POLICY_PATH), "--receipt", str(out)]) == 0
+    assert "PASS" in capsys.readouterr().out
+    assert json.loads(out.read_text(encoding="utf-8"))["verdict"] == "PASS"
 
 
 @_LIVE

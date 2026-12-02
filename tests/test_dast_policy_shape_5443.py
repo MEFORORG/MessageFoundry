@@ -230,6 +230,56 @@ def test_a_reporting_crash_still_writes_the_receipt(
     assert written["gated_http_rows"] == 99
 
 
+def test_no_verdict_is_reported_before_the_receipt_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BACKLOG #8278: a clean sweep whose receipt cannot be written printed and summarised PASS,
+    then exited 2. The receipt is written first now, so a failed write reports no verdict."""
+    policy = _policy()
+    _stub_sweep(monkeypatch, _receipt(policy))
+    summary = tmp_path / "summary.md"
+    unwritable = tmp_path / "a-directory"
+    unwritable.mkdir()
+    assert _main(tmp_path, policy, "--receipt", str(unwritable), "--summary", str(summary)) == 2
+    captured = capsys.readouterr()
+    assert "could not write" in captured.err
+    assert "PASS" not in captured.out
+    assert not summary.exists() or "PASS" not in summary.read_text(encoding="utf-8")
+
+
+def test_control_a_written_receipt_is_reported_and_says_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Control: with the receipt written, the same run reports PASS, and the receipt agrees."""
+    policy = _policy()
+    _stub_sweep(monkeypatch, _receipt(policy))
+    summary = tmp_path / "summary.md"
+    out = tmp_path / "receipt.json"
+    assert _main(tmp_path, policy, "--receipt", str(out), "--summary", str(summary)) == 0
+    assert "PASS" in capsys.readouterr().out
+    assert "PASS" in summary.read_text(encoding="utf-8")
+    assert json.loads(out.read_text(encoding="utf-8"))["verdict"] == "PASS"
+
+
+def test_a_reporting_crash_after_the_receipt_marks_it_could_not_measure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A raise while reporting, after the receipt is on disk, exits 2, and the receipt on disk is
+    rewritten to agree rather than left saying PASS."""
+    policy = _policy()
+    _stub_sweep(monkeypatch, _receipt(policy))
+
+    def broken(*_: object) -> None:
+        raise OSError("synthetic stdout failure")
+
+    monkeypatch.setattr(sweep, "_emit", broken)
+    out = tmp_path / "receipt.json"
+    assert _main(tmp_path, policy, "--receipt", str(out)) == 2
+    assert "fail closed" in capsys.readouterr().err
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["verdict"] == "COULD NOT MEASURE (fail closed)"
+
+
 def test_a_policy_that_is_not_utf8_cannot_measure(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
