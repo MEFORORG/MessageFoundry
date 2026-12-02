@@ -744,8 +744,8 @@ _USERINFO_SPAN = len(_USERINFO_OPENER) + _USERINFO_TAIL_MAX + 1
 #: file pins a linear-growth ratio, and a bound per window counted in walks of a test-owned
 #: yardstick, and beside it an absolute thread-CPU ceiling (``_WINDOW_CPU_CEILING_SECONDS``);
 #: ``_WINDOW_BUDGET`` there says what the walk bound comes to in seconds. The walk bound moves with
-#: the runner; the ceiling does not. A
-#: line carrying no structured shape pays a few microseconds for their prefilters and nothing more.
+#: the runner, for a slowdown that hits both of its arms; the ceiling does not. A line carrying no
+#: structured shape pays a few microseconds for their prefilters and nothing more.
 #:
 #: **BACKLOG #2079 added a second stage (:func:`redact`), which roughly doubles these on text that
 #: carries one of its triggers** (:func:`_needs_widened_stage`: an ``mrn``, a ``0010``, a ``name`` or

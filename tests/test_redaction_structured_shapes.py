@@ -415,8 +415,8 @@ _MAX_GROWTH = 24
 
 #: How many :func:`_yardstick` walks one window of any hostile shape must cost less than (BACKLOG
 #: #4899). It stands beside the absolute 0.5 s ceiling, :data:`_WINDOW_CPU_CEILING_SECONDS`, and
-#: does not replace it. On the one box it was set on, a 32-CPU Windows
-#: workstation, it is about that: a walk read 11 to 14 ms of CPU in most readings there, so 40 walks
+#: does not replace it. On the one box it was set on, a 32-CPU Windows workstation, it is about
+#: 0.5 s: a walk read 11 to 14 ms of CPU in most readings there, so 40 walks
 #: are about 0.5 s. Some processes there read walks of 7.4 to 8.5 ms, where 40 walks are about
 #: 0.3 s. No hosted runner had been read in walks when it was set; the tests below record their
 #: readings in the junit file on every run so one can be.
@@ -506,8 +506,9 @@ class _Reading:
 
 #: The least time one arm's run in a pass is sized to take: about six ticks of the Windows thread
 #: clock, which moves in 15.625 ms ticks. A run is timed whole, so its charge is off by about a
-#: tick, or by several where the thread is preempted; a run of one call much shorter than a tick is charged a whole tick or none, and over a
-#: window of such runs that read cheap shapes off by up to about 2x (BACKLOG #4899).
+#: tick, or by several where the thread is preempted; a run of one call much shorter than a tick
+#: is charged a whole tick or none, and over a window of such runs that read cheap shapes off by up
+#: to about 2x (BACKLOG #4899).
 _RUN_SECONDS = 0.1
 
 
@@ -804,8 +805,10 @@ def _spin(seconds: float) -> None:
 def test_a_reading_keeps_its_least_pass_and_its_mean() -> None:
     """:func:`_cpu_ratio`'s ``top_least`` is the top arm's least pass, and ``top``, ``bottom`` and
     ``ratio`` stay on the mean. The top arm's first call spends 0.5 s and the others 0.05 s, so over
-    three passes the mean is about 0.2 s and the least about 0.05 s; every bottom call spends at
-    least 0.1 s, so its mean is at least that and under the top arm's."""
+    three passes the mean is about 0.2 s and the least about 0.05 s. Every bottom call spends at
+    least 0.1 s, so its mean is at least 0.1 s, and at about 0.1 s it sits under the top arm's mean
+    of about 0.2 s. That bounds ``bottom``; with a bottom arm of one cost a pass, it cannot tell the
+    mean from the least."""
     costs = iter([0.5])
     reading = _cpu_ratio(
         lambda: _spin(next(costs, 0.05)),
