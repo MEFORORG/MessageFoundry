@@ -656,6 +656,38 @@ def _shrink_accepted_send_buffers(scp: Any, monkeypatch: pytest.MonkeyPatch) -> 
     return shrunk
 
 
+#: The idle timer :func:`_idle_timer_out_of_the_way` gives an association: the shipped default
+#: ``timeout_seconds``, past every wait in the tests that use it. Not longer: ``stop()`` leaves an
+#: association a peer still holds to this timer, so it bounds what a test that fails mid-way leaks.
+_IDLE_TIMER_OUT_OF_THE_WAY = 30.0
+
+
+def _idle_timer_out_of_the_way(scp: Any) -> list[float]:
+    """Give each connection that reaches ``scp``'s request handler from now on a pynetdicom idle
+    timer of :data:`_IDLE_TIMER_OUT_OF_THE_WAY`, and return the list the timer each one's DUL then
+    holds is appended to. A connection refused before the handler, by the allowlist, the pending
+    cap or a TLS handshake, appends nothing; one the handler itself refuses appends an entry.
+
+    pynetdicom's idle timer is ``network_timeout`` counted from the last PDU the SCP received, so
+    the SCP's own work, the sender's, and the runner's scheduling all count against it. At a
+    ``timeout_seconds`` of one or two seconds a stall on a loaded runner can run it out in the
+    middle of an exchange: two reds on Windows runners on 2026-12-02 were that timer. A test that
+    uses this is about another control, which the timer could otherwise end the association
+    before. Only the association's copy changes: the SCP's read and send deadlines and its
+    :class:`_ReceiptTally` read the AE's ``network_timeout``, which stays ``timeout_seconds``."""
+    from pynetdicom import evt
+
+    raised: list[float] = []
+
+    def raise_the_idle_timer(event: Any) -> None:
+        event.assoc.network_timeout = _IDLE_TIMER_OUT_OF_THE_WAY
+        # The DUL's own timer, which is what runs out, not the attribute just set.
+        raised.append(event.assoc.dul._idle_timer.timeout)
+
+    scp._server.bind(evt.EVT_CONN_OPEN, raise_the_idle_timer)
+    return raised
+
+
 def _c_echo_rq(message_id: int) -> bytes:
     """A P-DATA-TF PDU carrying a whole C-ECHO-RQ command, implicit VR little endian, on context 1."""
 
@@ -685,6 +717,11 @@ async def test_a_peer_that_never_reads_cannot_block_the_association_for_good(
         # A red on ubuntu-latest, where the association outlived the 15 s wait below: see
         # _shrink_accepted_send_buffers.
         shrunk = _shrink_accepted_send_buffers(scp, monkeypatch)
+        # The control here is the send deadline. With the idle timer at 1 s too, a stall once let
+        # it end the association before any send had blocked (windows-2025). Out of the way, the
+        # send deadline is the only thing that can end it, so a build without that deadline holds
+        # the association for good and this test goes red.
+        idle_raised = _idle_timer_out_of_the_way(scp)
         baseline = await _thread_baseline()
         sock = socket.socket()
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
@@ -694,6 +731,7 @@ async def test_a_peer_that_never_reads_cannot_block_the_association_for_good(
             sock.sendall(request)
             assert await asyncio.to_thread(sock.recv, 1) == _ASSOCIATE_AC
             assert len(shrunk) == 1 and shrunk[0] <= _SMALL_SEND_BUFFER_CEILING, shrunk
+            assert idle_raised == [_IDLE_TIMER_OUT_OF_THE_WAY], idle_raised
 
             def flood() -> None:
                 # Far more responses than the two socket buffers hold, and none of them read.
