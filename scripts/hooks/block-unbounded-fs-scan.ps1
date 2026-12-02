@@ -89,7 +89,10 @@ $KEYWORD_GLUED_ARITHMETIC = [regex]::new(
 # between runs; the header's list of misses names the walk that costs.
 $KEYWORD_BUDGET_MS = 2000
 $KeywordClock = [System.Diagnostics.Stopwatch]::new()
-function Test-KeywordBudgetSpent { return $KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS }
+# A clock no keyword pass started is never spent, whatever the budget. Every caller today reads it
+# after a pass has started the clock, so the IsRunning test changes none of them; it keeps this in
+# step with the judging loop's inlined copy, which is the one that guards main's judging.
+function Test-KeywordBudgetSpent { return $KeywordClock.IsRunning -and $KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS }
 
 function Deny {
     param([string]$Reason)
@@ -1697,9 +1700,11 @@ try {
     $checked = [System.Collections.Generic.HashSet[string]]::new()
     for ($bi = 0; $bi -lt $bounds.Count -or (Add-PowerShellBounds) -or (Add-RefinedBounds) -or (Add-SiteBounds) -or (Add-HeredocBounds) -or (Add-BashHeredocBounds) -or
         (Add-KeywordRefinedBounds) -or (Add-KeywordSiteBounds); $bi++) {
-        # Inline rather than Test-KeywordBudgetSpent, since it runs for main's bounds too. The clock
-        # reads 0 until a keyword pass starts it.
-        if ($KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS) { break }
+        # Test-KeywordBudgetSpent inlined, since this runs for every bound. The clock is read only
+        # once running: a budget of 0 or below would otherwise break on main's first bound and allow
+        # every command. Once running, every bound left is a keyword pass's, so the break returns
+        # main's verdict.
+        if ($KeywordClock.IsRunning -and $KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS) { break }
         $b = $bounds[$bi]
         if ($b[2] -le 0) { continue }
         $seg = $b[0].Substring($b[1], $b[2])

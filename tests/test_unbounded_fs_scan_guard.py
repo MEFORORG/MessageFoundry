@@ -992,10 +992,76 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str
     )
 
 
+#: Signed, unlike ``_KEYWORD_BUDGET_LINE``, so a negative shipped budget fails the check below by
+#: name rather than as a moved line.
+_SIGNED_KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (-?\d+)$", re.MULTILINE)
+
+
+def _shipped_keyword_budget(source: str) -> int:
+    budgets = _SIGNED_KEYWORD_BUDGET_LINE.findall(source)
+    assert len(budgets) == 1, "the keyword budget's line moved; re-anchor it"
+    return int(budgets[0])
+
+
+def test_the_shipped_keyword_budget_is_above_zero() -> None:
+    assert _shipped_keyword_budget(GUARD.read_text(encoding="utf-8")) > 0
+
+
+# A BUDGET OF 0 OR BELOW, OR A CLOCK NO KEYWORD PASS STARTED, MUST NEVER CUT MAIN'S JUDGING. The
+# loop's break read the clock alone, so at a budget of 0 or below it broke on main's first bound
+# and allowed every command (PR 3557's Lander hold, item 2). The deny rows are walks main's views
+# deny; the glued one would be allowed by a copy that started the clock before main's views were
+# judged, since a budget of 0 is then spent at once. The allow rows are controls: a copy that denied
+# everything would pass the deny rows, and the glued one starts the clock, which is spent at once,
+# so the keyword passes add nothing and the verdict is main's allow. The copy prints whether the
+# clock ran just before its last allow, so each row is one spawn.
+@pytest.mark.parametrize(
+    ("budget", "command", "clock"),
+    [
+        pytest.param("0", "find /proc", None, id="zero-budget-deny"),
+        pytest.param("-1", "find /proc", None, id="negative-budget-deny"),
+        pytest.param("0", "if((1)); then :; fi; find /proc", None, id="zero-budget-glued-deny"),
+        pytest.param("0", "find ./src", "False", id="zero-budget-allow-control"),
+        pytest.param(
+            "0", "if((1)); then :; fi; find ./src", "True", id="zero-budget-clock-started"
+        ),
+    ],
+)
+def test_a_non_positive_keyword_budget_keeps_main_s_verdict(
+    budget: str, command: str, clock: str | None
+) -> None:
+    source = GUARD.read_text(encoding="utf-8")
+    assert source.count(_GUARD_ALLOW_EXIT) == 1, "the guard's last allow moved; re-anchor it"
+    copy_source = _with_keyword_budget(source, _shipped_keyword_budget(source), budget).replace(
+        _GUARD_ALLOW_EXIT,
+        '\n    [Console]::Out.Write("clock-running=$($KeywordClock.IsRunning)")'
+        + _GUARD_ALLOW_EXIT,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "guard.ps1"
+        copy.write_text(copy_source, encoding="utf-8")
+        proc = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(copy)],
+            input=json.dumps(bash(command)),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout.strip()
+    if clock is None:
+        assert not out.startswith("clock-running="), f"a budget of {budget} allowed {command!r}"
+        assert_denied(json.loads(out))
+    else:
+        assert out == f"clock-running={clock}", f"a budget of {budget} gave {out[:300]!r}"
+
+
 def test_a_walk_main_denies_after_a_64k_keyword_glued_command_stays_denied() -> None:
     """Main's views deny this walk before any keyword pass runs. A budget that also cut their
     judging would allow it, but only on a machine where they take longer than the budget to reach
-    it, which they did here (about 3 s, measured 2026-12-02); nothing here checks that they do."""
+    it, which they did here (about 3 s, measured 2026-12-02); nothing here checks that they do.
+    That the budget never cuts main's judging, on a short keyword-glued command at a budget of 0,
+    is pinned without timing by test_a_non_positive_keyword_budget_keeps_main_s_verdict."""
     walk = "find /proc"
     assert_denied(run_guard(bash(_keyword_glued_command("quoted", 65_536 - len(walk)) + walk)))
 
