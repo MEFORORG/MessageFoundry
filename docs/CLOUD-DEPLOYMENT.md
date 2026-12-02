@@ -222,10 +222,14 @@ The reference manifest ([`ha-postgres.yaml`](../docker/k8s/ha-postgres.yaml)) se
   evict at most one replica at a time, so the cluster never drops below 2 live nodes (one leader + one warm
   standby). Combined with the rolling-update `maxUnavailable: 0` / `maxSurge: 1`, a config rollout replaces
   pods one at a time without dropping the floor ([ADR 0047 AC-4](adr/0047-cloud-kubernetes-ha-deployment-packaging.md)).
-- **No readinessProbe.** `/health` is tokenless and answers before startup completes, and there is no
-  unauthenticated readiness endpoint — a readinessProbe on `/health` would mark a pod Ready prematurely.
-  A standby is intentionally "Ready": it must be a warm failover target. Primary-vs-standby routing is the
-  **LB health check's** job (TCP-connect to the MLLP port), not a k8s probe's.
+- **A startupProbe, and no readinessProbe.** `/health` is tokenless, but the API port opens only once
+  the engine's startup has finished, so liveness alone would kill a slow start. Both manifests
+  therefore carry a `startupProbe` on `/health`, which disables liveness and keeps the pod not Ready
+  until `/health` answers, for up to 10 minutes. For a store whose startup takes longer, raise its
+  `failureThreshold`, and in the HA manifest raise the Deployment's `progressDeadlineSeconds`
+  (default 600) above the new budget too. Each manifest's comment says more. A standby is intentionally
+  "Ready": it must be a warm failover target, so no readinessProbe is wired. Primary-vs-standby routing
+  is the **LB health check's** job (TCP-connect to the MLLP port), not a k8s probe's.
 - **`enableServiceLinks: false`.** Both shipped manifests set it on the pod. The engine reads no
   service-link variable, and it treats `MEFOR_<SECTION>_<KEY>` as a setting. With links on, a Service
   named `mefor` or `mefor-<section>` in the engine's namespace would inject names the settings loader
