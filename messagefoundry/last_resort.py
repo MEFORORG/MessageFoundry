@@ -17,15 +17,14 @@ nowhere to raise, such as one from a ``__del__`` or a collected generator's ``fi
 
 from __future__ import annotations
 
-import atexit
 import logging
 import os
-import queue
 import sys
 import threading
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.redaction import safe_exc
 
 if TYPE_CHECKING:  # annotations only -- see the runtime note on install_loop_exception_handler
@@ -169,80 +168,28 @@ def install_thread_excepthook() -> None:
     threading.excepthook = _thread_excepthook
 
 
-#: Reports the unraisable hook has rendered and not yet logged, or an Event a flush waits on. A
-#: ``SimpleQueue``, because its ``put`` is documented as reentrant: the hook can run on any thread,
-#: at any point, including inside code that holds a lock (BACKLOG #4035).
-_unraisable_reports: queue.SimpleQueue[tuple[str, str] | threading.Event] = queue.SimpleQueue()
-_reporter_lock = threading.Lock()
-_reporter: threading.Thread | None = None
+def _frame_place(tb: TracebackType) -> str:
+    code = tb.tb_frame.f_code
+    return f"{code.co_qualname} ({os.path.basename(code.co_filename)}:{tb.tb_lineno})"
 
 
 def _where(unraisable: sys.UnraisableHookArgs) -> str:
-    """Where an unraisable exception was raised: the innermost frame's qualified function name, file
-    name and line. That is code, never data. Python passes ``object=None`` for a ``__del__``, a
-    generator's ``finally`` and a weakref callback, and puts the place in ``err_msg``, which can
-    hold an object's ``repr``, so the traceback is read instead."""
+    """Where an unraisable exception was raised: the outermost and innermost frames' qualified
+    function names, file names and lines. That is code, never data. Python passes ``object=None``
+    for a ``__del__``, a generator's ``finally`` and a weakref callback, and puts the place in
+    ``err_msg``, which can hold an object's ``repr``, so the traceback is read instead. The
+    outermost frame is the finalizer that owned the raise, and the innermost the code that raised,
+    which can be a library function the finalizer called."""
     tb = unraisable.exc_traceback
     if tb is not None:
+        outer = tb
         while tb.tb_next is not None:
             tb = tb.tb_next
-        code = tb.tb_frame.f_code
-        return f"{code.co_qualname} ({os.path.basename(code.co_filename)}:{tb.tb_lineno})"
+        if tb is outer:
+            return _frame_place(tb)
+        return f"{_frame_place(outer)} -> {_frame_place(tb)}"
     owner = unraisable.object
     return "<unknown>" if owner is None else f"an object of type {type(owner).__qualname__}"
-
-
-def _log_unraisable(where: str, text: str) -> None:
-    _log.error("last-resort: unraisable exception in %r: %s", where, text)
-
-
-def _report_unraisables() -> None:
-    """The reporter thread's loop: log each report, and set each flush's Event once those ahead of
-    it are logged."""
-    while True:
-        item = _unraisable_reports.get()
-        if isinstance(item, threading.Event):
-            item.set()
-        else:
-            _log_unraisable(*item)
-
-
-def _reporter_running() -> bool:
-    # False in a child made by fork, where the thread object survives but the thread does not.
-    return _reporter is not None and _reporter.is_alive()
-
-
-def _flush_unraisable_reports(timeout: float = 2.0) -> None:
-    """Log every report still queued. Registered with ``atexit``, so a report made just before the
-    process ends is not lost with the daemon reporter. Where the reporter is gone, the reports are
-    logged on this thread."""
-    if _reporter_running():
-        done = threading.Event()
-        _unraisable_reports.put(done)
-        if done.wait(timeout):
-            return
-    while True:
-        try:
-            item = _unraisable_reports.get_nowait()
-        except queue.Empty:
-            return
-        if isinstance(item, threading.Event):
-            item.set()
-        else:
-            _log_unraisable(*item)
-
-
-def _start_unraisable_reporter() -> None:
-    global _reporter
-    with _reporter_lock:
-        if _reporter_running():
-            return
-        _reporter = threading.Thread(
-            target=_report_unraisables, name="messagefoundry-unraisable-reporter", daemon=True
-        )
-        _reporter.start()
-        atexit.unregister(_flush_unraisable_reports)
-        atexit.register(_flush_unraisable_reports)
 
 
 def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
@@ -253,54 +200,62 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
     generator's ``finally`` run when the generator is collected, from a weakref callback, or from an
     audit hook. The stdlib default writes the exception's text and traceback to stderr, and either
     can quote a value the code was holding. A refused ``accepts=`` verdict's ``finally`` is one such
-    case (``config.wiring.accepts_verdict``). This keeps the type and the redacted text from
-    :func:`safe_exc`, and names the place by :func:`_where`, never by ``err_msg`` or an object's
-    ``repr``, which is author code and can render a field value.
+    case (``config.wiring.accepts_verdict``). This writes ONE line to the same stderr instead: the
+    type and the redacted text from :func:`safe_exc`, and the place by :func:`_where`, never by
+    ``err_msg`` or an object's ``repr``, which is author code and can render a field value. CR, LF
+    and the other control characters are escaped, so the line stays one line.
 
-    IT DOES NOT LOG ON THE CALLING THREAD. Python calls it wherever a collection or a decref lands,
-    which can be inside code holding a lock that is not reentrant, such as a ``queue.Queue``'s in
-    the log forwarder. A log call from there could wait on its own thread forever. So it renders,
-    queues the report on a ``SimpleQueue`` and returns, and a daemon thread logs it, as
-    :mod:`messagefoundry.remotedebug` does for its refusals. Only where that thread is not running,
-    as in a child made by ``fork``, does it log here. It never raises: a failure to render the
-    exception leaves its type name alone, since a raise from here would reach the stdlib default.
+    IT WRITES TO STDERR, NOT THROUGH ``logging``, AND AT ONCE. Python calls it wherever a
+    collection or a decref lands, which can be inside code holding a lock that is not reentrant,
+    such as a ``queue.Queue``'s in the log forwarder; a log call from there could wait on its own
+    thread forever. A buffered stream raises on a reentrant write rather than waiting, which is the
+    path the stdlib default takes too. Writing at once, rather than from a reporter thread, keeps a
+    report made during interpreter shutdown, and keeps the order the default had relative to other
+    stderr output: the config-preflight child's last line is still its own summary. The cost is
+    that a configured log handler, the forwarder included, does not see the line. Where stderr is
+    None, as under ``pythonw``, nothing is written, as with the default.
 
-    Like the default, this reports and returns, so the exception is still ignored. A
-    ``MemoryError``, ``SystemExit`` or ``KeyboardInterrupt`` that arrives here is reported and does
-    not end the process."""
-    exc_type = unraisable.exc_type
+    It never raises: a raise from here would reach the stdlib default, which prints it raw. Any
+    failure to render, a ``BaseException`` from author code included, leaves a fixed line naming
+    no value, and a failed write is dropped. Like the default, this reports and returns, so the
+    exception is still ignored. A ``MemoryError``, ``SystemExit`` or ``KeyboardInterrupt`` that
+    arrives here is reported and does not end the process."""
     try:
         exc = unraisable.exc_value
-        text = safe_exc(exc) if exc is not None else exc_type.__name__
-        where = _where(unraisable)
-    except Exception:  # noqa: BLE001 - never-raise: see the docstring
-        text = f"{getattr(exc_type, '__name__', '<unknown type>')} (its text could not be rendered)"
-        where = "<unknown>"
-    if _reporter_running():
-        _unraisable_reports.put((where, text))
-    else:
-        _log_unraisable(where, text)
+        text = safe_exc(exc) if exc is not None else unraisable.exc_type.__name__
+        line = scrub_log_argument(
+            f"last-resort: unraisable exception in {_where(unraisable)}: {text}"
+        )
+    except BaseException:  # noqa: BLE001 - never-raise: see the docstring
+        line = "last-resort: unraisable exception (its text and place could not be rendered)"
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        stream.write(line + "\n")
+        stream.flush()
+    except Exception:  # noqa: BLE001, S110 - never-raise: a closed or reentered stream drops the line
+        pass
 
 
 def install_unraisablehook() -> None:
     """Route an unraisable exception through :func:`_unraisablehook` in place of the stdlib default.
 
-    It replaces only the stdlib default, ``sys.__unraisablehook__``. A hook anyone else put in, such
-    as a test runner's or an embedding host's, is left alone, and so is this one when it is already
-    in. The remote-debug guard's quiet wrapper goes on at import of ``messagefoundry.__main__``,
-    before :func:`run_cli <messagefoundry.cli_common.run_cli>` runs, and it hands every report but
-    its own refusal to the hook it wraps. So where it stands, the default beneath it is replaced,
-    through :func:`messagefoundry.remotedebug.put_beneath_quiet_wrapper`, and the wrapper stays in
-    front. That module is read from ``sys.modules`` rather than imported: where nothing loaded it,
-    no wrapper of it can stand, and the tray, which does not import it, pays nothing for it. The
-    reporter thread the hook logs from starts here."""
-    if sys.unraisablehook is sys.__unraisablehook__:
-        _start_unraisable_reporter()
+    It replaces only the stdlib default, ``sys.__unraisablehook__``, or None, which makes Python use
+    the same raw writer. A hook anyone else put in, such as a test runner's or an embedding host's,
+    is left alone, and so is this one when it is already in. The remote-debug guard's quiet wrapper
+    goes on at import of ``messagefoundry.__main__``, before :func:`run_cli
+    <messagefoundry.cli_common.run_cli>` runs, and it hands every report but its own refusal to the
+    hook it wraps. So where it stands, the default beneath it is replaced, through
+    :func:`messagefoundry.remotedebug.put_beneath_quiet_wrapper`, and the wrapper stays in front.
+    That module is read from ``sys.modules`` rather than imported: where nothing loaded it, no
+    wrapper of it can stand, and the tray, which does not import it, pays nothing for it."""
+    if sys.unraisablehook is None or sys.unraisablehook is sys.__unraisablehook__:
         sys.unraisablehook = _unraisablehook
         return
     remotedebug = sys.modules.get("messagefoundry.remotedebug")
-    if remotedebug is not None and remotedebug.put_beneath_quiet_wrapper(_unraisablehook):
-        _start_unraisable_reporter()
+    if remotedebug is not None:
+        remotedebug.put_beneath_quiet_wrapper(_unraisablehook)
 
 
 def install_process_hooks() -> None:

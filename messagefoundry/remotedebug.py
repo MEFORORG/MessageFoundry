@@ -464,9 +464,12 @@ def install_remote_debug_guard() -> None:
     One refusal is out of reach in any state. An audit hook added earlier that raises on
     ``cpython.remote_debugger_script`` refuses the script before the interpreter calls this
     module's hook. The script does not run, but this module's count, WARNING and audit row never
-    hear of it. The interpreter's report on standard error, with the script's full path, is then
-    the only trace of the refusal. It carries the other hook's exception, so the quiet wrapper
-    passes it on rather than hide the one record that exists.
+    hear of it. The interpreter's report of the other hook's exception is then the only trace of
+    the refusal, so the quiet wrapper passes it on rather than hide the one record that exists.
+    Where the stdlib default stands beneath the wrapper, that report is raw, on standard error,
+    with the script's full path. Every command line puts the redacting hook of
+    :mod:`messagefoundry.last_resort` there instead (BACKLOG #4035), and its one stderr line names
+    the other hook's exception type and the frames, and not the path.
     """
     global _adding_on, _quiet
     if not sys.is_remote_debug_enabled():

@@ -14,7 +14,6 @@ process left the stdlib hooks in place, or a child's stderr carried the planted 
 
 from __future__ import annotations
 
-import logging
 import subprocess
 import sys
 import textwrap
@@ -30,7 +29,6 @@ from messagefoundry import last_resort, remotedebug
 from messagefoundry.childenv import engine_environment, python_child_argv
 from messagefoundry.last_resort import (
     _excepthook,
-    _flush_unraisable_reports,
     _thread_excepthook,
     _unraisablehook,
     install_process_hooks,
@@ -89,21 +87,48 @@ class _ReprQuotesPhi:
         return PHI
 
 
-def test_the_unraisable_hook_logs_redacted_and_names_only_the_objects_type(
-    caplog: pytest.LogCaptureFixture,
+def test_the_unraisable_hook_writes_one_redacted_line_naming_the_frame(
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
-        _unraisablehook(_unraisable(ValueError(PHI), _ReprQuotesPhi()))
-        _flush_unraisable_reports()
-    logged = " ".join(r.getMessage() for r in caplog.records)
-    assert "last-resort" in logged and "ValueError" in logged
-    # The innermost frame names the place, as code: this module's `_unraisable` raised it.
-    assert "_unraisable (test_last_resort_process_hooks_4035.py:" in logged
-    assert "DOE" not in logged and "JANE" not in logged
+    _unraisablehook(_unraisable(ValueError(PHI), _ReprQuotesPhi()))
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1, err
+    assert "last-resort" in err and "ValueError" in err
+    # The frame names the place, as code: this module's `_unraisable` raised it.
+    assert "_unraisable (test_last_resort_process_hooks_4035.py:" in err
+    assert "DOE" not in err and "JANE" not in err
+
+
+def test_the_place_names_the_owning_frame_and_the_raising_one() -> None:
+    def library_call() -> None:
+        raise OSError("closed")
+
+    def owner() -> None:
+        library_call()
+
+    try:
+        owner()
+    except OSError as caught:
+        tb = caught.__traceback__
+    args = cast(
+        "sys.UnraisableHookArgs",
+        SimpleNamespace(
+            exc_type=OSError, exc_value=None, exc_traceback=tb, err_msg=None, object=None
+        ),
+    )
+    where = last_resort._where(args)
+    # A traceback starts at the frame that caught it, here this test, as a finalizer's starts at
+    # the finalizer. The outermost and the innermost frames are both named.
+    outer, inner = where.split(" -> ")
+    assert outer.startswith("test_the_place_names_the_owning_frame_and_the_raising_one (")
+    assert inner.endswith(
+        ".library_call (test_last_resort_process_hooks_4035.py:"
+        f"{library_call.__code__.co_firstlineno + 1})"
+    )
 
 
 def test_without_a_traceback_the_hook_names_only_the_objects_type(
-    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     args = cast(
         "sys.UnraisableHookArgs",
@@ -115,49 +140,47 @@ def test_without_a_traceback_the_hook_names_only_the_objects_type(
             object=_ReprQuotesPhi(),
         ),
     )
-    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
-        _unraisablehook(args)
-        _flush_unraisable_reports()
-    assert "an object of type _ReprQuotesPhi" in caplog.text
-    assert "DOE" not in caplog.text and "JANE" not in caplog.text
+    _unraisablehook(args)
+    err = capsys.readouterr().err
+    assert "an object of type _ReprQuotesPhi" in err
+    assert "DOE" not in err and "JANE" not in err
 
 
-class _StrRaises(Exception):
+def test_a_multi_line_message_stays_one_line(capsys: pytest.CaptureFixture[str]) -> None:
+    _unraisablehook(_unraisable(ValueError("first\nWiringError: forged")))
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1, err
+
+
+class _ExitsInStr(Exception):
     def __str__(self) -> str:
-        raise ValueError(PHI)
+        raise SystemExit(PHI)
 
 
+@pytest.mark.parametrize("raised", [ValueError(PHI), SystemExit(PHI), KeyboardInterrupt()])
 def test_the_hook_never_raises_when_the_exception_cannot_be_rendered(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    raised: BaseException, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A raise from the hook would reach the stdlib default, which prints it raw."""
+    """A raise from the hook would reach the stdlib default, which prints it raw: a BaseException
+    from author code included."""
 
     def refuses(exc: BaseException) -> str:
-        raise ValueError(PHI)
+        raise raised
 
     monkeypatch.setattr(last_resort, "safe_exc", refuses)
-    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
-        _unraisablehook(_unraisable(_StrRaises()))
-        _flush_unraisable_reports()
-    assert "_StrRaises (its text could not be rendered)" in caplog.text
-    assert "DOE" not in caplog.text
+    _unraisablehook(_unraisable(_ExitsInStr()))
+    err = capsys.readouterr().err
+    assert "could not be rendered" in err
+    assert "DOE" not in err
 
 
-def test_an_installed_hook_logs_from_the_reporter_thread_not_the_calling_one(
-    stock_hooks: None, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Python calls the hook wherever a collection lands, which can be inside code holding a lock
-    that is not reentrant, so the hook queues and a daemon thread logs."""
-    install_unraisablehook()
-    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
-        sys.unraisablehook(_unraisable(ValueError("planted")))
-        _flush_unraisable_reports()
-    [record] = [r for r in caplog.records if "planted" in r.getMessage()]
-    assert record.threadName == "messagefoundry-unraisable-reporter"
+def test_the_hook_writes_nothing_where_stderr_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stderr", None)  # pythonw
+    _unraisablehook(_unraisable(ValueError(PHI)))
 
 
 def test_the_unraisable_hook_tolerates_a_missing_exc_value(
-    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     args = cast(
         "sys.UnraisableHookArgs",
@@ -165,10 +188,8 @@ def test_the_unraisable_hook_tolerates_a_missing_exc_value(
             exc_type=RuntimeError, exc_value=None, exc_traceback=None, err_msg=None, object=None
         ),
     )
-    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
-        _unraisablehook(args)
-        _flush_unraisable_reports()
-    assert "RuntimeError" in caplog.text
+    _unraisablehook(args)
+    assert "RuntimeError" in capsys.readouterr().err
 
 
 # --- install_unraisablehook --------------------------------------------------------------------
@@ -179,6 +200,13 @@ def test_install_replaces_the_stdlib_default_and_a_repeat_changes_nothing(
 ) -> None:
     install_unraisablehook()
     assert sys.unraisablehook is _unraisablehook
+    install_unraisablehook()
+    assert sys.unraisablehook is _unraisablehook
+
+
+def test_install_replaces_a_none_hook(stock_hooks: None) -> None:
+    """None makes Python use the raw default writer, so it is replaced like the default."""
+    sys.unraisablehook = None  # type: ignore[assignment]
     install_unraisablehook()
     assert sys.unraisablehook is _unraisablehook
 
@@ -194,7 +222,7 @@ def test_install_leaves_a_hook_someone_else_put_in(stock_hooks: None) -> None:
 
 @pytest.mark.parametrize("depth", [1, 2])
 def test_install_goes_beneath_the_remote_debug_guards_quiet_wrapper(
-    stock_hooks: None, depth: int, caplog: pytest.LogCaptureFixture
+    stock_hooks: None, depth: int, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The guard's wrapper goes on at import of ``messagefoundry.__main__``, before ``run_cli``. The
     install must keep it in front, still dropping the guard's own refusal, and put the redacting
@@ -212,13 +240,12 @@ def test_install_goes_beneath_the_remote_debug_guards_quiet_wrapper(
         innermost = innermost.__wrapped__
     assert innermost.__wrapped__ is _unraisablehook
 
-    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
-        sys.unraisablehook(_unraisable(remotedebug.RemoteScriptRefused("refused")))
-        _flush_unraisable_reports()
-        assert caplog.records == []  # the wrapper still drops its own refusal
-        sys.unraisablehook(_unraisable(ValueError(PHI)))
-        _flush_unraisable_reports()
-    assert "ValueError" in caplog.text and "DOE" not in caplog.text
+    capsys.readouterr()
+    sys.unraisablehook(_unraisable(remotedebug.RemoteScriptRefused("refused")))
+    assert capsys.readouterr().err == ""  # the wrapper still drops its own refusal
+    sys.unraisablehook(_unraisable(ValueError(PHI)))
+    err = capsys.readouterr().err
+    assert "ValueError" in err and "DOE" not in err
 
 
 def test_install_leaves_a_quiet_wrapper_over_someone_elses_hook(stock_hooks: None) -> None:

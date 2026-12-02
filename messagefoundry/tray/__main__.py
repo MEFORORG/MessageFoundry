@@ -61,7 +61,8 @@ def main() -> int:
     # The tray never goes through `run_cli`, so it installs the same last-resort hooks itself
     # (BACKLOG #4035). The backstop below catches `Exception` on this thread only; a poller thread's
     # escape, a `BaseException`, and what Python cannot raise would otherwise reach the stdlib
-    # defaults. Their records go to tray.log through its scrub once `_setup_logging` has run.
+    # defaults. The two exception hooks' records go to tray.log through its scrub once
+    # `_setup_logging` has run; the unraisable hook writes to stderr, which `pythonw` leaves None.
     # `last_resort` imports the standard library and `redaction` only. ADR 0113 lets the tray import
     # `redaction`; it does not list `last_resort`, as the package docstring says. Imported here, not
     # at module scope, so importing this module loads nothing new, but every tray process, the
