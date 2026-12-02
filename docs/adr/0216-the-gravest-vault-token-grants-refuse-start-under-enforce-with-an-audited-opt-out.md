@@ -183,23 +183,43 @@ it the notifier, or the logging sink when no notifier is configured.
 
 Vault BACKLOG #4851. Status unchanged: Proposed. Two changes go past the owner's 2026-10-04 line
 *"Everything else warns, alerts and audits."* Both are deliberate. The Lander decided them under
-the owner's delegation of 2026-12-01 (US Central), record d20261202T053010258-eb19bb, after an
-adversarial review; that is a delegated decision, not an owner ruling.
+the owner's delegation of 2026-12-01 (US Central), after an adversarial review; the question asked
+and the owner's answer are in decision record d20261202T053010258-eb19bb. That is a delegated
+decision, not an owner ruling.
 
-- **A cross-hop grant refuses.** When a token's reading (`privilege_probes.vault_hop`) finds a
-  grant on a path in `reading.other_paths`, a path another hop calls with its own token, the
-  engine judges it as part of `privilege_check.VAULT_REFUSING_CLASS`. On a Transit key's own path,
-  the grants that create, rewrite or delete the key refuse. On any other such path, any grant but
-  read or list refuses, so a capability string nobody recognises fails closed. The case the
-  ruling's words put in the warning class is a connector-secret token that holds, for example,
-  update on the store hop's Transit decrypt path. It now refuses a start under `enforce`, unless
-  `[security].allow_over_granted_vault_token` accepts it (audited), as the gravest grants do. It
-  still warns, never refuses, in at least two cases: read or list on such a path, and a grant on
-  a non-key path while whether the other hop holds this same token is unknown, because that hop's
-  token was not read.
-- **Each probe is bounded at 150 seconds** (`vault_preflight.VAULT_PROBE_TIMEOUT_S`). Before, the
-  preflight waited on a probe with no bound of its own. A probe still running at the bound reads
-  as a timeout, which warns under the 2026-10-04 ruling; it does not refuse.
+- **A cross-hop grant refuses.** The connector-secret token is now also asked about the paths the
+  store hop calls, and their keys' control and export paths (`privilege_probes._store_paths`),
+  when the two hops' Vault addresses match as written (`privilege_probes._same_vault`: nothing is
+  resolved, so two spellings of one server read as two and those paths go unasked). The store
+  token is not asked about the connector-secret paths. A grant the reading finds on such a path
+  (`reading.other_paths`) is judged by `privilege_check.vault_hop` into the hop's refusing list.
+  On a Transit key's own path, the grants that create, rewrite or delete the key refuse. On any
+  other such path, any grant but read or list refuses, so a capability string nobody recognises
+  fails closed. The case the ruling's words put in the warning class is a connector-secret token
+  that holds, for example, update on the store hop's Transit decrypt path. It now refuses a start
+  under `enforce`, unless `[security].allow_over_granted_vault_token` accepts it (audited), as the
+  gravest grants do. It still warns, never refuses, in at least two cases: read or list on such a
+  path, and a grant on a non-key path while whether the other hop holds this same token is
+  unknown. Unknown means either reading carries no token reference
+  (`privilege_check.vault_hops`). That includes a store probe ended by the bound below, whose
+  token may well have been read, so under `enforce` a slow store probe turns this refusal into a
+  warning and the start goes ahead.
+- **Serve's wait on each probe is bounded at 150 seconds** (`vault_preflight.VAULT_PROBE_TIMEOUT_S`).
+  Before, `serve` waited on a probe with no bound of its own. Only the wait is bounded: the probe's
+  thread is not stopped and may go on calling Vault with the token after the start, and
+  `check-privileges` runs the probes with no bound, so the two can disagree on a slow Vault. A
+  probe still running at the bound reads as a timeout, which warns and does not refuse. That
+  outcome is the second widening: it holds whatever made the probe hang, not only a network
+  timeout. A probe stuck for another reason, such as a code defect or a hung read of the token
+  file, now warns and lets an enforcing start go ahead, where the Decision above refuses any
+  failure that is not a network failure, a timeout or a 403.
 
-Undo for the first: judge the non-key cross-hop case as a warning again. That changes one case and
-nothing else in the refusing class.
+The same PR also added to the refusing set this ADR's Decision lists, at least the grants that
+create, rewrite or delete the hop's own Transit key, more Transit key administration paths and more
+administrative paths. Those were judged to fit the ruling's *"Root policy, admin paths and Transit
+key control"*; `privilege_check.VAULT_REFUSING_CLASS` states the class once.
+
+Undo for the first: judge the non-key cross-hop grant as a warning. Before this amendment the
+connector-secret token was never asked about the store hop's paths, so the undo makes a new warning
+rather than restoring an earlier state, and leaves the unknown-sharing downgrade with nothing to
+soften.
