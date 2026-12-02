@@ -3046,7 +3046,8 @@ class RemoteFileSource(SourceConnector):
             raise exc.as_delivery_error() from exc
 
     async def validate_startup(self) -> None:
-        """Opt-in at-start directory validation (#114). No-op unless ``validate_directory`` is set; then
+        """At-start checks: the encoding check below, always, then the opt-in directory validation
+        (#114). The directory check is a no-op unless ``validate_directory`` is set; then
         the remote poll dir must be reachable and listable now — a listing failure (no-such-dir,
         connect/auth) raises :class:`SourceStartupError` so the runner isolates the connection as
         ADR-0031 ``failed`` rather than logging-and-retrying every poll. Listing is the read-only probe

@@ -191,9 +191,10 @@ async def test_an_inbound_str_enum_member_is_refused_at_start_on_a_text_type(
 async def test_an_inbound_str_enum_member_builds_and_starts_on_a_binary_type(
     content_type: ContentType,
 ) -> None:
-    """A binary content type is never text-decoded: the source hands its bytes over verbatim and
-    ingress carries them as base64. So the member's ``str()`` is never used as a codec name, and
-    the inbound builds and starts as it did before BACKLOG #6400."""
+    """A binary content type is never text-decoded: the poll hands its bytes over verbatim and
+    ingress carries them as base64, so a polled file never uses the member's ``str()`` as a codec
+    name, and the inbound builds and starts as it did before BACKLOG #6400. At least a dry run or
+    resubmit of an unmarked text body still encodes with that ``str()`` and is refused, as before."""
     built = _build("inbound", _Charset.LATIN9)
     assert isinstance(built, RemoteFileSource)
     built.content_type = content_type
@@ -218,13 +219,14 @@ class _FakeStr:
     """Claims ``str`` through ``__class__`` without being one, so ``isinstance(x, str)`` is True."""
 
     @property  # type: ignore[misc]
-    def __class__(self) -> type:  # noqa: PLE0237 -- the disguise is the case under test
+    def __class__(self) -> type:  # the disguise is the case under test
         return str
 
 
 @pytest.mark.parametrize(("direction", "record"), _DIRECTIONS)
 def test_an_object_that_only_claims_to_be_a_str_is_refused(direction: str, record: str) -> None:
-    """Judged by its real type, so it gets the refusal, never a bare ``TypeError``."""
+    """Judged by its real type, so the constructor gives it the refusal, never a bare
+    ``TypeError``. Config load is not covered here."""
     fake = _FakeStr()
     assert isinstance(fake, str)  # the disguise works, so the test is not vacuous
     with pytest.raises(ValueError, match="not a codec name string") as info:
