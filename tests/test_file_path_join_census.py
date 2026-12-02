@@ -951,6 +951,13 @@ SITES: dict[str, Site] = {
     "messagefoundry/pipeline/dr_backup.py::_verify_in_staging": Site(
         1, INTERNAL, "A fixed name in a staging directory this module made."
     ),
+    "messagefoundry/pipeline/dr_backup.py::_open_where_no_link_can_be": Site(
+        1,
+        OPERATOR,
+        "A config file's parts below the operator's config directory, as the archive walk listed "
+        "them, joined to that directory resolved, and opened by name only where its volume "
+        "reports it holds no reparse points (vault BACKLOG #6573).",
+    ),
     "messagefoundry/pipeline/dr_backup.py::_walk_unfollowed": Site(
         1,
         OPERATOR,
@@ -1079,6 +1086,9 @@ SITES: dict[str, Site] = {
         1, OPERATOR, "Parts of the operator's archive directory below the watch root."
     ),
     "messagefoundry/transports/file.py::_win_open_confined": Site(
+        1, GUARDED, _CONFINED, "messagefoundry/transports/file.py::_listed_parts"
+    ),
+    "messagefoundry/transports/file.py::_win_open_confined_rechecked": Site(
         1, GUARDED, _CONFINED, "messagefoundry/transports/file.py::_listed_parts"
     ),
     "messagefoundry/transports/remotefile.py::RemoteFileDestination._unique": Site(
