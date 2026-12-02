@@ -552,11 +552,10 @@ can be lost:
   WARNING. A cancel of the engine's stop during this wait is held and raised once the store has
   closed, and the message graph's stop still runs first. The engine's other stop steps are
   guarded the same way, with at least two exceptions, each of which ends the stop without closing
-  the store, as before. A cancel taken in a stop step before the message graph's stop, other than
-  this wait, or requested before the stop began, ends the stop where the graph's stop would begin,
-  when the engine has a graph, without starting or waiting on it: a cancel taken early leaves the
-  store open. And when the message graph's own stop fails
-  or is cancelled, a listener may still be live, so the stop ends there.
+  the store. A cancel taken in a stop step before the message graph's stop, other than this wait,
+  ends the stop where the graph's stop would begin, when the engine has a graph, without starting
+  or waiting on it: a cancel taken early leaves the store open, as before. And when the message
+  graph's own stop fails or is cancelled, a listener may still be live, so the stop ends there.
 - **A CRL reload pass in flight** gets at most about 1.8 s at the 3 s minimum, or about 0.8 s
   while a config write is still running, and less when an earlier stop step was slow, down to the
   same 0.1 s. When the budget cuts the pass, it is abandoned with a WARNING; a cancel of the stop

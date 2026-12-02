@@ -9,6 +9,7 @@ and a CancelledError a step leaked from a task of its own must not read as a can
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -354,6 +355,88 @@ async def test_a_cancel_taken_in_an_early_step_does_not_wait_on_a_wedged_graph_s
         if not stopping.done():
             stopping.cancel()
             await asyncio.gather(stopping, return_exceptions=True)
+        await _close_if_left_open(eng, closed)
+
+
+class _SwallowsTheCancel(_Step):
+    """A stop shaped like the engine's runner stops: it awaits its own work and catches the
+    CancelledError of that await, so a cancel of the stop delivered there never leaves it."""
+
+    def __init__(self, ran: list[str], name: str, entered: asyncio.Event) -> None:
+        super().__init__(ran, name)
+        self._entered = entered
+
+    async def stop(self, **_kwargs: Any) -> None:
+        self._ran.append(self._name)
+        self._entered.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+
+
+async def test_a_cancel_an_early_step_swallowed_does_not_wait_on_a_wedged_graph_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine's runner stops swallow the cancel of their own await, so the cancel is seen
+    by the count: the stop still raises it where the graph stop would begin."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    entered = asyncio.Event()
+    _wire(eng, _SwallowsTheCancel(ran, "backup", entered), ran)
+    eng._registry_runner = _registry_runner(ran, wedged=True)
+    stopping = asyncio.ensure_future(eng.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), _PROMPT_SECONDS)
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stopping, _PROMPT_SECONDS)
+        assert ran == ["backup", "update check"], "the graph stop did not begin"
+        assert closed == []
+    finally:
+        if not stopping.done():
+            stopping.cancel()
+            await asyncio.gather(stopping, return_exceptions=True)
+        await _close_if_left_open(eng, closed)
+
+
+class _RetentionStep(_Step):
+    stop_timeout_seconds = 5.0
+
+
+@pytest.mark.parametrize("first", ["backup", "retention"])
+async def test_a_cancel_requested_before_the_stop_with_a_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """A cancel requested before stop() counts against the first step that runs, where it would
+    otherwise have been delivered: before the graph stop it ends the stop there, with the store
+    left open, unless that step is the retention stop, whose cancel lets the graph stop and the
+    close run."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    _wire(eng, _Step(ran, "backup"), ran)
+    if first == "retention":
+        eng._retention_runner = _RetentionStep(ran, "retention")  # type: ignore[assignment]
+    eng._registry_runner = _registry_runner(ran, wedged=first == "backup")
+
+    async def _caller() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel("requested before the stop")
+        await eng.stop()
+
+    caller = asyncio.ensure_future(_caller())
+    try:
+        with pytest.raises(asyncio.CancelledError, match="requested before the stop"):
+            await asyncio.wait_for(caller, _PROMPT_SECONDS)
+        if first == "backup":
+            assert ran == ["backup", "update check"]
+            assert closed == []
+        else:
+            assert ran == ["retention", "backup", "update check", "inbound stop", "intake monitor"]
+            assert closed == [True]
+    finally:
+        if not caller.done():
+            caller.cancel()
+            await asyncio.gather(caller, return_exceptions=True)
         await _close_if_left_open(eng, closed)
 
 

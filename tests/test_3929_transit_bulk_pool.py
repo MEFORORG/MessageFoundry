@@ -545,7 +545,8 @@ async def test_a_stop_that_raises_before_the_close_keeps_the_lease(
 ) -> None:
     """Item 1: a stop that raises before it reaches the store's close keeps the lease, since the
     store and the graph may still use the pools; a later stop that reaches the close releases it.
-    Since BACKLOG #8190 only a failed graph stop ends the stop before the close."""
+    Since BACKLOG #8190 the cases that end the stop before the close include at least a failed
+    graph stop, the one this test builds; Engine.stop's docstring lists the others."""
     monkeypatch.setattr(row_seal, "_leases", 0)
     eng = await _engine(tmp_path / "e.db")
     pool = row_seal._transit_pool()

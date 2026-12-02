@@ -253,18 +253,19 @@ class _StopSteps:
     cancel count: a CancelledError is a cancel of the stop when the count is above both its value
     at the stop's entry and its value when the stop last took a cancel, whichever step took
     delivery of it. A cancel requested before the stop and not yet delivered is delivered and
-    held by :meth:`take_a_pending_cancel`, before the first step. A cancel of the stop is held,
-    and raised by :meth:`finish` in place of any ordinary error, which is then logged; one that a
-    step swallowed is raised too, since the count still shows it. A leaked CancelledError is a
-    step failure like any other. The first failure is held and raised by :meth:`finish`; each
-    later one is logged when it happens. A SystemExit or KeyboardInterrupt replaces a held
+    held by :meth:`take_a_pending_cancel`, before the first step, and counts as taken in the
+    first step that runs, where it would otherwise have been delivered. A cancel of the stop is
+    held, and raised by :meth:`finish` in place of any ordinary error, which is then logged; one
+    that a step swallowed is raised too, since the count still shows it. A leaked CancelledError
+    is a step failure like any other. The first failure is held and raised by :meth:`finish`;
+    each later one is logged when it happens. A SystemExit or KeyboardInterrupt replaces a held
     ordinary error, is never replaced, and is raised in place of a cancel.
 
-    A cancel of the stop delivered before the graph stop, in a step other than one marked
-    ``cancel_runs_graph_stop``, ended the stop at once before BACKLOG #8190, and still ends it
-    before the graph stop: :meth:`leave_if_cancelled` raises it, as :meth:`finish` orders it,
-    where the graph stop would begin, so that stop is never begun or waited on and the store is
-    left open, as before.
+    A cancel of the stop requested in a step before the graph stop marks the stop as leaving,
+    whether the step let it out, swallowed it, or left it to a later step, unless the step was
+    given ``leaves_on_cancel=False``. :meth:`leave_if_cancelled`, called where the graph stop
+    would begin, then raises as :meth:`finish` orders it, so that stop is never begun or waited
+    on and the store is left open.
 
     A ``barrier`` step is one whose failure or cancel leaves the graph possibly still live: the
     registry runner's stop raises before it cancels the drain side's workers (ADR 0157 Amendment
@@ -272,7 +273,7 @@ class _StopSteps:
     deregistered and the store is not closed under a live graph: a held SystemExit or
     KeyboardInterrupt first, then a cancel of the stop, then the barrier's own failure, which
     replaces an earlier ordinary one. GeneratorExit is not caught either, so a stop coroutine that
-    is being closed runs no further step; what was held is logged then."""
+    is being closed runs no further step; a held failure or cancel is logged then."""
 
     def __init__(self) -> None:
         self._task = asyncio.current_task()
@@ -283,17 +284,15 @@ class _StopSteps:
         # was requested by nobody since, so a step leaked it.
         self._taken = self._baseline
         self._cancel: asyncio.CancelledError | None = None
-        # Whether a cancel was delivered that ends the stop before the graph stop.
+        # Whether a cancel of the stop was requested in a step that leaves on one.
         self._leaves = False
+        # A cancel taken before the first step, not yet counted against a step.
+        self._pending_unplaced = False
         self._failure: BaseException | None = None
         self._failure_label = ""
 
     def _cancels(self) -> int:
         return 0 if self._task is None else self._task.cancelling()
-
-    def _take_cancel(self, exc: asyncio.CancelledError, *, leaves: bool) -> None:
-        self._cancel, self._taken = self._cancel or exc, self._cancels()
-        self._leaves = self._leaves or leaves
 
     async def take_a_pending_cancel(self) -> None:
         """Deliver and hold a cancel requested before the stop and not yet delivered, so the step
@@ -305,33 +304,39 @@ class _StopSteps:
         try:
             await asyncio.sleep(0)
         except asyncio.CancelledError as exc:
-            self._take_cancel(exc, leaves=True)
+            self._cancel, self._taken = exc, self._cancels()
+            self._pending_unplaced = True
 
     def leave_if_cancelled(self) -> None:
-        """Raise, as :meth:`finish` orders it, if a cancel of the stop was delivered where
-        the stop left at once before BACKLOG #8190; called where the graph stop would begin."""
+        """Called where the graph stop would begin: raise, as :meth:`finish` orders it, if a
+        step that leaves on a cancel saw one."""
         if self._leaves:
             self.finish()
 
     @contextlib.contextmanager
     def step(
-        self, label: str, *, barrier: bool = False, cancel_runs_graph_stop: bool = False
+        self, label: str, *, barrier: bool = False, leaves_on_cancel: bool = True
     ) -> Iterator[None]:
+        if self._pending_unplaced:
+            self._pending_unplaced = False
+            self._leaves = self._leaves or leaves_on_cancel
         try:
             yield
         except GeneratorExit:
-            if self._failure is not None:
+            if self._failure is not None or self._cancel is not None:
                 log.error(
-                    "the engine stop was closed during step %r; the failure held from step %r is "
-                    "dropped: %s",
+                    "the engine stop was closed during step %r; what it held is dropped: "
+                    "a cancel of the stop: %s; a failure from step %r: %s",
                     label,
+                    self._cancel is not None,
                     self._failure_label,
-                    safe_exc(self._failure),
+                    "none" if self._failure is None else safe_exc(self._failure),
                 )
             raise
         except asyncio.CancelledError as exc:
             if self._cancels() > self._taken:
-                self._take_cancel(exc, leaves=not cancel_runs_graph_stop)
+                self._cancel, self._taken = self._cancel or exc, self._cancels()
+                self._leaves = self._leaves or leaves_on_cancel
             else:
                 leaked = RuntimeError(
                     f"engine stop step {label!r} ended cancelled, though the stop was not cancelled"
@@ -344,6 +349,11 @@ class _StopSteps:
             self._hold(label, exc, replaces=barrier or not isinstance(exc, Exception))
             if barrier:
                 self.finish()
+        finally:
+            # A cancel of the stop requested in this step that it swallowed, or left to a later
+            # step: the engine's runner stops catch the CancelledError of their own await.
+            if leaves_on_cancel and self._cancels() > self._taken:
+                self._leaves = True
 
     def _hold(self, label: str, exc: BaseException, *, replaces: bool) -> None:
         """Hold ``exc`` as the failure to raise. A failure already held is kept, and ``exc`` is
@@ -4726,12 +4736,14 @@ class Engine:
         raised is raised once the close has run, with at least these exceptions, each of which
         raises before any later step or the close:
 
-        - a cancel of this stop delivered before the graph stop, in a step other than the
-          retention runner's stop, or requested before this stop was called: where there is a
-          registry runner, this stop raises the cancel where its stop would begin, without
-          beginning it or waiting on it, and leaves the store open, as before BACKLOG #8190. A
-          cancel delivered in the retention runner's stop is held, and the graph stop and the
-          close run, as before;
+        - a cancel of this stop requested in a step before the graph stop, other than the
+          retention runner's stop, whether the step let it out or swallowed it, or requested
+          before this stop was called and first reaching such a step: where there is a registry
+          runner, this stop raises the cancel where its stop would begin, without beginning it or
+          waiting on it, and leaves the store open, as a cancel that escaped an early step did
+          before BACKLOG #8190. The steps before that point still run. A cancel in the retention runner's stop,
+          or requested before this stop and first reaching that stop, is held, and the graph
+          stop and the close run, as before;
         - the registry runner's stop failing or being cancelled, which may leave the graph live;
         - the stop coroutine being closed mid-step.
 
@@ -4791,28 +4803,27 @@ class Engine:
         watch_kept = alert_kept + _STOP_WAIT_SHARE_SECONDS + config_kept
         crl_kept = watch_kept + _STOP_WAIT_SHARE_SECONDS + STOP_FLOOR_SECONDS
         retention_kept = crl_kept + _STOP_WAIT_SHARE_SECONDS
-        # Every step below runs under its own guard (BACKLOG #8190): one that raises or is cancelled
-        # is held, the steps after it still run, and the store still closes. What the steps raised
-        # is raised once the store has closed (_StopSteps.finish). The exceptions include at least
-        # a cancel delivered before the graph stop that ended the stop at once before (raised where the
-        # graph stop would begin, leave_if_cancelled below), the registry runner's barrier, and a
-        # stop coroutine closed mid-step.
+        # Every step below runs under its own guard (BACKLOG #8190); Engine.stop's docstring says
+        # what the guard holds and the cases that end the stop before the store's close.
         steps = _StopSteps()
-        await steps.take_a_pending_cancel()
         # Quiesce the active-passive graph supervisor FIRST (Workstream A1) so it can't reconcile (and
         # re-start the graph) while we tear down. A no-op single-node (never spawned). Cooperative: set
         # the stop event and let any in-flight reconcile finish under the lock (so we never abandon a
         # half-started graph), falling back to cancel only if a reconcile hangs past the timeout. The
         # stop budget does not shorten that timeout (BACKLOG #3191). The graph itself is then stopped
         # by the registry_runner.stop() below, as before.
-        if self._graph_supervisor is not None:
+        supervisor = self._graph_supervisor
+        if supervisor is not None:
             self._graph_stop.set()
             # Paired with _graph_stop: the loop now waits on _graph_wake, so without this the
             # supervisor would sit out its poll interval and be CANCELLED by the wait_for below
             # rather than exiting cooperatively.
             self._graph_wake.set()
-            supervisor = self._graph_supervisor
             self._graph_supervisor = None
+        # After the supervisor is told to stop, so the loop turn this may take cannot let it
+        # begin a reconcile.
+        await steps.take_a_pending_cancel()
+        if supervisor is not None:
             with steps.step("graph supervisor"):
                 try:
                     await asyncio.wait_for(supervisor, timeout=_GRAPH_SUPERVISOR_STOP_SECONDS)
@@ -4824,7 +4835,7 @@ class Engine:
             # BACKLOG #6526: the retention stop passes a cancel of this stop on once its own
             # bounded wait ends; the guard holds it until the store has closed, and the graph
             # stop still runs, as before BACKLOG #8190.
-            with steps.step("retention runner", cancel_runs_graph_stop=True):
+            with steps.step("retention runner", leaves_on_cancel=False):
                 await retention.stop(
                     timeout=budget.wait(retention.stop_timeout_seconds, kept=retention_kept)
                 )
@@ -4869,10 +4880,9 @@ class Engine:
             with steps.step("reference sync runner"):
                 await self._reference_runner.stop()
         if self._registry_runner is not None:
-            # A cancel delivered above that ended the stop at once before BACKLOG #8190 is raised
-            # here, before the graph stop begins: a wedged inbound stop would otherwise hold a
-            # cancelled stop, and the store is left open, as before. One that arrives during the graph stop is
-            # the barrier's, below.
+            # A cancel of this stop taken above, other than in the retention stop, ends it here,
+            # before the graph stop begins, so a wedged inbound stop cannot hold it; the store is
+            # left open. One that arrives during the graph stop is the barrier's, below.
             steps.leave_if_cancelled()
             # A barrier: a stop that fails or is cancelled raises before the graph's workers are
             # cancelled, so its listener may still be live. Nothing below may run then: not the

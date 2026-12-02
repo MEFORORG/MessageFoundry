@@ -384,7 +384,9 @@ async def test_a_cancel_of_engine_stop_during_the_crl_first_wait_still_closes_th
 ) -> None:
     """The CRL stop cancels its pass and passes the cancel on, as on main. engine.stop() holds that
     cancel, closes the store, then raises it: every stop step is guarded (BACKLOG #8190). Before
-    that, a cancel here left engine.stop() at once with the store still open."""
+    that, a cancel here left engine.stop() at once with the store still open. With a registry
+    runner wired, which this test has not, it still ends the stop before the graph stop and
+    leaves the store open."""
     eng = await _engine(tmp_path)
     runner = CrlReloadRunner(stop_timeout_seconds=30.0)
     pass_task = asyncio.ensure_future(_hangs())
