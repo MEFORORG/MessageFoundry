@@ -5000,29 +5000,63 @@ def _serve(args: argparse.Namespace) -> int:
     # notifier now refuses to build, so this gate names the allowlist rather than reporting a
     # healthy channel. The test is alert_host_allowed, the one the build and every send apply. It
     # lives here and not in an AlertsSettings validator, so `messagefoundry check` does not catch it.
-    from messagefoundry.pipeline.alert_sinks import alert_host_allowed
+    from messagefoundry.pipeline.alert_sinks import (
+        alert_host_allowed,
+        configured_alert_transport_names,
+    )
 
     security_channel_ready = bool(
         settings.auth.notify_security_events
         and settings.alerts.email_smtp_host
         and settings.alerts.email_from
     )
-    if security_channel_ready and not alert_host_allowed(
+    # BACKLOG #6600: the [alerts] email transport, which carries at least the engine alerts and the
+    # credential reminders, dials the same relay. The lifespan builds it through
+    # notifier_from_settings, which refuses the relay with a ValueError the lifespan re-raises
+    # (unless an SMTP CA refusal already dropped the email transport): a traceback before the API
+    # listened, not a refusal naming the setting. So the gate covers it too.
+    # configured_alert_transport_names is the no-build mirror of that build's predicate.
+    alert_email_ready = "email" in configured_alert_transport_names(settings.alerts)
+    if (security_channel_ready or alert_email_ready) and not alert_host_allowed(
         settings.alerts.email_smtp_host or "", settings.alerts.smtp_allowed_hosts
     ):
-        # At every enforcement level and despite the waiver: the lifespan builds the security
-        # notifier on exactly this condition, and that build refuses the relay, so a start let
-        # through here would fail later, after the store opened. Refused here instead, naming the
-        # allowlist, so an operator is never told to configure an SMTP relay that is configured.
-        # The setting is named, never its value.
+        # At every enforcement level and despite the waiver: the lifespan builds each notifier on
+        # at least these conditions, and each build refuses the relay, so a start let through here
+        # would fail later. Refused here instead, naming the allowlist, so an operator is never
+        # told to configure an SMTP relay that is configured. The setting is named, never its
+        # value. Checked before the waiver's AUDIT line, so a start that never happens audits no
+        # waiver.
+        users: list[str] = []
+        if security_channel_ready:
+            users.append("the security notifier")
+        if alert_email_ready:
+            users.append("the alert notifier")
+        lead = (
+            "the out-of-band security-notification channel cannot send; refusing to start "
+            "(ASVS 6.3.5/6.3.7)"
+            if security_channel_ready
+            else "the [alerts] email transport cannot send; refusing to start"
+        )
+        no_mail: list[str] = []
+        if security_channel_ready:
+            no_mail.append(
+                "turn [auth].notify_security_events off, with "
+                "[alerts].security_notifications_required=false to rely on the pull-only feed"
+            )
+        if alert_email_ready:
+            no_mail.append(
+                "clear [alerts].email_to and remove the email transport from every "
+                "[[alerts.rules]] entry and escalation tier that names it"
+            )
         print(
-            "error: the out-of-band security-notification channel cannot send; refusing to start "
-            "(ASVS 6.3.5/6.3.7). [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, "
-            "so the security notifier refuses to build and every notice to that relay would be "
-            "refused. List the relay in [alerts].smtp_allowed_hosts, or point "
+            f"error: {lead}. [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, so "
+            f"{' and '.join(users)} would refuse to build and every message to that relay would "
+            "be refused. List the relay in [alerts].smtp_allowed_hosts, or point "
             "[alerts].email_smtp_host at a host it lists. [security].enforcement = warn and "
-            "[alerts].security_notifications_required=false do not admit it; to rely on the "
-            "pull-only feed instead, set that waiver and turn [auth].notify_security_events off.",
+            "[alerts].security_notifications_required=false do not admit it. To send no mail to "
+            f"that relay instead, {'; and '.join(no_mail)}. The later start checks still apply, "
+            "at least the security-notification channel check and the credential reminders' "
+            "recipient check.",
             file=sys.stderr,
         )
         return 2
