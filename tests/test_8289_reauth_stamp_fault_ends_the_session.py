@@ -73,9 +73,17 @@ async def _setup(store: MessageStore) -> tuple[AuthService, Identity, str]:
 
 class _StampFault:
     """The stamp commits and then raises; from then on, every later write is refused until
-    :meth:`recover`."""
+    :meth:`recover`. ``revoke_error`` is what a refused ``revoke_session`` raises: by default the
+    ``OSError`` every other refused write raises, or a type such as aiosqlite's closed-connection
+    ``ValueError``, which the service's narrow store-refusal tuple does not take."""
 
-    def __init__(self, store: MessageStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self,
+        store: MessageStore,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        revoke_error: type[Exception] = OSError,
+    ) -> None:
         self.holding = False
         self.stamped: list[str] = []
         real_stamp = store.mark_session_reauthed
@@ -88,12 +96,15 @@ class _StampFault:
 
         monkeypatch.setattr(store, "mark_session_reauthed", committed_then_lost)
         for name in _LATER_WRITES:
-            monkeypatch.setattr(store, name, self._refused_while_holding(getattr(store, name)))
+            error = revoke_error if name == "revoke_session" else OSError
+            monkeypatch.setattr(
+                store, name, self._refused_while_holding(getattr(store, name), error)
+            )
 
-    def _refused_while_holding(self, real: Any) -> Any:
+    def _refused_while_holding(self, real: Any, error: type[Exception]) -> Any:
         async def write(*args: Any, **kwargs: Any) -> Any:
             if self.holding:
-                raise OSError("synthetic store refusal")
+                raise error("synthetic store refusal")
             return await real(*args, **kwargs)
 
         return write
@@ -105,7 +116,7 @@ class _StampFault:
 async def _reauth_under_the_fault(service: AuthService, identity: Identity, token: str) -> None:
     try:
         out = await service.reauth(identity, GOOD, token=token, client="10.0.0.4")
-    except OSError:
+    except (OSError, ValueError):
         return  # A raise hands back no token either.
     assert out.session_lost and not out.ok and out.token is None
 
@@ -147,6 +158,81 @@ async def test_once_the_store_answers_again_the_old_token_is_ended_there_too(
         )
         row = await store.get_session(hash_token(token))
         assert row is not None and row.revoked_at is not None, "the store row was left live"
+    finally:
+        await store.close()
+
+
+async def test_a_revoke_that_fails_outside_the_refusal_tuple_is_owed_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stamp window's revoke raises a ``ValueError``, aiosqlite's closed-connection refusal,
+    which the store-refusal tuple does not take. The hash is still owed, so after the fault clears
+    the old token carries no step-up window."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        fault = _StampFault(store, monkeypatch, revoke_error=ValueError)
+        await _reauth_under_the_fault(service, identity, token)
+        assert fault.stamped == [hash_token(token)], "the fault did not reach the stamp"
+        fault.recover()
+        assert not await service.has_recent_step_up(token), (
+            "a revoke that raised ValueError left the stamped old token a step-up window"
+        )
+        row = await store.get_session(hash_token(token))
+        assert row is not None and row.revoked_at is not None, "the store row was left live"
+    finally:
+        await store.close()
+
+
+async def test_an_owed_revoke_is_dropped_after_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The record is kept for one absolute session lifetime only: once its deadline has passed,
+    the next load drops it and reads the store row as it stands, with no revoke asked."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        fault = _StampFault(store, monkeypatch)
+        await _reauth_under_the_fault(service, identity, token)
+        fault.recover()
+        token_hash = hash_token(token)
+        assert token_hash in service._revokes_owed, "the refused revoke was not recorded"
+        service._revokes_owed[token_hash] = 0.0  # a monotonic deadline long past
+        revokes: list[str] = []
+        real_revoke = store.revoke_session
+
+        async def counted(h: str, *args: Any, **kwargs: Any) -> Any:
+            revokes.append(h)
+            return await real_revoke(h, *args, **kwargs)
+
+        monkeypatch.setattr(store, "revoke_session", counted)
+        assert await service.identity_for_token(token) is not None, (
+            "an expired record still refused the token"
+        )
+        assert token_hash not in service._revokes_owed and revokes == []
+    finally:
+        await store.close()
+
+
+async def test_a_revoke_owed_while_the_read_is_in_flight_still_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A load that passed the owed check before the record existed, and is awaiting the store's
+    read when it is made, resolves nothing either."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _identity, token = await _setup(store)
+        token_hash = hash_token(token)
+        real_get = store.get_session
+
+        async def owed_meanwhile(h: str, *args: Any, **kwargs: Any) -> Any:
+            row = await real_get(h, *args, **kwargs)
+            service._owe_revoke(h)
+            return row
+
+        monkeypatch.setattr(store, "get_session", owed_meanwhile)
+        assert await service.identity_for_token(token) is None
+        assert token_hash in service._revokes_owed
     finally:
         await store.close()
 

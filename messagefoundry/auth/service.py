@@ -1115,7 +1115,7 @@ def _retry_after_seconds(limiter: SlidingWindowRateLimiter | None, key: str) -> 
 
 def _prune_grants[K](grants: dict[K, float], now: float) -> None:
     """Drop every expired entry from a map of monotonic deadlines: a per-action grant map, or the
-    owed stamped revokes (BACKLOG #8289)."""
+    owed revokes (BACKLOG #8289)."""
     for key in [k for k, deadline in grants.items() if deadline <= now]:
         del grants[key]
 
@@ -4787,10 +4787,9 @@ class AuthService:
         # caveat as _action_step_up_grants: a restart forgets the counts, and a topology that serves
         # the API from more than one process gives each process its own budget.
         self._reproof_session_failures: dict[str, tuple[int, float, str]] = {}
-        # BACKLOG #8289: stamped session hash -> monotonic deadline, see _owe_stamped_revoke.
-        # PROCESS-LOCAL, with the caveat above: a restart forgets them, and another API process
-        # never saw them.
-        self._stamped_revokes_owed: dict[str, float] = {}
+        # BACKLOG #8289: session hash -> monotonic deadline, see _owe_revoke. PROCESS-LOCAL, with
+        # the caveat above: a restart forgets them, and another API process never saw them.
+        self._revokes_owed: dict[str, float] = {}
         # Where drop_reaped_reproof_counts starts its walk; it moves on one account each pass.
         self._reaped_drop_start = 0
         # Boot-time Kerberos acceptor preflight outcome (ADR 0068 §9): None = usable (or the
@@ -13338,6 +13337,9 @@ class AuthService:
         * ``_reproof_session_failures`` — the BACKLOG #1138 per-session re-proof budget. Stranded,
           any rotation would hand the session a fresh budget of guesses.
 
+        Deliberately NOT moved: ``_revokes_owed`` (BACKLOG #8289), since an owed hash never reaches
+        a rotation; :meth:`_owe_revoke` says why.
+
         Deadlines and values are carried, never refreshed: a rotation must not extend anything.
         """
         # Constant-time (ASVS 11.2.4, BACKLOG #1167): `h` and `old_hash` are session token hashes,
@@ -13487,19 +13489,23 @@ class AuthService:
         no window, since the rotation's own revoke happens after the window closed and a ceremony
         may have none.
 
-        A ``stamped`` revoke the store refuses is recorded by :meth:`_owe_stamped_revoke`
-        (BACKLOG #8289)."""
+        A ``stamped`` revoke that does not land is recorded by :meth:`_owe_revoke` (BACKLOG #8289),
+        whatever it raised: each such hash is owed before its revoke is asked, and the record is
+        dropped only when a revoke here lands. So a refusal this method answers, and any other
+        exception or cancel, which propagates, leaves a stamped hash not yet revoked owed. An
+        unstamped revoke, after a refused rotation or lapse check, is not recorded."""
+        hashes = [h for h in (old_hash, new_hash) if h is not None]
+        if stamped:
+            for token_hash in hashes:
+                self._owe_revoke(token_hash)
         refused: list[str] = []
-        for token_hash in (old_hash, new_hash):
-            if token_hash is None:
-                continue
+        for token_hash in hashes:
             try:
                 await self._store.revoke_session(token_hash)
             except _session_write_errors() as exc:
                 refused.append(type(exc).__name__)
-                if stamped:
-                    self._owe_stamped_revoke(token_hash)
             else:
+                self._revokes_owed.pop(token_hash, None)
                 self._forget_reproof_counts((token_hash,))
         outcome = (
             f"a revoke was refused too ({', '.join(refused)})" if refused else "it was revoked"
@@ -14013,33 +14019,40 @@ class AuthService:
             return False
         return user is not None and not user.disabled
 
-    def _owe_stamped_revoke(self, token_hash: str) -> None:
-        """Record that the store refused to revoke a stamped ``token_hash`` (BACKLOG #8289).
+    def _owe_revoke(self, token_hash: str) -> None:
+        """Record that a stamped ``token_hash`` is owed a revoke :meth:`_revoke_unrotated` asked the
+        store for and that has not landed (BACKLOG #8289).
 
         A ceremony's stamp window revokes the hash it stamped when anything raises before the
         rotation. Under a fault where the stamp's write committed and then raised, and every later
         write is refused, that revoke is refused too, and the row would stay live, stamped and
-        unrotated. This revoke needs no store write: :meth:`_load_session` resolves the hash to
-        nothing from here on, in this process, and asks the store again on each load
-        (:meth:`_owed_revoke_refuses`). Kept for one absolute session lifetime, which no session row
-        outlives; expired entries are dropped here, so the map holds only refusals that recent."""
+        unrotated. This revoke needs no
+        store write: :meth:`_load_session` resolves the hash to nothing from here on, in this
+        process, and asks the store again on each load (:meth:`_owed_revoke_refuses`). Kept for one
+        absolute session lifetime, which no session row outlives; expired entries are dropped here,
+        so the map holds only debts that recent.
+
+        Deliberately not moved by :meth:`_rekey_token_state`: a rotation loads the session through
+        :meth:`_load_session` first, which resolves an owed hash to nothing, so the rotation never
+        re-keys one."""
         now = time.monotonic()
-        _prune_grants(self._stamped_revokes_owed, now)
-        self._stamped_revokes_owed[token_hash] = now + self._settings.session_absolute_hours * 3600
+        _prune_grants(self._revokes_owed, now)
+        self._revokes_owed[token_hash] = now + self._settings.session_absolute_hours * 3600
 
     async def _owed_revoke_refuses(self, token_hash: str) -> bool:
-        """Whether ``token_hash`` is owed a stamped revoke (:meth:`_owe_stamped_revoke`), so it
-        resolves nothing, whether or not this call's revoke lands. Each call asks the store to
-        revoke it again; once that lands the debt is dropped, since the store row now refuses it
-        by itself. A refusal that
-        :func:`_session_write_errors` names keeps the debt and is logged at DEBUG, since a fault
-        that refuses it refuses much else too; any other exception propagates, as from the store's
-        own read below. The log names the session's 12-character ref only."""
-        deadline = self._stamped_revokes_owed.get(token_hash)
+        """Whether ``token_hash`` is owed a revoke (:meth:`_owe_revoke`), so it resolves nothing,
+        whether or not this call's revoke lands. Each call asks the store to revoke it again; once
+        that lands the debt is dropped, since the store row now refuses it by itself. A refusal
+        that :func:`_session_write_errors` names keeps the debt and is logged at DEBUG, since the
+        first failure was logged at WARNING or above, or raised, where :meth:`_revoke_unrotated`
+        met it, and a fault that refuses it refuses much else too; any other exception propagates,
+        as from the store's own read below, and the debt stays. The log names the session's
+        12-character ref only."""
+        deadline = self._revokes_owed.get(token_hash)
         if deadline is None:
             return False
         if deadline <= time.monotonic():
-            self._stamped_revokes_owed.pop(token_hash, None)
+            self._revokes_owed.pop(token_hash, None)
             return False
         try:
             await self._store.revoke_session(token_hash)
@@ -14050,10 +14063,10 @@ class AuthService:
                 type(exc).__name__,
             )
             return True
-        self._stamped_revokes_owed.pop(token_hash, None)
+        self._revokes_owed.pop(token_hash, None)
         self._forget_reproof_counts((token_hash,))
         _log.info(
-            "auth: session %s, whose stamped revoke the store had refused, is now revoked",
+            "auth: the store has now accepted the owed revoke of session %s",
             token_hash[:_SESSION_REF_LEN],
         )
         return True
@@ -14070,8 +14083,9 @@ class AuthService:
         The account's session epoch is checked where the account is read, in
         :meth:`identity_for_token` and :meth:`list_sessions`, so this costs no extra statement.
 
-        ``None`` too, with no read, for a hash :meth:`_owed_revoke_refuses` (BACKLOG #8289)."""
-        if token_hash in self._stamped_revokes_owed and await self._owed_revoke_refuses(token_hash):
+        ``None`` too, with no read, for a hash :meth:`_owed_revoke_refuses` (BACKLOG #8289), and
+        for one owed a revoke while this read was in flight."""
+        if token_hash in self._revokes_owed and await self._owed_revoke_refuses(token_hash):
             return None
         try:
             session = await self._store.get_session(token_hash)
@@ -14084,6 +14098,8 @@ class AuthService:
             return None
         if not await self._session_row_holds(session, self._store.row_sealer()):
             return None
+        if token_hash in self._revokes_owed:
+            return None  # owed while the read above was awaited
         return session
 
     async def _session_row_holds(self, session: SessionRecord, sealer: AnyRowSealer | None) -> bool:
@@ -14271,7 +14287,8 @@ class AuthService:
         meanwhile is re-raised after it, so that cancel then replaces the caller's exception, as it
         does for :func:`_write_through_cancellation`'s own callers. ``True`` when the revoke
         landed. A revoke that fails outside the errors :meth:`_revoke_unrotated` takes is logged
-        and reads as not landed, so that failure never replaces the caller's exception."""
+        and reads as not landed, so that failure never replaces the caller's exception; the hash
+        stays owed (:meth:`_owe_revoke`), as for a refusal."""
         landed: list[bool] = []
 
         async def revoke() -> None:
