@@ -378,6 +378,39 @@ async def test_every_other_oidc_route_reject_records_the_client(
     assert rows[0]["client"] == "192.0.2.47"
 
 
+@pytest.mark.parametrize("leg", ["start", "callback"])
+@pytest.mark.parametrize(
+    ("modes", "audited"), [(("cors", "navigate"), 1), (("navigate", "cors"), 0)]
+)
+async def test_oidc_disagreeing_mode_lines_keep_their_audit(
+    engine: Engine, leg: str, modes: tuple[str, str], audited: int
+) -> None:
+    """RED when: disagreeing ``Sec-Fetch-Mode`` lines on a sign-in leg are refused before the leg's
+    audited ``non_navigation_fetch`` refusal, which recorded a first line of ``cors`` before vault
+    BACKLOG #3782; or when such a request is let through un-refused.
+
+    Both orders are refused with the disagreeing-lines 403. A first line of ``navigate`` was never
+    audited, so that arm is the negative control: the row is restored, not added."""
+    service = _oidc_service(engine)
+    await service.initialize()
+    headers = [("Sec-Fetch-Site", "same-origin"), *(("Sec-Fetch-Mode", m) for m in modes)]
+    async with _oidc_client(engine, service, peer="192.0.2.47") as c:
+        if leg == "start":
+            r = await c.post("/ui/oidc/start", headers=headers, follow_redirects=False)
+        else:
+            r = await c.get(
+                "/ui/oidc/callback?code=abc&state=xyz", headers=headers, follow_redirects=False
+            )
+    assert r.status_code == 403, (r.status_code, r.text)
+    assert "conflicting Sec-Fetch-Mode lines rejected" in r.text
+    rows = [
+        a
+        for a in await engine.store.list_audit(action="auth.login_failed")
+        if json.loads(a["detail"] or "{}").get("reason") == "non_navigation_fetch"
+    ]
+    assert len(rows) == audited, rows
+
+
 @pytest.mark.parametrize(
     "query",
     ["?error=access_denied", "?error=access_denied&state=forged", "?code=abc", "?state=forged"],

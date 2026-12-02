@@ -486,7 +486,11 @@ async def test_disagreeing_fetch_metadata_lines_get_one_ruling(name: str, method
     whatever the site says.
 
     Controls: the same two values sent once each are judged on that value (the cross-site
-    navigation passes the middleware), so the refusal is the disagreement."""
+    navigation passes the middleware), so the refusal is the disagreement.
+
+    The middleware passes a sign-in leg disagreeing ``Sec-Fetch-Mode`` lines it passed before, so
+    the leg refuses them after its audit; ``test_sso_disagreeing_mode_lines_keep_their_audit``
+    drives that leg, and those arms are skipped here."""
     refusal = webconsole_auth.conflicting_lines_refusal(name)
     navigation = {
         "sec-fetch-mode": "navigate",
@@ -497,7 +501,10 @@ async def test_disagreeing_fetch_metadata_lines_get_one_ruling(name: str, method
         others = [(h, v) for h, v in navigation.items() if h != name]
         for lines in (_OTHER_FETCH_PAIRS[name], _OTHER_FETCH_PAIRS[name][::-1]):
             headers = [("sec-fetch-site", site), *others, *((name, v) for v in lines)]
-            for path in ("/ui/sso", "/ui/oidc/start"):
+            for path in ("/ui/sso", "/ui/oidc/start", "/ui/login"):
+                route = (method, path)
+                if name == "sec-fetch-mode" and route in webconsole_auth.SIGN_IN_MODE_AUDIT_ROUTES:
+                    continue
                 answer = await fetch_metadata_answer(method, headers, path=path)
                 assert answer == (403, refusal.encode()), (site, lines, path)
             request = origin_check_request(method, [("host", "t"), *headers])
@@ -562,7 +569,7 @@ def test_no_console_module_reads_a_fetch_metadata_header_by_its_first_line() -> 
     routes = package / "routes"
     for module, reads in (("sso.py", 1), ("oidc.py", 2)):
         text = (routes / module).read_text(encoding="utf-8")
-        assert text.count('request_header_line(request, "sec-fetch-mode")') == reads, module
+        assert text.count("sign_in_fetch_mode(request)") == reads, module
 
 
 async def test_login_with_neither_header_fails_closed_without_setting_a_cookie(

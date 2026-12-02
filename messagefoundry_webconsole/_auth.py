@@ -84,6 +84,8 @@ __all__ = [
     "ONE_LINE_HEADERS",
     "conflicting_lines_refusal",
     "request_header_line",
+    "SIGN_IN_MODE_AUDIT_ROUTES",
+    "sign_in_fetch_mode",
     "register_ui_action",
     "rekey_continuations",
     "rotation_comes_first",
@@ -815,12 +817,41 @@ def request_header_line(request: Request, name: str) -> str | None:
     rather than judged on one of them: ``headers.get`` reads the first line and the middleware
     walks them all, so judging one line let two checks rule on different values of one request
     (vault BACKLOG #3782, after #3316 item 2). The middleware refuses the same requests for its
-    four ``Sec-Fetch-*`` headers, so on those the two agree on every request either one sees.
+    four ``Sec-Fetch-*`` headers, except the disagreeing ``Sec-Fetch-Mode`` lines it passes to a
+    sign-in leg, which :func:`sign_in_fetch_mode` refuses there after the leg's audit.
     """
     values = request.headers.getlist(name)
     if _header_lines_disagree(values):
         raise HTTPException(status.HTTP_403_FORBIDDEN, conflicting_lines_refusal(name))
     return values[0] if values else None
+
+
+#: The sign-in legs whose own ``Sec-Fetch-Mode`` read writes an audited ``non_navigation_fetch``
+#: refusal, behind their rate limiter, as ``(method, path)``. The fetch-metadata middleware passes
+#: these a request whose only fault is disagreeing ``Sec-Fetch-Mode`` lines, so the route still
+#: audits it (vault BACKLOG #3782); :func:`sign_in_fetch_mode` then refuses it there.
+SIGN_IN_MODE_AUDIT_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {("GET", "/ui/sso"), ("POST", "/ui/oidc/start"), ("GET", "/ui/oidc/callback")}
+)
+
+
+def sign_in_fetch_mode(request: Request) -> tuple[str | None, HTTPException | None]:
+    """A sign-in leg's ``Sec-Fetch-Mode`` read: the first line, and the 403 to raise when the lines
+    disagree, else ``None``.
+
+    The first line is what the leg's audit is decided on, as before vault BACKLOG #3782: a request
+    whose first line is not ``navigate`` writes the leg's ``non_navigation_fetch`` row, and its
+    limiter charge, as it did when the route read that line alone. Lines that disagree are then
+    refused with the 403 :func:`request_header_line` gives, after that audit and whatever the
+    first line says, so the request is refused on every leg that reaches this read and the audit
+    is written only where it was before."""
+    values = request.headers.getlist("sec-fetch-mode")
+    refusal = None
+    if _header_lines_disagree(values):
+        refusal = HTTPException(
+            status.HTTP_403_FORBIDDEN, conflicting_lines_refusal("sec-fetch-mode")
+        )
+    return (values[0] if values else None), refusal
 
 
 def _sec_fetch_site(request: Request) -> str | None:

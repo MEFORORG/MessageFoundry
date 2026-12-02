@@ -235,6 +235,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._auth import (
     _CROSS_ORIGIN_FETCH,
+    SIGN_IN_MODE_AUDIT_ROUTES,
     _header_lines_disagree,
     browser_hardening_enabled,
     conflicting_lines_refusal,
@@ -368,17 +369,23 @@ class UiFetchMetadataMiddleware:
     **ABSENT IS ALLOWED, AND THAT IS THE LOAD-BEARING HALF.** ``Sec-Fetch-Site`` is browser-populated:
     an old browser, an out-of-band reporting agent, and every non-browser client omit it entirely.
     Failing closed on absence would refuse the shipped Windows tray's own ``GET /ui`` probe, which
-    builds its client with no headers at all. So this rejects only a header that is PRESENT and says
-    cross-site or same-site.
+    builds its client with no headers at all. So the cross-site rules below reject only a header
+    that is PRESENT and says cross-site or same-site. The one refusal that does not wait for it is
+    the disagreeing-lines rule next.
 
     **LINES THAT DISAGREE ARE REFUSED, ON EVERY METHOD, for each of ``Sec-Fetch-Site``,
-    ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` and ``Sec-Fetch-User``.** A browser sets each header
-    once. This walk used to keep the last line while ``_auth``'s checks and the sign-in routes read
-    the first, so two checks could rule on different values of one request. Both now refuse such a
-    request with the same 403 (``_auth.request_header_line``; vault BACKLOG #3316 item 2 for the
-    site, #3782 for the other three), and repeated lines with one value are that value. This
-    refuses only requests carrying two values of one header, which no browser sends, so the
-    absence rule below is unchanged.
+    ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` and ``Sec-Fetch-User``, WHETHER OR NOT
+    ``Sec-Fetch-Site`` ARRIVED.** A browser sets each header once. This walk used to keep the last
+    line while ``_auth``'s checks and the sign-in routes read the first, so two checks could rule on
+    different values of one request. Repeated lines with one value are that value. A request with no
+    ``Sec-Fetch-Site`` but two different ``Sec-Fetch-Mode`` lines was passed before vault BACKLOG
+    #3782 and is refused now, so the absence rule above no longer covers a request carrying two
+    values of one header; no browser sends one. The refusal is this walk's 403, except on a sign-in
+    leg (``_auth.SIGN_IN_MODE_AUDIT_ROUTES``), which this walk passes a request whose only fault is
+    disagreeing ``Sec-Fetch-Mode`` lines, where it passed that request before #3782: the leg refuses
+    it with the same text after the audit it wrote then (``_auth.sign_in_fetch_mode``). The route
+    reads of ``Sec-Fetch-Site`` (``_auth.request_header_line``) refuse disagreeing lines with the same
+    403 (vault BACKLOG #3316 item 2). No route reads ``Sec-Fetch-Dest`` or ``Sec-Fetch-User``.
 
     **403, NEVER 404.** The tray classifies 404 as DISABLED and every other status as ENABLED, so a
     404 here would make it report a healthy console as switched off. A later "return 404 rather than
@@ -436,11 +443,14 @@ class UiFetchMetadataMiddleware:
             name = bytes(key)
             if name in lines:
                 lines[name].append(bytes(value).decode("latin-1"))
-        for name, values in lines.items():
-            if _header_lines_disagree(values):
-                refusal = conflicting_lines_refusal(name.decode("latin-1"))
-                await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
+        disagreeing = [name for name, values in lines.items() if _header_lines_disagree(values)]
+        if disagreeing:
+            if self._route_audits_mode_conflict(scope, lines, disagreeing):
+                await self.app(scope, receive, send)
                 return
+            refusal = conflicting_lines_refusal(disagreeing[0].decode("latin-1"))
+            await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
+            return
         # By name, never by position, so reordering the walk cannot hand one header's value to
         # another's check.
         one = {name: values[0] if values else None for name, values in lines.items()}
@@ -455,6 +465,31 @@ class UiFetchMetadataMiddleware:
         await PlainTextResponse("cross-site request rejected", status_code=403)(
             scope, receive, send
         )
+
+    @staticmethod
+    def _route_audits_mode_conflict(
+        scope: Scope, lines: dict[bytes, list[str]], disagreeing: list[bytes]
+    ) -> bool:
+        """Whether a request with disagreeing lines goes on to a sign-in leg, which refuses it
+        itself after its audit (vault BACKLOG #3782), rather than taking the 403 here.
+
+        Only a request this walk passed before #3782 goes on: ``Sec-Fetch-Mode`` lines disagree,
+        ``Sec-Fetch-Site`` lines do not, the method and path are one of
+        ``_auth.SIGN_IN_MODE_AUDIT_ROUTES``, and the request passes the rule below with the LAST
+        line of each header, as this walk then kept them. Such a request reached the leg's audited
+        ``non_navigation_fetch`` refusal, and ``_auth.sign_in_fetch_mode`` still writes that row and
+        refuses it. Every other disagreeing request is refused here, unaudited, as before."""
+        if b"sec-fetch-mode" not in disagreeing or b"sec-fetch-site" in disagreeing:
+            return False
+        method = str(scope.get("method", ""))
+        if (method, scope.get("path", "")) not in SIGN_IN_MODE_AUDIT_ROUTES:
+            return False
+        last = {name: values[-1] if values else None for name, values in lines.items()}
+        site = last[b"sec-fetch-site"]
+        if site is None or site not in _CROSS_ORIGIN_FETCH:
+            return True
+        mode, dest, user = last[b"sec-fetch-mode"], last[b"sec-fetch-dest"], last[b"sec-fetch-user"]
+        return _is_safe_top_level_navigation(site, mode, dest, user, method)
 
 
 class UiSecurityHeadersMiddleware:

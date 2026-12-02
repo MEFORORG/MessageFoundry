@@ -959,6 +959,62 @@ async def test_sso_cross_site_hygiene(engine: Engine, monkeypatch: pytest.Monkey
         assert r.status_code == 303 and r.headers["location"] == "/ui"
 
 
+@pytest.mark.parametrize(
+    ("site", "modes", "audited", "charged"),
+    [
+        # The reproduction: the fetch-metadata walk kept the last line and passed it, and the route
+        # read the first, so it was charged and audited before #3782, and still is.
+        ("cross-site", ("cors", "navigate"), True, True),
+        ("same-origin", ("cors", "navigate"), True, True),
+        # A first line of navigate was never audited: the route went on to sign in. Charged, as it
+        # was, and now refused.
+        ("same-origin", ("navigate", "cors"), False, True),
+        # The walk refused this before #3782 too (its last line, cors, is no cross-site
+        # navigation), so the route never ran: no charge and no row.
+        ("cross-site", ("navigate", "cors"), False, False),
+    ],
+)
+async def test_sso_disagreeing_mode_lines_keep_their_audit(
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    site: str,
+    modes: tuple[str, str],
+    audited: bool,
+    charged: bool,
+) -> None:
+    """RED when: disagreeing ``Sec-Fetch-Mode`` lines at ``GET /ui/sso`` are refused before the
+    route's audited ``non_navigation_fetch`` refusal, which wrote a row and drew the limiter for
+    such a request before vault BACKLOG #3782; or when the request is let through un-refused.
+
+    Every arm is refused with the disagreeing-lines 403. The arms that were not audited, or not
+    charged, before #3782 are the negative controls: the audit is restored, not added."""
+    service = _sso_service(engine)
+    await service.initialize()
+    monkeypatch.setattr("messagefoundry.auth.service.kerberos_principal", lambda t, s: "jdoe")
+    calls: list[str | None] = []
+    allow = service.allow_login_attempt
+
+    def counting(client: str | None) -> bool:
+        calls.append(client)
+        return allow(client)
+
+    monkeypatch.setattr(service, "allow_login_attempt", counting)
+    headers = [
+        *_negotiate_headers().items(),
+        ("Sec-Fetch-Site", site),
+        ("Sec-Fetch-Dest", "document"),
+        ("Sec-Fetch-User", "?1"),
+        *(("Sec-Fetch-Mode", mode) for mode in modes),
+    ]
+    async with _client(engine, service) as c:
+        r = await c.get("/ui/sso", headers=headers)
+    refusal = "conflicting Sec-Fetch-Mode lines rejected"
+    assert r.status_code == 403 and refusal in r.text, (r.status_code, r.text)
+    rows = [d for d in await _kerberos_audits(engine) if "non_navigation_fetch" in d]
+    assert len(rows) == (1 if audited else 0), rows
+    assert len(calls) == (1 if charged else 0), calls
+
+
 async def test_sso_rate_limits_token_leg_only(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
