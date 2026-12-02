@@ -50,9 +50,11 @@ this line.**
   Only a request path built by hand reaches the defect: no id the console generates holds a `%`.
   A path holding `..`, or a `.` segment, which the browser would remove before following the
   redirect, or one past the re-auth page's 512-character cap on `next`, continues to the account
-  page instead. A route that maps its own continuation is unchanged: at least the mapped routes in
-  `routes/admin.py` and `routes/uploaded_logs.py`, and the edit-resend continuation in
-  `routes/core.py`, still build it from `request.url.path`. A seam change. (`BACKLOG #3771`)
+  page instead. A route that maps its own continuation is unchanged, so this fix does not reach
+  it: at least the mappings in `routes/admin.py` and `routes/uploaded_logs.py` that strip a suffix
+  from `request.url.path`, and the edit-resend continuation in `routes/core.py`, still build from
+  that path, and the role-edit mapping in `routes/admin.py` inserts the decoded role id unencoded.
+  A seam change. (`BACKLOG #3771`)
 
 ### Changed
 
