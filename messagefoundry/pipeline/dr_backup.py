@@ -3982,9 +3982,9 @@ def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
 #: the hold asks for.
 _WIN_SHARING_VIOLATION = 32
 #: The config dir refusal's cause and remedy for a sharing violation. As ``safe_exc`` renders the
-#: error, its class included, the text before the dir is then 143 characters, so a dir of up to
-#: 68 characters survives the ``dr_backup`` audit row's 200-character cut whole beside them, as
-#: long a dir as Windows' own text left room for (``tests/test_backup_runner.py`` pins it).
+#: error, a dir of up to 68 characters survives the ``dr_backup`` audit row's 200-character cut
+#: whole beside them, as long a dir as Windows' own text left room for
+#: (``tests/test_backup_runner.py`` pins that length, and that the docs row quotes this text).
 _HELD_OPEN_REASON = "in use by another process; close what holds it open, or include_config = false"
 
 

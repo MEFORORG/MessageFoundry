@@ -2353,6 +2353,16 @@ async def test_a_config_dir_another_handle_holds_open_for_delete_fails_naming_th
     assert "config/feed.py" in names  # the control
 
 
+def test_the_include_config_row_quotes_the_held_config_dir_refusal_as_the_code_gives_it() -> None:
+    """The ``include_config`` row of ``docs/CONFIGURATION.md`` quotes the cause and remedy the
+    refusal of a config dir another process holds open gives, so an operator who searches the
+    docs for the audit row's text finds it (vault BACKLOG #6573)."""
+    from messagefoundry.pipeline.dr_backup import _HELD_OPEN_REASON
+
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "CONFIGURATION.md").read_text("utf-8")
+    assert f"`{_HELD_OPEN_REASON}`" in doc
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="the final-path check is Windows-only")
 async def test_a_tar_failure_closes_the_handle_of_a_file_whose_final_path_cannot_be_read(
     tmp_path, key_b64, monkeypatch
