@@ -15,10 +15,11 @@ All notable changes to MessageFoundry are documented here. The format follows
 - **`[cluster.vip].address` refuses every address in `0.0.0.0/8`.** Only `0.0.0.0` was refused,
   so an address such as `0.1.2.3`, which is not valid as a destination, loaded as the floating
   address. A config that 0.5.3 loads with such an address now fails to load. (`BACKLOG #5132`)
-- **`[auth].oidc_allowed_username_domains` holding only blanks refuses at load, in both forms.**
-  A blank `MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS` over a real TOML list loaded as empty and
-  moved the UPN suffix check to `[auth].ad_domain`. Leave the variable unset to fall back.
-  (`BACKLOG #5131`)
+- **`[auth].oidc_allowed_username_domains` holding only blanks refuses at load, in both forms,
+  while `oidc_enabled` is on.** A blank `MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS` over a real TOML
+  list loaded as empty and moved the UPN suffix check to `[auth].ad_domain`. To fall back to
+  `ad_domain`, leave the setting unset in the file and the environment. Entries are now stripped
+  at load, in the TOML form too. (`BACKLOG #5131`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
