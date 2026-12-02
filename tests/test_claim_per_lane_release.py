@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""A per-lane claim leaves no claimed row stranded ``inflight`` when an error escapes the open
-step that runs after its commit (BACKLOG #5723), and the SQLite claims keep their order, bound
-their limits and stay inside SQLite's bound-variable limit (BACKLOG #5723 item 1, S05-72).
+"""How a per-lane claim settles an open failure, and what it leaves for a holder when an error
+escapes the open step that runs after its commit (BACKLOG #5723); and the SQLite claims keep their
+order, bound their limits and stay inside SQLite's bound-variable limit (BACKLOG #5723 item 1,
+S05-72).
 
-The pooled claim, ``claim_fifo_heads``, already releases every claimed row before it re-raises
-such an error (BACKLOG #5735). The per-lane claims, ``claim_ready``, ``claim_next_fifo`` and
-``claim_next_fifo_batch``, did not: a failed set-aside write, or an engine error in the
-dead-letter path, left the whole claimed batch ``inflight`` until ``reset_stale_inflight`` at the
-next start, rows already opened included. A cancellation still leaves them ``inflight``, as the
-pooled claim does. SQLite runs against a real store; the server backends run offline, with their
-connection stubbed, so the open step after the commit is the code under test.
+An engine error in the open step is set aside and logged, never raised (decision C1). The one
+error a per-lane claim, ``claim_ready``, ``claim_next_fifo`` or ``claim_next_fifo_batch``, still
+raises is a failed set-aside write. It then writes nothing more and hands every claimed ref to
+``held_out``, for a holder's ``repend_held`` (design M2, M3). No engine call site passes
+``held_out`` yet (the runner holder, design M4, is not built), so until it is those rows stay
+``inflight`` until ``reset_stale_inflight``. A cancellation leaves them ``inflight`` as well.
+SQLite runs against a real store; the server backends run offline, with their connection stubbed,
+so the open step after the commit is the code under test.
 """
 
 from __future__ import annotations

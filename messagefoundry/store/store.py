@@ -284,8 +284,8 @@ _RELEASE_CHUNK = 500
 # fail the claim with OperationalError.
 _CLAIM_ID_CHUNK = 500
 # BACKLOG #5723 approval change 3: refs per repend_held statement, sized by bound variables. The
-# read binds one per ref and the write two fixed values plus one per ref, so 900 keeps both under
-# the 999-variable limit of a SQLite older than 3.32.
+# read binds one per ref and the write four fixed values plus one per ref, so 900 keeps both under
+# the 999-variable limit of a SQLite older than 3.32 (995 refs is the most the write can take).
 _REPEND_REFS_PER_CHUNK = 900
 # ADR 0073: ownership-scoped reset lane-chunk bound (lane names per UPDATE's IN list). Keeps every
 # statement under the legacy SQLite 999-variable floor (and SQL Server's 2100) with room for the
@@ -16234,8 +16234,9 @@ class MessageStore:
         context and its own traceback (:func:`~messagefoundry.store.queue_tag.raise_bare`), so a key
         service's error it was raised under never travels with it. The holder re-pends the rows from
         ``held_out`` (:meth:`repend_held`). With ``held_out`` ``None`` the rows stay ``inflight``
-        until ``reset_stale_inflight``, as on ``main``; every engine call site passes a list. A
-        cancellation leaves them ``inflight`` too."""
+        until ``reset_stale_inflight``. No engine call site passes a list yet: the runner's holder
+        (design M4) is not built, so until it lands a failed set-aside leaves every claimed row
+        ``inflight`` until the next start. A cancellation leaves them ``inflight`` too."""
         if held_out is not None:
             held_out.extend((r["id"], stamp) for r in rows)
         items: list[OutboxItem] = []
@@ -16524,7 +16525,7 @@ class MessageStore:
         # the AlertSink that this store cannot (BACKLOG #1169). A payload that fails its row tag
         # is audited and alerted too (BACKLOG #2593), and so is one that is corrupt rather than
         # drift, its audit row naming that cause (BACKLOG #5884). An error that escapes leaves the
-        # head in flight for the holder, whose ref is in held_out (BACKLOG #5723).
+        # head in flight, its ref in held_out when the caller passed one (BACKLOG #5723).
         items = await self._open_per_lane([claimed], now, stamp, fifo=True, held_out=held_out)
         return items[0] if items else None
 
@@ -16558,7 +16559,7 @@ class MessageStore:
         stalls the lane and never reorders the surviving tail), mirroring :meth:`claim_ready`. A row
         that could not be opened for a reason that is not the row (BACKLOG #5735) ends the list
         instead, and it and every later claimed row are set aside (:meth:`_set_aside_claimed`).
-        An error that escapes leaves every claimed row for the holder (:meth:`_open_per_lane`), and
+        An error that escapes leaves every claimed row ``inflight`` (:meth:`_open_per_lane`), and
         a negative ``limit`` is refused (BACKLOG #5723).
         """
         check_claim_limit("limit", limit, 0)

@@ -227,12 +227,16 @@ def engine_fault(logger: logging.Logger, row_id: object, exc: BaseException) -> 
     """Log ``exc``, an engine error from a claim's open step, at ERROR with its traceback, and
     return a fresh :class:`ClaimEngineFault` for it (BACKLOG #5723 item 3).
 
-    The traceback is formatted here, from its frame summaries: file, line, function and source line
-    for each frame, never a local, and the error is named by its type, never its text, which can
-    echo a value. The record holds only that text, never the error or its traceback, so no handler
-    that keeps records keeps the claim's frames, and other rows' opened bodies in them, alive."""
+    The traceback is formatted here, from its frame summaries: file, line and function for each
+    frame, never a local and never a source line, whose lookup would read source files from disk on
+    the event loop. The error is named by its type, never its text, which can echo a value. The
+    record holds only that text, never the error or its traceback, so no handler that keeps records
+    keeps the claim's frames, and other rows' opened bodies in them, alive."""
     named = type(exc).__name__
-    frames = "".join(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
+    summary = traceback.StackSummary.extract(
+        traceback.walk_tb(exc.__traceback__), lookup_lines=False
+    )
+    frames = "".join(f'  File "{f.filename}", line {f.lineno}, in {f.name}\n' for f in summary)
     logger.error(
         "engine error opening claimed queue row %s (%s): not a store or key-service fault; the row"
         " is held back from delivery and never dead-lettered\nTraceback (most recent call last):"

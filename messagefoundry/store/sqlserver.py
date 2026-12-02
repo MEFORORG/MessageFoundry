@@ -503,8 +503,8 @@ _FIFO_HEADS_LANE_CHUNK = 500
 # ADR 0066 §3.1: release_claimed id-chunk bound (ids per UPDATE statement).
 _RELEASE_CHUNK = 500
 # BACKLOG #5723 approval change 3: refs per repend_held statement, sized by bound variables. Each ref
-# binds two values (id, stamp), plus four fixed values and two for the epoch guard: 900 refs bind
-# 1806, under the 2100-parameter cap, and 900 VALUES rows stay under the 1000-row cap.
+# binds two values (id, stamp), plus four fixed values and three for the resolve guard: 900 refs
+# bind 1807, under the 2100-parameter cap.
 _REPEND_REFS_PER_CHUNK = 900
 # BACKLOG #3256: the database server's clock as epoch seconds, the unit `upload_reservation.since` holds.
 # Microseconds since the epoch fit a BIGINT for about 292,000 years. Each reference to
@@ -12008,21 +12008,15 @@ class SqlServerStore(ServerCipherWalk):
             held_out.extend((d["id"], stamp) for d in claimed)
         items: list[OutboxItem] = []
         payload = ""
+        item: OutboxItem | None = None
         escaped: Exception | None = None
         try:
             for i, d in enumerate(claimed):
                 try:
                     payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-                except Exception as exc:  # noqa: BLE001 -- settled by the shared rule (#5723)
-                    if await self._dead_letter_unopenable(d, stage, exc) is None:
-                        continue
-                    if fifo:
-                        await self._set_aside_claimed(claimed[i:], now, stamp)
-                        break  # set aside with the rest of the lane: never deliver past it
-                    await self._set_aside_claimed([d], now, stamp)
-                    continue
-                items.append(
-                    OutboxItem(
+                    # Built inside the try, as SQLite and Postgres build theirs, so an engine
+                    # error here is settled by the shared rule too, never raised (#5723 C1).
+                    item = OutboxItem(
                         id=d["id"],
                         message_id=d["message_id"],
                         channel_id=d["channel_id"],
@@ -12034,11 +12028,20 @@ class SqlServerStore(ServerCipherWalk):
                         created_at=d["created_at"] if with_created_at else None,
                         claim_stamp=stamp,
                     )
-                )
+                except Exception as exc:  # noqa: BLE001 -- settled by the shared rule (#5723)
+                    if await self._dead_letter_unopenable(d, stage, exc) is None:
+                        continue
+                    if fifo:
+                        await self._set_aside_claimed(claimed[i:], now, stamp)
+                        break  # set aside with the rest of the lane: never deliver past it
+                    await self._set_aside_claimed([d], now, stamp)
+                    continue
+                items.append(item)
         except Exception as exc:  # noqa: BLE001 -- raised bare below, after the bodies are gone
             # No opened body stays reachable from the error's frames.
             items.clear()
             payload = ""
+            item = None
             escaped = exc
         if escaped is not None:
             try:
@@ -12101,22 +12104,20 @@ class SqlServerStore(ServerCipherWalk):
         self, refs: Sequence[ClaimRef], *, until: float, now: float | None = None
     ) -> RependReport:
         """Put back each held ref's row that is still ``inflight`` under the ref's own stamp, under
-        the claims' leader-epoch guard while an epoch is held, in one transaction (BACKLOG #5723
+        the fail-open resolve guard while an epoch is held, in one transaction (BACKLOG #5723
         design M2; the base protocol states the contract). One ``UPDATE ... FROM`` a ``VALUES`` list
         per chunk, ``OUTPUT inserted.id`` naming what it matched, then one read of every id it did
         not match. Each ref binds two values, so a chunk is :data:`_REPEND_REFS_PER_CHUNK` refs:
-        under the 1000-row ``VALUES`` cap and, with the four fixed values and the two epoch-guard
-        values, under the 2100-parameter cap. This backend's claims write no ``owner``, so a row in
+        with the four fixed values and the three resolve-guard values, under the 2100-parameter
+        cap. This backend's claims write no ``owner``, so a row in
         flight under another stamp is ``unaccounted``, never ``other_node``."""
         now = time.time() if now is None else now
         pairs = list(dict.fromkeys((str(rid), float(stamp)) for rid, stamp in refs))
         if not pairs:
             return RependReport()
-        epoch_guard = ""
-        epoch_args: tuple[Any, ...] = ()
-        if self._leader_epoch is not None:
-            epoch_guard = _EPOCH_GUARD_CLAIM
-            epoch_args = (self._lease_key, self._leader_epoch)
+        # The resolve guard, fail-open (ADR 0157 C2): a put-back that a missing lease row refused
+        # would strand the row inflight, and the stamp term already keeps it off a successor's claim.
+        _output, epoch_guard, epoch_args = self._resolve_guard()
         matched: list[str] = []
         current: dict[str, tuple[str, float, str | None]] = {}
         async with self._acquire() as conn, self._cursor(conn) as cur:

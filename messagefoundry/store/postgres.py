@@ -6288,7 +6288,7 @@ class PostgresStore(ServerCipherWalk):
         self, refs: Sequence[ClaimRef], *, until: float, now: float | None = None
     ) -> RependReport:
         """Put back each held ref's row that is still ``inflight`` under the ref's own stamp, owned
-        by this node, under the claims' leader-epoch guard while an epoch is held, in one
+        by this node, under the fail-open resolve guard while an epoch is held, in one
         transaction (BACKLOG #5723 design M2; the base protocol states the contract). One
         ``unnest`` statement per :data:`_REPEND_REFS_PER_CHUNK` refs with ``RETURNING`` the ids it
         matched, then one read of every id it did not match, to sort it."""
@@ -6296,11 +6296,9 @@ class PostgresStore(ServerCipherWalk):
         pairs = list(dict.fromkeys((str(rid), float(stamp)) for rid, stamp in refs))
         if not pairs:
             return RependReport()
-        epoch_guard = ""
-        extra: list[Any] = []
-        if self._leader_epoch is not None:
-            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=8, h=9)
-            extra = [self._lease_key, self._leader_epoch]
+        # The resolve guard, fail-open (ADR 0157 C2): a put-back that a missing lease row refused
+        # would strand the row inflight, and the stamp term already keeps it off a successor's claim.
+        epoch_guard, extra = self._resolve_guard(8)
         sql = (
             "UPDATE queue q SET status=$1, attempts=GREATEST(q.attempts - 1, 0),"
             " next_attempt_at=$2, updated_at=$3, owner=NULL, lease_expires_at=NULL"
