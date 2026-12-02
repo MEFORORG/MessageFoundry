@@ -724,6 +724,117 @@ async def test_a_cancelled_start_does_not_wait_on_a_probe_thread() -> None:
         release.set()
 
 
+class _Held:
+    """Something a probe holds while it runs, as it would hold the token and its client."""
+
+
+async def test_a_failed_probes_frames_are_freed_without_the_collector() -> None:
+    """A delivered raise's traceback holds the probe's frames, the token among them: once the
+    preflight returns, none is reachable, with no collector pass to break a cycle."""
+    import gc
+    import weakref
+
+    refs: list[weakref.ref[_Held]] = []
+
+    def fail(consumer: VaultConsumer) -> VaultTokenReading:
+        held = _Held()
+        refs.append(weakref.ref(held))
+        raise ValueError("synthetic probe failure")
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        [hop] = await run_vault_privilege_preflight(
+            _VAULT_SETTINGS, _AuditStore(), enforcing=False, over_grant_accepted=False, probe=fail
+        )
+        assert hop.unexcused == ("ValueError",)
+        [ref] = refs
+        assert ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_a_raise_after_the_loop_closed_is_a_warning_naming_only_its_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nobody reads a raise that lands after a cancelled start's loop closed, so it is logged: at
+    WARNING, by its type, with none of its text."""
+    started = threading.Event()
+    release = threading.Event()
+    ran_on: list[threading.Thread] = []
+
+    def late(consumer: VaultConsumer) -> VaultTokenReading:
+        ran_on.append(threading.current_thread())
+        started.set()
+        release.wait(10)
+        raise ValueError("synthetic secret text")
+
+    async def cancel_the_start() -> None:
+        task = asyncio.create_task(
+            run_vault_privilege_preflight(
+                _VAULT_SETTINGS,
+                _AuditStore(),
+                enforcing=True,
+                over_grant_accepted=False,
+                probe=late,
+            )
+        )
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(cancel_the_start())
+    finally:
+        loop.close()
+    with caplog.at_level(logging.DEBUG, logger=vault_preflight.log.name):
+        release.set()
+        [thread] = ran_on
+        thread.join(10)
+        assert not thread.is_alive()
+    late_lines = [r for r in caplog.records if r.name == vault_preflight.log.name]
+    assert [(r.levelno, "ValueError" in r.getMessage()) for r in late_lines] == [
+        (logging.WARNING, True)
+    ]
+    assert "synthetic secret text" not in caplog.text
+
+
+def test_no_probe_raise_text_reaches_any_log_in_asyncio_debug_mode(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Debug mode logs a callback's arguments when it runs slow; a slow-callback bound of zero
+    makes every callback slow, so a raise handed to the loop as an argument would be logged."""
+
+    def fail(consumer: VaultConsumer) -> VaultTokenReading:
+        raise ValueError("synthetic secret text")
+
+    async def start() -> None:
+        asyncio.get_running_loop().slow_callback_duration = 0
+        with pytest.raises(VaultPrivilegeError):
+            await run_vault_privilege_preflight(
+                _VAULT_SETTINGS,
+                _AuditStore(),
+                enforcing=True,
+                over_grant_accepted=False,
+                probe=fail,
+            )
+
+    with caplog.at_level(logging.DEBUG):
+        asyncio.run(start(), debug=True)
+    # The positive control: debug mode logged the slow callbacks, so a quiet logger cannot pass.
+    assert any(r.name == "asyncio" and "Executing" in r.getMessage() for r in caplog.records)
+    # The asyncio log shortens a long argument to its two ends, so look for each end.
+    assert "synthetic" not in caplog.text
+    assert "secret text" not in caplog.text
+
+
 async def test_the_probes_run_side_by_side(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two probes that each wait for the other finish only if they run at once."""
     monkeypatch.setattr(vault_preflight, "vault_consumers", lambda settings: [_STORE, _KV])

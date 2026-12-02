@@ -1303,9 +1303,9 @@ the opt-out does not lift it.
 The probes run side by side, and `serve` waits for each one to finish; the preflight never turns a
 probe into a timeout by itself. A limit on the whole wait was considered and declined (ADR 0216,
 Amendment B). Only the Vault client's own per-request timeouts end a request, as they do for the
-store open, and they do not end everything: at least a DNS server that never answers, a reply that
-trickles in, or a hung read of the token file holds the start, before any listener binds, for as
-long as it lasts. If a start is cancelled while a probe runs, the start does not wait for it, but
+store open, and they do not end everything: at least a reply that trickles in, or a hung read of
+the token file holds the start, before any listener binds, for as long as it lasts. A name lookup
+the resolver gives up on is a network failure, which only warns. If a start is cancelled while a probe runs, the start does not wait for it, but
 the probe's thread runs on and may go on calling Vault with the token until the probe ends. A
 token whose `auth/token/lookup-self` is denied (a 403, so only a warning) cannot name its own
 policies, so whether it can rewrite them is not asked; its hop says so. What the preflight read of

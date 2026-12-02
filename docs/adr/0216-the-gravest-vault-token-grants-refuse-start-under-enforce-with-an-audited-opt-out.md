@@ -219,8 +219,8 @@ this amendment records the decision.
   timeout ends still reads as a timeout, which only warns. So declining the limit does not stop a
   token holding root from starting under `enforce` when the client's timeout ends its probe. Only the Vault client's own per-request
   timeouts end a request, as they do for the store open, and they do not end everything: at least
-  a DNS server that never answers, a reply that trickles in, or a hung read of the token file holds
-  the start for as long as it lasts.
+  a reply that trickles in, or a hung read of the token file holds the start for as long as it
+  lasts. A name lookup the resolver gives up on is a network failure, which only warns.
 
 The same PR also added to the refusing set this ADR's Decision lists, at least the grants that
 create, rewrite or delete the hop's own Transit key, more Transit key administration paths and more

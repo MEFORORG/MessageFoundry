@@ -204,7 +204,8 @@ async def _probe_all(
     client's timeout ends still reads as a timeout, which only warns (decision
     d20261202T202356290-48e563). Nothing here ends a probe early: only the client's own
     per-request timeouts end a request, as they do for the store open, and a hang they do not end,
-    such as a DNS server that never answers or a reply that trickles in, holds the start. Each probe
+    such as a reply that trickles in, holds the start. A name lookup the resolver gives up on is a
+    network failure, which only warns. Each probe
     runs on a daemon thread of its own, not the loop's default executor, so a start cancelled
     while a probe runs does not wait on it, nor does the interpreter's exit; the thread runs on,
     and may go on calling Vault with the token, until the probe ends."""
@@ -233,27 +234,40 @@ async def _probe_all(
 
         def run() -> None:
             # The thread only runs the probe and hands back its reading or whatever it raised, a
-            # raising log call inside the probe included. Nothing between the probe and the
-            # delivery logs or classifies, so nothing there can raise and leave the start waiting
-            # on this thread; the loop classifies and logs a raise (:func:`_probe_failed`).
+            # raising log call inside the probe included. Between the probe and the delivery,
+            # nothing there logs or classifies; the loop classifies and logs a raise
+            # (:func:`_probe_failed`).
             outcome: VaultTokenReading | BaseException
             try:
                 outcome = context.run(probe, consumer)
             except BaseException as exc:  # noqa: BLE001 - every raise is delivered, never a pass
                 outcome = exc
+
+            # Bound as a default, not passed as an argument: asyncio's debug mode logs a slow
+            # callback's arguments, and with them a raise's text.
+            def hand_over(delivered: VaultTokenReading | BaseException = outcome) -> None:
+                deliver(delivered)
+
             try:
-                loop.call_soon_threadsafe(deliver, outcome)
+                loop.call_soon_threadsafe(hand_over)
             except RuntimeError:  # the loop closed after a cancelled start stopped waiting
                 # Nobody waits on this thread any more, so a log call that raises here holds
-                # nothing up.
-                log.debug(
-                    "vault privilege preflight: %s finished after its loop closed", consumer.hop
-                )
+                # nothing up. A raise is named by its type only, as the loop would name it.
+                if isinstance(outcome, BaseException):
+                    log.warning(
+                        "vault privilege preflight: %s: the probe raised %s after its loop closed",
+                        consumer.hop,
+                        type(outcome).__name__,
+                    )
+                else:
+                    log.debug(
+                        "vault privilege preflight: %s finished after its loop closed",
+                        consumer.hop,
+                    )
             finally:
-                # A delivered raise's traceback holds this frame: dropping the frame's own
-                # reference to it leaves no cycle, so the probe's frames, the token and its client
-                # among them, are freed once the reading is built rather than at a GC pass.
-                del outcome
+                # A raise nobody reads is freed with this frame. One that is read is freed when
+                # the loop clears its traceback.
+                del outcome, hand_over
 
         try:
             threading.Thread(
@@ -268,7 +282,13 @@ async def _probe_all(
             return VaultTokenReading(problems=(problem,), unexcused=(type(exc).__name__,))
         outcome = await done
         if isinstance(outcome, BaseException):
-            return _probe_failed(consumer, outcome)
+            try:
+                return _probe_failed(consumer, outcome)
+            finally:
+                # Its traceback holds the probe's frames, the token among them, and this
+                # thread's frame, which reaches it back through ``done``: a cycle only a
+                # collector pass would free. Cleared once read, they are freed here.
+                outcome.__traceback__ = None
         return outcome
 
     return list(await asyncio.gather(*(one(c) for c in consumers)))
