@@ -159,7 +159,7 @@ promoting any of these gates to blocking; automated VEX generation.
 ## Amendment 2026-09-30 — a second engine SBOM, resolved on Windows
 
 **Finding.** The core lock carries `sys_platform` markers. `colorama` and `sspilib` install only on
-`win32`; `uvloop` installs everywhere else. `cyclonedx-py environment` lists what is installed, so the one
+`win32`; `uvloop` installs where its marker allows, which excludes at least `win32`. `cyclonedx-py environment` lists what is installed, so the one
 engine SBOM, built on `ubuntu-latest`, listed `uvloop` and left out the other two. The engine runs as a
 Windows service (`docs/SERVICE.md`) as well as in the Linux container. So a deploying site on Windows
 would have received an SBOM naming a package it does not run and missing two it does. Measured

@@ -1591,8 +1591,8 @@ time validating. When every worker is busy for the whole timeout, the validate n
 `pipeline/wiring_runner.py`. "Began" is decided when the timeout fires, not when the listener gets
 round to handling it. The run carries the timeout's deadline, read from the event loop's own clock
 (`loop.time()`) just before the timeout's timer is set from the same expression, so on asyncio's own
-loops, where that clock is `time.monotonic()`, the deadline is never the later of the two. On uvloop,
-which runs the engine on CPython outside Windows, the loop's clock is libuv's millisecond loop time;
+loops, where that clock is `time.monotonic()`, the deadline is never the later of the two. On uvloop
+(where the engine installs it is the `uvloop` marker in [`pyproject.toml`](../../pyproject.toml)), the loop's clock is libuv's millisecond loop time;
 that it shares `time.monotonic()`'s base, and that libuv rounds the timer by under a millisecond, are
 read from the libraries' design and were not measured. The worker, as its first act and under the run's lock, checks the deadline and whether the
 listener abandoned the run: if either holds, it records the run as not begun and returns without
