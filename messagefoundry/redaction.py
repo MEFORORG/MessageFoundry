@@ -738,8 +738,11 @@ _USERINFO_SPAN = len(_USERINFO_OPENER) + _USERINFO_TAIL_MAX + 1
 #:
 #: **Those figures predate the structured passes of BACKLOG #1711, which walk tokens in Python and
 #: cost more.** Measured when they landed: about 30 ms on a realistic 64 KiB FHIR Bundle and 50 to
-#: 65 ms on the worst shapes in ``tests/test_redaction_structured_shapes.py`` (which pins a linear-
-#: growth ratio and a 0.5 s ceiling per window), against about 5 ms for the HL7 passes alone. A line
+#: 65 ms on the worst shapes in ``tests/test_redaction_structured_shapes.py``, against about 5 ms for
+#: the HL7 passes alone. That file pins a linear-growth ratio and a bound per window. Since BACKLOG
+#: #4899 the bound is counted in walks of a test-owned yardstick, not seconds: 40 walks, about 0.5 s
+#: on the one box it was set on and proportionally more on a slower one, so it is no fixed number of
+#: milliseconds on the event loop. A line
 #: carrying no structured shape pays a few microseconds for their prefilters and nothing more.
 #:
 #: **BACKLOG #2079 added a second stage (:func:`redact`), which roughly doubles these on text that
