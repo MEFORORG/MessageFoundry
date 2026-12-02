@@ -3336,9 +3336,10 @@ _BARE_TOKENS_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
 @contextlib.contextmanager
 def without_bare_tokens() -> Iterator[None]:
     """Within it, every scrub here leaves a bare self-identifying token in place (BACKLOG #6131),
-    for a caller that compares two readings itself: the support bundle, which runs
-    :data:`_BARE_TOKEN` over the one it keeps, and the query filter, which leaves the token to the
-    credential filter after it. :func:`_hide_bare_tokens` says why. A switch
+    for a caller that compares two readings itself, at least: the support bundle, which runs
+    :data:`_BARE_TOKEN` over the one it keeps; the query filter, which leaves the token to the
+    credential filter after it; and :func:`readings_as_before_batch_20052`, for the audit tee.
+    :func:`_hide_bare_tokens` says why. A switch
     rather than an argument, so a test that stands in for :func:`scrub_credentials` keeps its
     signature."""
     token = _BARE_TOKENS_ON.set(False)
@@ -3362,12 +3363,36 @@ def without_escape_readings() -> Iterator[None]:
     reads as a union of it, the reading before BACKLOG #3038 step 5 and :func:`_pre_camel`'s,
     as a token key before "=" does. For the support bundle, whose own first layer and member mask read
     the label the escape reading wrote and printed a run-on value the bundle hid before (code
-    review, round four of this change); ``support/redact.py`` says what that leaves."""
+    review, round four of this change); ``support/redact.py`` says what that leaves. Also inside
+    :func:`readings_as_before_batch_20052`, for the audit tee."""
     token = _ESCAPE_READINGS_ON.set(False)
     try:
         yield
     finally:
         _ESCAPE_READINGS_ON.reset(token)
+
+
+@contextlib.contextmanager
+def readings_as_before_batch_20052() -> Iterator[None]:
+    """Within it, every scrub here reads as the code before batch 20052 did: without
+    :func:`_token_key_union` (BACKLOG #3038 step 5), so with none of its settle checks, without
+    hiding a bare token (:func:`without_bare_tokens`, BACKLOG #6131), and with each backslash escape
+    read as before (:func:`without_escape_readings`, BACKLOG #6297).
+
+    For the audit tee's field scrub and line choice (``store/audit_tee.py``), which compare
+    readings of a field and withhold it whole where they disagree. The new readings make some of
+    those readings agree, so without the switch the tee shipped scrubbed fields the code at
+    ``fc6df4db774`` withheld whole, with words that code hid on every sink (Lander hold on PR
+    3543). Inside it the tee chooses the line that code chose, measured on synthetic corpora, not
+    proven; the handlers still run the new readings over that line, and ``store/audit_tee.py``
+    says at least what the tee then leaves. ``tests/test_audit_tee_reads_as_before_batch_20052.py`` pins shapes it covers. An
+    improvement to the tee's own choice is left to work of its own."""
+    union = _TOKEN_KEY_UNION_ON.set(False)
+    try:
+        with without_bare_tokens(), without_escape_readings():
+            yield
+    finally:
+        _TOKEN_KEY_UNION_ON.reset(union)
 
 
 def _sub_pre_escape(
@@ -3377,7 +3402,8 @@ def _sub_pre_escape(
 
 
 #: False while :func:`token_key_decided_once` reads its readings again without
-#: :func:`_token_key_union`, which :func:`_one_reading` reads.
+#: :func:`_token_key_union`, and inside :func:`readings_as_before_batch_20052`; :func:`_one_reading`
+#: reads it.
 _TOKEN_KEY_UNION_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "messagefoundry_token_key_union_on", default=True
 )
