@@ -16,13 +16,16 @@ All notable changes to MessageFoundry are documented here. The format follows
   email transport dials it, not only the security notifier.** With
   `[auth].notify_security_events` off and the alert email transport configured (`email_smtp_host`,
   `email_from` and `email_to`), a relay off a non-empty list passed the start's relay check, which
-  then covered only the security notifier (`BACKLOG #5088`). Under
-  `[security].enforcement = enforce` with no waiver, the security-notification channel check then
-  refused the start with exit 2 anyway. Under `enforcement = warn`, or with
-  `[alerts].security_notifications_required = false`, the start went on and failed with a traceback
-  when the alert notifier refused to build. It now exits 2 before the API listens, naming the
-  settings and the remedy: list the relay, or point `email_smtp_host` at a listed host. The
-  `smtp_allowed_hosts` entry in `docs/CONFIGURATION.md` gives the full remedy. (`BACKLOG #6600`)
+  then covered only the security notifier (`BACKLOG #5088`). With no waiver, that is with
+  `[alerts].security_notifications_required` left `true`, and under
+  `[security].enforcement = enforce`, the security-notification channel check then refused the
+  start with exit 2 anyway. Under `enforcement = warn`, or with the waiver
+  (`security_notifications_required = false`), the start went on and failed with a traceback when
+  the alert notifier refused to build. The exception was an SMTP CA refusal: it dropped the email
+  transport before that build, and the start was refused naming the CA. It now exits 2 before the
+  API listens, naming the settings and the remedy: list the relay, or point `email_smtp_host` at a
+  listed host. The `smtp_allowed_hosts` entry in `docs/CONFIGURATION.md` gives the full remedy.
+  (`BACKLOG #6600`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
