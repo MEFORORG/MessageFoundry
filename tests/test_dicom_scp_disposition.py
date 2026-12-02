@@ -85,6 +85,11 @@ def _scu_cstore(port: int, data: bytes) -> int:
     assert assoc.is_established, "the association must be accepted; the C-STORE is under test"
     try:
         status = assoc.send_c_store(ds)
+        # As tests/test_dicom_scp.py's _scu_cstore: an empty Dataset is no valid response.
+        assert "Status" in status, (
+            "no valid C-STORE response: the association ended or timed out before one came, "
+            "or the response was invalid"
+        )
         return int(status.Status)
     finally:
         assoc.release()

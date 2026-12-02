@@ -752,7 +752,9 @@ def test_the_store_crl_is_refused_where_it_could_not_be_loaded(crl_bundle: str) 
     # A missing path is caught at LOAD too, naming [store].ssl_crl_file -- harden_crl_check would
     # catch it at store open but hard-codes the prefix "[tls] crl file" for every call site, so it
     # would report a store setting against the wrong config section.
-    with pytest.raises(ValueError, match=r"\[store\].ssl_crl_file path does not exist"):
+    with pytest.raises(
+        ValueError, match=r"\[store\].ssl_crl_file must be the path of an existing file"
+    ):
         _pg(ssl_root_cert=crl_bundle, ssl_crl_file=str(crl_bundle) + ".absent")
 
 

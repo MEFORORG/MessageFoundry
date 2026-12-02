@@ -35,6 +35,8 @@ from messagefoundry.auth.permissions import permissions_for_roles
 from messagefoundry.auth.service import AuthService
 from messagefoundry.config.models import ConnectorType
 from messagefoundry.config.settings import (
+    AlertRule,
+    AlertsSettings,
     ApprovalsSettings,
     AuthSettings,
     EgressSettings,
@@ -240,6 +242,93 @@ async def test_posture_with_no_graph_still_says_it_is_narrowed(engine: Engine) -
     assert POSTURE_NARROWED_TO_SCOPE in scoped.json()["loosenings_scope"]
     assert POSTURE_NARROWED_TO_SCOPE in scoped.json()["static_credential_hops_scope"]
     assert POSTURE_NARROWED_TO_SCOPE not in wide.json()["static_credential_hops_scope"]
+
+
+async def test_posture_labels_an_alert_rule_by_position_alone_for_a_scoped_reader(
+    engine: Engine,
+) -> None:
+    """BACKLOG #6638 item 1: a rule's id is operator free text, so it may name a connection outside
+    the reader's scope, and GET /alerts/rules shows such a reader no id. The credential-reminder
+    entry labels the rule by its position alone for that reader, so no byte of its answer holds the
+    other channel's name. The control: an all-channels reader reads the id whole."""
+    alerts = AlertsSettings(
+        rules=[AlertRule(id=f"hush {THEIRS} certs", event_type="cert_expiry", mute=True)]
+    )
+    service = await _service(engine)
+    await _user(service, "scoped", [Role.VIEWER.value], [MINE])
+    await _user(service, "wide", [Role.VIEWER.value], [ALL_CHANNELS])
+    async with _client(engine, service, alerts_settings=alerts) as c:
+        scoped = await c.get("/security/posture", headers=await _login(c, "scoped"))
+        wide = await c.get("/security/posture", headers=await _login(c, "wide"))
+    assert scoped.status_code == 200 and wide.status_code == 200
+    wide_risk = {e["switch"]: e["risk"] for e in wide.json()["loosenings"]}["alerts.rules"]
+    scoped_risk = {e["switch"]: e["risk"] for e in scoped.json()["loosenings"]}["alerts.rules"]
+    assert THEIRS in wide_risk and "rules[0] (id " in wide_risk
+    assert "rules[0]" in scoped_risk and "(id " not in scoped_risk
+    assert THEIRS not in scoped.text
+
+
+async def test_connection_metadata_withholds_the_labels_from_a_scoped_reader(
+    engine: Engine,
+) -> None:
+    """BACKLOG #6638 item 6: a connection's metadata labels are operator free text, which may name a
+    connection outside the reader's scope, so a channel-scoped reader of its own inbound is shown
+    none, with ``metadata_withheld`` saying why. The control: an all-channels reader reads them
+    whole, and its flag is false."""
+    reg = Registry()
+    reg.add_inbound(
+        build_inbound_connection(
+            MINE,
+            ConnectionSpec(ConnectorType.FILE, {"directory": "./mine"}),
+            router="r",
+            metadata={"runbook": f"if this stalls, check {THEIRS}"},
+        )
+    )
+    engine.add_registry(reg)
+    service = await _service(engine)
+    await _user(service, "scoped", [Role.VIEWER.value], [MINE])
+    await _user(service, "wide", [Role.VIEWER.value], [ALL_CHANNELS])
+    async with _client(engine, service) as c:
+        scoped = await c.get(f"/connections/{MINE}/metadata", headers=await _login(c, "scoped"))
+        wide = await c.get(f"/connections/{MINE}/metadata", headers=await _login(c, "wide"))
+    assert scoped.status_code == 200, scoped.text
+    assert wide.status_code == 200, wide.text
+    assert wide.json()["metadata"] == {"runbook": f"if this stalls, check {THEIRS}"}
+    assert wide.json()["metadata_withheld"] is False
+    assert scoped.json()["metadata"] is None
+    assert scoped.json()["metadata_withheld"] is True
+    assert THEIRS not in scoped.text
+
+
+async def test_connection_metadata_withholds_reply_from_from_a_scoped_reader(
+    engine: Engine,
+) -> None:
+    """BACKLOG #6638: an Http inbound's ``reply_from`` setting names an outbound, which a
+    channel-scoped reader may not reach, so such a reader of its own inbound gets it null, with
+    ``reply_from_withheld`` saying why. The control: an all-channels reader reads the name whole,
+    and its flag is false."""
+    reg = Registry()
+    reg.add_inbound(
+        build_inbound_connection(
+            MINE,
+            ConnectionSpec(ConnectorType.HTTP, {"port": 0, "reply_from": SHARED}),
+            router="r",
+        )
+    )
+    engine.add_registry(reg)
+    service = await _service(engine)
+    await _user(service, "scoped", [Role.VIEWER.value], [MINE])
+    await _user(service, "wide", [Role.VIEWER.value], [ALL_CHANNELS])
+    async with _client(engine, service) as c:
+        scoped = await c.get(f"/connections/{MINE}/metadata", headers=await _login(c, "scoped"))
+        wide = await c.get(f"/connections/{MINE}/metadata", headers=await _login(c, "wide"))
+    assert scoped.status_code == 200, scoped.text
+    assert wide.status_code == 200, wide.text
+    assert wide.json()["settings"]["reply_from"] == SHARED
+    assert wide.json()["reply_from_withheld"] is False
+    assert scoped.json()["settings"]["reply_from"] is None
+    assert scoped.json()["reply_from_withheld"] is True
+    assert SHARED not in scoped.text
 
 
 # --- GET /users ----------------------------------------------------------------------------------

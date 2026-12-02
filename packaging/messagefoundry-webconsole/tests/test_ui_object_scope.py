@@ -140,6 +140,38 @@ async def test_ui_flag_bad_direction_from_a_scoped_caller_is_the_audited_403(
     assert await engine.store.list_connection_flags() == set()
 
 
+async def test_ui_flag_bad_name_from_a_scoped_caller_is_the_audited_403(engine: Engine) -> None:
+    """BACKLOG #6638: the name was annotated, so a bad one answered 422 before the scope refusal and
+    a scoped caller's probe wrote no denial row. It now gets the audited 403, whose row names no
+    channel (BACKLOG #3031). The control: an all-channels caller still gets the 422, with no row."""
+    service = await auth_service(engine)
+    await _scoped(service, "dep", Role.DEPLOYMENT, ["IB_A"])
+    await provision(service, "wide", [Role.DEPLOYMENT.value])
+    async with ui_client(engine, service) as c:
+        await cookie_login(c, "dep")
+        r = await c.post(
+            "/ui/connections/IB A/flag",
+            data={"direction": "inbound", "flagged": "true"},
+            headers=SAME_ORIGIN,
+        )
+        assert r.status_code == 403, r.text[:300]
+        assert CONNECTION_DENIED_DETAIL in r.text, r.text[:300]
+        rows = await engine.store.list_audit(actor="dep", action="auth.channel_denied")
+        assert [(row["channel_id"], json.loads(row["detail"])) for row in rows] == [
+            (None, {"channel": None, "malformed_name": True})
+        ]
+    async with ui_client(engine, service) as c:
+        await cookie_login(c, "wide")
+        r = await c.post(
+            "/ui/connections/IB A/flag",
+            data={"direction": "inbound", "flagged": "true"},
+            headers=SAME_ORIGIN,
+        )
+        assert r.status_code == 422, r.text[:300]
+        assert await engine.store.list_audit(actor="wide", action="auth.channel_denied") == []
+    assert await engine.store.list_connection_flags() == set()
+
+
 async def test_ui_alerts_page_lists_only_rules_inside_the_scope(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:

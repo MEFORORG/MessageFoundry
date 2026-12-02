@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import errno
 import ftplib
 import inspect
 import ipaddress
@@ -45,6 +46,7 @@ from cryptography.x509.oid import NameOID
 from messagefoundry import pki
 from messagefoundry.config.models import ConnectorType, ContentType, Destination, Source
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.tls_policy import HopPosture, active_hop_posture
 from messagefoundry.config.wiring import Ftp, Sftp, WiringError
 from messagefoundry.keywrap import KeyWrapRefused
 from messagefoundry.redaction import safe_exc, safe_text
@@ -205,10 +207,18 @@ def _dest(
     base.update(over)
     spec = Sftp(**base) if protocol == "sftp" else Ftp(tls=protocol == "ftps", **base)
     assert spec.settings["protocol"] == protocol
-    d = build_destination(
-        Destination(name="OB_REMOTE", type=ConnectorType.REMOTEFILE, settings=spec.settings),
-        egress=EgressSettings(deny_by_default=False),
-    )
+    # Anonymous plain ftp is a cleartext hop, refused unstamped (BACKLOG #4527), so it builds under a
+    # non-enforcing posture, as serve stamps at [security].enforcement = warn. sftp and ftps stay
+    # unstamped, as before.
+    with (
+        active_hop_posture(HopPosture(enforcing=False))
+        if protocol == "ftp"
+        else contextlib.nullcontext()
+    ):
+        d = build_destination(
+            Destination(name="OB_REMOTE", type=ConnectorType.REMOTEFILE, settings=spec.settings),
+            egress=EgressSettings(deny_by_default=False),
+        )
     assert isinstance(d, RemoteFileDestination)
     return d
 
@@ -1378,9 +1388,12 @@ def test_plain_ftp_with_credentials_refused_even_with_escape(
 
 def test_plain_ftp_without_credentials_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MEFOR_ALLOW_INSECURE_TLS", raising=False)
-    dest = build_destination(
-        _ftp_dest(), egress=EgressSettings(deny_by_default=False)
-    )  # anonymous — nothing to leak
+    # Allowed as a credential matter only: the hop itself is cleartext, so it is judged on the hop
+    # posture, refused unstamped (BACKLOG #4527) and warned under a non-enforcing one.
+    with active_hop_posture(HopPosture(enforcing=False)):
+        dest = build_destination(
+            _ftp_dest(), egress=EgressSettings(deny_by_default=False)
+        )  # anonymous — nothing to leak
     assert isinstance(dest, RemoteFileDestination)
 
 
@@ -1477,6 +1490,14 @@ def test_ftps_connect_passes_context(monkeypatch: pytest.MonkeyPatch) -> None:
 # exchange) and ``FTP.voidcmd`` (the PBSZ and PROT replies) are replaced; the TLS wrap is the code
 # under test.
 
+#: The bound on the socket waits in these loopback tests, on both ends, and on each server thread's
+#: join. It only bounds a hang, so it is sized for a stalled runner, not for the ~30 ms handshake.
+#: At 5 s a runner-wide stall timed out the control handshake, before any session reuse ran (vault
+#: BACKLOG #8687 holds the CI sightings). Measured on Windows: a 6 s stall injected before either
+#: end's wrap reproduced both CI errors at 5 s; at 20 s stalls up to 15 s pass, and a longer one
+#: still fails. A server thread held 25 s failed in 40 s, inside the 60 s Linux pytest-timeout.
+_LOOPBACK_IO_TIMEOUT = 20.0
+
 
 class _LoopbackTlsServer:
     """Accepts ``count`` connections on loopback, completes a TLS handshake on each (on a fresh
@@ -1486,8 +1507,9 @@ class _LoopbackTlsServer:
     the client closes it, so it never resets one with unread data.
 
     Used as a context manager. Leaving it closes every client socket the test appended to
-    ``clients``, so a failing assert does not leave the thread waiting. ``error`` holds whatever the
-    serving thread raised, and ``finished`` whether it ended."""
+    ``clients`` and wakes a blocked ``accept``, so a failing assert does not leave the thread
+    waiting. ``error`` holds whatever the serving thread raised, and ``finished`` whether it
+    ended."""
 
     def __init__(
         self,
@@ -1516,7 +1538,7 @@ class _LoopbackTlsServer:
         self.error: Exception | None = None
         self.finished = False
         self._listener = socket.create_server(("127.0.0.1", 0))
-        self._listener.settimeout(5)
+        self._listener.settimeout(_LOOPBACK_IO_TIMEOUT)
         self.address = self._listener.getsockname()[:2]
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -1527,8 +1549,16 @@ class _LoopbackTlsServer:
     def __exit__(self, *exc: object) -> None:
         for sock in self.clients:
             sock.close()
+        # On Linux, close() alone does not wake an accept() blocked in another thread; shutdown()
+        # does. Windows refuses shutdown() on a listener as not connected, and its close() wakes
+        # the accept. Any other refusal is raised rather than read as that one.
+        try:
+            self._listener.shutdown(socket.SHUT_RDWR)
+        except OSError as exc:
+            if exc.errno != errno.ENOTCONN:
+                raise
         self._listener.close()
-        self._thread.join(5)
+        self._thread.join(_LOOPBACK_IO_TIMEOUT)
         self.finished = not self._thread.is_alive()
 
     def _serve(self) -> None:
@@ -1536,7 +1566,7 @@ class _LoopbackTlsServer:
         try:
             for _ in range(self._count):
                 raw, _peer = self._listener.accept()
-                raw.settimeout(5)
+                raw.settimeout(_LOOPBACK_IO_TIMEOUT)
                 held.append(raw)
                 if self._garbage:
                     raw.sendall(b"421 not a TLS server\r\n" * 4)
@@ -1561,28 +1591,33 @@ def _ftps_over_loopback(
     server: _LoopbackTlsServer,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    data_address: tuple[str, int] | None = None,
+    data_server: _LoopbackTlsServer | None = None,
 ) -> tuple[ftplib.FTP_TLS, ssl.SSLSocket]:
     """A session object of ``cls`` whose control channel is a real TLS connection to ``server``,
     built from the connector's own verifying context and secured with the real ``prot_p``, and whose
-    data connections are raw loopback connects to ``data_address`` (default: ``server``), appended
-    to ``server.clients``."""
+    data connections are raw loopback connects to ``data_server`` (default: ``server``), appended
+    to that server's ``clients``. A PROT P wrap detaches each raw socket, so the caller appends the
+    wrapped socket it keeps; one a failed wrap left attached is closed by leaving that server."""
     context = _ftps_ssl_context({"host": "localhost", "tls_ca_file": str(server.ca_file)})
     control = context.wrap_socket(
-        socket.create_connection(server.address, timeout=5), server_hostname="localhost"
+        socket.create_connection(server.address, timeout=_LOOPBACK_IO_TIMEOUT),
+        server_hostname="localhost",
     )
     server.clients.append(control)
     assert control.recv(1) == b"x"  # a reply on the control channel, as the login's would be
 
+    dialled = server if data_server is None else data_server
+
     def _raw_transfer(
         self: ftplib.FTP, cmd: str, rest: int | str | None = None
     ) -> tuple[Any, None]:
-        server.clients.append(socket.create_connection(data_address or server.address, timeout=5))
-        return server.clients[-1], None
+        sock = socket.create_connection(dialled.address, timeout=_LOOPBACK_IO_TIMEOUT)
+        dialled.clients.append(sock)
+        return sock, None
 
     monkeypatch.setattr(ftplib.FTP, "voidcmd", lambda self, cmd: "200 ok")
     monkeypatch.setattr(ftplib.FTP, "ntransfercmd", _raw_transfer)
-    ftp = cls(context=context, timeout=5)
+    ftp = cls(context=context, timeout=_LOOPBACK_IO_TIMEOUT)
     ftp.sock = control
     ftp.host = "localhost"
     ftp.prot_p()
@@ -1680,12 +1715,12 @@ def test_a_failed_data_handshake_closes_the_raw_socket(
         ) as junk,
     ):
         ftp, _control = _ftps_over_loopback(
-            remotefile._SessionReusingFtpTls, tls, monkeypatch, data_address=junk.address
+            remotefile._SessionReusingFtpTls, tls, monkeypatch, data_server=junk
         )
         ftp.context.sslsocket_class = _RecordingSslSocket
         with pytest.raises(ssl.SSLError):
             ftp.ntransfercmd("RETR a.hl7")
-        assert tls.clients[-1].fileno() == -1  # detached: the SSLSocket owned the descriptor
+        assert junk.clients[-1].fileno() == -1  # detached: the SSLSocket owned the descriptor
         assert closed == [True]  # and closed it when the handshake failed
     assert tls.finished and tls.error is None
     assert junk.finished and junk.error is None
@@ -1770,7 +1805,15 @@ class _FakeSSHClient:
     def get_transport(self) -> Any:
         # A host-key rejection arrives on a negotiated transport; why that matters to the connector
         # is stated in remotefile._sftp_slow_peer's docstring (BACKLOG #1999).
-        return SimpleNamespace(initial_kex_done=True, is_active=lambda: True)
+        # The server key is an approved one, for the host-key floor's backstop in _dial (BACKLOG
+        # #4648); tests/test_sftp_host_key_floor.py drives a weak one.
+        return SimpleNamespace(
+            initial_kex_done=True,
+            is_active=lambda: True,
+            get_remote_server_key=lambda: SimpleNamespace(
+                get_name=lambda: "ssh-ed25519", get_bits=lambda: 256
+            ),
+        )
 
     def close(self) -> None:
         pass
@@ -1826,6 +1869,17 @@ class _FakeTransport:
         "3des-cbc",
         "aes128-gcm@openssh.com",
         "aes256-gcm@openssh.com",
+    )
+
+    # paramiko 5.1.0's host-key list (BACKLOG #4648): all six approved, so the derived deny list is
+    # empty against it. tests/test_sftp_host_key_floor.py drives a list with names to deny.
+    _preferred_keys = (
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
     )
 
 
@@ -2155,6 +2209,7 @@ def test_fake_paramiko_algorithm_lists_match_the_installed_library() -> None:
 
     assert tuple(paramiko.Transport._preferred_macs) == _FakeTransport._preferred_macs
     assert tuple(paramiko.Transport._preferred_ciphers) == _FakeTransport._preferred_ciphers
+    assert tuple(paramiko.Transport._preferred_keys) == _FakeTransport._preferred_keys
 
 
 def test_sftp_proposes_no_ctr_or_aes128_cipher(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3200,15 +3255,18 @@ def test_disabled_algorithms_uses_plural_keys_and_this_test_runs_without_paramik
 ) -> None:
     """The regression guard for an inert control. Asserts the EXACT key set the connector passes."""
     passed = _sftp_connect_kwargs(monkeypatch)["disabled_algorithms"]
-    assert set(passed) == {"macs", "ciphers"}, (
+    assert set(passed) == {"macs", "ciphers", "keys"}, (
         f"the connector passed {sorted(passed)}. paramiko reads {sorted(_PARAMIKO_DISABLED_ALGORITHM_KEYS)}; "
         "a key outside that set disables NOTHING and the weak algorithms stay on the wire."
     )
     # Belt and braces: every key must be one paramiko actually consults, so a future third arm
     # ("kex", say) cannot be added under a singular name and go quietly inert the same way.
     assert set(passed) <= _PARAMIKO_DISABLED_ALGORITHM_KEYS
-    # CONTROL: the deny lists must be non-empty, or the right key would be carrying nothing.
+    # CONTROL: the deny lists must be non-empty, or the right key would be carrying nothing. The
+    # host-key list is empty against paramiko 5.1.0, which offers only approved names (BACKLOG
+    # #4648); tests/test_sftp_host_key_floor.py shows it non-empty against a list that is not.
     assert passed["macs"] and passed["ciphers"]
+    assert passed["keys"] == []
 
 
 def test_the_pinned_key_names_match_the_installed_paramiko() -> None:
@@ -3224,7 +3282,7 @@ def test_the_pinned_key_names_match_the_installed_paramiko() -> None:
     src = inspect.getsource(paramiko.transport)
     called_with = set(re.findall(r"""_filter_algorithm\(\s*["']([a-z]+)["']""", src))
     assert called_with, "control: found no _filter_algorithm call sites, so this proves nothing"
-    assert {"macs", "ciphers"} <= called_with, (
+    assert {"macs", "ciphers", "keys"} <= called_with, (
         f"installed paramiko {paramiko.__version__} filters on {sorted(called_with)}; the connector's "
         "keys are no longer the ones it reads, so the control is inert again."
     )
@@ -3901,12 +3959,18 @@ def _config_fault_dest(
         _scripted_plain_ftp(monkeypatch, refuse_at=refuse_at, reply=reply)
     # A credentialed plain-ftp hop is refused outright (vault BACKLOG #2636), so the plain session
     # is anonymous, scripted with a TLS demand a server sends to any login. FTPS keeps its
-    # credential. Both keep the default (unstamped) posture.
+    # credential and the default (unstamped) posture. The anonymous plain hop is cleartext, refused
+    # unstamped (BACKLOG #4527), so it builds under a non-enforcing posture.
     credential = {"username": "u", "password": "p"} if kind == "ftps" else {}
-    return build_destination(
-        _ftp_dest(tls=kind == "ftps", filename="m.hl7", **credential, **over),
-        egress=EgressSettings(deny_by_default=False),
-    )
+    with (
+        contextlib.nullcontext()
+        if kind == "ftps"
+        else active_hop_posture(HopPosture(enforcing=False))
+    ):
+        return build_destination(
+            _ftp_dest(tls=kind == "ftps", filename="m.hl7", **credential, **over),
+            egress=EgressSettings(deny_by_default=False),
+        )
 
 
 @pytest.mark.parametrize(("kind", "refuse_at", "reply"), _CONFIG_FAULTS)

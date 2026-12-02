@@ -470,9 +470,8 @@ _SITES: dict[str, Callable[[Kit], object]] = {
     "messagefoundry/store/postgres.py::_verifying_context::connector": lambda k: (
         postgres._verifying_context(StoreSettings())
     ),
-    "messagefoundry/transports/remotefile.py::_ftps_ssl_context::"
-    "'remote-file (FTPS) connection'": lambda k: remotefile._ftps_ssl_context(
-        {"host": "localhost"}
+    "messagefoundry/transports/remotefile.py::_ftps_ssl_context::label": lambda k: (
+        remotefile._ftps_ssl_context({"host": "localhost"})
     ),
     "messagefoundry/transports/rest.py::_insecure_opener::"
     "'HTTP-family destination (TLS verification disabled)'": lambda k: rest._insecure_opener(),
@@ -509,6 +508,10 @@ _PASSED_LABELS: dict[str, str] = {
     "messagefoundry/config/tls_policy.py::build_smtp_tls_context::cell": "SMTP (measurement)",
     "messagefoundry/store/postgres.py::_verifying_context::connector": (
         "Postgres store (system trust)"
+    ),
+    # A named connection prefixes it (BACKLOG #6102); the factory above names none.
+    "messagefoundry/transports/remotefile.py::_ftps_ssl_context::label": (
+        "remote-file (FTPS) connection"
     ),
 }
 

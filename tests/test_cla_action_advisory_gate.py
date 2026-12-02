@@ -686,6 +686,7 @@ _ABSENT_FROM_BUNDLE = (
     re.compile("joinCmd"),  # execa, cross-spawn's runtime parent
     re.compile("windowsRelease"),  # windows-release, execa's other parent
     re.compile("osName"),  # os-name, windows-release's parent
+    re.compile("child_process"),  # the Node module cross-spawn and execa require to spawn
     re.compile("flatted", re.IGNORECASE),  # flatted
     re.compile("expandTop"),  # brace-expansion
     re.compile("picomatch", re.IGNORECASE),  # picomatch

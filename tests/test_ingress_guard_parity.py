@@ -650,8 +650,10 @@ async def test_a_file_source_hands_an_unusable_codec_name_to_the_runner_s_error_
     fault; docs/CONNECTIONS.md (*An inbound encoding follows one rule on every source*) says what it
     does instead. The file source's batch split cannot decode the file, so it hands the raw bytes to
     the runner, whose decode records one ERROR row, and the hand-off returns so the scan consumes
-    the file. The remote-file source's split does the same. Base: "undefined" raised a bare
-    UnicodeError out of both splits, so no row was written and the file was retried every scan."""
+    the file. The remote-file source's split does the same, though since BACKLOG #6400 the
+    remote-file source refuses such a name when it is built, so no remote-file source reaches it.
+    Base: "undefined" raised a bare UnicodeError out of both splits, so no row was written and the
+    file was retried every scan."""
     ic = InboundConnection(
         "in",
         ConnectionSpec(ConnectorType.FILE, {"directory": str(tmp_path), "encoding": encoding}),
@@ -671,7 +673,8 @@ async def test_a_file_source_hands_an_unusable_codec_name_to_the_runner_s_error_
     rows = [dict(r) for r in await cur.fetchall()]
     assert [r["status"] for r in rows] == [MessageStatus.ERROR.value]
     assert rows[0]["error"].startswith(f"decode error ({encoding}): ")
-    # The remote-file source splits with this function and hands each part over the same way.
+    # The remote-file source splits with this function too; since BACKLOG #6400 it refuses such
+    # a name at build, so this pins the split's behaviour, not a remote-file source's.
     assert split_batch_bytes(ADT_UTF8 + ADT_UTF8, encoding) == [ADT_UTF8 + ADT_UTF8]
 
 

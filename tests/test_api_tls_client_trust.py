@@ -614,7 +614,7 @@ def test_a_crl_that_is_there_but_unreadable_refuses_naming_its_setting(
 def test_a_missing_crl_still_refuses_with_its_own_message(
     two_tier: _TwoTier, tmp_path: Path
 ) -> None:
-    with pytest.raises(ValueError, match="does not exist"):
+    with pytest.raises(ValueError, match="must be the path of an existing file"):
         build_api_ssl_context(_settings(two_tier, tmp_path / "absent.pem"))
 
 

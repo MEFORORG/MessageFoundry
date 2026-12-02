@@ -496,7 +496,7 @@ def test_ssl_root_cert_rejected_for_sqlite(tmp_path: object) -> None:
 
 def test_ssl_root_cert_missing_file_rejected() -> None:
     # A path that does not exist fails loud at load (#45), not confusingly at connect.
-    with pytest.raises(ValidationError, match="does not exist"):
+    with pytest.raises(ValidationError, match="must be the path of an existing file"):
         StoreSettings(
             backend=StoreBackend.POSTGRES,
             server="db.example",

@@ -180,11 +180,11 @@ def test_outbound_dimse_scu_builds() -> None:
             name="OB_SCU",
             type=ConnectorType.DIMSE,
             settings=DICOM(
-                ae_title="MEFOR", host="192.0.2.20", port=11112, called_ae_title="PACS"
+                ae_title="MEFOR", host="127.0.0.1", port=11112, called_ae_title="PACS"
             ).settings,
         ),
         egress=EgressSettings(deny_by_default=False),
-    )
+    )  # loopback: an unstamped off-box cleartext hop is refused (BACKLOG #4527)
     assert isinstance(dest, DicomScuDestination)
 
 

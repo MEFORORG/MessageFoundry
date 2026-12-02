@@ -116,6 +116,7 @@ from messagefoundry.transports.rest import (
     refuse_verify_off,
     url_scheme,
 )
+from messagefoundry.urlscreen import setting_must_be
 
 __all__ = ["DicomWebDestination", "dicomweb_credential_problem"]
 
@@ -743,7 +744,8 @@ class DicomWebDestination(DestinationConnector):
         scheme = url_scheme(url, "DICOMweb destination 'url'")
         if scheme not in ("http", "https"):
             raise ValueError(
-                f"DICOMweb destination 'url' must be http or https, got scheme {scheme!r}"
+                f"{hop_name_prefix(config.name)}"
+                + setting_must_be("DICOMweb destination 'url'", "http or https")
             )
         refuse_url_credentials(url, "DICOMweb destination 'url'")
         _refuse_base_url_query_or_fragment(url, config.name)
