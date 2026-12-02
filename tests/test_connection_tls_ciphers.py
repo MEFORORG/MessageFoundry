@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""ADR 0188 — the per-connection ``tls_ciphers`` opt-in on the MLLP and DICOM seams.
+"""ADR 0188 — the per-connection ``tls_ciphers`` opt-in on the MLLP, DICOM and FTPS seams.
 
-Four seams carry it: the MLLP listener, the MLLP destination, the DICOM SCP listener and the DICOM
-SCU destination. Every test below runs against all four, because a setting wired into three of four
-is the failure this shape invites and a spot check on one cannot see it.
+At least these seams carry it, all listed in :data:`SEAMS`: the MLLP listener, the MLLP destination,
+the DICOM SCP listener, the DICOM SCU destination, and since BACKLOG #6102 the remote-file FTPS
+context, which only a spec built or changed in Python reaches (``Ftp()`` takes no such parameter).
+Every seam test below runs against each seam in :data:`SEAMS`, because a setting wired into all
+but one is the failure this shape invites and a spot check on one cannot see it.
 
 **The unset boundary is the point of this file, and BACKLOG #300 moved it.** Until then a connection
 that left ``tls_ciphers`` unset built the interpreter's inherited suite list, **six CBC-SHA2 suites
@@ -45,6 +47,7 @@ from messagefoundry.config.tls_policy import (
 from messagefoundry.config.wiring import DICOM, MLLP, Registry
 from messagefoundry.transports import dicom as dicom_transport
 from messagefoundry.transports import mllp as mllp_transport
+from messagefoundry.transports import remotefile as remotefile_transport
 
 #: An operator string every property check and the approved allow-list accept, resolving to a set
 #: STRICTLY NARROWER than the shipped default. Two suites rather than one so a test cannot pass by
@@ -114,6 +117,8 @@ def _build(seam: str, tmp_path: Path, ciphers: str | None) -> ssl.SSLContext:
             ctx = dicom_transport._server_ssl_context(settings)
         case "DICOM destination":
             ctx = dicom_transport._client_ssl_context(settings)
+        case "remote-file (FTPS) connection":
+            ctx = remotefile_transport._ftps_ssl_context(settings)
         case _:  # pragma: no cover - a typo in a parametrisation, not a runtime path
             raise AssertionError(f"unknown seam {seam!r}")
     assert ctx is not None, f"{seam}: tls=true must build a context"
@@ -124,15 +129,32 @@ def _reference(seam: str) -> ssl.SSLContext:
     """The same context SHAPE, built by bare ``ssl`` with none of this module's code in the path.
 
     This is the control for the unset comparison. Comparing a seam against another seam would only
-    show the four agreeing with each other, which they would do just as readily if all four were
-    wrong together.
+    show the seams agreeing with each other, which they would do just as readily if all of them
+    were wrong together.
     """
     if seam.endswith("listener"):
         return ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     return ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
 
 
-SEAMS = ["MLLP listener", "MLLP destination", "DICOM listener", "DICOM destination"]
+SEAMS = [
+    "MLLP listener",
+    "MLLP destination",
+    "DICOM listener",
+    "DICOM destination",
+    "remote-file (FTPS) connection",
+]
+
+
+#: The transport module each seam's builder lives in, so a spy patches the name that builder binds.
+#: A seam missing here fails with a KeyError naming it, not a spy that never fires.
+_SEAM_MODULES = {
+    "MLLP listener": mllp_transport,
+    "MLLP destination": mllp_transport,
+    "DICOM listener": dicom_transport,
+    "DICOM destination": dicom_transport,
+    "remote-file (FTPS) connection": remotefile_transport,
+}
 
 
 def _suites(ctx: ssl.SSLContext) -> set[str]:
@@ -164,7 +186,7 @@ def set_ciphers_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return seen
 
 
-# --- AC-1 / AC-2: the opt-in applies, on all four seams -----------------------------------------
+# --- AC-1 / AC-2: the opt-in applies, on every seam ---------------------------------------------
 
 
 @pytest.mark.parametrize("seam", SEAMS)
@@ -356,7 +378,7 @@ def test_the_assertion_runs_on_the_post_set_ciphers_context(
     Patched in EACH TRANSPORT's namespace, not in ``tls_policy``: the transports bind the name at
     import, so a patch on the definition module would record nothing and report a pass.
     """
-    module = mllp_transport if seam.startswith("MLLP") else dicom_transport
+    module = _SEAM_MODULES[seam]
     seen: list[set[str]] = []
     real = module.harden_cipher_suites
 

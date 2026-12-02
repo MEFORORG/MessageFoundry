@@ -25,6 +25,19 @@ All notable changes to MessageFoundry are documented here. The format follows
   while a TLS posture is declared, is refused without the address, which can keep a password. An
   `[auth]` OIDC endpoint whose host is not in `oidc_allowed_endpoints` is refused without the host
   or the allow-list. (`BACKLOG #5109`)
+- **`serve` refuses an alert email relay that `[alerts].smtp_allowed_hosts` omits when the alert
+  email transport dials it, not only the security notifier.** With
+  `[auth].notify_security_events` off and the alert email transport configured (`email_smtp_host`,
+  `email_from` and `email_to`), a relay off a non-empty list passed the start's relay check, which
+  then covered only the security notifier (`BACKLOG #5088`). With no waiver, that is with
+  `[alerts].security_notifications_required` left `true`, and under
+  `[security].enforcement = enforce`, the security-notification channel check then refused the
+  start with exit 2 anyway. Under `enforcement = warn`, or with the waiver
+  (`security_notifications_required = false`), the start went on and failed with a traceback when
+  the alert notifier refused to build. The exception was an SMTP CA refusal: it dropped the email
+  transport before that build, and the start was refused naming the CA. It now exits 2 before the
+  API listens, naming the settings and the primary remedy, and pointing to the `smtp_allowed_hosts` row of
+  the `[alerts]` table in `docs/CONFIGURATION.md` for the full steps. (`BACKLOG #6600`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

@@ -102,16 +102,17 @@ from messagefoundry.config.settings import (
 from messagefoundry.config.tls_policy import (
     RevocationHopGuard,
     TrustAnchorPolicy,
+    apply_connection_tls_ciphers,
     build_verifying_client_context,
     harden_cipher_suites,
     harden_kex_groups,
     harden_verify_flags,
     hop_name_prefix,
-    narrow_to_approved_suites,
     relax_verify_expiry,
     resolve_trust_anchor,
     warn_hostname_check_off,
 )
+from messagefoundry.config.wiring import _is_text_codec
 from messagefoundry.connection_names import inbound_record_name
 from messagefoundry.controlchars import has_control_char
 from messagefoundry.keywrap import load_connection_cert_chain, ssh_key_encrypted
@@ -832,6 +833,13 @@ def _ftps_ssl_context(
     does not take that key, so ``connections.toml`` cannot set it either, but a hand-built
     ``ConnectionSpec`` can, and this context honours it, so the warning lives here.
 
+    ``tls_ciphers`` is the same kind of key: ``Ftp()`` does not take it, and a hand-built spec's
+    value is applied through :func:`apply_connection_tls_ciphers`, as on MLLP and DICOM. A string
+    the shared validator refuses raises :class:`ValueError` naming the connection. Unset, the
+    context narrows to the approved AEAD default. The suite assertion runs after the client
+    certificate load and the verify flags, and every refusal here is raised before any loosening
+    WARNING is logged (BACKLOG #6102).
+
     A ``username`` or ``password`` with either check off is refused (vault BACKLOG #2636). The rule
     is stated once, in docs/SECURITY-LOOSENING.md, *No escape sends a credential to an unverified
     peer*."""
@@ -890,19 +898,7 @@ def _ftps_ssl_context(
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if verify:
         ctx.check_hostname = check_hostname
-        if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
-            warn_hostname_check_off(
-                connector="remote-file (FTPS) connection",
-                name=name,
-                host=str(settings.get("host", "")),
-            )
     else:
-        logger.warning(
-            "REMOTEFILE ftps TLS certificate verification is DISABLED (tls_verify=false, permitted "
-            "by %s at [security].enforcement = warn) — MITM-able; for a trusted-network dev/test "
-            "bind only.",
-            INSECURE_TLS_ESCAPE_ENV,
-        )
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     cert = settings.get("tls_cert_file")
@@ -913,20 +909,43 @@ def _ftps_ssl_context(
         load_connection_cert_chain(
             ctx, cert, settings.get("tls_key_file"), settings.get("tls_key_password")
         )
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
-    narrow_to_approved_suites(ctx)  # approved AEAD default (BACKLOG #300)
-    harden_cipher_suites(
-        ctx, connector="remote-file (FTPS) connection"
-    )  # assert forward secrecy (ASVS 12.1.2)
     if verify:  # nothing to strict-validate on the CERT_NONE path (ASVS 12.1.4)
         harden_verify_flags(ctx)
+    # The label for the suite refusals below, naming the connection (BACKLOG #6102). The refusals
+    # above carry their own wording.
+    label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
+    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
+    # and DICOM builders do (BACKLOG #6102). Then the assertion, after set_ciphers, as
+    # tls_policy.apply_connection_tls_ciphers requires. It also runs after the client certificate
+    # load and harden_verify_flags, though it reads only the suites and the security level, which
+    # neither touches; relax_verify_expiry below changes the verify flags after it.
+    apply_connection_tls_ciphers(ctx, settings, connector=label)
+    harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
+    # Every refusal this function raises is above this line, so a loosening WARNING below is never
+    # logged for a build that is then refused (BACKLOG #6102).
+    if verify:
+        if not check_hostname:  # ASVS 12.3.2: a recorded loosening, never a silent one
+            warn_hostname_check_off(
+                connector="remote-file (FTPS) connection",
+                name=name,
+                host=str(settings.get("host", "")),
+            )
         # #129 (ADR 0094): opt-in granular expiry-only relaxation — accept an expired server cert while
         # STILL validating the chain's signatures and key usage, and the hostname unless
         # tls_check_hostname=false. At least the intermediates' and the trust anchor's validity periods,
         # and a CRL's own window, go unchecked too (vault BACKLOG #5089). Verify path only; default off
-        # = byte-identical.
+        # = byte-identical. It logs a WARNING too, so it sits below the assertion; it changes the
+        # verify flags only, never the suites the assertion checked.
         if allow_expired:
             relax_verify_expiry(ctx, host=str(settings.get("host", "")))
+    else:
+        logger.warning(
+            "REMOTEFILE ftps TLS certificate verification is DISABLED (tls_verify=false, permitted "
+            "by %s at [security].enforcement = warn) — MITM-able; for a trusted-network dev/test "
+            "bind only.",
+            INSECURE_TLS_ESCAPE_ENV,
+        )
     return ctx
 
 
@@ -2516,6 +2535,49 @@ def _validate_common(
     return protocol
 
 
+def _usable_encoding(
+    s: Mapping[str, Any], *, direction: Literal["inbound", "outbound"], connection: str | None
+) -> str:
+    """The codec name the ``encoding`` setting declares, refused if it is unusable (BACKLOG #6400).
+
+    The backstop for a spec built past config load (``Registry.encoding_problems``). Unchecked, the
+    outbound raised on every send and the inbound recorded each file as an ERROR row and consumed
+    it. The rule: a value is refused when its real type is neither ``str``, a ``str`` subclass nor
+    ``None``, or when its plain string value names no usable text codec, the probe load runs.
+    ``None`` and empty read as ``utf-8`` here, in either direction, as they did before (vault
+    BACKLOG #3044), where load refuses both on an outbound and an empty name on an inbound, so this
+    rule and load's are not the same rule.
+
+    The real type is read, never ``isinstance``, so an object that only claims ``str`` through
+    ``__class__`` is refused like any non-``str``. Falsy non-``str`` values are refused too, as
+    load refuses them: their ``str()`` names a codec only by accident (``1252`` reads as
+    ``cp1252``).
+
+    What this returns is what each side reads. The outbound encodes with the plain string value,
+    so a ``(str, Enum)`` member builds and encodes with its value. The inbound keeps
+    :func:`declared_encoding`'s reading, the ``str()``, which the ingress decode also reads and
+    which for such a member is its class-qualified member name (``'Charset.UTF8'``). Whether that
+    name is used depends on the content type, which the runner injects after the build, so
+    :meth:`RemoteFileSource.validate_startup` refuses it on a text type and a binary type starts.
+    The value is withheld, as the load-time refusal withholds it. Called before anything that can
+    log a hop crossing, so a build refused here has logged none."""
+    declared = s.get("encoding")
+    label = f"{hop_name_prefix(connection)}REMOTEFILE {direction} connection's 'encoding'"
+    kind = type(declared)
+    if declared is not None and not issubclass(kind, str):
+        raise ValueError(
+            f"{label} has type {kind.__name__}, not a codec name string; write the name "
+            "quoted, such as 'utf-8', 'latin-1' or 'cp1252'"
+        )
+    plain = declared_encoding(None if declared is None else str.__str__(declared))
+    if not _is_text_codec(plain):
+        raise ValueError(
+            f"{label} names no usable text codec (value withheld); use a plain codec "
+            "name string such as 'utf-8', 'latin-1' or 'cp1252'"
+        )
+    return plain if direction == "outbound" else declared_encoding(declared)
+
+
 class RemoteFileDestination(DestinationConnector):
     """Upload each payload to ``remote_dir``/``filename`` over SFTP/FTP/FTPS (temp-then-rename)."""
 
@@ -2524,6 +2586,8 @@ class RemoteFileDestination(DestinationConnector):
         # Read strictly, and before the hop guard below can log a crossing for a build this refuses
         # (vault BACKLOG #3234): bool("false") is True.
         overwrite = flag_from_settings(s, "overwrite")
+        # Before the hop guard below; _usable_encoding says why (BACKLOG #6400, #3044).
+        self._encoding: str = _usable_encoding(s, direction="outbound", connection=config.name)
         _validate_common(
             s,
             cleartext_accepted=config.cleartext_accepted,
@@ -2553,10 +2617,6 @@ class RemoteFileDestination(DestinationConnector):
         # the fallback, so it is refused here.
         _check_template_fits(self._filename_template, "", FILENAME_MAX_BYTES)
         self._overwrite = overwrite
-        # An explicit None is "not declared": utf-8, as the source's batch split reads it. Left
-        # None, .encode(None) raised a TypeError that reached the internal-error arm (vault
-        # BACKLOG #3044).
-        self._encoding: str = s.get("encoding") or "utf-8"
         # Opt-in at-start directory validation (#114, ADR 0031 amendment). Default off = the historical
         # run-time deferral (ensure_dir creates the upload dir on the first send). When on, remote_dir
         # must be listable at start AND _upload never creates it.
@@ -2836,6 +2896,14 @@ class RemoteFileSource(SourceConnector):
         # The connection's record name (inbound:<name>), or "" for an unnamed source. BACKLOG #1130
         # also names it in the other-listing-form WARNING (see _log_other_form).
         self._connection = "" if config.name is None else inbound_record_name(config.name)
+        # The declared charset, by the rule ingress_guards.ingress_encoding reads (BACKLOG #2431):
+        # the batch split decodes with it to find the MSH boundaries (ADR 0206 rule 5). Read before
+        # the hop guard below; _usable_encoding says why (BACKLOG #6400).
+        self._encoding: str = _usable_encoding(
+            s, direction="inbound", connection=self._connection or None
+        )
+        # Named in validate_startup's refusal of a str subclass whose str() names no codec.
+        self._encoding_type = type(s.get("encoding")).__name__
         _validate_common(s, connection=self._connection or None)
         # Vault BACKLOG #2370: the poller verifies its FTPS server under [tls], as the outbound does,
         # and its warnings and refusals spell it inbound:<name>, as _validate_common above does.
@@ -2845,10 +2913,6 @@ class RemoteFileSource(SourceConnector):
         self._host = str(s["host"])
         self._remote_dir = str(s["remote_dir"])
         self._pattern: str = s.get("pattern", "*.hl7")
-        # The declared charset, by the rule ingress_guards.ingress_encoding reads (BACKLOG #2431):
-        # the batch split decodes with it to find the MSH boundaries (ADR 0206 rule 5). A name the
-        # codec registry lacks makes the split hand the file over whole.
-        self._encoding: str = declared_encoding(s.get("encoding"))
         self._poll_seconds: float = poll_interval(s, default=5.0, transport="REMOTEFILE source")
         self._after_read: str = s.get("after_read", "move")  # "move" | "delete" | "leave" (#142)
         if self._after_read not in ("move", "delete", "leave"):
@@ -3000,11 +3064,27 @@ class RemoteFileSource(SourceConnector):
             raise exc.as_delivery_error() from exc
 
     async def validate_startup(self) -> None:
-        """Opt-in at-start directory validation (#114). No-op unless ``validate_directory`` is set; then
+        """At-start checks: the encoding check below, always, then the opt-in directory validation
+        (#114). The directory check is a no-op unless ``validate_directory`` is set; then
         the remote poll dir must be reachable and listable now — a listing failure (no-such-dir,
         connect/auth) raises :class:`SourceStartupError` so the runner isolates the connection as
         ADR-0031 ``failed`` rather than logging-and-retrying every poll. Listing is the read-only probe
-        the source does anyway; it never creates the directory."""
+        the source does anyway; it never creates the directory.
+
+        Not opt-in, and first: an ``encoding`` the ingress decode cannot use is refused here on a
+        text content type (BACKLOG #6400). The constructor admits a ``str`` subclass whose plain
+        value names a codec, such as a ``(str, Enum)`` member, but the decode reads its ``str()``,
+        the class-qualified member name, so every file would fail. The content type is injected
+        after the build, and a binary one is never text-decoded, so only here can the two be told
+        apart; ``None`` reads as ``hl7v2``, as the poll reads it. The value is withheld."""
+        text = self.content_type is None or not self.content_type.is_binary
+        if text and not _is_text_codec(self._encoding):
+            where = hop_name_prefix(self._connection or None)
+            raise SourceStartupError(
+                f"{where}REMOTEFILE inbound connection's 'encoding' names no usable text codec "
+                f"(a {self._encoding_type}, read by its str()) (value withheld); use a plain codec "
+                "name string such as 'utf-8', 'latin-1' or 'cp1252'"
+            )
         if not self._validate_directory:
             return
         try:
