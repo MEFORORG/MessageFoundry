@@ -3985,6 +3985,32 @@ nothing. It is audited as `auth.mfa_failed` with `reason=directory_unconfirmed` 
 outcome. `POST /auth/mfa-verify` answers **403** saying the directory could not confirm the account,
 and `/ui/mfa` and `/ui/reauth` say the same. A local account is never looked up.
 
+**After a confirmed lookup, the code leg reads the session, the account and its lock once more,
+inside the account's queue and before any code is checked (BACKLOG #3780 item 2).** That one read
+takes the place of a re-read right after the lookup, so a revocation, a disable or a lock that
+landed during the lookup or the wait is still refused before the code is checked. For a directory
+account the lock is asked first and its locked row written. A lock that landed with a TOTP disable
+or a key move is then refused as locked; with a temporary credential that lapsed and TOTP on, the
+lapse is asked next and ends the session, so the attempt is refused as a lost session with both
+rows. **A key move that no lock or lapse answered first is refused as a lost session, and the
+session is ended (vault BACKLOG #8242 items 1 and 4).** When the account's lookup keys, at least
+its name, its OIDC binding and its directory object id, moved between the directory check's role
+test reading the row and the in-queue read, or the directory object id the lookup asked by moved
+before the role test's read, the attempt checks no code, charges nothing to the lockout, is audited
+as `auth.mfa_failed` with `reason=session_lost`, and ends the session. A key move together with a
+lock answers locked and leaves the session live, as any lock refusal does. A live session whose
+account the in-queue read finds no record for, on either account kind and at least when a key move
+races that read's seal check, is ended the same way. `POST /auth/mfa-verify` answers **401**
+`session ended; sign in again`. The keys are not compared after the in-queue read, so a key move
+during the code check is not refused by this rule. A rename that lands during the lookup itself,
+before the role test reads the row, moves no key the directory was asked by and is not refused.
+**A change put back before the in-queue read can go unrefused.** The read judges the row as it
+finds it, so at least a lock or a disable cleared again, and an account record that failed its seal
+and was repaired, are not refused when they are put back before that read. A rename, rebind or
+re-key put back is not refused when the role test read the row on the same side of the change as
+the in-queue read: both before it, or both after it was put back. One the role test read
+mid-change is refused, as above.
+
 **The passkey leg asks the same question before it marks the factor (BACKLOG #2239).** A passkey
 marks the factor met. So without the check, an account disabled in the
 directory would clear the MFA gate with its passkey until the reconciliation pass revoked it.
