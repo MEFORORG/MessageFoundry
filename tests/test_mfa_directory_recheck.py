@@ -829,9 +829,12 @@ async def test_a_lock_and_a_key_move_during_the_lookup_answer_locked(
     if lands == "rename":
         assert answer.session_lost is True and answer.locked is False
         assert rows == [("jdoe-renamed", json.dumps({"reason": "session_lost"}, sort_keys=True))]
+        # Vault BACKLOG #8242 item 1: the key-move refusal ends the session it calls lost.
+        assert not await _live_session(store, e.token)
     else:
         assert answer.locked is True and answer.session_lost is False
         assert rows == [("jdoe-renamed", LOCKED_REFUSAL_DETAIL)]
+        assert await _live_session(store, e.token), "a lock refusal ended the session"
 
 
 @pytest.mark.parametrize("lock", [False, True], ids=["control", "lock-cleared-in-the-wait"])
