@@ -4349,7 +4349,11 @@ scrypt passes at its Appendix C floor.
 - an encrypted key where the loader has no passphrase to give, before any library can prompt. At
   the TLS loaders an empty passphrase setting (`""`) counts as none, so an encrypted key with an
   empty `tls_key_password` or `MEFOR_API_TLS_KEY_PASSWORD` is refused here too, including one
-  wrapped under an empty passphrase.
+  wrapped under an empty passphrase. The remedy is to set the setting to the key's passphrase, or
+  to re-wrap the key with the command below, giving a **non-empty** passphrase at its prompt, or to
+  supply the key unencrypted with the setting removed. This differs on purpose from the PKCS#12
+  rule further down, where an empty `MEFOR_PFX_PASSWORD` is a real empty passphrase: a TLS key's
+  passphrase setting is usually filled from a Secret or env var whose empty value means "none".
 
 **Re-wrap a PEM or PKCS#8 key** at the floor, then point the setting at the new file:
 
