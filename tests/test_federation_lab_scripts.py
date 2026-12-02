@@ -387,35 +387,80 @@ def test_cell_verdicts(tmp_path: Path) -> None:
     body = r"""
 Get-L6aVerdict $true $true $true
 Get-L6aVerdict $true $true $false
-Get-L9Verdict $true $true $true $true 'idp'
-Get-L9Verdict $true $true $true $false 'idp'
-Get-L9Verdict $true $false $true $true 'idp'
-Get-L9Verdict $true $true $false $true 'other'
-Get-L9Verdict $true $true $false $false 'no-sign-in'
-Get-L9Verdict $false $true $true $true 'idp'
 Get-L18Verdict $false $true $true
 Get-L18Verdict $true $true $true
 Get-L18Verdict $false $false $true
 Get-L18Verdict $false $true $false
 """
-    out = _ps(
-        _CELLS, body, tmp_path, functions=("Get-L6aVerdict", "Get-L9Verdict", "Get-L18Verdict")
-    ).splitlines()
+    out = _ps(_CELLS, body, tmp_path, functions=("Get-L6aVerdict", "Get-L18Verdict")).splitlines()
     assert out == [
         "PASS",
         "FAIL - apply the fallback rig before L7",
-        "REPORTED - psmith CAN step up (via idp)",
-        "REPORTED - psmith CANNOT step up: step-up advantage void per the runbook, re-argue before "
-        "ADR 0142 flips",
-        "FAIL - jdoe could not step up",
-        "FAIL - psmith's admin write went through with no step-up prompt",
-        "REPORTED - psmith never signed in at the IdP, so its step-up was not observed",
-        "FAIL - jdoe's admin write went through with no step-up prompt",
         "PASS",
         "FAIL - ARCHITECTURE-INVALIDATING: the foreign-suffix principal got a session",
         "FAIL - see the detail lines",
         "FAIL - see the detail lines",
     ]
+
+
+_CANNOT = (
+    "REPORTED - psmith CANNOT step up: step-up advantage void per the runbook, re-argue before "
+    "ADR 0142 flips"
+)
+
+
+# Arguments: jdoe prompt, jdoe done, psmith landed in section B, psmith prompt, psmith done, how.
+@pytest.mark.parametrize(
+    ("args", "expect"),
+    [
+        ("$false $true $true $true $true 'idp'", "FAIL - jdoe's admin write went through"),
+        ("$true $false $true $true $true 'idp'", "FAIL - jdoe could not step up"),
+        ("$true $true $true $false $true 'other'", "FAIL - psmith's admin write went through"),
+        ("$true $true $true $false $true 'no-sign-in'", "FAIL - psmith's admin write went through"),
+        (
+            "$true $true $false $true $true 'no-sign-in'",
+            "INCONCLUSIVE - L9 (b) records no psmith sign-in, yet the write succeeded",
+        ),
+        (
+            "$true $true $true $false $false 'no-sign-in'",
+            "INCONCLUSIVE - psmith landed in section B but L9 (b) records no sign-in",
+        ),
+        (
+            "$true $true $false $false $false 'no-sign-in'",
+            "REPORTED - psmith never signed in at the IdP, so its step-up was not observed",
+        ),
+        (
+            "$true $true $false $true $false 'idp'",
+            "INCONCLUSIVE - psmith did not land in section B, yet L9 (b) records a sign-in",
+        ),
+        ("$true $true $true $true $true 'idp'", "REPORTED - psmith CAN step up (via idp)"),
+        ("$true $true $true $true $false 'code'", _CANNOT),
+        ("$true $true $true $true $false 'password'", _CANNOT),
+    ],
+)
+def test_l9_verdict_each_branch(args: str, expect: str, tmp_path: Path) -> None:
+    body = f"Get-L9Verdict {args}\n"
+    out = _ps(_CELLS, body, tmp_path, functions=("Get-L9Verdict",), variables=("L9HowChoices",))
+    assert out.strip().startswith(expect), out
+
+
+def test_l9_verdict_refuses_free_text(tmp_path: Path) -> None:
+    """The old free-text prompt let any wording other than 'no-sign-in' fall through to CANNOT."""
+    body = r"""
+try { Get-L9Verdict $true $true $false $false $false 'never got in'; 'ACCEPTED' } catch { 'REFUSED' }
+$L9HowChoices -join ','
+"""
+    out = _ps(
+        _CELLS, body, tmp_path, functions=("Get-L9Verdict",), variables=("L9HowChoices",)
+    ).splitlines()
+    assert out == ["REFUSED", "idp,code,password,other,no-sign-in"]
+
+
+def test_the_l9_how_prompt_is_a_fixed_choice_and_feeds_the_section_b_answer() -> None:
+    text = _CELLS.read_text(encoding="utf-8")
+    assert "$l9bHow = Ask-Choice " in text
+    assert "$bPsmith = Ask-YesNo " in text
+    assert "Get-L9Verdict $l9aPrompt $l9aDone $bPsmith $l9bPrompt $l9bDone $l9bHow" in text
 
 
 # --- the start script's helpers -------------------------------------------------------------------

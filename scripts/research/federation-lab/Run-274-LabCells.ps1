@@ -65,11 +65,21 @@ function Get-L6aVerdict([bool]$RedirectUri, [bool]$Landed, [bool]$AmrNonEmpty) {
     if ($RedirectUri -and $Landed -and $AmrNonEmpty) { 'PASS' } else { 'FAIL - apply the fallback rig before L7' }
 }
 
-function Get-L9Verdict([bool]$APrompt, [bool]$ADone, [bool]$BPrompt, [bool]$BDone, [string]$BHow) {
+# The fixed answers to L9 (b)'s "how" prompt. No free text reaches the verdict.
+$L9HowChoices = @('idp', 'code', 'password', 'other', 'no-sign-in')
+
+function Get-L9Verdict([bool]$APrompt, [bool]$ADone, [bool]$BLanded, [bool]$BPrompt, [bool]$BDone, [string]$BHow) {
+    # BLanded is section B's answer: psmith linked and landed on /ui. BHow is one of $L9HowChoices.
+    if ($BHow -notin $L9HowChoices) { throw "L9 (b) answer '$BHow' is not one of: $($L9HowChoices -join ', ')" }
     if ($ADone -and -not $APrompt) { 'FAIL - jdoe''s admin write went through with no step-up prompt' }
     elseif (-not ($APrompt -and $ADone)) { 'FAIL - jdoe could not step up' }
     elseif ($BDone -and -not $BPrompt) { 'FAIL - psmith''s admin write went through with no step-up prompt' }
-    elseif ($BHow -eq 'no-sign-in') { 'REPORTED - psmith never signed in at the IdP, so its step-up was not observed' }
+    elseif ($BHow -eq 'no-sign-in') {
+        if ($BDone) { 'INCONCLUSIVE - L9 (b) records no psmith sign-in, yet the write succeeded; run L9 (b) again' }
+        elseif ($BLanded) { 'INCONCLUSIVE - psmith landed in section B but L9 (b) records no sign-in; run L9 (b) again' }
+        else { 'REPORTED - psmith never signed in at the IdP, so its step-up was not observed' }
+    }
+    elseif (-not $BLanded) { 'INCONCLUSIVE - psmith did not land in section B, yet L9 (b) records a sign-in; run section B and L9 (b) again' }
     elseif ($BDone) { "REPORTED - psmith CAN step up (via $BHow)" }
     else { 'REPORTED - psmith CANNOT step up: step-up advantage void per the runbook, re-argue before ADR 0142 flips' }
 }
@@ -84,6 +94,13 @@ function Ask-YesNo([string] $q) {
     while ($true) {
         $a = (Read-Host "$q [y/n]").Trim().ToLower()
         if ($a -in 'y', 'n') { return ($a -eq 'y') }
+    }
+}
+function Ask-Choice([string] $q, [string[]] $choices) {
+    # Asks until the answer is one of the fixed choices, so no free text decides a verdict.
+    while ($true) {
+        $a = (Read-Host "$q [$($choices -join '/')]").Trim().ToLower()
+        if ($a -in $choices) { return $a }
     }
 }
 function Ask-Text([string] $q) { (Read-Host $q).Trim() }
@@ -133,9 +150,12 @@ function Invoke-Cells {
     Write-Host '   copy its "subject", then Users > that account > Federated identity > Link, and paste it. Then issue that account an enrolment code (Users > account).'
     Write-Host '   Sign in again as that account: it asks for the enrolment code, then an authenticator enrolment, then lands on /ui.'
     $bJdoe = Ask-YesNo 'Is jdoe linked and able to land on /ui'
-    $bPsmith = Ask-Text 'psmith: linked and landed, or where did it stop (e.g. AD FS refused the sign-in: no smartcard)'
+    $bPsmith = Ask-YesNo 'Is psmith linked and able to land on /ui'
+    $bPsmithStop = ''
+    if (-not $bPsmith) { $bPsmithStop = Ask-Text 'psmith: where did it stop (e.g. AD FS refused the sign-in: no smartcard)' }
     $results['B.jdoe_bound_and_landed'] = $bJdoe
-    $results['B.psmith'] = $bPsmith
+    $results['B.psmith_bound_and_landed'] = $bPsmith
+    if ($bPsmithStop) { $results['B.psmith_stopped_at'] = $bPsmithStop }
 
     # ------------------------------------------------------------ L6a
     Section 'L6a  AD FS OIDC registration (gates everything after)'
@@ -168,10 +188,10 @@ function Invoke-Cells {
     $l9bDone = Ask-YesNo '(b) Did step-up complete and the write succeed'
     $l9bErr = ''
     if (-not $l9bDone) { $l9bErr = Ask-Text '(b) Paste the exact error, ?e= value or HTTP status you saw' }
-    $l9bHow = Ask-Text '(b) How did step-up complete or fail: idp, code, password, no-sign-in (psmith never got in), or other'
+    $l9bHow = Ask-Choice '(b) How did step-up complete or fail (no-sign-in: psmith never got in)' $L9HowChoices
     $results['L9.a'] = "prompt=$l9aPrompt done=$l9aDone via=$l9aHow"
-    $results['L9.b'] = "prompt=$l9bPrompt done=$l9bDone via=$l9bHow" + $(if ($l9bErr) { " error=$l9bErr" } else { '' })
-    $results['L9'] = Get-L9Verdict $l9aPrompt $l9aDone $l9bPrompt $l9bDone $l9bHow
+    $results['L9.b'] = "landed_in_B=$bPsmith prompt=$l9bPrompt done=$l9bDone via=$l9bHow" + $(if ($l9bErr) { " error=$l9bErr" } else { '' })
+    $results['L9'] = Get-L9Verdict $l9aPrompt $l9aDone $bPsmith $l9bPrompt $l9bDone $l9bHow
 
     # ------------------------------------------------------------ L18
     Section 'L18  Username-collision attack (failure is architecture-invalidating)'
