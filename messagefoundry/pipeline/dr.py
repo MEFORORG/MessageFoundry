@@ -1712,7 +1712,7 @@ async def _run_command(
 
     This is dangerous functionality: a shell string run as the engine's account.
     ``docs/DANGEROUS-FUNCTIONALITY.md`` section 4, *The disaster-recovery hook runs a shell string*,
-    records it, what holds it, and the premise that holding rests on.
+    records it, and what does and does not hold it.
 
     Its environment is the allowlist :func:`messagefoundry.childenv.hook_environment` builds, with
     ``pass_environment`` (``[dr].pass_environment``) as its extras (vault BACKLOG #2587). It is

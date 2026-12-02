@@ -161,9 +161,7 @@ def control_service(action: str, name: str) -> bool:
         return False
     # ShellExecuteW with the "runas" verb raises the UAC prompt; SW_HIDE (0) hides the console. The
     # system directory is passed as lpDirectory because a null one would start the elevated child in
-    # the CALLER's working directory — the directory a planted program would sit in. This elevation
-    # is dangerous functionality: docs/DANGEROUS-FUNCTIONALITY.md section 4, *Service control builds
-    # an elevated command line*, records it and what holds it.
+    # the CALLER's working directory — the directory a planted program would sit in.
     ctypes.windll.shell32.ShellExecuteW(
         None,
         "runas",
