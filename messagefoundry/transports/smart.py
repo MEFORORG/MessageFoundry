@@ -350,7 +350,9 @@ class _TokenEndpointProvider(abc.ABC):
             token_url, cls._URL_SETTING, use=cls._CREDENTIAL_SETTINGS, error=cls._ERROR
         )
         if scheme not in ("http", "https"):
-            raise cls._ERROR(setting_must_be(cls._URL_SETTING, "http or https"))
+            raise cls._ERROR(
+                f"{hop_name_prefix(connection)}{setting_must_be(cls._URL_SETTING, 'http or https')}"
+            )
         refuse_url_credentials(
             token_url, cls._URL_SETTING, use=cls._CREDENTIAL_SETTINGS, error=cls._ERROR
         )

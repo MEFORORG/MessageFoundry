@@ -34,7 +34,7 @@ from messagefoundry.transports.ai_broker import AiBroker
 from messagefoundry.transports.fhir import FhirLookupExecutor
 from messagefoundry.transports.http_auth import oauth2_cc_provider_from_settings
 from messagefoundry.transports.rest import proxy_config_from_settings
-from messagefoundry.transports.smart import token_provider_from_settings
+from messagefoundry.transports.smart import SmartBackendTokenProvider, token_provider_from_settings
 from messagefoundry.urlscreen import setting_must_be
 
 _CANARY = "canary5111"
@@ -71,19 +71,19 @@ _CASES: dict[str, tuple[Callable[[], object], str]] = {
     ),
     "rest-url": (
         _destination(ConnectorType.REST),
-        "REST destination 'OB' 'url' must be http or https",
+        "connection 'OB'; REST destination 'url' must be http or https",
     ),
     "soap-url": (
         _destination(ConnectorType.SOAP),
-        "SOAP destination 'OB' 'url' must be http or https",
+        "connection 'OB'; SOAP destination 'url' must be http or https",
     ),
     "fhir-url": (
         _destination(ConnectorType.FHIR),
-        "FHIR destination 'OB' 'url' must be http or https",
+        "connection 'OB'; FHIR destination 'url' must be http or https",
     ),
     "dicomweb-url": (
         _destination(ConnectorType.DICOMWEB),
-        "DICOMweb destination 'OB' 'url' must be http or https",
+        "connection 'OB'; DICOMweb destination 'url' must be http or https",
     ),
     "fhir-lookup-url": (
         lambda: FhirLookupExecutor(
@@ -93,7 +93,11 @@ _CASES: dict[str, tuple[Callable[[], object], str]] = {
     ),
     "smart-token-url": (
         lambda: token_provider_from_settings({"smart_token_url": _URL, "smart_client_id": "c"}),
-        "must be http or https",
+        "smart_token_url must be http or https",
+    ),
+    "smart-token-url-names-its-connection": (
+        lambda: SmartBackendTokenProvider._check_token_url(_URL, connection="OB"),
+        "connection 'OB'; smart_token_url must be http or https",
     ),
     "oauth2-token-url": (
         lambda: oauth2_cc_provider_from_settings(
@@ -109,9 +113,9 @@ _CASES: dict[str, tuple[Callable[[], object], str]] = {
         lambda: proxy_config_from_settings(
             {"url": "https://host.example/x", "proxy_url": _URL},
             dest_scheme="https",
-            connection=None,
+            connection="OB",
         ),
-        "proxy_url must be 'default' or an http(s):// address",
+        "connection 'OB'; proxy_url must be 'default' or an http(s):// address",
     ),
     "backup-schedule-at": (
         lambda: BackupSettings(schedule_at=_CANARY),
@@ -151,7 +155,7 @@ def test_a_crl_that_is_no_file_is_refused_at_build_without_quoting_it() -> None:
     ctx = ssl.create_default_context()
     with pytest.raises(ValueError) as caught:
         harden_crl_check(ctx, _URL, setting="[tls].crl_file")
-    assert "[tls].crl_file names a file that does not exist" in str(caught.value)
+    assert "[tls].crl_file names a path that does not exist or is not a file" in str(caught.value)
     assert _CANARY not in str(caught.value).casefold()
     assert _CANARY in crl_label(f"/etc/{_CANARY}.pem", "[tls].crl_file")
 

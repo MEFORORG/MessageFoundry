@@ -438,9 +438,13 @@ def harden_crl_check(
     if not path.is_file():
         # Named by its setting alone where there is one: a value that is not a file has not been
         # shown to be a path, so it is not quoted (BACKLOG #5111).
-        missing = f"{setting} names a file that" if setting else label
+        missing = (
+            f"{setting} names a path that does not exist or is not a file"
+            if setting
+            else f"{label} does not exist"
+        )
         raise ValueError(
-            f"{missing} does not exist; refusing to build a context that would advertise "
+            f"{missing}; refusing to build a context that would advertise "
             "revocation checking and perform none"
         )
 

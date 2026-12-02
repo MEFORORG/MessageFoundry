@@ -1119,7 +1119,8 @@ class FhirDestination(DestinationConnector):
         scheme = url_scheme(url, "FHIR destination 'url'")
         if scheme not in ("http", "https"):
             raise ValueError(
-                setting_must_be(f"FHIR destination {config.name!r} 'url'", "http or https")
+                f"{hop_name_prefix(config.name)}"
+                + setting_must_be("FHIR destination 'url'", "http or https")
             )
         refuse_url_credentials(url, "FHIR destination 'url'")
         self.base_url = url

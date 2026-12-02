@@ -788,7 +788,8 @@ class SoapDestination(DestinationConnector):
         scheme = url_scheme(url, "SOAP destination 'url'")
         if scheme not in ("http", "https"):
             raise ValueError(
-                setting_must_be(f"SOAP destination {config.name!r} 'url'", "http or https")
+                f"{hop_name_prefix(config.name)}"
+                + setting_must_be("SOAP destination 'url'", "http or https")
             )
         refuse_url_credentials(url, "SOAP destination 'url'")
         self.url = url

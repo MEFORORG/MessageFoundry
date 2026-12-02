@@ -2704,7 +2704,8 @@ def proxy_config_from_settings(
         from messagefoundry.urlscreen import setting_must_be  # BACKLOG #5111
 
         raise ValueError(
-            setting_must_be("proxy_url", "'default' or an http(s):// address (ADR 0126)")
+            f"{hop_name_prefix(connection)}"
+            + setting_must_be("proxy_url", "'default' or an http(s):// address (ADR 0126)")
         )
     # The credential first, so a URL that holds one is refused for it, with the advice that fits,
     # even where the parse below would refuse its shape too.
@@ -2984,7 +2985,8 @@ class RestDestination(DestinationConnector):
             from messagefoundry.urlscreen import setting_must_be  # BACKLOG #5111
 
             raise ValueError(
-                setting_must_be(f"REST destination {config.name!r} 'url'", "http or https")
+                f"{hop_name_prefix(config.name)}"
+                + setting_must_be("REST destination 'url'", "http or https")
             )
         refuse_url_credentials(url, "REST destination 'url'")
         self.url = url

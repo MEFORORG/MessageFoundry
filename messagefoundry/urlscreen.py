@@ -45,8 +45,9 @@ def setting_must_be(setting: str, accepted: str) -> str:
     and not a known word, so a password written there, or a user name read as the scheme where
     ``://`` is missing, would print (vault BACKLOG #2850). The same holds for any setting value a
     refusal could echo. At least the scheme refusals of the HTTP-family connectors, the ``[ai]``
-    endpoint and ``proxy_url``, and the ``[backup]``, ``[retention]`` clock-time and the CRL and
-    ``[store].ssl_root_cert`` missing-file refusals use it; other refusals still quote a value."""
+    endpoint and ``proxy_url``, the ``[backup]`` and ``[retention]`` clock-time refusals, and the
+    load-time CRL and ``[store].ssl_root_cert`` missing-file refusals use it. ``harden_crl_check``
+    builds its own text; other refusals still quote a value."""
     return f"{setting} must be {accepted}"
 
 

@@ -374,7 +374,8 @@ def _refuse_a_missing_crl_file(value: str | None, setting: str) -> str | None:
 
     ``harden_crl_check`` would catch it when the hop's context is built, but its refusals hard-code
     the prefix ``[tls] crl file`` for every call site, so a bad path on any other CRL knob would be
-    reported against the wrong config section. A path, not a secret.
+    reported against the wrong config section. The refusal does not quote the value: one that is
+    not a file has not been shown to be a path, and could be a pasted secret (BACKLOG #5111).
 
     A blank value is refused too, as ``refuse_a_blank_anchor_pin`` refuses a blank pin. ``None`` is
     the only spelling of "no CRL": some consumers test ``is not None`` and would hand ``""`` to
@@ -1301,7 +1302,8 @@ class StoreSettings(_Section):
     @classmethod
     def _ssl_root_cert_exists(cls, value: str | None) -> str | None:
         """Fail loud at load if the pinned cert path is missing, rather than surfacing a confusing
-        error only at connect (#45). A path, not a secret — cheap to stat here. Empty/unset = no-op."""
+        error only at connect (#45). Cheap to stat here. Empty/unset = no-op. The refusal does not
+        quote the value: one that is not a file has not been shown to be a path (BACKLOG #5111)."""
         if value and not Path(value).is_file():
             # The value is not quoted: it has not been shown to be a path (BACKLOG #5111).
             raise ValueError(
