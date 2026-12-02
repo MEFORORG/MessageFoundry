@@ -3802,9 +3802,11 @@ def _open_config_file(
     ``base`` itself when the config dir could not be held."""
     try:
         st = path.lstat()
-    except FileNotFoundError:
-        return "gone"
-    except OSError:
+    except OSError as exc:
+        if is_absent(exc):
+            return "gone"
+        if isinstance(exc, FileNotFoundError):
+            raise _config_file_error(path, base, exc) from exc
         return "passed-over"
     if not stat.S_ISREG(st.st_mode) or _stat_names_another_path(st):
         return "passed-over"
@@ -3825,7 +3827,7 @@ def _open_config_file(
                 except OSError as screen_exc:
                     if is_absent(screen_exc):
                         return "gone"
-            raise _config_dir_error(base, exc) from exc
+            raise _config_dir_error(base, exc, remedy=_UNHELD_DIR_REMEDY) from exc
         # The volume does not do what the hold asked: a step of the open, as below, except that a
         # refusal names the config dir, whose step it was.
         failed: OSError = exc
@@ -3972,16 +3974,23 @@ def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
     return _error_like(exc, what, None)
 
 
-def _config_dir_error(base: Path, exc: OSError, reason: str | None = None) -> OSError:
+_UNHELD_DIR_REMEDY = "close what holds it open, or include_config = false"
+
+
+def _config_dir_error(
+    base: Path, exc: OSError, reason: str | None = None, *, remedy: str | None = None
+) -> OSError:
     """The error that fails the backup when the config dir ``base`` itself could not be held as
     itself (vault BACKLOG #6573), naming the dir rather than a file under it, and keeping
     ``exc``'s codes. It gives ``reason``, else ``exc``'s text less the period Windows ends it
-    with. The dir comes after that (:func:`_refusal`), so the 200-character cut the ``dr_backup``
-    audit row's error makes takes a long path before the cause."""
+    with, then ``remedy`` where one is given. The dir comes after those (:func:`_refusal`), so
+    the 200-character cut the ``dr_backup`` audit row's error makes takes a long path before the
+    cause and the remedy."""
     cause = reason if reason is not None else exc.strerror if exc.strerror is not None else str(exc)
-    return _refusal(
-        exc, "config dir not held", cause.rstrip().removesuffix("."), scrub_log_argument(str(base))
-    )
+    cause = cause.rstrip().removesuffix(".")
+    if remedy is not None:
+        cause = f"{cause}; {remedy}"
+    return _refusal(exc, "config dir not held", cause, scrub_log_argument(str(base)))
 
 
 def _rel_name(path: Path, base: Path) -> str:

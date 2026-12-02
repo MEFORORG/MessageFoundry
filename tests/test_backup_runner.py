@@ -1684,6 +1684,55 @@ async def test_a_config_file_on_an_unreachable_share_fails_the_backup(
         monkeypatch.undo()
 
 
+def _fault_the_first_screen(
+    monkeypatch: pytest.MonkeyPatch, checked: Path, screen_exc: OSError
+) -> list[Path]:
+    """Fail every ``Path.lstat`` of ``checked`` with ``screen_exc``, the screen the add makes
+    before its confined open. Returns the list each faulted screen appends ``checked`` to."""
+    real_lstat = Path.lstat
+    key = os.path.normcase(os.fspath(checked))
+    faulted: list[Path] = []
+
+    def lstat(self: Path) -> os.stat_result:
+        if os.path.normcase(os.fspath(self)) == key:
+            faulted.append(self)
+            raise screen_exc
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    return faulted
+
+
+@pytest.mark.parametrize("winerror", [53, 67], ids=["bad-netpath", "bad-net-name"])
+async def test_a_config_file_whose_first_screen_meets_an_unreachable_share_fails_the_backup(
+    tmp_path, key_b64, monkeypatch, winerror
+) -> None:
+    """A file the walk listed, whose screen before the confined open fails because its share or
+    network path cannot be reached (ERROR_BAD_NETPATH or ERROR_BAD_NET_NAME, which Python maps to
+    ENOENT), fails the backup naming the file, rather than being read as a file gone since the
+    listing and left out unrecorded (vault BACKLOG #6573). The control is a plain ENOENT at that
+    screen, which is a file gone and is left out while the backup succeeds."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+
+    (tmp_path / "control").mkdir()
+    faulted = _fault_the_first_screen(
+        monkeypatch, checked, _os_error(2, "No such file or directory")
+    )
+    result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
+    assert faulted, "the control's fault ran"
+    assert "config/swapped.toml" not in names  # the control: a file gone is left out
+    assert result.config_skipped_files == ()
+    monkeypatch.undo()
+
+    faulted = _fault_the_first_screen(
+        monkeypatch, checked, _os_error(2, "The network path was not found", winerror)
+    )
+    with pytest.raises(BackupError, match="swapped.toml"):
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted, "the fault ran"
+
+
 @pytest.mark.parametrize(
     ("code", "winerror"), [(5, None), (22, 64)], ids=["eio", "netname-deleted"]
 )
@@ -2106,7 +2155,7 @@ _REFUSALS = {
     "file-unreadable": ("step", 5, "use local NTFS or ReFS or include_config = false", 0),
     "dir-holds-links": ("root", 0x80, "fix its filter or share, or include_config = false", 1),
     "dir-unreadable": ("root", 5, "use local NTFS or ReFS or include_config = false", 1),
-    "dir-held-open": ("held", None, "being used by another process", 1),
+    "dir-held-open": ("held", None, "close what holds it open, or include_config = false", 1),
     "final-path": (
         "final",
         None,
@@ -2124,7 +2173,7 @@ _REFUSALS = {
         ("file-unreadable", 59),
         ("dir-holds-links", 57),
         ("dir-unreadable", 61),
-        ("dir-held-open", 68),
+        ("dir-held-open", 15),
         ("final-path", 41),
     ],
 )
@@ -2273,7 +2322,9 @@ async def test_a_root_hold_that_reports_no_such_path_while_the_dir_is_there_fail
     with pytest.raises(BackupError) as raised:
         await _pass_with_bytes(tmp_path, key_b64, cfg)
     assert failed, "the fault ran"
-    assert "config dir not held: The system cannot find the path" in str(raised.value)
+    text = str(raised.value)
+    assert "config dir not held: The system cannot find the path" in text
+    assert "close what holds it open, or include_config = false" in text
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a Windows sharing violation")
@@ -2294,6 +2345,8 @@ async def test_a_config_dir_another_handle_holds_open_for_delete_fails_naming_th
         _close(handle)
     text = str(raised.value)
     assert "config dir not held" in text and "WinError 32" in text
+    # The BackupError's text is already cut at 200 characters, so the remedy survives the cut.
+    assert "close what holds it open, or include_config = false" in text
     assert "feed.py" not in text
     (tmp_path / "control").mkdir()
     _result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
