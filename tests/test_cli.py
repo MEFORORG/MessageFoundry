@@ -3288,7 +3288,7 @@ def test_serve_refuses_a_relay_the_smtp_allowlist_omits_in_prod(
     # BACKLOG #6600: email_to is set, so the pull-only advice also names the alert email transport,
     # which dials the same relay and would refuse next.
     assert "turn [auth].notify_security_events off" in err
-    assert "clear [alerts].email_to" in err
+    assert "Then clear [alerts].email_to" in err
 
 
 def test_serve_starts_with_a_relay_the_smtp_allowlist_lists_in_prod(
@@ -3341,7 +3341,7 @@ def test_serve_refuses_a_relay_the_smtp_allowlist_omits_at_every_posture(
     captured = capsys.readouterr()
     assert "refusing to start" in captured.err and "[alerts].smtp_allowed_hosts" in captured.err
     assert "Configure the [alerts] SMTP transport" not in captured.err  # it is configured
-    assert "clear [alerts].email_to" not in captured.err  # no email_to here, so no such advice
+    assert "Then clear [alerts].email_to" not in captured.err  # no email_to here, so no such advice
     assert not [
         line
         for line in (captured.out + captured.err).splitlines()
@@ -3388,7 +3388,7 @@ def test_serve_refuses_an_alert_email_relay_the_smtp_allowlist_omits(
     captured = capsys.readouterr()
     err = captured.err
     assert "the [alerts] email transport cannot send; refusing to start" in err
-    assert "[alerts].smtp_allowed_hosts" in err and "clear [alerts].email_to" in err
+    assert "[alerts].smtp_allowed_hosts" in err and "Then clear [alerts].email_to" in err
     assert "turn [auth].notify_security_events off" not in err  # it is already off
     assert "smtp.example.org" not in err  # names the setting, never its value
     assert not captured_kwargs  # refused before the app was built, so nothing listened
@@ -3418,10 +3418,18 @@ def test_serve_alert_email_relay_refusal_comes_first_and_names_the_later_checks(
     err = capsys.readouterr().err
     assert "the [alerts] email transport cannot send; refusing to start" in err
     assert "the security-notification channel check" in err
-    # Rules and tiers first, never left empty, then email_to.
-    assert "replace email with the transports that remain" in err
-    assert "never leaving transports = []" in err
-    assert err.index("replace email with") < err.index("then clear [alerts].email_to")
+    # Rules and tiers first, then email_to, in the file and in the environment.
+    assert "replace email with webhook" in err
+    assert "never leave a rule's transports = []" in err
+    assert "set its transports = []" in err  # a tier has no mute
+    assert err.index("replace email with") < err.index("Then clear [alerts].email_to")
+    assert "in the file and in MEFOR_ALERTS_EMAIL_TO" in err
+    # No webhook here, so the none-remains branch applies: mute does nothing, every rule is inert,
+    # and the remedy there is to remove email or delete the rule.
+    none_remains = err[err.index("Where no transport remains") :]
+    assert "no notifier is built and every rule is inert" in none_remains
+    assert "control_action, escalation tiers and alert instances" in none_remains
+    assert "so mute does nothing there; remove email from each rule and tier" in none_remains
 
 
 def test_serve_starts_with_an_alert_email_relay_the_smtp_allowlist_lists(

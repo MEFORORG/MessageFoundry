@@ -5046,17 +5046,24 @@ def _serve(args: argparse.Namespace) -> int:
         if alert_email_ready:
             # What counts is the config at the next start: a rule or tier still naming email once
             # email_to is gone fails the notifier build as an unconfigured transport (a lifespan
-            # traceback), and an emptied transports list, once any notifier is built, mutes rather
-            # than reroutes. A muted rule still naming email fails the same build, hence "remove
-            # its transports key". Naming the rules first keeps the advice from leading to the
-            # traceback.
+            # traceback), so the rules come first. The only other transport is the webhook. While
+            # it is configured a notifier is built: a rule's emptied transports list mutes rather
+            # than reroutes, and mute = true silences a rule only once its transports key no longer
+            # names email; an EscalationTier has no mute, so transports = [] is how a tier goes
+            # quiet. With no transport left no notifier is built, so every rule is inert, its
+            # control_action, escalation tiers and alert instances included, and mute does nothing.
             no_mail.append(
                 "for the alert email transport, first change every [[alerts.rules]] entry and "
-                "escalation tier that names email: replace email with the transports that "
-                "remain, or where none remains delete that rule or tier (for a rule meant to stay "
-                "silent, set mute = true and remove its transports key instead), never leaving "
-                "transports = []; then clear [alerts].email_to, in the file and in "
-                "MEFOR_ALERTS_EMAIL_TO"
+                "escalation tier that names email, since one still naming it once email_to is "
+                "gone fails the alert notifier's build. Where [alerts].webhook_url is configured, "
+                "replace email with webhook in each to reroute those events; to silence a rule "
+                "instead, set mute = true and remove its transports key, and to silence a tier, "
+                "set its transports = []; never leave a rule's transports = [] meaning to reroute, "
+                "because it mutes. Deleting a rule also loses at least its control_action, "
+                "severity and cooldown. Where no transport remains, no notifier is built and every "
+                "rule is inert, its control_action, escalation tiers and alert instances included, "
+                "so mute does nothing there; remove email from each rule and tier, or delete them. "
+                "Then clear [alerts].email_to, in the file and in MEFOR_ALERTS_EMAIL_TO"
             )
         print(
             f"error: {lead}. [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, so "
