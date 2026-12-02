@@ -18,10 +18,10 @@ the readers of those settings go through. The design is ADR 0214.
   relative path or one that is not a directory; a directory, or a file in it, that a known broad
   group can read or change (:func:`messagefoundry.restricted_file.broad_access_problem`, the check
   the store key file already gets); a junction or link in any folder above the directory, whoever
-  can change it, or on Windows a ``subst`` drive under it (vault BACKLOG #4708); a file whose name
-  is not a setting the directory supplies, so a
-  mistyped name does not silently fall back to the environment; an empty file, one that is not
-  UTF-8, or one over :data:`MAX_FILE_BYTES`.
+  can change it, or on Windows a directory on a ``subst`` drive (vault BACKLOG #4708); a file whose
+  name is not a setting the directory supplies, so a mistyped name does not silently fall back to
+  the environment; an empty file, one that is not UTF-8, or one over :data:`MAX_FILE_BYTES`. That
+  is at least what is refused; ``_link_above`` and ``_read_unfollowed`` name more.
 * **The store key is not read from here as a setting.** A file named for the store key, or for its
   retired keys, is refused. The key custody host blob and its handoff (:data:`CUSTODY_FILE_NAMES`)
   may sit here, and the listing passes over them: with :data:`CUSTODY_DIRECTORY_VARIABLE` unset,
@@ -211,22 +211,30 @@ def _reason(exc: OSError) -> str:
 #: A drive letter as ``Path.drive`` ends with it, after any ``\\?\`` or ``\\.\`` prefix.
 _DRIVE_LETTER = re.compile(r"(?:[\\/]{2}[?.][\\/])?([A-Za-z]:)")
 
-#: The remedy a junction, link or ``subst`` drive on the directory's path ends with.
-_REAL_PATH: Final = "Name it by its real path, with no junction, link or subst drive on it"
+#: The remedy a junction, link, mounted volume or ``subst`` drive on the directory's path ends with.
+_REAL_PATH: Final = (
+    "Name it by its real path, with no junction, link, mounted volume or subst drive on it"
+)
 
 
 def _link_above(path: Path) -> str | None:
     """Why the folders above ``path`` cannot be used, with its remedy, or ``None``.
 
-    On Windows a ``subst`` drive stands for another folder, whose own path is not on ``path``, so
-    a directory on one is refused. Then each folder from below the drive, share or root down to the
-    one that holds ``path`` is read without following it, top down, so each read passes only
-    through folders already shown not to be links. Any junction or link there is refused, whoever
-    can change it (vault BACKLOG #4708). ``path`` itself is the access check's to judge. A folder
-    that is missing ends the walk with ``None``, so the probe that follows reports a path that does
-    not exist as it always has. A network share's own folders, on its server, are not read here."""
+    A ``..`` part is refused first: Windows reads it by spelling, so a walk of the parts as written
+    could pass over a folder the path reaches. On Windows a ``subst`` drive stands for another
+    folder, whose own path is not on ``path``, so a directory on one is refused. Then each folder
+    from below the drive, share or root down to the one that holds ``path`` is read without
+    following it, top down, so each read passes only through folders already shown not to be
+    links. Any junction, link or folder a volume is mounted on there is refused, whoever can change
+    it (vault BACKLOG #4708), and so is a reparse point whose kind could not be read. ``path``
+    itself is the access check's to judge. A folder that is missing ends the walk with ``None``, so
+    the probe that follows reports a path that does not exist as it always has. A network share's
+    own folders, on its server, are not read here. A folder is named by its place on the path,
+    never spelled, as every refusal here names no path."""
     from messagefoundry.restricted_file import names_another_path
 
+    if ".." in path.parts:
+        return f"its path has a '..' part. {_REAL_PATH}"
     letter = _DRIVE_LETTER.fullmatch(path.drive)
     if sys.platform == "win32" and letter is not None:
         from messagefoundry.auth.anchor_path import query_drive_target
@@ -238,19 +246,27 @@ def _link_above(path: Path) -> str | None:
         if target is not None:
             return f"it is on a subst drive, which stands for another folder. {_REAL_PATH}"
     folder = Path(path.anchor)
-    for part in path.parts[1:-1]:
+    above = path.parts[1:-1]
+    for depth, part in enumerate(above, start=1):
         folder = folder / part
+        which = f"folder {depth} of the {len(above)} above it, counting down from the drive or root"
         try:
             status = os.lstat(folder)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
             return (
-                f"the folder {folder} on its path could not be examined ({_reason(exc)}). Give "
-                "the account the engine runs as the right to read that folder's attributes"
+                f"{which} could not be examined ({_reason(exc)}). Give the account the engine "
+                "runs as the right to reach it (Windows: to read its attributes; POSIX: to "
+                "search the folder that holds it)"
             )
         if names_another_path(status):
-            return f"the folder {folder} on its path is a junction or link. {_REAL_PATH}"
+            return f"{which} is a junction, link or mounted volume. {_REAL_PATH}"
+        attributes = getattr(status, "st_file_attributes", 0)
+        if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and not getattr(
+            status, "st_reparse_tag", 0
+        ):
+            return f"{which} is a reparse point whose kind could not be read. {_REAL_PATH}"
     return None
 
 
@@ -311,7 +327,7 @@ def _read_unfollowed(path: Path, what: str) -> bytes:
     except FileNotFoundError:
         problem = _REMOVED
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):  # EMLINK: what FreeBSD answers
             problem = "was replaced by a link after it was checked; start again"
         else:
             problem = f"could not be read ({_reason(exc)})"
@@ -392,9 +408,11 @@ class SecretsDirectory:
             raise SecretsDirectoryError(f"{what} {_REMOVED}")
         # The access check before anything that follows a link: it refuses a link without
         # following it, on every platform, and following one would open whatever it names as the
-        # engine's account, a UNC share included. Nothing below follows one either: the file is
-        # opened without following a link, and what was opened is judged again through its handle
-        # (vault BACKLOG #4708), so a file swapped in after this check is not read unjudged.
+        # engine's account, a UNC share included. The file itself is then opened without following
+        # a link, and what was opened is judged again through its handle (vault BACKLOG #4708), so
+        # a file swapped in after this check is not read unjudged. That covers the file's own name
+        # only: a link swapped in for the directory, or a folder above it, after the directory was
+        # opened is still followed by the open.
         _check(path, what)
         raw = _read_unfollowed(path, what)
         if len(raw) > MAX_FILE_BYTES:

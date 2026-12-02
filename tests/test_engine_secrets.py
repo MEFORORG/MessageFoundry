@@ -830,11 +830,11 @@ def test_a_secrets_directory_beneath_a_junction_or_a_link_is_refused(
     opened = open_secrets_directory(_env(directory))  # the control
     assert opened is not None and opened.read("MEFOR_STORE_PASSWORD") == _FROM_FILE
     _folder_link(tmp_path / "mine", real)
-    with pytest.raises(SecretsDirectoryError, match="on its path is a junction or link"):
+    with pytest.raises(SecretsDirectoryError, match="is a junction, link or mounted volume"):
         open_secrets_directory(_env(tmp_path / "mine" / "secrets"))
     shared = _shared_folder(tmp_path / "shared")
     _folder_link(shared / "linked", real)
-    with pytest.raises(SecretsDirectoryError, match="on its path is a junction or link"):
+    with pytest.raises(SecretsDirectoryError, match="is a junction, link or mounted volume"):
         open_secrets_directory(_env(shared / "linked" / "secrets"))
 
 

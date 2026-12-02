@@ -1771,8 +1771,8 @@ def broad_access_problem(
     :func:`messagefoundry.engine_secrets._check` and
     :func:`messagefoundry.store.custody_host._own_directory_refusal` refuse whatever the
     ``[security].enforcement`` setting, and
-    :func:`messagefoundry.secrets_dpapi.load_protected_key`, on Windows only, warns and does not
-    test the type.
+    :func:`messagefoundry.secrets_dpapi.load_protected_key` warns, before it reads the key file
+    and so off Windows too, where DPAPI then refuses the read, and does not test the type.
 
     On both, the folders above ``path`` are walked too (vault BACKLOG #5656, #5657). A junction or
     link among them is refused when an account the check does not trust can change it: on

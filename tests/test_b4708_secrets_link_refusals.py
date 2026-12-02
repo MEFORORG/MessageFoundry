@@ -47,10 +47,28 @@ def test_a_link_above_the_directory_is_refused_even_when_only_the_engine_can_cha
     assert open_secrets_directory(_env(directory)) is not None  # the control: no link on the path
     _folder_link(tmp_path / "mine", real)
     deeper = tmp_path / "mine" / "secrets"
-    with pytest.raises(SecretsDirectoryError, match="on its path is a junction or link") as refused:
+    with pytest.raises(
+        SecretsDirectoryError, match="is a junction, link or mounted volume"
+    ) as refused:
         open_secrets_directory(_env(deeper))
-    assert str(tmp_path / "mine") in str(refused.value)
+    assert str(tmp_path) not in str(refused.value)  # a folder is named by its place, never spelled
     assert _FROM_FILE not in str(refused.value)
+
+
+def test_a_dot_dot_part_is_refused_before_the_walk_could_pass_over_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``x\\missing\\..\\mine\\secrets`` reaches the link ``mine`` on Windows, which reads ``..``
+    by spelling, while a walk of the parts as written stops at ``missing``. So a ``..`` part is
+    refused whatever follows it."""
+    judge_links_only_under(monkeypatch, tmp_path)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    _directory(real)
+    _folder_link(tmp_path / "mine", real)
+    spelled = Path(f"{tmp_path}{os.sep}missing{os.sep}..{os.sep}mine{os.sep}secrets")
+    with pytest.raises(SecretsDirectoryError, match="its path has a '..' part"):
+        open_secrets_directory(_env(spelled))
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a subst drive is a Windows drive letter")
@@ -129,22 +147,29 @@ def test_a_broad_file_swapped_in_after_the_check_is_refused(
 def test_a_link_swapped_in_after_the_check_is_never_followed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A link swapped in after the check is refused by the open, which does not follow it. Before
-    #4708 the stat and the open followed it and read the restricted file it names."""
+    """A link swapped in after every probe by name, right before the open, is refused by the open,
+    which does not follow it (``O_NOFOLLOW``). Before #4708 the open followed it and read the
+    restricted file it names; there was no unfollowed open to wrap, so the patch below fails."""
     directory = _directory(tmp_path)
     _put(directory, "MEFOR_STORE_PASSWORD", _FROM_FILE)
     elsewhere = _put(tmp_path, "elsewhere", "synthetic-elsewhere-value")
     secrets = open_secrets_directory(_env(directory))
     assert secrets is not None
+    real_open = restricted_file.open_unfollowed_for_read
+    swapped: list[str] = []
 
-    def to_link(path: Path) -> None:
-        path.unlink()
-        path.symlink_to(elsewhere)
+    def swap_then_open(path: Path) -> int:
+        if path.name == "MEFOR_STORE_PASSWORD" and not swapped:
+            swapped.append(path.name)
+            path.unlink()
+            path.symlink_to(elsewhere)
+        return real_open(path)
 
-    swapped = _swap_after_first_check(monkeypatch, "MEFOR_STORE_PASSWORD", to_link)
-    with pytest.raises(SecretsDirectoryError, match="replaced"):
+    monkeypatch.setattr(restricted_file, "open_unfollowed_for_read", swap_then_open)
+    with pytest.raises(SecretsDirectoryError, match="was replaced by a link") as refused:
         secrets.read("MEFOR_STORE_PASSWORD")
     assert swapped
+    assert "synthetic-elsewhere-value" not in str(refused.value)
 
 
 def test_an_unswapped_file_still_reads(tmp_path: Path) -> None:
@@ -247,7 +272,6 @@ def test_the_key_file_is_checked_before_it_is_read_and_warned_even_when_unprotec
     monkeypatch.setattr(restricted_file, "broad_access_problem", check)
     monkeypatch.setattr(secrets_dpapi, "dpapi_unprotect", unprotect)
     monkeypatch.setattr(secrets_dpapi, "_checked_key_files", set())
-    monkeypatch.setattr(sys, "platform", "win32")  # the check runs where DPAPI is
     with (
         caplog.at_level(logging.WARNING, logger=secrets_dpapi.__name__),
         pytest.raises(secrets_dpapi.DpapiError),
@@ -264,30 +288,6 @@ def test_a_missing_key_file_is_not_checked(tmp_path: Path, monkeypatch: pytest.M
         restricted_file, "broad_access_problem", lambda path, **_k: checked.append(path)
     )
     monkeypatch.setattr(secrets_dpapi, "_checked_key_files", set())
-    monkeypatch.setattr(sys, "platform", "win32")
     with pytest.raises(secrets_dpapi.DpapiError, match="cannot read encryption_key_file"):
         secrets_dpapi.load_protected_key(tmp_path / "absent.key")
-    assert checked == []
-
-
-def test_the_key_file_is_not_checked_off_windows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Off Windows there is no DPAPI, so the check does not run and no warning with a Windows
-    remedy is given before the unprotect refuses."""
-    key_file = tmp_path / "store.key"
-    key_file.write_bytes(b"synthetic-blob")
-    checked: list[Path] = []
-    monkeypatch.setattr(
-        restricted_file, "broad_access_problem", lambda path, **_k: checked.append(path)
-    )
-    monkeypatch.setattr(secrets_dpapi, "_checked_key_files", set())
-    monkeypatch.setattr(sys, "platform", "linux")
-
-    def unavailable(blob: bytes) -> bytes:
-        raise secrets_dpapi.DpapiUnavailable("synthetic: no DPAPI here")
-
-    monkeypatch.setattr(secrets_dpapi, "dpapi_unprotect", unavailable)
-    with pytest.raises(secrets_dpapi.DpapiUnavailable):
-        secrets_dpapi.load_protected_key(key_file)
     assert checked == []
