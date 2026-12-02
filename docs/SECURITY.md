@@ -3729,6 +3729,9 @@ with no page.
     `audit_write_failed` pages keyed `directory-sign-in:auth.ad_roles_resynced`, and the sign-in
     fails. An error there that is not a store refusal, such as a defect, also fails the sign-in,
     even when its row then lands on its own, and so does an error from writing the roles again.
+    That last case pages the same `audit_write_failed` key whatever the error was, a seal fault or
+    an unknown role included, although no row was refused on its own: the page means the roles may
+    have been written with no row, not only that a row was refused.
     In each of these cases the engine first tries to revoke the account's other sessions and sends
     the notice. The sign-in route raises `administrator_granted`, keyed `user:<username>`, with
     `granted_by` set to `<directory>` and `via` naming the route: `directory_sign_in_negotiate`
@@ -6552,7 +6555,10 @@ residuals, at least a holder of the active audit key and a writer who lowers the
 to a genuine revocation of the same account. On a keyless audit chain no repeat is quiet.
 Any other revocation that ends nothing and changes no role, such as a scope, role, undetermined or
 unkeyed one, is quiet too. Two reconcilers that both read the audit chain before either writes its
-row both report. Two that both read the old roles do not, because the role write is a
+row both report. That read, where it is made at all, is made just before the revoke of a disabled
+or absent revocation that changed no role, one more read per such account, and the window runs
+from it until that revocation's own row lands, later when the row is refused in the revoke's
+transaction and written on its own. Two reconcilers that both read the old roles do not, because the role write is a
 compare-and-set on the roles it read (vault BACKLOG #3085): only the first counts the change, and
 the second, ending no session, is quiet. The exception is a write that raises and is applied
 again: when the retry finds the roles moved, it reads them back, and finding them as it would
@@ -6618,8 +6624,11 @@ commits in the revoke's own transaction, and a role revocation's `auth.ad_roles_
 the role write's (BACKLOG #3018 step 4). If either is refused there, the write is applied again
 without its row and the row is written on its own. A row refused that second time is lost, and a
 pass that completes pages `audit_write_failed` keyed `directory-reconciler:<action>`, once per
-action. A pass that raises part-way raises no such page, and its refused rows have only their
-ERROR lines. An error in either write or its row that is not a store refusal still ends the pass,
+action. A pass that raises part-way, as it does when a write raises again without its row, raises
+no such page, and its refused rows have only their ERROR lines. At least one lost row is never
+counted for that page, the `auth.no_enabled_administrator` row a demotion writes after its
+`no_enabled_administrator` alert has gone: its loss is logged at ERROR and never ends the pass. An error in the role write or the revoke, or
+in either's row, that is not a store refusal still ends the pass,
 and that account gets no `ad_session_revoked` alert; a role change's `no_enabled_administrator`
 and `administrator_granted` alerts are raised before it. The error is raised only after that
 account's revoke has been tried, again without its row if the row raised. The revoke without its
@@ -8351,6 +8360,18 @@ writes `alert_rules_withheld`. So do the console pages that read the rules throu
 (BACKLOG #3403). PHI access (viewing a raw message or displaying patient summaries) is recorded
 with the viewer. Read the trail via `GET /audit` (`audit:read`). **Credentials, tokens, and PHI bodies
 are never logged** (only ids/counts land in `detail`).
+
+**Some local account writes commit their row in the write's own transaction (BACKLOG #2221).**
+`user.created` (with the account and its roles), `user.roles_changed`, `user.deleted` and
+`user.updated` (with a profile edit, or with a disable) commit with the write they record, so a
+store refusal of the row fails the request and leaves that write undone. A save that re-enables an
+account commits its `user.updated` row with the profile edit and the re-enable after it, in a
+transaction of its own, so the row can stand for a re-enable that then failed. A save that disables an account edits its profile first, in a
+transaction of its own with no row, so any failure after that commit, a refused `user.updated` row
+or a crash among them, leaves the profile edit in place with no row. Not every local account write
+works this way: at least an administrator's password reset and MFA reset write `auth.password_reset`
+and `auth.mfa_reset` after the change has committed, so a refused row there leaves the change with
+no row.
 
 **A directory account's enrolment code writes five actions** (ADR 0207): `auth.enrolment_code_issued`
 under the issuing Administrator (`cli:<osuser>` from the host command),
