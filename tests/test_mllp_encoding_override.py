@@ -200,8 +200,9 @@ def test_mllp_factory_carries_encoding_characters() -> None:
 
 
 def test_destination_without_override_does_not_parse() -> None:
+    # Loopback: an unstamped off-box cleartext hop is refused at construction (BACKLOG #4527).
     dest = MLLPDestination(
-        Destination(name="out", type=ConnectorType.MLLP, settings={"host": "h", "port": 1})
+        Destination(name="out", type=ConnectorType.MLLP, settings={"host": "127.0.0.1", "port": 1})
     )
     assert dest.encoding_characters is None
 

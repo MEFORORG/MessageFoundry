@@ -46,6 +46,7 @@ from cryptography.x509.oid import NameOID
 from messagefoundry import pki
 from messagefoundry.config.models import ConnectorType, ContentType, Destination, Source
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.tls_policy import HopPosture, active_hop_posture
 from messagefoundry.config.wiring import Ftp, Sftp, WiringError
 from messagefoundry.keywrap import KeyWrapRefused
 from messagefoundry.redaction import safe_exc, safe_text
@@ -206,10 +207,18 @@ def _dest(
     base.update(over)
     spec = Sftp(**base) if protocol == "sftp" else Ftp(tls=protocol == "ftps", **base)
     assert spec.settings["protocol"] == protocol
-    d = build_destination(
-        Destination(name="OB_REMOTE", type=ConnectorType.REMOTEFILE, settings=spec.settings),
-        egress=EgressSettings(deny_by_default=False),
-    )
+    # Anonymous plain ftp is a cleartext hop, refused unstamped (BACKLOG #4527), so it builds under a
+    # non-enforcing posture, as serve stamps at [security].enforcement = warn. sftp and ftps stay
+    # unstamped, as before.
+    with (
+        active_hop_posture(HopPosture(enforcing=False))
+        if protocol == "ftp"
+        else contextlib.nullcontext()
+    ):
+        d = build_destination(
+            Destination(name="OB_REMOTE", type=ConnectorType.REMOTEFILE, settings=spec.settings),
+            egress=EgressSettings(deny_by_default=False),
+        )
     assert isinstance(d, RemoteFileDestination)
     return d
 
@@ -1379,9 +1388,12 @@ def test_plain_ftp_with_credentials_refused_even_with_escape(
 
 def test_plain_ftp_without_credentials_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MEFOR_ALLOW_INSECURE_TLS", raising=False)
-    dest = build_destination(
-        _ftp_dest(), egress=EgressSettings(deny_by_default=False)
-    )  # anonymous — nothing to leak
+    # Allowed as a credential matter only: the hop itself is cleartext, so it is judged on the hop
+    # posture, refused unstamped (BACKLOG #4527) and warned under a non-enforcing one.
+    with active_hop_posture(HopPosture(enforcing=False)):
+        dest = build_destination(
+            _ftp_dest(), egress=EgressSettings(deny_by_default=False)
+        )  # anonymous — nothing to leak
     assert isinstance(dest, RemoteFileDestination)
 
 
@@ -3924,12 +3936,18 @@ def _config_fault_dest(
         _scripted_plain_ftp(monkeypatch, refuse_at=refuse_at, reply=reply)
     # A credentialed plain-ftp hop is refused outright (vault BACKLOG #2636), so the plain session
     # is anonymous, scripted with a TLS demand a server sends to any login. FTPS keeps its
-    # credential. Both keep the default (unstamped) posture.
+    # credential and the default (unstamped) posture. The anonymous plain hop is cleartext, refused
+    # unstamped (BACKLOG #4527), so it builds under a non-enforcing posture.
     credential = {"username": "u", "password": "p"} if kind == "ftps" else {}
-    return build_destination(
-        _ftp_dest(tls=kind == "ftps", filename="m.hl7", **credential, **over),
-        egress=EgressSettings(deny_by_default=False),
-    )
+    with (
+        contextlib.nullcontext()
+        if kind == "ftps"
+        else active_hop_posture(HopPosture(enforcing=False))
+    ):
+        return build_destination(
+            _ftp_dest(tls=kind == "ftps", filename="m.hl7", **credential, **over),
+            egress=EgressSettings(deny_by_default=False),
+        )
 
 
 @pytest.mark.parametrize(("kind", "refuse_at", "reply"), _CONFIG_FAULTS)
