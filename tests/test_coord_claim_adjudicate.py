@@ -1147,7 +1147,15 @@ def test_a_row_in_both_ledger_files_reads_open_if_either_copy_is(
     backlog(repo, f"## 73. Moved thing\n\n> {live} status\n\nbody\n")
     unmerged_branch(repo, "seat")
     write_claim(repo, "73", tmp_path / "gone", "seat")
-    assert verdicts(repo)["73"] == expected
+    r = rows(repo)["73"]
+    assert r["verdict"] == expected, r
+    # `items` names every copy; `item` the one the verdict rests on.
+    assert sorted(r["items"]) == ["docs/BACKLOG.md", "docs/archive/backlog/BACKLOG-CLOSED.md"], r
+    if expected == "BLOCKING":
+        open_copy = (
+            "docs/BACKLOG.md" if live == PRIORITIZED else "docs/archive/backlog/BACKLOG-CLOSED.md"
+        )
+        assert r["item"] == open_copy, r
 
 
 @pytest.mark.parametrize(
@@ -1184,6 +1192,17 @@ def test_a_status_glyph_alone_on_its_line_is_not_a_status(
     r = rows(repo)["75"]
     assert r["verdict"] == "BLOCKING", r
     assert r["banner"] == "NO-BANNER", r
+
+
+def test_an_open_glyph_alone_on_its_line_still_holds(repo: Path, tmp_path: Path) -> None:
+    """Matching one line at a time must not drop the hold an OPEN glyph alone on its line gave
+    when the joined banner was matched: beside a CLOSED status line it would otherwise release."""
+    backlog(repo, f"## 78. A thing\n\n> {SHIPPED} shipped\n> {IN_PROGRESS}\n> reopened\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "78", tmp_path / "gone", "seat")
+    r = rows(repo)["78"]
+    assert r["verdict"] == "BLOCKING", r
+    assert r["banner"] == "OPEN/in progress", r
 
 
 def test_json_reference_is_the_ledger_ref_the_verdicts_were_read_at(
@@ -1264,7 +1283,7 @@ def test_a_clone_of_this_repository_spelled_another_way_still_refuses(
     backlog(repo, f"## 70. Shipped thing\n\n> {SHIPPED} SHIPPED\n\nbody\n")
     write_claim(repo, "70", tmp_path / "gone", "seat")
     origin = tmp_path / "origin.git"
-    source = origin.resolve().as_uri() if spelling == "file-url" else str(origin)
+    source = origin.as_uri() if spelling == "file-url" else str(origin)
     clone = tmp_path / "old-engine-clone"
     subprocess.run(
         ["git", "clone", "-q", source, str(clone)], check=True, capture_output=True, timeout=TIMEOUT
@@ -1280,9 +1299,10 @@ def test_a_clone_of_this_repository_spelled_another_way_still_refuses(
     assert '"claims"' not in proc.stdout, combined
 
 
-def _write_fetch_head(vault: Path, url: str, age_hours: float = 0) -> None:
-    """A FETCH_HEAD as `git fetch` writes one for main, ``age_hours`` old."""
-    sha = git(vault, "rev-parse", "origin/main").strip()
+def _write_fetch_head(vault: Path, url: str, age_hours: float = 0, sha: str = "") -> None:
+    """A FETCH_HEAD as `git fetch` writes one for main, ``age_hours`` old, at origin/main's commit
+    unless ``sha`` names another."""
+    sha = sha or git(vault, "rev-parse", "origin/main").strip()
     fh = vault / ".git" / "FETCH_HEAD"
     fh.write_text(f"{sha}\t\tbranch 'main' of {url}\n", encoding="utf-8")
     stamp = fh.stat().st_mtime - age_hours * 3600
@@ -1295,24 +1315,29 @@ def _write_fetch_head(vault: Path, url: str, age_hours: float = 0) -> None:
         ("origin", 0, True),  # a fetch of origin's main: fresh, no warning
         ("other", 0, False),  # main fetched from another remote says nothing about origin's
         ("origin", 72, False),  # three days old: reported, with its time
+        # Origin's URL, but a commit origin/main is not at: a fetch by URL that moved no ref.
+        ("origin-other-commit", 0, False),
     ],
 )
 def test_fetch_head_counts_only_a_recent_fetch_of_origins_main(
     repo: Path, vault: Path, tmp_path: Path, url_of: str, age_hours: float, fresh: bool
 ) -> None:
-    """FETCH_HEAD is written by every fetch, even one that moved nothing, so it is the record of a
-    fetch the reflog misses; but only a line holding main from origin's own URL counts."""
+    """FETCH_HEAD is written by an ordinary fetch, even one that moved nothing, so it is the record
+    of a fetch the reflog misses; but only a line holding main from origin's URL, at the commit
+    origin/main is pinned to, counts. git writes the URL with its .git dropped, as here."""
     backlog(repo, STUB)
     write_claim(repo, "60", tmp_path / "gone", "seat")
     git(vault, "reflog", "expire", "--expire=all", "--all")
-    url = str(tmp_path / "vault-origin.git") if url_of == "origin" else "https://example.invalid/x"
-    _write_fetch_head(vault, url, age_hours)
+    origin_url = str(tmp_path / "vault-origin")
+    url = "https://example.invalid/x" if url_of == "other" else origin_url
+    other_sha = "1" * 40
+    _write_fetch_head(vault, url, age_hours, other_sha if url_of == "origin-other-commit" else "")
     proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
     assert proc.returncode == 0, proc.stderr
     fetched = json.loads(proc.stdout)["sources"]["ledger"]["fetched"]
     warned = "Fetch the ledger checkout" in _flat(proc.stderr)
     assert warned is not fresh, proc.stderr
-    if url_of == "other":
+    if url_of in ("other", "origin-other-commit"):
         assert fetched is None, proc.stdout
     else:
         assert fetched, proc.stdout

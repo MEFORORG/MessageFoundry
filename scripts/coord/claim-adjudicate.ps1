@@ -86,7 +86,7 @@
     origin/main resolved once to a SHA, while the claims, the branch ahead counts and the delivery
     citations stay this repository's. Without -LedgerRepo the namespace is read here, which refuses
     on the stub. A -LedgerRepo that shows it is a checkout of THIS repository refuses too, on at
-    least these signs: the same origin URL however spelled, the same git directory, or this
+    least these signs: the same origin URL in the spellings it folds together, the same git directory, or this
     repository's messagefoundry/__main__.py in its origin/main tree. One that shows none of them is
     not thereby proven to be the vault. A ledger checkout with no recorded fetch of its origin/main
     in the last day draws a warning, and the report prints when it last fetched: a stale one can
@@ -244,7 +244,7 @@ $mainRef = $pinned.Ref; $mainSha = $pinned.Sha; $mainIsRemote = $pinned.IsRemote
 # A remote URL as a comparable key: the scheme, the user and a trailing .git dropped, a file URL
 # read as its path, so https, scp and file spellings of one remote compare equal.
 function ConvertTo-UrlKey([string]$Url) {
-    $u = $Url.Trim().ToLowerInvariant() -replace '\\', '/'
+    $u = [Uri]::UnescapeDataString($Url.Trim()).ToLowerInvariant() -replace '\\', '/'
     if (-not $u) { return "" }
     $u = $u -replace '^[a-z][a-z0-9+.-]*://', '' -replace '^/([a-z]:/)', '$1' -replace '^[^@/]+@', '' -replace '^([^/:]+):(?!/)', '$1/'
     ($u.TrimEnd('/') -replace '\.git$', '').TrimEnd('/')
@@ -259,20 +259,21 @@ function Get-OriginKey([string]$In) {
 }
 
 # When the checkout last fetched its origin/main, or $null when nothing records it. Two records, the
-# newer taken: FETCH_HEAD, written by every fetch even when nothing changed, counted only where a
-# line holds `main` from origin's own URL (a fetch of main from another remote writes it too); and
-# the remote-tracking ref's reflog, written when a fetch, a clone or a push moved it. FETCH_HEAD is
-# the checkout's own, so a fetch run in a sibling worktree that moved nothing is not seen: that
-# reads older, the warning's safe direction. A display and a warning, so a git that fails here
-# yields $null, never a throw.
-function Get-LastFetch([string]$In) {
+# newer taken: FETCH_HEAD, written by an ordinary fetch even when nothing changed, counted only
+# where a line holds `main` from origin's URL at the very commit origin/main is pinned to (a fetch
+# of main by URL or from another remote writes it too, and moves no remote-tracking ref); and the
+# remote-tracking ref's reflog, written when a fetch, a clone or a push moved it. FETCH_HEAD is the
+# checkout's own, so a fetch run in a sibling worktree that moved nothing is not seen: that reads
+# older, the warning's safe direction. A display and a warning, so a git that fails here yields
+# $null, never a throw.
+function Get-LastFetch([string]$In, [string]$OriginKey, [string]$PinnedSha) {
     $PSNativeCommandUseErrorActionPreference = $false
     $times = @()
-    $originKey = Get-OriginKey $In
     $fetchHead = "$(& git -C $In rev-parse --path-format=absolute --git-path FETCH_HEAD 2>$null)".Trim()
-    if ($originKey -and $fetchHead -and (Test-Path -LiteralPath $fetchHead -PathType Leaf)) {
+    if ($OriginKey -and $fetchHead -and (Test-Path -LiteralPath $fetchHead -PathType Leaf)) {
         $heldMain = @(Get-Content -LiteralPath $fetchHead -EA SilentlyContinue | Where-Object {
-                $_ -match "\tbranch 'main' of (?<url>.+)$" -and (ConvertTo-UrlKey $Matches['url']) -eq $originKey
+                $_ -match "^(?<sha>[0-9a-f]+)\t[^\t]*\tbranch 'main' of (?<url>.+)$" -and
+                $Matches['sha'] -eq $PinnedSha -and (ConvertTo-UrlKey $Matches['url']) -eq $OriginKey
             }).Count
         if ($heldMain) { $times += (Get-Item -LiteralPath $fetchHead).LastWriteTimeUtc }
     }
@@ -293,12 +294,14 @@ if ($LedgerRepo) {
     # A CHECKOUT OF THIS REPOSITORY IS NOT THE LEDGER (BACKLOG #5480 item 10). Its origin/main holds
     # the stub, which refuses below, but a clone not fetched since 2026-09-13 still holds the ledger
     # as it stood then, and every banner read there would be that old. Three signs, any one refusing
-    # before a banner is read: the same origin, however spelled; the same git directory (a worktree
-    # of this clone); or this repository's own engine package in the tree the ledger would be read
-    # from, which catches a clone whose origin is spelled in a way no key here matches. A ledger
-    # checkout that shows none of them is still not proven to be the vault.
+    # before a banner is read: the same origin, in the spellings ConvertTo-UrlKey folds together;
+    # the same git directory (a worktree of this clone); or this repository's own engine package in
+    # the tree the ledger would be read from, which catches a clone whose origin is spelled in a way
+    # no key here matches. A ledger checkout that shows none of them is still not proven to be the
+    # vault.
     $engineKey = Get-OriginKey $repo
-    $sameOrigin = $engineKey -and ($engineKey -eq (Get-OriginKey $ledgerRoot))
+    $ledgerKey = Get-OriginKey $ledgerRoot
+    $sameOrigin = $engineKey -and ($engineKey -eq $ledgerKey)
     $commonOf = { param($p) ConvertTo-Norm "$(& git -C $p rev-parse --path-format=absolute --git-common-dir 2>$null)".Trim() }
     $engineCommon = & $commonOf $repo
     $sameDir = $engineCommon -and ($engineCommon -eq (& $commonOf $ledgerRoot))
@@ -322,7 +325,7 @@ if ($LedgerRepo) {
     # reads CLOSED there, which prints a release line for open work. Nothing here can tell how far
     # behind it is, so the report says when it last fetched and warns past a day. A warning, not a
     # refusal: the remote may be unreachable, and the report is still the best reading there is.
-    $ledgerFetched = Get-LastFetch $ledgerRoot
+    $ledgerFetched = Get-LastFetch $ledgerRoot $ledgerKey $ledgerPinned.Sha
     if (-not $ledgerFetched -or $ledgerFetched -lt [DateTime]::UtcNow.AddHours(-24)) {
         $when = if ($ledgerFetched) { "last at $($ledgerFetched.ToString('u'))" } else { "with no record of any fetch" }
         [Console]::Error.WriteLine(("claim-adjudicate.ps1: WARNING -- the ledger checkout $ledgerRoot fetched origin/main " +
@@ -408,6 +411,7 @@ $DECORATION = @($DECORATION_CODEPOINTS | ForEach-Object { [char]::ConvertFromUtf
 # It is matched ONE LINE AT A TIME, as the vault grammar reads it: run over the joined banner, its
 # trailing `\s` matched the newline, so a glyph alone on its line read as a status (item 4).
 $STATUS_LINE = [regex]('^>\s(?<g>' + ((@($CLOSED_GLYPH.Keys) + @($OPEN_GLYPH.Keys) | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\uFE0F?\s')
+$OPEN_ALONE = [regex]('^>\s(?<g>' + ((@($OPEN_GLYPH.Keys) | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')' + [char]0xFE0F + '?\s*$')
 # A line shaped like a banner whose first character, a whole code point, is outside ASCII:
 # owed_ledger_acts.py's `_BANNER_SHAPE`, to catch a status the vault added after this copy.
 $BANNER_SHAPE = [regex]'^>\s(?<g>[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\x00-\x7F])'
@@ -442,7 +446,8 @@ function ConvertTo-ItemNumber([string]$Digits) {
 function Get-ItemIndex {
     if ($null -ne $script:itemIndex) { return $script:itemIndex }
     $index = @{}
-    $numberedHeading = [regex]'\G##\s+(?<n>\d+)\.\s'
+    # [0-9], not \d: .NET's \d takes any script's digits, which ConvertTo-ItemNumber cannot fold.
+    $numberedHeading = [regex]'\G##\s+(?<n>[0-9]+)\.\s'
     foreach ($f in $corpusFiles) {
         $text = $corpus[$f]
         $heads = [regex]::Matches($text, '(?m)^##\s')
@@ -454,7 +459,7 @@ function Get-ItemIndex {
             while ($j -lt $heads.Count -and $heads[$j].Index -lt $m.Index + $m.Length) { $j++ }
             $end = if ($j -lt $heads.Count) { $heads[$j].Index } else { $text.Length }
             $n = ConvertTo-ItemNumber $m.Groups['n'].Value
-            if (-not $index.ContainsKey($n)) { $index[$n] = New-Object System.Collections.Generic.List[object] }
+            if (-not $index.ContainsKey($n)) { $index[$n] = [System.Collections.Generic.List[object]]::new() }
             $index[$n].Add([pscustomobject]@{ File = $f; Start = $m.Index; Length = $end - $m.Index })
         }
     }
@@ -466,7 +471,7 @@ function Get-ItemBlock([string]$ItemKey) {
     # Every copy of the item -- its text and the file it came from -- or $null. Only a whole-number
     # key can name a backlog item; anything else belongs to a different namespace and must not be
     # pattern-matched into this one.
-    if ($ItemKey -notmatch '^\d+$') { return $null }
+    if ($ItemKey -notmatch '^[0-9]+$') { return $null }
     $index = Get-ItemIndex
     $n = ConvertTo-ItemNumber $ItemKey
     if (-not $index.ContainsKey($n)) { return $null }
@@ -481,8 +486,12 @@ function Test-UnknownGlyph([string]$Line) {
     if (-not $shape.Success -or $STATUS_LINE.IsMatch($Line)) { return $false }
     $g = $shape.Groups['g'].Value
     $known = $CLOSED_GLYPH.Contains($g) -or $OPEN_GLYPH.Contains($g) -or ($DECORATION -ccontains $g)
-    $category = [Text.Rune]::GetUnicodeCategory([Text.Rune]::GetRuneAt($g, 0))
-    ($category -eq [Globalization.UnicodeCategory]::OtherSymbol) -and -not $known
+    # OtherNotAssigned too: a symbol newer than this .NET's Unicode tables reads unassigned here
+    # while Python, on a newer table, reads it as a symbol and holds.
+    # A lone surrogate is no code point at all, so nothing can say it is not a status: it holds.
+    try { $category = [Text.Rune]::GetUnicodeCategory([Text.Rune]::GetRuneAt($g, 0)) }
+    catch [ArgumentException] { return $true }
+    ($category -in @([Globalization.UnicodeCategory]::OtherSymbol, [Globalization.UnicodeCategory]::OtherNotAssigned)) -and -not $known
 }
 
 function Get-BannerState([string]$Lead) {
@@ -493,10 +502,14 @@ function Get-BannerState([string]$Lead) {
     $unknown = @($lines | Where-Object { Test-UnknownGlyph $_ })
     if ($unknown.Count) {
         # Named by code point, so the report says which symbol held the claim without printing it.
-        $rune = [Text.Rune]::GetRuneAt($BANNER_SHAPE.Match($unknown[0]).Groups['g'].Value, 0)
-        return [pscustomobject]@{ State = ("UNKNOWN-STATUS/U+{0:X4}" -f $rune.Value); Why = "" }
+        $g = $BANNER_SHAPE.Match($unknown[0]).Groups['g'].Value
+        $point = if ([char]::IsSurrogatePair($g, 0)) { [char]::ConvertToUtf32($g, 0) } else { [int]$g[0] }
+        return [pscustomobject]@{ State = ("UNKNOWN-STATUS/U+{0:X4}" -f $point); Why = "" }
     }
     $status = @($lines | ForEach-Object { $s = $STATUS_LINE.Match($_); if ($s.Success) { $s.Groups['g'].Value } })
+    # An OPEN glyph alone on its line is no status line to the vault grammar, but it still holds here:
+    # the joined-banner match read it as OPEN before item 4, and dropping that hold would release.
+    $status += @($lines | ForEach-Object { $s = $OPEN_ALONE.Match($_); if ($s.Success) { $s.Groups['g'].Value } })
     $openAt = @($status | Where-Object { $OPEN_GLYPH.Contains($_) })
     if ($openAt.Count) { return [pscustomobject]@{ State = "OPEN/" + $OPEN_GLYPH[$openAt[0]]; Why = "" } }
     foreach ($g in $CLOSED_GLYPH.Keys) {
@@ -673,17 +686,19 @@ foreach ($f in $files) {
     # files is OPEN if either copy is, as owed_ledger_acts.py reads it; taking the first file's copy
     # read the archive's CLOSED one and released a claim the live copy still needed. The verdict
     # rests on the first copy that does not protect the item, else on the first copy.
-    $states = @($blocks | ForEach-Object { Get-BannerState (Get-LeadingQuote $_.Text) })
+    # `item` is the deciding copy's file; `items` lists every copy's, as an array.
+    $states = @($blocks | ForEach-Object { $s = Get-BannerState (Get-LeadingQuote $_.Text); $s | Add-Member File $_.File -PassThru })
     $protects = { param($s) $s.State -like 'CLOSED/*' -or $s.State -eq 'LANDED-BANNER' }
     $decider = @($states | Where-Object { -not (& $protects $_) } | Select-Object -First 1)
     if (-not $decider.Count) { $decider = @($states[0]) }
     $bannerState = $decider[0].State; $bannerWhy = $decider[0].Why
-    $itemFiles = (@($blocks | ForEach-Object { $_.File }) | Select-Object -Unique) -join ', '
+    $itemFile = $decider[0].File
+    $itemFiles = @(@($blocks | ForEach-Object { $_.File }) | Select-Object -Unique)
 
     if (& $protects $decider[0]) {
         $quote = if ($bannerWhy) { ": `"" + $bannerWhy.Substring(0, [Math]::Min(140, $bannerWhy.Length)) + "`"" } else { "" }
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
-            item = $itemFiles; banner = $bannerState; citations = $cites; verdict = "SUPERSEDED"
+            item = $itemFile; items = $itemFiles; banner = $bannerState; citations = $cites; verdict = "SUPERSEDED"
             why = "the item's banner on $ledgerAt already protects it ($bannerState)$quote -- that protection travels to every checkout and this machine-local claim does not" }
     }
     else {
@@ -715,7 +730,7 @@ foreach ($f in $files) {
                     elseif ($parts[0].Zero) { "'$branch' carries no commit $mainRef lacks" }
                     else { "'$branch' carries $($parts[0].Text)" }
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
-            item = $itemFiles; banner = $bannerState; citations = $cites; verdict = "BLOCKING"
+            item = $itemFile; items = $itemFiles; banner = $bannerState; citations = $cites; verdict = "BLOCKING"
             why = "item reads $bannerState on $ledgerAt and $aheadTxt -- so the key is unclaimable by any future session while nothing on $ledgerAt protects it" }
     }
 }
