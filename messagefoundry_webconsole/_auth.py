@@ -1112,9 +1112,10 @@ def _routed_path(request: Request) -> str | None:
     ``scope["path"]``, percent-encoded once, or ``None`` when no continuation can name it.
 
     Built so the path ``/ui/reauth`` looks up in the registry, and later sends the browser back to,
-    decodes to exactly the path this request was routed on. ``request.url.path`` does not: it
-    re-encodes a decoded ``?``, ``#`` and ``\\`` but leaves a decoded ``%``, so an id sent as
-    ``a%252Fb`` came back as ``a%2Fb`` and was decoded a second time, into ``a/b``. Nor does the
+    decodes to exactly the path this request was routed on. ``request.url.path`` does not:
+    Starlette 1.10, the locked version, re-encodes a decoded ``?``, ``#`` and ``\\``, earlier
+    releases may not, and no release re-encodes a decoded ``%``, so an id sent as ``a%252Fb``
+    came back as ``a%2Fb`` and was decoded a second time, into ``a/b``. Nor does the
     path the browser sent: an encoded letter, such as ``/ui/users/%6eew``, matches another
     registry entry than the ``/ui/users/new`` it was routed to. ``scope["path"]`` carries any ASGI
     ``root_path``, which routing strips, as ``request.url.path`` did; under a root path no
@@ -1130,7 +1131,7 @@ def _routed_path(request: Request) -> str | None:
     decoded: str = request.scope["path"]
     if ".." in decoded or "." in decoded.split("/"):
         return None
-    path = quote(decoded, safe=_PATH_SEGMENT_SAFE)
+    path = "".join(ch if not ch.isascii() else quote(ch, safe=_PATH_SEGMENT_SAFE) for ch in decoded)
     return path if len(path) <= _REAUTH_NEXT_MAX else None
 
 
