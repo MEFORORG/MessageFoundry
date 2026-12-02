@@ -436,8 +436,11 @@ def harden_crl_check(
     label = crl_label(crl_file, setting)
     path = Path(crl_file)
     if not path.is_file():
+        # Named by its setting alone where there is one: a value that is not a file has not been
+        # shown to be a path, so it is not quoted (BACKLOG #5111).
+        missing = f"the file {setting} names" if setting else label
         raise ValueError(
-            f"{label} does not exist; refusing to build a context that would advertise "
+            f"{missing} does not exist; refusing to build a context that would advertise "
             "revocation checking and perform none"
         )
 
@@ -881,7 +884,11 @@ def staged_crl(pem: bytes) -> Iterator[Path]:
 def crl_label(crl_file: str, setting: str | None) -> str:
     """How a CRL refusal names its file (BACKLOG #299): the setting the operator wrote, and no
     direction, since one CRL may guard a listener or an outbound hop. Without a setting, the path
-    alone, never a guessed setting name."""
+    alone, never a guessed setting name.
+
+    The path is safe to quote here because it names a file that was there (BACKLOG #5111): the
+    settings load check and :func:`harden_crl_check` refuse a CRL setting that names no file
+    without quoting it, so the value never reaches a label unless it opened as a file."""
     return f"{setting} ({crl_file!r})" if setting else f"CRL file {crl_file!r}"
 
 

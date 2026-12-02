@@ -144,7 +144,7 @@ from messagefoundry.remotedebug import (
 from messagefoundry.service_status import is_safe_service_name
 from messagefoundry.serviceenv import ServiceEnvPosture, service_env_loosenings
 from messagefoundry.startupcode import StartupPosture, startup_loosenings
-from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS, UNCACHED_URLSPLIT
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS, UNCACHED_URLSPLIT, setting_must_be
 
 __all__ = [
     "StoreBackend",
@@ -382,7 +382,8 @@ def _refuse_a_missing_crl_file(value: str | None, setting: str) -> str | None:
     if value is not None and not value.strip():
         raise ValueError(f"{setting} is set but empty. Remove it for no CRL, or name a CRL file")
     if value is not None and not Path(value).is_file():
-        raise ValueError(f"{setting} path does not exist or is not a file: {value!r}")
+        # The value is not quoted: it has not been shown to be a path (BACKLOG #5111).
+        raise ValueError(setting_must_be(setting, "the path of an existing file"))
     return value
 
 
@@ -1302,8 +1303,9 @@ class StoreSettings(_Section):
         """Fail loud at load if the pinned cert path is missing, rather than surfacing a confusing
         error only at connect (#45). A path, not a secret — cheap to stat here. Empty/unset = no-op."""
         if value and not Path(value).is_file():
+            # The value is not quoted: it has not been shown to be a path (BACKLOG #5111).
             raise ValueError(
-                f"[store].ssl_root_cert path does not exist or is not a file: {value!r}"
+                setting_must_be("[store].ssl_root_cert", "the path of an existing file")
             )
         return value
 
@@ -3528,7 +3530,7 @@ class RetentionSettings(_Section):
     def _valid_clock_time(cls, value: str) -> str:
         value = value.strip()
         if value and cls._parse_clock(value) is None:
-            raise ValueError(f"vacuum_at must be empty or 'HH:MM' (24h), got {value!r}")
+            raise ValueError(setting_must_be("[retention].vacuum_at", "empty or 'HH:MM' (24h)"))
         return value
 
     @staticmethod
@@ -7993,7 +7995,7 @@ class BackupSettings(_Section):
         # accept exactly the same "HH:MM" grammar (empty = on-demand only).
         value = value.strip()
         if value and RetentionSettings._parse_clock(value) is None:
-            raise ValueError(f"[backup].schedule_at must be empty or 'HH:MM' (24h), got {value!r}")
+            raise ValueError(setting_must_be("[backup].schedule_at", "empty or 'HH:MM' (24h)"))
         return value
 
     @field_validator("retention_keep")
@@ -8008,7 +8010,7 @@ class BackupSettings(_Section):
     def _known_snapshot_method(cls, value: str) -> str:
         if value not in _SNAPSHOT_METHODS:
             raise ValueError(
-                f"[backup].snapshot_method must be one of {sorted(_SNAPSHOT_METHODS)}, got {value!r}"
+                setting_must_be("[backup].snapshot_method", f"one of {sorted(_SNAPSHOT_METHODS)}")
             )
         return value
 

@@ -2512,12 +2512,14 @@ def test_a_missing_crl_path_is_refused_at_load_naming_its_own_setting(
     """harden_crl_check refuses a missing file too, but only when the hop's context is built, and
     until BACKLOG #299 its refusal began "[tls] crl file" for every caller. That sent an operator
     who mistyped [api].tls_client_crl_file to go and fix [tls].crl_file. The load-time refusal
-    names the setting the operator wrote, and nothing else but the path."""
-    absent = tmp_path / "absent-crl.pem"
+    names the setting the operator wrote, and since BACKLOG #5111 not the value, which has not
+    been shown to be a path."""
+    absent = tmp_path / "absent-crl-canary5111.pem"
     cfg = _write(tmp_path / "messagefoundry.toml", _toml(section, key, str(absent)))
     with pytest.raises(ValidationError) as excinfo:
         load_settings(config_path=cfg, environ={})
-    assert f"{name} path does not exist or is not a file: {str(absent)!r}" in str(excinfo.value)
+    assert f"{name} must be the path of an existing file" in str(excinfo.value)
+    assert "canary5111" not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(("section", "key", "name"), _CRL_KNOBS)

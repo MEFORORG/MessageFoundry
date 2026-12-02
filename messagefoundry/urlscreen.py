@@ -37,6 +37,17 @@ MAX_OUTBOUND_URL_LEN = 8192
 _URL_CREDENTIAL_USE = "basic_user/basic_password or bearer_token"
 
 
+def setting_must_be(setting: str, accepted: str) -> str:
+    """The refusal text for a value ``setting`` does not accept: the setting and what it accepts,
+    and nothing of the value (vault BACKLOG #5111).
+
+    The value is not quoted, its scheme included: the text in front of ``://`` is the value's own
+    and not a known word, so a password written there, or a user name read as the scheme where
+    ``://`` is missing, would print (vault BACKLOG #2850). The same holds for any setting value a
+    refusal could echo, so the shared form is used for them too."""
+    return f"{setting} must be {accepted}"
+
+
 def _port_fields(netloc: str) -> tuple[str, ...]:
     """Every port field a reader takes from ``netloc``; empty when no reader sees a port.
 

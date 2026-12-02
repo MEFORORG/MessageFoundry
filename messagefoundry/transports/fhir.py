@@ -154,6 +154,7 @@ from messagefoundry.transports.rest import (
     url_scheme,
 )
 from messagefoundry.transports.signing import MessageSigner, signer_from_destination
+from messagefoundry.urlscreen import setting_must_be
 
 __all__ = ["FhirDestination", "FhirLookupExecutor"]
 
@@ -1117,7 +1118,7 @@ class FhirDestination(DestinationConnector):
         _reject_config_control_chars(url, "url")
         scheme = url_scheme(url, "FHIR destination 'url'")
         if scheme not in ("http", "https"):
-            raise ValueError(f"FHIR destination 'url' must be http or https, got scheme {scheme!r}")
+            raise ValueError(setting_must_be("FHIR destination 'url'", "http or https"))
         refuse_url_credentials(url, "FHIR destination 'url'")
         self.base_url = url
         # BACKLOG #2060: names this hop in a bounded-read refusal, which never carries the URL.
@@ -2259,9 +2260,7 @@ class FhirLookupExecutor:
         _reject_config_control_chars(url, "url", f"lookup {cname!r}")
         scheme = url_scheme(url, f"FhirLookup {cname!r} 'url'")
         if scheme not in ("http", "https"):
-            raise ValueError(
-                f"FhirLookup {cname!r} 'url' must be http or https, got scheme {scheme!r}"
-            )
+            raise ValueError(setting_must_be(f"FhirLookup {cname!r} 'url'", "http or https"))
         refuse_url_credentials(url, f"FhirLookup {cname!r} 'url'")
         # Named by hop_name_prefix, whose `;` keeps a credential-word lookup name from making
         # the log scrubber redact the rest of the refusal.
