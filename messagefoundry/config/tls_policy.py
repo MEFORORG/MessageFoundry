@@ -9,7 +9,8 @@ validator) without crossing the engine's one-way dependency boundaries. The cont
   non-forward-secret (non-ECDHE/DHE) key exchange, so a misconfiguration cannot widen the suite below
   policy. Run from the ``[api].tls_ciphers`` settings validator, so a bad value fails loud at load.
 * :func:`apply_connection_tls_ciphers` — the same policy on a **partner hop**, opt-in per
-  connection (``tls_ciphers`` on MLLP / DICOM, ADR 0188). Unset, it applies the approved default
+  connection (``tls_ciphers`` on at least MLLP / DICOM, ADR 0188, and the remote-file FTPS
+  context, BACKLOG #6102). Unset, it applies the approved default
   (BACKLOG #300); set, it applies the operator's string after the allow-list accepts it. It narrows
   only: each seam calls :func:`harden_cipher_suites` after it, where the 12.1.2 call-site guard can
   see the assertion.
@@ -215,8 +216,8 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     That default *is* forward-secret — which is the property the TLS 1.2+ floor guarantees and the one
     ASVS 11.6.2's first clause is about — but it is **wider than the approved list**. Measured against
     the real ``build_api_ssl_context``, at both ``tls_min_version`` 1.2 and 1.3, it also accepts
-    ``ffdhe2048``, ``ffdhe3072`` and ``secp521r1``; it does refuse ``secp224r1`` and ``sect571r1``. So
-    the residual is *wider than policy*, not *weak*. Until this returns non-``None``, do not describe
+    ``ffdhe2048``, ``ffdhe3072`` and ``secp521r1``. So
+    the residual is *wider than policy*. Until this returns non-``None``, do not describe
     the engine's key-exchange groups as "pinned" anywhere — they are **inherited**.
 
     The **return value is the point.** A security control that cannot report whether it did anything
@@ -1476,8 +1477,9 @@ def harden_cipher_suites(ctx: ssl.SSLContext, *, connector: str) -> None:
     already leads with ``TLS_AES_256_GCM_SHA384``, so "strongest first" holds without touching it.
 
     **Since BACKLOG #300 every engine-built seam narrows BEFORE this runs, and this still only
-    asserts.** Each seam calls :func:`narrow_to_approved_suites` first (MLLP and DICOM through
-    :func:`apply_connection_tls_ciphers`), which applies the approved suite NAMES rather than the
+    asserts.** Each seam narrows first: :func:`narrow_to_approved_suites` directly, or through
+    :func:`apply_connection_tls_ciphers` on at least MLLP, DICOM and the remote-file FTPS context,
+    where an operator ``tls_ciphers`` replaces it. The narrowing applies the approved suite NAMES rather than the
     preference string rejected above, so it adds nothing. It drops the six CBC-SHA2 suites and, since
     owner ruling R4 of 2026-09-26 (BACKLOG #2042), the three AES-128-GCM suites. The ADR 0188
     amendments record the rulings that allowed it; the comment below keeps the history.
@@ -1593,9 +1595,10 @@ def harden_cipher_suites(ctx: ssl.SSLContext, *, connector: str) -> None:
     refuse_lowered_security_level(ctx, connector=connector)
 
 
-#: The connector setting :func:`apply_connection_tls_ciphers` reads. Named ONCE, here, so the four
-#: seams that opt in (MLLP listener/destination, DICOM listener/destination) cannot spell it differently
-#: -- a misspelled key on one seam would read as "operator set nothing" and never fail.
+#: The connector setting :func:`apply_connection_tls_ciphers` reads. Named ONCE, here, so the seams
+#: that opt in (at least MLLP listener/destination, DICOM listener/destination and the remote-file
+#: FTPS context, BACKLOG #6102) cannot spell it differently -- a misspelled key on one seam would
+#: read as "operator set nothing" and never fail.
 CONNECTION_TLS_CIPHERS_SETTING = "tls_ciphers"
 
 
@@ -1611,7 +1614,7 @@ def apply_connection_tls_ciphers(
 
     **Unset applies the approved default** (BACKLOG #300). With no ``tls_ciphers`` in ``settings``
     this calls :func:`narrow_to_approved_suites`, so the six CBC-SHA2 suites the interpreter enables
-    are gone from these four seams too. Until #300 unset changed nothing and kept those six, pending a
+    are gone from the seams that call this too. Until #300 unset changed nothing and kept those six, pending a
     peer census; the owner ruled on 2026-09-23 to remove them without one, and the ADR 0188 amendment
     records that. A legacy CBC-only peer is served by a reviewed change to
     :data:`_APPROVED_TLS_SUITES`, never by this setting: the allow-list below refuses CBC.

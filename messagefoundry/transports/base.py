@@ -1673,7 +1673,12 @@ class SourceStartupError(Exception):
     File/RemoteFile connection whose ``validate_directory`` toggle is on, pointed at a directory that is
     **missing or unusable** at start (BACKLOG #114). Raised from the runner's bind path so ADR 0031
     isolates the connection as ``failed`` at start, instead of the default run-time deferral (a scan
-    that logs-and-retries every poll). Distinct from :class:`DeliveryError` (a delivery outcome)."""
+    that logs-and-retries every poll). Distinct from :class:`DeliveryError` (a delivery outcome).
+
+    Not only the opt-in directory check raises it: a source may run an unconditional start-time
+    refusal in ``validate_startup``, and the remote-file inbound does, refusing on a text content
+    type an ``encoding`` the ingress decode cannot use, whatever ``validate_directory`` says
+    (BACKLOG #6400)."""
 
 
 class DestinationStartupError(Exception):
@@ -2041,7 +2046,12 @@ class SourceConnector(abc.ABC):
         missing/unusable directory raises :class:`SourceStartupError`, which the caller isolates as
         ADR-0031 ``failed`` at start. Unlike :meth:`test_connection` (the on-demand ``POST
         /connections/{name}/test`` probe, which may **create** the watch directory), this check must
-        **not** create anything — a merely-missing directory must FAIL, not be fabricated and pass."""
+        **not** create anything — a merely-missing directory must FAIL, not be fabricated and pass.
+
+        The hook is not only that opt-in directory check: a source may also run an unconditional
+        start-time refusal here, and the remote-file inbound does, refusing on a text content type
+        an ``encoding`` the ingress decode cannot use, whatever ``validate_directory`` says (BACKLOG
+        #6400). So a caller must run it even when the directory flag is off."""
         return None
 
     async def test_connection(self) -> None:

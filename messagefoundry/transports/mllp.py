@@ -342,8 +342,9 @@ _TLS_SHUTDOWN_TIMEOUT = _CLIENT_SHUTDOWN_GRACE
 #: (BACKLOG #1576). MSA-3 is *Text Message* — a human-readable reason for the rejection — and the
 #: consumers of it are a log line, a dead-letter row's ``last_error`` and an alert, each of which
 #: redacts and then truncates to :data:`~messagefoundry.redaction._DEFAULT_LIMIT` (200) anyway. Five
-#: times that is room for a peer to name the offending segment and then some. MSA-1 and MSA-2 share
-#: the bound through :func:`_bounded_ack_field`; MSA-3 is the field it was sized for.
+#: times that is room for a peer to name the offending segment and then some. At least MSA-1, MSA-2
+#: and the sent MSH-10 share the bound through :func:`_bounded_ack_field`; MSA-3 is the field it was
+#: sized for.
 #:
 #: **The bound belongs here rather than only downstream because the length is the PEER's to choose.**
 #: ``receive_max_bytes`` caps the ACK frame, not this field inside it, so MSA-3 arrives sized to the
@@ -362,15 +363,27 @@ _NAK_HEADER_SCAN_BYTES = 64 * 1024
 
 
 def _bounded_ack_field(value: str | None) -> str:
-    """A peer-chosen ACK field, bounded for the exception message it is about to be written into
-    (BACKLOG #1576, #1847).
+    """A field another party sizes, bounded for the exception message it is about to be written into
+    (BACKLOG #1576, #1847, #5991).
 
-    One helper for every peer-sized field that reaches a raise (MSA-1, MSA-2 and MSA-3 today), so
-    they cannot drift: adding the bound to MSA-3 and leaving MSA-2 beside it is the shape #1576
-    arrived in, and MSA-1 was the one left after that (#1847).
+    One helper for the fields that reach a raise -- at least MSA-1, MSA-2 and MSA-3, and the sent
+    MSH-10 beside MSA-2, which a Handler may copy from an inbound sender's header -- so they cannot
+    drift: adding the bound to MSA-3 and leaving MSA-2 beside it is the shape #1576 arrived in, MSA-1
+    was the one left after that (#1847), and the sent MSH-10 the one after that (#5991).
     ``clamp_untrusted`` and not a slice -- cutting at an arbitrary offset strands a fragment under the
     redactor's thresholds and walks the identifier into the log downstream."""
     return clamp_untrusted(value or "", window=_MAX_NAK_DETAIL_CHARS)
+
+
+#: What ends a connect-per-send delivery without being a delivery failure: a cancellation (an engine
+#: stop, a reload swap) or an interpreter exit. Such a send closes its socket at once rather than await
+#: the bounded close (BACKLOG #6980). ``GeneratorExit`` is left out: a coroutine closed at loop
+#: teardown usually finds the loop closed, where ``abort`` itself raises.
+_ABANDONED: tuple[type[BaseException], ...] = (
+    asyncio.CancelledError,
+    KeyboardInterrupt,
+    SystemExit,
+)
 
 
 #: The prefix of the retryable DeliveryError a well-formed ACK naming another message's control id
@@ -1217,8 +1230,10 @@ class MLLPDestination(DestinationConnector):
         closed in a finally, error text unchanged. Two deliberate deltas from the pre-ADR-0067 code,
         both hardening (ADR 0067 §2.1/AC-2): the close is *bounded* (the #55 Proactor-wedge pattern —
         legacy awaited ``wait_closed()`` forever) and the fail-loud serial-``send()`` assert in
-        :meth:`send` applies to both modes."""
+        :meth:`send` applies to both modes. An abandoned send (a cancel) aborts the socket instead of
+        awaiting the close (BACKLOG #6980, :meth:`_abort_abandoned`)."""
         reader, writer = await self._dial()
+        abandoned = False
         try:
             writer.write(wire)
             await asyncio.wait_for(writer.drain(), self.timeout)
@@ -1233,8 +1248,13 @@ class MLLPDestination(DestinationConnector):
             raise DeliveryError("MLLP timed out waiting for ACK") from exc
         except OSError as exc:
             raise DeliveryError(f"MLLP I/O error: {self._describe_error(exc)}") from exc
+        except _ABANDONED:
+            abandoned = True
+            self._abort_abandoned(writer)
+            raise
         finally:
-            await self._close_bounded(writer)
+            if not abandoned:
+                await self._close_bounded(writer)
         return self._check_ack(ack_bytes, sent_control_id)
 
     async def _send_once_no_ack(self, wire: bytes) -> DeliveryResponse | None:
@@ -1245,6 +1265,7 @@ class MLLPDestination(DestinationConnector):
         duplicate — receivers stay idempotent). Returns ``None`` — there is no ACK to capture
         (``capture_response`` is rejected at wiring for a no-ack outbound)."""
         _reader, writer = await self._dial()
+        abandoned = False
         try:
             writer.write(wire)
             await asyncio.wait_for(writer.drain(), self.timeout)
@@ -1252,8 +1273,13 @@ class MLLPDestination(DestinationConnector):
             raise DeliveryError("MLLP timed out draining the write (no-ack)") from exc
         except OSError as exc:
             raise DeliveryError(f"MLLP I/O error (no-ack): {self._describe_error(exc)}") from exc
+        except _ABANDONED:
+            abandoned = True
+            self._abort_abandoned(writer)
+            raise
         finally:
-            await self._close_bounded(writer)
+            if not abandoned:
+                await self._close_bounded(writer)
         return None
 
     async def _send_persistent(
@@ -1528,13 +1554,31 @@ class MLLPDestination(DestinationConnector):
     async def _close_bounded(writer: asyncio.StreamWriter) -> None:
         """Close with a bounded ``wait_closed`` — the #55 pattern the inbound side uses: on the
         Windows Proactor an unbounded ``wait_closed()`` can never return on a pending overlapped op,
-        which would wedge the delivery worker/aclose forever. Abandoning after the grace is safe
-        (the socket is already closed)."""
+        which would wedge the delivery worker/aclose forever.
+
+        Giving up after the grace does not mean the socket is closed: ``close`` keeps it open while
+        the transport still holds unsent bytes. It is left to finish that flush rather than aborted,
+        because the bytes may be the tail of a no-ack frame the send reports as delivered (BACKLOG
+        #6980). An abandoned send does not come here; see :meth:`_abort_abandoned`."""
         writer.close()
         try:  # noqa: SIM105
             await asyncio.wait_for(writer.wait_closed(), timeout=_CLIENT_SHUTDOWN_GRACE)
         except (TimeoutError, OSError):
             pass
+
+    @staticmethod
+    def _abort_abandoned(writer: asyncio.StreamWriter) -> None:
+        """Close a connect-per-send socket whose send was abandoned (an :data:`_ABANDONED`
+        exception), without awaiting (BACKLOG #6980).
+
+        The awaited :meth:`_close_bounded` can take its whole grace: ``wait_closed`` waits while the
+        transport still holds unsent bytes for a peer that stopped reading, or for a TLS peer's
+        ``close_notify``. Awaiting that inside a cancellation stalls the cancel (an engine stop, a
+        reload swap) by the grace per in-flight delivery. ``abort`` closes the socket at once and
+        drops the unsent bytes; the delivery is abandoned and retried. A peer still reading may then
+        receive part of a frame with no end block, which MLLP framing discards. A plain ``close``
+        would leave the socket open for as long as a deaf peer holds the flush."""
+        writer.transport.abort()
 
     async def aclose(self) -> None:
         """Close the cached persistent connection (engine stop / reload swap — the runner calls this
@@ -1641,11 +1685,13 @@ class MLLPDestination(DestinationConnector):
                 # sized too, and it is interpolated into this raise. Clamped HERE and not at the
                 # read above, because the comparison must see the field the peer actually sent --
                 # bounding first would silently correlate a long control id against its own prefix.
+                # The sent MSH-10 takes the same bound, for the reason _bounded_ack_field gives
+                # (BACKLOG #5991).
                 raise DeliveryError(
                     f"{_ACK_MISMATCH}: "
                     f"MSA-1={msa1} "
                     f"MSA-2={_bounded_ack_field(ack_control_id)!r} "
-                    f"!= sent MSH-10={sent_control_id!r}"
+                    f"!= sent MSH-10={_bounded_ack_field(sent_control_id)!r}"
                 )
         if msa1 in ("AA", "CA"):
             if self.capture_response:

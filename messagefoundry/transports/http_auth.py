@@ -21,8 +21,12 @@ redaction; Digest is pure stdlib ``urllib``.
 
 **Secrets / PHI.** ``oauth2_client_secret`` / ``http_auth_password`` are secrets — kept in ``env()``
 (both are in ``_SECRET_SETTING_KEYS``, redacted in ``/metadata``), never logged, and the minted bearer /
-digest response are runtime-only (never persisted). A token-endpoint or auth failure surfaces only the
-redacted host + HTTP status — never the credential or the response body (which may echo the token).
+digest response are runtime-only (never persisted). A token-endpoint or auth failure surfaces the
+redacted endpoint URL (``_redact_url``: scheme, host, port and path, never a query or userinfo) + HTTP
+status — never the credential or the response body (which may echo the token). The path can carry a
+partner's tenant identifier. One exception, vault BACKLOG #7015: an OAuth2 ``basic`` refusal also
+says when the percent-encoding changed the id or the secret, which tells a reader that one of them
+holds a character outside ASCII letters, digits and ``-._~``. It names neither value.
 
 **NTLM / Negotiate (deferred).** NTLM's handshake is **connection-bound** (the type1/type2/type3 legs
 must ride one keep-alive TCP connection), which ``urllib.request`` — a new connection per ``open()`` —
@@ -35,6 +39,7 @@ from __future__ import annotations
 
 import base64
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
@@ -51,12 +56,17 @@ from messagefoundry.config.tls_policy import (
     hop_name_prefix,
 )
 from messagefoundry.controlchars import has_lone_surrogate
-from messagefoundry.transports.base import nonnegative_seconds, request_timeout_seconds
+from messagefoundry.transports.base import (
+    DeliveryError,
+    nonnegative_seconds,
+    request_timeout_seconds,
+)
 from messagefoundry.transports.bounded_read import _TCHARS
 from messagefoundry.transports.rest import (
     HttpAuthError,
     ProxyConfig,
     _ApprovedDigestMixin,
+    _redact_url,
     digest_proxy_meets_the_token_connect,
     enforce_outbound_length_limits,
     hop_declarations_from_settings,
@@ -183,6 +193,28 @@ class BearerTokenProvider(Protocol):
     def invalidate(self) -> None: ...
 
 
+# Vault BACKLOG #7015: the token endpoint statuses that can mean the server refused the client
+# credentials, and the fixed hint a refusal of an encoded ``basic`` credential carries. RFC 6749
+# section 5.2 sends invalid_client as a 401 or a 400; 403 is included because a server may answer a
+# refused client with it.
+#
+# The length rule for the hinted refusal is stated here once. A stored last_error and a connection
+# event reason are cut to 200 characters by safe_text over the class-prefixed safe_exc rendering,
+# and at least an alert and a test-connection result are cut to 200 as well. The redacted token
+# path's length is the operator's choice, so the hinted refusal puts the token origin (scheme, host
+# and port), then the status, then the hint, then ``_BASIC_ENCODING_FACT``, and the path last. The
+# status and the whole hint stay inside the stored record's cut for an origin of up to 61
+# characters as rendered (tests/test_oauth2_basic_credential_encoding.py pins that edge). The
+# redactor can render an origin longer than written, as a digit run it replaces with a longer
+# placeholder. A longer rendered origin can cut the hint, at least an AWS Cognito hosted domain
+# among them, and a far longer one the status too. The fact and the path are cut first.
+_CLIENT_REFUSED_STATUSES = frozenset({400, 401, 403})
+_BASIC_ENCODING_HINT = (
+    'if it does not percent-decode Basic, set auth_style (oauth2_auth_style) to "post"'
+)
+_BASIC_ENCODING_FACT = "basic encoding changed the id or secret"
+
+
 class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
     """Acquire + cache an OAuth2 ``client_credentials`` bearer using a **symmetric ``client_secret``**
     (BACKLOG #65) — the classic machine-to-machine grant (contrast the SMART provider's asymmetric signed
@@ -194,8 +226,8 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
     cache so the next call re-mints (the connector calls it on a ``401`` — a token that expired between
     mint and use). ``auth_style`` selects RFC 6749 §2.3.1 ``client_secret_basic`` (the credential rides an
     HTTP ``Basic`` header, the default) or ``client_secret_post`` (in the form body). Why ``basic`` is
-    the default, and what that does not claim about the header, is recorded on
-    :func:`with_oauth2_client_credentials` (vault BACKLOG #2206).
+    the default, and how its header encodes the id and secret, is recorded on
+    :func:`with_oauth2_client_credentials` (vault BACKLOG #2206, #7015).
 
     The token hop and the cache are the SMART provider's own, through the shared base (BACKLOG #2115):
     the cleartext refusal, the #2112 revocation guard, the proxy, ECH and trust-anchor routing, and the
@@ -278,6 +310,16 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
         self.scope = scope or None
         self.audience = audience or None
         self.auth_style = auth_style
+        # Vault BACKLOG #7015: the encoding rule, and why not quote_plus, is on
+        # with_oauth2_client_credentials. Both values are fixed, so the header is built once.
+        self._basic_authorization: str | None = None
+        self._basic_encoding_changed = False
+        if auth_style == "basic":
+            user = urllib.parse.quote(client_id, safe="")
+            password = urllib.parse.quote(client_secret, safe="")
+            raw = f"{user}:{password}".encode("ascii")
+            self._basic_authorization = "Basic " + base64.b64encode(raw).decode("ascii")
+            self._basic_encoding_changed = user != client_id or password != client_secret
         self._open_token_hop(
             scheme,
             token_url,
@@ -319,9 +361,8 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
             "Accept": "application/json",
             **self._proxy_auth,  # ADR 0126: pre-emptive Proxy-Authorization when behind an auth proxy
         }
-        if self.auth_style == "basic":
-            raw = f"{self.client_id}:{self._client_secret}".encode()
-            headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
+        if self._basic_authorization is not None:
+            headers["Authorization"] = self._basic_authorization
         else:  # client_secret_post
             form["client_id"] = self.client_id
             form["client_secret"] = self._client_secret
@@ -329,10 +370,36 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
 
     def _fetch_token(self) -> tuple[str, float]:
         """POST the ``client_credentials`` grant and return ``(access_token, ttl)``. PHI/secret-safe: a
-        failure names only the redacted token host + HTTP status — never the secret or the response body
-        (which carries the bearer). The grant's encode and length were checked at construction."""
+        failure names the redacted token URL + HTTP status, never the secret or the response body
+        (which carries the bearer). The grant's encode and length were checked at construction.
+
+        Vault BACKLOG #7015: when the ``basic`` style's encoding changed the id or the secret, a
+        refusal at one of ``_CLIENT_REFUSED_STATUSES`` also carries ``_BASIC_ENCODING_HINT`` and
+        ``_BASIC_ENCODING_FACT``, which name the ``post`` style and that fact and neither value;
+        the module docstring says what that fact tells a reader, and the comment on
+        ``_CLIENT_REFUSED_STATUSES`` gives the order and why. It sits here rather than in the
+        shared ``request_token``, which the SMART provider uses too, and reads the status from the
+        ``HTTPError`` that function chains."""
         data, headers = self._grant()
-        return self._post_token(data, headers)
+        try:
+            return self._post_token(data, headers)
+        except DeliveryError as exc:
+            cause = exc.__cause__
+            if not (
+                self._basic_encoding_changed
+                and isinstance(cause, urllib.error.HTTPError)
+                and cause.code in _CLIENT_REFUSED_STATUSES
+            ):
+                raise
+            # A netloc holds no "/", so the first one after "://" starts the path. A withheld host
+            # renders as "<scheme>://<redacted>" with no path.
+            scheme, sep, rest = _redact_url(self.token_url).partition("://")
+            authority, slash, path = rest.partition("/")
+            where = f"; path {slash}{path}" if slash else ""
+            raise DeliveryError(
+                f"{self._LABEL} token endpoint {scheme}{sep}{authority} returned HTTP "
+                f"{cause.code}; {_BASIC_ENCODING_HINT}; {_BASIC_ENCODING_FACT}{where}"
+            ) from exc
 
 
 def refuse_a_digest_proxy_on_the_token_hop(s: Mapping[str, Any], *, connection: str | None) -> None:
@@ -519,22 +586,47 @@ def http_digest_selected(s: Mapping[str, Any]) -> bool:
 
 
 def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
-    """Whether Digest is selected, after refusing what cannot stand beside it (BACKLOG #5529).
+    """Whether Digest is selected, after refusing what cannot stand beside it (BACKLOG #5529) and
+    a user or password urllib cannot answer with (vault BACKLOG #7016).
 
     The connectors call this at the top of construction, so a connection this refuses logs no
     insecure-hop crossing or warning first. A refusal later in construction, after the hop gates
-    have run, still can (#5529). :func:`digest_handler_from_settings` calls it again.
+    have run, still can (#5529). :func:`digest_handler_from_settings` runs the same screen again
+    and builds its handler from the values it passed.
     Refuses an unrecognised ``http_auth`` (:func:`http_digest_selected`), and with Digest selected,
     a static ``bearer_token``, ``basic_user``, ``basic_password`` or ``Authorization`` entry in
     ``headers``: beside Digest, a connection configures exactly one HTTP credential. Where such a
     credential is sent it would replace the Digest response on the wire, because urllib lets a
     request header override the one the Digest handler adds; a lone Basic half sends nothing, and
     is refused under the same rule. Also refuses, here rather than late, a SMART or OAuth2 bearer
-    provider beside Digest and a missing Digest user or password. Names settings, never a value.
+    provider beside Digest and a missing or blank Digest user or a missing password.
+
+    Also refuses (vault BACKLOG #7016) an ``http_auth_user`` or ``http_auth_password`` that is
+    not a string, such as a number, boolean or date the environment TOML file holds unquoted, and
+    never coerces one; the refusal's text names the remedy. For the user it covers a value written
+    in code and one ``env()`` supplies. For the password it names the ``MEFOR_VALUE_<KEY>``
+    variable, or under an NSSM service the secrets directory, and never the environment TOML file
+    or an ``env()`` default, which would put a secret in a versioned file or in code. It refuses
+    a user holding anything but printable ASCII (a tab or any other control included) or holding
+    a ``"`` or ending in ``\\``, and a password holding anything but ASCII.
+    urllib writes the user into ``username="..."`` unescaped and hashes the user and the password
+    as ASCII. Among what that does: a ``"``, or a ``\\`` before the closing quote, changes the
+    response's parameters; a CR or LF reaches the ``Authorization`` value; and a non-ASCII user or
+    password fails every answer with an exception that carries the password. A ``\\`` elsewhere
+    builds and is sent unescaped, and a peer that parses the response as RFC 7616 asks reads it as
+    an escape, so a ``DOMAIN\\user`` principal fails there. Not covered here: at least a Digest
+    web proxy's ``proxy_user`` and ``proxy_password``, the realm and nonce in the peer's
+    challenge, and the user's length. Names settings, never a value.
     A signing header named ``Authorization`` is refused later, once the signer is built, by
     :func:`refuse_authorization_signer_beside_credential`."""
+    return _screened_digest_credentials(s) is not None
+
+
+def _screened_digest_credentials(s: Mapping[str, Any]) -> tuple[str, str] | None:
+    """:func:`refuse_http_digest_conflicts`'s screen, returning the Digest user and password it
+    passed, or ``None`` when Digest is not selected."""
     if not http_digest_selected(s):
-        return False
+        return None
     # Read strictly: a non-bool flag raises HttpAuthError naming the connection (#2232).
     _, (_, _, conn), _ = hop_declarations_from_settings(s, HttpAuthError)
     prefix = hop_name_prefix(conn)
@@ -551,12 +643,44 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
             f"{prefix}a connection cannot use BOTH a bearer-token provider and HTTP Digest auth "
             "(mutually exclusive — configure exactly one)"
         )
-    if not str(s.get("http_auth_user") or "") or not str(s.get("http_auth_password") or ""):
+    user, password = s.get("http_auth_user"), s.get("http_auth_password")
+    # Vault BACKLOG #7016; the docstring says why. Tests of type and class only, so nothing
+    # raised can carry a value. The type runs first, so a TOML 0 or false is named as a type,
+    # not reported as missing.
+    if user is not None and not isinstance(user, str):
         raise HttpAuthError(
-            f"{prefix}HTTP Digest auth requires 'http_auth_user' and 'http_auth_password' "
-            "(password via env())"
+            f"{prefix}http_auth_user must be a string, not {type(user).__name__}; pass a str. "
+            "Where env() supplies it, change the value: quote it in the environment TOML file, or "
+            "choose one TOML does not read as a number, boolean or date; drop an env() cast= "
+            "that returns a non-string, and give an env() default= a string"
         )
-    return True
+    # The password's remedy never points a secret at the versioned TOML file or at code.
+    if password is not None and not isinstance(password, str):
+        raise HttpAuthError(
+            # The NSSM route comes early: a stored failure reason is cut at 200 characters.
+            f"{prefix}http_auth_password must be a string, not {type(password).__name__}; "
+            "set MEFOR_VALUE_<KEY> for its env() key (an NSSM service: a file of that name in "
+            "MEFOR_SECRETS_DIRECTORY); either is text. Drop a non-string env() cast=, and remove "
+            "the old value where it is set"
+        )
+    # Blank means spaces only: a user of other whitespace takes the control refusal below.
+    if not user or not password or not user.strip(" "):
+        raise HttpAuthError(
+            f"{prefix}HTTP Digest auth requires a non-blank 'http_auth_user' and an "
+            "'http_auth_password' (password via env())"
+        )
+    if not (user.isascii() and user.isprintable()) or '"' in user or user.endswith("\\"):
+        raise HttpAuthError(
+            f"{prefix}http_auth_user cannot be written into an HTTP Digest response as "
+            'configured; use printable ASCII with no tab or other control, no ", and no '
+            "trailing \\"
+        )
+    if not password.isascii():
+        raise HttpAuthError(
+            f"{prefix}http_auth_password holds a character that is not ASCII, which urllib's "
+            "HTTP Digest answer cannot hash"
+        )
+    return user, password
 
 
 def authorization_credential(s: Mapping[str, Any], *, digest: bool) -> str | None:
@@ -627,7 +751,8 @@ def digest_handler_from_settings(
     a loopback host lifts it, never ``tls_hop_attested`` or ``cleartext_accepted`` (vault BACKLOG #3533
     item 4). A missing user/password is a loud :class:`HttpAuthError` (fail-closed, never a silent
     no-auth request)."""
-    if not refuse_http_digest_conflicts(s):
+    screened = _screened_digest_credentials(s)
+    if screened is None:
         return None
     # The declarations are read strictly: a non-bool flag raises HttpAuthError naming the connection
     # (vault BACKLOG #2232), and the mirrored connection name heads the refusal below.
@@ -649,9 +774,7 @@ def digest_handler_from_settings(
             f"{hop_name_prefix(accept_conn)}HTTP Digest over cleartext http would expose the digest "
             f"credential; refused ({CREDENTIAL_HOP_WAYS_ACROSS})"
         ) from exc
-    # Both are non-empty: refuse_http_digest_conflicts refused a missing one above.
-    user = str(s.get("http_auth_user") or "")
-    password = str(s.get("http_auth_password") or "")
+    user, password = screened
     pwmgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
     # A default-realm entry keyed on the endpoint URL: urllib matches by URL prefix, so the same
     # credential answers whatever realm the server names in its 401 challenge.
@@ -715,17 +838,35 @@ def with_oauth2_client_credentials(
     ``tests/test_oauth2_destination_binding.py`` holds both halves of this paragraph.
 
     **Why ``auth_style`` defaults to ``"basic"``** (vault BACKLOG #2206, decided 2026-10-04: the default
-    stays, and no behaviour changed). Two reasons. Of the two symmetric styles, RFC 6749 section 2.3.1
-    says an authorization server MUST support HTTP Basic for a client issued a client password, and
-    that sending the credentials in the request body is NOT RECOMMENDED. So ``basic`` is the style a
-    server is required to accept. And a public-key style cannot be a default: it needs key material,
+    stays, and that decision changed no behaviour). Two reasons. Of the two symmetric styles,
+    RFC 6749 section 2.3.1 says an authorization server MUST support HTTP Basic for a client issued
+    a client password, and that sending the credentials in the request body is NOT RECOMMENDED. So
+    ``basic`` is the style a server is required to accept. And a public-key style cannot be a
+    default: it needs key material,
     which ``with_smart_backend`` requires as ``private_key`` and which no default can supply. The
     stronger option is therefore a choice you make, named in the paragraph above.
 
-    That is a statement about WHICH style is the default. It is not a claim that the header this
-    provider builds follows that section's encoding rule. ``_grant`` base64-encodes the client
-    id and secret as written. The section also asks for each to be form-encoded first, and that step
-    is not applied. The two forms are the same for an id and secret with no reserved character."""
+    **How the ``basic`` header encodes the id and secret** (vault BACKLOG #7015). The same section
+    asks for each to be form-encoded before the Basic join. The provider's constructor encodes the
+    client id and the secret so a form decoder reads them back: it percent-encodes every byte of
+    their UTF-8 except
+    ASCII letters, digits and ``-._~``. That differs from the form algorithm in at least ``~``,
+    ``*`` and the space, which that algorithm writes as ``+``; ``%20`` is used instead, because a
+    form decoder and a plain percent decoder both read it back as a space. So a ``:`` in the id
+    cannot move the user/password split, and a server that decodes each half reads back the
+    configured values. An id and secret made only of those unencoded characters are sent unchanged.
+    The encoded halves, not the configured ones, count against the outbound header length limit the
+    constructor checks.
+
+    **What this does not cover.** A token endpoint that does not decode the halves reads any other
+    value as its encoded form, and refuses the client. When encoding changed either half, a refusal
+    at a status that can mean a refused client (``_CLIENT_REFUSED_STATUSES``) says so and names
+    ``auth_style="post"`` (the ``oauth2_auth_style`` setting), which sends the two in the form
+    body, where a server reads them as form data. That is a remedy only for an endpoint that accepts
+    ``client_secret_post``. A stored error is cut to 200 characters, so a long token origin can cut
+    that hint from it; the comment on ``_CLIENT_REFUSED_STATUSES`` gives the edge. No setting sends
+    the halves unencoded, so a Basic-only endpoint that does not decode them cannot be reached by a
+    client whose id or secret holds any other character."""
     _require_http_spec(spec, "OAuth2 client-credentials")
     if enabled is True and isinstance(token_url, str) and not token_url.strip():
         raise HttpAuthError(
@@ -766,8 +907,10 @@ def with_http_digest(
     with a bearer provider (SMART / OAuth2-CC), with a static ``bearer_token``, ``basic_user`` or
     ``basic_password``, with an ``Authorization`` entry in ``headers`` or a signing header named
     ``Authorization`` (#5529), and on REST with ``ech_egress``; refused over cleartext ``http`` to a
-    host off this machine, with no escape (vault BACKLOG #3533 item 4). Mutates ``spec`` in place
-    and returns it."""
+    host off this machine, with no escape (vault BACKLOG #3533 item 4). A user or password urllib
+    cannot write into the Digest response or hash is refused at construction; the rule is on
+    :func:`refuse_http_digest_conflicts` (vault BACKLOG #7016). Mutates ``spec`` in place and
+    returns it."""
     _require_http_spec(spec, "HTTP Digest")
     spec.settings.update(
         {"http_auth": "digest", "http_auth_user": user, "http_auth_password": password}

@@ -2153,8 +2153,11 @@ class HttpSource(SourceConnector):
                 # and the max_body_bytes check in _read_body, so a refused client is never invited
                 # to send its body. Not once stop() has begun or the writer is closing: the body
                 # read then fails or finds a buffered body as it would without the expectation, so
-                # the #5715 handling below still sees it. A first write this short does not wait
-                # on drain, so this adds no stall a peer could hold.
+                # the #5715 handling below still sees it. This first write, a status line and the
+                # baseline headers, stays far below the transport's write-buffer high-water mark,
+                # so drain does not wait on it and this adds no stall a peer could hold. A drain
+                # timeout here would reach the receive_timeout arm below, as idle_timeout and a
+                # 408, not peer_reset.
                 if self._admission.stopping or writer.is_closing():
                     return
                 await self._respond(writer, _CONTINUE, budget=_CLIENT_SHUTDOWN_GRACE)
@@ -2454,15 +2457,20 @@ class HttpSource(SourceConnector):
         liked, with no clock on it (``receive_timeout`` bounds the *read*, not the write). The refuse
         path already bounds its drain the same way in ``_write_safely``; only the success path did not.
 
-        A timeout raises, and is handled by ``_on_client``'s existing ``OSError`` arm (``TimeoutError``
-        subclasses ``OSError``), which emits ``peer_reset`` and drops the connection. Deliberately not a
-        new ``connection_event`` kind: the vocabulary is asserted in CI against ``docs/PHI.md`` §7 and
-        ``CONNECTION_EVENT_KINDS`` as an exact set, so minting one is a three-file change, and
-        "the peer stopped reading" is what ``peer_reset`` already means to an operator.
+        A timeout on a final answer raises, and is handled by ``_on_client``'s existing ``OSError``
+        arm (``TimeoutError`` subclasses ``OSError``), which emits ``peer_reset`` and drops the
+        connection. Deliberately not a new ``connection_event`` kind: the vocabulary is asserted in CI
+        against ``docs/PHI.md`` §7 and ``CONNECTION_EVENT_KINDS`` as an exact set, so minting one is a
+        three-file change, and "the peer stopped reading" is what ``peer_reset`` already means to an
+        operator. The interim ``100 Continue`` is the exception (BACKLOG #6476): it is written inside
+        ``_serve_one``'s ``receive_timeout`` read, so a timeout on it reaches that read's
+        ``TimeoutError`` arm instead, which emits ``idle_timeout`` and answers ``408``.
 
         The message is unaffected either way — it was recorded before this write (ACK-on-receipt),
         so a lost answer costs the sender a retry, never a message. For a ``202`` that record is the
-        committed ingress row; for the answer to a refused body it is the ``ERROR`` row.
+        committed ingress row; for the answer to a refused body it is the ``ERROR`` row. Before the
+        interim ``100 Continue`` nothing is recorded, since the body is not yet read, so a lost ``100``
+        likewise costs the sender a retry and never a message.
         """
         writer.write(data)
         await asyncio.wait_for(writer.drain(), self._drain_budget() if budget is None else budget)
