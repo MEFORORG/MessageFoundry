@@ -981,19 +981,6 @@ _UNSCANNABLE_RE_PATTERNS = {
         "f'\\\\b(?:EXEC(?:UTE)?\\\\s*\\\\(\\\\s*@{name}\\\\s*\\\\)|sp_executesql\\\\s+@{name}(?![\\\\w@#$]))'",
         "f'\\\\b(?:SET|SELECT)\\\\s+@{name}\\\\s*[-+*/|&^%]?=|@{name}\\\\s*[-+*/|&^%]='",
     ),
-    # vault BACKLOG #4708 -- the mapped-drive reading in ``_drive_stands_for_a_folder``. Unresolvable
-    # because the code splices the drive letter it was asked about (``Z:``, matched by
-    # ``_DRIVE_LETTER`` from the secrets directory's own drive) into an f-string, so a redirector
-    # answer must name that same letter. That is a choice, not a necessity: a static pattern
-    # capturing the letter and comparing it after the match would resolve. The letter goes in
-    # through ``re.escape``. The shape has no nested quantifier: the literal ``\Device\``, one
-    # ``[^\\]+`` run that stops at the ``\`` after it, the literal ``\;``, the escaped letter, and
-    # one ``[0-9A-Fa-f]+`` run that stops at the trailing literal ``\``, applied with the anchored
-    # ``.match``. This pin records the variable name only, not the f-string assigned to it, and not
-    # which ``re`` function is called, so a changed shape, a dropped ``re.escape`` or a switch to
-    # ``.search`` keeps this test green. All of that is held by inspection only, and no test reads
-    # the built pattern.
-    "messagefoundry/engine_secrets.py": ("redirector",),
     # a wrapper's parameter. NOTE: register_ui_action's own re.compile(pattern) stays here BY
     # CONSTRUCTION — its argument is the function's parameter — but every one of its 25 call sites is
     # now resolved through _PATTERN_WRAPPERS, so no console route pattern is unscanned. consistency.py

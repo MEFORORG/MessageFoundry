@@ -213,6 +213,10 @@ def _reason(exc: BaseException) -> str:
 #: A drive letter as ``Path.drive`` ends with it, after any ``\\?\`` or ``\\.\`` prefix.
 _DRIVE_LETTER = re.compile(r"(?:[\\/]{2}[?.][\\/])?([A-Za-z]:)")
 
+#: A mapped network drive's answer: its redirector, ``\;``, the drive letter it maps (captured, for
+#: the caller to compare), a hexadecimal logon id and ``\``. Applied with ``.match``, from the start.
+_REDIRECTOR = re.compile(r"\\Device\\[^\\]+\\;([A-Za-z]:)[0-9A-Fa-f]+\\", re.IGNORECASE)
+
 #: The remedy a junction, link, mounted volume or ``subst`` drive on the directory's path ends with.
 _REAL_PATH: Final = (
     "Name it by its real path, with no junction, link, mounted volume or subst drive on it"
@@ -245,8 +249,8 @@ def _drive_stands_for_a_folder(answer: str | None, letter: str) -> bool:
         return True
     if re.fullmatch(r"\\Device\\[^\\]+", answer):
         return False
-    redirector = rf"\\Device\\[^\\]+\\;{re.escape(letter)}[0-9A-Fa-f]+\\"
-    return re.match(redirector, answer, re.IGNORECASE) is None
+    redirector = _REDIRECTOR.match(answer)
+    return redirector is None or redirector.group(1).casefold() != letter.casefold()
 
 
 def _query_drive(letter: str) -> str | None:

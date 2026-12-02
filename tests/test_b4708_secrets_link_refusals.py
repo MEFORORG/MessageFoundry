@@ -139,6 +139,21 @@ def test_a_drive_answer_is_read_as_a_folder_unless_a_whole_device_or_a_share(
     assert engine_secrets._drive_stands_for_a_folder(answer, "Z:") is a_folder
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "\\Device\\HarddiskVolume3\\x\\Device\\LanmanRedirector\\;Z:000000000001a2b3\\host\\share",
+        "\\GLOBAL??\\C:\\Device\\LanmanRedirector\\;Z:000000000001a2b3\\host\\share",
+        "x\\Device\\LanmanRedirector\\;Z:000000000001a2b3\\host\\share",
+    ],
+)
+def test_a_redirector_shape_after_another_prefix_is_not_read_as_a_share(answer: str) -> None:
+    """The redirector reading is anchored at the start of the answer: a folder whose path merely
+    contains a redirector-shaped run further on is still a folder. A search for the shape anywhere
+    in the answer would read these as shares and pass them."""
+    assert engine_secrets._drive_stands_for_a_folder(answer, "Z:") is True
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="a stream part is a Windows path spelling")
 @pytest.mark.parametrize("part", ["x::$INDEX_ALLOCATION", "mine::$INDEX_ALLOCATION"])
 def test_a_part_with_a_colon_is_refused_before_the_walk_could_restart_on_another_drive(
