@@ -898,8 +898,15 @@ _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 
 #: Room past the budget for the one text, or the one view's bounds, a pass is reading when it
 #: expires. Measured locally on 2026-12-02 at a 2000 ms budget, the clock read 2029 to 2060 ms on the
-#: quoted shape below and 2023 on the other; with no budget, 13361 to 13689 and 4291.
+#: quoted shape below and 2023 on the other; with no budget, 13361 to 13689 and 4291. A hosted
+#: ubuntu runner read about 440 ms with no budget on the second, under the real budget, so the
+#: control arm scales its own budget to what the runner measures rather than using the real one.
 _KEYWORD_OVERRUN_MS = 500
+
+#: The fewest milliseconds the no-budget copy must spend before a budget a fifth of it can be told
+#: apart from noise. Under it the command is too small for this runner, and the test fails rather
+#: than passing on a reading that proves nothing.
+_KEYWORD_CONTROL_FLOOR_MS = 200
 
 #: The two shapes, each the largest that fits in 65,536 characters, the most
 #: block-blanket-git-stage.ps1 lets through. Each holds `find` and no walk, so every pass runs and
@@ -942,13 +949,25 @@ def _keyword_clock_ms(source: str, command: str) -> int:
     return int(match.group(1))
 
 
-# Two runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
+def _with_keyword_budget(source: str, budget: int, replacement: str) -> str:
+    """Return ``source`` with its keyword budget line set to ``replacement``."""
+    changed = source.replace(
+        f"$KEYWORD_BUDGET_MS = {budget}\n", f"$KEYWORD_BUDGET_MS = {replacement}\n"
+    )
+    assert changed != source, "the keyword budget's line did not change; re-anchor it"
+    return changed
+
+
+# Three runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("shape", sorted(_KEYWORD_GLUED_SHAPES))
 def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str) -> None:
-    """The keyword passes must stop within their budget on a 64K keyword-glued command. The control
-    runs a copy with no budget on the same command, and must read past budget and room, or the
-    command never kept the passes busy that long and the first reading proves nothing."""
+    """The keyword passes must stop within their budget on a 64K keyword-glued command.
+
+    The real budget's reading alone proves nothing on a runner fast enough to finish under it, so
+    the control is scaled to the runner. A copy with no budget measures what the passes spend here;
+    a copy whose budget is a fifth of that must then stop well short of it. A budget that does
+    nothing leaves that copy near the control, and the test fails."""
     source = GUARD.read_text(encoding="utf-8")
     budgets = _KEYWORD_BUDGET_LINE.findall(source)
     assert len(budgets) == 1, "the keyword budget's line moved; re-anchor it"
@@ -960,13 +979,16 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str
     assert spent < budget + _KEYWORD_OVERRUN_MS, (
         f"the keyword passes ran {spent} ms, past {budget} ms and {_KEYWORD_OVERRUN_MS} ms of room"
     )
-    unbudgeted = source.replace(
-        f"$KEYWORD_BUDGET_MS = {budget}\n", "$KEYWORD_BUDGET_MS = [long]::MaxValue\n"
+    control = _keyword_clock_ms(_with_keyword_budget(source, budget, "[long]::MaxValue"), command)
+    assert control >= _KEYWORD_CONTROL_FLOOR_MS, (
+        f"with no budget the keyword passes ran only {control} ms, under the "
+        f"{_KEYWORD_CONTROL_FLOOR_MS} ms floor, so the command does not test the budget here"
     )
-    assert unbudgeted != source
-    control = _keyword_clock_ms(unbudgeted, command)
-    assert control >= budget + _KEYWORD_OVERRUN_MS, (
-        f"with no budget the keyword passes ran only {control} ms, so the command does not test it"
+    scaled = control // 5
+    scaled_spent = _keyword_clock_ms(_with_keyword_budget(source, budget, str(scaled)), command)
+    assert scaled_spent < control // 2, (
+        f"at a {scaled} ms budget the keyword passes ran {scaled_spent} ms, against {control} ms "
+        "with none, so the budget did not stop them"
     )
 
 
