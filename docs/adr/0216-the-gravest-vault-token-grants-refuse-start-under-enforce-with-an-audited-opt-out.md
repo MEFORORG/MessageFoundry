@@ -205,11 +205,13 @@ this amendment records the decision.
   decrypt path: it now refuses a start under `enforce`, unless
   `[security].allow_over_granted_vault_token` accepts it (audited), as the gravest grants do. It
   still only warns in at least these cases: read or list on such a path; a path the other hop
-  calls when both hops hold this same token, which the shared-token check reports; and a non-key
+  calls when both hops hold this same token and the other hop's probe finished, which the
+  shared-token check reports; and a non-key
   grant while whether the other hop holds this same token is unknown. Unknown means either reading
   carries no token reference (`privilege_check.vault_hops`). That includes a store probe ended by
-  the bound below, whose token may well have been read, so under `enforce` a slow store probe
-  turns this refusal into a warning and the start goes ahead.
+  the bound below before it built its Vault client. A store probe ended after that keeps its token
+  reference (`privilege_probes.VAULT_TOKEN_REF_SINK`), so the grant still refuses, and refuses on
+  a token both hops hold too, because the ended reading names none of the store hop's paths.
 - **Serve's wait on each probe is bounded at 150 seconds** (`vault_preflight.VAULT_PROBE_TIMEOUT_S`),
   where before `serve` waited with no bound of its own. Only the wait is bounded: the probe's
   thread is not stopped and may go on calling Vault with the token after the start, and

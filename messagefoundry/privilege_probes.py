@@ -113,8 +113,8 @@ class VaultTokenReading:
         return self.token_ref is not None and self.token_ref == other.token_ref
 
 
-#: Where :func:`read_vault_token` hands a token's reference as soon as it has one, before any
-#: network call (vault BACKLOG #4851). The startup preflight sets it for each probe it bounds, so a
+#: Where :func:`read_vault_token` hands a token's reference once it has built the hop's client,
+#: before any network call (vault BACKLOG #4851). The startup preflight sets it for each probe it bounds, so a
 #: probe the bound ends still names its token, and another hop's grant is judged against it rather
 #: than as a sharing nobody could tell.
 VAULT_TOKEN_REF_SINK: ContextVar[Callable[[str], None] | None] = ContextVar(

@@ -1191,11 +1191,13 @@ The administrative paths it is asked about are at least these:
   above. The store key's own path is judged by the Transit-key rule in the next paragraph. On any
   other path the store hop calls, which uses the key (such as `update` on
   `transit/decrypt/<KEK>`), every grant but `read` and `list` is in the refusing class, and those
-  two warn. A token shared by both hops is judged as the shared-token rule above says instead.
+  two warn. A token shared by both hops is judged as the shared-token rule above says instead,
+  except where the store hop's probe was cut off at the bound below: that reading names none of
+  the store hop's paths, so such a grant refuses even on a shared token.
   When either hop's reading names no token, whether the two share one is unknown. At least these
   leave it unnamed: an unset token, a client that could not be built, a probe cut off at the bound
-  below, and a probe that raised or could not start its thread; most other probe failures keep
-  it. Then a refusing-class grant on a path the store hop calls, other than the key's own, only
+  below before it built its Vault client, and a probe that raised or could not start its thread;
+  most other probe failures keep it, a probe cut off later included. Then a refusing-class grant on a path the store hop calls, other than the key's own, only
   warns, and the hop says why and is marked partial: shared, it would only warn. Under `enforce`
   the start is still refused when the store hop's own failure is not one the excused list below
   names (a network failure, a timeout or a 403).
@@ -1302,8 +1304,8 @@ the opt-out does not lift it.
 
 The probes run side by side. The preflight abandons its wait on a probe still running after 150
 seconds, and that probe reads as a timeout, which only warns, whatever held it up. Its thread is
-not stopped: it may run on until the Vault client's own request timeouts end it, and what it reads
-then is dropped. A token whose `auth/token/lookup-self` is denied (a 403, so only a
+not stopped: it may run on, and go on calling Vault with the token after the start, for as long as
+whatever held it up lasts, and what it reads then is dropped. A token whose `auth/token/lookup-self` is denied (a 403, so only a
 warning) cannot name its own policies, so whether it can rewrite them is not asked; its hop says
 so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`;
 a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit

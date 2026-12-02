@@ -271,8 +271,9 @@ async def test_a_timed_out_store_probe_does_not_refuse_the_secrets_decrypt_grant
 async def test_a_store_probe_ended_by_the_bound_keeps_its_token_and_the_refusal_holds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``read_vault_token`` names its token before any network call, so a store probe the bound
-    ends there still names it, and a secrets token that differs refuses the decrypt grant."""
+    """``read_vault_token`` names its token once it has built the client, before any network
+    call, so a store probe the bound ends there still names it, and a secrets token that differs
+    refuses the decrypt grant."""
     monkeypatch.setattr(vault_preflight, "vault_consumers", lambda settings: [_STORE, _KV])
     decrypt = f"transit/decrypt/{_KEK}"
     release = threading.Event()
@@ -300,12 +301,12 @@ async def test_a_store_probe_ended_by_the_bound_keeps_its_token_and_the_refusal_
                 enforcing=True,
                 over_grant_accepted=False,
                 probe=probe,
-                probe_timeout=0.2,
+                probe_timeout=2.0,
             )
     finally:
         release.set()
     rows = {detail["hop"]: detail for _, detail in store.audits}
-    assert "did not finish within 0.2s" in rows["vault.store"]["detail"]
+    assert "did not finish within 2s" in rows["vault.store"]["detail"]
     assert rows["vault.store"]["refused"] is False
     assert any(r.startswith(f"{decrypt} grants update") for r in rows["vault.secrets"]["refusing"])
 

@@ -669,11 +669,11 @@ def vault_hops(
 ) -> list[HopPrivilege]:
     """Judge every Vault hop, each against the union of grants of every hop that holds its token.
 
-    Two hops hold one token when lookup-self named the same token for both (``same_token_as``). A
-    reading that could not name its token is judged alone, and it also leaves every other hop's
-    sharing unknown, which turns another hop's refusal for a grant on a path only the unnamed hop
-    calls, other than a Transit key's own path, into a warning (``unmatched`` in
-    :func:`vault_hop`)."""
+    Two hops hold one token when both readings carry the same token reference (``same_token_as``),
+    taken before lookup-self, so a probe ended by the bound can match too. A reading that could not
+    name its token is judged alone, and it also leaves every other hop's sharing unknown, which
+    turns another hop's refusal for a grant on a path only the unnamed hop calls, other than a
+    Transit key's own path, into a warning (``unmatched`` in :func:`vault_hop`)."""
     hops: list[HopPrivilege] = []
     for consumer, reading in zip(consumers, readings, strict=True):
         others = [
