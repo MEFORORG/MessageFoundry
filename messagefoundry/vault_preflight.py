@@ -280,8 +280,7 @@ async def _probe_all(
                         consumer.hop,
                     )
             finally:
-                # The loop, or the late branch here, clears a raise's traceback. One that is read
-                # is freed when the loop clears its traceback.
+                # The loop, or the late branch here, clears a raise's traceback.
                 del outcome, hand_over
 
         try:
