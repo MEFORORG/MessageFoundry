@@ -50,6 +50,7 @@ import re
 import socket
 import ssl
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, assert_never, cast
 
@@ -773,13 +774,13 @@ async def _read_exactly(
     peer that declares a large body and sends none of it holds nothing. One buffer rather than a
     list of chunks, so a peer sending tiny segments costs no per-segment object the charge misses.
 
-    However the read ends, a refusal, a cancellation by ``receive_timeout``, a failed read or the
-    return, this frame lets go of the bytes it read before it is left. ``HttpSource._serve_one``
-    gives the request's share back as soon as the read raises, and the exception's traceback keeps
-    this frame alive through the refusal's event and response writes; a buffer still held there
-    would be resident payload the budget no longer counts. Bytes the stream has buffered but this
-    function has not yet read are outside the budget, bounded per connection by the stream's own
-    buffer limit."""
+    However the read ends, this frame lets go of the bytes it read before it is left.
+    ``HttpSource._serve_one`` gives the request's share back as soon as the read raises, and the
+    exception's traceback can keep this frame alive through the writes that follow; a buffer still
+    held there would be resident payload the budget no longer counts. ``_serve_one`` also clears
+    the raising frames (:func:`_release_frames`); this is the half that does not rely on it. Bytes
+    the stream has buffered but this function has not yet read are not charged: docs/CONNECTIONS.md,
+    the ``max_inflight_body_bytes`` row, states how far they can reach."""
     if n == 0:
         return b""
     body = bytearray()
@@ -796,6 +797,29 @@ async def _read_exactly(
         # The return value is built before this runs, so a completed read loses nothing.
         body.clear()
         chunk = b""
+
+
+def _release_frames(exc: BaseException) -> None:
+    """Clear the locals of the finished frames that raised ``exc`` and the errors it chains.
+
+    BACKLOG #6978: a request's share of the in-flight budget is given back as soon as its read or
+    its handler raises, and the writes that follow can be slow. The raising frames may still hold
+    the body: as plain locals, which leaving the ``except`` block frees, or in a reference cycle,
+    which only the cyclic collector frees. At least aiosqlite makes one, keeping the failed future,
+    and so the error, as a local of the frame that raised it. Clearing the locals frees the body
+    either way. The walk follows ``__cause__`` and ``__context__``, skips a frame still executing,
+    and does not open exception groups. ``messagefoundry.apiclient.client._release_raising_frames``
+    is the same walk for the client side, with a stop the listener does not need."""
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if current.__traceback__ is not None:
+            traceback.clear_frames(current.__traceback__)
+        pending.extend((current.__cause__, current.__context__))
 
 
 def _header_cap(value: Any) -> int:
@@ -2169,16 +2193,24 @@ class HttpSource(SourceConnector):
             return False  # stopping while paused: nothing was read, so there is nothing to answer
 
         try:
-            # The whole head -> auth -> body sequence stays inside ONE receive_timeout budget; the
-            # refusal RESPONSE is written below, outside it, so a 401 write cannot be cut off by the
-            # slow-loris clock.
-            if self.receive_timeout:
-                request = await asyncio.wait_for(_read_authenticated(), self.receive_timeout)
-            else:
-                request = await _read_authenticated()
+            try:
+                # The whole head -> auth -> body sequence stays inside ONE receive_timeout budget;
+                # the refusal RESPONSE is written below, outside it, so a 401 write cannot be cut
+                # off by the slow-loris clock.
+                if self.receive_timeout:
+                    request = await asyncio.wait_for(_read_authenticated(), self.receive_timeout)
+                else:
+                    request = await _read_authenticated()
+            except BaseException as exc:
+                # BACKLOG #6978: however the read ends early, no body reached the engine, so its
+                # share is given back here, before any event, audit or answer write, the arms below
+                # and `_on_client`'s included. The frames that read it are cleared first, so nothing
+                # the exception reaches still holds bytes the budget no longer counts.
+                _release_frames(exc)
+                self._give_body_share(writer)
+                raise
         except TimeoutError:
             # Slow-loris: the request didn't fully arrive within receive_timeout. Pre-ingress refuse.
-            self._give_body_share(writer)  # before the event write, which may be slow (#6978)
             await self._emit_event("idle_timeout", peer_host=peer_host)
             await self._write_safely(writer, build_response(408, '{"error":"request timeout"}'))
             return True
@@ -2189,9 +2221,6 @@ class HttpSource(SourceConnector):
             # for every other kind. Marked answering, as a request read in full is below, so a stop()
             # during the event or audit write leaves the refusal its writer.
             self._answering.add(writer)
-            # No body reached the engine, and _read_exactly released any bytes it had read, so the
-            # share is given back before the event and audit writes, which may be slow (#6978).
-            self._give_body_share(writer)
             reason = _with_forwarded(exc.reason, exc)
             await self._emit_event(exc.kind, peer_host=peer_host, reason=reason)
             await self._audit_intake_refusal(exc, peer_host)
@@ -2202,12 +2231,6 @@ class HttpSource(SourceConnector):
                 ),
             )
             return True
-        except BaseException:
-            # Any other way out of the read, at least a failed read (OSError) and a cancellation,
-            # goes on to `_on_client`, which writes its event before its own give-back. The bytes
-            # are already released by _read_exactly, so the share is given back here, first (#6978).
-            self._give_body_share(writer)
-            raise
         # A stop() that ran while the last bytes sat in the reader's buffer closed this writer as
         # still reading, so no answer could reach the peer: hand nothing on, and the sender resends
         # a body that was never recorded or answered, as it would after a close one read earlier.
@@ -2249,6 +2272,11 @@ class HttpSource(SourceConnector):
         try:
             try:
                 receipt = await self._handler(request.body)
+            except BaseException as exc:
+                # BACKLOG #6978: the handler's frames may still hold the body, a cancellation's
+                # included, through the writes that follow; clear them before the share is given.
+                _release_frames(exc)
+                raise
             finally:
                 # BACKLOG #6978: the body is the engine's now, committed or refused, so its share
                 # of the in-flight budget is free, and this turn stops holding the bytes. A
@@ -2256,9 +2284,8 @@ class HttpSource(SourceConnector):
                 request.body = b""
                 self._give_body_share(writer)
         except Exception as exc:
-            # Only what the answer needs is kept. The exception's traceback holds the handler's
-            # frames, and with them the body, so the writes below run after this block has let go
-            # of it: the share is already given back (BACKLOG #6978).
+            # Only what the answer needs is kept, and the writes below run after this block has
+            # let go of the exception (BACKLOG #6978).
             fault = (safe_exc(exc), isinstance(exc, OSError))
         if fault is not None:
             # BACKLOG #5680, the HTTP twin of the MLLP listener's #1619 arm: a fault inside the

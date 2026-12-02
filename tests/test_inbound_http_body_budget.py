@@ -15,9 +15,10 @@ Synthetic, PHI-free payloads only."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
-import sys
 import traceback
+import weakref
 from typing import Any
 
 import pytest
@@ -471,22 +472,18 @@ async def test_a_failed_body_read_gives_its_share_back_before_its_event(
         await source.stop()
 
 
-def _resident_on_the_exception_being_handled() -> int:
-    """Payload bytes held by every frame on the exception now being handled, and on its causes."""
-    total = 0
-    exc: BaseException | None = sys.exc_info()[1]
-    seen: set[int] = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        for frame, _ in traceback.walk_tb(exc.__traceback__):
-            total += _resident(dict(frame.f_locals))
-        exc = exc.__cause__ or exc.__context__
-    return total
+class _Holder:
+    """Something a handler frame holds beside the body, which a weak reference can watch."""
+
+    def __init__(self, body: bytes) -> None:
+        self.body = body
 
 
 async def test_a_handler_fault_holds_no_body_through_its_event() -> None:
-    """The handler-fault arm gives the share back before its event and answer writes, so nothing
-    reachable from the exception may still hold the body while they run."""
+    """The handler-fault arm gives the share back before its event and answer writes, so the frames
+    that held the body must be freed before they run. The handler raises the way aiosqlite does,
+    with the error a local of the frame that raised it, a reference cycle that leaving the
+    ``except`` block cannot free; the cyclic collector is off so it cannot free it either."""
     source = HttpSource(
         Source(
             type=ConnectorType.HTTP,
@@ -498,20 +495,85 @@ async def test_a_handler_fault_holds_no_body_through_its_event() -> None:
             },
         )
     )
-    seen: list[tuple[int, int]] = []
+    watched: list[weakref.ref[_Holder]] = []
+    seen: list[tuple[int, bool]] = []
 
     async def handler(raw: bytes) -> IngressReceipt:
-        raise RuntimeError("synthetic handler fault")
+        holder = _Holder(raw)
+        watched.append(weakref.ref(holder))
+        err = RuntimeError("synthetic handler fault")
+        raise err
 
     async def sink(kind: str, peer_host: str | None, reason: str | None) -> None:
         if kind == "handler_error":
-            seen.append((source._inflight_body_bytes, _resident_on_the_exception_being_handled()))
+            seen.append((source._inflight_body_bytes, watched[0]() is None))
 
     source.on_connection_event = sink
     await source.start(receipt_handler(handler))
+    gc.disable()
     try:
         answer = await _send_and_read(source.sockport, _head(1000) + b"a" * 1000)
         assert _status(answer) == 500
-        assert seen == [(0, 0)]
+        assert seen == [(0, True)]
     finally:
+        gc.enable()
         await source.stop()
+
+
+async def test_a_read_refusal_holds_no_body_through_its_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The read-refusal arms give the share back before their writes too, with the same cycle."""
+    watched: list[weakref.ref[_Holder]] = []
+
+    async def refusing_read(reader: asyncio.StreamReader, n: int, *, charge: Any = None) -> bytes:
+        holder = _Holder(await reader.readexactly(300))
+        charge(300)
+        watched.append(weakref.ref(holder))
+        err = http_listener.HttpRequestError(400, "synthetic refusal", kind="framing_error")
+        raise err
+
+    monkeypatch.setattr(http_listener, "_read_exactly", refusing_read)
+    started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000)
+    source = started.source
+    seen: list[tuple[int, bool]] = []
+
+    async def sink(kind: str, peer_host: str | None, reason: str | None) -> None:
+        if kind == "framing_error":
+            seen.append((source._inflight_body_bytes, watched[0]() is None))
+
+    source.on_connection_event = sink
+    gc.disable()
+    try:
+        answer = await _send_and_read(source.sockport, _head(1000) + b"a" * 1000)
+        assert _status(answer) == 400
+        assert seen == [(0, True)]
+    finally:
+        gc.enable()
+        await source.stop()
+
+
+def test_release_frames_frees_a_cycle_through_the_cause_chain() -> None:
+    watched: list[weakref.ref[_Holder]] = []
+
+    def inner() -> None:
+        holder = _Holder(b"a" * 300)
+        watched.append(weakref.ref(holder))
+        err = OSError("synthetic")
+        raise err
+
+    def outer() -> None:
+        try:
+            inner()
+        except OSError as exc:
+            raise RuntimeError("wrapped") from exc
+
+    gc.disable()
+    try:
+        try:
+            outer()
+        except RuntimeError as exc:
+            http_listener._release_frames(exc)
+        assert watched[0]() is None
+    finally:
+        gc.enable()
