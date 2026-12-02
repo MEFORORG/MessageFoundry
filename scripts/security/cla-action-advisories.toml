@@ -275,6 +275,20 @@ package = "browserslist"
 id = "GHSA-3xgq-45jj-v275"
 package = "cross-spawn"
 
+# TRIAGED 2026-12-01 by Claude, Lander seat, by the 2026-11-05 paragraph in the header:
+# GHSA-ghv9-86vm-4v8m (cross-spawn, Windows-only command injection when spawning batch files).
+# NOT DEV-ONLY; ABSENT FROM THE BUNDLE, on the cross-spawn 6.0.5/7.0.3 nodes and probes of the
+# GHSA-3xgq-45jj-v275 triage above, re-run on dist/index.js at engine commit 3b5058df47c:
+# child_process, spawn(, hookChildProcess, verifyENOENT, joinCmd, windowsRelease, osName each 0;
+# control 2. cla.yml runs on ubuntu-latest only, so it is also not reachable by OS. No fix applied:
+# the bundle cannot be rebuilt here. ACCEPTED 2026-12-01 (decision d20261202T020647615-e94aba),
+# decided by the Lander under the owner's delegation of 2026-12-01, and by the ruling of 2026-11-05
+# (d20261105T044506837-0038dd).
+
+[[advisory]]
+id = "GHSA-ghv9-86vm-4v8m"
+package = "cross-spawn"
+
 # TRIAGED 2026-11-05 by Claude, the batch 608 Builder, by the 2026-11-05 paragraph in the header:
 # these two flatted entries. NOT DEV-ONLY; ABSENT FROM THE BUNDLE. The lockfile holds one flatted,
 # 2.0.1, marked neither `dev`, `peer` nor `optional`. Its one parent, flat-cache 2.0.1, also
