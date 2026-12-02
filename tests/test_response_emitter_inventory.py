@@ -318,8 +318,10 @@ _REGISTERED: dict[Site, tuple[int, str]] = {
     ),
     Site("messagefoundry/transports/http_listener.py", "_status_line", "status-line"): (
         1,
-        "The ADR 0023 listener's one status-line writer. Its caller, build_response, emits the "
-        "baseline itself, because transports/ may not import api/.",
+        "The ADR 0023 listener's one status-line writer. Each of its callers adds the baseline "
+        "itself, because transports/ may not import api/: at least build_response, for every "
+        "final answer, and the interim _CONTINUE (BACKLOG #6476), whose baseline "
+        "tests/test_inbound_http_expect_continue.py pins.",
     ),
 }
 

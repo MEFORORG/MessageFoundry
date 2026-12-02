@@ -26,6 +26,9 @@ from messagefoundry.transports.receipt import IngressReceipt, receipt_handler
 
 _KEY = "synthetic-intake-key"
 _CONTINUE = _LISTENER_CONTINUE
+#: Any interim 100 on the wire, spelled here rather than read from the listener, so a 100 written
+#: with other bytes than :data:`_CONTINUE` still fails the negative guards below.
+_ANY_100 = b"HTTP/1.1 100 "
 #: Long enough for a loopback answer, short enough that a listener that never answers the
 #: expectation fails the test quickly rather than at the client's own timeout.
 _INTERIM_WAIT = 5.0
@@ -143,7 +146,7 @@ async def test_an_unauthorised_request_gets_its_refusal_and_never_a_100_continue
     finally:
         await started.source.stop()
     assert _status(first) == 401
-    assert _CONTINUE not in first + rest
+    assert _ANY_100 not in first + rest
     assert started.bodies == []
 
 
@@ -154,7 +157,7 @@ async def test_a_request_with_no_credential_gets_its_refusal_and_never_a_100_con
     finally:
         await started.source.stop()
     assert _status(first) == 401
-    assert _CONTINUE not in first + rest
+    assert _ANY_100 not in first + rest
     assert started.bodies == []
 
 
@@ -167,7 +170,7 @@ async def test_a_repeated_credential_header_gets_400_and_never_a_100_continue() 
     finally:
         await started.source.stop()
     assert _status(first) == 400
-    assert _CONTINUE not in first + rest
+    assert _ANY_100 not in first + rest
     assert started.bodies == []
 
 
@@ -191,7 +194,7 @@ async def test_a_spent_failed_attempt_budget_gets_429_and_never_a_100_continue()
     finally:
         await started.source.stop()
     assert _status(first) == 429
-    assert _CONTINUE not in first + rest
+    assert _ANY_100 not in first + rest
     assert started.bodies == []
 
 
@@ -223,7 +226,7 @@ async def test_no_100_continue_is_sent_once_stop_has_begun() -> None:
     finally:
         started.source._admission.stopping = False
         await started.source.stop()
-    assert _CONTINUE not in first + rest
+    assert _ANY_100 not in first + rest
     assert started.bodies == []
 
 
@@ -248,7 +251,7 @@ async def test_an_over_size_request_gets_413_and_never_a_100_continue() -> None:
     finally:
         await started.source.stop()
     assert _status(first) == 413
-    assert _CONTINUE not in first + rest
+    assert _ANY_100 not in first + rest
     assert started.bodies == []
 
 
@@ -290,7 +293,7 @@ async def test_a_listed_or_repeated_expect_gets_no_100_continue() -> None:
     finally:
         await started.source.stop()
     for first, rest in answers:
-        assert _CONTINUE not in first + rest
+        assert _ANY_100 not in first + rest
         assert _status(rest) == 202
 
 
@@ -305,7 +308,7 @@ async def test_a_health_probe_with_the_expectation_gets_no_100_continue() -> Non
     finally:
         await started.source.stop()
     assert _status(answer) == 200
-    assert _CONTINUE not in answer
+    assert _ANY_100 not in answer
 
 
 async def test_no_100_continue_is_sent_without_the_expectation_or_for_http_1_0() -> None:
@@ -323,7 +326,7 @@ async def test_no_100_continue_is_sent_without_the_expectation_or_for_http_1_0()
         await started.source.stop()
     for _, rest in (plain, old):
         assert _status(rest) == 202
-        assert _CONTINUE not in rest
+        assert _ANY_100 not in rest
 
 
 async def test_no_100_continue_is_sent_for_an_empty_body() -> None:
@@ -333,7 +336,7 @@ async def test_no_100_continue_is_sent_for_an_empty_body() -> None:
         first, rest = await _exchange(started.source.sockport, _head(0), b"")
     finally:
         await started.source.stop()
-    assert _CONTINUE not in first + rest
+    assert _ANY_100 not in first + rest
     assert _status(first) == 202
 
 
@@ -348,4 +351,4 @@ async def test_an_unknown_expectation_is_ignored_as_before() -> None:
     finally:
         await started.source.stop()
     assert _status(rest) == 202
-    assert _CONTINUE not in first + rest
+    assert _ANY_100 not in first + rest
