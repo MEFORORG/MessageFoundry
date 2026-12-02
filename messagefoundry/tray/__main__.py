@@ -58,6 +58,17 @@ def _setup_logging(config_dir: Path) -> None:
 
 
 def main() -> int:
+    # The tray never goes through `run_cli`, so it installs the same last-resort hooks itself
+    # (BACKLOG #4035). The backstop below catches `Exception` on this thread only; a poller thread's
+    # escape, a `BaseException`, and what Python cannot raise would otherwise reach the stdlib
+    # defaults. The two exception hooks' records go to tray.log through its scrub once
+    # `_setup_logging` has run; the unraisable hook writes to stderr, which `pythonw` leaves None.
+    # What `last_resort` imports, and that ADR 0113 does not list it, is in the package docstring.
+    # Imported here, not at module scope, so importing this module loads nothing new, but every
+    # tray process, the transient first one included, loads it when `main` runs.
+    from messagefoundry.last_resort import install_process_hooks
+
+    install_process_hooks()
     if sys.platform != "win32":
         print("The MessageFoundry tray is Windows-only (it needs the notification area).")
         return 1

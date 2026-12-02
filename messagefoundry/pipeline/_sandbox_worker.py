@@ -679,6 +679,14 @@ def _respond(registry: Any, req: Any, code_sets: Any, broker: _Broker | None = N
 
 
 def main() -> int:
+    # This process never goes through `run_cli`, so it installs the same last-resort hooks itself
+    # (BACKLOG #4035). An exception that escapes this function, a thread's `run()`, or a place Python
+    # cannot raise from, such as a refused `accepts=` verdict's `finally`, is then logged redacted to
+    # stderr, which the parent relays, rather than printed there as a raw traceback. First, before
+    # the boot frame brings the operator's config in.
+    from messagefoundry.last_resort import install_process_hooks
+
+    install_process_hooks()
     from messagefoundry.pipeline import _sandbox_codec as codec
     from messagefoundry.pipeline._sandbox_codec import SandboxError
     from messagefoundry.pipeline.sandbox import _read_frame_bytes, _write_frame, graph_shape

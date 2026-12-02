@@ -1076,8 +1076,9 @@ async def test_an_enrolment_records_its_address_after_its_audit_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The enrolment's write runs after ``auth.mfa_enrolled`` is appended, so no address is ever
-    known for an enrolment that has no audit row. A store fault in that append raises out of the
-    confirm before the write, so the account's next proved factor writes the address instead."""
+    known for an enrolment that has no audit row. A store fault in that append is soft since
+    BACKLOG #8156: the confirm still succeeds and skips the write, so the account's next proved
+    factor writes the address instead (pinned in tests/test_mfa_confirm_raise_paths.py)."""
     store = await MessageStore.open(":memory:")
     try:
         owed = await _owing_service(store)

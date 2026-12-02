@@ -125,9 +125,11 @@ __all__ = [
     "REMOTE_DEBUG_ACCEPTANCE_KEY",
     "REMOTE_DEBUG_ACCEPTANCE_LOOSENING",
     "REMOTE_SCRIPT_EVENT",
+    "QuietUnraisableHook",
     "RemoteDebugPosture",
     "RemoteScriptRefused",
     "install_remote_debug_guard",
+    "put_beneath_quiet_wrapper",
     "remote_debug_loosening",
     "remote_debug_posture",
     "remote_debug_refusal",
@@ -336,18 +338,52 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
-def _without_own_refusals(
-    previous: Callable[[sys.UnraisableHookArgs], object],
-) -> Callable[[sys.UnraisableHookArgs], None]:
+class QuietUnraisableHook:
     """An unraisable hook that drops the interpreter's report of :class:`RemoteScriptRefused` and
-    hands everything else to ``previous``. The module docstring says why."""
+    hands everything else to ``__wrapped__``. The module docstring says why.
 
-    def hook(unraisable: sys.UnraisableHookArgs) -> None:
+    ``__wrapped__`` is read at every call, not bound once, so :func:`put_beneath_quiet_wrapper` can
+    put the redacting hook of :mod:`messagefoundry.last_resort` where the stdlib default stood
+    beneath this one, and this one stays in front (BACKLOG #4035)."""
+
+    __slots__ = ("__wrapped__",)
+
+    def __init__(self, previous: Callable[[sys.UnraisableHookArgs], object]) -> None:
+        self.__wrapped__ = previous
+
+    def __call__(self, unraisable: sys.UnraisableHookArgs) -> None:
         if isinstance(unraisable.exc_value, RemoteScriptRefused):
             return
-        previous(unraisable)
+        self.__wrapped__(unraisable)
 
-    return hook
+
+def put_beneath_quiet_wrapper(hook: Callable[[sys.UnraisableHookArgs], object]) -> bool:
+    """Put ``hook`` where the stdlib default, or None, stands beneath this module's quiet wrapper,
+    and say whether it did (BACKLOG #4035).
+
+    The wrapper stays in front, so it still drops the interpreter's report of a refusal, and every
+    other report reaches ``hook``. Nothing changes, and the answer is False, where no quiet wrapper
+    is the hook in place, or where the hook beneath the wrappers is neither the stdlib default nor
+    None: someone else's hook is left alone. None is replaced because the wrapper would call it
+    and raise, and Python would then report only that error. Two wrappers stand where a cut-off
+    probe made a later install wrap again; the innermost one is the one changed. Taken under the
+    install's lock, so it does not interleave with an install's own changes to the hook."""
+    with _install_lock:
+        outer: QuietUnraisableHook | None = None
+        current: object = sys.unraisablehook
+        while isinstance(current, QuietUnraisableHook):
+            outer, current = current, current.__wrapped__
+        if outer is None or (current is not None and current is not sys.__unraisablehook__):
+            return False
+        outer.__wrapped__ = hook
+        return True
+
+
+def _without_own_refusals(
+    previous: Callable[[sys.UnraisableHookArgs], object],
+) -> QuietUnraisableHook:
+    """The quiet wrapper over ``previous``: :class:`QuietUnraisableHook`."""
+    return QuietUnraisableHook(previous)
 
 
 def _probe() -> bool | None:
@@ -429,9 +465,14 @@ def install_remote_debug_guard() -> None:
     One refusal is out of reach in any state. An audit hook added earlier that raises on
     ``cpython.remote_debugger_script`` refuses the script before the interpreter calls this
     module's hook. The script does not run, but this module's count, WARNING and audit row never
-    hear of it. The interpreter's report on standard error, with the script's full path, is then
-    the only trace of the refusal. It carries the other hook's exception, so the quiet wrapper
-    passes it on rather than hide the one record that exists.
+    hear of it. The interpreter's report of the other hook's exception is then the only trace of
+    the refusal, so the quiet wrapper passes it on rather than hide the one record that exists.
+    Where the stdlib default stands beneath the wrapper, that report is raw, on standard error,
+    with the script's full path. Every command line puts the redacting hook of
+    :mod:`messagefoundry.last_resort` there instead (BACKLOG #4035). Its one stderr line names the
+    other hook's exception type, that exception's text as
+    :func:`~messagefoundry.redaction.safe_exc` leaves it, and the frames, with no traceback. That
+    text can still hold the script's path, where the other hook's exception message quotes it.
     """
     global _adding_on, _quiet
     if not sys.is_remote_debug_enabled():

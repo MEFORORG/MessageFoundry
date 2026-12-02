@@ -231,8 +231,12 @@ def forecast_note(snap: Snapshot) -> str:
 def batch_note(snap: Snapshot) -> str:
     saved = central(snap.detail("batch_progress").get("runbook_saved"))
     return (
-        "Ledger rows closed across the runbook's batches, as the workbook's own last ledger sync "
-        "recorded them" + (f"; workbook saved {saved}." if saved else ".")
+        "Share of ledger rows closed. The percentage covers only readable rows with at least one "
+        "listing on the runbook's Rows tab under a Batch value that exactly matches a live batch, "
+        "and only those with a known status. The vault ledger at origin/main gives only each "
+        "row's status. A row whose readable listings all match no live batch, such as '7, 8' "
+        "when the queue tab names no such batch, is in no count"
+        + (f"; workbook saved {saved}." if saved else ".")
     )
 
 
@@ -306,8 +310,27 @@ def ledger_history(snap: Snapshot) -> list[dict[str, Any]]:
     ]
 
 
-#: The runbook's batch states, from not started to finished, as its Status board names them.
-BATCH_STATES = ("FREE", "IN PROGRESS", "QUIET", "NO BUILDER", "BUILT", "MERGED", "DONE")
+#: The runbook's batch states, from not started to finished, as its Status board names them. The
+#: /batch skill's ``read_batch.py``, which ``scripts/hooks/runbook_take_prompt.py`` and
+#: ``runbook_done_prompt.py`` tell a session to run, writes TAKEN on ``--take`` and PR OPEN on
+#: ``--done --state "PR OPEN"``; the take hook counts BUILT, MERGED and DONE as the ``--done``
+#: states that end a batch, so PR OPEN, which does not, comes before them.
+BATCH_STATES = (
+    "FREE",
+    "TAKEN",
+    "IN PROGRESS",
+    "QUIET",
+    "NO BUILDER",
+    "PR OPEN",
+    "BUILT",
+    "MERGED",
+    "DONE",
+)
+
+
+def _state_label(state: str) -> str:
+    """A state as its fact's label: ``PR OPEN`` reads ``PR open``, not ``Pr open``."""
+    return state.capitalize().replace("Pr ", "PR ", 1)
 
 
 def _whole(value: Any) -> int | None:
@@ -419,14 +442,33 @@ def facts(weeks: int) -> list[Fact]:
             "If filing stopped",
             _finish_or_never("no_filing_finish", "pace"),
         ),
-        ("batch_progress", "rows_closed", "Rows closed", _key("rows_closed")),
-        ("batch_progress", "rows_total", "Rows in batches", _key("rows_total")),
+        # "Exact" because a row is in these counts only when one of its readable listings is under
+        # a Batch value that exactly matches a live batch; one listed only under values such as
+        # "7, 8", which the queue tab does not name, is in none of them.
+        (
+            "batch_progress",
+            "rows_closed",
+            "Known rows closed, exact live-batch match",
+            _key("rows_closed"),
+        ),
+        (
+            "batch_progress",
+            "rows_total",
+            "Rows with a known status, exact live-batch match",
+            _key("rows_total"),
+        ),
+        (
+            "batch_progress",
+            "rows_listed",
+            "Rows listed, exact live-batch match",
+            _key("rows_listed"),
+        ),
         ("batch_progress", "batches_total", "Batches", _key("batches_total")),
         *[
             (
                 "batch_progress",
                 f"batches_{s.lower().replace(' ', '_')}",
-                s.capitalize(),
+                _state_label(s),
                 _batches(s),
             )
             for s in BATCH_STATES
@@ -439,7 +481,8 @@ def metric_rows(snap: Snapshot) -> list[dict[str, Any]]:
     note = notes(snap)
 
     def error(m: dict[str, Any]) -> Any:
-        # A part that could not be read reaches the dashboard with its reason, never as a bare null.
+        # A part that could not be read, or data that is inconsistent or in doubt, reaches the
+        # dashboard with its reason, never as a bare null.
         partial = _dict(m.get("detail")).get("partial_error")
         return m.get("error") or (f"partial: {partial}" if partial else None)
 
