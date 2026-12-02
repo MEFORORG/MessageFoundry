@@ -1879,7 +1879,7 @@ exempt like any other, and the save re-seals the row as it always has.
 | `GET` | `/security/posture` | `monitoring:read` | `require` |
 | `GET` | `/channels` | `monitoring:read` | `require` |
 | `GET` | `/connections` | `monitoring:read` | `require_monitoring_read` — `error` gated on `messages:view_summary` and masked; the `reveal=<connection name>` act also needs `messages:view_summary` (BACKLOG #2443) |
-| `GET` | `/connections/{name}/metadata` | `monitoring:read` | `require` — per-channel for inbound; a shared outbound is barred to scoped users; credentials scrubbed unconditionally; `error` gated on `messages:view_summary` and masked; the `reveal=true` act also needs `messages:view_summary` (BACKLOG #2443) |
+| `GET` | `/connections/{name}/metadata` | `monitoring:read` | `require` — per-channel for inbound; a shared outbound is barred to scoped users; a channel-scoped reader gets no `metadata` labels, which are operator free text that may name another connection, and `metadata_withheld: true`, so a null `metadata` there means "not shown" (BACKLOG #6638); credentials scrubbed unconditionally; `error` gated on `messages:view_summary` and masked; the `reveal=true` act also needs `messages:view_summary` (BACKLOG #2443) |
 | `GET` | `/events` | `monitoring:read` | `require` — data rule: *Single-route data rules* below (BACKLOG #1151) |
 | `GET` | `/connections/{name}/events` | `monitoring:read` | `require` |
 | `GET` | `/stats` | `monitoring:read` | `require_monitoring_read` |
@@ -2548,10 +2548,12 @@ the same permission set on the same method reds CI until it is listed here.
 > and its `connection_flag_set` row to the shared store. What that method refuses is in its
 > docstring. Both flag routes, the JSON route and the web console's twin, run this refusal on
 > the request's raw name and direction before they validate either (BACKLOG #3378, #6638). So a
-> scoped caller's malformed request, such as a body that is not JSON, a direction that names
-> neither side, or a name that fails the connection-name rule, gets the 403 and a denial row, the
-> last naming no channel. An all-channels caller gets the 422 for a malformed name or body, and on
-> the console 404 for a direction that names neither side, with no row.
+> scoped caller's malformed request, such as a direction that names neither side or is missing,
+> or a name that fails the connection-name rule, gets the 403 and a denial row, the last naming
+> no channel. A JSON body that does not parse is still a 422 with no row, for every caller: the
+> framework refuses it before the JSON route's refusal runs. An all-channels caller gets the 422
+> for a malformed name or body, and on the console 404 for a direction that names neither side,
+> with no row.
 > `GET /alerts/rules` shows a scoped caller
 > only the rules that name no connection outside its scope: `connection` is `*` or a name in its
 > scope, and `control_target` is unset or in it. Each name a rule carries must also be an inbound
