@@ -72,11 +72,12 @@ The coordination banner (`scripts/worktree/session-context.ps1`) is a *different
 `-Only <event> -Script mail-drain`**: `-Only SessionStart` alone would wire the banner too.
 
 The urgent tier's old `Stop` arming ([`scripts/hooks/mail-watch.ps1`](../scripts/hooks/mail-watch.ps1)) **is
-RETIRED**, by owner ruling of 2026-10-01: the 2026-08-06 NOT WIRED decision stands. ADR 0161 holds the record, in the
+RETIRED**, by owner ruling of 2026-10-01, which upheld the 2026-08-06 NOT WIRED decision; the revival below
+reversed that decision for the tier on 2026-11-29. ADR 0161 holds the record, in the
 RESOLVED note under its contradiction quote; it is not restated here. Its installer row is marked
-`Retired`, so the next run of `install-coordination.ps1` strips any installed copy and never adds one,
-and `-Status` names a copy that is still installed. Until a root has been re-run, the tier may still be
-registered there. Nothing relies on it either way: no seat may rely on a notice arriving (`CLAUDE.md`
+`Retired`: the installer never adds it, and the installer's header states which runs strip and report
+an installed copy. A run filtered to `-Script mail-drain`, as above, is not one of them. Until a root
+has had such a run, the old arming may still be registered there. Nothing relies on it either way: no seat may rely on a notice arriving (`CLAUDE.md`
 section 5).
 **REVIVED 2026-11-29, OPT-IN (owner ruling, BACKLOG #1215).** The owner chose *"Revive it, measure
 first"*; ADR 0161's 2026-11-29 note holds the record. The installer now carries two opt-in rows for the
