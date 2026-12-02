@@ -315,7 +315,6 @@ def test_any_other_service_bind_refusal_names_its_result_code() -> None:
     assert dc.searches == []
 
 
-_REFUSED = "which refused the bind; the engine reads the directory as unavailable until it is fixed"
 _CONFIGURATION = "which refused the bind; the engine reads it as a fault in the configuration"
 _NO_ANSWER = "which is not an answer; the engine reads it as the directory not answering"
 
@@ -323,7 +322,7 @@ _NO_ANSWER = "which is not an answer; the engine reads it as the directory not a
 @pytest.mark.parametrize(
     ("operation", "code", "bind", "verdict"),
     [
-        pytest.param("service-account bind", 49, True, _REFUSED, id="bind-49"),
+        pytest.param("service-account bind", 49, True, _CONFIGURATION, id="bind-49"),
         pytest.param("service-account bind", 34, True, _CONFIGURATION, id="bind-34"),
         pytest.param("service-account bind", 8, True, _NO_ANSWER, id="bind-8-judged-nothing"),
         pytest.param("service-account bind", 52, True, _NO_ANSWER, id="bind-52-outage"),

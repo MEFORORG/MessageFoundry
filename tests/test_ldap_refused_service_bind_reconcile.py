@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""A service-account bind the directory refuses with invalidCredentials (49) is a configuration
+refusal to the session reconciler, not an outage (BACKLOG #3010, #3017 L3).
+
+The refusal's own text tells the operator to fix ``[auth].ad_bind_dn`` and its password. Read as an
+outage, the reconciler would page only once the run of outage passes reached
+``[auth].ad_reconcile_outage_passes``, although a wrong, locked or expired service password recurs on
+every pass until someone changes it. It now reads as ``MISCONFIGURED``, which alerts on every pass,
+like a bind refused with a code that names its DN. Neither reading strikes or revokes.
+
+The controls: an outage code on the same bind, and 49 on an operation that is not a bind, still
+read as the directory not answering.
+
+Synthetic data only; nothing here touches PHI.
+"""
+
+from __future__ import annotations
+
+import copy
+import pickle
+from types import SimpleNamespace
+from typing import Any
+
+import ldap3
+import pytest
+from ldap3.core.results import (
+    RESULT_BUSY,
+    RESULT_INVALID_CREDENTIALS,
+    RESULT_INVALID_DN_SYNTAX,
+    RESULT_UNAVAILABLE,
+)
+
+from messagefoundry.auth import ldap as ldap_module
+from messagefoundry.auth.ldap import LdapUnansweredError
+from messagefoundry.auth.reconcile import MISCONFIGURED_ABORT, OUTAGE_ABORT, ProbeOutcome
+from tests.test_ad_user_account_control import (
+    _alive,
+    _audited,
+    _pass,
+    _settings,
+    _signed_in_estate,
+)
+from tests.test_approval_requester_recheck import _Sink
+
+#: The service account the estate's settings bind as.
+_SERVICE_DN = _settings().ad_bind_dn
+
+
+@pytest.fixture(autouse=True)
+def _fresh_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test sees its own once-per-process warnings."""
+    monkeypatch.setattr(ldap_module, "_object_guid_shapes_warned", set())
+
+
+@pytest.mark.parametrize(
+    ("operation", "code", "bind", "configuration"),
+    [
+        pytest.param("service-account bind", RESULT_INVALID_CREDENTIALS, True, True, id="bind-49"),
+        pytest.param("service-account bind", RESULT_INVALID_DN_SYNTAX, True, True, id="bind-34"),
+        # THE CONTROLS: a code that judged nothing, and 49 on an operation that is not a bind.
+        pytest.param("service-account bind", RESULT_UNAVAILABLE, True, False, id="bind-52"),
+        pytest.param("service-account bind", None, True, False, id="bind-no-code"),
+        pytest.param("user search", RESULT_INVALID_CREDENTIALS, False, False, id="search-49"),
+        pytest.param("user bind", RESULT_BUSY, False, False, id="user-bind-51"),
+    ],
+)
+def test_a_refused_bind_reads_as_a_configuration_refusal(
+    operation: str, code: int | None, bind: bool, configuration: bool
+) -> None:
+    """RED before the fix for ``bind-49``: the refusal read as the directory being unavailable."""
+    refusal = ldap_module._unanswered(operation, code, bind=bind)
+    assert refusal.configuration is configuration
+    reads_configuration = "the engine reads it as a fault in the configuration" in str(refusal)
+    assert reads_configuration is configuration, str(refusal)
+
+
+def test_the_configuration_reading_survives_a_copy_and_a_pickle() -> None:
+    """``BaseException`` rebuilds from its message, then restores the attributes from its
+    ``__dict__``, so the reading must live there."""
+    refusal = ldap_module._unanswered("service-account bind", RESULT_INVALID_CREDENTIALS, bind=True)
+    for clone in (copy.copy(refusal), pickle.loads(pickle.dumps(refusal))):
+        assert isinstance(clone, LdapUnansweredError)
+        assert clone.configuration is True
+        assert (str(clone), clone.code) == (str(refusal), RESULT_INVALID_CREDENTIALS)
+
+
+def _refuse_the_service_bind(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    """Over the estate's ldap3 double, end the service account's bind with ``code``, as ldap3
+    leaves a refused bind: ``bind()`` answers ``False`` and the result carries the code."""
+    base = ldap3.Connection
+
+    class Refusing(base):  # type: ignore[misc, valid-type]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            # A refused bind's socket is closed without an unbind; the estate's double has none.
+            self.strategy = SimpleNamespace(close=lambda: None)
+
+        def bind(self) -> bool:
+            if self._bind_dn == _SERVICE_DN:
+                self.result = {"result": code, "description": "x", "type": "bindResponse"}
+                return False
+            return bool(super().bind())
+
+    monkeypatch.setattr(ldap3, "Connection", Refusing)
+
+
+@pytest.mark.parametrize(
+    ("code", "misconfigured"),
+    [
+        pytest.param(RESULT_INVALID_CREDENTIALS, True, id="49-invalidCredentials"),
+        # THE CONTROL: an outage code on the same bind is still an outage.
+        pytest.param(RESULT_UNAVAILABLE, False, id="52-unavailable"),
+    ],
+)
+async def test_a_refused_service_bind_pages_on_every_pass_and_never_revokes(
+    monkeypatch: pytest.MonkeyPatch, code: int, misconfigured: bool
+) -> None:
+    """Through the real authenticator and the real reconciler. Three signed-in accounts, and a
+    service bind the directory refuses on every pass.
+
+    RED before the fix for 49: each pass was a plain outage, which paged only once the run reached
+    ``[auth].ad_reconcile_outage_passes``."""
+    names = ["user00", "user01", "user02"]
+    outage_passes = 2
+    passes = 4
+    async with _signed_in_estate(monkeypatch, names, ad_reconcile_outage_passes=outage_passes) as (
+        _directory,
+        service,
+        store,
+        tokens,
+    ):
+        _refuse_the_service_bind(monkeypatch, code)
+        user = await store.get_user_by_username(names[0])
+        assert user is not None
+        expected = ProbeOutcome.MISCONFIGURED if misconfigured else ProbeOutcome.UNAVAILABLE
+        assert (await service._probe_principal(user)).outcome is expected
+
+        sink = _Sink()
+        for n in range(1, passes + 1):
+            plan = await _pass(service, sink)
+            assert plan.revocations == ()
+            if misconfigured:
+                assert plan.aborted == MISCONFIGURED_ABORT
+                assert plan.outage_passes == 0
+            else:
+                assert plan.directory_outage
+                assert plan.outage_passes == n
+        assert await _alive(service, tokens) == set(names)
+        assert await _audited(store, "auth.ad_session_revoked") == []
+        refused = await _audited(store, "auth.ad_reconcile_misconfigured")
+        assert len(refused) == (passes if misconfigured else 0)
+        pages = [e[1] for e in sink.events if e[0] == "ad_reconcile_aborted"]
+        if misconfigured:
+            assert pages == ["directory-reconciler-misconfigured"] * passes
+            alert = service.directory_reconcile_misconfigured
+            assert alert is not None
+            # The setting a refused bind points at leads the message, inside the store's
+            # 200-character cut of an alert instance's reason.
+            assert "[auth].ad_bind_dn" in alert[:200] and "password" in alert[:200], alert
+            assert "never revoked while the refusal lasts" in alert[:200], alert
+        else:
+            outage = [e[2]["reason"] for e in sink.events if e[1] == "directory-reconciler-outage"]
+            assert pages == ["directory-reconciler-outage"] and outage == [OUTAGE_ABORT]
+            assert service.directory_reconcile_misconfigured is None

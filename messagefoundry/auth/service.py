@@ -10218,9 +10218,10 @@ class AuthService:
         except LdapError as exc:
             if isinstance(exc, LdapUnansweredError) and exc.configuration:
                 # BACKLOG #3010. A deleted or moved search base, or one the service account may not
-                # read, refuses every probe on every pass. Read as UNAVAILABLE it would stop
-                # revocation without a page; MISCONFIGURED alerts instead, and never strikes or
-                # revokes this account. DEBUG here, as for a referral: the reconciler logs one
+                # read, refuses every probe on every pass, and so does a service-account bind the
+                # directory refused, such as for a wrong service password. Read as UNAVAILABLE it
+                # would stop revocation without a page; MISCONFIGURED alerts instead, and never
+                # strikes or revokes this account. DEBUG here, as for a referral: the reconciler logs one
                 # ERROR per pass carrying the first refusal's text. That text is the engine's own,
                 # naming the operation and the code, never the directory's diagnostic message.
                 _log.debug("directory probe of %s was refused: %s", user.username, exc)
@@ -12221,6 +12222,9 @@ class AuthService:
         BACKLOG #3010. A search that ends with noSuchObject, invalidDNSyntax or
         insufficientAccessRights says the configured base, or the service account's right to read
         it, is wrong, not that the account is gone (:attr:`~reconcile.ProbeOutcome.MISCONFIGURED`).
+        So does a service-account bind the directory refused, such as with invalidCredentials for a
+        wrong, locked or expired service password, which is why the message names
+        ``[auth].ad_bind_dn`` and its password first.
         It leaves that account unjudged: no strike and no revocation. A deleted or moved search base
         refuses every account on every pass, so while it lasts nothing is revoked and the sessions
         run to the absolute cap. Before #3010 such a search read as "not found", which tripped the
@@ -12251,9 +12255,9 @@ class AuthService:
         # The settings to change come first: the store keeps only the first 200 characters of an
         # alert instance's reason, as `_record_reconcile_referral` says.
         self._reconcile_misconfigured_alert = (
-            "LDAP configuration refused: check [auth].ad_user_search_base, "
-            "[auth].ad_group_search_base and the read rights of [auth].ad_bind_dn. A refused "
-            "account is never revoked while the refusal lasts. "
+            "LDAP configuration refused: check [auth].ad_bind_dn, its password and rights, "
+            "[auth].ad_user_search_base and [auth].ad_group_search_base. A refused account is "
+            "never revoked while the refusal lasts. "
             f"{len(plan.misconfigured)} of {plan.asked} signed-in directory account(s) asked were "
             f"refused for the configuration and left unjudged. {others} So a refused account's "
             "sessions run to [auth].session_absolute_hours. The ERROR log line for each such pass "
