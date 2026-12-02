@@ -1143,13 +1143,15 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   refusals write no row of their own: a second refusal on the same request inside the interval,
   by any operator; one whose attempt fell in an interval a failed or untried write already spent,
   though the append may work again by then; one whose slot the gate's own read-back after a failed
-  write spent, which tries the row though no caller was refused; and every one where Vault gave no
-  reply. Under `vault_transit` the audit append's MAC goes through Transit too, under the store's
-  writer lock, so where the Outage's error chains an `OSError` (a connection error or a timeout,
-  `TransitSealUnavailableError.unreachable`) the row is not tried, so the refusal holds no store
-  lock and no Transit thread; it is logged at ERROR and paged as lost. Where Vault replied with a
-  failure the row is tried, through the gate's shielded write, so a cancelled caller does not
-  drop it; it may still fail, and a Vault that stops replying between the check and the append
+  write spent, which tries the row though no caller was refused; and every one whose check met a
+  connection error, a timeout, or a gateway or server timeout reply (HTTP 408 or 504). Under
+  `vault_transit` the audit append's MAC goes through Transit too, under the store's writer lock,
+  so where the Outage's error is a connection error, a timeout, or a gateway or server timeout
+  reply (HTTP 408 or 504) (`TransitSealUnavailableError.unreachable`) the row is not tried, so the
+  refusal does not hold the store's writer lock for an audit MAC; it is logged at ERROR and paged
+  as lost. Where Vault replied with any other failure the row is tried, as a task the gate tracks
+  and its shutdown drain waits for, which the 503 does not wait on, so no caller drops it; it may
+  still fail, and a Vault that stops replying between the check and the append
   can still hold the lock until Transit's timeout. A failed or untried write is logged and paged
   as the gate's other soft rows are, under the key `approval:<id>:seal-check`. Its page,
   WARNING and 503 text no longer say the request was refused, that nothing was done, or that Vault

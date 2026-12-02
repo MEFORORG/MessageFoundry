@@ -51,7 +51,6 @@ module owns only the generic hold/approve/reject mechanics over the ``pending_ap
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import math
@@ -258,8 +257,9 @@ REJOIN_SCAN_LIMIT = 1000
 
 #: The audit action of the best-effort, throttled row, under the actor ``system``, that the gate
 #: writes when a Vault transit Outage leaves a request's seal unchecked (ADR 0217, the Outage row).
-#: It names the request, not who was refused; it is not tried when Vault gave no reply, and may
-#: fail to write when it is tried. Not ``integrity.*``: an Outage records no seal failure.
+#: It names the request, not who was refused; it is not tried after a connection error, a timeout,
+#: or a gateway or server timeout reply (HTTP 408 or 504), and may fail to write when it is tried.
+#: Not ``integrity.*``: an Outage records no seal failure.
 APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION = "approval.seal_check_unavailable"
 
 #: Faults :meth:`ApprovalGate._read` raises as they are, because they name a defect in the read
@@ -3268,11 +3268,12 @@ class ApprovalGate:
                 await self._approval_seal_unverifiable(row.id, exc)
             return None
         except TransitSealUnavailableError as exc:
-            # ADR 0217, the Outage row: record no seal failure, page, write a best-effort,
-            # throttled system row where Vault replied, and answer 503. A read-back after a write
+            # ADR 0217, the Outage row: record no seal failure, page, start a best-effort,
+            # throttled system row unless the check was unreachable, and answer 503 without
+            # waiting on that row. A read-back after a write
             # or a release meets this too, so the text says only what was not checked, never what
             # was not done.
-            await self._approval_seal_outage(row.id, unreachable=exc.unreachable)
+            self._approval_seal_outage(row.id, unreachable=exc.unreachable)
             raise ApprovalError(
                 503,
                 "an approval request's integrity seal could not be checked through Vault "
@@ -3323,7 +3324,7 @@ class ApprovalGate:
             context="a request's integrity seal could not be verified",
         )
 
-    async def _approval_seal_outage(self, approval_id: str, *, unreachable: bool) -> None:
+    def _approval_seal_outage(self, approval_id: str, *, unreachable: bool) -> None:
         """Report a Vault transit Outage met checking request ``approval_id``'s seal (ADR 0217,
         *The four answers*): a page under the shared ``authority-seal-transit`` subject, every
         time; a WARNING, throttled as :meth:`_read` throttles a store fault's, since the queue reads
@@ -3335,10 +3336,13 @@ class ApprovalGate:
         failed audit write is logged and paged under its own key, not raised: during an Outage the
         append may fail too, and the 503 still stands.
 
-        When ``unreachable`` (Vault gave no reply, :attr:`TransitSealUnavailableError.unreachable`)
-        the row is not tried, and is logged and paged as lost, so this refusal holds no store lock
-        and no Transit thread. Otherwise the write runs through :meth:`_shielded`, so a cancelled
-        caller cannot drop it with no record.
+        When ``unreachable`` (a connection error, a timeout, or a gateway or server timeout reply
+        (HTTP 408 or 504), :attr:`TransitSealUnavailableError.unreachable`) the row is not tried,
+        and is logged and paged as lost, so this refusal does not wait on an audit append or hold
+        the store's writer lock for its MAC; its pages may still make Transit calls of their own
+        (see :meth:`_alert_lost_audit`). Otherwise the write is started as a task the gate tracks
+        in ``_inflight``, which :meth:`drain` waits for, and is not awaited: the 503 does not wait
+        on it, and no caller, cancelled or not, can drop it with no record.
 
         The text names what was not checked and no outcome, and never says Vault did not answer:
         this check also runs on the gate's read-back after a write or a release
@@ -3364,12 +3368,13 @@ class ApprovalGate:
         alert_key = f"approval:{ref}:seal-check"
         if unreachable:
             # Under vault_transit the append's audit MAC is a Transit call made under the store's
-            # writer lock, so against a Vault that gave no reply it would hold that lock and a
-            # Transit thread until the same timeout again. The row is not tried: it is lost, and
-            # reported as the gate reports any lost row.
+            # writer lock, so against a Vault that the check could not reach it would hold that
+            # lock until the same timeout again. The row is not tried: it is lost, and reported as
+            # the gate reports any lost row.
             log.error(
-                "approval %s: %s, but its %s audit row was not tried, since Vault transit gave no "
-                "reply and the audit append's MAC goes through it. Lost detail: %s",
+                "approval %s: %s, but its %s audit row was not tried, since the Transit call "
+                "failed at the connection level or timed out and the audit append's MAC goes "
+                "through Transit. Lost detail: %s",
                 ref,
                 context,
                 APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION,
@@ -3377,23 +3382,25 @@ class ApprovalGate:
             )
             self._alert_lost_audit(ref, APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION, key=alert_key)
             return
-        # Shielded, so a cancelled caller does not cancel the write with it: the write lands, or its
-        # failure is logged and paged by _record_audit_soft, or its own cancel is logged by the
-        # shield's orphan log. OperationInterrupted means the write itself was cancelled under a
-        # caller that was not, which the shield has logged; the caller's 503 still stands.
-        with contextlib.suppress(OperationInterrupted):
-            await self._shielded(
-                self._record_audit_soft(
-                    ref,
-                    APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION,
-                    actor="system",
-                    detail=detail,
-                    client=None,
-                    context=context,
-                    alert_key=alert_key,
-                ),
-                approval_id,
+        # Started, not awaited, so the 503 does not wait on the append (on the restart reconcile's
+        # path that wait would sit under _owner_lock). Tracked in _inflight, as _shielded tracks
+        # its writes, so drain() waits for it and the loop's weak reference cannot drop it: the
+        # write lands, or its failure is logged and paged by _record_audit_soft, or a cancel or
+        # an escaped error is logged by _log_orphaned_write.
+        task = asyncio.ensure_future(
+            self._record_audit_soft(
+                ref,
+                APPROVAL_SEAL_CHECK_UNAVAILABLE_ACTION,
+                actor="system",
+                detail=detail,
+                client=None,
+                context=context,
+                alert_key=alert_key,
             )
+        )
+        self._inflight[task] = approval_id
+        task.add_done_callback(self._forget)
+        task.add_done_callback(lambda t: _log_orphaned_write(t, approval_id))
 
     async def _approval_seal_failed(self, approval_id: str) -> None:
         """Report a request whose row failed its integrity seal (BACKLOG #2592): a WARNING, an

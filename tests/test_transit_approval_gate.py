@@ -203,6 +203,8 @@ async def test_an_outage_writes_one_best_effort_row_per_request_and_pages_each_t
             }
     finally:
         backend.down = False
+    # The 503 does not wait on the row; the gate's drain does.
+    assert await gate.drain(_BOUND_SECONDS) == []
     audited = await _rows(store, _OUTAGE_ACTION, "a-1")
     assert len(audited) == 1
     assert audited[0]["actor"] == "system"
@@ -231,6 +233,7 @@ async def test_an_outage_row_is_throttled_per_request_not_once_for_all(
                 await gate.interrupt_stranded(approval_id, actor="op", actor_user_id="op-id")
     finally:
         backend.down = False
+    assert await gate.drain(_BOUND_SECONDS) == []
     assert len(await _rows(store, _OUTAGE_ACTION, "a-1")) == 1
     assert len(await _rows(store, _OUTAGE_ACTION, "a-2")) == 1
 
@@ -313,43 +316,57 @@ async def test_an_outage_row_that_cannot_be_written_is_paged_under_its_own_key(
             assert refused.value.status == 503
     finally:
         backend.down = False
+    assert await gate.drain(_BOUND_SECONDS) == []
     assert sink.lost == [("approval:a-1:seal-check", _OUTAGE_ACTION)]
 
 
 class _HungBackend(FakeBackend):
-    """A Vault that accepts the call and never replies: the backend's verify ends only at its own
-    read timeout, as a ``CipherError`` chained from an ``OSError``, the form the Transit client
-    gives an unreachable Vault (``requests``' timeouts and connection errors are ``OSError``)."""
+    """A Vault whose verify ends with no reply that settles it: at the backend's own read timeout,
+    or with a gateway or load balancer in front answering 504 or 408 for it. The backend wraps
+    the Transit client's error in a ``CipherError``, as the real one does."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.hung = False
+        self.cause: BaseException | None = None
 
     def verify_seal_hmac(self, key_name: str, digest: bytes, mac: str) -> bool:
-        if self.hung:
-            try:
-                raise TimeoutError("synthetic: Vault did not reply before the read timeout")
-            except TimeoutError as exc:
-                raise CipherError("synthetic: Transit row seal verify failed") from exc
+        if self.cause is not None:
+            raise CipherError("synthetic: Transit row seal verify failed") from self.cause
         return super().verify_seal_hmac(key_name, digest, mac)
+
+
+def _hung_cause(kind: str) -> BaseException:
+    """The Transit client's error for ``kind``. ``requests``' timeouts and connection errors are
+    ``OSError``; hvac raises a 504 or 408 reply as ``UnexpectedError``, carrying the status the
+    store's client records on it (``keyprovider_vault.is_vault_timeout_reply``)."""
+    if kind == "timeout":
+        return TimeoutError("synthetic: Vault did not reply before the read timeout")
+    exceptions = pytest.importorskip("hvac.exceptions", reason="needs the [vault] extra")
+    error: BaseException = exceptions.UnexpectedError("synthetic: the gateway timed out on Vault")
+    error.mefor_reply_status = int(kind.removeprefix("gateway-"))  # type: ignore[attr-defined]
+    return error
 
 
 #: The proof bound: the 503 and a concurrent store write each finish well inside it.
 _BOUND_SECONDS = 2.0
 
 
+@pytest.mark.parametrize("kind", ["timeout", "gateway-504", "gateway-408"])
 async def test_a_hung_vault_never_starts_the_append_and_pages_the_row_as_lost(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
 ) -> None:
-    """The Lander's hold on vault BACKLOG #8202's rebuild, fix (1): under ``vault_transit`` the
-    audit append's MAC is itself a Transit call made under the store's writer lock, so an append
-    attempted while Vault does not reply would hold that lock and a Transit thread until Transit's
-    own timeout. Here the append stands in as a call that never returns, as it would against a
-    hung Vault. The gate must not start it: the 503 comes back inside the bound, a concurrent store
-    write completes inside it, and the row is reported lost through the existing ERROR and page."""
+    """The Lander's holds on vault BACKLOG #8202's rebuild: under ``vault_transit`` the audit
+    append's MAC is itself a Transit call made under the store's writer lock, so an append attempted
+    while Vault does not reply would hold that lock until Transit's own timeout. A gateway in front
+    of a hung Vault answers 504 or 408, which is no settling reply either. Here the append, inside
+    the store's real writer lock, stands in as a MAC that does not return. The gate must not start
+    it: the 503 comes back inside the bound, a concurrent store write that needs the writer lock
+    completes inside it, and the row is reported lost through the existing ERROR and page."""
+    cause = _hung_cause(kind)
     store = await MessageStore.open(
         tmp_path / "hung.db", cipher=make_cipher(generate_key(), write_v2=True)
     )
+    release = asyncio.Event()
     try:
         backend = _HungBackend()
         store._row_sealer = TransitRowSealer(backend)
@@ -365,22 +382,24 @@ async def test_a_hung_vault_never_starts_the_append_and_pages_the_row_as_lost(
             alert_sink=sink,
         )
         started = asyncio.Event()
+        real_append = store._append_audit_row
 
-        async def hung_append(_action: str, **_kw: Any) -> None:
+        async def hung_append(action: str, **kw: Any) -> Any:
+            # Called by the real record_audit under the store's writer lock.
             started.set()
-            await asyncio.Event().wait()  # never set: the append a hung Vault would never finish
+            await release.wait()
+            return await real_append(action, **kw)
 
-        monkeypatch.setattr(gate._store, "record_audit", hung_append)
-        backend.hung = True
+        monkeypatch.setattr(store, "_append_audit_row", hung_append)
+        backend.cause = cause
         with caplog.at_level(logging.ERROR, logger="messagefoundry.api.approvals"):
             try:
                 with pytest.raises(ApprovalError) as refused:
                     await asyncio.wait_for(gate.list_executing(), _BOUND_SECONDS)
             finally:
-                backend.hung = False
+                backend.cause = None
         assert refused.value.status == 503
-        assert not started.is_set()
-        # A store write the hung append would have queued behind completes inside the bound.
+        # A store write that needs the writer lock the append would hold completes inside the bound.
         await asyncio.wait_for(
             store.create_pending_approval(
                 approval_id="a-2",
@@ -393,23 +412,30 @@ async def test_a_hung_vault_never_starts_the_append_and_pages_the_row_as_lost(
             ),
             _BOUND_SECONDS,
         )
+        assert not started.is_set()
         assert sink.lost == [("approval:a-1:seal-check", _OUTAGE_ACTION)]
-        assert any(
-            r.levelno == logging.ERROR and _OUTAGE_ACTION in r.getMessage()
+        errors = [
+            r.getMessage()
             for r in caplog.records
             if r.name == "messagefoundry.api.approvals"
-        )
+            and r.levelno == logging.ERROR
+            and _OUTAGE_ACTION in r.getMessage()
+        ]
+        assert len(errors) == 1
+        assert "failed at the connection level or timed out" in errors[0]
+        assert "gave no reply" not in errors[0]
     finally:
+        release.set()
         await store.close()
 
 
-async def test_a_cancel_during_the_outage_row_write_does_not_lose_it_silently(
+async def test_the_503_does_not_wait_on_the_outage_row_and_drain_lands_it(
     transit: tuple[MessageStore, FakeBackend, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The Lander's hold, fix (2): the caller of a refused request can be cancelled, by a request
-    timeout or a client that goes away, while the gate waits on the best-effort row. The write
-    must then finish on its own, as the gate's other shielded writes do, or be logged and paged;
-    it must not vanish with no record."""
+    """The Lander's holds on vault BACKLOG #8202's rebuild: where Vault replied with a failure the
+    row is tried, but the 503 does not wait on it, since on the restart reconcile's path that wait
+    would sit under the gate's owner lock. The write runs as a task the gate tracks, so no caller,
+    cancelled or not, can drop it with no record, and :meth:`ApprovalGate.drain` waits for it."""
     store, backend, path = transit
     await _executing(store, path, "a-1")
     store._row_sealer = TransitRowSealer(backend)  # nothing cached
@@ -426,13 +452,13 @@ async def test_a_cancel_during_the_outage_row_write_does_not_lose_it_silently(
     monkeypatch.setattr(gate._store, "record_audit", slow_append)
     backend.down = True
     try:
-        caller = asyncio.create_task(gate.list_executing())
+        with pytest.raises(ApprovalError) as refused:
+            await asyncio.wait_for(gate.list_executing(), _BOUND_SECONDS)
+        assert refused.value.status == 503
         await asyncio.wait_for(entered.wait(), _BOUND_SECONDS)
-        caller.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await caller
+        assert list(gate._inflight.values()) == ["a-1"]
     finally:
         backend.down = False
-    release.set()
+        release.set()
     assert await gate.drain(_BOUND_SECONDS) == []
     assert len(await _rows(store, _OUTAGE_ACTION, "a-1")) == 1
