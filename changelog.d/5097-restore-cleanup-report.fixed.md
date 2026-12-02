@@ -1,10 +1,10 @@
 - **`restore` no longer reports a completed restore as failed when only its staging cleanup
-  failed.** Where the restore placed the store and bundle and then could not remove its staging
+  failed.** Where the restore placed the store or bundle and then could not remove its staging
   directory, it printed `restore failed (cleanup)` and none of a whole restore's summary. It now
-  prints that summary, with the newest audit time, the session count and the list of changes to
-  re-apply by hand, then reports the leftover on stderr under `restore completed, cleanup failed
-  (cleanup)`, naming what is left where. It still exits 1, because the leftover needs the
+  prints that summary, with the changes to re-apply by hand and, on the store route, the newest
+  audit time and the session count, then reports the leftover on stderr under `restore cleanup
+  failed (cleanup)`, naming what is left where. It still exits 1, because the leftover needs the
   operator. Under `--json` the error object carries `"code": "cleanup"` and the summary under
-  `"restored"`. An `OSError` the restore does not translate, such as an unreadable destination met
-  before staging starts, now ends as one `restore failed (os)` line and exit 1 rather than a
-  traceback. (`BACKLOG #5097`)
+  `"restored"`. An `OSError` the restore does not translate, such as a `--config-to` directory it
+  may not list, now ends as one `restore failed (os)` line and exit 1, rather than the generic
+  uncaught-exception line. (`BACKLOG #5097`)

@@ -6235,8 +6235,6 @@ def _restore_blocking(
                 config_files = _restore_config_members(
                     tar_path, config_dest, written=config_written
                 )
-            # The restore is whole from here. Nothing after this line may roll it back.
-            completed = True
             result = RestoreResult(
                 archive_path=archive_path,
                 store_path=str(dest_store_path) if dest_store_path is not None else None,
@@ -6251,6 +6249,8 @@ def _restore_blocking(
                 last_audit_at=last_audit_at,
                 sessions_revoked=sessions_revoked,
             )
+            # The restore is whole from here. Nothing after this line may roll it back.
+            completed = True
         except BaseException as exc:
             if published and dest_store_path is not None:
                 # The placed store goes before the teardown, not with the rest of the rollback
@@ -6339,11 +6339,13 @@ def _restore_blocking(
         finally:
             # A `finally` rather than an `else`, because the config-only route returns from inside
             # the `try`. On the exception path `release` already ran above and this returns None,
-            # so only a restore that completed reaches the refusal below. The store and bundle are
-            # intact; what is left is the staging directory, which its own remover could not
-            # delete. A BackupError, so the CLI prints a refusal line rather than a traceback, and a
-            # kind of its own, so the line does not read as the restore having failed. The outer
-            # `finally` sees `completed` and leaves the restore alone.
+            # so a restore that completed is what normally reaches the report below. The store and
+            # bundle are intact; what is left is the staging directory, which its own remover
+            # could not delete. A BackupError of a kind of its own, carrying the result, so the
+            # CLI reports what was restored and then the leftover, never a failed restore
+            # (BACKLOG #5097). The outer `finally` sees `completed` and leaves the restore alone.
+            # Where the handler above raised before its own release, this release is the first,
+            # and the restore did not complete: its leftover is noted on that failure instead.
             # The release runs in a `finally` of its own: an interrupt during the retry's sleeps
             # must not skip it, and an unfinished retry leaves the name spared.
             try:
@@ -6351,7 +6353,11 @@ def _restore_blocking(
                     spared_item = None
             finally:
                 leftover = work.release(spared=_spare_of(spared_item, spared_reason))
-            if leftover is not None:
+            if leftover is not None and not completed:
+                in_flight = sys.exception()
+                if in_flight is not None:
+                    _note_leftover(in_flight, leftover)
+            elif leftover is not None:
                 intact: list[str] = []
                 if dest_store_path is not None:
                     intact.append(f"the restored store at {dest_store_path}")
@@ -6377,9 +6383,7 @@ def _restore_blocking(
             # After the staging directory's own teardown and the rollback, so each is empty again.
             _remove_made_dirs(made_dirs)
 
-    if result is None:
-        # Unreachable: only the completed store route gets here, and it set the result.
-        raise BackupError("restore", "the restore ended without a result")
+    # Only a completed restore gets here, and the completion set the result.
     return result
 
 

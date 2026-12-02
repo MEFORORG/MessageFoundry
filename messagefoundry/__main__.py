@@ -14937,15 +14937,16 @@ def _restore(args: argparse.Namespace) -> int:
     except _key_unresolved() as exc:  # BACKLOG #3471: it reached the dispatch floor
         return _emit_key_unresolved(exc, as_json=args.json)
     except OSError as exc:
-        # BACKLOG #5097: one the primitive does not translate, such as an unreadable archive or
-        # destination before the staging starts. A refusal line, not the dispatch floor's traceback.
+        # BACKLOG #5097: one the primitive does not translate, such as a --config-to directory
+        # it may not list, met before the staging starts. A refusal line naming the restore,
+        # rather than the dispatch floor's uncaught-exception line.
         return _emit_error(f"restore failed (os): {safe_exc(exc)}", as_json=args.json)
 
     payload = _restore_payload(result)
     if args.json:
         _print_json(payload, compact=True)
     else:
-        _print_restore_summary(result, payload, archive=args.archive)
+        _print_restore_summary(result, archive=args.archive)
     return 0
 
 
@@ -14955,13 +14956,16 @@ def _report_restore_cleanup_failure(
     """Report a restore that completed but whose staging teardown failed (BACKLOG #5097): what was
     restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
     the leftover needs the operator, and never as "restore failed", because the restore did not."""
-    message = f"restore completed, cleanup failed (cleanup): {exc}"
+    message = f"restore cleanup failed (cleanup): {exc}"
     if exc.result is None:
         return _emit_error(message, as_json=as_json, code="cleanup")
-    payload = _restore_payload(exc.result)
     if as_json:
-        return _emit_error(message, as_json=True, code="cleanup", extra={"restored": payload})
-    _print_restore_summary(exc.result, payload, archive=archive)
+        return _emit_error(
+            message, as_json=True, code="cleanup", extra={"restored": _restore_payload(exc.result)}
+        )
+    _print_restore_summary(exc.result, archive=archive)
+    # Flushed first, so a redirect of both streams to one file reads summary, then leftover.
+    sys.stdout.flush()
     return _emit_error(message, as_json=False)
 
 
@@ -14991,13 +14995,14 @@ def _restore_payload(result: RestoreResult) -> dict[str, object]:
     }
 
 
-def _print_restore_summary(
-    result: RestoreResult, payload: dict[str, object], *, archive: str
-) -> None:
-    """Print the ``restore`` command's text summary: what was restored, the archive's age and
-    newest audit time, and what to re-apply by hand."""
+def _print_restore_summary(result: RestoreResult, *, archive: str) -> None:
+    """Print the ``restore`` command's text summary: what was restored, the archive's age and,
+    on the store route, its newest audit time, and what to re-apply by hand."""
+    from messagefoundry.pipeline.alerts import utc_or_unknown
     from messagefoundry.pipeline.dr_backup import restored_accounts_notice
     from messagefoundry.restore_notice import RESTORE_ROLLBACK_NOTICE
+
+    taken = utc_or_unknown(result.archive_created_at)
 
     if result.store_path is None:
         print(
@@ -15005,7 +15010,7 @@ def _print_restore_summary(
             f"{result.config_files} file(s) into {result.config_dir}"
         )
         print(f"  encrypted={result.encrypted} key_id={result.key_id}")
-        print(f"  archive taken {payload['archive_created_at']}")
+        print(f"  archive taken {taken}")
         print(
             "  It carries no store. Restore the store by other means: a whole-store archive with "
             "--to, or on a server-DB store the DBA's own backup. That restore rolls back the store: "
@@ -15019,8 +15024,8 @@ def _print_restore_summary(
         if result.config_dir is not None:
             print(f"  config: {result.config_files} file(s) into {result.config_dir}")
         print(
-            f"  archive taken {payload['archive_created_at']}; newest audit row in it "
-            f"{payload['last_audit_at']}"
+            f"  archive taken {taken}; newest audit row in it "
+            f"{utc_or_unknown(result.last_audit_at)}"
         )
         print(f"  {restored_accounts_notice(result.sessions_revoked)}")
 
