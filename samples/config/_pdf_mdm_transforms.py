@@ -26,15 +26,21 @@ _MDM_TEMPLATE = (
 )
 
 
-def build_mdm_from_pdf(pdf: bytes, *, ingest_time: float | None = None) -> Message:
+def build_mdm_from_pdf(pdf: bytes, *, ingest_time: float | None) -> Message:
     """Base64-encode ``pdf`` and insert it into an ``MDM^T02`` as an ``OBX-5`` ED document (owner's
     words: "pick up a PDF … base64 encode it, then insert it into an MDM"). The control id (MSH-10) is
     the PDF's SHA-256 (content-addressed → stable + dedup-friendly); the timestamp is the engine ingest
-    time when provided (re-run-stable, ADR 0009) else the wall clock. Pure and deterministic in its
-    inputs. Recover the exact PDF bytes with ``extract_obx_document`` — the base64 round-trips verbatim."""
-    ts = time.strftime(
-        "%Y%m%d%H%M%S", time.gmtime(ingest_time if ingest_time is not None else time.time())
-    )
+    time (re-run-stable, ADR 0009), so pass ``current_ingest_time()``. Pure and deterministic in its
+    inputs. Recover the exact PDF bytes with ``extract_obx_document`` — the base64 round-trips verbatim.
+    ``None`` raises ``ValueError`` rather than reading the wall clock, which would stamp each re-run
+    differently (vault BACKLOG #7167); when ``current_ingest_time()`` returns ``None`` is stated in
+    ``messagefoundry.config.ingest_time``."""
+    if ingest_time is None:
+        raise ValueError(
+            "no ingest time for this run (current_ingest_time() returned None); refusing to read the"
+            " wall clock, which would make the MDM differ on a re-run"
+        )
+    ts = time.strftime("%Y%m%d%H%M%S", time.gmtime(ingest_time))
     control_id = hashlib.sha256(pdf).hexdigest()[:16].upper()
     mdm = Message.parse(_MDM_TEMPLATE.format(ts=ts, cid=control_id))
     embed_obx_document(mdm, pdf, data_subtype="PDF")

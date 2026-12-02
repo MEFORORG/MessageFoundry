@@ -13,8 +13,11 @@ provider, unlike the live :func:`~messagefoundry.config.db_lookup.db_lookup` exc
 **Value + caveats.** Epoch seconds. In a **Router** it is the message's ingress receipt time; in a
 **Handler** it is when the message was handed to the transform stage (within the router's processing time
 of receipt — sub-second on a healthy pipeline). It is ``None`` where unavailable: **outside a run** (no
-active value), or on a backend that doesn't surface the row timestamp (the **SQL Server** backend, which
-is outbound-only and runs no transforms). A Handler that uses it **must tolerate ``None``** (fall back).
+active value), or where the store's claim does not carry the row timestamp (at least the SQL Server
+per-lane batch claim, ``claim_next_fifo_batch``, used under ``claim_mode = "per_lane"`` with
+``fifo_claim_batch`` above 1). A Handler that uses it **must tolerate ``None``**: skip the field or
+raise, so the message takes the transform-failure path its ``internal_error`` policy sets, but never
+substitute the wall clock, which would make the transform impure.
 
 **Layering (CLAUDE.md §4).** This config-layer module owns only the active-value holder + the accessor +
 the provider registration; the engine supplies the value per run via ``RunContext.ingest_time`` (the
@@ -36,7 +39,7 @@ __all__ = ["current_ingest_time", "set_active", "reset", "activated"]
 # Active value as a ContextVar (mirrors active_environment._active): the runner publishes the message's
 # enqueue time around each router/transform run (via the run_context provider below), so a call-time
 # current_ingest_time() inside a Handler resolves, and a clean reset restores the prior value. Default
-# None = "no active value" (outside a run, or a backend that doesn't surface it).
+# None = "no active value" (outside a run, or a claim that doesn't carry it; see the module docstring).
 _active: ContextVar[float | None] = ContextVar("mefor_active_ingest_time", default=None)
 
 
@@ -70,11 +73,11 @@ def current_ingest_time() -> float | None:
 
         ts = current_ingest_time()
         if ts is not None and not msg["OBR-7"]:
-            msg["OBR-7"] = format_hl7_timestamp(ts)
+            msg["OBR-7"] = time.strftime("%Y%m%d%H%M%S", time.gmtime(ts))
 
-    ``None`` outside a run, or on the SQL Server backend (it runs no transforms). Re-run-stable — the
-    same message re-derives the same value (it's the persisted enqueue time, not a live clock read), so
-    using it keeps a transform pure for at-least-once (unlike :func:`db_lookup`).
+    ``None`` outside a run, or where the claim carries no row timestamp (see the module docstring).
+    Re-run-stable — the same message re-derives the same value (it's the persisted enqueue time, not a
+    live clock read), so using it keeps a transform pure for at-least-once (unlike :func:`db_lookup`).
 
     It is **persisted-once and immutable per message** (re-run-stable), but as of ADR 0059 it is **NOT
     guaranteed non-decreasing across messages in a lane**: per-lane FIFO now orders by ``seq`` (the row's
