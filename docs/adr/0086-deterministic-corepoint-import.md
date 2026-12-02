@@ -192,9 +192,13 @@ The importer rendered that send as `Send(dest, msg)`, which delivers the unmodif
 the message Corepoint built.
 
 A role-parsed `MsgSend` now sends only when its handle is the list's single input handle, or a
-whole-tree clone of it that nothing else overwrites. Anything else renders as a TODO marker and
-`raise NotImplementedError(...)` at the send site: another handle, a `$variable`, a partial path, or
-no handle. A `Try` whose body holds such a raise gains an `except NotImplementedError: raise` arm
+whole-tree clone of it, that the handle scan holds (`_message_handles` in `corepoint_import.py`).
+The scan counts only two verbs as overwriting a tree, `MsgTreeCopy` and `MsgCreate`
+(`_REPLACING_VERBS`), and a `MsgTreeCopy` only when its destination is a whole handle or that
+handle's bare root path. A handle overwritten that way from outside the clone set is not held.
+Every other overwrite goes uncounted, and the gaps below list the known ones. A role-parsed send of
+anything else renders as a TODO marker and `raise NotImplementedError(...)` at the send site:
+another handle, a `$variable`, a partial path, or no handle. A `Try` whose body holds such a raise gains an `except NotImplementedError: raise` arm
 ahead of its `Catch` arms, so a `Catch` cannot swallow it. The destination stays declared and the
 handler keeps its `sends` list, so the handler neither filters silently nor gains a trailing `Send`.
 `messagefoundry check` reports that outbound as unreferenced until someone finishes the send, which
@@ -218,8 +222,16 @@ At least these gaps remain:
 - A field write that takes the flat reading checks no handle: the flat reading keeps only a path's
   leaf, so `ItemClear %OUT/PID-19`, read flat, writes `msg`, even in a list that delivers two
   handles. `ItemClear %OUT/MSH-2` and `ItemClear %OUT/OBX-5`, read flat, also map onto `msg`.
+- The handle scan counts no overwrite but a `MsgTreeCopy` or a `MsgCreate`, so a handle replaced
+  any other way stays held and its role-parsed send stays live. Known misses include at least a
+  partial copy into the handle, `MsgParse`, `MsgLoad`, an `ItemCopy` of a root, `MsgTreeMerge`, and
+  a `MsgTreeCopy` whose destination is a root path with a suffix, such as `%ADT/ [replace]` or
+  `%ADT/*`, which the scan reads as a partial path. A markup-free send is not gated by the scan's
+  held handles at all (the first gap above).
 - The handle scan does not see statement order or branches. A send that runs before its clone is
-  made, or a clone made on one branch only, still counts as `msg`.
+  made, or a clone made on one branch only, still counts as `msg`. The same blindness over-refuses:
+  `MsgCreate %OUT` followed by a clone of the input into `%OUT` leaves `%OUT` unheld, so its send
+  raises instead of sending.
 
 Building the other tree, and the flow the scan cannot see, is step 2 of #313.
 
