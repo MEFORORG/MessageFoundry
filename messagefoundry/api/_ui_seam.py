@@ -1030,17 +1030,18 @@ from typing import Any
 #: through the new ``request_header_line``, which ``_sec_fetch_site`` now calls, by
 #: ``assert_same_origin``'s ``Origin`` read, and through ``sign_in_fetch_mode``, which the
 #: sign-in routes' fetch-metadata reads call; the fetch-metadata middleware refuses disagreeing lines of all
-#: four ``Sec-Fetch-*`` headers, except those it passes to a sign-in leg; ``assert_same_origin``
-#: can defer its disagreeing-``Origin`` refusal to after a leg's audit row. The snapshot hashes
-#: the helpers a gate calls, so the digest moved. No engine surface changed. Re-derived with
-#: ``--write`` over main after engine PR 3568, from ``955191cd49e25c20`` to ``4123df668dd17f7c``.
+#: four ``Sec-Fetch-*`` headers, except those it passed before #3782, which it passes to a sign-in
+#: leg or flags for the route to refuse after its audit row; ``assert_same_origin`` can defer its
+#: disagreeing-lines refusal to after a leg's audit row. The snapshot hashes the helpers a gate
+#: calls, so the digest moved. No engine surface changed. Re-derived with ``--write`` over main
+#: after engine PR 3568, from ``955191cd49e25c20`` to ``652359b39ba70b42``.
 #:
 #: The digest below covers the surface DISCOVERED from the console's own imports and uses, which is
 #: strictly larger than the five hand-maintained tuples it replaced -- those had drifted, and the
 #: proof is that commit 40a4d5d9 added a REQUIRED ``UploadedFileList.scope`` field the console renders
 #: unconditionally while touching no seam file at all. Regenerate with
 #: ``python scripts/webconsole_seam_snapshot.py --write``; never hand-edit it to silence a gate.
-ENGINE_UI_SEAM: str = "4123df668dd17f7c"
+ENGINE_UI_SEAM: str = "652359b39ba70b42"
 
 
 @dataclass(frozen=True, slots=True)

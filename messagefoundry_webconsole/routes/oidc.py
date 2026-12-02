@@ -472,6 +472,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
 
     @app.post("/ui/reauth/oidc")
     @public_route("the federated re-authentication a step-up gate sends the browser to")
+    @origin_conflict_refused_after
     async def ui_reauth_oidc(request: Request) -> Response:
         """The federated step-up leg's START (BACKLOG #296, ADR 0142 Amendment B).
 
@@ -484,8 +485,12 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         ``POST /ui/reauth`` uses rather than the sign-in budget. The same-origin assertion is first
         for the reason the sign-in start leg gives (ASVS 3.5.1): a foreign page must not be able to
         bounce a signed-in operator to the IdP.
+
+        Disagreeing header lines whose first line that check accepts are refused after the
+        session lookup and the confinement exits, as they ran before vault BACKLOG #3782, and
+        before a continuation is claimed or a flow staged (PR 3569 hold).
         """
-        assert_same_origin(request)
+        assert_same_origin(request, after_audit=True)
         auth = get_auth(request)
         token = session_token(request)
         identity = await auth.identity_for_token(token) if auth is not None else None
@@ -500,6 +505,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         if action is None:
             # Never an arbitrary URL (anti open-redirect), exactly as GET /ui/reauth refuses one.
             return RedirectResponse("/ui", status_code=303)
+        refuse_deferred_origin_conflict(request)
         # Vault BACKLOG #2764: an auto-retry action is staged as the flow's continuation only when
         # a step-up gate issued it to this session. Anything else still re-proves at the IdP, and
         # returns to the console with nothing run and no grant minted for the named action.

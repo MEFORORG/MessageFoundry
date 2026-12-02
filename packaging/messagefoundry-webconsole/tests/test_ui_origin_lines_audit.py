@@ -177,6 +177,12 @@ async def test_a_failed_passkey_step_up_with_disagreeing_origin_lines_is_audited
 async def _pending_app(engine: Engine) -> FastAPI:
     """The console app, holding a TOTP-enrolled account ``op``. Signed in with its password only,
     its session is pending."""
+    return (await _pending_app_and_secret(engine))[0]
+
+
+async def _pending_app_and_secret(engine: Engine) -> tuple[FastAPI, str, AuthService]:
+    """:func:`_pending_app`, with the account's TOTP secret and the service, for a test that
+    proves the factor."""
     service = AuthService(
         engine.store,
         AuthSettings(
@@ -196,7 +202,8 @@ async def _pending_app(engine: Engine) -> FastAPI:
     enrollment = await service.begin_mfa_enrollment(identity)
     with held_totp_code(enrollment.secret) as code:
         assert (await service.confirm_mfa_enrollment(identity, code, token=outcome.token)).ok
-    return create_app(engine, auth=service, serve_ui=True, webauthn_rp_from_request=True)
+    app = create_app(engine, auth=service, serve_ui=True, webauthn_rp_from_request=True)
+    return app, enrollment.secret, service
 
 
 @pytest.mark.parametrize("own_first", [True, False])
@@ -222,3 +229,198 @@ async def test_a_pending_sessions_refused_write_with_disagreeing_origin_lines_is
         )
     assert r.status_code == 403 and _REFUSAL in r.text, (r.status_code, r.text)
     assert await _actions(engine, "auth.mfa_denied") - before == (1 if own_first else 0)
+
+
+# Lander hold on PR 3569. A same-origin request whose Sec-Fetch-Mode lines disagree was passed by
+# the fetch-metadata middleware before vault BACKLOG #3782, which judged the last line, so the route
+# wrote its row. It is now flagged and refused after that row, not refused up front with none.
+
+_MODE_REFUSAL = "conflicting Sec-Fetch-Mode lines rejected"
+_MODES: list[tuple[str, str]] = [
+    ("Sec-Fetch-Site", "same-origin"),
+    ("Sec-Fetch-Mode", "navigate"),
+    ("Sec-Fetch-Mode", "cors"),
+]
+
+
+async def test_a_wrong_password_with_disagreeing_mode_lines_is_audited_then_refused(
+    engine: Engine,
+) -> None:
+    """RED when: disagreeing ``Sec-Fetch-Mode`` lines on ``POST /ui/login`` are refused before the
+    sign-in, so the ``auth.login_failed`` row main wrote is lost; or the request is let through."""
+    service = await _service(engine)
+    await provision(service, "op", [Role.OPERATOR.value])
+    async with _client(engine, service) as c:
+        r = await c.post(
+            "/ui/login",
+            data={"username": "op", "password": "not-the-password-at-all"},
+            headers=_MODES,
+        )
+    assert r.status_code == 403 and _MODE_REFUSAL in r.text, (r.status_code, r.text)
+    assert await _actions(engine, "auth.login_failed") == 1
+
+
+async def test_a_right_password_with_disagreeing_mode_lines_is_audited_and_its_session_ended(
+    engine: Engine,
+) -> None:
+    """RED when: a sign-in carrying disagreeing ``Sec-Fetch-Mode`` lines loses the
+    ``auth.login_success`` row main wrote, hands the browser a session, or leaves one live."""
+    service = await _service(engine)
+    user_id = await provision(service, "op", [Role.OPERATOR.value])
+    async with _client(engine, service) as c:
+        r = await c.post("/ui/login", data={"username": "op", "password": PW}, headers=_MODES)
+    assert r.status_code == 403 and _MODE_REFUSAL in r.text, (r.status_code, r.text)
+    assert "set-cookie" not in r.headers
+    assert await _actions(engine, "auth.login_success") == 1
+    assert await service.list_sessions(user_id) == []
+
+
+async def test_a_wrong_code_with_disagreeing_mode_lines_is_audited_then_refused(
+    engine: Engine,
+) -> None:
+    """RED when: ``POST /ui/mfa`` with disagreeing ``Sec-Fetch-Mode`` lines loses the
+    ``auth.mfa_failed`` row main wrote, or is let through."""
+    app = await _pending_app(engine)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.headers["location"] == "/ui/mfa", r.text
+        before = await _actions(engine, "auth.mfa_failed")
+        r = await c.post("/ui/mfa", data={"code": "000000"}, headers=_MODES)
+    assert r.status_code == 403 and _MODE_REFUSAL in r.text, (r.status_code, r.text)
+    assert await _actions(engine, "auth.mfa_failed") - before == 1
+
+
+@pytest.mark.parametrize("method", ["POST", "GET"])
+async def test_a_pending_session_with_disagreeing_mode_lines_is_audited_then_refused(
+    engine: Engine, method: str
+) -> None:
+    """RED when: a pending session's ``POST /ui/account/password`` or ``GET /ui/messages`` with
+    disagreeing ``Sec-Fetch-Mode`` lines loses the ``auth.mfa_denied`` row main wrote, or is let
+    through."""
+    app = await _pending_app(engine)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.headers["location"] == "/ui/mfa", r.text
+        before = await _actions(engine, "auth.mfa_denied")
+        if method == "POST":
+            r = await c.post(
+                "/ui/account/password",
+                data={
+                    "current_password": PW,
+                    "new_password": "another-strong-test-passphrase",
+                    "new_password2": "another-strong-test-passphrase-x",
+                },
+                headers=_MODES,
+            )
+        else:
+            r = await c.get("/ui/messages", headers=_MODES)
+    assert r.status_code == 403 and _MODE_REFUSAL in r.text, (r.status_code, r.text)
+    assert await _actions(engine, "auth.mfa_denied") - before == 1
+
+
+async def test_a_page_no_route_refuses_with_disagreeing_mode_lines_is_still_refused(
+    engine: Engine,
+) -> None:
+    """RED when: a request with disagreeing ``Sec-Fetch-Mode`` lines that no route refuses itself
+    is answered with the route's page: the middleware's backstop must turn it into the 403.
+
+    Control: the same page, without the second line, is served."""
+    service = await _service(engine)
+    await provision(service, "op", [Role.OPERATOR.value])
+    async with _client(engine, service) as c:
+        r = await c.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.status_code == 303, r.text
+        control = await c.get("/ui/messages", headers=SAME_ORIGIN)
+        assert control.status_code == 200, control.status_code
+        r = await c.get("/ui/messages", headers=_MODES)
+    assert r.status_code == 403 and r.text == _MODE_REFUSAL, (r.status_code, r.text)
+
+
+async def test_a_wrong_code_with_disagreeing_origin_lines_is_audited_then_refused(
+    engine: Engine,
+) -> None:
+    """RED when: ``POST /ui/mfa`` refuses disagreeing ``Origin`` lines before the check, so the
+    ``auth.mfa_failed`` row main wrote is lost; or lets the request through."""
+    app = await _pending_app(engine)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.headers["location"] == "/ui/mfa", r.text
+        before = await _actions(engine, "auth.mfa_failed")
+        r = await c.post("/ui/mfa", data={"code": "000000"}, headers=_origins(True))
+    assert r.status_code == 403 and _REFUSAL in r.text, (r.status_code, r.text)
+    assert await _actions(engine, "auth.mfa_failed") - before == 1
+
+
+async def test_a_right_code_with_disagreeing_origin_lines_ends_the_session(engine: Engine) -> None:
+    """RED when: a correct code carrying disagreeing ``Origin`` lines is let through, or leaves a
+    session live that the refused browser was never handed.
+
+    Control: before the refused code the account holds exactly one live, pending session."""
+    app, secret, service = await _pending_app_and_secret(engine)
+    user = await service.store.get_user_by_username("op")
+    assert user is not None
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.headers["location"] == "/ui/mfa", r.text
+        token = c.cookies.get("mf_session")
+        assert token is not None and await service.identity_for_token(token) is not None
+        # The fixture's own sign-in left a session too, so the browser's makes two.
+        assert len(await service.list_sessions(user.id)) == 2
+        with held_totp_code(secret, steps_ahead=1) as code:
+            r = await c.post("/ui/mfa", data={"code": code}, headers=_origins(True))
+    assert r.status_code == 403 and _REFUSAL in r.text, (r.status_code, r.text)
+    # The correct code re-keyed the browser's session and the new one was ended, so nothing the
+    # browser held, or was about to be handed, is live; the fixture's own session is untouched.
+    assert await service.identity_for_token(token) is None
+    assert "clear-site-data" in r.headers
+    assert len(await service.list_sessions(user.id)) == 1
+
+
+_SIGN_IN_IP = "10.0.0.1"
+_ELSEWHERE_IP = "10.9.9.9"
+_PRESET_DELETE = "/ui/messages/search/presets/" + "0123456789abcdef" * 2 + "/delete"
+
+
+async def test_a_write_from_a_new_address_with_disagreeing_origin_lines_is_audited(
+    engine: Engine,
+) -> None:
+    """RED when: ``require_ui``'s write check refuses disagreeing ``Origin`` lines before the
+    new-address check, so the ``auth.new_address_reverify_required`` row main wrote is lost; or
+    the request is let through."""
+    service = await _service(engine)
+    await provision(service, "op", [Role.OPERATOR.value])
+    app = create_app(engine, auth=service, serve_ui=True, webauthn_rp_from_request=True)
+
+    def browser(ip: str) -> httpx.AsyncClient:
+        transport = httpx.ASGITransport(app=app, client=(ip, 51000))
+        return httpx.AsyncClient(transport=transport, base_url="http://t")
+
+    async with browser(_SIGN_IN_IP) as home:
+        r = await home.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.status_code == 303, r.text
+        token = home.cookies.get("mf_session")
+    assert token is not None
+    async with browser(_ELSEWHERE_IP) as away:
+        away.cookies.set("mf_session", token)
+        r = await away.post(_PRESET_DELETE, headers=_origins(True))
+    assert r.status_code == 403 and _REFUSAL in r.text, (r.status_code, r.text)
+    assert await _actions(engine, "auth.new_address_reverify_required") == 1
+
+
+async def test_a_right_password_with_two_session_cookies_is_refused_before_the_sign_in(
+    engine: Engine,
+) -> None:
+    """RED when: ``POST /ui/login`` with disagreeing ``Origin`` lines and two session cookies runs
+    the sign-in, writing ``auth.login_success`` and leaving a session live that nobody holds, where
+    main answered 400 before the password check."""
+    service = await _service(engine)
+    user_id = await provision(service, "op", [Role.OPERATOR.value])
+    async with _client(engine, service) as c:
+        r = await c.post(
+            "/ui/login",
+            data={"username": "op", "password": PW},
+            headers=[*_origins(True), ("Cookie", "mf_session=one; mf_session=two")],
+        )
+    assert r.status_code == 400, (r.status_code, r.text)
+    assert await _actions(engine, "auth.login_success") == 0
+    assert await service.list_sessions(user_id) == []

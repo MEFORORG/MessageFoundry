@@ -905,6 +905,9 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             if handle and assertion and rp is not None
             else None
         )
+        # Read on every request, refused after or not, so a repeated session cookie is still the
+        # 400 before the password check it was before vault BACKLOG #3782 (PR 3569 hold).
+        superseded = superseded_session_token(request)
         outcome = await auth.login(
             username,
             password,
@@ -916,7 +919,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             # it valid and unreachable until it expires. A failed sign-in ends nothing.
             # Bounded, as the JSON route's model bounds it (BACKLOG #5397 added item 2).
             # A request refused after the sign-in ends nothing it holds (BACKLOG #3782).
-            supersedes=None if refused_after else superseded_session_token(request),
+            supersedes=None if refused_after else superseded,
             passkey=passkey,
             passkey_challenge=staged.challenge if staged is not None else None,
         )
@@ -1979,8 +1982,11 @@ def register(app: FastAPI, deps: UiDeps) -> None:
 
     @app.post("/ui/mfa")
     @public_route("the second-factor check for a session the gates refuse until it verifies")
+    @origin_conflict_refused_after
     async def ui_mfa_submit(request: Request) -> Response:
-        assert_same_origin(request)
+        # As at POST /ui/reauth: disagreeing lines whose first line this accepts are refused after
+        # the check's audit rows, and a session the check re-keyed is ended (PR 3569 hold).
+        assert_same_origin(request, after_audit=True)
         auth = get_auth(request)
         token = session_token(request)
         identity = await auth.identity_for_token(token) if auth is not None else None

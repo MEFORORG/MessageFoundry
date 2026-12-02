@@ -115,6 +115,8 @@ def origin_check_request(
         method=method,
         headers=Headers(raw=raw),
         app=SimpleNamespace(state=SimpleNamespace(**{**posture, **state})),
+        # Where the fetch-metadata middleware would flag disagreeing lines; nothing is flagged.
+        scope={},
     )
 
 

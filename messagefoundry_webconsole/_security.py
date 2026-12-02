@@ -236,6 +236,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._auth import (
     _CROSS_ORIGIN_FETCH,
+    FLAGGED_LINES_SCOPE_KEY,
     SIGN_IN_MODE_AUDIT_ROUTES,
     _header_lines_disagree,
     browser_hardening_enabled,
@@ -381,11 +382,14 @@ class UiFetchMetadataMiddleware:
     different values of one request. Repeated lines with one value are that value. A request with no
     ``Sec-Fetch-Site`` but two different ``Sec-Fetch-Mode`` lines was passed before vault BACKLOG
     #3782 and is refused now, so the absence rule above no longer covers a request carrying two
-    values of one header; no browser sends one. The refusal is this walk's 403, except on a sign-in
-    leg (``_auth.SIGN_IN_MODE_AUDIT_ROUTES``), which this walk passes a request whose
-    ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` or ``Sec-Fetch-User`` lines disagree, where it passed
-    that request before #3782: the leg refuses it with the same text after an audit row
-    (``_auth.sign_in_fetch_mode``), or answers first as it did then. The route
+    values of one header; no browser sends one. The refusal is this walk's 403, except for a
+    request whose ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` or ``Sec-Fetch-User`` lines disagree and
+    which this walk passed before #3782 (:meth:`_passed_before_3782`). A sign-in leg
+    (``_auth.SIGN_IN_MODE_AUDIT_ROUTES``) gets such a request and refuses it with the same text
+    after an audit row (``_auth.sign_in_fetch_mode``), or answers first as it did then. Any other
+    route gets it flagged (``_auth.FLAGGED_LINES_SCOPE_KEY``) and refuses it with the same text
+    after the audit row it wrote before #3782 (Lander hold on PR 3569); this walk answers any
+    response such a route did not refuse with that 403. The route
     reads of ``Sec-Fetch-Site`` (``_auth.request_header_line``) refuse disagreeing lines with the same
     403 (vault BACKLOG #3316 item 2). The sign-in legs read ``Sec-Fetch-Dest`` and
     ``Sec-Fetch-User`` only to find disagreeing lines; no route judges their values.
@@ -448,11 +452,18 @@ class UiFetchMetadataMiddleware:
                 lines[name].append(bytes(value).decode("latin-1"))
         disagreeing = [name for name, values in lines.items() if _header_lines_disagree(values)]
         if disagreeing:
-            if self._sign_in_leg_takes_conflict(scope, lines, disagreeing):
+            refusal = conflicting_lines_refusal(disagreeing[0].decode("latin-1"))
+            if not self._passed_before_3782(scope, lines, disagreeing):
+                await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
+                return
+            if (str(scope.get("method", "")), scope.get("path", "")) in SIGN_IN_MODE_AUDIT_ROUTES:
+                # The sign-in leg refuses it itself, after its audit row (_auth.sign_in_fetch_mode).
                 await self.app(scope, receive, send)
                 return
-            refusal = conflicting_lines_refusal(disagreeing[0].decode("latin-1"))
-            await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
+            # Lander hold on PR 3569: the route refuses it after the row it wrote before #3782,
+            # and the backstop refuses whatever no route did.
+            scope[FLAGGED_LINES_SCOPE_KEY] = refusal
+            await self.app(scope, receive, _refusing_unrefused(send, refusal))
             return
         # By name, never by position, so reordering the walk cannot hand one header's value to
         # another's check.
@@ -470,29 +481,59 @@ class UiFetchMetadataMiddleware:
         )
 
     @staticmethod
-    def _sign_in_leg_takes_conflict(
+    def _passed_before_3782(
         scope: Scope, lines: dict[bytes, list[str]], disagreeing: list[bytes]
     ) -> bool:
-        """Whether a request with disagreeing lines goes on to a sign-in leg, which refuses it
-        itself after an audit row (vault BACKLOG #3782), rather than taking the 403 here.
+        """Whether this walk passed a request with disagreeing lines before vault BACKLOG #3782,
+        so it goes on to its route rather than taking the 403 here, unaudited.
 
-        Only a request this walk passed before #3782 goes on: ``Sec-Fetch-Site`` lines do not
-        disagree (this walk refused those before #3782 too), the method and path are one of
-        ``_auth.SIGN_IN_MODE_AUDIT_ROUTES``, and the request passes the rule below with the LAST
-        line of each header, as this walk then kept them. Such a request reached the leg, which
-        wrote an audit row for it; ``_auth.sign_in_fetch_mode`` has the leg write one and then
-        refuse it. Every other disagreeing request is refused here, unaudited, as before."""
+        It did when ``Sec-Fetch-Site`` lines do not disagree (this walk refused those before #3782
+        too) and the request passes the rule below with the LAST line of each header, as this walk
+        then kept them. Such a request reached its route, which wrote whatever audit row it earned.
+        A sign-in leg (``_auth.SIGN_IN_MODE_AUDIT_ROUTES``) refuses it itself after a row at
+        ``_auth.sign_in_fetch_mode``; any other route gets it flagged under
+        ``_auth.FLAGGED_LINES_SCOPE_KEY``, refuses it after the row it wrote before #3782, and the
+        backstop here answers any it did not refuse with the same 403 (Lander hold on PR 3569)."""
         if b"sec-fetch-site" in disagreeing:
             return False
         method = str(scope.get("method", ""))
-        if (method, scope.get("path", "")) not in SIGN_IN_MODE_AUDIT_ROUTES:
-            return False
         last = {name: values[-1] if values else None for name, values in lines.items()}
         site = last[b"sec-fetch-site"]
         if site is None or site not in _CROSS_ORIGIN_FETCH:
             return True
         mode, dest, user = last[b"sec-fetch-mode"], last[b"sec-fetch-dest"], last[b"sec-fetch-user"]
         return _is_safe_top_level_navigation(site, mode, dest, user, method)
+
+
+def _refusing_unrefused(send: Send, refusal: str) -> Send:
+    """``send``, except that a response a flagged request's route did not refuse is replaced by the
+    flag's 403 (Lander hold on PR 3569). A route's own 403 goes out as it is: it refused, and it may
+    carry headers of its own, such as a cleared session cookie. Any other answer, its headers
+    included, is dropped, so a flagged request is never served."""
+    replaced = False
+
+    async def wrapped(message: Message) -> None:
+        nonlocal replaced
+        if replaced:
+            return
+        if message["type"] == "http.response.start" and message.get("status") != 403:
+            replaced = True
+            body = refusal.encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 403,
+                    "headers": [
+                        (b"content-type", b"text/plain; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode("latin-1")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+            return
+        await send(message)
+
+    return wrapped
 
 
 class UiSecurityHeadersMiddleware:

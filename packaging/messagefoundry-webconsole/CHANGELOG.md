@@ -61,28 +61,35 @@ this line.**
   and OIDC sign-in routes read the first `Sec-Fetch-Mode` line, so two checks could rule on
   different values of one request: `GET /ui/sso`, cross-site, with `Sec-Fetch-Mode: cors` then
   `navigate`, passed the middleware and was refused by the route. Both checks must pass, so no
-  request got through that either refused. The middleware now refuses lines of one `Sec-Fetch-*`
-  header that carry different values with a 403, as it did for `Sec-Fetch-Site`. The form-POST
-  origin check reads `Sec-Fetch-Site` through one helper that refuses the same way, and its
-  `Origin` lines by the same rule; the sign-in routes read the four `Sec-Fetch-*` headers through
-  another. Repeated lines with one value are
-  that value. A request with disagreeing `Sec-Fetch-Mode`, `Sec-Fetch-Dest` or `Sec-Fetch-User`
-  lines that the middleware passed to a sign-in route before still goes there: the route answers
-  it as it did then where it answers before reading the headers, and otherwise writes one audited
-  `auth.login_failed` row behind its limiter, `non_navigation_fetch` where it wrote that before
-  and the new slug `conflicting_header_lines` where it went on before, and refuses it with the
-  same 403. Disagreeing `Origin` lines whose first line the origin check accepts are refused the
-  same way on `POST /ui/oidc/start`; on `POST /ui/login`, `POST /ui/reauth`,
-  `POST /ui/reauth/webauthn` and a pending session's refused write, the leg runs as before, so a
-  row such as `auth.login_failed`, `auth.reauth`, `auth.webauthn_failed` or `auth.mfa_denied` is
-  still written, and the 403 then replaces its answer. Where that leg handed the browser a
-  session, the sign-in's new one or the step-up's re-keyed one, it is signed out first, so a
-  refused re-authentication that re-keyed the session ends it, deleting its cookie with
-  `Clear-Site-Data`; one that re-keyed nothing leaves it as it was. A refused sign-in keeps the
-  session the browser already held; minting and ending its own still has the effects of a sign-in
-  that succeeded, at least the session cap and the sign-in notices, as before #3782. The
-  `/ws/stats` handshake keeps its own rule, which refuses any repeated `Origin`. A seam change.
-  (`BACKLOG #3782`)
+  request got through that either refused. Lines of one `Sec-Fetch-*` header that carry different
+  values are now refused with a 403. The middleware refuses such a request at once where it
+  refused it before, judging the last line of each header, and always for `Sec-Fetch-Site`, as
+  before. The form-POST origin check reads
+  `Sec-Fetch-Site` through one helper that refuses the same way, and its `Origin` lines by the
+  same rule; the sign-in routes read the four `Sec-Fetch-*` headers through another. Repeated
+  lines with one value are that value. A request with disagreeing `Sec-Fetch-Mode`,
+  `Sec-Fetch-Dest` or `Sec-Fetch-User` lines that the middleware passed before still goes on. A
+  sign-in route answers it as it did then where it answers before reading the headers, and
+  otherwise writes one audited `auth.login_failed` row behind its limiter, `non_navigation_fetch`
+  where it wrote that before and the new slug `conflicting_header_lines` where it went on before,
+  and refuses it with the same 403. Any other route gets it flagged and refuses it with the same
+  403 at the form-POST origin check, or after the audit row it wrote before, as for disagreeing
+  `Origin` lines below and at each `auth.mfa_denied` row of the second-factor gate; the
+  middleware answers any response a route did not refuse with that 403. Disagreeing `Origin`
+  lines whose first line the origin check accepts are refused the same way on
+  `POST /ui/oidc/start`; on at least `POST /ui/login`, `POST /ui/mfa`, `POST /ui/reauth`,
+  `POST /ui/reauth/webauthn`, `POST /ui/reauth/oidc`, a pending session's refused write and a
+  write refused from a new address, the leg runs as before, so a row such as
+  `auth.login_failed`, `auth.mfa_failed`, `auth.reauth`, `auth.webauthn_failed`, `auth.mfa_denied`
+  or `auth.new_address_reverify_required` is still written, and the 403 then replaces its answer.
+  A repeated session cookie on `POST /ui/login` is still the 400 before the password check. Where
+  that leg handed the browser a session, the sign-in's new one or the second-factor check's or
+  step-up's re-keyed one, it is signed out first, so a refused check or re-authentication that
+  re-keyed the session ends it, deleting its cookie with `Clear-Site-Data`; one that re-keyed
+  nothing leaves it as it was. A refused sign-in keeps the session the browser already held;
+  minting and ending its own still has the effects of a sign-in that succeeded, at least the
+  session cap and the sign-in notices, as before #3782. The `/ws/stats` handshake keeps its own
+  rule, which refuses any repeated `Origin`. A seam change. (`BACKLOG #3782`)
 
 ### Changed
 

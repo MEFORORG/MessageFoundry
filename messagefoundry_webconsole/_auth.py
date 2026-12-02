@@ -89,6 +89,9 @@ __all__ = [
     "SIGN_IN_MODE_AUDIT_ROUTES",
     "CONFLICTING_LINES_AUDIT_REASON",
     "deferred_origin_conflict",
+    "FLAGGED_LINES_SCOPE_KEY",
+    "flagged_lines_refusal",
+    "refuse_flagged_lines",
     "origin_conflict_refused_after",
     "refuse_deferred_origin_conflict",
     "sign_in_fetch_mode",
@@ -619,6 +622,7 @@ def require_ui(
                 # The MFA refusal in all but name, so it is audited like the one below (#1197), with
                 # the client read through the same extractor (BACKLOG #2088).
                 await auth.audit_mfa_denied(identity, request.url.path, client=client_ip(request))
+                refuse_flagged_lines(request)
             raise HTTPException(status.HTTP_303_SEE_OTHER, headers={"Location": target})
         # ASVS 6.3.3, the cookie mirror of the JSON gate. Ordering matches require(): must_change
         # above, permissions below — a pending session must not learn whether it holds a permission.
@@ -636,6 +640,9 @@ def require_ui(
             # surfaces instead of dropping the record. The client goes on the row (ADR 0150, BACKLOG
             # #1644) through the one shared extractor, so an investigator has a host to follow.
             await auth.audit_mfa_denied(identity, request.url.path, client=client_ip(request))
+            # Disagreeing lines the middleware flagged are refused after the row main wrote for
+            # them (Lander hold on PR 3569), as at each auth.mfa_denied row here.
+            refuse_flagged_lines(request)
             raise _mfa_redirect() if mfa_refusal is None else mfa_refusal(request)
         if pending_refusal is not None:
             # BACKLOG #1973: the route's own pending refusal, placed as the gate above is and for the
@@ -649,6 +656,7 @@ def require_ui(
             if refused is not None:
                 # Audited like the gate above, before the raise and with the same client.
                 await auth.audit_mfa_denied(identity, request.url.path, client=client_ip(request))
+                refuse_flagged_lines(request)
             refuse_deferred_origin_conflict(request)
             if refused is not None:
                 raise refused
@@ -688,7 +696,9 @@ def require_ui(
             # let an attacker's page spend a victim's budget using the victim's SameSite cookie, and
             # throttle their console from off-origin. Re-asserting here is idempotent (the inline
             # call still stands) and makes a cross-site write cost the attacker nothing.
-            assert_same_origin(request)
+            # Disagreeing lines whose first line this accepts are refused just below, after the
+            # new-address row the request earned before vault BACKLOG #3782 (PR 3569 hold).
+            assert_same_origin(request, after_audit=True)
         # Vault BACKLOG #2620: require_phi_read's and require_paced's new-address refusal on this
         # plane, asked once for a PHI read or a write. After provenance, so a cross-site page cannot
         # make the engine write an audit row or send a notice; before both charges below, so a
@@ -697,20 +707,26 @@ def require_ui(
         # that branch only on the password page, whose JSON twin /me/password is neither paced nor
         # asked. The step-up branch asks it, as the factories always did; a must-change session
         # reaches it only on an enrol-first route (ENROL_FIRST_UI_ROUTES).
-        if step_up_new_address is not None:
-            # A step-up factory's own question (BACKLOG #5646): on every request, with no
-            # must-change skip, as each factory asked it before it moved here. The continuation is
-            # worked out only for a refusal.
-            if await auth.flag_new_client_ip(
-                session_token(request), client_ip(request), path=request.url.path
-            ):
-                raise _reauth_redirect(request, step_up_new_address(request))
-        elif new_address_check and not identity.must_change_password and (phi or write):
-            await _refuse_from_new_address(
-                auth,
-                request,
-                next_path=_new_address_continuation(request, landing=reauth_landing(identity)),
-            )
+        try:
+            if step_up_new_address is not None:
+                # A step-up factory's own question (BACKLOG #5646): on every request, with no
+                # must-change skip, as each factory asked it before it moved here. The continuation
+                # is worked out only for a refusal.
+                if await auth.flag_new_client_ip(
+                    session_token(request), client_ip(request), path=request.url.path
+                ):
+                    raise _reauth_redirect(request, step_up_new_address(request))
+            elif new_address_check and not identity.must_change_password and (phi or write):
+                await _refuse_from_new_address(
+                    auth,
+                    request,
+                    next_path=_new_address_continuation(request, landing=reauth_landing(identity)),
+                )
+        except HTTPException:
+            # A refusal above wrote its new-address row first; the deferred 403 replaces it.
+            refuse_deferred_origin_conflict(request)
+            raise
+        refuse_deferred_origin_conflict(request)
         if phi and not auth.allow_phi_read(identity.user_id):
             # BACKLOG #3293: the actor's own wait, the same value the JSON PHI-read gate sends.
             raise HTTPException(
@@ -828,8 +844,9 @@ def request_header_line(request: Request, name: str) -> str | None:
     rather than judged on one of them: ``headers.get`` reads the first line and the middleware
     walks them all, so judging one line let two checks rule on different values of one request
     (vault BACKLOG #3782, after #3316 item 2). The middleware refuses the same requests for its
-    four ``Sec-Fetch-*`` headers, except the ones it passes to a sign-in leg, which
-    :func:`sign_in_fetch_mode` refuses there after the leg's audit.
+    four ``Sec-Fetch-*`` headers, except the ones it passed before #3782: it passes those to a
+    sign-in leg, which :func:`sign_in_fetch_mode` refuses there after the leg's audit, or flags
+    them for any other route (:data:`FLAGGED_LINES_SCOPE_KEY`).
     """
     values = request.headers.getlist(name)
     if _header_lines_disagree(values):
@@ -955,9 +972,16 @@ def assert_same_origin(request: Request, *, after_audit: bool = False) -> None:
       ``after_audit`` set, and only when the first line alone would be accepted, as it was before
       #3782, that 403 is not raised here: it is kept for the leg to raise after the audit row the
       request earned before #3782 (:func:`refuse_deferred_origin_conflict`,
-      :func:`origin_conflict_refused_after`). At least the sign-in and re-authentication POSTs,
+      :func:`origin_conflict_refused_after`). At least ``POST /ui/login``, ``POST /ui/mfa``, the
+      re-authentication POSTs (``/ui/reauth``, ``/ui/reauth/webauthn``, ``/ui/reauth/oidc``),
       ``POST /ui/oidc/start`` and the skipped-interstitial GET that runs it, and ``require_ui``'s
-      pending-factor refusal pass it.
+      pending-factor refusal and write check pass it; the write check raises it after the
+      new-address row.
+    * ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` or ``Sec-Fetch-User`` lines that disagree, which
+      :class:`._security.UiFetchMetadataMiddleware` flagged (:data:`FLAGGED_LINES_SCOPE_KEY`)
+      rather than refused, because it passed the request before vault BACKLOG #3782. Once the
+      table accepts the request, their 403 is raised here, or with ``after_audit`` set kept as the
+      ``Origin`` one is, so the same legs raise it after their audit row.
     * Values are compared as this function receives them. "any other value" is any non-empty value
       outside the four named, so another letter case or padding is another value HERE; an HTTP
       server may trim padding before the request arrives.
@@ -1009,6 +1033,21 @@ def assert_same_origin(request: Request, *, after_audit: bool = False) -> None:
     Owner rulings R4 and R4b of 2026-09-28 hold that a sign-in GET is never blocked for missing
     fetch metadata.
     """
+    _assert_same_origin_lines(request, after_audit=after_audit)
+    # Disagreeing Sec-Fetch-Mode, -Dest or -User lines the middleware flagged rather than refused,
+    # because it passed them before vault BACKLOG #3782: refused here, once the lines above accept
+    # the request, or kept for the leg to raise after its row (Lander hold on PR 3569).
+    flagged = flagged_lines_refusal(request)
+    if flagged is None:
+        return
+    if not after_audit:
+        raise flagged
+    if deferred_origin_conflict(request) is None:
+        setattr(request.state, _DEFERRED_ORIGIN_CONFLICT, flagged)
+
+
+def _assert_same_origin_lines(request: Request, *, after_audit: bool) -> None:
+    """:func:`assert_same_origin`'s verdict on the ``Sec-Fetch-Site`` and ``Origin`` lines."""
     # "GET" and nothing wider, to match require_ui's own definition of a write.
     write = request.method != "GET"
     site = _sec_fetch_site(request)
@@ -1054,8 +1093,9 @@ _DEFERRED_ORIGIN_CONFLICT = "mf_deferred_origin_conflict"
 
 
 def deferred_origin_conflict(request: Request) -> HTTPException | None:
-    """The disagreeing-``Origin``-lines 403 that ``assert_same_origin(request, after_audit=True)``
-    deferred for this request, or ``None``."""
+    """The disagreeing-lines 403 that ``assert_same_origin(request, after_audit=True)`` deferred
+    for this request, for its ``Origin`` lines or the fetch-metadata lines the middleware
+    flagged, or ``None``."""
     found = getattr(request.state, _DEFERRED_ORIGIN_CONFLICT, None)
     return found if isinstance(found, HTTPException) else None
 
@@ -1067,12 +1107,36 @@ def refuse_deferred_origin_conflict(request: Request) -> None:
         raise conflict
 
 
+#: The ASGI scope key :class:`._security.UiFetchMetadataMiddleware` sets, to the refusal's text, on
+#: a request whose ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` or ``Sec-Fetch-User`` lines disagree and
+#: which it passed before vault BACKLOG #3782, judging the last line of each. Such a request goes on
+#: to its route, which refuses it after the audit row it wrote before #3782
+#: (:func:`assert_same_origin`, ``require_ui`` after each ``auth.mfa_denied`` row,
+#: :func:`origin_conflict_refused_after`); the middleware answers any it was not refused with the
+#: same 403 (Lander hold on PR 3569).
+FLAGGED_LINES_SCOPE_KEY = "messagefoundry.conflicting_fetch_metadata"
+
+
+def flagged_lines_refusal(request: Request) -> HTTPException | None:
+    """The 403 for the disagreeing lines the middleware flagged on this request, or ``None``."""
+    detail = request.scope.get(FLAGGED_LINES_SCOPE_KEY)
+    return HTTPException(status.HTTP_403_FORBIDDEN, detail) if isinstance(detail, str) else None
+
+
+def refuse_flagged_lines(request: Request) -> None:
+    """Raise the refusal :func:`flagged_lines_refusal` names, if there is one."""
+    flagged = flagged_lines_refusal(request)
+    if flagged is not None:
+        raise flagged
+
+
 def origin_conflict_refused_after(
     handler: Callable[[Request], Awaitable[Response]],
 ) -> Callable[[Request], Awaitable[Response]]:
     """Wrap a leg that calls ``assert_same_origin(request, after_audit=True)``: the leg runs as it
     did before vault BACKLOG #3782, writing whatever audit row it wrote then, and a deferred
-    disagreeing-``Origin``-lines refusal then replaces whatever it answered. A refusal the leg
+    disagreeing-lines refusal (``Origin``, or the fetch-metadata lines the middleware flagged)
+    then replaces whatever it answered. A refusal the leg
     raises itself propagates as it is. Apply it below ``public_route``; every caller that passes
     ``after_audit`` outside ``require_ui`` carries it, so an exit that forgets to raise the
     deferred refusal still ends in it.
@@ -1089,13 +1153,17 @@ def origin_conflict_refused_after(
     @functools.wraps(handler)
     async def leg(request: Request) -> Response:
         response = await handler(request)
-        conflict = deferred_origin_conflict(request)
+        conflict = deferred_origin_conflict(request) or flagged_lines_refusal(request)
         if conflict is None:
             return response
         auth = get_auth(request)
-        presented = session_token(request)
         handed = _session_cookie_set_by(response, session_cookie_name(request))
-        if auth is None or not handed or handed == presented:
+        if auth is None or not handed:
+            raise conflict
+        # The presented token is read only where it can be without session_token's 400 for a
+        # repeated cookie, so that raise can never leave the handed session live (PR 3569 hold).
+        presented = session_token(request) if session_cookie_copies(request) <= 1 else None
+        if handed == presented:
             raise conflict
         await auth.logout(handed, client=client_ip(request), proven_at=None)
         if presented and await auth.identity_for_token(presented) is None:
