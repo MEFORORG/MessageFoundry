@@ -9,11 +9,10 @@ All notable changes to MessageFoundry are documented here. The format follows
 ### Security
 - **An SFTP connection refuses a weak server host key.** The connector proposes only the approved
   host-key algorithms, and refuses an RSA host key under 2048 bits, or a key type it does not
-  list, before login. A server known_hosts does not hold gets the unknown-host refusal first; under
-  the dev escape a weak key is refused before it is pinned. Under the default
-  `credential_fault_policy` the refusal stops an outbound lane and keeps its queue. The remedy is a
-  stronger key on the server, or deleting a weak known_hosts line that sits above a strong one for
-  the same host. (`BACKLOG #4648`)
+  list. On the paramiko it was measured against (5.1.0) the refusal comes before login; where it
+  can come only after login, its text says the credential was sent. The
+  [SFTP notes in CONNECTIONS.md](docs/CONNECTIONS.md#remote-file--sftp--ftp) give the order of
+  checks, the effect on a lane and the remedy. (`BACKLOG #4648`)
 - **A strict X12 error keeps no segment id for a segment pyx12 found no map node for.** A sender
   value standing where a segment id goes, equal to an id some bundled map defines (for example
   `LIN` or `PAT` in a 270), was kept in `X12SegmentError.segment_id` and `message`, as the 0.5.3
