@@ -1256,7 +1256,13 @@ class QueueStore(StoreLifecycle, Protocol):
     def read_attachment(self, ref: str) -> AsyncIterator[str]:
         """Yield the detached document's chunks back as decrypted plaintext in ``seq`` order — the exact
         verbatim slices that were put (Approach B: concatenating them reconstructs the OBX-5.5 value
-        byte-for-byte). Raises :class:`KeyError` if the attachment does not exist."""
+        byte-for-byte). Raises :class:`KeyError` if the attachment does not exist, a collection
+        during the read included. Mid-read or after the last chunk, a chunk missing, chunks that do
+        not add up to the header's ``total_bytes``, or a SHA-256 that is not ``ref``, under a header
+        still the one the read began with, raise the subclass
+        :class:`~messagefoundry.store.store.AttachmentIntegrityError`
+        (:func:`~messagefoundry.store.store.read_attachment_pages`). A consumer must not act on the
+        content before iteration ends."""
         ...
 
     async def attachments_for(

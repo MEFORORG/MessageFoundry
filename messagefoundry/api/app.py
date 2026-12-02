@@ -577,6 +577,7 @@ from messagefoundry.store.row_seal import (
 )
 from messagefoundry.store.store import (
     VIEWED_EVENT,
+    AttachmentIntegrityError,
     AuditAppend,
     MessageOrigin,
     OperatorAudit,
@@ -9060,8 +9061,10 @@ def create_app(
         delivery buffer-once posture); an SVG is then sanitized or refused (see the comment below).
         Every download is audited (``record_view`` + an
         ``attachment_download`` row in the tamper-evident chain, docs/PHI.md §6) BEFORE the bytes leave.
-        The handler's two 422 refusals (an undecodable stored value, an SVG it cannot sanitize) write
-        an ``attachment_download_refused`` row naming its ``reason`` instead.
+        Each 422 refusal the handler answers, at least stored chunks that decrypt but do not make
+        up the document, an undecodable stored value and an SVG it cannot sanitize, writes an
+        ``attachment_download_refused`` row naming its ``reason`` instead. A chunk that does not
+        decrypt is not one: it is a 500, with an ERROR log and no audit row.
         The document bytes/base64 are **never logged**."""
         # 404 (not 403) outside the caller's channel scope — don't reveal a message in another tenant's
         # channel (per-channel RBAC), mirroring get_message.
@@ -9076,14 +9079,6 @@ def create_app(
         match = next((a for a in linked if a["attachment_id"] == attachment_id), None)
         if match is None:
             raise HTTPException(404, f"no such attachment for message: {attachment_id}")
-        # Reconstruct the verbatim base64 (Approach B) then base64-decode ONCE to the original document
-        # bytes. read_attachment raises KeyError only on a corrupt/GC'd blob a live linkage points at.
-        try:
-            verbatim = "".join(
-                [chunk async for chunk in engine.store.read_attachment(attachment_id)]
-            )
-        except KeyError as exc:
-            raise HTTPException(404, f"attachment content unavailable: {attachment_id}") from exc
         audit_detail = {"message_id": message_id, "attachment_id": attachment_id}
 
         async def audit(action: str, **extra: str) -> None:
@@ -9097,7 +9092,7 @@ def create_app(
             )
 
         async def refuse(reason: str, answer: str) -> NoReturn:
-            # Each of this handler's two 422s is an attempted PHI read by an authorized actor, so it
+            # Each of this handler's 422s is an attempted PHI read by an authorized actor, so it
             # goes in the tamper-evident chain under its own action (BACKLOG #2387). No reader
             # filtering on attachment_download then counts it as a document that left. No
             # record_view, since nothing was viewed. Callers call this after their except block
@@ -9112,6 +9107,27 @@ def create_app(
                 attachment_id,
             )
             raise HTTPException(422, answer)
+
+        # Reconstruct the verbatim base64 (Approach B) then base64-decode ONCE to the original document
+        # bytes. A plain KeyError is an attachment gone since the linkage read, a 404. An
+        # AttachmentIntegrityError, a KeyError too, is stored chunks that decrypt but do not make
+        # up the document: refused below, after this except ends, and audited as the other 422s are
+        # (BACKLOG #5728).
+        verbatim: str | None
+        try:
+            verbatim = "".join(
+                [chunk async for chunk in engine.store.read_attachment(attachment_id)]
+            )
+        except AttachmentIntegrityError:
+            verbatim = None
+        except KeyError as exc:
+            raise HTTPException(404, f"attachment content unavailable: {attachment_id}") from exc
+        if verbatim is None:
+            await refuse(
+                "damaged",
+                "attachment content is damaged; restore the store from a backup taken before"
+                " the damage",
+            )
 
         try:
             body: bytes | None = base64.b64decode("".join(verbatim.split()), validate=True)
@@ -9304,12 +9320,20 @@ def create_app(
             # was filtered, or routed nowhere. Replaying is a no-op there; say so rather than report
             # a misleading 200/requeued=0 (and the store leaves its disposition intact — review M-2).
             # A message whose only Sends went into a pass-through inbound lands here too: its
-            # completion markers are never replayed (BACKLOG #1580), so name that case as well.
+            # completion markers are never replayed (BACKLOG #1580), so name that case as well. So
+            # does a message with a row still in flight and nothing else to re-queue: replay
+            # leaves it to its worker rather than re-send its delivered legs (BACKLOG #5730). And so
+            # does one whose rows changed while the replay ran: between two attempts of one SQL
+            # Server replay, or on Postgres an inflight row the replay saw that finished while it
+            # waited on the finalize lock (PR 3461 hold, item 6), so the text names that case and
+            # its remedy too.
             raise HTTPException(
                 409,
-                f"message {message_id} has no deliveries to replay "
-                "(it errored, was filtered, routed nowhere, or its only sends went into a"
-                " pass-through inbound, which replay never retransmits)",
+                f"replay re-queued nothing for message {message_id}. Causes include at least:"
+                " it errored, was filtered, routed nowhere, has a row still in flight, had the"
+                " bodies it would re-queue erased by retention, or its only sends went into a"
+                " pass-through inbound, which replay never retransmits; or its rows changed while"
+                " the replay ran, so check it and try again",
             )
         return ReplayResult(message_id=message_id, requeued=requeued)
 

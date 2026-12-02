@@ -153,6 +153,7 @@ from messagefoundry.store.crypto import (
     allows_unmarked,
     audit_key_id,
     cell_aad,
+    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
@@ -380,10 +381,11 @@ class UncommittedWriteError(RuntimeError):
 
 
 class AbandonedTransactionError(RuntimeError):
-    """A :func:`_writer_guard` found another block's transaction open and could not roll it back.
+    """A writer found another block's transaction open and could not roll it back
+    (:func:`_roll_back_abandoned`).
 
-    The guard refuses the writer rather than run it on a connection that may still hold that
-    transaction; the caller's write did not happen (BACKLOG #1803)."""
+    The writer is refused rather than run on a connection that may still hold that transaction;
+    the caller's write did not happen (BACKLOG #1803)."""
 
 
 def _warn_unsealable_orphans(skipped: list[Any], lane: str, what: str, missing: str) -> None:
@@ -426,6 +428,32 @@ def _log_dead_orphans(
     return len(killed)
 
 
+async def _roll_back_abandoned(db: aiosqlite.Connection) -> None:
+    """Roll back a transaction left open on the writer connection ``db``, with the writer lock held.
+
+    The entry check of :func:`_writer_guard`, whose docstring says why a transaction open at that
+    point is abandoned work and why it is rolled back rather than raised, and of
+    :func:`_writer_txn` before a ``BEGIN IMMEDIATE``. There a transaction left open would fail the
+    ``BEGIN`` once, an error the guard's callers never saw (PR 3461 hold, item 7). Raises
+    :class:`AbandonedTransactionError` if the transaction is still open after both rollbacks."""
+    if not db.in_transaction:
+        return
+    log.error(
+        "sqlite: writer lock taken with a transaction still open (a block let go of the lock"
+        " without closing it, or its rollback is still pending); rolling it back so this"
+        " writer neither commits it nor fails for it (BACKLOG #1803)"
+    )
+    if await _unwind_txn(db, role="writer"):
+        raise asyncio.CancelledError
+    if db.in_transaction:
+        await db.rollback()
+    if db.in_transaction:
+        raise AbandonedTransactionError(
+            "the writer connection still holds an abandoned transaction after the entry"
+            " rollback; refusing to run a writer that would join it (BACKLOG #1803)"
+        )
+
+
 @asynccontextmanager
 async def _writer_guard(db: aiosqlite.Connection, lock: asyncio.Lock) -> AsyncIterator[None]:
     """Hold ``lock`` over a SHORT writer and never let the block leave a transaction open.
@@ -463,23 +491,11 @@ async def _writer_guard(db: aiosqlite.Connection, lock: asyncio.Lock) -> AsyncIt
     statements would have. After a failure it most likely fails again, and that error propagates
     before the block runs. If the transaction is somehow still open after it, the guard raises
     :class:`AbandonedTransactionError`. In no case does the block run inside the stranger's
-    transaction, which is the torn write this guard exists to stop."""
+    transaction, which is the torn write this guard exists to stop. The entry check is
+    :func:`_roll_back_abandoned`, which :func:`_writer_txn` also runs before a
+    ``BEGIN IMMEDIATE``."""
     async with lock:
-        if db.in_transaction:
-            log.error(
-                "sqlite: writer lock taken with a transaction still open (a block let go of the lock"
-                " without closing it, or its rollback is still pending); rolling it back so this"
-                " writer neither commits it nor fails for it (BACKLOG #1803)"
-            )
-            if await _unwind_txn(db, role="writer"):
-                raise asyncio.CancelledError
-            if db.in_transaction:
-                await db.rollback()
-            if db.in_transaction:
-                raise AbandonedTransactionError(
-                    "the writer connection still holds an abandoned transaction after the entry"
-                    " rollback; refusing to run a writer that would join it (BACKLOG #1803)"
-                )
+        await _roll_back_abandoned(db)
         try:
             yield
             if db.in_transaction:
@@ -504,7 +520,10 @@ async def _writer_txn(
     read then fails that write with ``SQLITE_BUSY_SNAPSHOT`` rather than wait (BACKLOG #3078 F5).
     The ``asyncio`` lock already serializes this process, so only a block that must decide on a
     read across processes needs it: at least the first-administrator grant, and ``purge_state``,
-    whose read names the keys it evicts (BACKLOG #5734).
+    whose read names the keys it evicts (BACKLOG #5734). Before that ``BEGIN``, a transaction left
+    open on the connection is rolled back as :func:`_writer_guard` rolls it back on entry
+    (:func:`_roll_back_abandoned`), so a writer moved from the guard to ``immediate`` does not fail
+    once where the guard would have recovered (PR 3461 hold, item 7).
 
     **Every writer that opens an EXPLICIT transaction goes through here** — ``execute("BEGIN")``
     appears nowhere else on ``self._db``, and ``tests/test_writer_txn_is_the_only_begin.py`` keeps it
@@ -531,6 +550,8 @@ async def _writer_txn(
     NOTHING, so any path leaving the block between the ``BEGIN`` and the ``COMMIT`` has to
     ``rollback()`` itself first or it leaves the transaction open for the next writer."""
     async with lock:
+        if immediate:
+            await _roll_back_abandoned(db)
         try:
             if immediate:
                 await db.execute("BEGIN IMMEDIATE")
@@ -1363,6 +1384,128 @@ def inheriting_children(children: Iterable[tuple[str, str]]) -> list[tuple[str, 
     of the parent's documents, so a pass-through of a body with no handle costs no extra round
     trip in the write transaction (BACKLOG #5099)."""
     return [(child_id, body) for child_id, body in children if _may_hold_doc_ref(body)]
+
+
+#: How many chunk rows one page of :func:`read_attachment_pages` reads. A chunk holds at most
+#: :data:`~messagefoundry.parsing.binary.DETACH_CHUNK_BYTES` of plaintext, so a page bounds the
+#: ciphertext a read holds at once, where a single read of every row held the whole document.
+ATTACHMENT_READ_PAGE = 4
+
+
+class AttachmentIntegrityError(KeyError):
+    """:func:`read_attachment_pages` found an attachment's stored chunks do not make up the
+    document its header and content address name (BACKLOG #5728). A :class:`KeyError`, so a caller
+    that catches one still catches this."""
+
+
+#: An attachment header as :func:`read_attachment_pages` reads it: ``(total_bytes, created_at)``.
+AttachmentHeader = tuple[int, float]
+
+
+async def read_attachment_pages(
+    cipher: Cipher,
+    ref: str,
+    read_header: Callable[[], Awaitable[AttachmentHeader | None]],
+    fetch_page: Callable[[int], Awaitable[Sequence[tuple[int, str]]]],
+) -> AsyncIterator[str]:
+    """Yield attachment ``ref``'s chunks as plaintext, a page at a time, for every backend's
+    ``read_attachment`` (BACKLOG #5728). ``read_header()`` reads ``ref``'s header, or ``None``
+    when there is none, which raises the ``not found`` :class:`KeyError`.
+
+    A collection that landed during the read is a plain :class:`KeyError`, not damage. On an
+    :class:`AttachmentIntegrityError` the header is read again, and a header gone since the first
+    read, or put again since (a new ``created_at``: a content address can be collected and then
+    put again), raises that same ``not found`` :class:`KeyError`. A delivery then takes its retry
+    path, as for any missing attachment, rather than the internal-error policy that store damage
+    reaches. A collection deletes the header with its chunks, in one transaction, so the same
+    header still there means the chunks were lost under it, and the integrity error stands.
+
+    :func:`_read_attachment_pages` does the reading and says what it checks."""
+    header = await read_header()
+    if header is None:
+        raise KeyError(f"attachment {ref!r} not found")
+    try:
+        async for chunk in _read_attachment_pages(cipher, ref, header[0], fetch_page):
+            yield chunk
+    except AttachmentIntegrityError as exc:
+        if await read_header() == header:
+            raise
+        raise KeyError(f"attachment {ref!r} not found") from exc
+
+
+async def _read_attachment_pages(
+    cipher: Cipher,
+    ref: str,
+    total_bytes: int,
+    fetch_page: Callable[[int], Awaitable[Sequence[tuple[int, str]]]],
+) -> AsyncIterator[str]:
+    """Yield attachment ``ref``'s chunks as plaintext, a page at a time, for
+    :func:`read_attachment_pages`. ``fetch_page(seq)`` returns up to
+    :data:`ATTACHMENT_READ_PAGE` ``(seq, ciphertext)`` rows from ``seq`` on, in ``seq`` order, and
+    holds no connection once it returns. Each page decrypts off the event loop and outside any
+    read, so neither the loop nor a pooled connection waits on it: on a Transit pool when the
+    cipher makes a network round trip per call, as :func:`cipher_bulk_call` routes it, otherwise on
+    a worker thread.
+
+    Each page is its own read, so a garbage collection can land between two of them, or between
+    the header read that gave ``total_bytes`` and the first. Raises
+    :class:`AttachmentIntegrityError` on a missing ``seq``, as soon as the chunks pass
+    ``total_bytes``, and, after the last chunk, when their UTF-8 byte count falls short of it or
+    their SHA-256 is not ``ref``, the content address the put gave them. A consumer must not act on
+    the content before iteration ends."""
+
+    hasher = hashlib.sha256()
+
+    def _open(page: Sequence[tuple[int, str]]) -> list[tuple[str, int]]:
+        # Bound to (attachment_id, seq): a chunk relocated to another attachment/seq fails closed.
+        # Encoded and hashed here, off the loop, as the put hashed it. Pages run one at a time, in
+        # seq order, so the hasher sees the chunks in order.
+        opened = []
+        for seq, ct in page:
+            plain = cipher.decrypt(ct, aad=cell_aad("attachment_chunk", "ciphertext", ref, seq))
+            data = plain.encode("utf-8")
+            hasher.update(data)
+            opened.append((plain, len(data)))
+        return opened
+
+    expected = 0
+    seen = 0
+    while True:
+        page = await fetch_page(expected)
+        for offset, (seq, _) in enumerate(page):
+            if seq != expected + offset:
+                raise AttachmentIntegrityError(
+                    f"attachment {ref!r} incomplete: chunk {expected + offset} missing"
+                )
+        if page:
+            # A Transit call off the bounded Transit pools would hold a default-executor thread
+            # for its round trip, with no drain at stop (BACKLOG #3929).
+            if cipher_blocks_on_io(cipher):
+                opened = await cipher_bulk_call(cipher, _open, page)
+            else:
+                opened = await asyncio.to_thread(_open, page)
+            for plain, size in opened:
+                seen += size
+                if seen > total_bytes:
+                    # Refused here, so rows past the header's length are not all read and held.
+                    raise AttachmentIntegrityError(
+                        f"attachment {ref!r} damaged: its chunks pass its {total_bytes} bytes"
+                    )
+                yield plain
+            expected += len(page)
+        # A short page is the last; a full one that reaches the header's length needs no
+        # further, empty, read. Rows past that length are left unread, and the hash below still
+        # refuses a header whose length was cut short.
+        if len(page) < ATTACHMENT_READ_PAGE or seen == total_bytes:
+            break
+    if seen != total_bytes:
+        raise AttachmentIntegrityError(
+            f"attachment {ref!r} incomplete: {seen} of {total_bytes} bytes"
+        )
+    if hasher.hexdigest() != ref.lower():
+        raise AttachmentIntegrityError(
+            f"attachment {ref!r} damaged: its content does not match its address"
+        )
 
 
 @dataclass(frozen=True)
@@ -15042,25 +15185,34 @@ class MessageStore:
         """Yield the detached document's chunks back as **decrypted plaintext**, in ``seq`` order — the
         exact VERBATIM slices that were put (Approach B: no decode/encode, so concatenating them
         reconstructs the exact OBX-5.5 value byte-for-byte). Raises :class:`KeyError` if the attachment
-        does not exist (corruption, or already GC'd at ``refcount=0``). Streams one chunk at a time (the
-        whole document is never held in one buffer); the pooled read runs on one consistent WAL snapshot."""
+        does not exist (corruption, or already GC'd at ``refcount=0``), or as
+        :func:`read_attachment_pages` says, which reads the chunks a page at a time.
+
+        Each page is its own read, and no read is held across a yield or a decrypt (BACKLOG #5728,
+        S04-53): on ``:memory:`` a read holds the writer lock, so a consumer that touched the store
+        mid-stream would wait on itself, and on the pool a slow consumer held one of its few
+        connections and a WAL snapshot for the whole document."""
         self._require_streaming_attachments()
-        async with self._read() as conn:
-            cur = await conn.execute("SELECT 1 FROM attachment WHERE id=?", (ref,))
-            if await cur.fetchone() is None:
-                raise KeyError(f"attachment {ref!r} not found")
-            cur = await conn.execute(
-                "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=? ORDER BY seq",
-                (ref,),
-            )
-            async for row in cur:
-                # Bound to (attachment_id, seq) — a chunk relocated to another attachment/seq fails closed.
-                yield (
-                    await self._adecrypt(
-                        row["ciphertext"],
-                        aad=cell_aad("attachment_chunk", "ciphertext", ref, row["seq"]),
-                    )
+
+        async def _header() -> AttachmentHeader | None:
+            async with self._read() as conn:
+                cur = await conn.execute(
+                    "SELECT total_bytes, created_at FROM attachment WHERE id=?", (ref,)
                 )
+                row = await cur.fetchone()
+            return None if row is None else (int(row["total_bytes"]), float(row["created_at"]))
+
+        async def _page(seq: int) -> list[tuple[int, str]]:
+            async with self._read() as conn:
+                cur = await conn.execute(
+                    "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=? AND seq>=?"
+                    " ORDER BY seq LIMIT ?",
+                    (ref, seq, ATTACHMENT_READ_PAGE),
+                )
+                return [(int(r["seq"]), str(r["ciphertext"])) for r in await cur.fetchall()]
+
+        async for chunk in read_attachment_pages(self._cipher, ref, _header, _page):
+            yield chunk
 
     async def attachments_for(
         self, message_id: str, *, include_inherited: bool = False
@@ -18439,7 +18591,8 @@ class MessageStore:
         """Re-queue a message for re-processing/re-delivery (attempts reset) — the message-level
         recovery path. **Two modes, by whether anything is stuck:**
 
-        - **Recover** — if the message has any ``dead`` or ``pending`` row, re-queue **only** those.
+        - **Recover** — if the message has any ``dead``, ``pending`` or ``inflight`` row, re-queue
+          **only** the ``dead`` and ``pending`` ones.
           This re-runs a failed delivery, a dead-lettered ingress/routed row (a router/transform code
           error, an undecryptable raw, a removed handler), and kicks a backing-off head to retry now.
           Crucially it **never re-pends a ``done`` sibling** — a Step-B message can hold a delivered
@@ -18467,6 +18620,13 @@ class MessageStore:
         Excluding it would fall through to RE-SEND and re-transmit the message's *delivered* siblings,
         which the operator did not ask for — a worse outcome than doing nothing.
 
+        **An ``inflight`` row counts as stuck too** (BACKLOG #5730), though RECOVER never re-queues
+        it. A message whose sibling a worker holds is still moving: leaving that row out of the count
+        made such a message read as fully delivered, so RE-SEND re-pended its delivered legs while
+        the sibling was still being delivered. With it counted, RECOVER re-queues any ``dead`` or
+        ``pending`` row and leaves the ``inflight`` one to its worker, and a message with nothing else
+        stuck returns 0.
+
         **A pass-through completion marker is never re-queued either** (:data:`_NOT_PT_MARKER`,
         BACKLOG #1580). It is bookkeeping on an inbound-only lane that no delivery worker drains, so a
         re-pended marker held a delivered parent at ``ROUTED`` until the startup sweep flipped it to
@@ -18479,10 +18639,18 @@ class MessageStore:
         replay (BACKLOG #2624, :data:`OperatorAudit`)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        # BEGIN IMMEDIATE (BACKLOG #5730): the count decides RECOVER or RE-SEND, so a writer in
+        # another process must not change one of the message's rows between it and the UPDATE.
+        # The asyncio lock covers only this process.
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             cur = await self._db.execute(
-                "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?)",
-                (message_id, OutboxStatus.DEAD.value, OutboxStatus.PENDING.value),
+                "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
+                (
+                    message_id,
+                    OutboxStatus.DEAD.value,
+                    OutboxStatus.PENDING.value,
+                    OutboxStatus.INFLIGHT.value,
+                ),
             )
             row = await cur.fetchone()
             stuck = int(row["n"]) if row else 0
@@ -19011,13 +19179,17 @@ class MessageStore:
             where.append("destination_name=?")
             params.append(destination_name)
         clause = " AND ".join(where)
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        # BEGIN IMMEDIATE (BACKLOG #5731): the SELECT names the messages the status writes and
+        # events go to, so a writer in another process must not change one of the rows it read, at
+        # least by a replay or a retention erase, before the UPDATE. The asyncio lock covers only
+        # this process, and the SELECT used to run before any transaction began.
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             cur = await self._db.execute(
                 f"SELECT DISTINCT message_id FROM queue WHERE {clause}", tuple(params)
             )
             message_ids = [r["message_id"] for r in await cur.fetchall()]
             if not message_ids:
-                await self._commit_operator_noop(written, audit, 0)
+                await self._close_operator_noop_txn(written, audit, 0)
                 return 0
             # All-or-nothing, matching the SQL Server backend's atomicity.
             upd = await self._db.execute(
@@ -19061,7 +19233,10 @@ class MessageStore:
         with the cancel (BACKLOG #2624, :data:`OperatorAudit`)."""
         audit = require_mutation_audit(audit, "store.cancel_queued")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        # BEGIN IMMEDIATE: the SELECT names the rows that get events and finalize, so an engine shard
+        # in another process must not claim one before the UPDATE (BACKLOG #5732). Not ``UPDATE ...
+        # RETURNING``, which needs SQLite 3.35, newer than some system libraries a Linux Python links.
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             # The claim's own lane predicate (stage, destination_name, status), so the head query seeks
             # ix_queue_fifo_out_seq in rowid order; only outbound rows carry a destination_name anyway.
             where = ["stage=?", "destination_name=?", "status=?"]
@@ -19081,25 +19256,38 @@ class MessageStore:
             if top_only:
                 query += " LIMIT 1"
             cur = await self._db.execute(query, tuple(params))
-            rows = await cur.fetchall()
+            rows = list(await cur.fetchall())
             if not rows:
-                await self._commit_operator_noop(written, audit, 0)
+                await self._close_operator_noop_txn(written, audit, 0)
                 return 0
-            ids = [r["id"] for r in rows]
-            placeholders = ",".join("?" * len(ids))
-            await self._db.execute(
-                f"UPDATE queue SET status=?, updated_at=? WHERE id IN ({placeholders})",
-                (OutboxStatus.CANCELLED.value, now, *ids),
+            if top_only:
+                where.append("id=?")
+                params.append(rows[0]["id"])
+            # The lane predicate rather than an id list, so a deep queue cannot exceed SQLite's
+            # bound-variable limit; it carries the PENDING term in both forms.
+            upd = await self._db.execute(
+                f"UPDATE queue SET status=?, updated_at=? WHERE {' AND '.join(where)}",
+                (OutboxStatus.CANCELLED.value, now, *params),
             )
+            cancelled = upd.rowcount
+            if cancelled != len(rows):
+                # The writer lock and BEGIN IMMEDIATE leave no writer that could change a row
+                # between the SELECT and this write, so a different count means the two did not
+                # name the same rows. Raising rolls the cancel back rather than write events and a
+                # finalize for rows it did not cancel.
+                raise RuntimeError(
+                    f"cancel_queued: the guarded write cancelled {cancelled} row(s) where the read"
+                    f" named {len(rows)}; rolling the cancel back"
+                )
             for r in rows:
                 await self._event(
                     r["message_id"], "cancelled", destination_name, "manual purge", now
                 )
             for message_id in {r["message_id"] for r in rows}:
                 await self._maybe_finalize_message(message_id, now)
-            await self._append_operator_audit(written, audit, len(ids))
+            await self._append_operator_audit(written, audit, cancelled)
             await self._commit()
-            return len(ids)
+            return cancelled
 
     # --- read helpers (for API / console / tests) ----------------------------
 
@@ -20280,14 +20468,19 @@ class MessageStore:
         audits = operator_audits(audit, result)
         written.add(audits, await self._append_audits(audits, now=written.now))
 
-    async def _commit_operator_noop[R](
+    async def _close_operator_noop_txn[R](
         self, written: AuditedWrite, audit: OperatorAudit[R], result: R
     ) -> None:
-        """Audit an operator mutation that found nothing to change (BACKLOG #2624). Its row may be
-        the only write, so commit only when there is one: a bare commit would count a transaction."""
-        await self._append_operator_audit(written, audit, result)
-        if self._db.in_transaction:
-            await self._commit()
+        """Audit an operator mutation that found nothing to change (BACKLOG #2624), inside a
+        :func:`_writer_txn` block, whose ``BEGIN`` has already opened the transaction. The audit
+        row, if any, commits in it. With none, it closes without a commit, which would count a
+        transaction that wrote nothing. :meth:`_append_operator_audit`, with that one branch."""
+        audits = operator_audits(audit, result)
+        if not audits:
+            await self._db.rollback()
+            return
+        written.add(audits, await self._append_audits(audits, now=written.now))
+        await self._commit()
 
     @staticmethod
     def _audit_where(

@@ -287,6 +287,12 @@ async def test_replay_no_deliveries_is_409_and_preserves_error(
     )
     r = await client.post(f"/messages/{mid}/replay")
     assert r.status_code == 409
+    # PR 3461 hold, item 6: the text holds for every 0, a replay whose rows changed under it too.
+    detail = r.json()["detail"]
+    assert detail.startswith(
+        f"replay re-queued nothing for message {mid}. Causes include at least:"
+    )
+    assert detail.endswith("; or its rows changed while the replay ran, so check it and try again")
     row = await engine.store.get_message(mid)
     assert row is not None
     assert row["status"] == MessageStatus.ERROR.value  # disposition intact

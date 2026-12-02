@@ -33,9 +33,11 @@ fencing yet — but per-message finalize, the audit chain, and schema init are s
   batches can hold overlapping id sets and take the same two locks in opposite orders. **Adding a new
   multi-message finalizer? Sort, or use :meth:`_lock_finalize_batch`.** The
   per-message lock only mutually-excludes finalize-vs-finalize; the direct ``messages.status`` writers
-  (``handoff``/``route_handoff``/``replay``/``replay_dead``) are pipeline-ordered to never overlap a
-  finalize for the same id (the router produces the routed rows a later transform consumes+finalizes),
-  so they don't take it — narrower than SQLite's global single-writer lock, but safe by ordering.
+  ``handoff``/``route_handoff`` are pipeline-ordered to never overlap a finalize for the same id (the
+  router produces the routed rows a later transform consumes+finalizes), so they don't take it —
+  narrower than SQLite's global single-writer lock, but safe by ordering. At least the operator
+  writers ``replay``, ``replay_dead`` and ``resend_to`` can overlap one, so they take it before
+  their status write (BACKLOG #5730, #5731, #5691).
 * **M-6** — every multi-statement write runs inside ``async with conn.transaction():`` (asyncpg
   auto-rolls-back on exception), so a failed statement can't strand a half-open txn on a pooled
   connection.
@@ -252,6 +254,7 @@ from messagefoundry.store.store import (
     AD_ROLE_MAP,
     AD_SCOPE_MAP,
     ANY_CLAIM_OWNER,
+    ATTACHMENT_READ_PAGE,
     AUDIT_KEY_EPOCH_ACTION,
     GLOBAL_SESSION_EPOCH_SQL,
     LOGIN_ADDRESS_RESET_MARKER,
@@ -279,6 +282,7 @@ from messagefoundry.store.store import (
     AlertSummary,
     AppendedAuditRow,
     ApprovalRow,
+    AttachmentHeader,
     AuditAppend,
     AuditedWrite,
     AuditVerdict,
@@ -411,6 +415,7 @@ from messagefoundry.store.store import (
     passkey_set_matches,
     password_change,
     raise_account_epoch,
+    read_attachment_pages,
     read_newest_keyed_audit_row,
     read_transit_bound_attestation_rows,
     reauth_stamp,
@@ -8480,20 +8485,32 @@ class PostgresStore(ServerCipherWalk):
     async def read_attachment(self, ref: str) -> AsyncIterator[str]:
         """Yield the detached document's chunks back as decrypted plaintext, in ``seq`` order — the exact
         verbatim slices that were put (Approach B: concatenating them reconstructs OBX-5.5 byte-for-byte).
-        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd)."""
-        async with self._timed_acquire() as conn:
-            if await conn.fetchval("SELECT 1 FROM attachment WHERE id=$1", ref) is None:
-                raise KeyError(f"attachment {ref!r} not found")
-            rows = await conn.fetch(
-                "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=$1 ORDER BY seq",
-                ref,
-            )
-        for r in rows:
-            yield (
-                await self._adecrypt(
-                    r["ciphertext"], aad=cell_aad("attachment_chunk", "ciphertext", ref, r["seq"])
+        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd), or as
+        :func:`~messagefoundry.store.store.read_attachment_pages` says. Its reads are separate
+        statements, so a GC between two of them must not read as an empty or short document, and
+        a page at a time, so the whole document's ciphertext is not held at once (BACKLOG #5728,
+        S03-23)."""
+
+        async def _header() -> AttachmentHeader | None:
+            async with self._timed_acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT total_bytes, created_at FROM attachment WHERE id=$1", ref
                 )
-            )
+            return None if row is None else (int(row["total_bytes"]), float(row["created_at"]))
+
+        async def _page(seq: int) -> list[tuple[int, str]]:
+            async with self._timed_acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=$1"
+                    " AND seq>=$2 ORDER BY seq LIMIT $3",
+                    ref,
+                    seq,
+                    ATTACHMENT_READ_PAGE,
+                )
+            return [(int(r["seq"]), str(r["ciphertext"])) for r in rows]
+
+        async for chunk in read_attachment_pages(self._cipher, ref, _header, _page):
+            yield chunk
 
     async def attachments_for(
         self, message_id: str, *, include_inherited: bool = False
@@ -8962,31 +8979,106 @@ class PostgresStore(ServerCipherWalk):
         *,
         audit: OperatorAudit[int],
     ) -> int:
-        """Re-queue a message for re-processing/re-delivery (attempts reset). Two modes: **recover**
-        any ``dead``/``pending`` row (never a ``done`` sibling — the M-2 hazard), else **re-send** the
-        ``done`` rows. ``cancelled`` rows are never touched. Returns rows requeued.
+        """Re-queue a message for re-processing/re-delivery (attempts reset). Two modes: while any
+        row is ``dead``, ``pending`` or ``inflight``, **recover** the ``dead``/``pending`` ones (never
+        a ``done`` sibling — the M-2 hazard — and never the ``inflight`` row a worker holds), else
+        **re-send** the ``done`` rows. ``cancelled`` rows are never touched. Returns rows requeued.
 
         A row whose body retention has ERASED is never re-queued (:data:`_REPLAYABLE_BODY`, BACKLOG
         #1560), and the ``delivered_keys`` DELETE carries the same predicate so it never drops the
         idempotency entry of a row the UPDATE skipped. Mirrors :meth:`MessageStore.replay`, whose
         docstring carries the reasoning — including why the ``stuck`` count deliberately does not.
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
-        ``audit``'s row commits with the replay (BACKLOG #2624)."""
+        ``audit``'s row commits with the replay (BACKLOG #2624).
+
+        BACKLOG #5730: the message's ``dead`` and ``pending`` rows, the ones recover re-queues, are
+        locked first, in ``seq`` order. When there are none, one unlocked read checks for an
+        ``inflight`` row. Then the finalize lock is taken, and only then is the ``stuck`` count
+        read, ``inflight`` included. The replay recovers when that read found an ``inflight`` row
+        or the count is not 0, so an ``inflight`` row that completes while the replay waits on the
+        finalize lock still leaves it in recover mode, and its ``done`` sibling is not re-sent.
+        No ``inflight`` row is locked: every finalizing write that finishes one takes the finalize
+        lock before it commits, and this transaction holds that lock until its own commit, so no
+        finalizer that read the queue before this commit can write a terminal status over the one
+        written here. ``handoff`` and ``route_handoff`` take no finalize lock and write the
+        message's status as they consume an ``inflight`` row; the module header says why pipeline
+        order keeps them clear of a finalize. An ``inflight`` row is not held, so one its writer
+        commits back to ``pending`` while the replay waits, or a ``pending`` row a handoff commits
+        meanwhile, is matched by the UPDATE and re-queued with its attempts and backoff reset, as
+        any ``pending`` row is. Rows, then the finalize lock, then the message row is the order the
+        finalizing writers take (at least a completion and ``cancel_queued``). A ``pending``
+        row is locked before the finalize lock: left unlocked, the UPDATE would lock it while
+        holding the finalize lock, and a cancel or completion holding that row and waiting on the
+        finalize lock would deadlock it.
+
+        No ``done`` row is locked before the finalize lock (PR 3461 hold, items 1 and 2). Re-send
+        then locks the message row ``FOR NO KEY UPDATE``, and its DELETE and UPDATE lock the
+        ``done`` rows after it. That is the order :meth:`purge_message_bodies` takes: it writes
+        the message row before its ``done`` and ``cancelled`` outbound rows and its ``dead``
+        RESPONSE rows, with no finalize lock. So a purge that runs while the replay waits on the
+        finalize lock commits, and a re-send that starts after the purge took the message row
+        waits for it and then finds nothing replayable. ``FOR UPDATE`` is not used, because a
+        :meth:`resend_to` waiting on the finalize lock holds a key-share lock on the message row
+        for its queue INSERT's foreign key, and ``FOR UPDATE`` would wait on it.
+
+        Cycles that remain, each ending in 40P01 and one of the two rolled back, at least:
+        recover's first read locks a ``dead`` RESPONSE row before the message row, the reverse of
+        the purge's order, as main's recover UPDATE did; a row that became ``pending`` after the
+        first read, or a ``pending`` row inserted after it, is met by the UPDATE while the
+        finalize lock is held, so a writer holding that row and waiting on the finalize lock closes
+        a cycle; and re-send's UPDATE locks ``done`` rows while holding the finalize lock, so a
+        completion that rewrites a ``done`` row and then waits on the finalize lock closes one too.
+
+        A ``SKIP LOCKED`` claim passes over a locked pending head until this transaction ends. A
+        per-row claim that takes the next row, :meth:`claim_next_fifo` (at least the per-lane
+        workers and the batch top-up), can then deliver the row behind that head first, message
+        N+1 before N, while :meth:`claim_fifo_heads` claims nothing on that lane until the commit.
+        A row inserted after the locking read is not locked by it. The transaction is pinned to
+        READ COMMITTED, as the finalizer's is, because its statements wait on those locks and each
+        must then read what committed meanwhile (BACKLOG #5674)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, self._timed_acquire() as conn, conn.transaction():
+        async with (
+            AuditedWrite(now) as written,
+            self._timed_acquire() as conn,
+            conn.transaction(isolation=_FINALIZE_ISOLATION),
+        ):
+            recover_statuses = [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value]
+            stuck_statuses = [*recover_statuses, OutboxStatus.INFLIGHT.value]
+            # Only the rows recover re-queues: never an inflight row, which a worker's own writes
+            # lock, and never a done row, which the purge locks after the message row.
+            locked = await conn.fetch(
+                "SELECT id FROM queue WHERE message_id=$1 AND status = ANY($2::text[])"
+                " ORDER BY seq FOR UPDATE",
+                message_id,
+                recover_statuses,
+            )
+            # Unlocked: an inflight row seen here keeps the replay in recover mode even if it
+            # completes while the replay waits on the finalize lock below.
+            inflight = (
+                not locked
+                and await conn.fetchrow(
+                    "SELECT 1 FROM queue WHERE message_id=$1 AND status=$2 LIMIT 1",
+                    message_id,
+                    OutboxStatus.INFLIGHT.value,
+                )
+                is not None
+            )
+            await self._lock_finalize_batch(conn, (message_id,))
             stuck_row = await conn.fetchrow(
                 "SELECT COUNT(*) AS n FROM queue WHERE message_id=$1 AND status = ANY($2::text[])",
                 message_id,
-                [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value],
+                stuck_statuses,
             )
-            stuck = int(stuck_row["n"]) if stuck_row else 0
-            replay_from = (
-                [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value]
-                if stuck
-                else [OutboxStatus.DONE.value]
-            )
+            stuck = inflight or (int(stuck_row["n"]) if stuck_row else 0) > 0
+            replay_from = recover_statuses if stuck else [OutboxStatus.DONE.value]
             if not stuck:
+                # The message row before its done rows, the purge's order. NO KEY UPDATE, never
+                # FOR UPDATE: a resend_to waiting on the finalize lock holds this row's key-share
+                # lock for its queue INSERT's foreign key, which FOR UPDATE would wait on.
+                await conn.execute(
+                    "SELECT 1 FROM messages WHERE id=$1 FOR NO KEY UPDATE", message_id
+                )
                 # RE-SEND branch (H2): drop the idempotency-ledger entries of THIS message's DONE
                 # rows (the exact set re-pended below) so a deliberate re-send is NOT skip-and-
                 # completed as a crash-re-run duplicate. Scoped to this message only.
@@ -9416,37 +9508,38 @@ class PostgresStore(ServerCipherWalk):
         ``pending`` with attempts reset, revert each affected message from ``error`` to ``routed``.
         Scoped to ``stage='outbound'`` to match the dead-letter view. Returns rows requeued.
 
-        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560).
-        Unlike the SQLite and SQL Server backends this spells its two statements out separately, so the
-        predicate is written TWICE on purpose: the affected message set comes from the ``SELECT
-        DISTINCT``, and guarding only the UPDATE would revert a purged message from ``ERROR`` to
-        ``ROUTED`` with nothing re-queued. ``tests/test_replay_erased_body_scope.py`` pins both. The
-        pass-through marker exclusion (:data:`_NOT_PT_MARKER`, BACKLOG #1580) is written twice for the
-        same reason, and the same file pins it. ``audit``'s row commits with the replay, zero
-        included (BACKLOG #2624)."""
+        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560),
+        and so is a pass-through marker (:data:`_NOT_PT_MARKER`, BACKLOG #1580). ``audit``'s row
+        commits with the replay, zero included (BACKLOG #2624).
+
+        BACKLOG #5731: ONE statement picks, locks and re-queues the rows, and the affected messages
+        are the ones its ``RETURNING`` names, so a row another writer changed after the pick read it
+        (at least another replay or a retention erase) is neither re-queued nor counted, and its
+        message is not reverted. The row locks are taken in ``seq`` order, then the finalize locks in
+        canonical order, then each message's status, the order the finalizing writers take them (at
+        least a completion and ``cancel_queued``). :meth:`purge_message_bodies` takes no finalize
+        lock and writes the message row before its ``done`` and ``cancelled`` rows; this locks only
+        ``dead`` outbound rows, which the purge does not write, so the two share no row lock to take
+        in opposite orders. Under the
+        finalize lock no finalizer that read the queue before this commit can write a terminal status
+        over the ``routed`` written here. Pinned to READ COMMITTED, as the finalizer's is, because the
+        locked read re-checks each row a concurrent writer committed and the later statements wait on
+        those locks (BACKLOG #5674)."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, self._timed_acquire() as conn, conn.transaction():
-            ids = await conn.fetch(
-                "SELECT DISTINCT message_id FROM queue WHERE stage=$1 AND status=$2"
-                " AND ($3::text IS NULL OR channel_id=$3)"
-                f" AND ($4::text IS NULL OR destination_name=$4) AND ({_REPLAYABLE_BODY})"
-                f" AND {_NOT_PT_MARKER}",
-                Stage.OUTBOUND.value,
-                OutboxStatus.DEAD.value,
-                channel_id,
-                destination_name,
-            )
-            message_ids = [r["message_id"] for r in ids]
-            if not message_ids:
-                await self._append_operator_audit(conn, written, audit, 0)
-                return 0
-            result = await conn.execute(
-                "UPDATE queue SET status=$1, attempts=0, worker_deaths=0, next_attempt_at=$2,"
-                " last_error=NULL, updated_at=$2 WHERE stage=$3 AND status=$4"
+        async with (
+            AuditedWrite(now) as written,
+            self._timed_acquire() as conn,
+            conn.transaction(isolation=_FINALIZE_ISOLATION),
+        ):
+            rows = await conn.fetch(
+                "WITH picked AS (SELECT id FROM queue WHERE stage=$3 AND status=$4"
                 " AND ($5::text IS NULL OR channel_id=$5)"
                 f" AND ($6::text IS NULL OR destination_name=$6) AND ({_REPLAYABLE_BODY})"
-                f" AND {_NOT_PT_MARKER}",
+                f" AND {_NOT_PT_MARKER} ORDER BY seq FOR UPDATE)"
+                " UPDATE queue SET status=$1, attempts=0, worker_deaths=0, next_attempt_at=$2,"
+                " last_error=NULL, updated_at=$2 FROM picked WHERE queue.id = picked.id"
+                " RETURNING queue.message_id",
                 OutboxStatus.PENDING.value,
                 now,
                 Stage.OUTBOUND.value,
@@ -9454,7 +9547,13 @@ class PostgresStore(ServerCipherWalk):
                 channel_id,
                 destination_name,
             )
-            count = _rowcount(result)
+            message_ids = sorted({r["message_id"] for r in rows})
+            # The events first, as cancel_queued writes its own, so no finalize lock is held
+            # while each detail is sealed.
+            for message_id in message_ids:
+                await self._event(conn, message_id, "replayed", None, "dead-letter replay", now)
+            if message_ids:
+                await self._lock_finalize_batch(conn, message_ids)
             for message_id in message_ids:
                 await conn.execute(
                     "UPDATE messages SET status=$1, error=NULL WHERE id=$2 AND status=$3",
@@ -9462,9 +9561,8 @@ class PostgresStore(ServerCipherWalk):
                     message_id,
                     MessageStatus.ERROR.value,
                 )
-                await self._event(conn, message_id, "replayed", None, "dead-letter replay", now)
-            await self._append_operator_audit(conn, written, audit, count)
-        return count
+            await self._append_operator_audit(conn, written, audit, len(rows))
+        return len(rows)
 
     async def cancel_queued(
         self,
@@ -9488,37 +9586,37 @@ class PostgresStore(ServerCipherWalk):
         # 0059). Not next_attempt_at first: mark_failed pushes a failed head's next_attempt_at past the
         # younger rows behind it, so that key would pick a healthy younger row and leave the
         # backing-off head blocking the lane (vault BACKLOG #2754).
-        query = (
-            "SELECT id, message_id FROM queue"
-            " WHERE stage=$4 AND destination_name=$1 AND status=$2"
-            " AND ($3::text IS NULL OR channel_id=$3)"
-            " ORDER BY seq"
+        lane = (
+            "stage=$4 AND destination_name=$1 AND status=$2 AND ($3::text IS NULL OR channel_id=$3)"
         )
-        if top_only:
-            query += " LIMIT 1"
+        # One guarded write (BACKLOG #5732): READ COMMITTED re-checks ``status`` on a row a concurrent
+        # claim changed, so that row is skipped and not counted. A head claimed after the subquery
+        # picked it returns no row. A claim committed before the pick is not the head: the head is
+        # the oldest PENDING row.
+        target = f"id=(SELECT id FROM queue WHERE {lane} ORDER BY seq LIMIT 1) AND status=$2"
         # BACKLOG #2624: ``audit``'s row commits with the cancel, zero included.
         async with (
             AuditedWrite(now) as written,
             self._timed_acquire() as conn,
             conn.transaction(isolation=_FINALIZE_ISOLATION),
         ):
-            rows = await conn.fetch(
-                query,
-                destination_name,
-                OutboxStatus.PENDING.value,
-                channel_id,
-                Stage.OUTBOUND.value,
+            # RETURNING promises no order; the events keep the queue's.
+            rows = sorted(
+                await conn.fetch(
+                    f"UPDATE queue SET status=$5, updated_at=$6 WHERE {target if top_only else lane}"
+                    " RETURNING id, message_id, seq",
+                    destination_name,
+                    OutboxStatus.PENDING.value,
+                    channel_id,
+                    Stage.OUTBOUND.value,
+                    OutboxStatus.CANCELLED.value,
+                    now,
+                ),
+                key=lambda r: r["seq"],
             )
             if not rows:
                 await self._append_operator_audit(conn, written, audit, 0)
                 return 0
-            ids = [r["id"] for r in rows]
-            await conn.execute(
-                "UPDATE queue SET status=$1, updated_at=$2 WHERE id = ANY($3::text[])",
-                OutboxStatus.CANCELLED.value,
-                now,
-                ids,
-            )
             for r in rows:
                 await self._event(
                     conn,
@@ -9533,8 +9631,8 @@ class PostgresStore(ServerCipherWalk):
             await self._lock_finalize_batch(conn, (r["message_id"] for r in rows))
             for message_id in {r["message_id"] for r in rows}:
                 await self._maybe_finalize_message(conn, message_id, now)
-            await self._append_operator_audit(conn, written, audit, len(ids))
-        return len(ids)
+            await self._append_operator_audit(conn, written, audit, len(rows))
+        return len(rows)
 
     # --- read helpers (API / console) ----------------------------------------
 

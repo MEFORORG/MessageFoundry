@@ -1167,6 +1167,104 @@ async def test_gzip_of_a_non_svg_document_is_served_byte_for_byte(
     assert "sanitized-svg" not in (row["detail"] or "")
 
 
+@pytest.mark.parametrize(
+    ("chunks", "dropped"),
+    [
+        (["U1lOVEhF", "VElDLWRhbWFnZWQ="], " AND seq=1"),  # decodable leftover: main served it
+        (["U1lOVEhFVElD", "LWRhbWFnZWQ"], " AND seq=0"),  # undecodable leftover: main's 422
+        (["U1lOVEhF", "VElDLWRhbWFnZWQ="], ""),  # no chunks left: main served nothing, as a 200
+    ],
+    ids=["decodable-leftover", "undecodable-leftover", "no-chunks"],
+)
+async def test_damaged_stored_chunks_are_refused_and_audited_as_a_refusal(
+    engine: Engine,
+    client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+    chunks: list[str],
+    dropped: str,
+) -> None:
+    """Hold item C on PR 3461: stored chunks that do not make up their document (an
+    AttachmentIntegrityError, BACKLOG #5728) are a 422 with an ``attachment_download_refused`` row
+    and a WARNING, as the route's other refusals are, never the plain 404 a missing attachment gets,
+    which writes neither."""
+    ref = await engine.store.put_attachment(chunks, "application/pdf")
+    mid = await engine.store.enqueue_ingress(channel_id="ch1", raw=ADT, attachment_refs=[ref])
+    db: Any = engine.store._db  # type: ignore[attr-defined]
+    await db.execute(f"DELETE FROM attachment_chunk WHERE attachment_id=?{dropped}", (ref,))
+    await db.commit()
+    with caplog.at_level(logging.WARNING):
+        r = await client.get(f"/messages/{mid}/attachments/{ref}")
+    assert r.status_code == 422
+    # PR 3461 hold, item 8: the refusal names its remedy.
+    assert r.json()["detail"] == (
+        "attachment content is damaged; restore the store from a backup taken before the damage"
+    )
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "attachment download refused: damaged" in logged
+    assert "U1lOVEhF" not in logged
+    await _assert_one_refusal_row(engine, mid, ref, "damaged")
+
+
+@pytest.mark.parametrize("swap", [True, False], ids=["moved", "altered"])
+async def test_a_chunk_that_does_not_decrypt_is_a_500_with_no_audit_row(
+    engine: Engine, caplog: pytest.LogCaptureFixture, swap: bool
+) -> None:
+    """PR 3461 hold, item 5. A chunk that does not decrypt under store encryption, one moved to
+    another ``seq`` or one altered, is not the ``damaged`` refusal: the route answers 500, logs an
+    ERROR, and writes no audit row. The docs say so rather than imply the refusal's audit row. The
+    cell-bound writer, ``aad_bind``'s default: under the v1 writer a moved chunk still decrypts,
+    and the content hash then refuses it as ``damaged``."""
+    from messagefoundry.store.crypto import generate_key, make_cipher
+
+    engine.store._cipher = make_cipher(generate_key(), write_v2=True)  # type: ignore[attr-defined]
+    ref = await engine.store.put_attachment(["U1lOVEhF", "VElDLWRhbWFnZWQ="], "application/pdf")
+    mid = await engine.store.enqueue_ingress(channel_id="ch1", raw=ADT, attachment_refs=[ref])
+    db: Any = engine.store._db  # type: ignore[attr-defined]
+    if swap:  # the two chunks trade places, one step at a time under the (id, seq) key
+        for frm, to in ((0, 2), (1, 0), (2, 1)):
+            await db.execute(
+                "UPDATE attachment_chunk SET seq=? WHERE attachment_id=? AND seq=?", (to, ref, frm)
+            )
+    else:
+        await db.execute(
+            "UPDATE attachment_chunk SET ciphertext = ciphertext || 'x'"
+            " WHERE attachment_id=? AND seq=0",
+            (ref,),
+        )
+    await db.commit()
+    transport = httpx.ASGITransport(
+        app=create_app(engine, allow_no_auth=True), raise_app_exceptions=False
+    )
+    with caplog.at_level(logging.WARNING):
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            r = await c.get(f"/messages/{mid}/attachments/{ref}")
+    assert r.status_code == 500
+    errors = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert any(rec.name.startswith("messagefoundry.api") for rec in errors), caplog.text
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "U1lOVEhF" not in logged and "VElDLWRhbWFnZWQ" not in logged
+    assert await engine.store.list_audit() == []
+
+
+async def test_an_attachment_gone_since_the_linkage_read_is_still_a_404(
+    engine: Engine, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control for the test above: the read's plain KeyError, an attachment collected after
+    the linkage read found it, stays the 404 and writes no download or refusal row."""
+    mid, ref = await _seed_streaming(engine)
+
+    async def collected(attachment_id: str) -> AsyncIterator[str]:
+        raise KeyError(f"attachment {attachment_id!r} not found")
+        yield ""  # pragma: no cover - makes this an async generator, as the store's read is
+
+    monkeypatch.setattr(engine.store, "read_attachment", collected)
+    r = await client.get(f"/messages/{mid}/attachments/{ref}")
+    assert r.status_code == 404
+    assert r.json()["detail"] == f"attachment content unavailable: {ref}"
+    audit = await engine.store.list_audit()
+    assert not [a for a in audit if a["action"].startswith("attachment_download")]
+
+
 # NOTE: test_runbook_documents_the_shipped_download_safety_mechanism moved to tests/test_off_loopback_runbook.py (2026-07-26). They asserted against
 # the deny-listed off-loopback runbook, so on the public mirror they failed at runtime and took
 # this whole module's required test leg red — while the rest of this file guards shipped

@@ -547,3 +547,42 @@ async def test_a_maintenance_or_late_writer_never_passes_on_a_strangers_transact
         assert row is not None and row["n"] == 0, "the stranger's write was made durable"
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize("writer", ["replay", "replay_dead", "cancel_queued"])
+async def test_an_immediate_writer_rolls_back_a_strangers_transaction_first(
+    tmp_path: Path, writer: str
+) -> None:
+    """PR 3461 hold, item 7. ``replay``, ``replay_dead`` and ``cancel_queued`` moved from the guard
+    to ``_writer_txn(immediate=True)``, whose ``BEGIN IMMEDIATE`` failed once, with an
+    ``OperationalError``, on a transaction left open where the guard would have rolled it back.
+    ``_writer_txn`` now runs the guard's entry check before that ``BEGIN``, so each succeeds the
+    first time and the stranger's write is not made durable."""
+    from tests._store_audit import no_operator_audit
+
+    store = await _store(tmp_path)
+    try:
+        mid = await store.enqueue_message(channel_id="c", raw="a", deliveries=[("d", "p")], now=1.0)
+        if writer != "cancel_queued":
+            await store._db.execute(
+                "UPDATE queue SET status=? WHERE message_id=?", (OutboxStatus.DEAD.value, mid)
+            )
+            await store._db.commit()
+        # Left open on the writer, as a leaking block would leave it.
+        await store._db.execute(
+            "INSERT INTO ad_group_scope_map (ad_group, channel) VALUES ('stranger', 'X')"
+        )
+        assert store._db.in_transaction
+        if writer == "replay":
+            n = await store.replay(mid, now=2.0, audit=no_operator_audit)
+        elif writer == "replay_dead":
+            n = await store.replay_dead(now=2.0, audit=no_operator_audit)
+        else:
+            n = await store.cancel_queued(None, "d", now=2.0, audit=no_operator_audit)
+        assert n == 1
+        assert not store._db.in_transaction
+        cur = await store._db.execute("SELECT COUNT(*) AS n FROM ad_group_scope_map")
+        row = await cur.fetchone()
+        assert row is not None and row["n"] == 0, "the stranger's write was made durable"
+    finally:
+        await store.close()

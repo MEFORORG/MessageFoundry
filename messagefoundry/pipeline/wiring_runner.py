@@ -288,6 +288,7 @@ from messagefoundry.store.queue_tag import (
 from messagefoundry.store.sealed_cache import point_in_time
 from messagefoundry.store.store import (
     REINGRESS_PEEK_FAILED,
+    AttachmentIntegrityError,
     ConnectionEventWrite,
     OwnedLanes,
     reingress_token_refusal,
@@ -11908,15 +11909,17 @@ class RegistryRunner:
         decref (the message may fan out to several outbounds and is replayable — the refcount is released
         only on retention/purge, never on delivery), so every send and every retry re-derives the
         IDENTICAL frame. **Fail-loud:** a held attachment whose read fails (a ``KeyError`` from the
-        read, or a ``StreamingAttachmentsUnsupported``) is turned into a :class:`DeliveryError` so the
-        row takes the normal ERROR/retry path and the connector **never** receives an un-hydrated
-        handle (which would deliver ``mfdoc:v1:ref:…`` into the partner's ``OBX-5.5`` = silent
-        corruption). A failure the payload itself causes, an
+        read other than the one below, or a ``StreamingAttachmentsUnsupported``) is turned into a
+        :class:`DeliveryError` so the row takes the normal ERROR/retry path and the connector
+        **never** receives an un-hydrated handle (which would deliver ``mfdoc:v1:ref:…`` into the
+        partner's ``OBX-5.5`` = silent corruption). A failure the payload itself causes, an
         :class:`~messagefoundry.parsing.binary.UnreattachableDocumentError`, is a permanent
         :class:`NegativeAckError` instead, since no retry could clear it (vault BACKLOG #2809). Any
         other ``ValueError`` propagates to the outbound's internal-error policy, a stored document
         holding a CR or LF included: no payload can cause one, so it is store corruption or an
-        engine bug.
+        engine bug. So does a read's
+        :class:`~messagefoundry.store.store.AttachmentIntegrityError` (BACKLOG #5728), stored chunks
+        that do not make up their document, which is store corruption too.
 
         A handle resolves only to an attachment ``message_id`` holds, read from the store's
         ``message_attachment`` linkage (BACKLOG #5099). The detach writes that linkage in the
@@ -11949,13 +11952,18 @@ class RegistryRunner:
 
         try:
             return await reattach_documents_in_hl7(payload, _reader, bound=bound)
+        except AttachmentIntegrityError:
+            # Store corruption, not the payload's fault and not one a retry clears (BACKLOG #5728):
+            # it reaches the outbound's internal-error policy, as a stored CR or LF does. Re-raised
+            # here only because it is a KeyError, which the arm below would make retryable.
+            raise
         except (DocRefError, KeyError, StreamingAttachmentsUnsupported) as exc:
-            # A held attachment whose read fails (KeyError, a race with the links read), or an
-            # unsupported backend at read time — surface as a retryable DeliveryError (the message
-            # reached NEITHER wire nor peer). An attachment GC'd with its header is not held, so it
-            # is the permanent refusal below.
-            # exactly like the encoding-override / raw-separators pre-send failures. The row re-pends with
-            # backoff (or dead-letters per policy); the buildup/stall alerts make a stuck lane loud.
+            # A held attachment whose read fails with any other KeyError, or an unsupported backend
+            # at read time — surface as a retryable DeliveryError (the message reached NEITHER
+            # wire nor peer), exactly like the encoding-override / raw-separators pre-send
+            # failures. An attachment GC'd with its header is not held, so it is the permanent
+            # refusal below. The row re-pends with backoff (or dead-letters per policy); the
+            # buildup/stall alerts make a stuck lane loud.
             raise DeliveryError(f"document re-attach failed: {safe_exc(exc)}") from exc
         except UnreattachableDocumentError as exc:
             # Only failures the MESSAGE causes, at least: the payload does not parse as HL7 (vault
@@ -12125,8 +12133,8 @@ class RegistryRunner:
                 # no perf_counter). See the DeliveryPhaseTiming note.
                 # #149 (ADR 0105 Phase 1b): re-attach any detached very-large document VERBATIM just
                 # before the send (BEFORE the send timer — a store read, not the partner round-trip). A
-                # payload with no handle is returned byte-identical; a missing attachment raises a
-                # DeliveryError (caught below → retry), so a handle NEVER reaches the connector.
+                # payload with no handle is returned byte-identical, and a handle NEVER reaches the
+                # connector: _hydrate_payload says which arm below each re-attach failure takes.
                 payload = sent = await self._hydrate_payload(item.payload, item.message_id)
                 _send_t0 = time.perf_counter_ns() if self._delivery_phase_timing else 0
                 # #68: an opted-in outbound (REST/FHIR with dynamic_headers) gets this message's
@@ -12589,18 +12597,18 @@ class RegistryRunner:
         try:
             # #149 (ADR 0105 Phase 1b): re-attach each member's detached document VERBATIM before framing
             # the envelope, so a batched streaming feed delivers full inline documents (never a raw
-            # mfdoc:v1:ref: handle). Members with no handle are byte-identical; a missing attachment raises
-            # a DeliveryError (caught below → the whole batch re-pends), so the peer never sees a handle.
-            # A store read fault is a _StoreReadFault and re-pends the same way (vault BACKLOG #2756).
+            # mfdoc:v1:ref: handle). Members with no handle are byte-identical, and the peer never sees a
+            # handle. A DeliveryError from the re-attach re-pends the whole batch. A store read fault
+            # is a _StoreReadFault and re-pends the same way (vault BACKLOG #2756).
             # A member whose own payload breaks the re-attach (a permanent NegativeAckError, vault
             # BACKLOG #2809) is refused alone, as the frame check below refuses one. Kept local until
             # every member has hydrated, so a fault that sends the whole batch to an arm below takes
             # that member with it rather than leaving it in two dispositions. A refusal that is not
             # permanent, or one that must stop the lane, is the whole batch's, as in the frame check.
             # Any other fault takes the whole batch to its arm below: a DeliveryError or a
-            # _StoreReadFault re-pends it, and any other, such as a stored CR (ADR 0105), goes to
-            # the internal-error arm. Each arm names the member by its outbox id (vault BACKLOG
-            # #5100), and a frame check's fault does the same.
+            # _StoreReadFault re-pends it, and any other, such as a stored CR (ADR 0105), goes to the
+            # internal-error arm (_hydrate_payload says which). Each arm names the member by its
+            # outbox id (vault BACKLOG #5100), and a frame check's fault does the same.
             hydrated_items: list[OutboxItem] = []
             hydrated: list[str] = []
             unhydratable: list[_RefusedMember] = []
@@ -15580,11 +15588,12 @@ class _StoreReadFault(_RedactedFault):
 
 
 # What a store read raises for a fault in the stored MESSAGE, not in the store, and so is NOT wrapped
-# in _StoreReadFault: each keeps the arm it always reached. A missing or GC'd attachment (KeyError) and
-# a backend without streaming become a DeliveryError in _hydrate_payload; a cell that fails decryption
-# (CipherError) reaches the internal-error policy. At least one infrastructure fault also arrives as a
-# CipherError -- a Vault Transit cipher wraps an unreachable Vault in one -- and so still takes that
-# arm; telling the two apart needs the cipher to raise a distinct type.
+# in _StoreReadFault. A missing attachment (KeyError) and a backend without streaming become a
+# DeliveryError in _hydrate_payload; an AttachmentIntegrityError (a KeyError, BACKLOG #5728) and a
+# cell that fails decryption (CipherError) reach the internal-error policy. At least one
+# infrastructure fault also arrives as a CipherError -- a Vault Transit cipher wraps an unreachable
+# Vault in one -- and so still takes that arm; telling the two apart needs the cipher to raise a
+# distinct type.
 _STORE_READ_CONTENT_FAULTS: tuple[type[Exception], ...] = (
     KeyError,
     StreamingAttachmentsUnsupported,
