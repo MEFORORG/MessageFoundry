@@ -41,15 +41,20 @@ this line.**
 
 ### Security
 
-- **A step-up refusal continues to the path it was routed on.** A step-up route with no mapped
-  continuation built its `next` from `request.url.path`, which keeps a decoded `%`. An id sent as
+- **A step-up refusal on a route with no mapped continuation continues to the path it was routed
+  on.** A step-up route with no mapped continuation built its `next` from `request.url.path`, which
+  keeps a decoded `%`. An id sent as
   `A%252FB` therefore came back from the re-auth as `A%2FB`, which the server decoded again: the
   continuation named the replay of connection `A`'s destination `B`, not the action refused. The
   continuation is now the routed path, encoded once, so it decodes to that path and no other.
   Only a request path built by hand reaches the defect: no id the console generates holds a `%`.
   A path holding `..`, or a `.` segment, which the browser would remove before following the
   redirect, or one past the re-auth page's 512-character cap on `next`, continues to the account
-  page instead. A seam change. (`BACKLOG #3771`)
+  page instead. A route that maps its own continuation is unchanged, so this fix does not reach
+  it: at least the mappings in `routes/admin.py` and `routes/uploaded_logs.py` that strip a suffix
+  from `request.url.path`, and the edit-resend continuation in `routes/core.py`, still build from
+  that path, and the role-edit mapping in `routes/admin.py` inserts the decoded role id unencoded.
+  A seam change. (`BACKLOG #3771`)
 - **Disagreeing lines of `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Fetch-User` and `Origin` are
   refused.** The fetch-metadata middleware kept the last line of each `Sec-Fetch-*` header, while
   the Kerberos and OIDC sign-in routes read the first `Sec-Fetch-Mode` line, so two checks could
