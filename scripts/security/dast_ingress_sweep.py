@@ -1297,36 +1297,71 @@ def main(argv: list[str] | None = None) -> int:
     receipt["profile"] = args.profile
     try:
         code, messages = evaluate(receipt, policy)
-        verdict = {0: "PASS", 1: "FINDINGS", 2: "COULD NOT MEASURE (fail closed)"}[code]
-        receipt["verdict"] = verdict
-        lines = receipt_lines(receipt, verdict)
-    except (KeyError, TypeError, ValueError) as exc:
+        receipt["verdict"] = {0: "PASS", 1: "FINDINGS", 2: _COULD_NOT_MEASURE}[code]
+    except Exception as exc:  # noqa: BLE001 - every could-not-measure path must be 2, never 1
         # A policy missing a nested key must not escape as a traceback: that exits 1, the FINDINGS
         # code, and the CI canary loop would read it as a detection.
         print(
             f"::error::{_PREFIX}: cannot evaluate the run: {exc!r} (fail closed)", file=sys.stderr
         )
         return 2
-    # The receipt is on disk BEFORE any verdict is printed or summarised, so the job page can never
-    # show a PASS that a missing receipt and exit 2 contradict (BACKLOG #8278).
-    if args.receipt is not None:
-        try:
-            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
-        except (OSError, ValueError, TypeError) as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            return 2
-    print("\n".join(lines))
-    if args.summary is not None:
-        try:
-            with args.summary.open("a", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-        except OSError as exc:
-            print(f"::warning::{_PREFIX}: could not write the step summary: {exc}", file=sys.stderr)
-    level = annotation_level(canary=args.canary, code=code)
-    for message in messages:
-        print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
+    # The receipt is on disk BEFORE any verdict is reported, so the job page can never show a PASS
+    # that a missing receipt and exit 2 contradict (BACKLOG #8278). With no receipt the verdict is
+    # COULD NOT MEASURE, and the measured lines and findings are still reported: they are then the
+    # only record of what the run saw.
+    written = args.receipt is not None and _write_receipt(args.receipt, receipt)
+    if args.receipt is not None and not written:
+        receipt["verdict"] = _COULD_NOT_MEASURE
+        code = 2
+    try:
+        lines = receipt_lines(receipt, receipt["verdict"])
+        print("\n".join(lines))
+        if args.summary is not None:
+            try:
+                with args.summary.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+            except OSError as exc:
+                print(
+                    f"::warning::{_PREFIX}: could not write the step summary: {exc}",
+                    file=sys.stderr,
+                )
+        level = annotation_level(canary=args.canary, code=code)
+        for message in messages:
+            print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - a raise here, after the receipt, must be 2, not 1
+        # Exit 1 with a receipt on disk is what the canary loop accepts as a detection.
+        print(
+            f"::error::{_PREFIX}: reporting the run failed "
+            f"({type(exc).__name__}: {_escape(str(exc))}). "
+            f"The result is {_COULD_NOT_MEASURE}.",
+            file=sys.stderr,
+        )
+        # A receipt already on disk may say PASS or FINDINGS; it is rewritten to agree with this
+        # exit 2, and if that write fails too, its own error line says so.
+        if written and args.receipt is not None and receipt["verdict"] != _COULD_NOT_MEASURE:
+            receipt["verdict"] = _COULD_NOT_MEASURE
+            _write_receipt(args.receipt, receipt)
+        return 2
     return code
+
+
+_COULD_NOT_MEASURE = "COULD NOT MEASURE (fail closed)"
+
+
+def _escape(text: str) -> str:
+    """``text`` as a workflow-command value, so a newline cannot split the annotation."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _write_receipt(path: Path, receipt: dict[str, Any]) -> bool:
+    """Write ``receipt`` to ``path``; on failure say so as an error and return ``False``."""
+    try:
+        path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"::error::{_PREFIX}: could not write {path}: {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 if __name__ == "__main__":

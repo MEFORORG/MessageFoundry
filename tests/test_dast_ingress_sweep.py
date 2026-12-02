@@ -303,7 +303,43 @@ def test_no_verdict_is_reported_before_the_receipt_is_written(
     captured = capsys.readouterr()
     assert "could not write" in captured.err
     assert "PASS" not in captured.out
-    assert not summary.exists()
+    assert "COULD NOT MEASURE" in captured.out, "the measured lines are still reported"
+    assert "PASS" not in summary.read_text(encoding="utf-8")
+
+
+def test_a_reporting_crash_after_the_ingress_receipt_is_could_not_measure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A raise while reporting, after the receipt is on disk, exits 2 rather than 1 (which the
+    canary loop reads as a detection), and the receipt is rewritten to agree."""
+    _stub_clean_sweep(monkeypatch)
+
+    def broken(receipt: dict[str, Any], verdict: str) -> list[str]:
+        raise RuntimeError("synthetic\nsecond line")
+
+    monkeypatch.setattr(ingress_sweep, "receipt_lines", broken)
+    out = tmp_path / "receipt.json"
+    assert main(["--policy", str(_POLICY_PATH), "--receipt", str(out)]) == 2
+    assert "synthetic%0Asecond line" in capsys.readouterr().err
+    assert json.loads(out.read_text(encoding="utf-8"))["verdict"] == (
+        "COULD NOT MEASURE (fail closed)"
+    )
+
+
+def test_any_raise_while_judging_the_ingress_run_is_could_not_measure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only KeyError, TypeError and ValueError were caught, so an AttributeError (a null policy
+    section whose ``.items()`` is read) crashed to exit 1, the FINDINGS code. It is 2 now."""
+    _stub_clean_sweep(monkeypatch)
+
+    def broken(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
+        raise AttributeError("synthetic")
+
+    monkeypatch.setattr(ingress_sweep, "evaluate", broken)
+    out = tmp_path / "receipt.json"
+    assert main(["--policy", str(_POLICY_PATH), "--receipt", str(out)]) == 2
+    assert not out.exists()
 
 
 def test_control_a_written_ingress_receipt_is_reported(

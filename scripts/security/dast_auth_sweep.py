@@ -196,7 +196,7 @@ def load_policy(path: Path) -> dict[str, Any]:
             except PolicyError as exc:
                 raise PolicyError(f"the policy at {path} has a bad {key!r} entry: {exc}") from exc
     # Every number below is read with int() by evaluate() and receipt_lines(). Both now run inside
-    # main's catch-all around _judge, which turns a raise into exit 2; before that handler, a null
+    # one of main's catch-alls, which turn a raise into exit 2; before that handler, a null
     # or a string here crashed the run to exit 1 -- the FINDINGS code, which the CI canary loop reads
     # as a detection (BACKLOG #5443). Checked here, the run refuses before the sweep and names the
     # field.
@@ -1166,8 +1166,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    judged = True
     try:
-        code, lines, errors = _judge(receipt, policy)
+        code, errors = _judge(receipt, policy)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see below
         # The same reason as the sweep's catch-all above (BACKLOG #5443): load_policy checks the
         # policy's shape, but whatever still raises while judging the receipt must exit 2, not
@@ -1175,22 +1176,30 @@ def main(argv: list[str] | None = None) -> int:
         _fail_closed("judging the sweep failed", exc)
         # The measured counts are still evidence: the receipt is written, marked as such.
         receipt["verdict"] = _COULD_NOT_MEASURE
-        code, lines, errors = 2, [], []
+        judged, code, errors = False, 2, []
 
-    # The receipt is on disk BEFORE any verdict is printed or summarised, so the job page can never
-    # show a PASS that a missing receipt and exit 2 contradict (BACKLOG #8278).
-    if args.receipt is not None and not _write_receipt(args.receipt, receipt):
-        return 2
+    # The receipt is on disk BEFORE any verdict is reported, so the job page can never show a PASS
+    # that a missing receipt and exit 2 contradict (BACKLOG #8278). With no receipt the verdict is
+    # COULD NOT MEASURE, and the measured lines and findings are still reported: they are then the
+    # only record of what the run saw.
+    written = args.receipt is not None and _write_receipt(args.receipt, receipt)
+    if args.receipt is not None and not written:
+        receipt["verdict"] = _COULD_NOT_MEASURE
+        code = 2
 
     try:
+        lines = (
+            receipt_lines(receipt, policy, receipt["verdict"]) if judged else [_COULD_NOT_MEASURE]
+        )
         _emit(lines, args.summary)
         level = annotation_level(canary=args.canary, code=code)
         for error in errors:
             print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - the same catch-all: a raise here must be 2, not 1
         _fail_closed("reporting the sweep failed", exc)
-        # The receipt already on disk may say PASS or FINDINGS; it must agree with this exit 2.
-        if args.receipt is not None:
+        # A receipt already on disk may say PASS or FINDINGS; it is rewritten to agree with this
+        # exit 2, and if that write fails too, its own error line says so.
+        if written and args.receipt is not None and receipt["verdict"] != _COULD_NOT_MEASURE:
             receipt["verdict"] = _COULD_NOT_MEASURE
             _write_receipt(args.receipt, receipt)
         return 2
@@ -1202,7 +1211,7 @@ def _fail_closed(what: str, exc: BaseException) -> None:
     why = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     print(
         f"::error::{_PREFIX}: {what} ({type(exc).__name__}: {why}). "
-        "Refusing to report a result (fail closed).",
+        f"The result is {_COULD_NOT_MEASURE}.",
         file=sys.stderr,
     )
 
@@ -1218,9 +1227,9 @@ def _write_receipt(path: Path, receipt: dict[str, Any]) -> bool:
     return True
 
 
-def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str], list[str]]:
-    """Judge ``receipt`` and record the verdict and floors in it; return the exit code, the receipt
-    lines and the error lines. It prints nothing: ``main`` writes the receipt first, then reports."""
+def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
+    """Judge ``receipt`` and record the verdict and floors in it; return the exit code and the
+    error lines. It prints nothing: ``main`` writes the receipt first, then reports."""
     code, errors = evaluate(receipt, policy)
     verdict = {0: "PASS", 1: "FINDINGS", 2: _COULD_NOT_MEASURE}[code]
     receipt["verdict"] = verdict
@@ -1242,7 +1251,7 @@ def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[s
         "observed": receipt["unreached_unexplained"],
     }
 
-    return code, receipt_lines(receipt, policy, verdict), errors
+    return code, errors
 
 
 if __name__ == "__main__":

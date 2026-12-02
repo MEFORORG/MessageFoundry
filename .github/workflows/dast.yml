@@ -128,7 +128,7 @@ jobs:
           # receipt on disk says only that the sweep ran to the end: a run that stopped earlier (an
           # unreadable policy, an unusable target, a crash mid-scan) returns before writing one, but
           # a run that finished and could not measure (a canary under its floor) writes one, its
-          # `verdict` reading COULD NOT MEASURE, and exits 2. Only exit 1 says the defect was seen.
+          # `verdict` reading COULD NOT MEASURE, and exits 2.
           # `if-no-files-found: error` on the upload only fires when EVERY path is empty, so a
           # missing canary receipt would otherwise ride along invisibly beside the real one.
           for c in open-auth bfla; do

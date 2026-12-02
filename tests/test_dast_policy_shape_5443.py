@@ -244,7 +244,8 @@ def test_no_verdict_is_reported_before_the_receipt_is_written(
     captured = capsys.readouterr()
     assert "could not write" in captured.err
     assert "PASS" not in captured.out
-    assert not summary.exists() or "PASS" not in summary.read_text(encoding="utf-8")
+    assert "COULD NOT MEASURE" in captured.out, "the measured lines are still reported"
+    assert "PASS" not in summary.read_text(encoding="utf-8")
 
 
 def test_control_a_written_receipt_is_reported_and_says_pass(

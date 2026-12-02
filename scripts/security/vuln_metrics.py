@@ -445,7 +445,10 @@ def compute(
 
     # 3. KEV-exposure-age — oldest OPEN security PR whose CVE is on KEV (0 if none open).
     kev_opened = [(p, _parse_dt(p.get("createdAt"))) for p in sec_open if _cves_in(p) & kev]
-    undated = [str(p.get("number", "?")) for p, c in kev_opened if c is None]
+    # Only an int number is quoted: this text reaches a workflow command and the summary table.
+    undated = [
+        str(n) if isinstance(n := p.get("number"), int) else "?" for p, c in kev_opened if c is None
+    ]
     if undated:
         # An open KEV PR with no open date cannot be aged, and leaving it out understates the
         # exposure, to 0 when it is the only one (BACKLOG #5447).

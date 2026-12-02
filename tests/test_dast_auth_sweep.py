@@ -1625,6 +1625,8 @@ def test_the_canary_comment_does_not_say_every_fail_closed_path_writes_no_receip
     withdrawn claim is pinned, not new wording."""
     text = (_REPO / ".github" / "workflows" / "dast.yml").read_text(encoding="utf-8")
     flat = " ".join(line.strip().lstrip("#").strip() for line in text.splitlines())
+    # Positive control: the flattening reads a comment sentence that wraps across two lines.
+    assert "a receipt on disk says only that the sweep ran to the end" in flat.lower()
     assert "on the fail-closed paths the runner returns before writing one" not in flat
 
 
