@@ -194,9 +194,19 @@ def test_an_approved_host_key_still_logs_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_key: Any
 ) -> None:
     paramiko = _real_paramiko()
+    seen: list[bool] = []
+    real = remotefile._refuse_weak_host_key
+
+    def _spy(key: Any, *, connection: str, after_login: bool = False, known: bool = True) -> None:
+        seen.append(after_login)
+        real(key, connection=connection, after_login=after_login, known=known)
+
+    monkeypatch.setattr(remotefile, "_refuse_weak_host_key", _spy)
     attempts, error = _connect(paramiko, make_key(paramiko), tmp_path, monkeypatch)
     assert error is None
     assert attempts == ["password"]
+    # The factory judged the known key before login; the after-login backstop never ran.
+    assert seen == [False]
 
 
 def test_the_host_key_allow_list_is_passed_on_every_connect(
@@ -463,6 +473,9 @@ def test_an_unknown_weak_key_under_the_escape_is_refused_and_never_pinned(
     )
     assert error is not None, "an unknown RSA-1024 key was accepted by the escape"
     assert "RSA-1024" in str(error) and error.config_fault
+    # No known_hosts line exists to delete, so the text names only the server's key.
+    assert "No known_hosts holds this key" in str(error)
+    assert "delete or replace" not in str(error)
     assert client._escape_key is None, "the weak key was pinned for later logins"
     assert attempts == []
 
@@ -476,9 +489,9 @@ def test_an_unknown_strong_key_under_the_escape_logs_in_with_no_backstop(
     seen: list[bool] = []
     real = remotefile._refuse_weak_host_key
 
-    def _spy(key: Any, *, connection: str, after_login: bool = False) -> None:
+    def _spy(key: Any, *, connection: str, after_login: bool = False, known: bool = True) -> None:
         seen.append(after_login)
-        real(key, connection=connection, after_login=after_login)
+        real(key, connection=connection, after_login=after_login, known=known)
 
     monkeypatch.setattr(remotefile, "_refuse_weak_host_key", _spy)
     client, attempts, error = _connect_unknown(
@@ -659,3 +672,13 @@ def test_the_factory_leaves_a_start_client_with_an_event_to_the_backstop() -> No
     )
     factory(object()).start_client(event=object(), timeout=5)
     assert floored == []
+
+
+def test_known_keys_refuses_a_paramiko_with_no_system_host_keys() -> None:
+    """A paramiko that renamed the private attribute is a classified refusal before login, not a
+    bare AttributeError and not a silently unread system known_hosts."""
+    client = _SftpClient({"host": "sftp.example.invalid", "remote_dir": "/in"}, name="OB_SFTP")
+    with pytest.raises(_RemoteError, match="_system_host_keys") as caught:
+        client._known_keys(SimpleNamespace(get_host_keys=lambda: {}))
+    assert caught.value.permanent and caught.value.config_fault
+    assert "OB_SFTP" in str(caught.value)

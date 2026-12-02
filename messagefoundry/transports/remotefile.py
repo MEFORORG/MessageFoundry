@@ -1917,6 +1917,10 @@ def _disabled_sftp_host_keys(paramiko: Any) -> list[str]:
     return _not_approved(paramiko, "_preferred_keys", _APPROVED_SFTP_HOST_KEYS)
 
 
+#: Marks an attribute that is absent, where ``None`` would be a value (see
+#: :meth:`_SftpClient._known_keys`).
+_NO_ATTRIBUTE = object()
+
 #: What an SFTP refusal raised after login says, so the operator knows the credential reached the
 #: server and must be rotated (BACKLOG #4648). One copy, for both refusals that can say it.
 _SFTP_REFUSED_AFTER_LOGIN = (
@@ -1924,12 +1928,16 @@ _SFTP_REFUSED_AFTER_LOGIN = (
 )
 
 
-def _refuse_weak_host_key(key: Any, *, connection: str, after_login: bool = False) -> None:
+def _refuse_weak_host_key(
+    key: Any, *, connection: str, after_login: bool = False, known: bool = True
+) -> None:
     """Raise a permanent :class:`_RemoteError` if the server's host ``key`` is under
     :data:`_SFTP_HOST_KEY_MIN_BITS` for its type, or of a type that table does not name
     (BACKLOG #4648). The text names the cause and the fix, and no host or path. ``after_login``
     is the backstop's case in :meth:`_SftpClient._dial`: the credential has been sent by then, and
-    the text says so, so the operator knows to rotate it."""
+    the text says so, so the operator knows to rotate it. ``known`` is False for a key no
+    known_hosts holds (the escape's case), where there is no line to delete, so the text names
+    only the server's key."""
     kind = str(key.get_name())
     bits = int(key.get_bits())
     floor = _SFTP_HOST_KEY_MIN_BITS.get(kind)
@@ -1946,13 +1954,20 @@ def _refuse_weak_host_key(key: Any, *, connection: str, after_login: bool = Fals
         if after_login
         else "refused after the key exchange and before login, so no credential was sent"
     )
+    stronger = (
+        f"an Ed25519 or ECDSA host key, or an RSA host key of at least {_SFTP_MIN_RSA_BITS} bits"
+    )
+    fix = (
+        "Where the known_hosts file this connection names, or the system known_hosts, holds a "
+        "weak line for this server, delete or replace that line: paramiko asks the server for the "
+        "key type of the first line it finds for the host, even where a stronger line follows. Or "
+        f"have the server present a stronger key: {stronger}."
+        if known
+        else f"No known_hosts holds this key. Have the server present a stronger key: {stronger}."
+    )
     raise _RemoteError(
         f"{hop_name_prefix(connection)}SFTP server presented an {shown} host key, {why}; {when} "
-        "(BACKLOG #4648). Where the known_hosts file this connection names, or the system "
-        "known_hosts, holds a weak line for this server, delete or replace that line: paramiko asks "
-        "the server for the key type of the first line it finds for the host, even where a "
-        "stronger line follows. Or have the server present a stronger key: an Ed25519 or ECDSA host "
-        f"key, or an RSA host key of at least {_SFTP_MIN_RSA_BITS} bits.",
+        f"(BACKLOG #4648). {fix}",
         permanent=True,
         # Every queued row would meet the same server key, so the lane stops on it rather than
         # dead-lettering the backlog one row at a time (BACKLOG #2083).
@@ -2067,7 +2082,7 @@ class _FloorBeforeAccept:
         self._floored = floored
 
     def missing_host_key(self, client: object, hostname: str, key: object) -> None:
-        _refuse_weak_host_key(key, connection=self._connection)
+        _refuse_weak_host_key(key, connection=self._connection, known=False)
         self._floored.append(True)
         self._inner.missing_host_key(client, hostname, key)
 
@@ -2076,8 +2091,9 @@ class _SftpClient(_RemoteClient):
     """SFTP client over paramiko. Host-key verification is ON by default (system known_hosts + an
     optional ``known_hosts`` file, paramiko ``RejectPolicy``); an unknown key is refused unless the
     dev escape ``MEFOR_ALLOW_INSECURE_TLS`` is set on an instance at
-    ``[security].enforcement = warn`` and the posture is known, in which case ``AutoAddPolicy`` is
-    used and a warning is logged. A login that sends a ``password`` never takes the escape (vault
+    ``[security].enforcement = warn`` and the posture is known, in which case an unknown key is
+    accepted, unless it is under the host-key floor (:class:`_FloorBeforeAccept`), and a warning is
+    logged. A login that sends a ``password`` never takes the escape (vault
     BACKLOG #3230): its unknown host key is refused by :class:`_RefuseUnknownHostKey`, whatever the
     posture.
 
@@ -2200,7 +2216,10 @@ class _SftpClient(_RemoteClient):
         return client
 
     def _dial(self, paramiko: Any, client: Any) -> None:
-        """Load host keys, pick the host-key policy, and ``connect`` ``client``. Unclassified: every
+        """Load host keys, pick the host-key policy, and ``connect`` ``client``. Unclassified, except
+        the host-key floor's refusals (BACKLOG #4648), which are raised here, or inside ``connect``
+        by the transport factory and :class:`_FloorBeforeAccept`, as a classified
+        :class:`_RemoteError` that :meth:`_connect` passes through unchanged. Every other
         exception is :meth:`_connect`'s to map."""
         client.load_system_host_keys()
         host_keys = client.get_host_keys()
@@ -2307,11 +2326,23 @@ class _SftpClient(_RemoteClient):
         """The host keys known for this server, read the way ``SSHClient.connect`` reads them:
         the system file first, then the client's own (the ``known_hosts`` file and the escape's
         pin). ``None`` when neither names the server. ``_system_host_keys`` is paramiko's private
-        attribute, read only to mirror ``connect``'s own lookup. It is read directly, not with a
-        default, so a paramiko that renames it raises here, before login, rather than leaving the
-        system file unread and the floor to the after-login backstop."""
+        attribute, read only to mirror ``connect``'s own lookup. A paramiko without it is refused
+        here, as a configuration fault before login, rather than leaving the system file unread
+        and the floor to the after-login backstop."""
         name = self._host if self._port == 22 else f"[{self._host}]:{self._port}"
-        for keys in (client._system_host_keys, client.get_host_keys()):
+        # A sentinel, not a try block, so the refusal is raised outside any handler (BACKLOG #5026).
+        system: Any = getattr(client, "_system_host_keys", _NO_ATTRIBUTE)
+        if system is _NO_ATTRIBUTE:
+            # Classified, so the lane stops as on any configuration fault, and still before login.
+            raise _RemoteError(
+                f"{hop_name_prefix(self._name)}SFTP cannot check the server host key against the "
+                "floor: this paramiko has no SSHClient._system_host_keys to read the system "
+                "known_hosts from (BACKLOG #4648); refused before login. Install a paramiko this "
+                "connector supports.",
+                permanent=True,
+                config_fault=True,
+            )
+        for keys in (system, client.get_host_keys()):
             found = keys.get(name) if keys is not None else None
             if found is not None:
                 return found
