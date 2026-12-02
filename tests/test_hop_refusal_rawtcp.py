@@ -254,14 +254,20 @@ def test_construction_attested_allows_prod_phi(build_cfg, connector, caplog) -> 
 def test_construction_unstamped_fails_closed(build_cfg, connector) -> None:
     """No active_hop_posture: current_hop_posture() is None. The guard used to no-op here, so such a
     build crossed an off-box cleartext hop with no refusal and no warning. It is now judged as
-    enforcing, and the refusal names the missing posture and the remedy. ``serve`` never builds this
-    way: the runner stamps every live build with the instance's posture."""
+    enforcing, and the refusal names the missing posture and the remedies. ``serve`` never builds
+    this way: the runner stamps every live build with the instance's posture."""
     with pytest.raises(InsecureHopRefused) as refused:
         connector(build_cfg(REMOTE))
     message = str(refused.value)
     assert "no hop posture was stamped" in message
-    assert "active_hop_posture" in message  # the remedy
+    # The remedies an embedder can use. The posture one is the hop_posture= argument, not
+    # active_hop_posture: the runner stamps its own posture around each build, so with
+    # hop_posture=None it clears a posture wrapped around it. Each of these outbounds can also
+    # declare cleartext_accepted, so the refusal names it.
+    assert "hop_posture=" in message
+    assert "active_hop_posture" not in message
     assert HOP_ATTESTATION_LEVER in message
+    assert "cleartext_accepted=true with a cleartext_reason" in message
 
 
 @pytest.mark.parametrize(("build_cfg", "connector"), PLAINTEXT_BUILDERS)

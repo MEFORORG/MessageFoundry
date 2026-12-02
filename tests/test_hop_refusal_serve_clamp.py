@@ -17,13 +17,19 @@ from pathlib import Path
 
 import pytest
 
+from messagefoundry.api import create_managed_app
+from messagefoundry.config.ai_policy import SecurityEnforcement
 from messagefoundry.config.models import ConnectorType, Destination
 from messagefoundry.config.settings import (
     INSECURE_TLS_ESCAPE_ENV,
+    AiSettings,
     EgressSettings,
+    SecuritySettings,
+    ServiceSettings,
     SqlAuth,
     StoreBackend,
     StoreSettings,
+    hop_posture_from_ai,
 )
 from messagefoundry.config.tls_policy import HopPosture, active_hop_posture
 from messagefoundry.config.wiring import (
@@ -32,6 +38,7 @@ from messagefoundry.config.wiring import (
     Tcp,
     build_outbound_connection,
 )
+from messagefoundry.pipeline.engine import Engine
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore
 from messagefoundry.store.sqlserver import connection_string
@@ -96,6 +103,92 @@ async def test_serve_crosses_a_non_enforcing_cleartext_tcp_outbound(store: Messa
         assert "OB_TCP" not in runner.degraded_outbound()
     finally:
         await runner.stop()
+
+
+async def _embedded_engine_lane(
+    store: MessageStore, *, hop_posture: HopPosture | None
+) -> tuple[str | None, dict[str, str]]:
+    """Start an off-box plaintext raw-TCP lane through an embedder's ``Engine`` at
+    ``[security].enforcement = warn``, and return the lane's failure and the degraded outbounds."""
+    reg = Registry()
+    reg.add_outbound(build_outbound_connection("OB_TCP", Tcp(host=REMOTE, port=5000)))
+    engine = Engine(
+        store,
+        poll_interval=0.02,
+        security_enforcement=SecurityEnforcement.WARN,
+        egress_settings=EgressSettings(deny_by_default=False),
+        hop_posture=hop_posture,
+    )
+    runner = engine.add_registry(reg)
+    await runner.start()
+    try:
+        return runner.outbound_failed("OB_TCP"), dict(runner.degraded_outbound())
+    finally:
+        await runner.stop()
+
+
+async def test_an_embedded_warn_engine_with_no_hop_posture_refuses_a_cleartext_hop(
+    store: MessageStore,
+) -> None:
+    """BACKLOG #4527, the embedder consequence. ``security_enforcement`` is not where the cleartext
+    guard reads its level: it reads the ``hop_posture`` the engine passes to its runners. An embedder
+    that sets ``[security].enforcement = warn`` and passes no ``hop_posture`` is judged as enforcing,
+    so the off-box plaintext lane is refused, and the refusal names the argument that fixes it."""
+    failed, degraded = await _embedded_engine_lane(store, hop_posture=None)
+    assert failed is not None
+    assert "OB_TCP" in degraded
+    assert "hop_posture=" in degraded["OB_TCP"], degraded["OB_TCP"]
+
+
+async def test_control_the_same_warn_engine_with_its_hop_posture_crosses(
+    store: MessageStore,
+) -> None:
+    """THE CONTROL for the arm above: the same engine given the posture ``serve`` derives at warn
+    brings the lane up, so the refusal above is the missing posture and not the hop itself."""
+    stamped = hop_posture_from_ai(AiSettings(), enforcement=SecurityEnforcement.WARN)
+    failed, degraded = await _embedded_engine_lane(store, hop_posture=stamped)
+    assert failed is None
+    assert "OB_TCP" not in degraded
+
+
+class _FalsyAiSettings(AiSettings):
+    """An ``[ai]`` section that tests false. None does today; this pins that ``create_managed_app``
+    tests ``ai_settings`` against None, not its truthiness, before it skips stamping."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+@pytest.mark.parametrize("ai_settings", [AiSettings(), _FalsyAiSettings()], ids=["ai", "falsy_ai"])
+async def test_the_managed_app_stamps_its_engine_whenever_ai_settings_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ai_settings: AiSettings
+) -> None:
+    """BACKLOG #4527: ``serve`` always stamps. ``serve`` passes ``settings.ai``, which is never None
+    (asserted here), and ``create_managed_app`` gives its engine the posture derived from
+    ``[security].enforcement`` whenever ``ai_settings`` is not None, so ``serve``'s runners are never
+    built unstamped. The probe records the engine's posture at ``engine.start`` and fails startup."""
+    assert ServiceSettings().ai is not None
+    seen: list[HopPosture | None] = []
+
+    async def _probe(self: Engine) -> None:
+        seen.append(self._hop_posture)
+        raise RuntimeError("PROBE: engine.start reached")
+
+    monkeypatch.setattr(Engine, "start", _probe)
+    app = create_managed_app(
+        store_settings=StoreSettings(path=str(tmp_path / "stamp.db"), allow_unencrypted_phi=True),
+        poll_interval=0.05,
+        ai_settings=ai_settings,
+        security_settings=SecuritySettings(
+            enforcement=SecurityEnforcement.WARN, allow_unencrypted_phi=True
+        ),
+        allow_no_auth=True,
+        egress_settings=EgressSettings(deny_by_default=False),
+    )
+    with pytest.raises(RuntimeError, match="PROBE: engine.start reached"):
+        async with app.router.lifespan_context(app):
+            pass  # pragma: no cover -- the probe fails startup
+    assert seen == [HopPosture(enforcing=False)]
 
 
 async def test_serve_allows_declared_cleartext_http_outbound(store: MessageStore) -> None:

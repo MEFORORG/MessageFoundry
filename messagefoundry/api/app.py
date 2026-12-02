@@ -14020,18 +14020,12 @@ def create_managed_app(
                 egress_settings=egress_settings,
                 # #200 (ADR 0092): the posture the connector-construction gate keys its posture-keyed
                 # insecure-hop refusal on, so every runner this engine builds refuses/warns identically.
-                # hop_posture_from_ai reads only [security].enforcement for it. serve always passes
-                # ai_settings, so serve always gets one; None only for a caller that passes no [ai]
-                # (a test/embedding). What None then does is stated at RegistryRunner._hop_posture
-                # (BACKLOG #4527).
-                hop_posture=(
-                    hop_posture_from_ai(
-                        ai_settings,
-                        enforcement=(security_settings or SecuritySettings()).enforcement,
-                    )
-                    if ai_settings
-                    else None
-                ),
+                # The same _hop_posture the lifespan derived above, from [security].enforcement. It is
+                # None only when ai_settings is None, never on a falsy one; serve passes settings.ai,
+                # which is never None, so serve always stamps (BACKLOG #4527, pinned by
+                # tests/test_hop_refusal_serve_clamp.py). What None then does is stated at
+                # RegistryRunner._hop_posture.
+                hop_posture=_hop_posture,
                 # #190 (ADR 0093): the [tls] client trust-anchor policy (internal-CA fallback for internal
                 # outbound hops). None ([tls] unset) → the default system/no-op policy (byte-identical).
                 trust_anchor_policy=tls_settings.policy() if tls_settings else None,
