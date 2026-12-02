@@ -99,18 +99,16 @@ def test_a_bare_self_identifying_token_is_hidden_on_every_surface(context: str, 
 
 
 def test_a_jwe_is_hidden_in_its_first_three_segments() -> None:
-    """THE JWE LIMIT, pinned so a change to it is seen: the pattern takes a JWS, two dots and no
-    more, so of a five-segment JWE it hides the header, the encrypted key and the IV, and leaves
-    the ciphertext and tag segments to the label passes and, in the bundle, the long-base64
-    sweep."""
+    """THE JWE LIMIT: the pattern takes a JWS, two dots and no more, so of a five-segment JWE it
+    hides at least the header, the encrypted key and the IV. The ciphertext and tag segments may
+    print; ``secretscrub._BARE_TOKEN`` says which JWE shapes print whole. A change that hides
+    more still passes."""
     line = f"upstream rejected {_JWE} at login"
     first_three = _JWE.split(".")[:3]
     for surface, apply in _SURFACES:
         out = apply(line)
         printed = [part[3:] for part in first_three if part[3:] in out]
         assert not printed, (surface, out)
-    out = scrub_credentials(line)
-    assert out.endswith(".ct" + _B62[:12] + ".tag" + _B62[:8] + " at login"), out
 
 
 #: A JWS with a label glued on by ".", after a label whose value runs into the token: the shape

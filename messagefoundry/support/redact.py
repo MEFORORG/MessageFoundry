@@ -781,8 +781,9 @@ def redact_log_line(line: str) -> str:
     if could_take_a_tail(original):
 
         def readings() -> tuple[str, str]:
+            shipped = tailed()
             with without_bare_tokens():
-                return tailed(), layers(original, _without_tails, scrub_credentials_without_tails)
+                return shipped, layers(original, _without_tails, scrub_credentials_without_tails)
 
         body, before = token_key_decided_once(readings)
         if not _mask_only(before, body):

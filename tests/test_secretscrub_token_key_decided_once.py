@@ -20,10 +20,11 @@ import pytest
 
 from messagefoundry import logging_setup
 from messagefoundry import secretscrub as scrub_mod
-from messagefoundry.logging_setup import _scrub_credential_query
+from messagefoundry.logging_setup import _scrub_credential_query, sink_readings
 from messagefoundry.redaction import _REDACT_WINDOW
 from messagefoundry.secretscrub import scrub_credentials
 from messagefoundry.support.redact import redact_log_line
+from tests._pem_fixture import b64_run, pem_block
 from tests.test_secretscrub_later_handlers import _SURFACES
 
 #: The round-three line: the tailed reading took the union and the one without the tails fell
@@ -150,7 +151,7 @@ _CLAMP = _REDACT_WINDOW
 _CEILING_SECONDS = 10.0
 
 
-def test_a_clamp_length_line_that_runs_every_settle_pass_stays_linear(
+def test_a_clamp_length_line_that_runs_every_settle_pass_stays_under_its_ceiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     line = (_WORST_UNIT * (_CLAMP // len(_WORST_UNIT) + 1))[:_CLAMP]
@@ -183,3 +184,17 @@ def test_a_clamp_length_line_that_runs_every_settle_pass_stays_linear(
     scrub_credentials(line)
     took = time.perf_counter() - started
     assert took < _CEILING_SECONDS, f"{took:.2f}s for {len(line)} characters"
+
+
+#: A PRIVATE KEY block after a bytes tail, then a token key quoted before "=": the key-block
+#: mask's comparison read the union on one side and fell back on the other, so the first handler
+#: kept the unmasked reading and printed both body lines, which ``origin/main`` masks (code review
+#: of this change, round one; measured 2026-12-01). Synthetic, built at run time.
+_KEY_BODY = (b64_run(3038, 32), b64_run(6131, 30))
+_KEY_LINE = "MEFOR_X=b'\n" + pem_block("PRIVATE KEY", "\n", *_KEY_BODY) + ' token\\"=vq3 vq4'
+
+
+def test_the_key_block_mask_reads_the_union_once() -> None:
+    for n, out in enumerate(sink_readings(_KEY_LINE), start=1):
+        printed = [body for body in _KEY_BODY if body in out]
+        assert not printed, (n, out)

@@ -1409,9 +1409,11 @@ _KEY_BLOCK_HINT = ("private key-----",)
 # two dots and no more. Any number of further segments took a dotted label glued on by ".", so in
 # ``eyJ<h>.<p>.<sig>.secret: {v}w`` the label went with the token and a later handler had no label
 # to hide ``w`` by, which the code before printed nowhere past the first handler (code review,
-# round three of this change). THE COST OF THE CAP IS A JWE: a five-segment one is read as its
-# first three segments, so its ciphertext and tag segments print; one under a label is read by
-# that label's pattern. Legacy Vault tokens (``s.`` and 24 characters) are left out: ``s.`` is
+# round three of this change). THE COST OF THE CAP IS A JWE: a five-segment one with an
+# encrypted key is read as its first three segments, so its ciphertext and tag segments print.
+# A JWE with an EMPTY encrypted-key segment (``alg`` ``dir``, ``eyJ<h>..<iv>.<ct>.<tag>``), and a
+# detached JWS (``eyJ<h>..<sig>``), are not read here at all, since the payload must not be
+# empty, and print whole. One under a label is read by that label's pattern. Legacy Vault tokens (``s.`` and 24 characters) are left out: ``s.`` is
 # ordinary text, so it would discriminate nothing.
 #
 # THE START ANCHOR IS WHAT KEEPS THE SCAN LINEAR. A token's characters include "-" and "_", which
@@ -2616,7 +2618,10 @@ def mask_private_key_blocks_then(
     tailed = then(masked)
     if after is None:
         return tailed if _mask_only(plain, tailed) else plain
-    return tailed if _mask_only(after(plain), after(tailed)) else plain
+    # The two ``after`` readings take the token-key union together (BACKLOG #3038 step 5; code
+    # review of that step: a key body printed where one fell back and the other did not).
+    kept = token_key_decided_once(lambda: _mask_only(after(plain), after(tailed)))
+    return tailed if kept else plain
 
 
 # --- ADMISSION GATING: what makes a per-record credential pass affordable --------------------------
@@ -3246,8 +3251,10 @@ def token_key_decided_once[T](readings: Callable[[], T]) -> T:
     pair included, passes its fallback out to the caller's, so the outer comparison is decided
     once too.
 
-    For a caller that compares readings itself: :func:`_scrub_credentials`,
-    ``logging_setup._scrub_credential_query`` and ``support/redact.py``'s ``redact_log_line``.
+    For a caller that compares readings itself, at least :func:`_scrub_credentials`,
+    :func:`mask_private_key_blocks_then`, ``logging_setup._scrub_credential_query`` and
+    ``support/redact.py``'s ``redact_log_line``. A comparer that does not run its readings through
+    it can read the two fallbacks apart, and nothing finds one that was left out.
     The fallback reads nothing :func:`without_bare_tokens` sets, so the decision is the same inside
     that switch and outside it, and both runs read the switch as the caller set it."""
     fell_back: list[bool] = []
@@ -3990,7 +3997,7 @@ def _kept(
 # return a reading whole rather than trace one, at an untraceable replacement or where the shipped
 # reading would hide any ";" the readings before printed, the line takes
 # :func:`_reading_before_token_key` instead, which is the code before this step, and so does every
-# other reading a caller compares with it (:func:`token_key_decided_once`).
+# other reading a caller that runs them through :func:`token_key_decided_once` compares with it.
 #
 # THAT HOLDS FOR THIS FUNCTION'S OUTPUT, as the camelCase union's guarantee does, and for the same
 # reason a pass that reads that output afterwards can differ. ``tests/test_secretscrub_quoted_token_key.py``
