@@ -573,7 +573,10 @@ pure-Python equivalent:
   `engine_secrets.py`, which on Windows asks `kernel32`'s `QueryDosDeviceW`, through the loader
   `auth/anchor_path.py` holds, what the drive letter of the secrets directory stands for, so at
   least a `subst` drive, and a drive defined by a raw NT target with a folder past its device, are
-  refused (vault BACKLOG #4708)
+  refused. A target in the form of a network redirector's answer for that same drive letter is
+  read as a share and passed, at any folder depth
+  ([ADR 0214](adr/0214-a-secrets-directory-and-one-accessor-for-the-engine-s-secret-class-settings.md),
+  vault BACKLOG #4708)
 - Process and job control: `proctree.py`, which kills a child together with every process it
   started. Where it cannot set up the job or signal the group, its callers fall back to killing
   only the child, and a failed job setup or group signal logs a WARNING. The sandbox worker and
