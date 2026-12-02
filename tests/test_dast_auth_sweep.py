@@ -1624,9 +1624,13 @@ def test_the_canary_comment_does_not_say_every_fail_closed_path_writes_no_receip
     fail-closed paths, but a finished run that cannot measure writes one and exits 2. Only the
     withdrawn claim is pinned, not new wording."""
     text = (_REPO / ".github" / "workflows" / "dast.yml").read_text(encoding="utf-8")
-    flat = " ".join(line.strip().lstrip("#").strip() for line in text.splitlines())
-    # Positive control: the flattening reads a comment sentence that wraps across two lines.
-    assert "a receipt on disk says only that the sweep ran to the end" in flat.lower()
+    flat = " ".join(line.strip().lstrip("#").strip() for line in text.splitlines()).lower()
+    # Positive control: the flattening reads a comment sentence that wraps across two lines. This
+    # long-standing one wraps in the same comment block.
+    assert (
+        "an earlier revision of this step tested `if <the sweep succeeded>`, which is dead code"
+        in (flat)
+    )
     assert "on the fail-closed paths the runner returns before writing one" not in flat
 
 

@@ -234,7 +234,8 @@ def test_no_verdict_is_reported_before_the_receipt_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """BACKLOG #8278: a clean sweep whose receipt cannot be written printed and summarised PASS,
-    then exited 2. The receipt is written first now, so a failed write reports no verdict."""
+    then exited 2. The receipt is written first now, so a failed write reports the measured lines
+    under a verdict that says the receipt is missing, never a bare PASS."""
     policy = _policy()
     _stub_sweep(monkeypatch, _receipt(policy))
     summary = tmp_path / "summary.md"
@@ -243,9 +244,24 @@ def test_no_verdict_is_reported_before_the_receipt_is_written(
     assert _main(tmp_path, policy, "--receipt", str(unwritable), "--summary", str(summary)) == 2
     captured = capsys.readouterr()
     assert "could not write" in captured.err
-    assert "PASS" not in captured.out
-    assert "COULD NOT MEASURE" in captured.out, "the measured lines are still reported"
-    assert "PASS" not in summary.read_text(encoding="utf-8")
+    shown = sweep.unwritten_verdict("PASS")
+    assert shown.startswith("COULD NOT MEASURE")
+    assert f"{sweep._PREFIX}: {shown}" in captured.out.splitlines()
+    assert f"{sweep._PREFIX}: PASS" not in captured.out.splitlines()
+    text = summary.read_text(encoding="utf-8")
+    assert f"- {shown}" in text.splitlines() and "- PASS" not in text.splitlines()
+
+
+def test_a_failed_rewrite_removes_the_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the COULD NOT MEASURE rewrite fails too, the PASS receipt is removed rather than left
+    beside exit 2."""
+    out = tmp_path / "receipt.json"
+    out.write_text('{"verdict": "PASS"}\n', encoding="utf-8")
+    monkeypatch.setattr(sweep, "write_receipt", lambda *_: False)
+    sweep.withdraw_verdict(out, {"verdict": "PASS"}, sweep._PREFIX)
+    assert not out.exists()
 
 
 def test_control_a_written_receipt_is_reported_and_says_pass(

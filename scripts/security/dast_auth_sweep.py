@@ -139,7 +139,7 @@ REFUSED = frozenset({401, 403, 429})
 VALIDATION_STATUS = 422
 
 _PREFIX = "dast_auth_sweep"
-_COULD_NOT_MEASURE: Final = "COULD NOT MEASURE (fail closed)"
+COULD_NOT_MEASURE: Final = "COULD NOT MEASURE (fail closed)"
 
 #: The header an action-bound step-up gate names its action in (ADR 0077). Read only to decide
 #: whether to re-prove; its value is never written to the receipt.
@@ -1169,69 +1169,93 @@ def main(argv: list[str] | None = None) -> int:
     judged = True
     try:
         code, errors = _judge(receipt, policy)
+        lines = receipt_lines(receipt, policy, receipt["verdict"])
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see below
         # The same reason as the sweep's catch-all above (BACKLOG #5443): load_policy checks the
         # policy's shape, but whatever still raises while judging the receipt must exit 2, not
         # CPython's 1, which the canary loop would read as a detection.
-        _fail_closed("judging the sweep failed", exc)
+        fail_closed(_PREFIX, "judging the sweep failed", exc)
         # The measured counts are still evidence: the receipt is written, marked as such.
-        receipt["verdict"] = _COULD_NOT_MEASURE
-        judged, code, errors = False, 2, []
+        receipt["verdict"] = COULD_NOT_MEASURE
+        judged, code, errors, lines = False, 2, [], [COULD_NOT_MEASURE]
 
-    # The receipt is on disk BEFORE any verdict is reported, so the job page can never show a PASS
-    # that a missing receipt and exit 2 contradict (BACKLOG #8278). With no receipt the verdict is
-    # COULD NOT MEASURE, and the measured lines and findings are still reported: they are then the
-    # only record of what the run saw.
-    written = args.receipt is not None and _write_receipt(args.receipt, receipt)
-    if args.receipt is not None and not written:
-        receipt["verdict"] = _COULD_NOT_MEASURE
+    # The receipt is written BEFORE any verdict is reported: see the receipt-first note below main.
+    written = args.receipt is None or write_receipt(args.receipt, receipt, _PREFIX)
+    if not written:
         code = 2
-
+        if judged:
+            lines = receipt_lines(receipt, policy, unwritten_verdict(receipt["verdict"]))
     try:
-        lines = (
-            receipt_lines(receipt, policy, receipt["verdict"]) if judged else [_COULD_NOT_MEASURE]
-        )
         _emit(lines, args.summary)
         level = annotation_level(canary=args.canary, code=code)
         for error in errors:
             print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - the same catch-all: a raise here must be 2, not 1
-        _fail_closed("reporting the sweep failed", exc)
-        # A receipt already on disk may say PASS or FINDINGS; it is rewritten to agree with this
-        # exit 2, and if that write fails too, its own error line says so.
-        if written and args.receipt is not None and receipt["verdict"] != _COULD_NOT_MEASURE:
-            receipt["verdict"] = _COULD_NOT_MEASURE
-            _write_receipt(args.receipt, receipt)
+        fail_closed(_PREFIX, "reporting the sweep failed", exc)
+        if args.receipt is not None and written:
+            withdraw_verdict(args.receipt, receipt, _PREFIX)
         return 2
     return code
 
 
-def _fail_closed(what: str, exc: BaseException) -> None:
-    # Escaped as a workflow-command value, so a message with a newline stays one annotation.
-    why = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+# The receipt-first reporting both DAST sweeps share (BACKLOG #8278). Each sweep judges and renders
+# its lines, writes the receipt, and only then reports. With no receipt written, the run exits 2 and
+# still reports its measured lines and findings, under a verdict that says the receipt is missing:
+# they are then the only record of what the run saw. A raise while reporting, after a receipt is on
+# disk, exits 2 and rewrites the receipt's verdict, or removes the receipt when that rewrite fails,
+# so no PASS or FINDINGS receipt sits beside exit 2.
+
+
+def escape_command_value(text: str) -> str:
+    """``text`` as a workflow-command value, so a newline cannot split the annotation."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def fail_closed(prefix: str, what: str, exc: BaseException) -> None:
+    """Annotate a raise that makes the run COULD NOT MEASURE."""
+    why = escape_command_value(str(exc))
     print(
-        f"::error::{_PREFIX}: {what} ({type(exc).__name__}: {why}). "
-        f"The result is {_COULD_NOT_MEASURE}.",
+        f"::error::{prefix}: {what} ({type(exc).__name__}: {why}). "
+        f"The result is {COULD_NOT_MEASURE}.",
         file=sys.stderr,
     )
 
 
-def _write_receipt(path: Path, receipt: dict[str, Any]) -> bool:
+def unwritten_verdict(measured: str) -> str:
+    """The verdict to report when the receipt could not be written: never the measured one alone."""
+    return f"{COULD_NOT_MEASURE}: the receipt was not written (measured: {measured})"
+
+
+def write_receipt(path: Path, receipt: dict[str, Any], prefix: str) -> bool:
     """Write ``receipt`` to ``path``; on failure say so as an error and return ``False``."""
     try:
         path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
     except (OSError, ValueError, TypeError) as exc:
-        print(f"::error::{_PREFIX}: could not write {path}: {exc}", file=sys.stderr)
+        why = escape_command_value(str(exc))
+        print(f"::error::{prefix}: could not write {path}: {why}", file=sys.stderr)
         return False
     return True
+
+
+def withdraw_verdict(path: Path, receipt: dict[str, Any], prefix: str) -> None:
+    """Make the receipt at ``path`` agree with an exit 2: rewrite its verdict as COULD NOT MEASURE,
+    or remove it when that write fails, so a PASS or FINDINGS receipt never outlives the exit."""
+    if receipt.get("verdict") == COULD_NOT_MEASURE:
+        return
+    receipt["verdict"] = COULD_NOT_MEASURE
+    if not write_receipt(path, receipt, prefix):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"::error::{prefix}: could not remove {path}: {exc}", file=sys.stderr)
 
 
 def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
     """Judge ``receipt`` and record the verdict and floors in it; return the exit code and the
     error lines. It prints nothing: ``main`` writes the receipt first, then reports."""
     code, errors = evaluate(receipt, policy)
-    verdict = {0: "PASS", 1: "FINDINGS", 2: _COULD_NOT_MEASURE}[code]
+    verdict = {0: "PASS", 1: "FINDINGS", 2: COULD_NOT_MEASURE}[code]
     receipt["verdict"] = verdict
     receipt["floors"] = {
         name: {"floor": policy.get("floors", {}).get(name), "observed": value}

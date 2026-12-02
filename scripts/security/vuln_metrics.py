@@ -388,8 +388,9 @@ def compute(
     reachability: str | None,
     failures: list[str] | None = None,
 ) -> dict[str, str]:
-    """The metrics row. Each source that could not be read is appended to ``failures`` and leaves
-    the metrics it feeds as ``n/a`` naming it, never a zero computed over nothing (BACKLOG #5447)."""
+    """The metrics row. Each source that could not be read, and an open KEV PR with no open date,
+    is appended to ``failures`` and leaves the metrics it feeds as ``n/a`` naming it, never a zero
+    computed over nothing (BACKLOG #5447)."""
     failed: list[str] = [] if failures is None else failures
     unread: dict[str, str] = {}
 

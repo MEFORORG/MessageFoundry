@@ -30,6 +30,7 @@ from messagefoundry.pipeline import Engine
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT, MLLPSource
 from scripts.security import dast_ingress_sweep as ingress_sweep
+from scripts.security.dast_auth_sweep import unwritten_verdict
 from scripts.security.dast_ingress_sweep import (
     _ISA_LEN,
     HEADER_ONLY_CASES,
@@ -293,7 +294,8 @@ def test_no_verdict_is_reported_before_the_receipt_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """BACKLOG #8278: a clean run whose receipt cannot be written printed and summarised PASS,
-    then exited 2. The receipt is written first now, so a failed write reports no verdict."""
+    then exited 2. The receipt is written first now, so a failed write reports the measured lines
+    under a verdict that says the receipt is missing, never a bare PASS."""
     _stub_clean_sweep(monkeypatch)
     summary = tmp_path / "summary.md"
     unwritable = tmp_path / "a-directory"
@@ -302,9 +304,9 @@ def test_no_verdict_is_reported_before_the_receipt_is_written(
     assert main(argv) == 2
     captured = capsys.readouterr()
     assert "could not write" in captured.err
-    assert "PASS" not in captured.out
-    assert "COULD NOT MEASURE" in captured.out, "the measured lines are still reported"
-    assert "PASS" not in summary.read_text(encoding="utf-8")
+    shown = f"## DAST ingress: {unwritten_verdict('PASS')}"
+    assert captured.out.splitlines() == [shown]
+    assert summary.read_text(encoding="utf-8").splitlines() == [shown]
 
 
 def test_a_reporting_crash_after_the_ingress_receipt_is_could_not_measure(
@@ -314,10 +316,10 @@ def test_a_reporting_crash_after_the_ingress_receipt_is_could_not_measure(
     canary loop reads as a detection), and the receipt is rewritten to agree."""
     _stub_clean_sweep(monkeypatch)
 
-    def broken(receipt: dict[str, Any], verdict: str) -> list[str]:
+    def broken(*, canary: str | None, code: int) -> str:
         raise RuntimeError("synthetic\nsecond line")
 
-    monkeypatch.setattr(ingress_sweep, "receipt_lines", broken)
+    monkeypatch.setattr(ingress_sweep, "annotation_level", broken)
     out = tmp_path / "receipt.json"
     assert main(["--policy", str(_POLICY_PATH), "--receipt", str(out)]) == 2
     assert "synthetic%0Asecond line" in capsys.readouterr().err
