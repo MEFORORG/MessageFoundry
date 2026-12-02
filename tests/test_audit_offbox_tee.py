@@ -1144,9 +1144,14 @@ def test_a_detail_hidden_whole_is_the_bounded_placeholder(monkeypatch) -> None:
     seen: list[tuple[str, str]] = []
     real = audit_tee._tee_line
 
-    def spy(before: dict[str, object], after: dict[str, object], whole_detail) -> str:
+    def spy(
+        before: dict[str, object],
+        after: dict[str, object],
+        whole_detail,
+        barred: dict[str, object] | None = None,
+    ) -> str:
         seen.append((str(before["detail"]), whole_detail()))
-        return real(before, after, whole_detail)
+        return real(before, after, whole_detail, barred=barred)
 
     monkeypatch.setattr(audit_tee, "_tee_line", spy)
     details = [

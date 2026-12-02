@@ -192,29 +192,29 @@ def test_the_tails_grow_linearly_in_line_length() -> None:
 
 # --- The follow-up to round 3 of the review (BACKLOG #5546 to #5550) -------------------------------
 
-#: A tee field holding a control character beside a tail, each as the field scrub shipped it before
-#: the tails, measured on the base. Read with its controls as spaces, a tail fires that the value
-#: itself refuses, and the field scrub hid the whole field where the two readings differed.
-_TEE_FIELDS: tuple[tuple[str, str], ...] = (
-    ("password=b'v\x01w'", "password=<redacted>'v\x01w'"),
-    ("user=bob password=b'v w'\x07", "user=bob password=<redacted>'v w'\x07"),
-    (
-        'Authorization: Digest username="u\x01", nonce="n", response="r"',
-        'Authorization=<redacted>"u\x01", nonce="n", response="r"',
-    ),
+#: A tee field holding a control character beside a tail. The field scrub reads without the tails,
+#: so its plain result still shows the tail's value, ``v`` and ``w`` or the Digest ``nonce`` and
+#: ``response``. The write-time chain masks that value over the raw field, read with its controls
+#: as spaces or removed, so the field ships ``[redacted]`` whole rather than show a word the chain
+#: hides. Each shipped scrubbed, as the base text, until that check.
+_TEE_FIELDS: tuple[str, ...] = (
+    "password=b'v\x01w'",
+    "user=bob password=b'v w'\x07",
+    'Authorization: Digest username="u\x01", nonce="n", response="r"',
 )
 
 
-@pytest.mark.parametrize(("value", "expected"), _TEE_FIELDS)
-def test_a_tee_field_with_a_control_and_a_tail_ships_the_base_text(
-    value: str, expected: str
+@pytest.mark.parametrize("value", _TEE_FIELDS)
+def test_a_tee_field_with_a_control_and_a_tail_ships_redacted_whole(
+    value: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The audit tee's field scrub reads without the tails, so a field is the text it was before
-    them, not ``[redacted]`` whole. The chain the handler runs over the encoded line still takes
-    the tails."""
-    from messagefoundry.store.audit_tee import _scrub_field
+    """The audit tee's field scrub reads without the tails, so its plain result shows the value a
+    tail masks. The chain the handler runs takes the tails, so the field ships ``[redacted]``
+    whole rather than a word the chain hides."""
+    from messagefoundry.store.audit_tee import _FIELD_REDACTED, _scrub_field
 
-    assert _scrub_field(value) == expected
+    assert _scrub_field(value) == _FIELD_REDACTED
+    assert '"actor": "[redacted]"' in _shipped_tee_line(monkeypatch, {"actor": value})
 
 
 def test_a_tee_field_whose_encoded_json_hides_more_ships_redacted_whole() -> None:
@@ -228,6 +228,137 @@ def test_a_tee_field_whose_encoded_json_hides_more_ships_redacted_whole() -> Non
     from messagefoundry.store.audit_tee import _FIELD_REDACTED, _scrub_field
 
     assert _scrub_field('{"Authorization": "Basic dXNl=="}\x01') == _FIELD_REDACTED
+
+
+#: A field holding a backslash-escaped quote in a value, then a Digest header whose ``response`` and
+#: ``nonce`` the write-time chain masks over the raw field. The control is what sends the field
+#: through the field scrub; each placement is one the tee would otherwise ship scrubbed.
+_ESCAPED_QUOTE_DIGEST = (
+    'pwd="Ab3\\"Cd4";Authorization: Digest username="u", response="Rq7Kp2", nonce="Nz8Wd3"'
+)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        _ESCAPED_QUOTE_DIGEST + "\x01",
+        "\x01" + _ESCAPED_QUOTE_DIGEST,
+        _ESCAPED_QUOTE_DIGEST.replace("username", "\x01username"),
+    ],
+    ids=["control-last", "control-first", "control-inside"],
+)
+@pytest.mark.parametrize("field", ["actor", "detail"])
+def test_a_tee_field_never_ships_a_word_the_log_chain_hides(
+    value: str, field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before the escaped-quote reading the field scrub and the chain disagreed on this field, so
+    it shipped as ``[redacted]`` whole. Once they agree the field would ship scrubbed, and the
+    Digest values the chain masks over the raw field must not ship in the audit record. Read on
+    every sink the shipped tee line reaches."""
+    from messagefoundry.logging_setup import sink_readings
+
+    line = _shipped_tee_line(monkeypatch, {field: value})
+    # The floor: the field ships hidden whole, not the line from before the field scrub.
+    assert f'"{field}": "[redacted]' in line, line
+    for reading in sink_readings(line):
+        assert "Rq7Kp2" not in reading and "Nz8Wd3" not in reading, reading
+
+
+def test_a_tee_field_ending_in_a_label_still_hides_what_the_chain_hides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A field ending in a credential label takes the next key into its value on the scrubbed
+    line, so hiding the field whole shows that key. The key is no field's text, so the field
+    still ships hidden whole rather than with the Digest values (code review of the repair)."""
+    from messagefoundry.logging_setup import sink_readings
+
+    actor = 'Authorization: Digest username="u\x01", response="Rq7Kp2", nonce="Nz8Wd3" password='
+    line = _shipped_tee_line(monkeypatch, {"actor": actor, "client": "c1"})
+    assert '"actor": "[redacted]"' in line and '"client": "c1"' in line, line
+    for reading in sink_readings(line):
+        assert "Rq7Kp2" not in reading and "Nz8Wd3" not in reading, reading
+
+
+@pytest.mark.parametrize("glue", ["\x7f", "​", " "])
+def test_a_control_outside_c0_does_not_hide_a_tee_field_whole(glue: str) -> None:
+    """The chain spells DEL, a zero-width space or a line separator as ``\\uXXXX``, glued to the
+    word after it, so read as a word that spelling made ``smith`` look hidden and the field shipped
+    whole (code review of the repair). No sink hides ``smith``."""
+    from messagefoundry.store.audit_tee import _FIELD_REDACTED, _scrub_field
+
+    out = _scrub_field(f"password=hunter2\x01 bob{glue}smith")
+    assert out != _FIELD_REDACTED and "smith" in out and "hunter2" not in out, out
+
+
+_DIGEST = 'Authorization: Digest username="u", response="Rq7Kp2", nonce="Nz8Wd3"'
+
+
+def test_a_field_hidden_whole_that_would_show_another_fields_text_ships_scrubbed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On the scrubbed line, the segment-shaped ``NK1|`` in ``channel_id`` takes the rest of the
+    line into one hidden span, the ``detail`` with it. Hiding ``channel_id`` whole ends that span,
+    so ``detail``'s ``eyJ`` would show on a sink, and the scrubbed line ships instead. The Digest
+    values the chain bar flagged then ship as they did before it, a known residual."""
+    from messagefoundry.logging_setup import sink_readings
+
+    fields: dict[str, str | None] = {
+        "channel_id": _DIGEST + "\x01" + _DIGEST + "NK1|1|DOE^JANE",
+        "client": "password=b'v w'",
+        "detail": "secret: token=^ eyJ\x0b token=^ eyJ\x07",
+    }
+    line = _shipped_tee_line(monkeypatch, fields)
+    assert '"channel_id": "Authorization=<redacted>' in line, line
+    for reading in sink_readings(line):
+        assert "eyJ" not in reading, reading
+
+
+def test_a_field_hidden_whole_ships_where_the_line_before_the_scrub_would_have(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where every candidate fails, the line with the barred field hidden whole ships in place of
+    the line from before the field scrub, since it shows no word that line hides on any sink."""
+    from messagefoundry.logging_setup import sink_readings
+
+    fields: dict[str, str | None] = {
+        "actor": " password=" + _DIGEST + "password=b'v w'\x01",
+        "client": '"NK1|1|DOE^JANE' + _DIGEST + "\x0b",
+    }
+    line = _shipped_tee_line(monkeypatch, fields)
+    assert '"actor": "[redacted]"' in line, line
+    for reading in sink_readings(line):
+        assert "Rq7Kp2" not in reading and "Nz8Wd3" not in reading, reading
+
+
+def _shipped_tee_line(monkeypatch: pytest.MonkeyPatch, fields: dict[str, str | None]) -> str:
+    """The tee line ``emit_audit_tee`` hands the audit logger for a record with ``fields``."""
+    from messagefoundry.store import audit_tee
+
+    lines: list[str] = []
+
+    class _Capture:
+        def info(self, line: str) -> None:
+            lines.append(line)
+
+    monkeypatch.setattr(audit_tee, "audit_logger", _Capture())
+    monkeypatch.setattr(audit_tee, "ensure_logger_sink", lambda _logger: None)
+    record: dict[str, str | None] = {
+        "actor": "alice",
+        "detail": "ok",
+        "client": None,
+        "channel_id": None,
+        **fields,
+    }
+    audit_tee.emit_audit_tee(
+        action="auth.login_failed",
+        ts=1.0,
+        row_id=1,
+        seq=1,
+        row_hash="0" * 64,
+        **record,
+    )
+    (line,) = lines
+    return line
 
 
 def test_the_filter_less_json_formatter_branch_is_mask_only_against_the_phi_pass() -> None:

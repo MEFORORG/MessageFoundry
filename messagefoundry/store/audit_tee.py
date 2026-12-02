@@ -212,6 +212,14 @@ _PLACEHOLDERS = re.compile(r"\[redacted\]|<redacted>")
 _WORD = re.compile(r"[^\W_]+")
 #: Whether this process has logged a field scrub fault; see :func:`_scrub_field`.
 _FIELD_SCRUB_FAULT_LOGGED = False
+#: The exception types of chain bar faults this process has logged; see
+#: :func:`_chain_hides_a_word`.
+_CHAIN_BAR_FAULTS_LOGGED: set[str] = set()
+#: The exception types of faults checking a barred line this process has logged; see
+#: :func:`_holds_to`.
+_BARRED_LINE_FAULTS_LOGGED: set[str] = set()
+#: A ``\uXXXX`` spelling, which :func:`_chain_hides_a_word` reads as a break.
+_U_ESCAPE = re.compile(r"\\u[0-9a-fA-F]{4}")
 #: Whether this process has logged a fault that ships the line before #3045; see
 #: :func:`_log_line_fault`.
 _LINE_SCRUB_FAULT_LOGGED = False
@@ -325,12 +333,12 @@ def _bounded_detail(kept: str, note: str, old: str) -> str:
 
 
 @overload
-def _scrub_field(value: str, *, detail: bool = False) -> str: ...
+def _scrub_field(value: str, *, detail: bool = False, chain_bar: bool = True) -> str: ...
 @overload
-def _scrub_field(value: None, *, detail: bool = False) -> None: ...
+def _scrub_field(value: None, *, detail: bool = False, chain_bar: bool = True) -> None: ...
 # The readings compared here read the DSN passes as before batch 20010; the function says why.
 @dsn_readings_as_before_batch_20010()
-def _scrub_field(value: str | None, *, detail: bool = False) -> str | None:
+def _scrub_field(value: str | None, *, detail: bool = False, chain_bar: bool = True) -> str | None:
     """One tee field, scrubbed by the handlers' text passes before ``json.dumps`` escapes a C0
     control in it (BACKLOG #3045). A value the scrub finds no C0 control in, within the window
     :func:`_window` names, is returned unchanged.
@@ -344,7 +352,11 @@ def _scrub_field(value: str | None, *, detail: bool = False) -> str | None:
 
     Where the plain result changed nothing, the value is returned. Otherwise the plain result is
     returned only if, encoded, it shows no word, counted, beyond what the handler chain alone
-    leaves of the encoded value, and the whole field is returned if not. A field other than
+    leaves of the encoded value, and the whole field is returned if not. With ``chain_bar``, the
+    default, it is also returned only if it shows no word beyond what the filter chain, tails
+    included, leaves on each sink of the value read with its controls as spaces
+    (:func:`_chain_hides_a_word`); ``chain_bar`` False skips that check, for the line
+    :func:`_tee_line` holds the barred line to. A field other than
     ``detail`` gets the window's note appended to its plain result; :func:`_bounded_detail`
     appends a ``detail``'s.
 
@@ -386,6 +398,14 @@ def _scrub_field(value: str | None, *, detail: bool = False) -> str | None:
             return whole
         if first == probe:
             return value
+        # The plain result must show no word the filter chain, tails included, hides on any sink
+        # in the value read with its controls as spaces. Where the plain pass and the chain read
+        # an escaped quote alike, the field would otherwise ship scrubbed with a value a tail
+        # masks, such as a Digest ``response``, where the field used to ship whole. Read as
+        # spaces, not as the chain's own ``\uXXXX`` spelling, which glues a control to the word
+        # after it.
+        if chain_bar and _chain_hides_a_word(first, probe):
+            return whole
         result = _encode_c0(first) if as_json else first
         if as_json and not _parses(result):
             return whole
@@ -403,6 +423,32 @@ def _scrub_field(value: str | None, *, detail: bool = False) -> str | None:
     except Exception as exc:  # noqa: BLE001 - fail closed; the tee must still ship the record
         _log_scrub_fault(exc)
         return json.dumps(_FIELD_REDACTED) if as_json else _FIELD_REDACTED
+
+
+def _chain_hides_a_word(first: str, probe: str) -> bool:
+    """Whether ``first`` shows a word, counted, that some sink's reading of ``probe`` with its
+    controls read as spaces does not show, as :func:`~messagefoundry.logging_setup.sink_readings`
+    models the chain, its DSN passes read as :func:`_scrub_field` reads them. Each ``\\uXXXX``
+    spelling in either is read as a break, since the chain spells a control outside C0, such as
+    DEL, that way and would otherwise glue it to the next word. A fault in this check counts as
+    hiding one, and is logged once per process per exception type."""
+    try:
+        shown = _words(_U_ESCAPE.sub(" ", first), " ")
+        return not all(
+            shown <= _words(_U_ESCAPE.sub(" ", r), " ") for r in sink_readings(_read(probe, " "))
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed: hide the field whole where it can
+        kind = type(exc).__name__
+        if kind not in _CHAIN_BAR_FAULTS_LOGGED:
+            _CHAIN_BAR_FAULTS_LOGGED.add(kind)
+            log.warning(
+                "the audit tee's check of a field against the filter chain failed (%s); the "
+                "field is hidden whole where the record's line allows it and otherwise ships as "
+                "the field scrub left it, and further faults of this type in this process are "
+                "not logged",
+                kind,
+            )
+        return True
 
 
 def _log_scrub_fault(exc: Exception) -> None:
@@ -431,12 +477,56 @@ def _log_line_fault(exc: Exception) -> None:
         )
 
 
+#: The record fields the engine builds, never a client's text: their values, with the record's
+#: keys and ``null``, are the words :func:`_tee_line` lets a barred line show beyond the
+#: scrubbed line.
+_ENGINE_FIELDS = ("event", "ts", "row_id", "seq", "row_hash")
+
+
+def _record_words(record: dict[str, object]) -> frozenset[str]:
+    """The words of ``record``'s keys, of ``null``, and of its :data:`_ENGINE_FIELDS` values."""
+    built = " ".join(str(record[k]) for k in _ENGINE_FIELDS if k in record)
+    return frozenset(_WORD.findall(" ".join([*record, "null", built])))
+
+
+def _holds_to(
+    line: str,
+    bars: list[tuple[tuple[Counter[str], Counter[str]], bool]],
+    free: frozenset[str],
+) -> bool:
+    """Whether each sink's reading of ``line``, paired with that sink's bar, a
+    :func:`_line_words` reading and whether the bar line parsed there, parses where the bar line
+    did and shows no word beyond the bar, counted, other than the words in ``free``. A fault
+    counts as not holding, so the line it was checked for ships in its place, and is logged
+    once per process per exception type."""
+    try:
+        for reading, (limit, parsed) in zip(sink_readings(line), bars, strict=True):
+            if parsed and not _parses(reading):
+                return False
+            for shown, bar in zip(_line_words(reading), limit, strict=True):
+                if not set(shown - bar) <= free:
+                    return False
+    except Exception as exc:  # noqa: BLE001 - the line this was checked against still ships
+        kind = type(exc).__name__
+        if kind not in _BARRED_LINE_FAULTS_LOGGED:
+            _BARRED_LINE_FAULTS_LOGGED.add(kind)
+            log.warning(
+                "the audit tee's check of a line with a field hidden whole failed (%s); the line "
+                "it was checked against ships, and further faults of this type in this process "
+                "are not logged",
+                kind,
+            )
+        return False
+    return True
+
+
 # Its sink readings of both lines read the DSN passes as before batch 20010, as _scrub_field's do.
 @dsn_readings_as_before_batch_20010()
 def _tee_line(
     before: dict[str, object],
     after: dict[str, object],
     whole_detail: Callable[[], str] = lambda: _FIELD_REDACTED,
+    barred: dict[str, object] | None = None,
 ) -> str:
     """The line to log for a record whose fields the C0 scrub turned from ``before`` into
     ``after`` (BACKLOG #3045). ``before`` is the record as the code before #3045 built it, the old
@@ -446,11 +536,21 @@ def _tee_line(
     The candidates, in order: the line with every scrubbed field; the old line with each changed
     field as :data:`_FIELD_REDACTED` and a changed ``detail`` as what ``whole_detail`` returns;
     then the old line. A sink's reading is :func:`~messagefoundry.logging_setup.sink_readings`, a
-    model, not the formatter's output. Where the scrubbed candidates fail, a warning names why the
-    last one failed, unless this process has logged each of those reasons. On a fault the old
-    line ships."""
+    model, not the formatter's output.
+
+    ``barred``, where given, is ``after`` with each field the field scrub's chain bar hid whole
+    hidden whole. Where the first candidate would ship, ``barred`` ships in its place if, on every
+    sink, it parses wherever that candidate parses, and so wherever the old line does, and shows
+    no word, counted, beyond that candidate, the words of the record's keys, ``null`` and the
+    engine-built values of :data:`_ENGINE_FIELDS` left out. Hiding a field whole can end a span
+    another field's text was
+    read inside, and that text could then show, which this check refuses; the key that span took
+    is no such text. Where every candidate fails, ``barred`` ships in place of the old line if it
+    shows no word beyond the old line and parses wherever the old line parses. Otherwise, where
+    the scrubbed candidates fail, a warning names why the last one failed, unless this process
+    has logged each of those reasons. On a fault the old line ships."""
     old_line = json.dumps(before, ensure_ascii=False)
-    if after == before:
+    if after == before and (barred is None or barred == before):
         return old_line
     try:
         # Only a changed detail calls whole_detail; a fault building it ships the old line.
@@ -459,11 +559,15 @@ def _tee_line(
             for k, v in before.items()
         }
         bars = [(_line_words(r), _parses(r)) for r in sink_readings(old_line)]
+        tighter = (
+            None if barred is None or barred == after else json.dumps(barred, ensure_ascii=False)
+        )
         candidates = (after,) if whole == after else (after, whole)
         reasons: list[str] = []
         for candidate in candidates:
             line = json.dumps(candidate, ensure_ascii=False)
-            paired = list(zip(sink_readings(line), bars, strict=True))
+            readings = sink_readings(line)
+            paired = list(zip(readings, bars, strict=True))
             shows = not all(_shows_no_more(r, words) for r, (words, _) in paired)
             # Only the last checked candidate's reasons are reported, so an earlier one that shows
             # a word is rejected without its parses.
@@ -471,11 +575,23 @@ def _tee_line(
                 continue
             unparsed = not all(not parsed or _parses(r) for r, (_, parsed) in paired)
             if not (shows or unparsed):
+                if (
+                    candidate is after
+                    and tighter is not None
+                    and _holds_to(
+                        tighter,
+                        [(_line_words(r), _parses(r)) for r in readings],
+                        _record_words(before),
+                    )
+                ):
+                    return tighter
                 return line
             # The last checked candidate's reasons are the ones that ship the old line.
             reasons = [_SHOWS_A_WORD] if shows else []
             if unparsed:
                 reasons.append(_UNPARSED)
+        if tighter is not None and _holds_to(tighter, bars, frozenset()):
+            return tighter
     except Exception as exc:  # noqa: BLE001 - the tee must still ship the record
         _log_line_fault(exc)
         return old_line
@@ -674,17 +790,33 @@ def emit_audit_tee(
         # scans (#3045).
         try:
             scrubbed: dict[str, object] = {k: _scrub_field(v) for k, v in texts.items()}
+            # A field hidden whole is scrubbed again without the chain bar, the line _tee_line
+            # holds the barred one to. Only those, so a record with none hidden pays nothing more.
+            loose: dict[str, object] = {
+                k: _scrub_field(v, chain_bar=False)
+                for k, v in texts.items()
+                if scrubbed[k] == _FIELD_REDACTED
+            }
             if tee_detail:
+
+                def shipped_detail(kept: str) -> str:
+                    if kept is tee_detail:
+                        return old_detail
+                    return _bounded_detail(kept, note, old_detail)
+
                 kept = _scrub_field(tee_detail, detail=True)
-                scrubbed["detail"] = (
-                    old_detail if kept is tee_detail else _bounded_detail(kept, note, old_detail)
-                )
+                scrubbed["detail"] = shipped_detail(kept)
+                if kept in (_FIELD_REDACTED, json.dumps(_FIELD_REDACTED)):
+                    loose["detail"] = shipped_detail(
+                        _scrub_field(tee_detail, detail=True, chain_bar=False)
+                    )
             # A detail hidden whole keeps its bound note, and its JSON-ness where it parsed before.
             # Built lazily, so a record whose detail the scrub left alone never pays for it.
             line = _tee_line(
                 record,
-                {**record, **scrubbed},
+                {**record, **scrubbed, **loose},
                 lambda: _bounded_detail(_FIELD_REDACTED, note, old_detail),
+                barred={**record, **scrubbed},
             )
         except Exception as exc:  # noqa: BLE001 - a scrub fault ships the line before #3045
             _log_line_fault(exc)
