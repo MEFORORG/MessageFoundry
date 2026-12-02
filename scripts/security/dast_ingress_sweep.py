@@ -1315,8 +1315,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     # The receipt is written BEFORE any verdict is reported, as dast_auth_sweep's receipt-first
-    # note says (BACKLOG #8278).
-    written = args.receipt is None or write_receipt(args.receipt, receipt, _PREFIX)
+    # note says (BACKLOG #8278). ASCII JSON, so a lone surrogate in the receipt
+    # is escaped and cannot fail the write on encoding.
+    written = args.receipt is None or write_receipt(
+        args.receipt, receipt, _PREFIX, ensure_ascii=True
+    )
     if not written:
         code = 2
         lines = receipt_lines(receipt, unwritten_verdict(receipt["verdict"]))
@@ -1336,9 +1339,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - a raise here, after the receipt, must be 2, not 1
         # Exit 1 with a receipt on disk is what the canary loop accepts as a detection.
-        fail_closed(_PREFIX, "reporting the run failed", exc)
+        # The receipt first: the annotation is best effort, and must not be able to skip it.
         if args.receipt is not None and written:
-            withdraw_verdict(args.receipt, receipt, _PREFIX)
+            withdraw_verdict(args.receipt, receipt, _PREFIX, ensure_ascii=True)
+        fail_closed(_PREFIX, "reporting the run failed", exc)
         return 2
     return code
 

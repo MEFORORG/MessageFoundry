@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import re
 import sys
@@ -184,8 +185,8 @@ def load_policy(path: Path) -> dict[str, Any]:
         if key not in parsed:
             raise PolicyError(f"the policy at {path} is missing the required {key!r} section")
     for key in ("unreachable_allowlist", "anonymous_allowlist", "public_websocket_allowlist"):
-        # Every reader iterates these. main's catch-alls would turn a later crash into exit 2, but
-        # checked here a null or a string stops the run before the sweep and names the section.
+        # Every reader iterates these. Checked here, a null or a string stops the run before the
+        # sweep and names the section.
         if not isinstance(parsed[key], list):
             raise PolicyError(
                 f"the policy at {path} has {key!r} as {type(parsed[key]).__name__}, not a list"
@@ -195,11 +196,9 @@ def load_policy(path: Path) -> dict[str, Any]:
                 _key(entry)
             except PolicyError as exc:
                 raise PolicyError(f"the policy at {path} has a bad {key!r} entry: {exc}") from exc
-    # Every number below is read with int() by evaluate() and receipt_lines(). Both now run inside
-    # one of main's catch-alls, which turn a raise into exit 2; before that handler, a null
-    # or a string here crashed the run to exit 1 -- the FINDINGS code, which the CI canary loop reads
-    # as a detection (BACKLOG #5443). Checked here, the run refuses before the sweep and names the
-    # field.
+    # Every number below is read with int() by evaluate() and receipt_lines(). A null or a string
+    # here once crashed the run to exit 1 -- the FINDINGS code, which the CI canary loop reads as a
+    # detection (BACKLOG #5443). Checked here, the run refuses before the sweep and names the field.
     for key in ("floors", "canary_floors"):
         section = parsed[key]
         if not isinstance(section, dict):
@@ -1191,9 +1190,10 @@ def main(argv: list[str] | None = None) -> int:
         for error in errors:
             print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - the same catch-all: a raise here must be 2, not 1
-        fail_closed(_PREFIX, "reporting the sweep failed", exc)
+        # The receipt first: the annotation is best effort, and must not be able to skip it.
         if args.receipt is not None and written:
             withdraw_verdict(args.receipt, receipt, _PREFIX)
+        fail_closed(_PREFIX, "reporting the sweep failed", exc)
         return 2
     return code
 
@@ -1202,8 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
 # its lines, writes the receipt, and only then reports. With no receipt written, the run exits 2 and
 # still reports its measured lines and findings, under a verdict that says the receipt is missing:
 # they are then the only record of what the run saw. A raise while reporting, after a receipt is on
-# disk, exits 2 and rewrites the receipt's verdict, or removes the receipt when that rewrite fails,
-# so no PASS or FINDINGS receipt sits beside exit 2.
+# disk, exits 2 and rewrites the receipt's verdict, or removes the receipt when that rewrite fails.
+# That withdraws nothing already printed or summarised, and when both fail, what is on disk stays.
 
 
 def escape_command_value(text: str) -> str:
@@ -1211,13 +1211,21 @@ def escape_command_value(text: str) -> str:
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def _stderr_line(text: str) -> None:
+    """Print ``text`` to stderr. A stderr that raises is ignored here: these lines are printed on
+    the way to ``main`` returning 2, and a raise out of them would exit 1 instead, which the canary
+    loop reads as a detection."""
+    # OSError for a broken stream, ValueError for a closed one; nowhere is left to report either.
+    with contextlib.suppress(OSError, ValueError):
+        print(text, file=sys.stderr)
+
+
 def fail_closed(prefix: str, what: str, exc: BaseException) -> None:
     """Annotate a raise that makes the run COULD NOT MEASURE."""
     why = escape_command_value(str(exc))
-    print(
+    _stderr_line(
         f"::error::{prefix}: {what} ({type(exc).__name__}: {why}). "
-        f"The result is {COULD_NOT_MEASURE}.",
-        file=sys.stderr,
+        f"The result is {COULD_NOT_MEASURE}."
     )
 
 
@@ -1226,29 +1234,37 @@ def unwritten_verdict(measured: str) -> str:
     return f"{COULD_NOT_MEASURE}: the receipt was not written (measured: {measured})"
 
 
-def write_receipt(path: Path, receipt: dict[str, Any], prefix: str) -> bool:
-    """Write ``receipt`` to ``path``; on failure say so as an error and return ``False``."""
+def write_receipt(
+    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool = False
+) -> bool:
+    """Write ``receipt`` to ``path``; on failure say so as an error and return ``False``.
+
+    The auth sweep writes UTF-8 text; the ingress sweep passes ``ensure_ascii=True``, so a lone
+    surrogate in its receipt is escaped and cannot fail the write on encoding."""
     try:
-        path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        text = json.dumps(receipt, indent=2, ensure_ascii=ensure_ascii) + "\n"
+        path.write_text(text, encoding="utf-8")
     # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
     except (OSError, ValueError, TypeError) as exc:
         why = escape_command_value(str(exc))
-        print(f"::error::{prefix}: could not write {path}: {why}", file=sys.stderr)
+        _stderr_line(f"::error::{prefix}: could not write {path}: {why}")
         return False
     return True
 
 
-def withdraw_verdict(path: Path, receipt: dict[str, Any], prefix: str) -> None:
+def withdraw_verdict(
+    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool = False
+) -> None:
     """Make the receipt at ``path`` agree with an exit 2: rewrite its verdict as COULD NOT MEASURE,
-    or remove it when that write fails, so a PASS or FINDINGS receipt never outlives the exit."""
+    or remove it when that write fails. When both fail, what is on disk stays."""
     if receipt.get("verdict") == COULD_NOT_MEASURE:
         return
     receipt["verdict"] = COULD_NOT_MEASURE
-    if not write_receipt(path, receipt, prefix):
+    if not write_receipt(path, receipt, prefix, ensure_ascii=ensure_ascii):
         try:
             path.unlink(missing_ok=True)
         except OSError as exc:
-            print(f"::error::{prefix}: could not remove {path}: {exc}", file=sys.stderr)
+            _stderr_line(f"::error::{prefix}: could not remove {path}: {exc}")
 
 
 def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
