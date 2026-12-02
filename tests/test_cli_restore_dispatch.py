@@ -3622,6 +3622,9 @@ def test_a_cleanup_report_whose_stdout_fails_still_names_the_leftover_on_stderr(
     with pytest.MonkeyPatch.context() as mp, warnings.on(cli_log):
         _restore_staging_that_cannot_be_removed(mp)
         _hold(mp, _is_staged_store)
+        # argparse's colour check (_colorize.can_colorize, 3.14) calls isatty() on sys.stdout while
+        # the parser is built; off Windows a closed stream raises there before the command runs.
+        mp.setenv("PYTHON_COLORS", "0")
         mp.setattr(sys, "stdout", closed)
         argv = ["restore", archive, "--to", str(dest), "--service-config", toml]
         rc = main([*argv, "--json"] if as_json else argv)
