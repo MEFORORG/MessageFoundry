@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import random
 import re
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -36,6 +35,7 @@ import pytest
 from messagefoundry import redaction
 from messagefoundry.redaction import redact, safe_text
 from messagefoundry.support.redact import redact_log_line
+from tests._cpu_clock import interleaved_thread_cpu
 
 #: Synthetic stand-ins. None is name-shaped to ``_NAME_RUN`` (no two adjacent capitalized tokens),
 #: none is date-shaped and none carries two HL7 delimiters, so no HL7-era pass can reach any of them.
@@ -407,32 +407,143 @@ def test_every_hostile_fixture_reaches_a_structured_pass(
     assert calls > 0, "the XML walk never ran, so this fixture times nothing of the XML pass"
 
 
-def _best_of(work: Callable[[], object], reps: int = 3) -> float:
-    best = float("inf")
-    for _ in range(reps):
-        start = time.perf_counter()
-        work()
-        best = min(best, time.perf_counter() - start)
-    return best
+#: The growth ceiling for 8x the input: a linear pass reads about 8 and a quadratic one about 64. It
+#: is the line ``tests/test_log_redaction_secret_domain.py`` draws for the same question.
+_MAX_GROWTH = 24
+
+#: How many :func:`_yardstick` walks one window of any hostile shape may cost (BACKLOG #4899). It
+#: replaces an absolute 0.5 s, and on the box it was set on, a 32-CPU Windows workstation, it is
+#: about that: a walk read 11 to 14 ms of CPU in most readings there, so 40 walks are about 0.5 s.
+#: Some processes there read walks of 7.4 to 8.5 ms, where 40 walks are about 0.3 s. A slower or
+#: busier runner slows the walk with the window, so the bound moves with the runner, and the
+#: absolute one did not.
+_WINDOW_BUDGET = 40
+
+#: The yardstick's input: a fixed window of short JSON tokens, the same for every shape and run.
+_YARDSTICK_TEXT = ('"k": ["v", 1], ' * (redaction._REDACT_WINDOW // 15 + 1))[
+    : redaction._REDACT_WINDOW
+]
+#: One token of :data:`_YARDSTICK_TEXT`. The test's own pattern, so a change to the redactor cannot
+#: move the yardstick it is measured against.
+_YARDSTICK_TOKEN = re.compile(r"""\s++|[\[\]{}(),:]|"[^"\r\n]*+"?|[^\s\[\]{}(),:"]++""")
 
 
-@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
-def test_each_pass_grows_linearly_in_its_input(shape: tuple[str, str]) -> None:
-    """8x the input must cost well under 64x the time. A quadratic pass shows ~64x; a linear one ~8x.
-    The ceiling of 24 is the one ``tests/test_log_redaction_secret_domain.py`` uses for the same
-    question, and a ratio rather than an absolute budget keeps a slow runner from faking a red."""
+def _yardstick() -> int:
+    """One token walk over :data:`_YARDSTICK_TEXT` in Python, a regex match per token: the kind of
+    work a structured pass does, and a fixed amount of it. Returns the token count."""
+    count = pos = 0
+    while pos < len(_YARDSTICK_TEXT):
+        match = _YARDSTICK_TOKEN.match(_YARDSTICK_TEXT, pos)
+        assert match is not None  # every character starts one alternative
+        pos = match.end()
+        count += 1
+    return count
+
+
+def _cpu_ratio(top: Callable[[], object], bottom: Callable[[], object]) -> float:
+    """CPU seconds per call of ``top`` over those of ``bottom``, the calls interleaved on this
+    thread's CPU clock (:func:`tests._cpu_clock.interleaved_thread_cpu` says how it samples). Each
+    arm takes at least three calls, so one call cannot set an arm on its own.
+
+    **CPU time, interleaved, because wall time from blocks did not cancel load (BACKLOG #4899).**
+    The earlier form timed best of three of one arm, then best of three of the other, on the wall
+    clock. In one run of four copies pinned to four CPUs of a 32-CPU Windows workstation, it read
+    over 24 for 8x the input on 12 of 256 readings, one of them 53x, where every shape is linear.
+    This form was not measured in that run, and two later runs of that set-up did not reproduce
+    it. Eight copies on four CPUs raised the earlier form's medians per shape from about 8 to as
+    much as 14, and this form's stayed at 6.7 to 9.0. Its highest reading over 832 loaded readings
+    was 19.5. Time the host takes away is charged to neither arm, and a stretch of load lifts both
+    arms alike, which is why; a measurement, not a guarantee."""
+    per_call = interleaved_thread_cpu({"top": top, "bottom": bottom}, min_calls=3)
+    return per_call["top"] / per_call["bottom"]
+
+
+def _growth(redactor: Callable[[str], object], shape: tuple[str, str]) -> float:
+    """``redactor``'s cost on 64 KiB of ``shape`` over its cost on 8 KiB."""
     small, large = _hostile(shape, 8 * 1024), _hostile(shape, 64 * 1024)
-    t_small = max(_best_of(lambda: redact(small)), 1e-4)
-    t_large = _best_of(lambda: redact(large))
-    assert t_large / t_small < 24, f"{t_large / t_small:.1f}x for 8x the input on {shape!r}"
+    return _cpu_ratio(lambda: redactor(large), lambda: redactor(small))
 
 
-@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
-def test_a_full_window_of_hostile_structure_stays_affordable(shape: tuple[str, str]) -> None:
-    """One window (the most any clamped caller hands the redactor) of the worst shape must stay well
-    under a second on the event loop. Measured at about a tenth of this budget when written."""
+def _window_cost(redactor: Callable[[str], object], shape: tuple[str, str]) -> float:
+    """``redactor``'s cost on one window of ``shape``, in :func:`_yardstick` walks."""
     text = _hostile(shape, redaction._REDACT_WINDOW)
-    assert _best_of(lambda: redact(text)) < 0.5
+    return _cpu_ratio(lambda: redactor(text), _yardstick)
+
+
+def _rescanning(text: str) -> None:
+    """A DELIBERATELY QUADRATIC REDACTOR, the controls' subject: :func:`redact` over every prefix
+    that ends on a KiB boundary, the shape of a pass that rescans from the start at each match. Its
+    work grows with the square of the length: on one window it does about 32 windows' worth of
+    :func:`redact`, and for 8x the input about 58x the work."""
+    for end in range(1024, len(text) + 1, 1024):
+        redact(text[:end])
+
+
+#: The shape the growth control runs :func:`_rescanning` on, a cheap one. On the box the bounds were
+#: set on it read 52x to 68x, alone and pinned beside four copies of the cost arms on four CPUs.
+_GROWTH_CONTROL_SHAPE = _HOSTILE["dicom-labels-unterminated-quote"]
+#: The shape the window control runs :func:`_rescanning` on. ``dicom-labels-unterminated-quote``
+#: read as low as 39 walks beside that load, under :data:`_WINDOW_BUDGET`. This one read 98 to 122
+#: walks beside it, at about 1.6 s of CPU a call.
+_WINDOW_CONTROL_SHAPE = _HOSTILE["json-many-keys"]
+
+#: ``record_property`` warns that a ``<properties>`` element inside a ``<testcase>`` is outside the
+#: xunit2 schema, the default family; pytest writes it there all the same.
+_RECORD_PROPERTY_WARNING = "ignore:record_property is incompatible:pytest.PytestWarning"
+
+
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
+@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
+def test_each_pass_grows_linearly_in_its_input(
+    shape: tuple[str, str], record_property: Callable[[str, object], None]
+) -> None:
+    """8x the input must cost well under 64x the time. A quadratic pass shows ~64x; a linear one ~8x.
+
+    A ratio between two sizes cancels a runner's speed, and :func:`_cpu_ratio` says why its clock
+    and its interleaving cancel most of a runner's load too. The reading goes into this test's
+    junit properties on every run, pass or fail, so a hosted leg records what it read."""
+    growth = _growth(redact, shape)
+    record_property("growth", f"{growth:.3f}")
+    assert growth < _MAX_GROWTH, f"{growth:.1f}x for 8x the input on {shape!r}"
+
+
+def test_the_growth_check_fails_a_quadratic_redactor() -> None:
+    """Control: the growth check above must fail :func:`_rescanning`, or its passes prove nothing.
+    It asserts exactly the negation of that test's pass condition, on the same instrument."""
+    growth = _growth(_rescanning, _GROWTH_CONTROL_SHAPE)
+    assert growth >= _MAX_GROWTH, f"a quadratic redactor grew only {growth:.1f}x for 8x the input"
+
+
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
+@pytest.mark.parametrize("shape", list(_HOSTILE.values()), ids=list(_HOSTILE))
+def test_a_full_window_of_hostile_structure_stays_affordable(
+    shape: tuple[str, str], record_property: Callable[[str, object], None]
+) -> None:
+    """One window (the most any clamped caller hands the redactor) of each shape must cost at most
+    :data:`_WINDOW_BUDGET` :func:`_yardstick` walks, which on the box the bound was set on is about
+    the 0.5 s it replaces.
+
+    **A bound in walks, because the bound in seconds measured the runner (BACKLOG #4899).** Hosted
+    runners read ``[json-deep]`` at 0.50 to 0.59 s against 0.5 s, most of them on pull requests
+    that do not touch the redactor, as BACKLOG #4899 and #3349 record them, while one process on that
+    workstation read 0.18 to 0.21 s.
+
+    **When this form was written, ``[json-deep]`` was the worst shape, at about 11 to 17 walks,
+    and up to 25 beside load.** It read about 8 at the commit that added this test (BACKLOG
+    #1711), so it has grown about 1.7 times, and its growth for 8x the input read about 8 at every
+    commit measured. Most of that came with the widened second stage (BACKLOG #2079), and a smaller
+    step with the stray-closer walk (BACKLOG #5814). The reading goes into this test's junit
+    properties on every run, as the growth test's does."""
+    cost = _window_cost(redact, shape)
+    record_property("window_walks", f"{cost:.3f}")
+    assert cost < _WINDOW_BUDGET, f"one window of {shape!r} cost {cost:.1f} yardstick walks"
+
+
+def test_the_window_bound_fails_a_quadratic_redactor() -> None:
+    """Control: the window bound above must fail :func:`_rescanning`, or its passes prove nothing.
+    It asserts exactly the negation of that test's pass condition, on the same instrument."""
+    cost = _window_cost(_rescanning, _WINDOW_CONTROL_SHAPE)
+    assert cost >= _WINDOW_BUDGET, f"a quadratic redactor cost only {cost:.1f} yardstick walks"
 
 
 def _alternation(pattern: re.Pattern[str]) -> set[str]:
@@ -817,8 +928,11 @@ def test_the_widened_stage_runs_where_a_widened_rule_can_match(text: str) -> Non
 
 
 def _structured_or_mismatch(text: str, *, widened: bool) -> str | None:
-    """The structured passes' output, or ``None`` where a mismatched JSON closer makes
-    :func:`redact` return the placeholder alone (BACKLOG #5814)."""
+    """The structured passes' output, or ``None`` where they raise on a mismatched JSON closer.
+    :func:`redact` then returns the placeholder for the whole text, followed by any trailing bound
+    note (BACKLOG #5814). That is not the only text it blanks: its stray-closer walk
+    (``redaction._stray_json_closer``) blanks some text these passes do not raise on, so ``None``
+    here marks a subset of the inputs :func:`redact` blanks."""
     try:
         return redaction._redact_structured(text, widened=widened)
     except redaction._MismatchedJsonCloser:
