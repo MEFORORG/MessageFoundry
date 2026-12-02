@@ -14,6 +14,7 @@ The key-exchange allow-list is a separate, demand-gated knob and is not built he
 
 from __future__ import annotations
 
+import io
 import socket
 import threading
 from pathlib import Path
@@ -50,9 +51,12 @@ def _isolated_ssh_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MEFOR_ALLOW_INSECURE_TLS", raising=False)
 
 
-def _server(paramiko: Any, host_key: Any) -> tuple[int, list[str], threading.Thread]:
-    """A one-connection loopback SSH server presenting ``host_key``. Returns its port, a list it
-    appends each authentication attempt to, and its thread."""
+def _server(
+    paramiko: Any, host_key: Any, *more_keys: Any
+) -> tuple[int, list[str], threading.Thread]:
+    """A one-connection loopback SSH server presenting ``host_key`` (and ``more_keys``, which it
+    also holds). It accepts any password or public key. Returns its port, a list it appends each
+    authentication attempt to, and its thread."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -62,10 +66,14 @@ def _server(paramiko: Any, host_key: Any) -> tuple[int, list[str], threading.Thr
 
     class _Server(paramiko.ServerInterface):  # type: ignore[misc]
         def get_allowed_auths(self, username: str) -> str:
-            return "password"
+            return "password,publickey"
 
         def check_auth_password(self, username: str, password: str) -> int:
             attempts.append("password")
+            return int(paramiko.AUTH_SUCCESSFUL)
+
+        def check_auth_publickey(self, username: str, key: Any) -> int:
+            attempts.append("publickey")
             return int(paramiko.AUTH_SUCCESSFUL)
 
     def serve() -> None:
@@ -75,7 +83,8 @@ def _server(paramiko: Any, host_key: Any) -> tuple[int, list[str], threading.Thr
             except OSError:
                 return
             with paramiko.Transport(conn) as transport:
-                transport.add_server_key(host_key)
+                for key in (host_key, *more_keys):
+                    transport.add_server_key(key)
                 try:
                     transport.start_server(server=_Server())
                 except (paramiko.SSHException, EOFError, OSError):
@@ -203,8 +212,9 @@ def test_the_host_key_allow_list_is_passed_on_every_connect(
             pass
 
         def get_host_keys(self) -> Any:
+            # known_hosts holds the weak key, so the factory judges it (BACKLOG #4648).
             return SimpleNamespace(
-                load=lambda _p: None, lookup=lambda _n: None, get=lambda _n: None
+                load=lambda _p: None, lookup=lambda _n: None, get=lambda _n: {"ssh-rsa": _WEAK}
             )
 
         def set_missing_host_key_policy(self, _policy: Any) -> None:
@@ -251,6 +261,10 @@ def _key(kind: str, bits: int) -> Any:
     return SimpleNamespace(get_name=lambda: kind, get_bits=lambda: bits)
 
 
+#: The one RSA-1024 stand-in key, so a known_hosts stand-in can hold the very key presented.
+_WEAK = _key("ssh-rsa", 1024)
+
+
 class _WeakKeyTransport:
     """Stands in for ``paramiko.Transport``: a key exchange that yields an RSA-1024 host key."""
 
@@ -262,7 +276,7 @@ class _WeakKeyTransport:
         self.started = True
 
     def get_remote_server_key(self) -> Any:
-        return _key("ssh-rsa", 1024)
+        return _WEAK
 
 
 @pytest.mark.parametrize(
@@ -295,13 +309,32 @@ def test_the_transport_factory_checks_the_key_when_start_client_returns() -> Non
     client = _SftpClient({"host": "sftp.example.invalid", "remote_dir": "/in"}, name="OB_SFTP")
     floored: list[bool] = []
     factory = client._floored_transport(
-        SimpleNamespace(Transport=_WeakKeyTransport), floored, lambda: None
+        SimpleNamespace(Transport=_WeakKeyTransport), floored, lambda: {"ssh-rsa": _WEAK}
     )
     transport = factory(object(), disabled_algorithms={"keys": []})
     assert transport.kwargs == {"disabled_algorithms": {"keys": []}}
     with pytest.raises(_RemoteError, match="RSA-1024"):
         transport.start_client(timeout=5)
     assert transport.started  # the key exchange ran first; the floor reads its result
+
+
+@pytest.mark.parametrize(
+    "known",
+    [
+        pytest.param(None, id="unknown-host"),
+        pytest.param({"ssh-ed25519": _key("ssh-ed25519", 256)}, id="mismatch"),
+    ],
+)
+def test_the_transport_factory_leaves_a_key_known_hosts_does_not_hold(known: Any) -> None:
+    """An unknown key is the missing-key policy's, and a mismatch is connect's; the factory judges
+    neither, so neither reads as a weak-key configuration fault (BACKLOG #4648)."""
+    client = _SftpClient({"host": "sftp.example.invalid", "remote_dir": "/in"}, name="OB_SFTP")
+    floored: list[bool] = []
+    factory = client._floored_transport(
+        SimpleNamespace(Transport=_WeakKeyTransport), floored, lambda: known
+    )
+    factory(object()).start_client(timeout=5)
+    assert floored == []
 
 
 def test_the_backstop_refuses_when_the_factory_check_never_ran() -> None:
@@ -368,3 +401,188 @@ def test_a_known_hosts_mismatch_is_reported_as_a_mismatch_not_a_weak_key(
     assert "does not match" in str(caught.value)
     assert "floor" not in str(caught.value)
     assert attempts == []
+
+
+# --- a key known_hosts does not hold (BACKLOG #4648 review) ---------------------------------------
+
+
+def _client_key_pem(paramiko: Any) -> str:
+    """An unencrypted RSA-2048 client key, as a key-only login's ``private_key`` setting."""
+    out = io.StringIO()
+    paramiko.RSAKey.generate(bits=2048).write_private_key(out)
+    return out.getvalue()
+
+
+def _connect_unknown(
+    paramiko: Any,
+    host_key: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    escape: bool,
+    password: bool,
+) -> tuple[_SftpClient, list[str], _RemoteError | None]:
+    """Run ``_SftpClient._connect`` against a server whose host key no known_hosts holds. With
+    ``escape`` the dev escape is permitted; with ``password`` the login sends one, else it is
+    key-only. Returns the client, the server's auth attempts, and the connector's refusal."""
+    monkeypatch.setattr(remotefile, "_import_paramiko", lambda: paramiko)
+    monkeypatch.setattr(remotefile, "weakened_tls_escape_permitted_here", lambda: escape)
+    port, attempts, thread = _server(paramiko, host_key)
+    settings: dict[str, Any] = {
+        "host": "127.0.0.1",
+        "port": port,
+        "username": "u",
+        "connect_timeout": 10,
+    }
+    if password:
+        settings["password"] = "p"
+    else:
+        settings["private_key"] = _client_key_pem(paramiko)
+    error: _RemoteError | None = None
+    try:
+        client = _SftpClient(settings, name="OB_SFTP")
+        try:
+            client._connect().close()
+        except _RemoteError as exc:
+            error = exc
+    finally:
+        thread.join(10)
+    assert not thread.is_alive(), "the loopback SSH server did not shut down"
+    return client, attempts, error
+
+
+def test_an_unknown_weak_key_under_the_escape_is_refused_and_never_pinned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The escape accepts an unknown key, so the floor must run before it pins one."""
+    paramiko = _real_paramiko()
+    client, attempts, error = _connect_unknown(
+        paramiko, paramiko.RSAKey.generate(bits=1024), monkeypatch, escape=True, password=False
+    )
+    assert error is not None, "an unknown RSA-1024 key was accepted by the escape"
+    assert "RSA-1024" in str(error) and error.config_fault
+    assert client._escape_key is None, "the weak key was pinned for later logins"
+    assert attempts == []
+
+
+def test_an_unknown_strong_key_under_the_escape_logs_in_with_no_backstop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The escape's policy wrapper records its floor check, so the after-login backstop, whose
+    refusal says the credential was sent, has nothing left to do."""
+    paramiko = _real_paramiko()
+    after_login: list[bool] = []
+    real = remotefile._refuse_weak_host_key
+
+    def _spy(key: Any, *, connection: str, after_login_flag: bool = False, **kw: Any) -> None:
+        after_login.append(bool(kw.get("after_login", after_login_flag)))
+        real(key, connection=connection, **kw)
+
+    monkeypatch.setattr(remotefile, "_refuse_weak_host_key", _spy)
+    client, attempts, error = _connect_unknown(
+        paramiko, paramiko.ECDSAKey.generate(), monkeypatch, escape=True, password=False
+    )
+    assert error is None
+    assert attempts == ["publickey"]
+    assert client._escape_key is not None  # the escape pinned the key, as before
+    assert after_login == [False], "the floor ran once, before login, and the backstop never ran"
+
+
+@pytest.mark.parametrize(
+    ("password", "words"),
+    [
+        # _RefuseUnknownHostKey, a password login.
+        pytest.param(True, "not in known_hosts", id="password-refuse-unknown"),
+        # paramiko's RejectPolicy, a key-only login with no escape.
+        pytest.param(False, "not found in known_hosts", id="key-only-reject"),
+    ],
+)
+def test_an_unknown_weak_key_under_a_refusing_policy_gets_the_unknown_host_refusal(
+    monkeypatch: pytest.MonkeyPatch, password: bool, words: str
+) -> None:
+    """An impersonator's weak key must read as an unknown host, not as a configuration fault that
+    sends the operator to edit known_hosts: the policy's refusal comes first."""
+    paramiko = _real_paramiko()
+    _client, attempts, error = _connect_unknown(
+        paramiko,
+        paramiko.RSAKey.generate(bits=1024),
+        monkeypatch,
+        escape=False,
+        password=password,
+    )
+    assert error is not None
+    message = str(error)
+    assert words in message
+    assert "floor" not in message
+    assert not error.config_fault and not error.credential_fault
+    assert attempts == []
+
+
+def test_a_weak_known_hosts_line_above_a_strong_one_is_refused_with_the_line_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """paramiko asks the server for the key type of the first known_hosts line for the host, so a
+    weak line above a strong one makes the server present the weak key. The refusal stands, and
+    its remedy names the line."""
+    paramiko = _real_paramiko()
+    monkeypatch.setattr(remotefile, "_import_paramiko", lambda: paramiko)
+    weak, strong = paramiko.RSAKey.generate(bits=1024), paramiko.ECDSAKey.generate()
+    port, attempts, thread = _server(paramiko, weak, strong)
+    known = tmp_path / "known_hosts"
+    known.write_text(
+        "".join(
+            f"[127.0.0.1]:{port} {key.get_name()} {key.get_base64()}\n" for key in (weak, strong)
+        ),
+        encoding="ascii",
+    )
+    try:
+        client = _SftpClient(
+            {
+                "host": "127.0.0.1",
+                "port": port,
+                "username": "u",
+                "password": "p",
+                "known_hosts": str(known),
+                "connect_timeout": 10,
+            },
+            name="OB_SFTP",
+        )
+        with pytest.raises(_RemoteError) as caught:
+            client._connect()
+    finally:
+        thread.join(10)
+    message = str(caught.value)
+    assert "RSA-1024" in message
+    assert "delete or replace that line" in message
+    assert "system known_hosts" in message
+    assert attempts == []
+
+
+def test_the_no_transport_backstop_is_a_config_fault_and_says_the_credential_was_sent() -> None:
+    class _Client:
+        def load_system_host_keys(self) -> None:
+            pass
+
+        def get_host_keys(self) -> Any:
+            return SimpleNamespace(
+                load=lambda _p: None, lookup=lambda _n: None, get=lambda _n: None
+            )
+
+        def set_missing_host_key_policy(self, _policy: Any) -> None:
+            pass
+
+        def connect(self, **kwargs: Any) -> None:
+            pass
+
+        def get_transport(self) -> Any:
+            return None
+
+    fake = SimpleNamespace(
+        Transport=SimpleNamespace(_preferred_keys=(), _preferred_macs=(), _preferred_ciphers=()),
+        AutoAddPolicy=lambda: None,
+        RejectPolicy=lambda: None,
+    )
+    client = _SftpClient({"host": "sftp.example.invalid", "remote_dir": "/in"}, name="OB_SFTP")
+    with pytest.raises(_RemoteError, match="no transport") as caught:
+        client._dial(fake, _Client())
+    assert caught.value.permanent and caught.value.config_fault
+    assert "WAS sent" in str(caught.value)
