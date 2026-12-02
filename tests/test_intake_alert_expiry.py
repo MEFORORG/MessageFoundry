@@ -499,7 +499,7 @@ async def test_a_later_teardown_step_that_raises_still_closes_the_store(
     logged = any(
         "the stop's cancel is raised in its place" in r.getMessage() for r in caplog.records
     )
-    assert logged is monitor_cancels, "the error the cancel replaces is logged, and only then"
+    assert logged is monitor_cancels, "the error is logged as replaced by the cancel only then"
 
 
 async def test_one_failed_read_costs_a_watch_only_that_gap(

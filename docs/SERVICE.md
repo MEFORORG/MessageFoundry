@@ -551,14 +551,16 @@ can be lost:
   so; a second stop call that joined it and ran out of its own time, cancelled or not, logs a
   WARNING. A cancel of the engine's stop during this wait is held and raised once the store has
   closed, and the message graph's stop still runs first. The engine's other stop steps are
-  guarded the same way, with at least two exceptions, each of which ends the stop without closing
-  the store. A cancel taken in a stop step before the message graph's stop, other than this wait,
-  or requested before the stop began, ends the stop where the graph's stop would begin, when the
-  engine has a graph, without starting or waiting on it: a cancel taken early leaves the store
-  open. Before this change such a cancel either did the same or, where the step swallowed it, ran
-  the graph's stop, which could wait without end on an inbound that would not stop. And when the
-  message graph's own stop fails or is cancelled, a listener may still be live, so the stop ends
-  there.
+  guarded the same way, with at least the exceptions below, each of which ends the stop without
+  closing the store. When the engine has a message graph, at least these end the stop where the
+  graph's stop would begin, without starting or waiting on it: a cancel that a stop step before
+  the graph's stop, other than this wait, lets out; a cancel requested before the stop began,
+  whether or not the first stop step would swallow it, unless this wait is that first step; and
+  a `KeyboardInterrupt` or `SystemExit` raised in any stop step before the graph's stop. Without
+  a graph, these are held, the store closes, and they are raised after. A cancel that a stop
+  step swallows does not end the stop early: the graph's stop and the store's close run, and an
+  inbound that will not stop then holds the stop. And when the message graph's own stop fails
+  or is cancelled, a listener may still be live, so the stop ends there.
 - **A CRL reload pass in flight** gets at most about 1.8 s at the 3 s minimum, or about 0.8 s
   while a config write is still running, and less when an earlier stop step was slow, down to the
   same 0.1 s. When the budget cuts the pass, it is abandoned with a WARNING; a cancel of the stop

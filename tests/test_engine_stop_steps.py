@@ -2,8 +2,11 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """BACKLOG #8190: every Engine.stop step runs under its own guard.
 
-A step that raises or is cancelled must not skip the steps after it, the store's close above all,
-and a CancelledError a step leaked from a task of its own must not read as a cancel of the stop.
+A step that raises an ordinary error, or swallows a cancel of the stop, must not skip the steps
+after it or the store's close. With a graph, a cancel an early step lets out, and a SystemExit or
+KeyboardInterrupt from an early step, end the stop where the graph stop would begin, leaving the
+store open. A CancelledError a step leaked from a task of its own must not read as a cancel of the
+stop.
 """
 
 from __future__ import annotations
@@ -227,7 +230,8 @@ async def test_an_exit_after_an_ordinary_failure_is_what_the_stop_raises(
         ):
             await eng.stop()
         assert closed == [True]
-        [logged] = [r for r in caplog.records if "first fault" in r.getMessage()]
+        [logged] = [r for r in caplog.records if "raised in its place" in r.getMessage()]
+        assert "first fault" in logged.getMessage()
         assert "'backup runner'" in logged.getMessage(), "named by the step that raised it"
     finally:
         await _close_if_left_open(eng, closed)
@@ -306,7 +310,10 @@ async def test_a_stop_coroutine_closed_mid_step_runs_no_further_step(
             stop.close()
         assert ran == ["backup", "update check"]
         assert closed == []
-        assert any("held fault" in r.getMessage() for r in caplog.records)
+        assert any(
+            "held fault" in r.getMessage() and "is dropped" in r.getMessage()
+            for r in caplog.records
+        )
     finally:
         await _close_if_left_open(eng, closed)
 
@@ -373,24 +380,26 @@ class _SwallowsTheCancel(_Step):
             await asyncio.Event().wait()
 
 
-async def test_a_cancel_an_early_step_swallowed_does_not_wait_on_a_wedged_graph_stop(
+async def test_a_cancel_an_early_step_swallowed_still_runs_the_graph_stop_and_closes_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The engine's runner stops swallow the cancel of their own await, so the cancel is seen
-    by the count: the stop still raises it where the graph stop would begin."""
+    """The engine's runner stops swallow the cancel of their own await. origin/main then ran the
+    graph stop and closed the store, and so must the guard: the cancel, which the count still
+    shows, is raised once the close has run. With a wedged inbound the graph stop then waits, as
+    on main."""
     eng, closed = await _engine(tmp_path, monkeypatch)
     ran: list[str] = []
     entered = asyncio.Event()
     _wire(eng, _SwallowsTheCancel(ran, "backup", entered), ran)
-    eng._registry_runner = _registry_runner(ran, wedged=True)
+    eng._registry_runner = _registry_runner(ran, wedged=False)
     stopping = asyncio.ensure_future(eng.stop())
     try:
         await asyncio.wait_for(entered.wait(), _PROMPT_SECONDS)
         stopping.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(stopping, _PROMPT_SECONDS)
-        assert ran == ["backup", "update check"], "the graph stop did not begin"
-        assert closed == []
+        assert ran == ["backup", "update check", "inbound stop", "intake monitor"]
+        assert closed == [True]
     finally:
         if not stopping.done():
             stopping.cancel()
@@ -513,6 +522,73 @@ async def test_an_uncancelled_early_failure_still_runs_the_graph_stop_and_closes
         assert ran == ["backup", "update check", "inbound stop", "intake monitor"]
         assert closed == [True]
     finally:
+        await _close_if_left_open(eng, closed)
+
+
+@pytest.mark.parametrize("first", ["backup", "retention"])
+@pytest.mark.parametrize("exit_exc", [SystemExit, KeyboardInterrupt])
+async def test_an_exit_from_an_early_step_does_not_wait_on_a_wedged_graph_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, exit_exc: type[BaseException]
+) -> None:
+    """origin/main raised a SystemExit or KeyboardInterrupt from an early step at once. Held, it
+    must not begin the graph stop, where a wedged inbound would hold the stop without end: the
+    stop raises it where that stop would begin, and the store is left open, as main left it."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    _wire(eng, _Step(ran, "backup", exit_exc() if first == "backup" else None), ran)
+    if first == "retention":
+        eng._retention_runner = _RetentionStep(ran, "retention", exit_exc())  # type: ignore[assignment]
+    eng._registry_runner = _registry_runner(ran, wedged=True)
+    try:
+        with pytest.raises(exit_exc):
+            await asyncio.wait_for(eng.stop(), _PROMPT_SECONDS)
+        assert "inbound stop" not in ran, "the graph stop did not begin"
+        assert ran[-1] == "update check"
+        assert closed == []
+        assert not eng._store_close_reached
+    finally:
+        await _close_if_left_open(eng, closed)
+
+
+class _WaitsForRelease(_Step):
+    """A stop that says it began, then waits until the test releases it."""
+
+    def __init__(self, ran: list[str], name: str) -> None:
+        super().__init__(ran, name)
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+
+    async def stop(self, **_kwargs: Any) -> None:
+        self._ran.append(self._name)
+        self.entered.set()
+        await self.release.wait()
+
+
+async def test_the_first_failed_step_is_logged_when_it_happens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The first failure is raised only once every step has run, so a service killed in a later
+    step would lose it unless it is logged when it happens, with its traceback."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    _wire(eng, _Step(ran, "backup", RuntimeError("first fault")), ran)
+    later = _WaitsForRelease(ran, "update check")
+    eng._update_check_runner = later  # type: ignore[assignment]
+    stopping = asyncio.ensure_future(eng.stop())
+    try:
+        with caplog.at_level(logging.ERROR, logger=engine_module.__name__):
+            await asyncio.wait_for(later.entered.wait(), _PROMPT_SECONDS)
+            [logged] = [r for r in caplog.records if "first fault" in r.getMessage()]
+            assert "'backup runner'" in logged.getMessage()
+            assert logged.exc_info is not None, "logged with its traceback"
+            assert isinstance(logged.exc_info[1], RuntimeError)
+            later.release.set()
+            with pytest.raises(RuntimeError, match="first fault"):
+                await asyncio.wait_for(stopping, _PROMPT_SECONDS)
+        assert closed == [True]
+    finally:
+        if not stopping.done():
+            stopping.cancel()
+            await asyncio.gather(stopping, return_exceptions=True)
         await _close_if_left_open(eng, closed)
 
 
