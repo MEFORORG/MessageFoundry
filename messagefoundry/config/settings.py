@@ -2058,15 +2058,19 @@ class ApiSettings(_Section):
         the same-origin comparison is an exact match against the browser's ``Origin`` header."""
         if not v:
             return None
+        # urlsplit's own message can quote the netloc, userinfo included (BACKLOG #5109), so the
+        # refusal is raised after the handler ends: `from None` would still leave that error on
+        # __context__ (#1796), as _split_origin and urlscreen._split_or_refuse also note.
+        parts: SplitResult | None
         try:
             parts = urlsplit(v)
         except ValueError:
-            # urlsplit's own message can quote the netloc, userinfo included (BACKLOG #5109), so
-            # it is replaced, and `from None` keeps it off the chain.
+            parts = None
+        if parts is None:
             raise ValueError(
                 "[security].web_console_public_address is not a URL that parses; it must be a "
                 "bare origin like 'https://ops.example.com'"
-            ) from None
+            )
         if (
             parts.scheme not in ("http", "https")
             or not parts.netloc
@@ -2261,8 +2265,8 @@ class ApiSettings(_Section):
             except ValueError:
                 pass  # a DNS name — HSTS is notable, nothing to refuse
             else:
-                # The value is not quoted: an origin may keep userinfo, and a password holding an
-                # unencoded '/' makes urlsplit read the user field as the host (BACKLOG #5109).
+                # The value is not quoted: the normalized origin keeps any userinfo, password
+                # included (BACKLOG #5109; keeping it is #4840's).
                 raise ValueError(
                     "[security].web_console_public_address names a host that is an IP literal "
                     "while a TLS posture is declared. RFC 6797 §8.1.1 forbids a browser from noting "
@@ -4975,9 +4979,12 @@ class AuthSettings(_Section):
             if parts.username is not None or parts.password is not None:
                 raise ValueError(f"[auth].{name} must not carry a user name or password")
             if parts.hostname not in allowed:
-                # Neither the host nor the allow-list is quoted: the host is read from the value,
-                # and the reason above for not quoting the URL holds for it (BACKLOG #5109).
-                raise ValueError(f"[auth].{name} host is not in oidc_allowed_endpoints")
+                # The host is not quoted: it is read from the value, so the reason above for not
+                # quoting the URL holds for it (BACKLOG #5109). The allow-list is the operator's
+                # own host names, so it is still shown.
+                raise ValueError(
+                    f"[auth].{name} host is not in oidc_allowed_endpoints {sorted(allowed)}"
+                )
 
         # A gate that can never fire is worse than none: require at least one MFA family populated.
         if self.oidc_require_mfa_claim and not (

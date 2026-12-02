@@ -16,37 +16,47 @@ from pydantic import ValidationError
 
 from messagefoundry.config.settings import ApiSettings, AuthSettings, settings_error_detail
 
-_CANARY = "CANARYSECRET5109"
+#: Lower case, and compared case-folded: the origin and a URL's host are lower-cased before a
+#: refusal could quote them, so an upper-case canary would miss the leak it is there to catch.
+_CANARY = "canarysecret5109"
 
 
 def _renderings(exc: ValidationError) -> str:
-    return "\n".join((str(exc), repr(exc), exc.json(), settings_error_detail(exc)))
+    """Every rendering of the error, case-folded, plus the ``__context__`` and ``__cause__`` of
+    any exception pydantic kept in an error's ``ctx``."""
+    parts = [str(exc), repr(exc), exc.json(), settings_error_detail(exc)]
+    for err in exc.errors(include_url=False):
+        kept = (err.get("ctx") or {}).get("error")
+        if isinstance(kept, BaseException):
+            parts += [repr(kept), repr(kept.__context__), repr(kept.__cause__)]
+    return "\n".join(parts).casefold()
 
 
 @pytest.mark.parametrize(
-    ("origin", "needle"),
+    "origin",
     [
-        # urlsplit refuses these, and its message quotes the netloc or the bracketed host.
-        (f"https://u:{_CANARY}@h＃x", "is not a URL that parses"),
-        (f"https://u:x@[{_CANARY}]", "is not a URL that parses"),
+        # urlsplit refuses these, and its message quotes the netloc or the bracketed host. U+FF03
+        # is a full-width number sign, which NFKC turns into a fragment marker.
+        f"https://u:{_CANARY}@h＃x",
+        f"https://u:x@[{_CANARY}]",
     ],
     ids=["nfkc-netloc", "bracketed-host"],
 )
-def test_an_unparsable_public_origin_refuses_without_quoting_it(origin: str, needle: str) -> None:
+def test_an_unparsable_public_origin_refuses_without_quoting_it(origin: str) -> None:
     """Mutation: drop the try around urlsplit in ``_normalize_public_origin``. Red: both ids, the
-    canary in urlsplit's own message."""
+    canary in urlsplit's own message. Mutation: raise inside the handler with ``from None``. Red:
+    both ids, the canary on the kept error's ``__context__``."""
     with pytest.raises(ValidationError) as caught:
         ApiSettings(public_origin=origin)
     text = _renderings(caught.value)
-    assert "web_console_public_address" in text and needle in text
+    assert "web_console_public_address is not a url that parses" in text
     assert _CANARY not in text
-    assert caught.value.__cause__ is None
 
 
 def test_the_ip_literal_refusal_quotes_no_part_of_the_origin() -> None:
-    """The origin may keep userinfo, so quoting it whole printed the password.
+    """The normalized origin keeps userinfo, so quoting it whole printed the password.
 
-    Mutation: put ``self.public_origin!r`` back in the refusal. Red: the canary."""
+    Mutation: append ``self.public_origin!r`` to the refusal. Red: the canary."""
     with pytest.raises(ValidationError) as caught:
         ApiSettings(
             public_origin=f"https://admin:{_CANARY}@192.0.2.5",
@@ -55,7 +65,7 @@ def test_the_ip_literal_refusal_quotes_no_part_of_the_origin() -> None:
             serve_ui=True,
         )
     text = _renderings(caught.value)
-    assert "web_console_public_address names a host that is an IP literal" in text
+    assert "web_console_public_address names a host that is an ip literal" in text
     assert _CANARY not in text
 
 
@@ -85,14 +95,13 @@ def _auth(**over: Any) -> dict[str, Any]:
     "field",
     ["oidc_issuer", "oidc_authorization_endpoint", "oidc_token_endpoint", "oidc_jwks_uri"],
 )
-def test_the_allowed_endpoints_refusal_quotes_neither_host_nor_list(field: str) -> None:
-    """With an unencoded '/' in a password, urlsplit reads the user field as the host, so quoting
-    the host printed the credential's head.
+def test_the_allowed_endpoints_refusal_quotes_no_host(field: str) -> None:
+    """The host is read from the value, so quoting it prints whatever the operator pasted there.
+    The allow-list is the operator's own host names and is still shown.
 
-    Mutation: put ``parts.hostname!r`` back in the refusal. Red: every field."""
+    Mutation: append ``parts.hostname!r`` to the refusal. Red: every field."""
     with pytest.raises(ValidationError) as caught:
         AuthSettings.model_validate(_auth(**{field: f"https://{_CANARY}.example/x"}))
     text = _renderings(caught.value)
-    assert f"[auth].{field} host is not in oidc_allowed_endpoints" in text
+    assert f"[auth].{field} host is not in oidc_allowed_endpoints ['idp.example']" in text
     assert _CANARY not in text
-    assert "idp.example']" not in text
