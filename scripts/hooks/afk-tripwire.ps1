@@ -112,7 +112,8 @@
         (scripts/coord/pr_state.py), never from GitHub: `data.mainRedSince`, an ISO-8601 instant
         when main's head first read red in the current run of red reads, null otherwise, in a cache
         whose `data.fetchedAt` is under 30 minutes old. NOTHING WRITES `data.mainRedSince` YET, so
-        this tripwire is inert until pr_state.py does; that writer is not built.
+        this tripwire is inert until pr_state.py does; that writer is not built. A read of that
+        cache that runs out of its time still stops the merge (the file system budget, below).
     The fourth section 4.4 tripwire, TWO SEATS ON ONE ITEM, is not built here. A second seat's
     `claim.ps1 -Take` is already refused by claim.ps1, and a code commit citing another worktree's
     item by scripts/hooks/claim_check.py; the takeover, `claim.ps1 -Release -Force`, is a #3998 act;
@@ -181,11 +182,14 @@
     one holding no text does. Each git call is bounded at 5 seconds, all of one tool call's git calls share a 6-second budget, past
     which none is made. THE FILE SYSTEM CHECKS AND READS made for a commit or merge (whether a
     path exists, the content hashed for an approval code, MERGE_HEAD and its kin, the PR-state
-    cache) share a 3-second budget, counted while they wait; one that runs out of it stops every
-    commit and merge act in the call with no approval code, rather than passing it (an over-stop
-    where the check would have answered for a path the commit does not record). The record runs in a
-    child process, which may run until 70 seconds after this process started (5 seconds inside the
-    dispatcher's 75-second timeout), and never for less than 8 seconds.
+    cache) share a 3-second budget, counted while they wait, and that waiting does not count against
+    the git budget; one that runs out of it stops every commit in the call with no approval code,
+    rather than passing it (an over-stop where the check would have answered for a path the commit
+    does not record), and a PR-state cache read that runs out stops the call's merges the same way,
+    so the red-main tripwire stops a merge then though nothing writes `data.mainRedSince`. The
+    record runs in a child process, which may run until 70 seconds after this process started (5
+    seconds inside the dispatcher's 75-second timeout), or for 8 seconds where that start time
+    cannot be read.
 
     When a Bash or PowerShell command carries one of the acts below, it appends a `tripwire` record
     through scripts/coord/decision.ps1 -NoPost (spooled locally, posted to the vault by the next
@@ -290,9 +294,10 @@
         approvals and the same-denial count read.
       * A record lost where origin/main wrote one, at least: one decision.ps1 would finish within
         the last 5 seconds of the dispatcher's 75, or within the time this hook spends before the
-        record (the transcript read, its git calls and file system checks, each bounded as above)
-        and starting the record's child process, which origin/main did not spend. The transcript
-        read is bounded in size (4 MiB), not in time.
+        record (the transcript read, its git calls and file system checks) and starting the
+        record's child process, which origin/main did not spend; and, where the process start time
+        cannot be read, one that takes more than 8 seconds. The transcript read is bounded in size
+        (4 MiB), not in time.
       * Every non-shell tool. Covering another tool needs a wider matcher in .claude/settings.json,
         which is the owner's.
 
@@ -353,7 +358,10 @@
 
     BOUNDED, NOT OFFLINE. It calls no network service of its own, but a path it checks or reads on a
     share (a UNC path, a mapped drive) goes to that share's server, and so does a git call in a
-    repository there; those are bounded by the budgets above. Its own git calls run only for a
+    repository there; the checks and reads made for a commit or merge, and the git calls, are
+    bounded by the budgets above, but the transcript read is bounded in size only, so a transcript
+    on a share that does not answer can hold the hook past the dispatcher's timeout, which lets the
+    call run. Its own git calls run only for a
     `git commit` or a merge act. Every call reads the last
     4 MiB of the session's transcript, and parses lines of it only when that tail holds a `reject`,
     or, to find the owner's approvals, when a stopping tripwire fired.
@@ -379,24 +387,27 @@ $ErrorActionPreference = 'Stop'
 
 $script:OwnerMarker = 'MEFOR-CLASS-C-OWNER-OK'
 $script:TranscriptTailBytes = 4MB
-# Every git call this hook makes on one tool call shares this budget, and the record gets its own;
-# together they stay inside this hook's 15-second share of the dispatcher's timeout, because a hook
-# that times out lets the command run. A call past its budget is not made, which fails open.
+# Every git call this hook makes on one tool call shares this budget, extended by the time the file
+# system checks below spent waiting, so those checks never take time from git. A call past its
+# budget is not made, which fails open. The record has its own deadline, below.
 $script:GitBudgetEnds = [DateTime]::UtcNow.AddSeconds(6)
 # The file system checks and reads this hook makes for a commit or a merge (Test-TripwireExists,
 # Invoke-TripwireBoundedRead) share this many milliseconds of waiting, counted only while they wait.
-# One that runs out of it sets ProbeTimedOut, and every commit and merge act in the call is then
-# stopped with no approval code: a check that did not answer in time stops, it never passes.
+# One that runs out of it sets ProbeTimedOut, and the call's commits are then stopped with no
+# approval code (its merges too, where the PR-state cache read ran out): a check that did not
+# answer in time stops, it never passes.
 $script:ProbeBudgetMs = 3000
 $script:ProbeClock = [System.Diagnostics.Stopwatch]::new()
 $script:ProbeTimedOut = $false
 # The record runs in a child process. It may run until 5 seconds before the dispatcher's 75-second
-# timeout, counted from this process's start, which is the dispatcher's when it runs there, and
-# never for less than RecordSeconds: origin/main ran decision.ps1 in-process under that timeout, so
-# a record that took longer than 8 seconds was still written there.
+# timeout (.claude/settings.json), counted from this process's start, which is the dispatcher's
+# when it runs there: origin/main ran decision.ps1 in-process under that timeout, so a record that
+# took longer than 8 seconds was still written there. The deadline never passes that point, so the
+# deny is written before the dispatcher's timeout lets a stopped command run. Where the start time
+# cannot be read, the record gets RecordSeconds from now, as before this repair.
 $script:RecordSeconds = 8
 $script:RecordEndsAfterStart = 70
-$script:ProcessStart = try { [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() } catch { [DateTime]::UtcNow }
+$script:ProcessStart = try { [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() } catch { $null }
 # The root CLAUDE.md sections plan section 3's Class C row names; Test-ClassCPath holds its paths.
 $script:ClassCClaudeMdSections = @('0', '5', '9', '11')
 
@@ -825,8 +836,8 @@ function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '
                         if ($isCmd) {
                             $body = (@($argv | Select-Object -Skip ($a + 1) | ForEach-Object { $_.T }) -join ' ')
                             $inner = if ($prog -in @('pwsh', 'powershell')) { 'pwsh' } elseif ($prog -eq 'cmd') { 'cmd' } else { 'bash' }
-                            # Two readings often give one body; read it once, but each stop reading's
-                            # visit runs, because each collects its own staged files for its commits.
+                            # Two readings often give one body, but each reading's visit runs,
+                            # because each collects its own staged files for its commits.
                             # The key holds no staged files, so the same body later in the
                             # text, after another add, is skipped too (the header's bypass 9).
                             $seen = "$inner|$segDir|$(if ($collect) { "$dialect|$comments" })|$([bool]$segMoved)|$body"
@@ -1065,7 +1076,8 @@ function Invoke-TripwireGit([string]$Dir, [string[]]$GitArgs) {
     # --no-optional-locks keeps a read from refreshing the index, which would take index.lock under
     # the commit this hook is judging; core.fsmonitor=false keeps a daemon from starting.
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
-    if ($script:GitBudgetEnds -lt $deadline) { $deadline = $script:GitBudgetEnds }
+    $budgetEnds = $script:GitBudgetEnds + $script:ProbeClock.Elapsed
+    if ($budgetEnds -lt $deadline) { $deadline = $budgetEnds }
     return Invoke-TripwireProcess 'git' (@('--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', $Dir) + $GitArgs) $deadline
 }
 
@@ -1105,6 +1117,9 @@ function Invoke-TripwireBoundedRead([string]$Script, [object[]]$ArgList) {
     # in-process. A runspace's thread does not hold the process open if the read never returns.
     # $Script opens with its param() block, so the error preference is set in a statement before it.
     $ps = [powershell]::Create()
+    # Opened before the budget's clock starts: opening is local work, not a wait on the file system.
+    $ps.Runspace = [runspacefactory]::CreateRunspace()
+    $ps.Runspace.Open()
     $null = $ps.AddScript("`$ErrorActionPreference = 'Stop'").AddStatement().AddScript($Script)
     foreach ($a in $ArgList) { $null = $ps.AddArgument($a) }
     $script:ProbeClock.Start()
@@ -1116,11 +1131,14 @@ function Invoke-TripwireBoundedRead([string]$Script, [object[]]$ArgList) {
     }
     if (-not $done) {
         $script:ProbeTimedOut = $true
+        # Asked to stop, not waited on: a read blocked on a dead share may never return.
+        try { $null = $ps.BeginStop($null, $null) } catch { $null = $_ }
         return [pscustomobject]@{ Done = $false; Value = $null }
     }
     try {
         return [pscustomobject]@{ Done = $true; Value = @($ps.EndInvoke($async)) }
     } finally {
+        $ps.Runspace.Dispose()
         $ps.Dispose()
     }
 }
@@ -1524,7 +1542,7 @@ function Get-ClassCBase([string]$Dir) {
     return [pscustomobject]@{ Base = $treeOid; GitDir = $gd }
 }
 
-function Get-ClassCChanges([string]$Dir, $CommitArgs, $Staged) {
+function Get-ClassCChanges([string]$Dir, $CommitArgs, $Staged, [switch]$NoFingerprint) {
     # What a `git commit` in $Dir would record of Class C: Items, the paths and sections, sorted, and
     # Fingerprint, the act for its approval code ($null when git cannot give one). $Staged is the
     # files an earlier `git add`, `git rm` or `git mv` in the same command named. $null when git
@@ -1537,7 +1555,7 @@ function Get-ClassCChanges([string]$Dir, $CommitArgs, $Staged) {
     $found = Get-ClassCItems $Dir $mode $base.Base $Staged
     if ($null -eq $found) { return $null }
     $items = @($found.Items | Sort-Object)
-    $print = if ($items.Count) { Get-ClassCFingerprint $Dir $base.GitDir $found.Touched $found.Files }
+    $print = if ($items.Count -and -not $NoFingerprint) { Get-ClassCFingerprint $Dir $base.GitDir $found.Touched $found.Files }
     return [pscustomobject]@{ Items = $items; Fingerprint = $print }
 }
 
@@ -1880,8 +1898,13 @@ try {
                 # A dry run records nothing, in a moved repository too.
                 if ($c.Moved -and (Get-CommitMode $c.Args).Dry) { continue }
                 if ($c.Moved) {
-                    if (-not $judged.Add("moved|$($c.Words)") -and -not $pass.Stop) { continue }
-                    if (-not $pass.Stop) { $hits.Add("git commit in a moved repository, work tree or index$elsewhere"); continue }
+                    # Another reading's words for a commit the stop already took differ where the
+                    # text holds an escape, so any moved commit stopped covers the others' record.
+                    if (-not $pass.Stop) {
+                        if (-not $judged.Contains('moved') -and $judged.Add("moved|$($c.Words)")) { $hits.Add("git commit in a moved repository, work tree or index$elsewhere") }
+                        continue
+                    }
+                    $null = $judged.Add('moved')
                     # The repository, work tree or index the commit uses is one this hook cannot read,
                     # so it cannot tell whether the diff touches a Class C path. The code is the
                     # command's own text, with no repository, HEAD or index, so an approval releases
@@ -1894,13 +1917,20 @@ try {
                 }
                 $key = "$($c.Dir)|$($c.Words)|$(@($c.Staged | ForEach-Object { "$($_.Full)>$($_.Gone)" }) -join [char]1)"
                 if (-not $c.Dir -or -not $judged.Add($key)) { continue }
-                try { $change = Get-ClassCChanges $c.Dir $c.Args @($c.Staged) } catch {
+                # A record-only judgement needs no approval code, so it reads no fingerprint.
+                try { $change = Get-ClassCChanges $c.Dir $c.Args @($c.Staged) -NoFingerprint:(-not $pass.Stop) } catch {
                     $change = $null
                     [Console]::Error.WriteLine("afk-tripwire: the Class C path tripwire could not judge a commit, so it stopped nothing: $($_.Exception.Message)")
                 }
                 if ($change -and @($change.Items).Count) {
                     $list = @($change.Items) -join ', '
-                    if (-not $pass.Stop) { $hits.Add("git commit touching Class C paths: $list$elsewhere"); continue }
+                    # The same commit as another reading's words, judged to the same paths in the same
+                    # directory, is the stop already taken, not a second act.
+                    if (-not $pass.Stop) {
+                        if ($judged.Add("items|$($c.Dir)|$list")) { $hits.Add("git commit touching Class C paths: $list$elsewhere") }
+                        continue
+                    }
+                    $null = $judged.Add("items|$($c.Dir)|$list")
                     # With no fingerprint the act gets no code, so nothing can approve it. The commit's
                     # own words and the whole command text are in the act, so another flag (--no-verify,
                     # --amend, another message on the command line, a global option), or another command
@@ -1914,11 +1944,16 @@ try {
             if ($pass.Stop) {
                 # main red for more than two hours, judged against each merge act's repository.
                 $red = $null
+                $before = $script:ProbeTimedOut
+                $script:ProbeTimedOut = $false
                 if ($found.Merges.Count -or $found.SeenMerges.Count) {
                     try { $red = Get-MainRed ([DateTime]::UtcNow) } catch {
                         [Console]::Error.WriteLine("afk-tripwire: the red-main tripwire could not read its cache, so it stopped nothing: $($_.Exception.Message)")
                     }
                 }
+                # Only a cache read that ran out of time leaves a merge unjudged.
+                $redTimedOut = $script:ProbeTimedOut
+                $script:ProbeTimedOut = $before -or $redTimedOut
                 $mergeTarget = { param($m) if ($m.Repo) { Get-RepoSlug $m.Repo } elseif ($m.Dir) { Get-DirRepoSlug $m.Dir } else { '' } }
                 foreach ($m in @(if ($red) { $found.Merges })) {
                     $target = & $mergeTarget $m
@@ -1929,11 +1964,12 @@ try {
                             "$($m.What) onto $target with main red since $at" "merge|$target|$($m.Act)|$at"
                     }
                 }
-                # A file system check that ran out of its budget stops the call's commits and merges:
-                # a check that did not answer in time stops, it never passes. An over-stop wherever
-                # the check would have answered for a path the commit never records.
-                $judgedActs = @($found.Commits | Where-Object { -not (Get-CommitMode $_.Args).Dry }).Count + $found.Merges.Count
-                if ($script:ProbeTimedOut -and $judgedActs) {
+                # A file system check that ran out of its budget stops the call's commits, and a
+                # PR-state cache read that did its merges: a check that did not answer in time stops,
+                # it never passes. An over-stop wherever the check would have answered for a path
+                # the commit never records.
+                $judgedActs = @($found.Commits | Where-Object { -not (Get-CommitMode $_.Args).Dry }).Count
+                if (($script:ProbeTimedOut -and $judgedActs) -or ($redTimedOut -and $found.Merges.Count)) {
                     & $addStop ('a commit or merge this hook could not judge, because a file system check it makes ran out of its ' +
                         "$($script:ProbeBudgetMs / 1000)-second budget (a path on a share that does not answer, for one), " +
                         'so the call did not run') 'a commit or merge left unjudged by a file system check out of time' '' `
@@ -1987,10 +2023,9 @@ try {
             $lead = switch ($outcome) { 'stopped' { 'STOPPED' } 'owner-approved' { "RAN UNDER THE OWNER'S APPROVAL" } default { 'detected' } }
             # A child process with a deadline: the header says a seat registry on a share can hang
             # decision.ps1, and a hook that times out lets a stopped command run. The deadline is
-            # the dispatcher's budget less 5 seconds to answer in, and never under RecordSeconds.
-            $recordEnds = $script:ProcessStart.AddSeconds($script:RecordEndsAfterStart)
-            $floor = [DateTime]::UtcNow.AddSeconds($script:RecordSeconds)
-            if ($recordEnds -lt $floor) { $recordEnds = $floor }
+            # the dispatcher's budget less 5 seconds to answer in, never later.
+            $recordEnds = if ($script:ProcessStart) { $script:ProcessStart.AddSeconds($script:RecordEndsAfterStart) }
+            else { [DateTime]::UtcNow.AddSeconds($script:RecordSeconds) }
             $run = Invoke-TripwireProcess ([Environment]::ProcessPath) @('-NoProfile', '-NonInteractive', '-File', $decision,
                 '-Log', '-Kind', 'tripwire', '-Class', 'C', '-Session', $sid, '-NoPost', '-Outcome', $outcome,
                 '-Note', "$lead, $tool command: $($parts -join '; ')") $recordEnds
@@ -2016,8 +2051,7 @@ try {
             'its report; a Manager asks the owner; the Lander and the Watchdog put it in their table. A stopped act ' +
             "with an approval code is approved by the owner's own most recent turn in this chat, naming its code " +
             "after $($script:OwnerMarker). This hook reads codes only from the transcript entry it takes for that turn, " +
-            "so at least an AskUserQuestion answer, a peer's message, a subagent's brief and the command itself approve " +
-            "nothing.$sub $logged"
+            "so at least an AskUserQuestion answer, a subagent's brief and the command itself approve nothing.$sub $logged"
         Write-TripwireAnswer @{ permissionDecision = 'deny'; permissionDecisionReason = $reason }
         exit 0
     }

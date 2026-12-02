@@ -337,6 +337,14 @@ def test_a_class_c_commit_only_another_reading_sees_is_recorded_not_stopped(sb: 
     assert rec["outcome"] == "detected" and "scripts/hooks/g.ps1" in rec["note"]
 
 
+def test_a_stopped_commit_another_reading_also_sees_is_not_reported_twice(sb: Sandbox) -> None:
+    # The escape makes the two readings' words differ for one commit; the stop already covers it.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    out = _run(sb, 'git commit -m "fix \\"x\\" now"', cwd=repo)
+    assert _denied(out), out
+    assert "recorded and not stopped" not in _reason(out), _reason(out)
+
+
 def test_a_record_slower_than_eight_seconds_is_still_written(sb: Sandbox) -> None:
     # Hold item A on PR 3540: origin/main ran decision.ps1 in-process under the dispatcher's
     # 75-second timeout, so a record that took 9 seconds was written there; an 8-second kill lost it.
@@ -506,7 +514,7 @@ def test_a_stopped_commit_is_recorded_without_the_command_text(sb: Sandbox) -> N
     ("command", "tool"),
     [
         # The outer text holds the shell's escape character, so the stop reading differs from the
-        # literal one; both find the same body, and only the stop reading's visit collects it.
+        # literal one; both find the same body, and only the stop reading's visit stops it.
         pytest.param("bash -c 'git commit -m x'; ls C:\\x", "Bash", id="bash-c-backslash"),
         pytest.param('bash -c "git commit -m x"; echo a\\"b', "Bash", id="bash-c-escaped-quote"),
         pytest.param(
