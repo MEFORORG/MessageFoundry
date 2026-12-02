@@ -12,6 +12,9 @@ All notable changes to MessageFoundry are documented here. The format follows
   `LIN` or `PAT` in a 270), was kept in `X12SegmentError.segment_id` and `message`, as the 0.5.3
   notes said. It is now `None`, shown as `?`, and `line` still locates it. Sender text the walk
   accepts as a segment at that point is still kept. (`BACKLOG #5370`)
+- **`[cluster.vip].address` refuses every address in `0.0.0.0/8`.** Only `0.0.0.0` was refused,
+  so an address such as `0.1.2.3`, which is not valid as a destination, loaded as the floating
+  address. A config that 0.5.3 loads with such an address now fails to load. (`BACKLOG #5132`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
