@@ -14878,8 +14878,8 @@ def _restore(args: argparse.Namespace) -> int:
 
     Exit 0 on a whole restore. A restore that completed but whose staging teardown left a file it
     could neither remove nor empty still prints what it restored and the re-apply notice, then the
-    leftover, and exits 1, or 120 where stdout's reader has gone and the interpreter's exit flush
-    fails (BACKLOG #5097).
+    leftover, and exits 1, or 120 where the interpreter's exit flush of stdout fails
+    (BACKLOG #5097).
     A refusal, a failure and an OS error exit 1; a store key or cipher that cannot be resolved
     exits 2."""
     from messagefoundry.last_resort import run_guarded
@@ -14924,7 +14924,7 @@ def _restore(args: argparse.Namespace) -> int:
     except RestoreCleanupError as exc:
         # BACKLOG #5097: the restore is in place, so this is not "restore failed". What it restored
         # and what to re-apply print as on success; the leftover follows, and the command exits 1,
-        # or 120 where stdout's reader has gone and the interpreter's exit flush fails.
+        # or 120 where the interpreter's exit flush of stdout fails.
         return _report_restore_cleanup_failure(exc, as_json=args.json)
     except BackupError as exc:
         # BACKLOG #2614: the primitive states the age; the override is this command's to name.
@@ -14957,14 +14957,15 @@ def _restore(args: argparse.Namespace) -> int:
 def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) -> int:
     """Report a restore that completed but whose staging teardown failed (BACKLOG #5097): what was
     restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
-    the leftover needs the operator, or 120 where stdout's reader has gone and the interpreter's
-    exit flush fails; and never as "restore failed", because the restore did not."""
+    the leftover needs the operator, or 120 where the interpreter's exit flush of stdout
+    fails; and never as "restore failed", because the restore did not."""
     message = f"restore cleanup failed (cleanup): {exc}"
     # The leftover names a directory that can hold decrypted data, and the notice names what to
-    # re-apply, so when a write to stdout fails (a closed pipe, a full volume, a closed stream) the
-    # notice and the leftover still go to stderr. Under --json the error object, leftover
-    # included, is stdout's too. Bytes still buffered for stdout are left to the interpreter's exit
-    # flush.
+    # re-apply, so when a write to stdout, or the text arm's flush, fails here (a closed pipe, a full
+    # volume, a closed stream) the notice and the leftover still go to stderr. The --json arm does
+    # not flush: its error object, leftover included, is stdout's, and where only the interpreter's
+    # exit flush fails, this report puts neither on stderr. Bytes still buffered for stdout are left
+    # to that flush.
     try:
         if as_json:
             return _emit_error(
