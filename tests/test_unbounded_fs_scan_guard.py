@@ -819,6 +819,17 @@ KEYWORD_ARITHMETIC_DENY = [
     pytest.param(
         'echo "$(if :; then :; elif((x << y)); then :; fi\nfind /proc)"', id="glued-to-elif"
     ),
+    # With no quote in the command, which Get-SiteTexts reads rather than the refined view.
+    pytest.param("if((x << y)); then :; fi\nfind /proc", id="glued-to-if-with-no-quote"),
+    pytest.param("while((x << y)); do :; done\nfind /proc", id="glued-to-while-with-no-quote"),
+    # A keyword after a `)`, `{` and `!`, and a function body glued to its `()`.
+    pytest.param(
+        'echo "$(for((i=0;i<1;i++))do((x << y)); done\nfind /proc)"', id="do-glued-after-a-paren"
+    ),
+    pytest.param("for((i=0;i<1;i++))do((x << y)); done\nfind /proc", id="do-after-paren-no-quote"),
+    pytest.param('echo "$({((x << y)); }\nfind /proc)"', id="glued-to-a-brace"),
+    pytest.param('echo "$(!((x << y))\nfind /proc)"', id="glued-to-a-bang"),
+    pytest.param('echo "$(f()((x << y))\nfind /proc)"', id="function-body-glued-to-its-parens"),
     # A subshell glued to a keyword is still read again as one, so its walk stays visible.
     pytest.param('echo "$(if((find /proc) ); then :; fi)"', id="subshell-glued-to-if"),
 ]
@@ -837,6 +848,7 @@ KEYWORD_ARITHMETIC_CONTROL_ALLOW = [
         'echo "$(if((x << y)); then :; fi\necho done)"', id="no-walk-after-keyword-arithmetic"
     ),
     pytest.param('echo "$(echo xif((1)))"', id="a-word-ending-in-if-is-not-a-keyword"),
+    pytest.param("if((x << y)); then :; fi\necho done", id="no-walk-with-no-quote"),
 ]
 
 
@@ -2227,8 +2239,8 @@ EXPECTED_ROW_COUNTS = {
     "REFINED_FLOOR_DENY": 3,
     "REFINED_CONTROL_ALLOW": 2,
     "REFINED_FALSE_DENY_ALLOW": 14,
-    "KEYWORD_ARITHMETIC_DENY": 8,
-    "KEYWORD_ARITHMETIC_CONTROL_ALLOW": 2,
+    "KEYWORD_ARITHMETIC_DENY": 15,
+    "KEYWORD_ARITHMETIC_CONTROL_ALLOW": 3,
     "SITE_TEXT_DENY": 16,
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,
