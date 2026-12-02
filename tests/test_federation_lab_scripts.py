@@ -294,6 +294,50 @@ def test_port_refusals(
         assert want in line, line
 
 
+def test_recorded_port_reads_the_marker_then_the_config(tmp_path: Path) -> None:
+    body = r"""
+Get-RecordedPort @('marker=x', 'port=18443', 'root=AB') "[api]`nport = 19443`n"
+Get-RecordedPort @('marker=x') "[store]`nport = 1`n[api]`nport = 19443 # lab`n"
+Get-RecordedPort @('marker=x') ''
+"""
+    out = _ps(_SETUP, body, tmp_path, functions=("Get-RecordedPort",)).split()
+    assert out == ["18443", "19443", "0"]
+
+
+@pytest.mark.parametrize(
+    ("args", "expect"),
+    [
+        # The engine answers on the recorded port while the operator typed the same port.
+        ("18443 18443 $true @()", "the lab engine answers on port 18443"),
+        ("18443 18443 $false @('pid 7')", "something listens on port 18443 (pid 7)"),
+        # A typed port that is not the recorded one refuses, even with nothing listening on either.
+        ("18444 18443 $false @()", "-EnginePort 18444 is not the port this lab install recorded"),
+        # Nothing recorded: the typed port is the one checked.
+        ("18443 0 $true @()", "the lab engine answers on port 18443"),
+        ("18443 18443 $false @()", ""),
+        ("18443 0 $false @()", ""),
+    ],
+)
+def test_undo_port_refusal(args: str, expect: str, tmp_path: Path) -> None:
+    body = f"'[' + (Get-UndoPortRefusal {args}) + ']'\n"
+    out = _ps(_SETUP, body, tmp_path, functions=("Get-UndoPortRefusal",)).strip()
+    assert out.startswith("[" + expect), out
+    if not expect:
+        assert out == "[]", out
+
+
+def test_undo_engine_checks_the_recorded_port_and_prepare_records_it() -> None:
+    text = _SETUP.read_text(encoding="utf-8")
+    undo = text[text.index("function Step-UndoEngine") : text.index("function Invoke-GuestStep")]
+    assert "Get-RecordedPort" in undo and "Get-UndoPortRefusal" in undo
+    assert "Test-TcpAnswers '127.0.0.1' $port" in undo
+    prepare = text[
+        text.index("function Step-PrepareEngine") : text.index("function Step-InstallEngine")
+    ]
+    assert "port=$([int]$Data.Port)" in prepare
+    assert "'PrepareEngine' @{ Root = $EngineRoot; Port = $EnginePort;" in text
+
+
 _FACTS = r"""
 function New-Facts([scriptblock]$Override) {
     $users = @{}; foreach ($u in $LabUsers) { $users[$u.Sam] = [pscustomobject]@{ Exists = $false; Marked = $false; Upn = '' } }

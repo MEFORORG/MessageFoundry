@@ -182,6 +182,30 @@ function Get-PortRefusals([int]$Port, [bool]$Answered, [object[]]$Listeners, [st
     $r
 }
 
+function Get-RecordedPort([string[]]$MarkerLines, [string]$TomlText) {
+    # The engine port the install recorded: the marker's port= line (PrepareEngine writes it first),
+    # else the [api] port in the lab config; 0 when neither holds one.
+    foreach ($line in @($MarkerLines)) { if ([string]$line -match '^port=([0-9]+)\s*$') { return [int]$Matches[1] } }
+    $section = ''
+    foreach ($line in ([string]$TomlText -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -match '^\[([A-Za-z0-9_.]+)\]$') { $section = $Matches[1]; continue }
+        if ($section -eq 'api' -and $t -match '^port\s*=\s*([0-9]+)\s*(#.*)?$') { return [int]$Matches[1] }
+    }
+    0
+}
+
+function Get-UndoPortRefusal([int]$Typed, [int]$Recorded, [bool]$Answered, [object[]]$Listeners) {
+    # Undo removes the venv the engine runs from, so it refuses while the engine is up. The port it
+    # checks is the one the install recorded, never only the one typed.
+    if ($Recorded -and $Typed -ne $Recorded) { return "-EnginePort $Typed is not the port this lab install recorded, $Recorded; run Undo with -EnginePort $Recorded" }
+    $port = $Typed
+    if ($Recorded) { $port = $Recorded }
+    if ($Answered) { return "the lab engine answers on port $port; stop it with Ctrl+C in its window, then run Undo again" }
+    if (@($Listeners).Count) { return "something listens on port $port ($(@($Listeners)[0])), most likely the lab engine; stop it with Ctrl+C in its window, then run Undo again" }
+    ''
+}
+
 function Get-LabPlan($Dc, $Adfs, $Engine, [hashtable]$Want) {
     # Turns the three guests' read-only facts into the changes Apply would make and the refusals
     # that stop it. Nothing here writes; Apply makes exactly the 'add' lines below.
@@ -589,7 +613,8 @@ function Step-PrepareEngine {
     # The marker first, so a failure in any later line still leaves a folder Undo recognises; each
     # change below is recorded in it before it is made.
     $marker = Get-EngineMarkerPath
-    Write-Utf8 $marker "marker=$($Data.Marker)`n"
+    # The port too, so Undo checks the port this install uses, not only the one typed at Undo.
+    Write-Utf8 $marker "marker=$($Data.Marker)`nport=$([int]$Data.Port)`n"
     # Administrators and SYSTEM only, owned by Administrators, as install-service.ps1 does.
     $null = Invoke-Native 'icacls.exe' @($Data.Root, '/setowner', '*S-1-5-32-544')
     $null = Invoke-Native 'icacls.exe' @($Data.Root, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F')
@@ -644,11 +669,20 @@ function Step-UndoEngine {
     $marker = Get-EngineMarkerPath
     if (-not (Test-Path -LiteralPath $root)) { return "folder absent: $root" }
     if (-not (Test-Path -LiteralPath $marker)) { return "folder LEFT, it has no mark from this script: $root" }
-    # Any listener on the lab port refuses: the venv's python.exe is a launcher, so the process that
+    # The port the install recorded (marker, else config), not only the -EnginePort typed at Undo.
+    # Any listener or answer on it refuses: the venv's python.exe is a launcher, so the process that
     # owns the socket is the base interpreter, outside the root, and cannot be matched by path.
-    $rows = @(Get-NetTCPConnection -LocalPort ([int]$Data.Port) -State Listen -ErrorAction SilentlyContinue)
-    if ($rows.Count) { throw "something listens on $($Data.Port) (pid $($rows[0].OwningProcess)), most likely the lab engine; stop it with Ctrl+C in its window, then run Undo again" }
+    $toml = ''
+    $config = Join-Path $root 'messagefoundry.toml'
+    if (Test-Path -LiteralPath $config) { $toml = [IO.File]::ReadAllText($config) }
+    $recorded = Get-RecordedPort @(Get-Content -LiteralPath $marker) $toml
+    $port = [int]$Data.Port
     $out = @()
+    if ($recorded) { $port = $recorded } else { $out += "no port recorded in $root; checked -EnginePort $port only" }
+    $rows = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | ForEach-Object { "pid $($_.OwningProcess)" })
+    $answered = (Test-TcpAnswers '127.0.0.1' $port) -or (Test-TcpAnswers '::1' $port)
+    $refusal = Get-UndoPortRefusal ([int]$Data.Port) $recorded $answered $rows
+    if ($refusal) { throw "STOP     $refusal; nothing was removed" }
     foreach ($line in Get-Content -LiteralPath $marker) {
         if ($line.StartsWith('root=')) {
             $thumb = $line.Substring(5)
@@ -832,7 +866,7 @@ function Invoke-HostAction {
     $rootCert = $null
     if (-not $engine.AdfsChainTrusted) { $rootCert = [byte[]]$adfs.RootCertificate }
     # The config is written once, below, after the endpoints are known.
-    $null = Invoke-Guest $cred $EngineVM 'PrepareEngine' @{ Root = $EngineRoot; Marker = $Marker; GraphPy = (New-LabGraphModule "$EngineRoot\outbound"); RootCertificate = $rootCert; HostsLine = $hostsLine }
+    $null = Invoke-Guest $cred $EngineVM 'PrepareEngine' @{ Root = $EngineRoot; Port = $EnginePort; Marker = $Marker; GraphPy = (New-LabGraphModule "$EngineRoot\outbound"); RootCertificate = $rootCert; HostsLine = $hostsLine }
     if (-not $endpoints) {
         # Only after the hosts line or the root PrepareEngine just added: it loads now, or Apply stops.
         $read = Invoke-Guest $cred $EngineVM 'ReadDiscovery' @{ FederationHost = $FederationHost }
