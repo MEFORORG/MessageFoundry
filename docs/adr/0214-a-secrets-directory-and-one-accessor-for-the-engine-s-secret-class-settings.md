@@ -163,9 +163,10 @@ names ADR 0019 declared and nobody built. Also not moved: the store key's own re
     the directory out of it. A directory on a Windows `subst` drive is refused too, since the
     folder that drive stands for is not on the path as written, and so is one on any drive letter
     whose device answer names a folder past its device, as a raw NT target defined without `subst`
-    can, rather than a whole volume or a network redirector. A `\\?\GLOBALROOT` path, whose
-    object-namespace folders the walk cannot read, is refused with a remedy to name a drive or
-    share path, and so is a path with a
+    can, rather than a whole volume or a network redirector answering for that same drive letter.
+    A `\\?\GLOBALROOT` or `\\?\Global` path, whose object-namespace folders the walk cannot read,
+    is refused with a remedy to name a drive or share path, and so are a part below the drive
+    with a `:` in it, which the walk could not join as written, and a path with a
     `..` part, which Windows reads by spelling. A refusal names a folder by its place on the
     path, never its spelling. The 2026-11-13 and 2026-11-17 amendments' link rule, which passes a junction or link
     only trusted accounts can change, still runs, but no longer decides for a folder above this
