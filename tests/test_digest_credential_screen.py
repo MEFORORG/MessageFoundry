@@ -97,16 +97,18 @@ def test_a_value_that_is_not_a_string_is_refused_by_setting_type_and_remedy(
     message = str(ei.value)
     # The refusal names the setting and its type, and the remedy, never the value.
     assert refused in message
-    assert "pass a str or quote the value in TOML" in message
-    assert "where env() supplies a value that reads as a number or boolean, change the value" in (
+    assert "; pass a str. Where env() supplies it, change the value: quote it in the " in message
+    assert "environment TOML file, or choose one TOML does not read as a number" in message
+    assert "drop an env() cast= that returns a non-string, and give an env() default= a string" in (
         message
     )
-    assert "quote it in the environment TOML file" in message
-    assert "drop an env() cast= that returns one, and give an env() default= a string" in message
     # Vault BACKLOG #7016: no string cast is offered as the fix, since it rewrites a TOML boolean
     # or a float rather than keeping the value as written.
     assert "keeps only a plain decimal integer" not in message
     assert "1234" not in message and "svc" not in message
+    for value in (user, password):
+        if not isinstance(value, str):
+            assert repr(value) not in message
 
 
 def test_a_user_of_control_whitespace_is_named_as_unprintable() -> None:
@@ -154,20 +156,24 @@ def test_each_http_destination_refuses_it_at_construction(
 
 
 @pytest.mark.parametrize(
-    ("value", "refused"),
+    ("user", "values", "refused"),
     [
         # An unquoted number or boolean in the environment TOML file arrives as one.
-        (1234, True),
-        (True, True),
+        (env("digest_user"), {"digest_user": 1234}, True),
+        (env("digest_user"), {"digest_user": True}, True),
         # The remedy: quoted, the same value is a string and builds.
-        ("1234", False),
+        (env("digest_user"), {"digest_user": "1234"}, False),
+        # Quoting does not help where the reference's own cast or default makes a number.
+        (env("digest_user", cast=int), {"digest_user": "1234"}, True),
+        (env("digest_user", default=1234), {}, True),
+        (env("digest_user", default="1234"), {}, False),
     ],
 )
-def test_an_env_value_that_reads_as_a_number_is_refused_through_resolution(
-    value: object, refused: bool
+def test_an_env_value_that_is_not_a_string_is_refused_through_resolution(
+    user: object, values: dict[str, object], refused: bool
 ) -> None:
-    spec = with_http_digest(Rest(url=URL), user=env("digest_user"), password=env("digest_pw"))
-    settings = resolve_env_settings(spec.settings, {"digest_user": value, "digest_pw": "pw"})
+    spec = with_http_digest(Rest(url=URL), user=user, password=env("digest_pw"))
+    settings = resolve_env_settings(spec.settings, {**values, "digest_pw": "pw"})
     destination = Destination(name="OB_DIGEST", type=ConnectorType.REST, settings=settings)
     if not refused:
         assert build_destination(destination, egress=EgressSettings(deny_by_default=False))
