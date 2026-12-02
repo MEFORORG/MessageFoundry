@@ -743,7 +743,9 @@ class DicomWebDestination(DestinationConnector):
         _reject_url_control_chars(url, "url")
         scheme = url_scheme(url, "DICOMweb destination 'url'")
         if scheme not in ("http", "https"):
-            raise ValueError(setting_must_be("DICOMweb destination 'url'", "http or https"))
+            raise ValueError(
+                setting_must_be(f"DICOMweb destination {config.name!r} 'url'", "http or https")
+            )
         refuse_url_credentials(url, "DICOMweb destination 'url'")
         _refuse_base_url_query_or_fragment(url, config.name)
         _refuse_ambiguous_credentials(s, config.name)

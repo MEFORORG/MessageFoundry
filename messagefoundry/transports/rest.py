@@ -2983,7 +2983,9 @@ class RestDestination(DestinationConnector):
         if scheme not in ("http", "https"):
             from messagefoundry.urlscreen import setting_must_be  # BACKLOG #5111
 
-            raise ValueError(setting_must_be("REST destination 'url'", "http or https"))
+            raise ValueError(
+                setting_must_be(f"REST destination {config.name!r} 'url'", "http or https")
+            )
         refuse_url_credentials(url, "REST destination 'url'")
         self.url = url
         # BACKLOG #2060: names this hop in a bounded-read refusal, which never carries the URL.

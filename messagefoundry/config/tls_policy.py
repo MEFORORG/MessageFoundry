@@ -438,7 +438,7 @@ def harden_crl_check(
     if not path.is_file():
         # Named by its setting alone where there is one: a value that is not a file has not been
         # shown to be a path, so it is not quoted (BACKLOG #5111).
-        missing = f"the file {setting} names" if setting else label
+        missing = f"{setting} names a file that" if setting else label
         raise ValueError(
             f"{missing} does not exist; refusing to build a context that would advertise "
             "revocation checking and perform none"
@@ -886,9 +886,10 @@ def crl_label(crl_file: str, setting: str | None) -> str:
     direction, since one CRL may guard a listener or an outbound hop. Without a setting, the path
     alone, never a guessed setting name.
 
-    The path is safe to quote here because it names a file that was there (BACKLOG #5111): the
-    settings load check and :func:`harden_crl_check` refuse a CRL setting that names no file
-    without quoting it, so the value never reaches a label unless it opened as a file."""
+    With a setting, the path is quoted only for a file that was there (BACKLOG #5111): the
+    settings load check and :func:`harden_crl_check` refuse a setting that names no file without
+    quoting it. Without a setting, :func:`harden_crl_check`'s missing-file refusal still quotes
+    the value through this label, since it is the only name there is."""
     return f"{setting} ({crl_file!r})" if setting else f"CRL file {crl_file!r}"
 
 

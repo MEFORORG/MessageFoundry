@@ -15,6 +15,7 @@ from collections.abc import Callable
 
 import pytest
 
+from messagefoundry.apiclient.client import ApiError, EngineClient
 from messagefoundry.config.models import ConnectorType, Destination
 from messagefoundry.config.settings import (
     BackupSettings,
@@ -31,6 +32,7 @@ from messagefoundry.config.tls_policy import (
 from messagefoundry.transports import build_destination
 from messagefoundry.transports.ai_broker import AiBroker
 from messagefoundry.transports.fhir import FhirLookupExecutor
+from messagefoundry.transports.http_auth import oauth2_cc_provider_from_settings
 from messagefoundry.transports.rest import proxy_config_from_settings
 from messagefoundry.transports.smart import token_provider_from_settings
 from messagefoundry.urlscreen import setting_must_be
@@ -67,12 +69,21 @@ _CASES: dict[str, tuple[Callable[[], object], str]] = {
         lambda: AiBroker(endpoint=_URL, api_key="k", allowed_endpoints=["host.example"]),
         "[ai].endpoint must be https",
     ),
-    "rest-url": (_destination(ConnectorType.REST), "REST destination 'url' must be http or https"),
-    "soap-url": (_destination(ConnectorType.SOAP), "SOAP destination 'url' must be http or https"),
-    "fhir-url": (_destination(ConnectorType.FHIR), "FHIR destination 'url' must be http or https"),
+    "rest-url": (
+        _destination(ConnectorType.REST),
+        "REST destination 'OB' 'url' must be http or https",
+    ),
+    "soap-url": (
+        _destination(ConnectorType.SOAP),
+        "SOAP destination 'OB' 'url' must be http or https",
+    ),
+    "fhir-url": (
+        _destination(ConnectorType.FHIR),
+        "FHIR destination 'OB' 'url' must be http or https",
+    ),
     "dicomweb-url": (
         _destination(ConnectorType.DICOMWEB),
-        "DICOMweb destination 'url' must be http or https",
+        "DICOMweb destination 'OB' 'url' must be http or https",
     ),
     "fhir-lookup-url": (
         lambda: FhirLookupExecutor(
@@ -83,6 +94,16 @@ _CASES: dict[str, tuple[Callable[[], object], str]] = {
     "smart-token-url": (
         lambda: token_provider_from_settings({"smart_token_url": _URL, "smart_client_id": "c"}),
         "must be http or https",
+    ),
+    "oauth2-token-url": (
+        lambda: oauth2_cc_provider_from_settings(
+            {
+                "oauth2_token_url": _URL,
+                "oauth2_client_id": "c",
+                "oauth2_client_secret": "synthetic",  # nosec B105 - a made-up test value
+            }
+        ),
+        "oauth2_token_url must be http or https",
     ),
     "proxy-url": (
         lambda: proxy_config_from_settings(
@@ -130,6 +151,17 @@ def test_a_crl_that_is_no_file_is_refused_at_build_without_quoting_it() -> None:
     ctx = ssl.create_default_context()
     with pytest.raises(ValueError) as caught:
         harden_crl_check(ctx, _URL, setting="[tls].crl_file")
-    assert "the file [tls].crl_file names does not exist" in str(caught.value)
+    assert "[tls].crl_file names a file that does not exist" in str(caught.value)
     assert _CANARY not in str(caught.value).casefold()
     assert _CANARY in crl_label(f"/etc/{_CANARY}.pem", "[tls].crl_file")
+
+
+def test_the_api_client_refuses_a_base_url_scheme_without_quoting_it() -> None:
+    """A base URL with no ``//`` reads its user name as the scheme, so quoting the scheme printed
+    it.
+
+    Mutation: quote the scheme again. Red: the canary."""
+    with pytest.raises(ApiError) as caught:
+        EngineClient(f"{_CANARY}:secret@engine.example:8765")
+    assert "refusing a base URL with another scheme" in str(caught.value)
+    assert _CANARY not in str(caught.value).casefold()

@@ -44,7 +44,9 @@ def setting_must_be(setting: str, accepted: str) -> str:
     The value is not quoted, its scheme included: the text in front of ``://`` is the value's own
     and not a known word, so a password written there, or a user name read as the scheme where
     ``://`` is missing, would print (vault BACKLOG #2850). The same holds for any setting value a
-    refusal could echo, so the shared form is used for them too."""
+    refusal could echo. At least the scheme refusals of the HTTP-family connectors, the ``[ai]``
+    endpoint and ``proxy_url``, and the ``[backup]``, ``[retention]`` clock-time and the CRL and
+    ``[store].ssl_root_cert`` missing-file refusals use it; other refusals still quote a value."""
     return f"{setting} must be {accepted}"
 
 

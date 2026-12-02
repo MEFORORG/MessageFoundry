@@ -1118,7 +1118,9 @@ class FhirDestination(DestinationConnector):
         _reject_config_control_chars(url, "url")
         scheme = url_scheme(url, "FHIR destination 'url'")
         if scheme not in ("http", "https"):
-            raise ValueError(setting_must_be("FHIR destination 'url'", "http or https"))
+            raise ValueError(
+                setting_must_be(f"FHIR destination {config.name!r} 'url'", "http or https")
+            )
         refuse_url_credentials(url, "FHIR destination 'url'")
         self.base_url = url
         # BACKLOG #2060: names this hop in a bounded-read refusal, which never carries the URL.
