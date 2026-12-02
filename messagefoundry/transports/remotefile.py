@@ -2503,8 +2503,8 @@ def _validate_common(
     # #200 (ADR 0092): an ANONYMOUS plain-ftp hop carries no credential but still ships the PHI body over
     # cleartext. Refuse a production-PHI hop off-loopback at the ENFORCED construction gate (the
     # credentialed case above is the orthogonal credential-on-the-wire guard, and has already
-    # raised, so only an anonymous ftp hop gets here with protocol ftp). No-op for ftps/sftp, and
-    # byte-identical off the enforced gate (posture unstamped).
+    # raised, so only an anonymous ftp hop gets here with protocol ftp). No-op for ftps/sftp. Off the
+    # enforced gate (posture unstamped) the hop is judged as enforcing (BACKLOG #4527).
     guard = _anon_ftp_guard(
         s,
         cleartext_accepted=cleartext_accepted,
