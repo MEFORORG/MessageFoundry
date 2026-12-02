@@ -5044,13 +5044,19 @@ def _serve(args: argparse.Namespace) -> int:
                 "[alerts].security_notifications_required=false to rely on the pull-only feed"
             )
         if alert_email_ready:
-            # Order matters: a rule or tier still naming email once email_to is cleared fails the
-            # notifier build as an unconfigured transport, and transports = [] silences it.
+            # What counts is the config at the next start: a rule or tier still naming email once
+            # email_to is gone fails the notifier build as an unconfigured transport (a lifespan
+            # traceback), and an emptied transports list, once any notifier is built, mutes rather
+            # than reroutes. A muted rule still naming email fails the same build, hence "remove
+            # its transports key". Naming the rules first keeps the advice from leading to the
+            # traceback.
             no_mail.append(
-                "first, in every [[alerts.rules]] entry and escalation tier that names the email "
-                "transport, replace email with the transports that remain, or delete that rule or "
-                "tier on purpose (never leave transports = [], which silences it); then clear "
-                "[alerts].email_to"
+                "for the alert email transport, first change every [[alerts.rules]] entry and "
+                "escalation tier that names email: replace email with the transports that "
+                "remain, or where none remains delete that rule or tier (for a rule meant to stay "
+                "silent, set mute = true and remove its transports key instead), never leaving "
+                "transports = []; then clear [alerts].email_to, in the file and in "
+                "MEFOR_ALERTS_EMAIL_TO"
             )
         print(
             f"error: {lead}. [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, so "

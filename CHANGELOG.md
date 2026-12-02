@@ -15,7 +15,8 @@ All notable changes to MessageFoundry are documented here. The format follows
 - **`serve` refuses an alert email relay that `[alerts].smtp_allowed_hosts` omits when the alert
   email transport dials it, not only the security notifier.** With
   `[auth].notify_security_events` off and the alert email transport configured (`email_smtp_host`,
-  `email_from` and `email_to`), a relay off a non-empty list passed the relay check. Under
+  `email_from` and `email_to`), a relay off a non-empty list passed the start's relay check, which
+  then covered only the security notifier (`BACKLOG #5088`). Under
   `[security].enforcement = enforce` with no waiver, the security-notification channel check then
   refused the start with exit 2 anyway. Under `enforcement = warn`, or with
   `[alerts].security_notifications_required = false`, the start went on and failed with a traceback
