@@ -791,6 +791,7 @@ _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
         "                plain\n"
         '                and _local(elem.tag).lower() == "line"\n'
         '                and _statement_kind("line", lowered) == "send"\n'
+        "                and _send_args(_split_verb(flat)[1])\n"
         "            ):\n"
         "                flat_send = True\n"
         "            continue\n",

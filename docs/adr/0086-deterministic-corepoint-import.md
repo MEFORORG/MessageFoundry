@@ -200,10 +200,10 @@ empties the set are stated once, in `_message_handles`; they include at least a 
 the scan counts as overwritten from outside the clone set drops out of the set, and an overwritten
 input empties it. A role-parsed copy the role layer splits into more than two operands is skipped
 where `_copies_into_a_node` passes it, and otherwise empties the set; that reader checks spans,
-not that the copy has one destination. In a list holding a markup-free send, which the set does
-not gate (the first gap below), role-parsed writes are mapped against the reading without the
-#313 overwrites, as main mapped them, so none that send carries is left a TODO while it sends;
-the set that gates role-parsed sends keeps them. Any replacement the
+not that the copy has one destination. In a list holding a markup-free send with a destination,
+which the set does not gate (the first gap below), role-parsed writes are mapped against the
+reading without the #313 overwrites, as main mapped them; the set that gates role-parsed sends
+keeps them. Any replacement the
 scan does not count may leave a handle held, so a role-parsed send of it stays live and sends the
 unchanged input; the gaps below give examples. A
 role-parsed send of anything outside the set renders as a TODO marker and
@@ -607,10 +607,12 @@ At least these limits remain:
   that was not measured: the validated export is not in this repository.
 - The marker and the statement share one 200-character comment, so a statement longer than about
   90 characters is cut. Under a `@Disabled` ancestor the preview shows only the verb.
-- A statement with no role markup names no handle the scan can read. So a write that takes the
+- A statement with no role markup carries no handle role. So a write that takes the
   flat reading still maps onto `msg` and such a send still sends it, in such a list as in any
   other, so a list that replaces its input and sends it markup-free still renders a send of `msg`
-  (BACKLOG #313). Which statements take the flat reading is stated once, in the first gap under
+  (BACKLOG #313). The scan does read the destination of a markup-free
+  `MsgTreeCopy <source> to <handle>[/]`, and counts other markup-free copies and `MsgCreate`s, as
+  §2(b″) says. Which statements take the flat reading is stated once, in the first gap under
   §2(b″) (BACKLOG #5556).
 - The overwrites the handle scan counts, and where it empties the set, are stated once under
   §2(b″), anchored to `_message_handles` in `corepoint_import.py`. A replacement it does not

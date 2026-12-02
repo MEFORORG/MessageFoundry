@@ -917,11 +917,9 @@ def _role_verb(tokens: tuple[RoleToken, ...]) -> str:
     return ""
 
 
-def _message_handles(
-    action_list: Element, *, narrow: bool = True
-) -> tuple[frozenset[str], frozenset[str]]:
+def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[str]]:
     """``(subject, held)`` for an action-list: the handles its steps may be mapped against, and the
-    handles known to hold ``msg``.
+    handles known to hold ``msg``, which gate its role-parsed sends.
 
     A Corepoint action-list manipulates **several** messages at once (input, output, scratch), while a
     MessageFoundry Handler has exactly **one** ``msg``. So a field write is only faithfully
@@ -953,19 +951,20 @@ def _message_handles(
     A markup-free ``MsgTreeCopy <source> to <handle>[/]`` counts as an overwrite of its destination
     from outside the clone set, since the scan does not read its source
     (:func:`_flat_copy_destination`). A copy into a ``$variable`` or a literal replaces no tree and
-    is not counted. Nor is a copy into a node INSIDE a handle (a partial path), or one
+    is not counted. Nor is a role-parsed copy into a node INSIDE a handle (a partial path), or one
     :func:`_copies_into_a_node` passes: the render leaves it a TODO, as it leaves any write it does
     not map. A ``MsgTreeMerge`` and the other verbs that write into a tree without replacing it are
     not counted either. Holding nothing gates only role-parsed statements: a markup-free send or
-    write takes the flat reading and is not gated by ``held`` (ADR 0086 §2(b″)). So in a list
-    holding a markup-free send, ``subject`` is the one ``narrow=False`` gives, the reading without
-    the ``MsgCreate``, markup-free copy, ``unnamed`` and case-folding rules above, while ``held``
-    keeps them: role-parsed sends are still refused by them, and no write the markup-free send
-    carries is left a TODO while it still sends. That gap stays with #313 step 2.
+    write takes the flat reading and is not gated by ``held`` (ADR 0086 §2(b″)). That gap stays
+    with #313 step 2.
 
-    ``subject`` is ``held`` when the scan reads no send (it skips a markup-free one), the handle the
-    live sends it reads deliver when every one of them delivers that same handle and it is held, and
-    empty otherwise. Two held handles are two trees in Corepoint, and folding both onto one ``msg``
+    ``subject`` is read from ``mapped``: ``held``, except in a list holding a markup-free send with
+    a destination, where it is the reading without the ``MsgCreate``, markup-free copy,
+    ``unnamed`` and case-folding rules above, as main read it. So the writes such a send carries
+    map as main mapped them, and a role-parsed send is still gated by ``held``; ``subject`` may
+    then name a handle ``held`` does not. ``subject`` is ``mapped`` when the scan reads no
+    role-parsed send, the handle the live sends it reads deliver when every one of them delivers
+    that same handle and it is in ``mapped``, and empty otherwise. Two held handles are two trees in Corepoint, and folding both onto one ``msg``
     would put a write meant for one into the other's send. An empty subject means
     :func:`_map_roles` maps no path-bearing statement, so each one it reads degrades to a TODO — the
     honest output, because a cross-message write rendered as ``msg.set`` silently mutates the wrong
@@ -986,7 +985,7 @@ def _message_handles(
     inputs: set[str] = set()
     delivered: set[str] = set()
     root_copies: list[tuple[str, str]] = []  # (source handle, destination handle)
-    # The #313 overwrites, kept apart so the ``narrow=False`` reading can leave them out.
+    # The #313 overwrites, kept apart so the reading that maps writes can leave them out.
     created: list[tuple[str, str]] = []
     unnamed = flat_send = False  # a replaced tree not named; a send the flat reading renders
     for elem in _live_elements(action_list):
@@ -1010,7 +1009,8 @@ def _message_handles(
             flat = strip_markup(data) if data else ""
             verb = _split_verb(flat)[0] if flat else ""
             if line and _statement_kind("line", verb) == "send":
-                flat_send = True
+                # Only one the render delivers: with no destination it renders a TODO.
+                flat_send = flat_send or bool(_send_args(_split_verb(flat)[1]))
             elif verb.lower() in _REPLACING_VERBS:
                 dst = _flat_copy_destination(flat)
                 # Its source is not read, so it counts as foreign. Both spellings, with and without
@@ -1050,25 +1050,19 @@ def _message_handles(
     if len(inputs) != 1:
         return frozenset(), frozenset()
     source = next(iter(inputs))
-    if not narrow:
-        held = _held_from(source, root_copies, str)
-    elif unnamed:
-        held = frozenset()
-    else:
-        # Whether Corepoint folds case is unverified, so a handle overwritten under any spelling
-        # that differs only in case counts as overwritten, the input and every clone alike.
-        held = _held_from(source, root_copies + created, str.casefold)
-    if narrow and flat_send:
-        # A markup-free send is not gated by ``held``. So beside one, writes are mapped against
-        # the reading without the #313 overwrites, and only the role-parsed sends are gated by
-        # them: no write that send carries is left a TODO while it still sends.
-        return _message_handles(action_list, narrow=False)[0], held
+    # Whether Corepoint folds case is unverified, so a handle overwritten under any spelling that
+    # differs only in case counts as overwritten, the input and every clone alike.
+    held = frozenset() if unnamed else _held_from(source, root_copies + created, str.casefold)
+    # A markup-free send is not gated by ``held``. So beside one that delivers, writes are mapped
+    # against the reading without the #313 overwrites, as main mapped them, and only the
+    # role-parsed sends are gated by them.
+    mapped = _held_from(source, root_copies, str) if flat_send else held
     if not delivered:
-        return held, held
+        return mapped, held
     # Only the ONE delivered tree is msg. A write to another held handle (the input after it was
     # cloned, or a clone that is never sent) would otherwise land in the delivered message.
     return (
-        frozenset(delivered) if len(delivered) == 1 and delivered <= held else frozenset()
+        frozenset(delivered) if len(delivered) == 1 and delivered <= mapped else frozenset()
     ), held
 
 
