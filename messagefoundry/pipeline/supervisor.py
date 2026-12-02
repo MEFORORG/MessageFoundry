@@ -305,8 +305,14 @@ async def preflight_shard_config(config: str) -> str | None:
     if process.returncode == 0:
         return None
     lines = [line for line in err.decode("utf-8", "replace").splitlines() if line.strip()]
-    # One line, the child's own summary: the exception and its message, never a traceback.
-    said = scrub_control_chars(lines[-1])[:300] if lines else f"exit {process.returncode}"
+    # One line, the child's own summary: the exception and its message, never a traceback. It is
+    # selected by its prefix, because the unraisable hook can write after it (BACKLOG #4035); a
+    # child that died before writing one falls back to its last line.
+    prefix = _config_preflight.SUMMARY_PREFIX
+    last = next((ln.removeprefix(prefix) for ln in reversed(lines) if ln.startswith(prefix)), None)
+    if last is None and lines:
+        last = lines[-1]
+    said = scrub_control_chars(last)[:300] if last is not None else f"exit {process.returncode}"
     refusal = (
         f"config {config!r} loads in the supervisor but not in an engine shard ({said}); "
         "no engine shard was started."
