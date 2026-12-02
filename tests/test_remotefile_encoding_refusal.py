@@ -12,6 +12,7 @@ load runs. ``None`` and empty still read as ``utf-8`` there (vault BACKLOG #3044
 from __future__ import annotations
 
 import textwrap
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -133,3 +134,19 @@ def test_a_usable_or_undeclared_encoding_still_builds(direction: str, encoding: 
     built = _build(direction, encoding)
     assert isinstance(built, (RemoteFileDestination, RemoteFileSource))
     assert built._encoding == (encoding or "utf-8")
+
+
+class _Charset(str, Enum):  # noqa: UP042 -- the mixed form is the case under test, not StrEnum
+    """A mixed ``str`` enum: its ``str()`` is ``'_Charset.UTF8'``, its string value ``'utf-8'``."""
+
+    UTF8 = "utf-8"
+
+
+@pytest.mark.parametrize("direction", ["outbound", "inbound"])
+def test_a_str_enum_member_builds_with_its_string_value(direction: str) -> None:
+    """Config load accepts a ``str`` subclass, so the constructor probes its plain string value,
+    not its ``str()``, and keeps that value."""
+    built = _build(direction, _Charset.UTF8)
+    assert isinstance(built, (RemoteFileDestination, RemoteFileSource))
+    assert built._encoding == "utf-8"
+    assert type(built._encoding) is str

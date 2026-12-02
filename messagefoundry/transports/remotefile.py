@@ -2529,7 +2529,9 @@ def _usable_encoding(s: Mapping[str, Any], *, direction: str, connection: str | 
     Every other non-``str`` is refused, falsy ones included, as load refuses them: its ``str()``
     names a codec only by accident (``1252`` reads as ``cp1252``). That is stricter than
     :func:`declared_encoding`, which the database and timer sources and the ingress decode read
-    past load, and which takes the ``str()``; for a ``str`` the two agree. The value is withheld, as
+    past load, and which takes the ``str()``; for a plain ``str`` the two agree. A ``str`` subclass
+    that load accepts, such as a ``(str, Enum)`` member, is probed and kept as its plain string value,
+    because its ``str()`` can be its member name (``'Charset.UTF8'``). The value is withheld, as
     the load-time refusal withholds it. Called before anything that can log a hop crossing, so a
     build refused here has logged none."""
     declared = s.get("encoding")
@@ -2539,7 +2541,7 @@ def _usable_encoding(s: Mapping[str, Any], *, direction: str, connection: str | 
             f"{label} has type {type(declared).__name__}, not a codec name string; write the name "
             "quoted, such as 'utf-8', 'latin-1' or 'cp1252'"
         )
-    name = declared_encoding(declared)
+    name = declared_encoding(str.__str__(declared) if declared is not None else None)
     if not _is_text_codec(name):
         raise ValueError(
             f"{label} names no usable text codec (value withheld); use a codec name such as "
