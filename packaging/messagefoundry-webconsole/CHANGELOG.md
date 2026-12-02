@@ -65,12 +65,18 @@ this line.**
   header that carry different values with a 403, as it did for `Sec-Fetch-Site`. The form-POST
   origin check reads `Sec-Fetch-Site` and `Origin` through one helper that refuses the same way,
   and the sign-in routes read `Sec-Fetch-Mode` through another. Repeated lines with one value are
-  that value. A request with disagreeing `Sec-Fetch-Mode` lines that the middleware passed to a
-  sign-in route before still goes there: the route answers it as it did then where it answers
-  before reading the header, and otherwise still writes its audited `non_navigation_fetch`
-  refusal where it did then, behind its limiter, and refuses it with the same 403. The `/ws/stats`
-  handshake keeps its own rule, which refuses any repeated `Origin`. A seam change.
-  (`BACKLOG #3782`)
+  that value. A request with disagreeing `Sec-Fetch-Mode`, `Sec-Fetch-Dest` or `Sec-Fetch-User`
+  lines that the middleware passed to a sign-in route before still goes there: the route answers
+  it as it did then where it answers before reading the headers, and otherwise writes one audited
+  `auth.login_failed` row behind its limiter, `non_navigation_fetch` where it wrote that before
+  and the new slug `conflicting_header_lines` where it went on before, and refuses it with the
+  same 403. Disagreeing `Origin` lines whose first line the origin check accepts are refused the
+  same way on `POST /ui/oidc/start`; on `POST /ui/login`, `POST /ui/reauth`,
+  `POST /ui/reauth/webauthn` and a pending session's refused write, the leg runs as before, so a
+  row such as `auth.login_failed`, `auth.reauth`, `auth.webauthn_failed` or `auth.mfa_denied` is
+  still written, and the 403 then replaces its answer. A sign-in refused that way ends the session it minted and keeps the one the
+  browser held. The `/ws/stats` handshake keeps its own rule, which refuses any repeated `Origin`.
+  A seam change. (`BACKLOG #3782`)
 
 ### Changed
 
