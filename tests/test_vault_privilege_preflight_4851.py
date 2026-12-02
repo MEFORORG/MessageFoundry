@@ -164,7 +164,120 @@ def test_a_secrets_token_that_can_decrypt_with_the_store_key_refuses() -> None:
     vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]})
     paths = [f"transit/keys/{_KEK}", decrypt]
     hop = vault_hop(_KV, _kv_reading(vault, other_required=lambda: paths))
-    assert any(r.startswith(f"{decrypt} grants update, which uses another") for r in hop.refusing)
+    assert any(
+        r.startswith(f"{decrypt} grants update; that path uses another hop's key")
+        for r in hop.refusing
+    )
+
+
+@pytest.mark.parametrize("cap", ["read", "list"])
+def test_read_or_list_on_another_hops_non_key_path_only_warns(cap: str) -> None:
+    """Only a grant that uses or controls the key refuses there; read and list do neither."""
+    decrypt = f"transit/decrypt/{_KEK}"
+    vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: [cap]})
+    paths = [f"transit/keys/{_KEK}", decrypt]
+    hop = vault_hop(_KV, _kv_reading(vault, other_required=lambda: paths))
+    assert hop.state is HopState.OVER_GRANTED and hop.refusing == ()
+    assert f"{decrypt} grants {cap}; the engine calls it only with another hop's token" in (
+        hop.detail
+    )
+    assert "uses another hop's key" not in hop.detail
+    assert vault_preflight_outcome(hop, enforcing=True, over_grant_accepted=False) is (
+        PreflightOutcome.WARN
+    )
+
+
+def _unread_store_and_secrets(store_token: str | None) -> list[Any]:
+    """The store's reading with ``store_token`` as its token reference, and a secrets reading on
+    another token that can decrypt with the store key."""
+    decrypt = f"transit/decrypt/{_KEK}"
+    store = VaultTokenReading(problems=("the probe did not finish",), token_ref=store_token)
+    vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]})
+    secrets = _kv_reading(vault, other_required=lambda: [f"transit/keys/{_KEK}", decrypt])
+    return vault_hops([_STORE, _KV], [store, secrets])
+
+
+def test_a_store_probe_with_no_token_leaves_the_decrypt_grant_warning() -> None:
+    """Whether the two hops share a token is unknown, and shared it would only warn, so the
+    outcome must not turn on whether the store's probe finished."""
+    _, secrets = _unread_store_and_secrets(None)
+    assert secrets.refusing == ()
+    assert "whether vault.store holds this same token is unknown" in secrets.detail
+    assert vault_preflight_outcome(secrets, enforcing=True, over_grant_accepted=False) is (
+        PreflightOutcome.WARN
+    )
+    # The control: a store reading that names another token refuses the same grant.
+    _, apart = _unread_store_and_secrets("another-token-ref")
+    assert any(f"transit/decrypt/{_KEK} grants update" in r for r in apart.refusing)
+
+
+def test_a_store_probe_with_no_token_still_refuses_a_grant_on_its_key() -> None:
+    """Control on the key itself refuses either way: shared, the store hop would refuse it."""
+    key = f"transit/keys/{_KEK}"
+    store = VaultTokenReading(problems=("the probe did not finish",))
+    vault = _FakeVault(caps={_KV_PATH: ["read"], key: ["delete"]})
+    secrets = _kv_reading(vault, other_required=lambda: [key])
+    _, hop = vault_hops([_STORE, _KV], [store, secrets])
+    assert any(r.startswith(f"{key} grants delete") for r in hop.refusing)
+
+
+async def test_a_timed_out_store_probe_does_not_refuse_the_secrets_decrypt_grant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(vault_preflight, "vault_consumers", lambda settings: [_STORE, _KV])
+    decrypt = f"transit/decrypt/{_KEK}"
+    release = threading.Event()
+
+    def probe(consumer: VaultConsumer) -> VaultTokenReading:
+        if consumer.hop == "vault.store":
+            release.wait(10)
+            return VaultTokenReading()
+        vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]})
+        return _kv_reading(vault, other_required=lambda: [f"transit/keys/{_KEK}", decrypt])
+
+    try:
+        hops = await run_vault_privilege_preflight(
+            _VAULT_SETTINGS,
+            _AuditStore(),
+            enforcing=True,
+            over_grant_accepted=False,
+            probe=probe,
+            probe_timeout=0.2,
+        )
+    finally:
+        release.set()
+    store, secrets = hops
+    assert "did not finish within 0.2s" in store.detail
+    assert secrets.refusing == () and secrets.state is HopState.OVER_GRANTED
+    assert "is unknown" in secrets.detail
+
+
+def test_a_shared_token_whose_store_read_failed_reports_the_skipped_grant() -> None:
+    """Report only: the grant is named as a warning, never a refusal."""
+    decrypt = f"transit/decrypt/{_KEK}"
+    required = {decrypt: frozenset({"update"})}
+    store = VaultTokenReading(
+        required=required, problems=("capabilities read failed",), token_ref="same"
+    )
+    secrets = VaultTokenReading(
+        required={_KV_PATH: frozenset({"read"})},
+        admin_paths=(decrypt,),
+        capabilities={_KV_PATH: ("read",), decrypt: ("update",)},
+        other_paths=(decrypt,),
+        token_ref="same",
+    )
+    _, hop = vault_hops([_STORE, _KV], [store, secrets])
+    assert hop.refusing == ()
+    assert f"also holds update on {decrypt} (read on this hop" in hop.detail
+    # Read on neither hop: said, not dropped.
+    unread = VaultTokenReading(
+        required={_KV_PATH: frozenset({"read"})},
+        capabilities={_KV_PATH: ("read",)},
+        token_ref="same",
+    )
+    _, blind = vault_hops([_STORE, _KV], [store, unread])
+    assert blind.refusing == ()
+    assert f"whose read of {decrypt} failed, so the grant there was not judged" in blind.detail
 
 
 def test_one_token_on_both_hops_reports_the_store_grants_once_and_only_warns() -> None:
@@ -383,6 +496,63 @@ async def test_the_probes_run_side_by_side(monkeypatch: pytest.MonkeyPatch) -> N
     assert [h.state for h in hops] == [HopState.CLEAN, HopState.CLEAN]
 
 
+@pytest.mark.parametrize("enforcing", [False, True])
+async def test_a_probe_thread_that_cannot_start_warns_and_never_aborts(
+    monkeypatch: pytest.MonkeyPatch, enforcing: bool
+) -> None:
+    class NoThread(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading, "Thread", NoThread)
+    store = _AuditStore()
+    [hop] = await run_vault_privilege_preflight(
+        _VAULT_SETTINGS,
+        store,
+        enforcing=enforcing,
+        over_grant_accepted=False,
+        probe=_probe(_FakeVault(caps=_least_caps())),
+    )
+    assert hop.state is HopState.UNOBSERVABLE
+    assert hop.refusing == () and hop.unexcused == ()
+    assert "could not start a thread (RuntimeError)" in hop.detail
+    assert store.audits[0][1]["refused"] is False
+
+
+async def test_the_lazy_imports_run_before_any_probe_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        vault_preflight, "preload_vault_probe_imports", lambda: events.append("preload")
+    )
+
+    def probe(consumer: VaultConsumer) -> VaultTokenReading:
+        events.append("probe")
+        return _reading(_FakeVault(caps=_least_caps()))
+
+    await run_vault_privilege_preflight(
+        _VAULT_SETTINGS, _AuditStore(), enforcing=True, over_grant_accepted=False, probe=probe
+    )
+    assert events == ["preload", "probe"]
+
+
+def test_the_preload_imports_what_it_can_and_never_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from messagefoundry import privilege_probes
+
+    monkeypatch.setattr(
+        privilege_probes,
+        "_VAULT_PROBE_IMPORTS",
+        ("messagefoundry.store.keyprovider_vault", "messagefoundry_no_such_module_4851"),
+    )
+    privilege_probes.preload_vault_probe_imports()
+    assert "messagefoundry.store.keyprovider_vault" in sys.modules
+
+
 def test_the_default_bound_is_finite() -> None:
     assert 0 < vault_preflight.VAULT_PROBE_TIMEOUT_S < 600
 
@@ -406,6 +576,33 @@ def test_posture_reports_each_vault_token_the_preflight_read(
     assert hop["hop"] == "vault.store" and hop["state"] == "over_granted"
     assert hop["refusing"] == [] and "also grants list" in hop["detail"]
     assert _TOKEN not in resp.text
+
+
+def test_posture_caps_the_refusing_reasons_and_the_detail_as_the_audit_row_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.testclient import TestClient
+
+    from messagefoundry.config.settings import SecurityEnforcement
+
+    policies = ("default", "x" * 500)
+    required = {p: frozenset(c) for p, c in _least_caps().items()}
+    every = vault_admin_paths(required, policies, transit_mount="transit")
+    caps = _least_caps() | {p: ["update"] for p in every}
+    _vault_env(monkeypatch, _FakeVault(caps=caps, policies=policies))
+    security = SecuritySettings(enforcement=SecurityEnforcement.WARN)
+    with TestClient(_managed_app(tmp_path, security)) as client:
+        resp = client.get("/security/posture")
+        assert resp.status_code == 200, resp.text
+        [hop] = resp.json()["vault_privilege"]["hops"]
+    assert hop["refusing_count"] > 20
+    assert len(hop["refusing"]) == 20
+    assert all(len(r) <= 300 for r in hop["refusing"])
+    assert len(hop["detail"]) <= 2000
+    # The control: the uncapped text is longer than the caps on both counts.
+    [judged] = client.app.state.vault_privilege  # type: ignore[attr-defined]
+    assert len(judged.detail) > 2000
+    assert any(len(r) > 300 for r in judged.refusing)
 
 
 async def test_posture_without_a_preflight_says_not_probed() -> None:

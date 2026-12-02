@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import importlib
 import logging
 import socket
 from collections.abc import Callable, Iterable, Mapping
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
 __all__ = [
     "VaultTokenReading",
     "excused_failure",
+    "preload_vault_probe_imports",
     "probe_vault",
     "read_ldap_bind",
     "read_vault_token",
@@ -444,6 +446,37 @@ def read_vault_token(
         transit_keys=transit_keys,
         other_paths=other_paths,
     )
+
+
+#: Every module :func:`probe_vault` and :func:`read_vault_token` import lazily, and hvac, which the
+#: Vault clients they build import. :func:`preload_vault_probe_imports` imports them all.
+_VAULT_PROBE_IMPORTS = (
+    "messagefoundry.config.secretprovider",
+    "messagefoundry.config.secretprovider_vault",
+    "messagefoundry.config.tls_policy",
+    "messagefoundry.store.crypto_transit",
+    "messagefoundry.store.keyprovider",
+    "messagefoundry.store.keyprovider_vault",
+    "hvac",
+    "hvac.exceptions",
+)
+
+
+def preload_vault_probe_imports() -> None:
+    """Import, on the calling thread, every module the Vault probe imports lazily, so the startup
+    preflight can do it before any probe thread starts (vault BACKLOG #4851). One that cannot be
+    imported, hvac on an install without the Vault extra at least, is left for the probe, which
+    meets the same failure in its own import and reports it as it always has; so a failure here
+    never raises, and never aborts a start the probe would only warn on."""
+    for name in _VAULT_PROBE_IMPORTS:
+        try:
+            importlib.import_module(name)
+        except Exception as exc:  # noqa: BLE001 - the probe's own import reports it
+            logger.debug(
+                "privilege probe: importing %s raised %s; the probe reports it",
+                name,
+                type(exc).__name__,
+            )
 
 
 def probe_vault(

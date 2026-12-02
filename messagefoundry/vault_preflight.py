@@ -65,7 +65,11 @@ from messagefoundry.privilege_check import (
     vault_preflight_outcome,
     vault_refusal_reason,
 )
-from messagefoundry.privilege_probes import VaultTokenReading, unexcused_cause
+from messagefoundry.privilege_probes import (
+    VaultTokenReading,
+    preload_vault_probe_imports,
+    unexcused_cause,
+)
 from messagefoundry.store.privilege import PreflightOutcome
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -79,6 +83,8 @@ __all__ = [
     "VaultAuditStore",
     "VaultPrivilegeAlertSink",
     "VaultPrivilegeError",
+    "capped_detail",
+    "capped_refusing",
     "run_vault_privilege_preflight",
     "vault_privilege_alert_subject",
 ]
@@ -103,6 +109,19 @@ _AUDIT_REASON_LIMIT = 300
 #: seconds; the rest is margin. The bound ends what those limits do not, at least a name that does
 #: not resolve and a reply that trickles in. A probe it ends reads as a timeout, which only warns.
 VAULT_PROBE_TIMEOUT_S = 150.0
+
+
+def capped_refusing(hop: HopPrivilege) -> list[str]:
+    """The hop's refusing reasons as the audit row and ``GET /security/posture`` keep them: at most
+    :data:`_AUDIT_REFUSING_LIMIT`, each cut to :data:`_AUDIT_REASON_LIMIT` characters. Beside it,
+    ``len(hop.refusing)`` keeps the true count."""
+    return [r[:_AUDIT_REASON_LIMIT] for r in hop.refusing[:_AUDIT_REFUSING_LIMIT]]
+
+
+def capped_detail(hop: HopPrivilege) -> str:
+    """The hop's detail as the audit row and ``GET /security/posture`` keep it, cut to
+    :data:`_AUDIT_DETAIL_LIMIT` characters."""
+    return hop.detail[:_AUDIT_DETAIL_LIMIT]
 
 
 class VaultPrivilegeError(RuntimeError):
@@ -196,6 +215,10 @@ async def _probe_all(
     dropped. It is a daemon thread of its own, not the loop's default executor, so neither the
     loop's shutdown nor the interpreter's exit waits on it."""
     loop = asyncio.get_running_loop()
+    # The probes import their providers lazily. Done here, once, before any probe thread starts,
+    # so the probe threads do not import side by side, and none abandoned at the bound is left
+    # part way through an import (vault BACKLOG #4851).
+    preload_vault_probe_imports()
 
     async def bounded(consumer: VaultConsumer) -> VaultTokenReading:
         done: asyncio.Future[VaultTokenReading] = loop.create_future()
@@ -226,9 +249,16 @@ async def _probe_all(
                     "vault privilege preflight: %s finished after its loop closed", consumer.hop
                 )
 
-        threading.Thread(
-            target=run, name=f"vault-privilege-probe-{consumer.hop}", daemon=True
-        ).start()
+        try:
+            threading.Thread(
+                target=run, name=f"vault-privilege-probe-{consumer.hop}", daemon=True
+            ).start()
+        except RuntimeError as exc:  # no thread to be had, such as at the thread limit
+            # A reading with a problem and nothing unexcused, so it warns and never aborts the
+            # start, under warn or enforce (vault BACKLOG #4851).
+            problem = f"the probe could not start a thread ({type(exc).__name__})"
+            log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
+            return VaultTokenReading(problems=(problem,))
         try:
             return await asyncio.wait_for(done, timeout=timeout)
         except TimeoutError:
@@ -303,11 +333,11 @@ async def run_vault_privilege_preflight(
         detail = {
             "hop": hop.hop,
             "state": hop.state.value,
-            "refusing": [r[:_AUDIT_REASON_LIMIT] for r in hop.refusing[:_AUDIT_REFUSING_LIMIT]],
+            "refusing": capped_refusing(hop),
             "refusing_count": len(hop.refusing),
             "partial": hop.partial,
             "unexcused": list(hop.unexcused),
-            "detail": hop.detail[:_AUDIT_DETAIL_LIMIT],
+            "detail": capped_detail(hop),
             "enforcing": enforcing,
             "refused": refusing,
             "over_grant_accepted": accepted,

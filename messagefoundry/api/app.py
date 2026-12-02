@@ -619,7 +619,11 @@ from messagefoundry.uploads import (
     browse_messages,
     split_uploaded,
 )
-from messagefoundry.vault_preflight import run_vault_privilege_preflight
+from messagefoundry.vault_preflight import (
+    capped_detail,
+    capped_refusing,
+    run_vault_privilege_preflight,
+)
 
 __all__ = ["create_app", "create_managed_app"]
 
@@ -6022,7 +6026,8 @@ def create_app(
         # Vault BACKLOG #4851: each Vault token as the startup preflight judged it; None means no
         # preflight ran in this process, which reads as not_probed, never as clean.
         # A hop's detail and reasons name KV paths, which can name a connection, so a channel-scoped
-        # reader (BACKLOG #3189) is shown each hop's state and counts, never its text.
+        # reader (BACKLOG #3189) is shown each hop's state and counts, never its text. The text is
+        # capped as the audit row caps it, since a server names the policies and paths in it.
         vault_privilege = getattr(request.app.state, "vault_privilege", None)
         vault_privilege_view = (
             VaultPrivilegeView(status=STORE_PRIVILEGE_NOT_PROBED)
@@ -6034,11 +6039,11 @@ def create_app(
                     VaultPrivilegeHopView(
                         hop=h.hop,
                         state=h.state.value,
-                        refusing=list(h.refusing) if visible is None else [],
+                        refusing=capped_refusing(h) if visible is None else [],
                         refusing_count=len(h.refusing),
                         unexcused=list(h.unexcused),
                         partial=h.partial,
-                        detail=h.detail if visible is None else "",
+                        detail=capped_detail(h) if visible is None else "",
                     )
                     for h in vault_privilege
                 ],

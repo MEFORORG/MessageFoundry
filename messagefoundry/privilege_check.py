@@ -31,7 +31,7 @@ probes make network calls and an LDAP bind, so do not call them on an event loop
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
@@ -277,7 +277,8 @@ _TRANSIT_KEY_CONTROL_CAPS = frozenset({"create", "update", "patch", "delete", "s
 #: The refusing class, in the words every refusal and audit line uses, stated once here (ADR 0216).
 VAULT_REFUSING_CLASS = (
     "the root policy, or a grant on an administrative path, on a Transit key's control, export, "
-    "backup or restore path, or one that creates, rewrites or deletes a Transit key"
+    "backup or restore path, or one that creates, rewrites or deletes a Transit key, or a create, "
+    "update, patch, delete, sudo or root grant on a path that uses another hop's key"
 )
 
 
@@ -449,8 +450,16 @@ def vault_hop(
     reading: VaultTokenReading,
     *,
     shared: Mapping[str, VaultTokenReading] | None = None,
+    unmatched: Sequence[str] = (),
 ) -> HopPrivilege:
     """Judge one token's self-reading against what the engine calls with it.
+
+    ``unmatched`` names each other hop whose reading, or this one, carries no token to compare
+    (its probe failed, timed out or found the token unset), so whether it holds this same token is
+    unknown. A grant on a path only such a hop calls, other than on a Transit key's own path, then
+    warns rather than refuses: had the token been compared and found shared, the grant would be
+    that hop's own and warn, so the outcome would otherwise turn on whether a probe finished (vault
+    BACKLOG #4851).
 
     Over-granted: a ``root`` policy; any capability beyond the one a configured path needs; any
     capability but ``deny`` on an administrative path the engine never calls; or, when ``shared``
@@ -462,8 +471,9 @@ def vault_hop(
 
     **Two classes (ADR 0216, owner ruling 2026-10-04).** :data:`VAULT_REFUSING_CLASS` is the
     REFUSING class, kept in :attr:`HopPrivilege.refusing`: the paths :func:`vault_admin_paths`
-    names, and :data:`_TRANSIT_KEY_CONTROL_CAPS` on a Transit key's own path. Everything else is the
-    WARNING class, at least: a token shared
+    names, except a path another hop calls, and :data:`_TRANSIT_KEY_CONTROL_CAPS` on a Transit
+    key's own path or on a path another hop calls. Everything else is the WARNING class, at least:
+    read or list on a path another hop calls, a token shared
     by two hops, an extra capability on a path the engine calls, and a policy name the probe cannot
     tell from root by reading it, which means it cannot judge rather than that it saw root."""
     grave: list[str] = []
@@ -513,33 +523,62 @@ def vault_hop(
         extra = set(reading.capabilities.get(path, ())) - {"deny"}
         if path in shared_paths or not extra:
             continue
-        if path in reading.other_paths and path in reading.transit_keys:
-            # Another hop's Transit key: only a grant that creates, rewrites or deletes it is in
-            # the refusing class, as on the hop's own key path above; any other grant warns.
+        if path in reading.other_paths:
+            # A path another hop calls: only a create, update, patch, delete, sudo or root grant
+            # is in the refusing class, as on the hop's own key path above; read, list or any
+            # other grant warns. On a path that is not the key's own, such a grant is what uses
+            # the key, as update on transit/decrypt/<KEK> does (vault BACKLOG #4851).
+            is_key = path in reading.transit_keys
             control = extra & _TRANSIT_KEY_CONTROL_CAPS
-            if control:
+            if control and unmatched and not is_key:
+                # Shared or not is unknown, and a shared token's grant here would only warn.
+                over.append(
+                    f"{path} grants {_caps(control)} on a path that uses another hop's key; it "
+                    f"warns rather than refuses because whether {', '.join(unmatched)} holds this "
+                    "same token is unknown, a token not having been read"
+                )
+            elif control and is_key:
                 grave.append(
-                    f"{path} grants {_caps(control)}, which creates, rewrites or deletes the key; "
-                    "the engine calls it only with another hop's token"
+                    f"{path} grants {_caps(control)}, which creates, rewrites or deletes another "
+                    "hop's key; the engine calls it only with that hop's token"
+                )
+            elif control:
+                grave.append(
+                    f"{path} grants {_caps(control)}; that path uses another hop's key, and the "
+                    "engine calls it only with that hop's token"
                 )
             if extra - control:
                 over.append(
                     f"{path} grants {_caps(extra - control)}; the engine calls it only with "
                     "another hop's token"
                 )
-        elif path in reading.other_paths:
-            grave.append(
-                f"{path} grants {_caps(extra)}, which uses another hop's key; the engine calls it "
-                "only with that hop's token"
-            )
         else:
             grave.append(f"{path} grants {_caps(extra)}; the engine never calls it")
     for other_hop, other in (shared or {}).items():
         for path in other.required:
-            extra = set(other.capabilities.get(path, ())) - {"deny"}
-            if path not in reading.required and extra:
+            if path in reading.required:
+                continue
+            if path in other.capabilities:
+                extra = set(other.capabilities[path]) - {"deny"}
+                if extra:
+                    over.append(
+                        f"the same token serves {other_hop}, so it also holds {_caps(extra)} on "
+                        f"{path}"
+                    )
+                continue
+            # The other hop's read of this path failed, and the loop above skipped it as that
+            # hop's grant: say what this hop's own read saw there, or that nothing did, so the
+            # grant is not dropped from both hops (vault BACKLOG #4851). Reported only.
+            mine = set(reading.capabilities.get(path, ())) - {"deny"}
+            if mine:
                 over.append(
-                    f"the same token serves {other_hop}, so it also holds {_caps(extra)} on {path}"
+                    f"the same token serves {other_hop}, so it also holds {_caps(mine)} on {path} "
+                    f"(read on this hop; {other_hop}'s own read of it failed)"
+                )
+            elif path not in reading.capabilities:
+                over.append(
+                    f"the same token serves {other_hop}, whose read of {path} failed, so the "
+                    "grant there was not judged on either hop"
                 )
 
     unread = list(reading.problems)
@@ -612,12 +651,17 @@ def vault_hops(
     reading that could not name its token is judged alone."""
     hops: list[HopPrivilege] = []
     for consumer, reading in zip(consumers, readings, strict=True):
-        shared = {
-            other_consumer.hop: other
+        others = [
+            (other_consumer.hop, other)
             for other_consumer, other in zip(consumers, readings, strict=True)
-            if other is not reading and reading.same_token_as(other)
-        }
-        hops.append(vault_hop(consumer, reading, shared=shared))
+            if other is not reading
+        ]
+        shared = {hop: other for hop, other in others if reading.same_token_as(other)}
+        # A reading with no token to compare, this one or another's, leaves sharing unknown.
+        unmatched = [
+            hop for hop, other in others if reading.token_ref is None or other.token_ref is None
+        ]
+        hops.append(vault_hop(consumer, reading, shared=shared, unmatched=unmatched))
     return hops
 
 
