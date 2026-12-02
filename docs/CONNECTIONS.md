@@ -3816,8 +3816,10 @@ a generic partner — the `RS384` default below is SMART's own requirement, not 
 **If you stay on `with_oauth2_client_credentials(...)`**, its `auth_style` defaults to `"basic"`. The
 client id and secret then ride an `Authorization: Basic` header on every token request.
 `auth_style="post"` puts them in the form body. Both styles send the secret itself, so the stronger
-option above is a choice you make per connection. Why `basic` stays the default is recorded once, in
-that function's docstring in `messagefoundry/transports/http_auth.py` (vault BACKLOG #2206).
+option above is a choice you make per connection. Why `basic` stays the default, how its header
+percent-encodes the id and secret, when `post` helps, and which token endpoints neither style can
+reach for an id or secret the encoding changes (no setting turns it off) are recorded in that
+function's docstring in `messagefoundry/transports/http_auth.py` (vault BACKLOG #2206, #7015).
 
 | `with_smart_backend(...)` arg | Default | Notes |
 |---|---|---|
