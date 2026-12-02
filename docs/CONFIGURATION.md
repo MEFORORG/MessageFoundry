@@ -3039,7 +3039,9 @@ secret. Each file in that directory holds one setting and is named exactly as it
   (BACKLOG #2851).
 
 **Where the directory is.** The engine reads the path `MEFOR_SECRETS_DIRECTORY` names and has no
-default; where to put it is the platform's choice (ADR 0214, slice C).
+default; where to put it is the platform's choice (ADR 0214, slice C). Name it by its real path:
+a junction or link in any folder above it is refused, whoever can change it, such as
+`C:\Users\All Users` on Windows or `/var` on macOS (BACKLOG #4708).
 
 - **A Windows service.** `install-service.ps1` creates it with this access list and names it to
   the service as `MEFOR_SECRETS_DIRECTORY`; [SERVICE.md](SERVICE.md) says which path it picks. The

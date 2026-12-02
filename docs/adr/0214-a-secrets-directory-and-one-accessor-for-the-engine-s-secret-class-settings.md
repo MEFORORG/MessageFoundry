@@ -153,6 +153,29 @@ names ADR 0019 declared and nobody built. Also not moved: the store key's own re
 
 ## Amendments
 
+- **2026-12-01, every junction or link above the directory is refused, and each file is read
+  through a handle that does not follow a link (vault BACKLOG #4708).**
+  - `open_secrets_directory` reads each folder above the directory without following it, from
+    below the drive, share or root down, before any other probe, and refuses the directory when
+    any of them is a junction or link, **whoever can change it**. The 2026-11-13 and 2026-11-17
+    amendments' link rule, which passes a junction or link only trusted accounts can change, still
+    runs, but no longer decides for a folder above this directory. A junction such as
+    `C:\Users\All Users`, a macOS `/var` or `/tmp`, or a Linux `/var/run` on the path is therefore
+    refused: name the directory by its real path. The directory itself and each file were already
+    refused when they are a link.
+  - Each file is opened without following a link (POSIX `O_NOFOLLOW`; Windows
+    `FILE_FLAG_OPEN_REPARSE_POINT`, sharing read and write but not delete) and judged through that
+    handle before it is read: a regular file with no reparse point, the file the name names now,
+    and on POSIX the owner and mode the access check reads. On Windows the name cannot be renamed,
+    replaced or deleted while the handle is open, so the access check is run again by name and
+    judges the opened file. A file swapped in after the first check is refused rather than read.
+    Not closed, at least: the directory itself is listed by name, not through a handle, and the
+    folders above it are judged when it is opened, not again at each read.
+  - On Windows `broad_access_problem` reads a reparse point's tag. A tag that names another path
+    (`IsReparseTagNameSurrogate`: a symbolic link, a junction, a WSL link and others) is refused as
+    a link; any other reparse point, such as a deduplicated, cloud-backed or tiered file, is still
+    refused, now named by its tag rather than called a link. Nothing it refused before passes.
+
 - **2026-11-22, the host key provider's files get a custody directory of their own (vault
   BACKLOG #3411).** Under `[store].key_provider = 'host'` the service's first start writes its own
   key file, `master.key`, beside the `handoff.key` an administrator's `provision-admin
