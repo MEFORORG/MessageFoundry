@@ -28,8 +28,9 @@ because the `webconsole` job runs it (BACKLOG #1027), so a shard naming one of i
 it twice. And it holds the connscale smoke in shard 1, because scripts/connscale_harvest.py joins
 the smoke's readings to the `test (...)` jobs, and the herd floor is armed only there.
 
-`--suite tooling` IS ci.yml's `tooling` JOB, THE REPO HARNESS TIER, split across its windows-2025
-legs (owner ruling 2026-11-24). It is the complement of the other two: exactly the files
+`--suite tooling` IS ci.yml's `tooling` JOB, THE REPO HARNESS TIER, split across its legs, the
+same 3 shards on each OS (windows-2025 by owner ruling 2026-11-24).
+It is the complement of the other two: exactly the files
 tests/tooling_manifest.txt names, and nothing else. Its hash is SALTED, `crc32("<salt>:<path>")`,
 because the unsalted hash split the measured tier badly; `TOOLING_SALT` below holds the
 measurement, how the salt was chosen and when to choose again. A salt is still a pure function of

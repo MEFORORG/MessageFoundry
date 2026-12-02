@@ -2214,10 +2214,12 @@ jobs:
   #
   # NOT a required context of its own: it rides the `ci-gate` roll-up, exactly as `webconsole` does and
   # for the same reason recorded there -- a new required context needs a branch-protection change, and
-  # until that lands every PR carries a check it can never satisfy. Each windows-2025 test shard
+  # until that lands every PR carries a check it can never satisfy. Each test shard
   # below is one more leg of this job, so each rides the roll-up the same way.
   #
-  # windows-2025 RUNS THE TIER AS 3 TEST SHARDS, ubuntu-latest as one leg, under an owner ruling of
+  # EACH OS RUNS THE TIER AS THE SAME 3 TEST SHARDS. ubuntu-latest was one leg until 2026-12-02, when
+  # its step was killed at the 48-minute cap with no test failing (job 143796847829, among others).
+  # windows-2025 was split first, under an owner ruling of
   # 2026-11-24 in the Manager's session: asked "Approve the split?", the owner answered "Shard into 3
   # (Recommended)". It reverses the 2026-11-14 ruling quoted below for this leg. The windows-2025
   # junit of run 45415735678 (job 138521635567) held 11,506 testcases and 15,414 s of test time at
@@ -2515,7 +2517,8 @@ jobs:
     # 100-minute cap divided by the 1.30 floor scripts/ci/step_margin.py applies to the steps it
     # gates -- or if any shard is killed at the 100-minute step cap, or if TOOLING_WORKERS or the
     # shard count changes. Both caps are unchanged by the split and apply per shard; a shard is
-    # predicted to run about a third of the 86 minutes above, so re-sizing them is its own change. The
+    # predicted to run about a third of the 86 minutes above, so re-sizing them is its own change.
+    # ubuntu's 60/48 were sized on the whole tier and also apply per shard, unchanged. The
     # earlier triggers, at 51:32, 36:55 and 29 minutes, are in this file's git history.
     # `pytest_workers` is NOT this tier's knob and never was -- see the TOOLING_WORKERS note on the
     # step below.
@@ -2544,7 +2547,7 @@ jobs:
       #
       # That is also why the install line below cannot be trimmed to a harness-only set: collection
       # imports the whole suite regardless of what this job intends to execute. Since the test
-      # shards, the harness step names only its shard's files; the partition guard, ubuntu only,
+      # shards, the harness step names only its shard's files; the partition guard, ubuntu shard 1,
       # is what still collects the whole suite and needs both.
       - name: Install Qt offscreen system libraries
         if: runner.os == 'Linux'
@@ -2664,7 +2667,7 @@ jobs:
           # `PYTEST_WORKERS`.
           TOOLING_WORKERS: "${{ matrix.os == 'windows-2025' && '3' || '4' }}"
         # The leg's test shard of the manifest files, as an `@file` argument the way the engine test
-        # shards pass theirs; ubuntu's one shard is the whole tier. `--ignore-glob` prunes nothing
+        # shards pass theirs. `--ignore-glob` prunes nothing
         # from a named file, and stays so this selection and the guard's below are one.
         run: |
           mkdir -p out/tooling-shard
@@ -2686,7 +2689,7 @@ jobs:
       #
       # The floor is deliberately loose (1,000 against ~1,545 executing on ubuntu and ~1,882 on
       # Windows when this was written), and `--shards` divides it by the leg's shard count, rounding
-      # up, so each windows-2025 test shard is held to its third. It is a DEAD-MARKER backstop, not a coverage assertion: a tight floor would go red
+      # up, so each test shard is held to its third. It is a DEAD-MARKER backstop, not a coverage assertion: a tight floor would go red
       # every time the tier legitimately grows or a platform gate moves, and a gate that cries wolf gets
       # deleted. Coverage drift is tests/test_tooling_partition.py's job, on evidence, not this one's.
       # A SCRIPT, NOT AN INLINE HEREDOC. The logic and its reasoning live in the script, where they can
@@ -2702,11 +2705,11 @@ jobs:
 
       # THE PARTITION GUARD, the `test-shards` job's for the engine suite applied to this tier. It
       # runs pytest's own collection under the tier's selection and fails if a collected file is in
-      # no test shard or a file is in two. The split is a pure function of the tree, so the ubuntu
-      # leg answers for the windows-2025 shards, and it runs on docs-only PRs too. Only after a
+      # no test shard or a file is in two. The split is a pure function of the tree, so ubuntu shard 1
+      # answers for every shard on both OSes, and it runs on docs-only PRs too. Only after a
       # passing suite, for the job-cap reason the engine guard states.
       - name: Tooling shards partition pytest's collection
-        if: ${{ !cancelled() && steps.tests.outcome == 'success' && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' && runner.os == 'Linux' && matrix.shard == '1' }}
         timeout-minutes: 6
         env:
           QT_QPA_PLATFORM: offscreen
@@ -3005,7 +3008,7 @@ jobs:
       # output above is untouched: `docs/` is a GENUINE trigger for this tier, because 22 of the 130
       # files in tests/tooling_manifest.txt read documents and tests/test_ci_tooling_gate.py asserts
       # `docs/security/THREAT-MODEL.md -> True` outright. Skip the tier on docs and those 22 files stop
-      # guarding anything. This keeps every one of them running, on one leg.
+      # guarding anything. This keeps every one of them running, on ubuntu.
       tooling_matrix: ${{ steps.f.outputs.tooling_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3144,12 +3147,13 @@ jobs:
           # because unlike the two matrices above it depends on `code`, which is not known until the PR
           # arm at the bottom of this step. Every arm that writes `code` also writes this. A fork gets
           # ubuntu only either way, for the same reason the other two matrices do.
-          # A leg's `shard` and `of` go to shard_tests.py `--suite tooling`: windows-2025 in 3 test
-          # shards, ubuntu in 1 (the `tooling` job's note says why).
-          TU='{"os":"ubuntu-latest","shard":"1","of":"1"}'
-          TW='{"os":"windows-2025","of":"3","shard":'
+          # A leg's `shard` and `of` go to shard_tests.py `--suite tooling`: each OS in 3 test shards
+          # (the `tooling` job's note says why).
+          TU='{"os":"ubuntu-latest","of":"3","shard":'
+          TU="$TU\"1\"},$TU\"2\"},$TU\"3\"}"
+          TW="${TU//ubuntu-latest/windows-2025}"
           if [ "${GITHUB_REPOSITORY:-}" = "MEFORORG/MessageFoundry" ]; then
-            TOOLING_FULL="{\"include\":[$TU,$TW\"1\"},$TW\"2\"},$TW\"3\"}]}"
+            TOOLING_FULL="{\"include\":[$TU,$TW]}"
           else
             TOOLING_FULL="{\"include\":[$TU]}"
           fi

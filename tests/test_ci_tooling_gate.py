@@ -223,7 +223,7 @@ def test_the_regex_is_read_not_copied() -> None:
 # LEGS", which is a separate decision with a separate failure mode.
 #
 # `tooling_matrix` narrows the tier to ubuntu on a docs-only PR. That is safe only because the tier
-# still RUNS -- the 22 document-reading files in the manifest keep their coverage, on one leg instead
+# still RUNS -- the 22 document-reading files in the manifest keep their coverage, on one OS instead
 # of two. If a future edit ever narrows the FILTER instead, the tests above go red. That is the
 # division of labour between the two blocks, and neither can cover for the other.
 #
@@ -235,6 +235,10 @@ def test_the_regex_is_read_not_copied() -> None:
 # ---------------------------------------------------------------------------------------------
 
 _SOURCE_REPO = "MEFORORG/MessageFoundry"
+
+#: The ubuntu half of every `tooling_matrix`: the whole tier, one leg per test shard. A docs-only PR
+#: and a fork run exactly these, so a missing shard there would drop files with no other leg to run them.
+_UBUNTU_LEGS = [{"os": "ubuntu-latest", "of": "3", "shard": str(n)} for n in (1, 2, 3)]
 
 
 def _changes_step_script() -> str:
@@ -330,7 +334,7 @@ def test_the_tooling_job_reads_the_matrix_and_does_not_carry_a_literal() -> None
     matrix = doc["jobs"]["tooling"]["strategy"]["matrix"]
     assert isinstance(matrix, str) and "tooling_matrix" in matrix, (
         "the tooling job's matrix is no longer the `changes` output -- a literal list here restores "
-        "the full two-leg tier on every docs-only PR, with nothing to say so"
+        "the full two-OS tier on every docs-only PR, with nothing to say so"
     )
 
 
@@ -346,11 +350,11 @@ def test_every_non_pr_arm_emits_a_matrix(tmp_path: Path, event: str) -> None:
     assert _legs(outputs["tooling_matrix"]), f"the `{event}` arm emitted an empty leg list"
 
 
-def test_a_docs_only_pr_gets_one_leg_and_a_code_pr_gets_both(tmp_path: Path) -> None:
+def test_a_docs_only_pr_gets_the_ubuntu_legs_and_a_code_pr_gets_both(tmp_path: Path) -> None:
     """The narrowing itself, end to end, through the step's own git diff.
 
     Both halves in one test on purpose: the property worth asserting is the DIFFERENCE. A docs-only
-    assertion that passed because the full matrix had also collapsed to one leg would be a green
+    assertion that passed because the full matrix had also collapsed to ubuntu would be a green
     proving nothing.
     """
     bash = require_bash(tmp_path)
@@ -373,8 +377,8 @@ def test_a_docs_only_pr_gets_one_leg_and_a_code_pr_gets_both(tmp_path: Path) -> 
     assert code_out["code"] == "true"
     code_legs = _legs(code_out["tooling_matrix"])
 
-    assert docs_legs == ["ubuntu-latest"], (
-        f"docs-only PR should run one ubuntu leg, got {docs_legs}"
+    assert json.loads(docs_out["tooling_matrix"])["include"] == _UBUNTU_LEGS, (
+        f"docs-only PR should run every ubuntu shard and nothing else, got {docs_legs}"
     )
     assert len(code_legs) > len(docs_legs), (
         f"a code PR must run MORE legs than a docs-only one ({code_legs} vs {docs_legs}); equal "
@@ -390,16 +394,17 @@ def test_a_fork_never_pays_for_the_windows_leg(tmp_path: Path) -> None:
     """The rule the `matrix` and `ide_matrix` outputs already follow, asserted for this one too."""
     bash = require_bash(tmp_path)
     outputs = _run_detector(bash, tmp_path, "push", repo="someone/MessageFoundry")
-    legs = _legs(outputs["tooling_matrix"])
-    assert legs == ["ubuntu-latest"], (
+    legs = json.loads(outputs["tooling_matrix"])["include"]
+    assert legs == _UBUNTU_LEGS, (
         f"a fork should build this tier on ubuntu only, got {legs} -- the 2x-billed Windows leg "
         "would be spending a contributor's own minutes"
     )
 
 
 # ---------------------------------------------------------------------------------------------
-# THE TEST SHARDS (owner ruling 2026-11-24): windows-2025 runs the tier as 3 test shards, ubuntu as
-# one leg. A leg's `shard` and `of` reach scripts/quality/shard_tests.py `--suite tooling`; that
+# THE TEST SHARDS (windows-2025 by owner ruling 2026-11-24, ubuntu since 2026-12-02): each OS runs the
+# tier as the same 3 test shards. A leg's `shard` and `of` reach
+# scripts/quality/shard_tests.py `--suite tooling`; that
 # script's own tests hold the split, these hold the wiring. A leg whose shards had a gap, a second
 # `of`, a shared check name or a shared artifact name would drop files, fail the upload, or hide a
 # red leg behind its sibling's name, each with every other check here green.
@@ -434,13 +439,13 @@ def full_matrix(tmp_path_factory: pytest.TempPathFactory) -> list[dict[str, str]
     return list(json.loads(outputs["tooling_matrix"])["include"])
 
 
-def test_windows_2025_runs_the_tier_in_three_test_shards_and_ubuntu_in_one(
+def test_each_os_runs_the_tier_in_the_same_three_test_shards(
     full_matrix: list[dict[str, str]],
 ) -> None:
-    """Falsified by dropping `$TW"3"}` from TOOLING_FULL in ci.yml: RED. Restored."""
+    """Falsified by dropping shard 3 from TU in ci.yml: RED. Restored."""
     legs = full_matrix
     assert legs == [
-        {"os": "ubuntu-latest", "shard": "1", "of": "1"},
+        *_UBUNTU_LEGS,
         *({"os": "windows-2025", "of": "3", "shard": str(n)} for n in (1, 2, 3)),
     ], legs
 
@@ -461,7 +466,6 @@ def test_every_tooling_leg_has_its_own_check_name_and_junit_artifact(
         leg["os"] if leg["of"] == "1" else f"{leg['os']}, shard {leg['shard']} of {leg['of']}"
         for leg in legs
     ]
-    assert "ubuntu-latest" in names, "the ubuntu leg's check name changed"
     assert len(set(names)) == len(names), names
     upload = _tooling_step("Upload the tier's junit")
     template = str(dict(upload["with"])["name"])  # type: ignore[call-overload]
@@ -502,15 +506,19 @@ def test_the_partition_guard_reads_the_tier_s_selection_on_one_leg(
     pytest_line = next(line for line in harness.splitlines() if line.startswith("pytest "))
     guard = _tooling_step(_GUARD_STEP)
     condition = str(guard["if"])
-    for needle in ("!cancelled()", "steps.tests.outcome == 'success'", "runner.os == 'Linux'"):
-        assert needle in condition, condition
+    # Pinned whole: without the shard clause the guard runs three times, and a shard number no ubuntu
+    # leg has would run it never. `_UBUNTU_LEGS` holds shard 1 on every arm that runs the tier.
+    assert condition == (
+        "${{ !cancelled() && steps.tests.outcome == 'success' && runner.os == 'Linux'"
+        " && matrix.shard == '1' }}"
+    )
     match = re.fullmatch(
         r"python scripts/quality/shard_tests\.py --suite tooling --of (\d+) --check-collection"
         r" -- (.+)",
         str(guard["run"]).strip(),
     )
     assert match, guard["run"]
-    shard_counts = {leg["of"] for leg in full_matrix if leg["of"] != "1"}
+    shard_counts = {leg["of"] for leg in full_matrix}
     assert shard_counts == {match.group(1)}, (shard_counts, match.group(1))
     # The selection is every `-m` and every `--ignore-glob` the harness line carries, and the
     # guard's tail must be exactly that: a narrower or broader guard compares the wrong collection.
