@@ -124,11 +124,14 @@ __all__ = [
     "local_account_domain_sid",
     "lookup_account_name",
     "lookup_sid_kind",
+    "names_another_path",
+    "open_unfollowed_for_read",
     "posix_access_acl",
     "replace_generated",
     "resolve_sid",
     "ride_out_a_held_file",
     "unlink_generated",
+    "windows_reparse_problem",
     "write_restricted_file",
 ]
 
@@ -1606,6 +1609,103 @@ def linux_file_system_type(fd: int) -> int:
     return field.from_buffer(buffer).value & 0xFFFFFFFF
 
 
+#: ``IsReparseTagNameSurrogate``'s bit: a reparse tag with it stands for another name. A symbolic
+#: link (``IO_REPARSE_TAG_SYMLINK``) and a junction or volume mount point
+#: (``IO_REPARSE_TAG_MOUNT_POINT``) carry it, and so do other links, such as a WSL one.
+_REPARSE_TAG_NAME_SURROGATE: Final = 0x20000000
+
+
+def names_another_path(status: os.stat_result | Any) -> bool:
+    """Whether ``status``, read without following a link (``os.lstat``), is of a link: a POSIX or
+    Windows symbolic link, or a Windows reparse point whose tag names another path, such as a
+    junction (:data:`_REPARSE_TAG_NAME_SURROGATE`, as ``transports/file.py`` reads it). A Windows
+    reparse point of another kind, such as a deduplicated, cloud-backed or tiered file, is not a
+    link (vault BACKLOG #4708)."""
+    if stat.S_ISLNK(status.st_mode):
+        return True
+    attributes = getattr(status, "st_file_attributes", 0)
+    tag = getattr(status, "st_reparse_tag", 0)
+    return bool(
+        attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and tag & _REPARSE_TAG_NAME_SURROGATE
+    )
+
+
+def windows_reparse_problem(status: os.stat_result | Any) -> str | None:
+    """Why the Windows path ``status`` was read from (``os.lstat``) is not judged by its own access
+    list, or ``None`` when it is no reparse point. A link (:func:`names_another_path`) is refused
+    as one. Any other reparse point is refused too, as every reparse point was before its tag was
+    read, and named by its tag rather than as a link (vault BACKLOG #4708). Kept free of I/O so the
+    decision is testable everywhere."""
+    if not getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    if names_another_path(status):
+        return "it is a link, so the access list of the file behind it was not read"
+    tag = getattr(status, "st_reparse_tag", 0)
+    return (
+        f"it is a reparse point of a kind that names no other path (tag {tag:#010x}), such as a "
+        "deduplicated, cloud-backed or tiered file, which this check does not pass; keep it as a "
+        "plain file"
+    )
+
+
+def open_unfollowed_for_read(path: Path) -> int:
+    """A read-only descriptor for ``path``, opened without following a link there, so a link
+    swapped in after an access check is opened as itself, or refused by the open, and never
+    followed (vault BACKLOG #4708). The caller judges what was opened through the descriptor and
+    closes it. Raises ``OSError``.
+
+    POSIX: ``O_NOFOLLOW``, which refuses a link with ``ELOOP``, and ``O_NONBLOCK``, so a FIFO does
+    not hold the open. Windows: ``CreateFileW`` with ``FILE_FLAG_OPEN_REPARSE_POINT``, sharing read
+    and write but not delete, so while the descriptor is open the name cannot be renamed, replaced
+    or deleted, and it keeps naming the file that was opened."""
+    if sys.platform != "win32":
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOCTTY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        return os.open(path, flags)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    generic_read, share_read_write, open_existing = 0x80000000, 0x1 | 0x2, 3
+    # FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself.
+    flags_and_attributes = 0x00000080 | 0x00200000
+    handle = create(
+        os.fspath(path),
+        generic_read,
+        share_read_write,
+        None,
+        open_existing,
+        flags_and_attributes,
+        None,
+    )
+    if handle is None or handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise
+
+
 def broad_access_problem(
     path: Path, *, directory: bool = False, holder_judged: bool = False, engine_owned: bool = False
 ) -> str | None:
@@ -1671,8 +1771,9 @@ def broad_access_problem(
     if sys.platform == "win32":
         from messagefoundry.config.wiring import _win32_config_source_probes
 
-        if status.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            return "it is a link, so the access list of the file behind it was not read"
+        reparse = windows_reparse_problem(status)
+        if reparse is not None:
+            return reparse
         security = _win32_config_source_probes().read_path(path)
         problem = _windows_access_problem(
             security, _DIRECTORY_REACH_MASK if directory else _REACH_MASK

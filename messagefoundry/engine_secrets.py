@@ -44,6 +44,7 @@ Messages here name settings and file names, never a value.
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
@@ -199,25 +200,46 @@ def _cite(entry: str, position: int, total: int) -> str:
 _REMOVED: Final = "was removed after the directory was listed; start again"
 
 
-def _not_a_regular_file(path: Path) -> str | None:
-    """Why ``path`` is not a regular file to read, or ``None`` when it is. This follows a link, so it
-    runs only after the access check has refused one."""
-    try:
-        mode = path.stat().st_mode
-    except FileNotFoundError:
-        return _REMOVED
-    except OSError as exc:
-        return f"could not be examined ({exc.strerror or type(exc).__name__})"
-    return None if stat.S_ISREG(mode) else "is not a regular file"
+def _reason(exc: OSError) -> str:
+    """``exc`` as a refusal may print it: its text, never the file name it carries."""
+    return exc.strerror or type(exc).__name__
 
 
-def _read_capped(path: Path) -> bytes | str:
-    """Up to one byte past :data:`MAX_FILE_BYTES` of ``path``, or why it could not be read."""
-    try:
-        with path.open("rb") as handle:
-            return handle.read(MAX_FILE_BYTES + 1)
-    except OSError as exc:
-        return exc.strerror or type(exc).__name__
+def _link_above(path: Path) -> str | None:
+    """Why a folder above ``path`` is a junction or link, or could not be examined, or ``None``.
+
+    Each folder from below the drive, share or root down to the one that holds ``path`` is read
+    without following it, top down, so each read passes only through folders already shown not to
+    be links. Any junction or link there is refused, whoever can change it (vault BACKLOG #4708).
+    ``path`` itself is the access check's to judge. A folder that is missing ends the walk with
+    ``None``, so the probe that follows reports a path that does not exist as it always has."""
+    from messagefoundry.restricted_file import names_another_path
+
+    folder = Path(path.anchor)
+    for part in path.parts[1:-1]:
+        folder = folder / part
+        try:
+            status = os.lstat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as exc:
+            return f"the folder {folder} on its path could not be examined ({_reason(exc)})"
+        if names_another_path(status):
+            return f"the folder {folder} on its path is a junction or link"
+    return None
+
+
+def _read_capped(fd: int) -> bytes:
+    """Up to one byte past :data:`MAX_FILE_BYTES` from the open ``fd``. Raises ``OSError``."""
+    chunks: list[bytes] = []
+    left = MAX_FILE_BYTES + 1
+    while left > 0:
+        chunk = os.read(fd, left)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        left -= len(chunk)
+    return b"".join(chunks)
 
 
 def _utf8(raw: bytes) -> str | None:
@@ -227,6 +249,66 @@ def _utf8(raw: bytes) -> str | None:
         return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return None
+
+
+def _read_unfollowed(path: Path, what: str) -> bytes:
+    """The capped bytes of ``path``, read through a descriptor opened without following a link
+    (:func:`~messagefoundry.restricted_file.open_unfollowed_for_read`) and judged through it
+    before the read: a regular file and no reparse point, the file the name names now, and on
+    POSIX an owner and mode the access check passes. On Windows the name cannot change while the descriptor is open, so the access check is
+    run again by name and judges the file that was opened. ``what`` names the file in a refusal,
+    which is raised outside any handler, so it carries no ``__context__`` naming the file."""
+    from messagefoundry.restricted_file import _posix_own_problem, open_unfollowed_for_read
+
+    problem: str | None = None
+    # lstat does not follow a link. A FIFO or a device named for a setting would block the read
+    # for good, so it is refused before the open; one swapped in after this is refused below.
+    try:
+        named = os.lstat(path)
+    except FileNotFoundError:
+        problem = _REMOVED
+    except OSError as exc:
+        problem = f"could not be examined ({_reason(exc)})"
+    else:
+        if not stat.S_ISREG(named.st_mode):
+            problem = "is not a regular file"
+    if problem is not None:
+        raise SecretsDirectoryError(f"{what} {problem}")
+    fd = -1
+    try:
+        fd = open_unfollowed_for_read(path)
+    except FileNotFoundError:
+        problem = _REMOVED
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            problem = "was replaced by a link after it was checked; start again"
+        else:
+            problem = f"could not be read ({_reason(exc)})"
+    if problem is not None:
+        raise SecretsDirectoryError(f"{what} {problem}")
+    try:
+        opened = os.fstat(fd)
+        if getattr(opened, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            problem = "was replaced by a link or another reparse point after it was checked"
+        elif not stat.S_ISREG(opened.st_mode):
+            problem = "is not a regular file"
+        elif sys.platform == "win32":
+            _check(path, what)
+        else:
+            own = _posix_own_problem(mode=opened.st_mode, uid=opened.st_uid, euid=os.geteuid())
+            if own is not None:
+                problem = f"is not restricted: {own}. {_REMEDY}"
+        if problem is None and not os.path.samestat(os.lstat(path), opened):
+            problem = "was replaced after it was checked; start again"
+        if problem is None:
+            return _read_capped(fd)
+    except FileNotFoundError:
+        problem = _REMOVED
+    except OSError as exc:
+        problem = f"could not be read ({_reason(exc)})"
+    finally:
+        os.close(fd)
+    raise SecretsDirectoryError(f"{what} {problem}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,17 +356,11 @@ class SecretsDirectory:
             raise SecretsDirectoryError(f"{what} {_REMOVED}")
         # The access check before anything that follows a link: it refuses a link without
         # following it, on every platform, and following one would open whatever it names as the
-        # engine's account, a UNC share included. A link swapped in after this check is still
-        # followed by the stat and the open below; reading through one handle opened without
-        # following would close that, and is not done here.
+        # engine's account, a UNC share included. Nothing below follows one either: the file is
+        # opened without following a link, and what was opened is judged again through its handle
+        # (vault BACKLOG #4708), so a file swapped in after this check is not read unjudged.
         _check(path, what)
-        # A FIFO or a device named for a setting would block the read for good.
-        problem = _not_a_regular_file(path)
-        if problem is not None:
-            raise SecretsDirectoryError(f"{what} {problem}")
-        raw = _read_capped(path)
-        if isinstance(raw, str):
-            raise SecretsDirectoryError(f"{what} could not be read ({raw})")
+        raw = _read_unfollowed(path, what)
         if len(raw) > MAX_FILE_BYTES:
             raise SecretsDirectoryError(f"{what} is larger than {MAX_FILE_BYTES} bytes")
         text = _utf8(raw)
@@ -306,7 +382,8 @@ def open_secrets_directory(environ: Mapping[str, str] | None = None) -> SecretsD
 
     ``environ`` defaults to this process's environment. Raises :class:`SecretsDirectoryError` when
     the directory is named and cannot be used: at least a relative path, a path that is not a
-    directory, a link, a directory a known broad group can read or change, or a file in it whose
+    directory, a link, a path with a junction or link in any folder above the directory, whoever
+    can change it, a directory a known broad group can read or change, or a file in it whose
     name is not a setting the directory supplies."""
     environ = os.environ if environ is None else environ
     raw = environ.get(SECRETS_DIRECTORY_VARIABLE, "").strip()
@@ -320,6 +397,12 @@ def open_secrets_directory(environ: Mapping[str, str] | None = None) -> SecretsD
         )
     what = f"the secrets directory {SECRETS_DIRECTORY_VARIABLE} names"
     unusable = f"{what} is not a directory, or does not exist"
+    # First, so no probe below passes through a junction or link above the directory.
+    above = _link_above(path)
+    if above is not None:
+        raise SecretsDirectoryError(
+            f"{what} is refused: {above}. Name it by a path with no junction or link on it"
+        )
     # The order SecretsDirectory._read_file keeps, for the reason its comment gives: only probes that
     # do not follow a link on the named path itself run before the access check, and they say first
     # what is missing or a plain file.
