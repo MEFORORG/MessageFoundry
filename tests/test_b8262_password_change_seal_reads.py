@@ -180,7 +180,10 @@ async def test_an_unverifiable_record_before_the_change_is_a_reported_423(
     assert [p for p in pages if p.startswith(UNVERIFIABLE_SUBJECT_PREFIX)], pages
     assert len(await sealed.list_audit(action=AUTHORITY_SEAL_UNVERIFIABLE_ACTION)) == 1
     assert await _changed_rows(sealed) == []
-    assert await _failed_reasons(sealed) == []  # not audited as a wrong password
+    # Not audited as a wrong password; the current-password check's first read writes its own
+    # per-attempt row (the enrolment read comes before that check).
+    expected = [] if stage == "enrolment" else ['{"reason": "seal_refused"}']
+    assert await _failed_reasons(sealed) == expected
     fault.armed = None
     assert (await service.login("bob", _PASSWORD)).ok
 
@@ -218,8 +221,35 @@ async def test_a_record_failing_its_seal_at_the_check_is_not_a_wrong_password(
         conn.close()
     with pytest.raises(UserSealRefused):
         await service.verify_current_password(out.identity, _PASSWORD, token=out.token)
-    assert await _failed_reasons(sealed) == []
+    assert await _failed_reasons(sealed) == ['{"reason": "seal_refused"}']
     assert len(await sealed.list_audit(action=AUTHORITY_SEAL_FAILED_ACTION)) == 1
+
+
+async def test_a_seal_refusal_at_the_check_s_first_read_is_audited_per_attempt(
+    engine: Engine, sealed: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The seal-failure report is limited per interval, so each attempt refused at the
+    current-password check's first read writes its own ``auth.password_change_failed`` row,
+    naming the actor and client, and is still answered 423."""
+    service = await _account(sealed)
+    fault = _SealFault(monkeypatch)
+    _arm_at(
+        monkeypatch,
+        service,
+        fault,
+        "current_password",
+        TransitSealUnverifiableError(USER_KIND, 1, 2),
+    )
+    for _ in range(2):
+        fault.armed = None  # the sign-in reads the record too; the check re-arms after enrolment
+        r = await _post_change(engine, service)
+        assert r.status_code == 423, r.text
+        assert r.json()["detail"] == USER_SEAL_REFUSED
+    rows = await sealed.list_audit(action="auth.password_change_failed")
+    assert [(r["actor"], r["client"], r["detail"]) for r in rows] == [
+        ("bob", "127.0.0.1", '{"reason": "seal_refused"}')
+    ] * 2
+    assert await _changed_rows(sealed) == []
 
 
 async def test_an_account_the_check_cannot_read_is_not_audited_as_a_wrong_password(

@@ -939,8 +939,10 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
             # refuses on its own as well (below); this is the courtesy, that is the control.
             if await service.must_enrol_before_rotating(identity):
                 raise HTTPException(status.HTTP_403_FORBIDDEN, ENROL_AUTHENTICATOR_FIRST)
-            # Counts toward the account lockout and against this session's re-proof budget; the
-            # failure that exhausts the budget revokes the session (BACKLOG #1138).
+            # A wrong password is charged to this session's re-proof budget and, where the record
+            # reads back and no sign-in lock is live, counted on the account; the failure that
+            # exhausts the budget revokes the session (BACKLOG #1138). A Transit refusal after the
+            # verify leaves that charge unaudited and uncounted (docs/SECURITY.md).
             check = await service.verify_current_password(
                 identity,
                 body.current_password,

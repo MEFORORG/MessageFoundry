@@ -16125,8 +16125,9 @@ class AuthService:
         password. A Vault transit Outage raises
         :class:`~messagefoundry.store.row_seal.TransitSealUnavailableError`, paged. The later reads
         of the check answer Transit's refusals the same way (:meth:`_password_change_seal_answers`);
-        one at the re-proof's read after the verify comes once a wrong password has been charged to
-        the session, and that attempt is neither audited nor counted on the account. A record that
+        one at the re-proof's read comes after the verify; where that password was wrong it has
+        been charged to the session, and that attempt is neither audited nor counted on the
+        account. A record that
         starts to fail, or an account deleted, after that first read is audited
         ``reason=account_unavailable`` and answered ``WRONG``, unless the password was checked and
         found wrong first, which stays ``bad_password``."""
@@ -16141,7 +16142,16 @@ class AuthService:
             )
             return CurrentPasswordCheck.SESSION_ENDED
         # Raises UserSealRefused for a record that fails, reported, and pages an Outage itself.
-        await self.checked_user(identity.user_id)
+        try:
+            await self.checked_user(identity.user_id)
+        except UserSealRefused:
+            await self._audit(
+                "auth.password_change_failed",
+                actor=identity.username,
+                detail=_json({"reason": "seal_refused"}),
+                client=client,
+            )
+            raise
         async with self._password_change_seal_answers(identity.user_id, "current-password check"):
             if await self._temporary_credential_lapsed(
                 identity, token=token, client=client, password_checked=False
