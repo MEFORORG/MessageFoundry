@@ -1877,6 +1877,7 @@ def test_cluster_acquire_delay_accepts_the_bound_itself() -> None:
 _VIP_PG = '[store]\nbackend = "postgres"\nserver = "pg"\ndatabase = "d"\nusername = "u"\n'
 _VIP_ON = _VIP_PG + "[cluster]\nenabled = true\n[cluster.vip]\nenabled = true\n"
 _VIP_USABLE = 'address = "192.0.2.50"\ninterface = "Ethernet0"\n'
+_IN_THIS_NETWORK = re.escape("cannot float between nodes: it is in 0.0.0.0/8")
 
 
 def test_vip_absent_section_is_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1970,14 +1971,14 @@ def test_vip_switched_off_block_is_a_no_op(
         ('interface = "Ethernet0"\nprefix = 24\n', "address is required"),
         ('address = "192.0.2"\ninterface = "Ethernet0"\nprefix = 24\n', "IPv4 address"),
         ('address = "2001:db8::50"\ninterface = "Ethernet0"\nprefix = 24\n', "IPv4 address"),
-        ('address = "127.0.0.1"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        ('address = "169.254.10.10"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        ('address = "224.0.0.251"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        ('address = "255.255.255.255"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
+        ('address = "127.0.0.1"\ninterface = "Ethernet0"\nprefix = 24\n', "float.*it is loopback"),
+        ('address = "169.254.10.10"\ninterface = "Ethernet0"\nprefix = 24\n', "it is link-local"),
+        ('address = "224.0.0.251"\ninterface = "Ethernet0"\nprefix = 24\n', "it is multicast"),
+        ('address = "255.255.255.255"\ninterface = "Ethernet0"\nprefix = 24\n', "it is reserved"),
         # The whole 0.0.0.0/8 block, not only 0.0.0.0 (BACKLOG #5132).
-        ('address = "0.0.0.0"\ninterface = "Ethernet0"\nprefix = 24\n', "it is in 0.0.0.0/8"),
-        ('address = "0.1.2.3"\ninterface = "Ethernet0"\nprefix = 24\n', "it is in 0.0.0.0/8"),
-        ('address = "0.255.255.254"\ninterface = "Ethernet0"\nprefix = 24\n', "it is in 0.0.0.0/8"),
+        ('address = "0.0.0.0"\ninterface = "Ethernet0"\nprefix = 24\n', _IN_THIS_NETWORK),
+        ('address = "0.1.2.3"\ninterface = "Ethernet0"\nprefix = 24\n', _IN_THIS_NETWORK),
+        ('address = "0.255.255.254"\ninterface = "Ethernet0"\nprefix = 24\n', _IN_THIS_NETWORK),
         ('address = "192.0.2.0"\ninterface = "Ethernet0"\nprefix = 24\n', "network or broadcast"),
         ('address = "192.0.2.255"\ninterface = "Ethernet0"\nprefix = 24\n', "network or broadcast"),
         (_VIP_USABLE + "prefix = 0\n", "prefix must be 1-32"),
@@ -2006,9 +2007,11 @@ def test_vip_enabled_block_refuses_what_could_not_be_bound(
 
 def test_vip_first_address_past_the_this_network_block_loads(tmp_path: Path) -> None:
     # The boundary control for the 0.0.0.0/8 refusals above (BACKLOG #5132): a check wider than the
-    # one block would refuse this too. Built from its integer, so no routable literal sits in the tree.
-    first_past = str(ipaddress.IPv4Address(1 << 24 | 1))
-    lines = f'address = "{first_past}"\ninterface = "Ethernet0"\nprefix = 24\n'
+    # one block would refuse this too. A /32 has no network address to refuse, so the true first
+    # address past the block is the control. Built from its integer, so no routable literal sits in
+    # the tree.
+    first_past = str(ipaddress.IPv4Address(1 << 24))
+    lines = f'address = "{first_past}"\ninterface = "Ethernet0"\nprefix = 32\n'
     cfg = _write(tmp_path / "messagefoundry.toml", _VIP_ON + lines)
     assert load_settings(config_path=cfg, environ={}).cluster.vip.address == first_past
 
