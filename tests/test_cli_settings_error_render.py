@@ -400,10 +400,10 @@ def test_a_url_refusal_is_the_same_text_whatever_the_url(
 
 
 def test_a_seed_dir_refused_as_not_absolute_quotes_no_part_of_the_value() -> None:
-    """``seed_dir``'s second refusal. A value with no ``://`` passes the URL refusal and reaches
-    ``_seed_dir_absolute``. No one-letter scheme here: ``os.path.isabs`` reads that as a Windows
-    drive path, so the value would load."""
-    exc = _refused(DrSettings, "seed_dir", f"user:{_CANARY}@host/seed")
+    """``seed_dir``'s second refusal. A relative value with no ``:`` passes the path-shape refusal
+    and reaches ``_seed_dir_absolute``; one holding a ``:`` past a drive letter is refused first
+    since BACKLOG #5110."""
+    exc = _refused(DrSettings, "seed_dir", f"{_CANARY}@host/seed")
     _assert_quotes_no_canary(exc, "seed_dir", "[dr].seed_dir must be an absolute path, or omitted")
 
 

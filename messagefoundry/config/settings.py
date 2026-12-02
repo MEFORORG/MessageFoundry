@@ -7882,6 +7882,32 @@ def _looks_like_url(value: str) -> bool:
     return _URL_SCHEME.match(value.strip().lower()) is not None
 
 
+#: The Win32 extended-length prefixes, ``\\?\`` and its forward-slash spelling, which a local path
+#: may carry before its drive letter.
+_EXTENDED_PATH_PREFIXES = ("\\\\?\\", "//?/")
+
+
+def _is_local_or_unc_path(value: str) -> bool:
+    """Whether ``value``, stripped, has a local or UNC path's shape: not a ``<scheme>://`` URL
+    (:func:`_looks_like_url`), and a ``:`` only as a drive letter's, right after one ASCII letter
+    at the start, after any ``\\\\?\\`` prefix (vault BACKLOG #5110).
+
+    The positive half catches what the URL shape misses, at least a one-letter scheme with
+    userinfo (``x://u:pw@h``), a scheme holding a ``:`` (``KEY:pw://h``), a scheme-only value
+    (``s3:bucket?sig=...``) and a scheme starting with a digit (``1s://...``). It refuses a POSIX
+    path holding a ``:`` too, which these settings, read on Windows, do not need. An empty value
+    passes; the fields refuse a blank or padded one elsewhere."""
+    if _looks_like_url(value):
+        return False
+    path = value.strip()
+    if path.startswith(_EXTENDED_PATH_PREFIXES):
+        path = path[len(_EXTENDED_PATH_PREFIXES[0]) :]
+    colon = path.find(":")
+    if colon == -1:
+        return True
+    return colon == 1 and path[0].isascii() and path[0].isalpha() and ":" not in path[2:]
+
+
 class BackupSettings(_Section):
     """``[backup]`` — engine-managed scheduled + on-demand DR backup of the config bundle + the SQLite
     store, written as one AES-256-GCM ``.mfbak`` archive to a local/UNC destination (ADR 0049, #60).
@@ -7965,13 +7991,24 @@ class BackupSettings(_Section):
     @classmethod
     def _no_cloud_destination(cls, value: str) -> str:
         # No cloud target / no new egress surface (ADR 0049, owner-locked). Reject a URL destination
-        # at config load rather than silently treating it as a (bogus) local path at 02:00.
-        if _looks_like_url(value):
+        # at config load rather than silently treating it as a (bogus) local path at 02:00. The
+        # check is positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
+        if not _is_local_or_unc_path(value):
             raise ValueError(
-                "[backup].destination must be a LOCAL or UNC path, not a URL; "
-                "MessageFoundry DR backups have no cloud target (ADR 0049 — no new egress)"
+                "[backup].destination must be a LOCAL or UNC path, not a URL, with a ':' only "
+                "after a drive letter; MessageFoundry DR backups have no cloud target (ADR 0049 — "
+                "no new egress)"
             )
         return value
+
+    @property
+    def destination_for_log(self) -> str:
+        """``destination`` as a log line may show it: the path, or a placeholder where it is not a
+        local or UNC path, which a load refuses but a model built past validation could hold
+        (BACKLOG #5110). A URL there could carry a credential."""
+        if _is_local_or_unc_path(self.destination):
+            return self.destination
+        return "<not shown: not a local or UNC path>"
 
     @model_validator(mode="after")
     def _require_destination_when_enabled(self) -> BackupSettings:
@@ -8122,10 +8159,12 @@ class DrSettings(_Section):
     @field_validator("seed_archive", "seed_dir")
     @classmethod
     def _no_cloud_seed(cls, value: str, info: ValidationInfo) -> str:
-        if _looks_like_url(value):
+        # Positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
+        if not _is_local_or_unc_path(value):
             raise ValueError(
-                f"[dr].{info.field_name} must be a LOCAL or UNC path, not a URL; "
-                "the DR cold seed has no cloud source (ADR 0048 — no new egress)"
+                f"[dr].{info.field_name} must be a LOCAL or UNC path, not a URL, with a ':' only "
+                "after a drive letter; the DR cold seed has no cloud source (ADR 0048 — no new "
+                "egress)"
             )
         return value
 
@@ -8148,10 +8187,12 @@ class DrSettings(_Section):
     def _no_cloud_restore_token(cls, value: str) -> str:
         # The restore-token is a DBA-placed local artifact on the DR box (BACKLOG #223, ADR 0102); like
         # seed_archive it is LOCAL/UNC only — a URL would imply new egress, which DR forbids.
-        if _looks_like_url(value):
+        # Positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
+        if not _is_local_or_unc_path(value):
             raise ValueError(
-                "[dr].restore_token must be a LOCAL or UNC path, not a URL; "
-                "the DR restore-token is a local artifact on the DR box (ADR 0102 — no new egress)"
+                "[dr].restore_token must be a LOCAL or UNC path, not a URL, with a ':' only after "
+                "a drive letter; the DR restore-token is a local artifact on the DR box (ADR 0102 "
+                "— no new egress)"
             )
         return value
 

@@ -670,7 +670,7 @@ class BackupRunner:
         self._task = asyncio.create_task(self._run())
         log.info(
             "DR backup enabled: destination=%r schedule_at=%r retention_keep=%d snapshot_method=%r",
-            self._settings.destination,
+            self._settings.destination_for_log,
             self._settings.schedule_at,
             self._settings.retention_keep,
             self._settings.snapshot_method,
@@ -1841,8 +1841,8 @@ class BackupRunner:
             log.warning(
                 "DR backup destination %s is not writable at startup: %s "
                 "(the scheduled backup will fail until this is fixed)",
-                self._settings.destination,
-                safe_exc(exc),
+                self._settings.destination_for_log,
+                exc.strerror or shown_class_name(exc),
             )
             return
         try:
