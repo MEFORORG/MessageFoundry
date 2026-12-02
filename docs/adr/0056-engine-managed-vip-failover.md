@@ -248,8 +248,9 @@ refused, as in every section. With `enabled = true`, the engine refuses to load:
   `postgres` or `sqlserver`. The store half is the existing `[cluster]` gate,
   `ServiceSettings._cluster_requires_server_db`, which any clustered node on SQLite already fails;
 - with both `prefix` and `netmask`, or with neither;
-- with an `address` that is not IPv4, is in 0.0.0.0/8 (BACKLOG #5132), is loopback, link-local,
-  multicast or reserved, or is the network or broadcast address of its own subnet;
+- with an `address` that is not IPv4, or is unspecified, loopback, link-local, multicast, reserved, or
+  the network or broadcast address of its own subnet (amended 2026-12-01, BACKLOG #5132: the
+  unspecified test now covers the whole 0.0.0.0/8 block, not only 0.0.0.0);
 - with a missing or blank `interface`, or one with surrounding whitespace, a double quote, or a
   non-printable character;
 - with `release_grace_seconds` below zero, or not below `[cluster].leader_fence_timeout_seconds`
