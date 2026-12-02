@@ -11056,7 +11056,8 @@ def create_app(
         if scan_refused is not None:
             # After the handler, so neither the log nor the refusal chains the cipher's error
             # (BACKLOG #1796). The error class and the cause class only, once per pair per
-            # interval: the 503 at WARNING, as it says nothing about a cell; any other at ERROR.
+            # interval: the 503 at WARNING, as it is usually the key service's; a 413 can still be
+            # an oversize cell's. Any other at ERROR.
             no_verdict, scan_cause, cause_class = scan_refused
             named = f"{scan_cause} (cause {cause_class})"
             due = _layered_refusal_log.due(("scan", f"{no_verdict}:{named}"))

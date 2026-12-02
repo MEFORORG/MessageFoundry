@@ -5279,7 +5279,9 @@ Once every preset has opened, `GET /search/layered` scans the messages, and a ci
 store raises there is a refusal, not a 500 (BACKLOG #5523). On a keyed store the scan leaves out,
 rather than raising, at least a message with a cell that fails its tag, is unmarked or is not text,
 one corrupt under an in-process key the store holds, and one refused only for a key or key version
-the store does not hold. So a 200 does not mean every scanned message opened. A failed tag, an
+the store does not hold. So a 200 does not mean every scanned message opened. With
+`[store].allow_unmarked_ciphertext` set, an unmarked cell is scanned instead, with no audit row or
+alert. A failed tag, an
 unmarked cell and a non-text cell are still audited as `integrity.message_tag_failed`, as on any
 scan. A failed tag and a non-text cell also raise the `integrity_drift` alert, and an unmarked
 cell the cipher's own alert. A keyless store does not refuse a sealed message cell; it scans the
@@ -5297,9 +5299,11 @@ and each is rate-limited to about one an hour per pair of those classes. The ref
 no integrity row and raises no alert. The route tries to write its `preset.layered_search` refusal
 row for each, best effort as above, with `scan` where a preset id would be and the channel the
 presets named. Neither log line names the message. To find the cause, check the key service first,
-then run `messagefoundry cipher-audit` with the service's own key settings: it reads every sealed
-value in the store back, the messages table's among them, read-only, and reports the first failing
-row of each table column, never a value.
+then run `messagefoundry cipher-audit` with the service's own key settings: it reads back,
+read-only, at least the sealed values its login can see in the store's cipher-covered tables, the
+messages table's among them, and reports the first failing row of each table column, never a
+value. That row may be one the scan leaves out. A key-service failure, or a 413 for an oversize
+cell, stops it without naming the row.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested
