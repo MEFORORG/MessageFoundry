@@ -64,16 +64,23 @@ def route(msg):  # type: ignore[no-untyped-def]
 @handler("relay_results")
 def relay_results(msg):  # type: ignore[no-untyped-def]
     # 1) Collapse PID-3's identifier repetition list to the MR identifier the EHR expects.
-    #    repetitions() iterates the ~-list; a whole-field write replaces the whole list.
+    #    repetitions() iterates the ~-list; a whole-field write replaces the whole list. Only a
+    #    repetition with an ID number (PID-3.1) counts: an empty one reads as None and a placeholder
+    #    such as "^^^^" holds no identifier. With no MR the first such repetition is kept; a list
+    #    with none is refused, so the message takes the ERROR path rather than reaching the EHR with
+    #    no patient identifier.
     identifiers = msg.repetitions("PID-3")
     if len(identifiers) > 1:
+        with_id = [
+            (k, ident)
+            for k, ident in enumerate(identifiers, start=1)
+            if msg.field("PID-3.1", repetition=k)
+        ]
+        if not with_id:
+            raise ValueError("PID-3 repeats but no repetition carries an ID number (PID-3.1)")
         mr = next(
-            (
-                ident
-                for k, ident in enumerate(identifiers, start=1)
-                if msg.field("PID-3.5", repetition=k) == "MR"
-            ),
-            identifiers[0],
+            (ident for k, ident in with_id if msg.field("PID-3.5", repetition=k) == "MR"),
+            with_id[0][1],
         )
         msg.set("PID-3", mr)
 
