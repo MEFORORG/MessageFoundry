@@ -164,17 +164,17 @@ def _refusal(client_id: str, client_secret: str, status: int, auth_style: str = 
     ("client_id", "client_secret"),
     [("tenant:client", "synthetic-secret"), ("synthetic-client", "x+y&z=w")],
 )
-def test_a_refused_encoded_credential_names_the_encoding_and_post(
+def test_a_refused_encoded_credential_names_post_and_the_encoding(
     client_id: str, client_secret: str, status: int
 ) -> None:
-    # BACKLOG #7015: encoding changed a half, so the refusal carries the hint naming the post style.
+    # BACKLOG #7015: encoding changed a half, so the refusal names the post style and that fact.
     message = _refusal(client_id, client_secret, status)
-    # The origin and the status come first, then the hint, then the path.
+    # The origin and the status come first, then the hint and the fact, then the path.
     assert message == (
         f"OAuth2 token endpoint https://auth.example.invalid returned HTTP {status}; "
-        f"{_BASIC_ENCODING_HINT}; path /token"
+        'if it does not percent-decode Basic, set auth_style (oauth2_auth_style) to "post"; '
+        "basic encoding changed the id or secret; path /token"
     )
-    assert 'set auth_style (oauth2_auth_style) to "post"' in message
     # Neither value is named, as written or encoded.
     for value in (client_id, client_secret):
         assert value not in message
@@ -207,11 +207,31 @@ def _stored(exc: DeliveryError) -> str:
 
 
 def _shown_head(token_url: str) -> str:
-    """The origin, the status and the whole hint, as the hinted refusal starts."""
+    """The origin, the status and the whole hint, as the hinted refusal starts. Every URL this is
+    given has a lowercase DNS host and no userinfo, port or digit run, so its netloc is what the
+    redactor renders."""
     origin = "https://" + str(urllib.parse.urlsplit(token_url).netloc)
     return (
         f"DeliveryError: OAuth2 token endpoint {origin} returned HTTP 401; {_BASIC_ENCODING_HINT}"
     )
+
+
+@pytest.mark.parametrize(
+    ("token_url", "rendered"),
+    [
+        # No path: nothing follows the fact.
+        ("https://auth.example.invalid", "https://auth.example.invalid returned HTTP 401; "),
+        # An '@' after the authority withholds the host, which renders as <redacted>, with no path.
+        ("https://auth.example.invalid/token?x=a@b.c", "https://<redacted> returned HTTP 401; "),
+    ],
+)
+def test_a_url_with_no_path_or_a_withheld_host_ends_at_the_fact(
+    token_url: str, rendered: str
+) -> None:
+    message = str(_refused("tenant:client", "s", 401, token_url=token_url))
+    assert message.startswith(f"OAuth2 token endpoint {rendered}{_BASIC_ENCODING_HINT}; ")
+    assert message.endswith("; basic encoding changed the id or secret")
+    assert "path" not in message.split(_BASIC_ENCODING_HINT, 1)[1]
 
 
 @pytest.mark.parametrize(
