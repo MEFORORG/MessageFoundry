@@ -61,6 +61,7 @@ from messagefoundry.secretscrub import (
     _CONNECTION_STRING_FIRST_MEMBER,
     _CONNECTION_STRING_MEMBER,
     _CREDENTIAL_WORDS,
+    _ESCAPE_SEQUENCE,
     _KEY_LABEL_WORDS,
     _KEY_LINE,
     _KEY_SEPARATOR,
@@ -816,7 +817,8 @@ def redact_log_line(line: str) -> str:
 
     # BACKLOG #6297's escape readings, kept only where they print no value word the reading without
     # them hid, as _value_words counts one, and with each label prefix that reading hid masked.
-    # A value word spelled as a label word is not counted, a known miss. This module's first layer and member mask read the label an escape reading wrote, so
+    # A value word spelled as a label word is not counted, a known miss. This module's first layer
+    # and member mask read the label an escape reading wrote, so
     # ``password = {v}w_-token\" = \"u\"`` printed ``w``, which the code before masked (code review,
     # round four of this change). secretscrub's ``without_escape_readings`` is that reading. The
     # two take the token-key union together or not at all, as the masked tails' pair does.
@@ -835,33 +837,45 @@ def redact_log_line(line: str) -> str:
     # A word the escape reading turned into a label's prefix, as ``Ck2`` in ``{}Ck2_token\\"``,
     # which the reading without it masked inside a run-on value: _value_words leaves it out, so it
     # is masked here rather than printed. Not by keeping the reading without the escapes, which
-    # prints the label's value on the same lines (Lander hold on PR 3543, item 1).
-    masked = _mask_prefix_words(shipped, plain)
-    if _prefix_words_printed(masked, plain):
-        return prefix + plain
-    return prefix + masked
+    # prints the label's value on the same lines (Lander hold on PR 3543, item 1). Where a copy of
+    # one still prints after the mask, the line takes the reading without the escapes.
+    words = _prefix_words_printed(shipped, plain)
+    if not words:
+        return prefix + shipped
+    masked = _mask_words(shipped, words)
+    still = _words(masked, REDACTION_PLACEHOLDER) - _words(plain, REDACTION_PLACEHOLDER)
+    return prefix + (plain if words & set(still) else masked)
 
 
 def _prefix_words_printed(shipped: str, plain: str) -> set[str]:
-    """The label-prefix words ``shipped`` prints more often than ``plain`` does, mask runs left
-    out."""
+    """The label-prefix words ``shipped`` prints more often than ``plain`` does, label words and
+    mask runs left out, as :func:`_value_words` leaves them out."""
     prefixes = _label_prefix_words(shipped)
     extra = _words(shipped, REDACTION_PLACEHOLDER) - _words(plain, REDACTION_PLACEHOLDER)
-    return {word for word in extra if word.lower() in prefixes and set(word) - set("xX0")}
+    return {
+        word
+        for word in extra
+        if word.lower() in prefixes and word.lower() not in _LABEL_PIECES and set(word) - set("xX0")
+    }
 
 
-def _mask_prefix_words(shipped: str, plain: str) -> str:
-    """``shipped`` with every run of a word :func:`_prefix_words_printed` names written as a mask,
-    letters as "x" and digits as "0"."""
-    words = _prefix_words_printed(shipped, plain)
-    if not words:
-        return shipped
-    return _WORD_RUN.sub(
-        lambda run: (
-            run.group().translate(_MEMBER_ALNUM_MASK) if run.group() in words else run.group()
-        ),
-        shipped,
-    )
+def _mask_words(text: str, words: set[str]) -> str:
+    """``text`` with every copy of each of ``words`` written as a mask, letters as "x" and digits
+    as "0", the words read as ``_words`` reads them: an escape it reads as a break is kept and
+    splits the runs around it, so ``\\tFn4`` holds the word ``Fn4`` here too."""
+
+    def mask(run: re.Match[str]) -> str:
+        word = run.group()
+        return word.translate(_MEMBER_ALNUM_MASK) if word in words else word
+
+    out: list[str] = []
+    pos = 0
+    for escape in _ESCAPE_SEQUENCE.finditer(text):
+        out.append(_WORD_RUN.sub(mask, text[pos : escape.start()]))
+        out.append(escape.group())
+        pos = escape.end()
+    out.append(_WORD_RUN.sub(mask, text[pos:]))
+    return "".join(out)
 
 
 #: The pieces of every label word, which :func:`_value_words` leaves out.
@@ -902,7 +916,9 @@ def _label_prefix_words(text: str) -> set[str]:
     by one "." or "_", before a label word, as ``client`` in ``client_secret``. Not by "-", which
     glues a run-on value to a later label, as in ``v-secret``. Counted as
     printed, the prefix of a label the escape reading wrote sent the bundle to the reading without
-    the escapes, which printed a value (code review, round five of this change)."""
+    the escapes, which printed a value (code review, round five of this change). An escape reads
+    as a break, as ``_words`` reads it, so ``\\nCk2_token`` opens the label with ``Ck2``."""
+    text = _ESCAPE_SEQUENCE.sub(" ", text)
     runs = list(_WORD_RUN.finditer(text))
     found: set[str] = set()
     for at, run in enumerate(runs):

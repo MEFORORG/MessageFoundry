@@ -148,6 +148,24 @@ def test_an_atom_the_escape_reading_made_a_label_prefix_stays_hidden(
     assert "vq6" not in out, (line, out)
 
 
+@pytest.mark.parametrize(
+    ("line", "atoms"),
+    [
+        (';pwd=A,B \\tFn4-Fn4.secret\\":\\"Ek5\\"secret\\"=', ("Fn4", "Ek5")),
+        ('pwd={};pwd=A,B  \\nvq6_vq6_password\\"=\\"Ek5\\"', ("vq6", "Ek5")),
+        (';pwd=A,B pwd={}\\nCk2_token\\" = \\"vq6\\"', ("Ck2", "vq6")),
+    ],
+)
+def test_a_label_prefix_after_an_escape_is_masked_too(line: str, atoms: tuple[str, ...]) -> None:
+    """Failed on this repair's first commit (code review): the mask matched raw word runs, which
+    read ``\\tFn4`` as ``tFn4`` where ``_words`` reads ``Fn4``, so a copy after an escape printed;
+    and the prefix reading did too, so ``\\nCk2_token`` sent the line to the reading without the
+    escapes, which printed ``vq6``. Both now read an escape as a break."""
+    out = redact_log_line(line)
+    printed = [atom for atom in atoms if atom in out]
+    assert not printed, (line, out)
+
+
 # --- The differential: on a generated corpus, no surface prints a value the reading before hid --
 
 _ESCAPED_LABELS = (
