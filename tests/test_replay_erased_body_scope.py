@@ -17,10 +17,14 @@ statements are:
 - ``replay``'s ``DELETE FROM delivered_keys`` — the re-send branch drops the idempotency-ledger entries
   of the rows it re-pends, so its scope must match the UPDATE's or it disarms the duplicate guard for a
   row that is not being re-delivered;
-- ``replay_dead``'s ``SELECT DISTINCT message_id`` **and** its ``UPDATE``. All three backends compute
-  the affected message set separately from the write. Guarding only the UPDATE flips the message from
-  ``ERROR`` to ``ROUTED`` with nothing re-queued — a NEW false disposition, worse than the original
-  defect, and one that ``rowcount`` alone will not reveal.
+- ``replay_dead``'s ``SELECT DISTINCT message_id`` **and** its ``UPDATE``. SQLite and SQL Server
+  compute the affected message set separately from the write. Guarding only the UPDATE flips the
+  message from ``ERROR`` to ``ROUTED`` with nothing re-queued — a NEW false disposition, worse than
+  the original defect, and one that ``rowcount`` alone will not reveal.
+
+Postgres takes both the ``delivered_keys`` ids and the affected message set from the UPDATE's own
+``RETURNING`` (BACKLOG #5737), so there the UPDATE alone carries the predicate, and a separate test
+pins that shape.
 
 **Why this keys on the EMITTED SQL rather than on a name reference**, following the lesson recorded in
 ``tests/test_adr0157_fence_scope.py``: asking "does this method mention the constant?" stays green when
@@ -61,14 +65,11 @@ _GUARDED: dict[tuple[str, str, str], tuple[str, ...]] = {
         "SELECT DISTINCT message_id",
         "UPDATE queue SET status",
     ),
-    ("postgres.py", "PostgresStore", "replay"): (
-        "UPDATE queue SET status",
-        "DELETE FROM delivered_keys",
-    ),
-    ("postgres.py", "PostgresStore", "replay_dead"): (
-        "SELECT DISTINCT message_id",
-        "UPDATE queue SET status",
-    ),
+    # Postgres scopes its ``delivered_keys`` DELETE and its affected message set by the UPDATE's own
+    # RETURNING (BACKLOG #5737), so the UPDATE is the one statement there that carries the predicate;
+    # ``test_postgres_scopes_by_the_updates_returning`` below pins that shape.
+    ("postgres.py", "PostgresStore", "replay"): ("UPDATE queue SET status",),
+    ("postgres.py", "PostgresStore", "replay_dead"): ("UPDATE queue SET status",),
     ("sqlserver.py", "SqlServerStore", "replay"): (
         "UPDATE queue SET status",
         "DELETE FROM delivered_keys",
@@ -292,6 +293,23 @@ class Fake:
     statements = [_resolve(s, constants) for s in _string_exprs(fn)]
     matching = [s for s in statements if "UPDATE queue SET status" in s]
     assert matching and all(_PREDICATE in s for s in matching)
+
+
+def test_postgres_scopes_by_the_updates_returning() -> None:
+    """BACKLOG #5737: the Postgres replays read no affected set apart from the write. ``replay``'s
+    ``delivered_keys`` DELETE takes the ids the UPDATE returned, and ``replay_dead`` reads no
+    ``SELECT DISTINCT``, so the predicate on the UPDATE scopes both. A separate read would, under
+    READ COMMITTED, see another snapshot than the UPDATE's."""
+    _, statements = _statements("postgres.py", "PostgresStore", "replay")
+    updates = [s for s in statements if "UPDATE queue SET status" in s]
+    assert updates and all(s.endswith("RETURNING id") for s in updates), updates
+    deletes = [s for s in statements if "DELETE FROM delivered_keys" in s]
+    assert deletes == ["DELETE FROM delivered_keys WHERE outbox_id = ANY($1::text[])"], deletes
+
+    _, statements = _statements("postgres.py", "PostgresStore", "replay_dead")
+    updates = [s for s in statements if "UPDATE queue SET status" in s]
+    assert updates and all(s.endswith("RETURNING message_id") for s in updates), updates
+    assert not [s for s in statements if "SELECT DISTINCT" in s]
 
 
 # --- BACKLOG #1580: the pass-through completion-marker exclusion, same sites plus resend_to -------

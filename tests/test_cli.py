@@ -3269,6 +3269,46 @@ def test_serve_notify_quiet_in_synthetic_dev(
 # the send, and since #5088 the notifier refuses to build, so the serve gate names the allowlist.
 _OFF_ALLOWLIST = 'smtp_allowed_hosts = ["relay.example.org"]\n'  # omits smtp.example.org
 
+# BACKLOG #6600: the refusal says what was refused, why, and the primary remedy (check
+# email_smtp_host, then add the relay to the allowlist), and points to ONE doc row for the full
+# steps. These are the steps to send no mail to the relay, which the CLI text used to carry; none
+# may come back.
+_RELAY_REMEDY_STEPS = (
+    "turn [auth].notify_security_events off",
+    "replace email with",
+    "mute = true",
+    "transports = []",
+    "transports key",
+    "cooldown_seconds",
+    "control_action",
+    "clear [alerts].email_to",
+    "MEFOR_ALERTS_EMAIL_TO",
+)
+
+
+def _assert_relay_refusal_shape(err: str) -> None:
+    """The reason, the primary remedy and the doc pointer are there, and no long-remedy step is."""
+    assert "refusing to start" in err
+    assert "[alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts" in err
+    assert "would refuse to build" in err
+    assert "at every [security].enforcement level" in err
+    assert (
+        "Remedy: check that [alerts].email_smtp_host (or MEFOR_ALERTS_EMAIL_SMTP_HOST; an env var "
+        "overrides the TOML) names the relay you meant; if it does, add that host to "
+        "[alerts].smtp_allowed_hosts (or MEFOR_ALERTS_SMTP_ALLOWED_HOSTS)." in err
+    )
+    assert "The later start checks still apply." in err
+    assert (
+        "To send no alert mail to it instead, see the smtp_allowed_hosts row of the [alerts] "
+        "table in docs/CONFIGURATION.md" in err
+    )
+    # The remedy rides the error: line, so a reader that keeps only that line keeps it.
+    error_lines = [line for line in err.splitlines() if line.startswith("error:")]
+    assert any("Remedy:" in line for line in error_lines), error_lines
+    assert "smtp.example.org" not in err  # names the setting, never its value
+    present = [step for step in _RELAY_REMEDY_STEPS if step in err]
+    assert not present, present
+
 
 def test_serve_refuses_a_relay_the_smtp_allowlist_omits_in_prod(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -3283,8 +3323,10 @@ def test_serve_refuses_a_relay_the_smtp_allowlist_omits_in_prod(
     )
     assert rc == 2
     err = capsys.readouterr().err
-    assert "refusing to start" in err
-    assert "[alerts].smtp_allowed_hosts" in err and "[alerts].email_smtp_host" in err
+    assert "the out-of-band security-notification channel cannot send" in err
+    # BACKLOG #6600: email_to is set, so both notifiers that dial the relay are named.
+    assert "the security notifier and the alert notifier would refuse to build" in err
+    _assert_relay_refusal_shape(err)
 
 
 def test_serve_starts_with_a_relay_the_smtp_allowlist_lists_in_prod(
@@ -3335,13 +3377,105 @@ def test_serve_refuses_a_relay_the_smtp_allowlist_omits_at_every_posture(
     )
     assert rc == 2
     captured = capsys.readouterr()
-    assert "refusing to start" in captured.err and "[alerts].smtp_allowed_hosts" in captured.err
+    _assert_relay_refusal_shape(captured.err)
+    assert "the security notifier would refuse to build" in captured.err  # no email_to here
+    assert "the alert notifier" not in captured.err
     assert "Configure the [alerts] SMTP transport" not in captured.err  # it is configured
     assert not [
         line
         for line in (captured.out + captured.err).splitlines()
         if "AUDIT:" in line and "security_notifications_required=false" in line
     ]
+
+
+# BACKLOG #6600: the [alerts] email transport dials the same relay as the security notifier. With
+# [auth].notify_security_events off and email_to set, the lifespan's notifier build refused that
+# relay with a ValueError it re-raised, a traceback rather than a named refusal; the serve gate now
+# refuses it first.
+def _alert_email_only(allowlist: str) -> str:
+    return (
+        _SECURE_ALERTS
+        + allowlist
+        + "security_notifications_required = false\n[auth]\nnotify_security_events = false\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("posture", "env"),
+    [
+        pytest.param("", "prod", id="enforce"),
+        pytest.param('security.enforcement = "warn"\n', "staging", id="warn"),
+    ],
+)
+def test_serve_refuses_an_alert_email_relay_the_smtp_allowlist_omits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    posture: str,
+    env: str,
+) -> None:
+    rc, captured_kwargs = _run_secure_serve(
+        tmp_path,
+        monkeypatch,
+        posture
+        + "security.block_unlisted_outbound = true\n"
+        + _SECURE_RETENTION
+        + _alert_email_only(_OFF_ALLOWLIST),
+        env=env,
+    )
+    assert rc == 2
+    captured = capsys.readouterr()
+    err = captured.err
+    assert "the [alerts] email transport cannot send; refusing to start" in err
+    assert "so the alert notifier would refuse to build" in err
+    assert "the security notifier" not in err  # notify_security_events is off
+    _assert_relay_refusal_shape(err)
+    assert not captured_kwargs  # refused before the app was built, so nothing listened
+    # Refused ahead of the waiver's AUDIT line, so a start that never happens audits no waiver.
+    assert not [
+        line
+        for line in (captured.out + captured.err).splitlines()
+        if "AUDIT:" in line and "security_notifications_required=false" in line
+    ]
+
+
+def test_serve_alert_email_relay_refusal_comes_first_and_points_to_the_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No waiver, notify off: the relay refusal runs before the channel check, so that check never
+    # prints. The refusal names the primary remedy and that later checks still apply; the doc row
+    # it points to holds the full steps, including those to send no mail to the relay.
+    rc, _ = _run_secure_serve(
+        tmp_path,
+        monkeypatch,
+        "security.block_unlisted_outbound = true\n"
+        + _SECURE_RETENTION
+        + _SECURE_ALERTS
+        + _OFF_ALLOWLIST
+        + "[auth]\nnotify_security_events = false\n",
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "the [alerts] email transport cannot send; refusing to start" in err
+    assert "no out-of-band security-notification channel" not in err  # refused first
+    _assert_relay_refusal_shape(err)
+    assert err.count("error:") == 1
+
+
+def test_serve_starts_with_an_alert_email_relay_the_smtp_allowlist_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The control: the same alert-email-only config with the relay listed starts.
+    rc, captured_kwargs = _run_secure_serve(
+        tmp_path,
+        monkeypatch,
+        "security.block_unlisted_outbound = true\n"
+        + _SECURE_RETENTION
+        + _alert_email_only('smtp_allowed_hosts = ["relay.example.org", "smtp.example.org"]\n'),
+    )
+    assert rc == 0
+    assert captured_kwargs
+    assert "email transport cannot send" not in capsys.readouterr().err
 
 
 # --- BACKLOG #2008 (ASVS 6.4.5): the credential reminders need an [alerts] RECIPIENT -------------

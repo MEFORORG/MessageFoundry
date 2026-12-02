@@ -51,7 +51,7 @@ import re
 import socket
 import ssl
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, assert_never, cast
 
 from messagefoundry.config.listener_proxies import (
@@ -188,7 +188,15 @@ class HttpRequest:
     metadata (ADR 0004 §4), never executed; the body is handed verbatim to the pipeline handler.
     """
 
-    __slots__ = ("method", "target", "headers", "body", "repeated", "forwarded_header")
+    __slots__ = (
+        "method",
+        "target",
+        "headers",
+        "body",
+        "repeated",
+        "forwarded_header",
+        "expects_continue",
+    )
 
     def __init__(
         self,
@@ -198,6 +206,7 @@ class HttpRequest:
         body: bytes,
         repeated: frozenset[str],
         forwarded_header: str = "",
+        expects_continue: bool = False,
     ) -> None:
         self.method = method
         self.target = target
@@ -212,10 +221,14 @@ class HttpRequest:
         #: them. ``headers`` keeps only the last line, and the walk in
         #: ``HttpSource._forwarded_client`` must cross line boundaries (BACKLOG #5525).
         self.forwarded_header = forwarded_header
+        #: Whether the client holds its body back for a ``100 Continue`` (BACKLOG #6476): a
+        #: single ``Expect: 100-continue`` on a version above HTTP/1.0. See :func:`_expects_continue`.
+        self.expects_continue = expects_continue
 
 
 def _status_line(status: int) -> str:
     reason = {
+        100: "Continue",
         200: "OK",
         202: "Accepted",
         204: "No Content",
@@ -267,6 +280,27 @@ _HEALTH_PROBE_METHODS = frozenset({"GET", "HEAD"})
 #: and desyncs nothing, and it is the shape a health checker actually sends. A non-zero length is
 #: refused, because those are the declared bytes this listener would never read.
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+
+def _expects_continue(version: str, expect: str | None, lines: int) -> bool:
+    """Whether a request asks for ``100 Continue`` before its body: one ``Expect`` line, on a
+    version above HTTP/1.0, whose whole value is ``100-continue`` in any case (RFC 9110 section
+    10.1.1).
+
+    Anything else is not answered, and its body is read as before BACKLOG #6476: an HTTP/1.0
+    request, which a server MUST NOT send a 1xx to (section 15.2); any other expectation,
+    rather than a ``417``, which section 10.1.1 allows but does not require; and, deliberately, an
+    ``Expect`` sent on two lines or holding a list. A front end may read only the first line, or
+    not parse the list, and then not anticipate an interim answer this listener would send, which
+    is the shape the duplicate ``Host`` and credential refusals exist to prevent (BACKLOG #1972,
+    #2051). Ignoring such a request costs its client only the wait it has without this answer."""
+    return (
+        version != "HTTP/1.0"
+        and lines == 1
+        and expect is not None
+        and expect.lower() == "100-continue"
+    )
+
 
 #: The ``error`` text of every answer to a body the receipt handler refused AFTER recording it with
 #: status ERROR. ``RegistryRunner._handle_inbound_http`` holds the guards that do this. The receipt
@@ -371,6 +405,19 @@ _BASELINE_RESPONSE_HEADERS: tuple[tuple[str, str], ...] = (
     ("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'"),
 )
 
+#: The interim answer to ``Expect: 100-continue`` (RFC 9110 section 15.2.1, BACKLOG #6476). Built
+#: here rather than by :func:`build_response`, which writes final answers with ``Content-Length``
+#: and ``Connection: close``; a 1xx carries neither. It still carries the baseline above, as the
+#: harness sink's interim answer does, so every response this listener writes has it.
+_CONTINUE = "\r\n".join(
+    [
+        _status_line(100),
+        *(_validated_header(name, value) for name, value in _BASELINE_RESPONSE_HEADERS),
+        "",
+        "",
+    ]
+).encode("ascii")
+
 
 def build_response(
     status: int,
@@ -387,8 +434,9 @@ def build_response(
     ``WWW-Authenticate`` on a ``401``, ``Retry-After`` on a ``429``.
 
     **Every response also carries :data:`_BASELINE_RESPONSE_HEADERS`** (ASVS 3.4.4 / 3.4.6). This
-    function is the chokepoint all twelve call sites feed, so the baseline is a property of the
-    serializer rather than a list of remembered call sites. It matters most on the ADR 0154 sync-reply
+    function is the chokepoint every final answer feeds, so the baseline is a property of the
+    serializer rather than a list of remembered call sites. The one other response, the interim
+    :data:`_CONTINUE`, is built beside the baseline from the same tuple. It matters most on the ADR 0154 sync-reply
     path below, which echoes a DOWNSTREAM PARTNER'S ``Content-Type`` verbatim beside partner-supplied
     bytes: without ``nosniff`` and a framing decision that response can serve a partner-derived
     ``text/html`` document over this listener's own TLS. ``extra_headers`` still wins on a name
@@ -616,7 +664,17 @@ async def _read_head(
         raise HttpRequestError(400, "missing Host header", kind="framing_error")
 
     repeated = frozenset(name for name, count in folded_counts.items() if count > 1)
-    return HttpRequest(method, target, headers, b"", repeated, ",".join(forwarded_lines))
+    return HttpRequest(
+        method,
+        target,
+        headers,
+        b"",
+        repeated,
+        ",".join(forwarded_lines),
+        expects_continue=_expects_continue(
+            version, headers.get("expect"), header_counts.get("expect", 0)
+        ),
+    )
 
 
 async def _read_body(
@@ -624,11 +682,17 @@ async def _read_body(
     head: HttpRequest,
     *,
     max_body_bytes: int | None,
+    before_read: Callable[[], Awaitable[None]] | None = None,
 ) -> bytes:
     """Read the body belonging to an already-parsed ``head``, applying the body cap.
 
     Split out of :func:`_read_request` so authentication can run between the two halves (see
     :func:`_read_head`).
+
+    ``before_read`` is awaited once a non-empty declared length has passed the cap, before the
+    first body byte is read. ``HttpSource._serve_one`` sends ``100 Continue`` from it, having
+    authorised the head first (BACKLOG #6476). It is not called for an empty body or for a method
+    that reads none.
 
     **This function no longer decides framing, and the ordering warning that used to live here is
     gone because the thing it warned about was done deliberately** (BACKLOG #1125, ASVS 4.2.1). It
@@ -656,6 +720,8 @@ async def _read_body(
     if max_body_bytes is not None and content_length > max_body_bytes:
         # Refuse on the DECLARED size before reading a single body byte (don't buffer to find out).
         raise HttpRequestError(413, "body exceeds cap", kind="frame_oversize")
+    if before_read is not None and content_length:
+        await before_read()
     return await _read_exactly(reader, content_length)
 
 
@@ -1933,7 +1999,27 @@ class HttpSource(SourceConnector):
             """
             head = await _read_head(reader, max_header_bytes=self.max_header_bytes)
             self._authorize_head(head, peer_host)
-            head.body = await _read_body(reader, head, max_body_bytes=self.max_body_bytes)
+
+            async def _ready() -> None:
+                # BACKLOG #6476: the interim answer is sent only here, after header-mode auth above
+                # and the max_body_bytes check in _read_body, so a refused client is never invited
+                # to send its body. Not once stop() has begun or the writer is closing: the body
+                # read then fails or finds a buffered body as it would without the expectation, so
+                # the #5715 handling below still sees it. This first write, a status line and the
+                # baseline headers, stays far below the transport's write-buffer high-water mark,
+                # so drain does not wait on it and this adds no stall a peer could hold. A drain
+                # timeout here would reach the receive_timeout arm below, as idle_timeout and a
+                # 408, not peer_reset.
+                if self._admission.stopping or writer.is_closing():
+                    return
+                await self._respond(writer, _CONTINUE, budget=_CLIENT_SHUTDOWN_GRACE)
+
+            head.body = await _read_body(
+                reader,
+                head,
+                max_body_bytes=self.max_body_bytes,
+                before_read=_ready if head.expects_continue else None,
+            )
             return head
 
         # ASVS 2.4.1 / 15.2.2. The wait happens BEFORE any request byte is read, so the excess is
@@ -2192,15 +2278,20 @@ class HttpSource(SourceConnector):
         liked, with no clock on it (``receive_timeout`` bounds the *read*, not the write). The refuse
         path already bounds its drain the same way in ``_write_safely``; only the success path did not.
 
-        A timeout raises, and is handled by ``_on_client``'s existing ``OSError`` arm (``TimeoutError``
-        subclasses ``OSError``), which emits ``peer_reset`` and drops the connection. Deliberately not a
-        new ``connection_event`` kind: the vocabulary is asserted in CI against ``docs/PHI.md`` §7 and
-        ``CONNECTION_EVENT_KINDS`` as an exact set, so minting one is a three-file change, and
-        "the peer stopped reading" is what ``peer_reset`` already means to an operator.
+        A timeout on a final answer raises, and is handled by ``_on_client``'s existing ``OSError``
+        arm (``TimeoutError`` subclasses ``OSError``), which emits ``peer_reset`` and drops the
+        connection. Deliberately not a new ``connection_event`` kind: the vocabulary is asserted in CI
+        against ``docs/PHI.md`` §7 and ``CONNECTION_EVENT_KINDS`` as an exact set, so minting one is a
+        three-file change, and "the peer stopped reading" is what ``peer_reset`` already means to an
+        operator. The interim ``100 Continue`` is the exception (BACKLOG #6476): it is written inside
+        ``_serve_one``'s ``receive_timeout`` read, so a timeout on it reaches that read's
+        ``TimeoutError`` arm instead, which emits ``idle_timeout`` and answers ``408``.
 
         The message is unaffected either way — it was recorded before this write (ACK-on-receipt),
         so a lost answer costs the sender a retry, never a message. For a ``202`` that record is the
-        committed ingress row; for the answer to a refused body it is the ``ERROR`` row.
+        committed ingress row; for the answer to a refused body it is the ``ERROR`` row. Before the
+        interim ``100 Continue`` nothing is recorded, since the body is not yet read, so a lost ``100``
+        likewise costs the sender a retry and never a message.
         """
         writer.write(data)
         await asyncio.wait_for(writer.drain(), self._drain_budget() if budget is None else budget)

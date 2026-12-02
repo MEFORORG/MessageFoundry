@@ -586,22 +586,47 @@ def http_digest_selected(s: Mapping[str, Any]) -> bool:
 
 
 def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
-    """Whether Digest is selected, after refusing what cannot stand beside it (BACKLOG #5529).
+    """Whether Digest is selected, after refusing what cannot stand beside it (BACKLOG #5529) and
+    a user or password urllib cannot answer with (vault BACKLOG #7016).
 
     The connectors call this at the top of construction, so a connection this refuses logs no
     insecure-hop crossing or warning first. A refusal later in construction, after the hop gates
-    have run, still can (#5529). :func:`digest_handler_from_settings` calls it again.
+    have run, still can (#5529). :func:`digest_handler_from_settings` runs the same screen again
+    and builds its handler from the values it passed.
     Refuses an unrecognised ``http_auth`` (:func:`http_digest_selected`), and with Digest selected,
     a static ``bearer_token``, ``basic_user``, ``basic_password`` or ``Authorization`` entry in
     ``headers``: beside Digest, a connection configures exactly one HTTP credential. Where such a
     credential is sent it would replace the Digest response on the wire, because urllib lets a
     request header override the one the Digest handler adds; a lone Basic half sends nothing, and
     is refused under the same rule. Also refuses, here rather than late, a SMART or OAuth2 bearer
-    provider beside Digest and a missing Digest user or password. Names settings, never a value.
+    provider beside Digest and a missing or blank Digest user or a missing password.
+
+    Also refuses (vault BACKLOG #7016) an ``http_auth_user`` or ``http_auth_password`` that is
+    not a string, such as a number, boolean or date the environment TOML file holds unquoted, and
+    never coerces one; the refusal's text names the remedy. For the user it covers a value written
+    in code and one ``env()`` supplies. For the password it names the ``MEFOR_VALUE_<KEY>``
+    variable, or under an NSSM service the secrets directory, and never the environment TOML file
+    or an ``env()`` default, which would put a secret in a versioned file or in code. It refuses
+    a user holding anything but printable ASCII (a tab or any other control included) or holding
+    a ``"`` or ending in ``\\``, and a password holding anything but ASCII.
+    urllib writes the user into ``username="..."`` unescaped and hashes the user and the password
+    as ASCII. Among what that does: a ``"``, or a ``\\`` before the closing quote, changes the
+    response's parameters; a CR or LF reaches the ``Authorization`` value; and a non-ASCII user or
+    password fails every answer with an exception that carries the password. A ``\\`` elsewhere
+    builds and is sent unescaped, and a peer that parses the response as RFC 7616 asks reads it as
+    an escape, so a ``DOMAIN\\user`` principal fails there. Not covered here: at least a Digest
+    web proxy's ``proxy_user`` and ``proxy_password``, the realm and nonce in the peer's
+    challenge, and the user's length. Names settings, never a value.
     A signing header named ``Authorization`` is refused later, once the signer is built, by
     :func:`refuse_authorization_signer_beside_credential`."""
+    return _screened_digest_credentials(s) is not None
+
+
+def _screened_digest_credentials(s: Mapping[str, Any]) -> tuple[str, str] | None:
+    """:func:`refuse_http_digest_conflicts`'s screen, returning the Digest user and password it
+    passed, or ``None`` when Digest is not selected."""
     if not http_digest_selected(s):
-        return False
+        return None
     # Read strictly: a non-bool flag raises HttpAuthError naming the connection (#2232).
     _, (_, _, conn), _ = hop_declarations_from_settings(s, HttpAuthError)
     prefix = hop_name_prefix(conn)
@@ -618,12 +643,44 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
             f"{prefix}a connection cannot use BOTH a bearer-token provider and HTTP Digest auth "
             "(mutually exclusive — configure exactly one)"
         )
-    if not str(s.get("http_auth_user") or "") or not str(s.get("http_auth_password") or ""):
+    user, password = s.get("http_auth_user"), s.get("http_auth_password")
+    # Vault BACKLOG #7016; the docstring says why. Tests of type and class only, so nothing
+    # raised can carry a value. The type runs first, so a TOML 0 or false is named as a type,
+    # not reported as missing.
+    if user is not None and not isinstance(user, str):
         raise HttpAuthError(
-            f"{prefix}HTTP Digest auth requires 'http_auth_user' and 'http_auth_password' "
-            "(password via env())"
+            f"{prefix}http_auth_user must be a string, not {type(user).__name__}; pass a str. "
+            "Where env() supplies it, change the value: quote it in the environment TOML file, or "
+            "choose one TOML does not read as a number, boolean or date; drop an env() cast= "
+            "that returns a non-string, and give an env() default= a string"
         )
-    return True
+    # The password's remedy never points a secret at the versioned TOML file or at code.
+    if password is not None and not isinstance(password, str):
+        raise HttpAuthError(
+            # The NSSM route comes early: a stored failure reason is cut at 200 characters.
+            f"{prefix}http_auth_password must be a string, not {type(password).__name__}; "
+            "set MEFOR_VALUE_<KEY> for its env() key (an NSSM service: a file of that name in "
+            "MEFOR_SECRETS_DIRECTORY); either is text. Drop a non-string env() cast=, and remove "
+            "the old value where it is set"
+        )
+    # Blank means spaces only: a user of other whitespace takes the control refusal below.
+    if not user or not password or not user.strip(" "):
+        raise HttpAuthError(
+            f"{prefix}HTTP Digest auth requires a non-blank 'http_auth_user' and an "
+            "'http_auth_password' (password via env())"
+        )
+    if not (user.isascii() and user.isprintable()) or '"' in user or user.endswith("\\"):
+        raise HttpAuthError(
+            f"{prefix}http_auth_user cannot be written into an HTTP Digest response as "
+            'configured; use printable ASCII with no tab or other control, no ", and no '
+            "trailing \\"
+        )
+    if not password.isascii():
+        raise HttpAuthError(
+            f"{prefix}http_auth_password holds a character that is not ASCII, which urllib's "
+            "HTTP Digest answer cannot hash"
+        )
+    return user, password
 
 
 def authorization_credential(s: Mapping[str, Any], *, digest: bool) -> str | None:
@@ -694,7 +751,8 @@ def digest_handler_from_settings(
     a loopback host lifts it, never ``tls_hop_attested`` or ``cleartext_accepted`` (vault BACKLOG #3533
     item 4). A missing user/password is a loud :class:`HttpAuthError` (fail-closed, never a silent
     no-auth request)."""
-    if not refuse_http_digest_conflicts(s):
+    screened = _screened_digest_credentials(s)
+    if screened is None:
         return None
     # The declarations are read strictly: a non-bool flag raises HttpAuthError naming the connection
     # (vault BACKLOG #2232), and the mirrored connection name heads the refusal below.
@@ -716,9 +774,7 @@ def digest_handler_from_settings(
             f"{hop_name_prefix(accept_conn)}HTTP Digest over cleartext http would expose the digest "
             f"credential; refused ({CREDENTIAL_HOP_WAYS_ACROSS})"
         ) from exc
-    # Both are non-empty: refuse_http_digest_conflicts refused a missing one above.
-    user = str(s.get("http_auth_user") or "")
-    password = str(s.get("http_auth_password") or "")
+    user, password = screened
     pwmgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
     # A default-realm entry keyed on the endpoint URL: urllib matches by URL prefix, so the same
     # credential answers whatever realm the server names in its 401 challenge.
@@ -851,8 +907,10 @@ def with_http_digest(
     with a bearer provider (SMART / OAuth2-CC), with a static ``bearer_token``, ``basic_user`` or
     ``basic_password``, with an ``Authorization`` entry in ``headers`` or a signing header named
     ``Authorization`` (#5529), and on REST with ``ech_egress``; refused over cleartext ``http`` to a
-    host off this machine, with no escape (vault BACKLOG #3533 item 4). Mutates ``spec`` in place
-    and returns it."""
+    host off this machine, with no escape (vault BACKLOG #3533 item 4). A user or password urllib
+    cannot write into the Digest response or hash is refused at construction; the rule is on
+    :func:`refuse_http_digest_conflicts` (vault BACKLOG #7016). Mutates ``spec`` in place and
+    returns it."""
     _require_http_spec(spec, "HTTP Digest")
     spec.settings.update(
         {"http_auth": "digest", "http_auth_user": user, "http_auth_password": password}

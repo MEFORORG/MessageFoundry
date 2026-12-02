@@ -1023,6 +1023,19 @@ has met none of the text or HL7 ingress checks, and the Handler cannot see `Cont
 the bytes. The bounded decompressors are listed under *Unpacking a payload* below.
 `tests/test_inbound_http_content_encoding.py` pins each outcome above.
 
+**`Expect: 100-continue` is answered** (BACKLOG #6476). A client that sends the expectation waits a
+short while for the interim answer before it sends its body. It gets `100 Continue` once its
+request has passed the checks made before the body is read: at least the head rules, intake
+authentication and `max_body_bytes`. A request any of them refuses gets that refusal instead, never
+a `100`. A client that stops waiting and sends its body anyway may then see the connection reset
+rather than read the refusal. A `100` is not a promise to accept: a body within `max_body_bytes`
+can still be refused after it is read, at least over the engine's ingress ceiling. Only a single
+`Expect` line whose whole value is `100-continue`, in any case, is answered. At least these get no
+`100` and have their body read as before: an HTTP/1.0 request, a request with an empty body, a
+request whose connection is closing or whose listener began to stop between its head and its body,
+an `Expect` sent on two lines or as a list, since a front end may read only one of them, and any
+other expectation, which is ignored rather than refused `417`.
+
 **Synchronous captured-downstream reply (`reply_from`, ADR 0154 increment B).** Naming `reply_from` makes
 the HTTP turn **block** until the named outbound's reply has been captured **and committed to the store**,
 then returns that reply as the response body — a proxy API rather than a receipt. The **committed row is
@@ -1865,6 +1878,7 @@ one.
 | `headers` | `{}` | extra **static** headers (no secrets — an `env()` ref *inside* the table is refused at load; `env()` for the whole table is fine) |
 | `bearer_token` | — | `Authorization: Bearer …` (a **secret** — supply via `env()`) |
 | `basic_user` / `basic_password` | — | HTTP Basic auth (secrets — via `env()`). Set both or neither; a half pair, a half that resolves empty, a `:` in `basic_user`, or either beside `bearer_token` is refused at construction (BACKLOG #5354) |
+| `http_auth` / `http_auth_user` / `http_auth_password` | — | HTTP Digest, set by `with_http_digest(...)` on REST, SOAP and FHIR (password via `env()`). `http_auth_user` and `http_auth_password` must each be a string. At least some user and password values urllib cannot write into, or hash for, the Digest answer are refused at construction, naming the setting, never the value. The refusal of a value that is not a string names its remedy. Which values are refused and which are not, and what else is refused beside Digest, is on `refuse_http_digest_conflicts` in `messagefoundry/transports/http_auth.py` (vault BACKLOG #7016) |
 | `timeout_seconds` | `30` | per-request timeout, in seconds above zero and at most `2147483` (about 24.8 days, the largest whole number of seconds Windows accepts as a socket timeout): zero, a negative or a larger value is refused when the connection is built, naming the key; set a timeout inside that range (BACKLOG #5959) |
 | `verify_tls` | `true` | TLS cert verification. `false` is MITM-able and is **refused at construction** for a non-loopback host. `MEFOR_ALLOW_INSECURE_TLS` relaxes it to a loud warning **only while `[security].enforcement` is not `enforce`** — the escape is **clamped** (#200, ADR 0092 decision 2) and is therefore **inert on the shipped default**, where the refusal stands with the variable set. `cleartext_accepted` does **not** reach this hop (it has TLS — it is encrypted-but-unauthenticated, not cleartext), and a hop secured by other means is [attested](#attesting-a-hop-secure-tls_hop_attested) instead. A **loopback** URL is allowed unchanged, which is what makes this usable in a lab. None of these reaches a connection that carries a credential, or a static header outside a short allowlist: that is refused in every case ([why](SECURITY-LOOSENING.md#no-escape-sends-a-credential-to-an-unverified-peer)). Nor do they reach a connection that sets `ech_egress`: `false` beside it is refused in every case (vault BACKLOG #2977) |
 | `tls_allow_expired` | `false` | **(#129, ADR 0094)** tolerate an **expired** server cert while the chain's signatures + hostname stay verified (not the other chain certificates' validity periods or a CRL's own window; see the MLLP row) — the narrow alternative to `verify_tls=false`. Same contract as the [MLLP row](#mllp--mllp): **no posture gate and no escape variable covers the setting itself**. It takes one lever away from the revocation gate: a `[tls].crl_file` cannot admit a hop that sets it, so off-box on an enforcing instance only `tls_revocation_attested` with its reason crosses (ADR 0173 §13). It **is reported**: a WARNING at each build, a `tls-allow-expired` line in `messagefoundry check` and a `security_loosenings()` entry, and so `GET /security/posture` (CORRECTED 2026-10-01: this row said `security_loosenings()` never reports it, stale since BACKLOG #333) |
