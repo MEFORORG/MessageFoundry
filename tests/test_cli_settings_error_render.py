@@ -351,6 +351,15 @@ _CREDENTIAL_URLS = {
     "scheme-past-the-old-fixed-list": f"sftp://user:{_CANARY}@host/seed?sig={_CANARY}",
     "before-the-separator": f"{_CANARY}://u@h",
     "before-the-separator-upper-case": f"{_CANARY.upper()}://u@h",
+    # Shapes the scheme test misses, refused by the positive path check (BACKLOG #5110).
+    "one-letter-scheme": f"x://u:{_CANARY}@h/x",
+    "one-letter-scheme-token": f"x://{_CANARY}@h/x",
+    "colon-in-scheme": f"KEY:{_CANARY}://host/x",
+    "scheme-only": f"s3:bucket?sig={_CANARY}",
+    "digit-first-scheme": f"1s://user:{_CANARY}@host/seed",
+    "query-after-a-drive": f"C:/c?sig={_CANARY}",
+    "one-letter-scheme-three-slashes": f"x:///{_CANARY}@h/x",
+    "nul-in-a-drive-path": f"D:/b\x00{_CANARY}",
 }
 
 
@@ -400,10 +409,10 @@ def test_a_url_refusal_is_the_same_text_whatever_the_url(
 
 
 def test_a_seed_dir_refused_as_not_absolute_quotes_no_part_of_the_value() -> None:
-    """``seed_dir``'s second refusal. A value with no ``://`` passes the URL refusal and reaches
-    ``_seed_dir_absolute``. No one-letter scheme here: ``os.path.isabs`` reads that as a Windows
-    drive path, so the value would load."""
-    exc = _refused(DrSettings, "seed_dir", f"user:{_CANARY}@host/seed")
+    """``seed_dir``'s second refusal. A relative value with no ``:`` passes the path-shape refusal
+    and reaches ``_seed_dir_absolute``; one holding a ``:`` past a drive letter is refused first
+    since BACKLOG #5110."""
+    exc = _refused(DrSettings, "seed_dir", f"{_CANARY}@host/seed")
     _assert_quotes_no_canary(exc, "seed_dir", "[dr].seed_dir must be an absolute path, or omitted")
 
 
