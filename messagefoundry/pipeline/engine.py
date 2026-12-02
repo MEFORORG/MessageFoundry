@@ -253,22 +253,24 @@ class _StopSteps:
     cancel count: only a count that rose during the step is a cancel of the stop. That cancel is
     held, and raised by :meth:`finish` in place of any error, which is then logged. A leaked
     CancelledError is a step failure like any other. The first failure is held and raised by
-    :meth:`finish`; each later one is logged when it happens, except that a SystemExit or
-    KeyboardInterrupt replaces a held ordinary error, and is never replaced by a cancel.
+    :meth:`finish`; each later one is logged when it happens. A SystemExit or KeyboardInterrupt
+    replaces a held ordinary error, and is never replaced by a cancel.
 
     A ``barrier`` step is one whose failure or cancel leaves the graph possibly still live: the
     registry runner's stop raises before it cancels the drain side's workers (ADR 0157 Amendment
-    B). The stop then raises what is held at once, so the coordinator is not deregistered and the
-    store is not closed under a live graph. GeneratorExit is not caught either, so a stop coroutine
-    that is being closed runs no further step; what was held is logged then."""
+    B). The stop then raises at once, the barrier's own failure in place of an earlier one, so the
+    coordinator is not deregistered and the store is not closed under a live graph. GeneratorExit
+    is not caught either, so a stop coroutine that is being closed runs no further step; what was
+    held is logged then."""
 
     def __init__(self) -> None:
         self._task = asyncio.current_task()
         # Read at entry: a cancel the caller took before calling stop() is not the stop's, and one
         # a step swallowed still counts at the end.
         self._baseline = self._cancels()
-        self._cancelled = False
+        self._cancel: asyncio.CancelledError | None = None
         self._failure: BaseException | None = None
+        self._failure_label = ""
 
     def _cancels(self) -> int:
         return 0 if self._task is None else self._task.cancelling()
@@ -281,58 +283,61 @@ class _StopSteps:
         except GeneratorExit:
             if self._failure is not None:
                 log.error(
-                    "the engine stop was closed during step %r; a held stop failure is dropped: %s",
+                    "the engine stop was closed during step %r; the failure held from step %r is "
+                    "dropped: %s",
                     label,
+                    self._failure_label,
                     safe_exc(self._failure),
                 )
             raise
         except asyncio.CancelledError as exc:
             if self._cancels() > before:
-                self._cancelled = True
+                self._cancel = self._cancel or exc
             else:
                 leaked = RuntimeError(
                     f"engine stop step {label!r} ended cancelled, though the stop was not cancelled"
                 )
                 leaked.__cause__ = exc
-                self._hold(label, leaked)
+                self._hold(label, leaked, replaces=barrier)
             if barrier:
                 self.finish()
         except BaseException as exc:  # noqa: BLE001 - held, and raised once every step has run
-            self._hold(label, exc)
+            self._hold(label, exc, replaces=barrier or not isinstance(exc, Exception))
             if barrier:
                 self.finish()
 
-    def _hold(self, label: str, exc: BaseException) -> None:
-        held = self._failure
-        if held is None:
-            self._failure = exc
-            return
-        dropped = exc
-        if isinstance(held, Exception) and not isinstance(exc, Exception):
-            self._failure, dropped = exc, held  # an interrupt or exit is never dropped
-        # Rendered, not traced: an inbound stop's OSError can carry a partner file name.
+    def _hold(self, label: str, exc: BaseException, *, replaces: bool) -> None:
+        """Hold ``exc`` as the failure to raise, unless one is already held and ``replaces`` is
+        false; the failure not raised is logged. A held SystemExit or KeyboardInterrupt is never
+        replaced: the only step after one that can raise again is the barrier, which then raises."""
+        held, held_label = self._failure, self._failure_label
+        if held is None or (replaces and isinstance(held, Exception)):
+            self._failure, self._failure_label = exc, label
+            if held is None:
+                return
+            exc, label = held, held_label
+        # safe_exc, as the registry runner renders an inbound stop's failure: no traceback.
         log.error(
-            "engine stop step %r failed while another stop failure was held; this one is logged "
-            "and not raised: %s",
+            "engine stop step %r failed; another stop failure is raised in its place: %s",
             label,
-            safe_exc(dropped),
+            safe_exc(exc),
         )
 
     def finish(self) -> None:
         """Raise what the steps left: SystemExit or KeyboardInterrupt first, then a cancel of the
-        stop, then the first failure."""
+        stop, then the held failure."""
         failure = self._failure
         if failure is not None and not isinstance(failure, Exception):
             raise failure
-        if self._cancelled or self._cancels() > self._baseline:
+        if self._cancel is not None or self._cancels() > self._baseline:
             if failure is not None:
                 # The cancel replaces this error, so it is logged here or not at all.
                 log.error(
-                    "an engine stop step or the store close failed after the stop was cancelled: "
-                    "%s",
+                    "engine stop step %r failed; the stop's cancel is raised in its place: %s",
+                    self._failure_label,
                     safe_exc(failure),
                 )
-            raise asyncio.CancelledError
+            raise self._cancel if self._cancel is not None else asyncio.CancelledError()
         if failure is not None:
             raise failure
 
@@ -4676,8 +4681,9 @@ class Engine:
 
         Each step runs under :class:`_StopSteps`, so a step that raises or is cancelled does not
         skip the steps after it or the store's close; what the steps raised is raised once the
-        close has run. The exception is the registry runner's stop: one that fails or is cancelled
-        may leave the graph live, so the stop raises at once, before any later step or the close.
+        close has run. The exceptions include at least the registry runner's stop: one that fails
+        or is cancelled may leave the graph live, so the stop raises at once, before any later step
+        or the close.
 
         Last, once the store's close has run or raised, this engine's lease on the Transit pools
         is released, once (BACKLOG #3929). A stop that ends before it reaches the close, at that
@@ -4733,8 +4739,10 @@ class Engine:
         retention_kept = crl_kept + _STOP_WAIT_SHARE_SECONDS
         # Every step below runs under its own guard (BACKLOG #8190): one that raises or is cancelled
         # is held, the steps after it still run, and the store still closes. What the steps raised
-        # is raised once the store has closed (_StopSteps.finish). The one exception is the
-        # registry runner's barrier, below.
+        # is raised once the store has closed (_StopSteps.finish). The exceptions include at least
+        # the registry runner's barrier, below, and a stop coroutine closed mid-step. A cancel held
+        # from an early step is not passed on to the registry runner's stop, so that stop runs as
+        # an uncancelled one does and the store can still close after it.
         steps = _StopSteps()
         # Quiesce the active-passive graph supervisor FIRST (Workstream A1) so it can't reconcile (and
         # re-start the graph) while we tear down. A no-op single-node (never spawned). Cooperative: set

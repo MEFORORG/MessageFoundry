@@ -77,9 +77,11 @@ async def _engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Engi
 
 
 async def _close_if_left_open(eng: Engine, closed: list[bool]) -> None:
-    """A failing test must not leave the store's worker thread holding the process open."""
+    """A failing test, or a stop that ended before the close, must not leave the store's worker
+    thread holding the process open, or the engine's Transit pool lease raised."""
     if not closed:
         await eng.store.close()
+    await eng.release_transit_pools(0.0)
 
 
 def _wire(eng: Engine, first: _Step, ran: list[str]) -> None:
@@ -141,8 +143,8 @@ async def test_a_cancel_of_the_stop_in_an_early_step_still_closes_the_store(
     stopping = asyncio.ensure_future(eng.stop())
     try:
         await asyncio.wait_for(entered.wait(), 10)
-        stopping.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        stopping.cancel("the caller's own cancel")
+        with pytest.raises(asyncio.CancelledError, match="the caller's own cancel"):
             await stopping
         assert ran == ["backup", "update check", "intake monitor"]
         assert closed == [True]
@@ -196,9 +198,10 @@ async def test_the_first_failure_is_raised_and_a_later_one_is_logged(
         ):
             await eng.stop()
         assert closed == [True]
-        later = [r for r in caplog.records if "is logged and not raised" in r.getMessage()]
+        later = [r for r in caplog.records if "raised in its place" in r.getMessage()]
         assert len(later) == 1
         assert "second fault" in later[0].getMessage()
+        assert "'update check runner'" in later[0].getMessage(), "the step that raised it"
     finally:
         await _close_if_left_open(eng, closed)
 
@@ -218,7 +221,8 @@ async def test_an_exit_after_an_ordinary_failure_is_what_the_stop_raises(
         ):
             await eng.stop()
         assert closed == [True]
-        assert any("first fault" in r.getMessage() for r in caplog.records), "the error is logged"
+        [logged] = [r for r in caplog.records if "first fault" in r.getMessage()]
+        assert "'backup runner'" in logged.getMessage(), "named by the step that raised it"
     finally:
         await _close_if_left_open(eng, closed)
 
@@ -243,7 +247,8 @@ async def test_a_failed_graph_stop_ends_the_stop_before_the_later_steps_and_the_
         await asyncio.wait_for(entered.wait(), 10)
         stopping.cancel()
     try:
-        expected: type[BaseException] = ValueError if how == "raises" else asyncio.CancelledError
+        # The graph stop's own failure is what the stop raises: the earlier one is only logged.
+        expected: type[BaseException] = RuntimeError if how == "raises" else asyncio.CancelledError
         with pytest.raises(expected):
             await stopping
         assert ran == ["backup", "update check", "registry"]
