@@ -1011,12 +1011,17 @@ from typing import Any
 #: failure is what refuses that pair. Re-derived with ``--write``, from ``605d329d7e840bb8`` to
 #: ``4033184244d47e90``.
 #:
+#: Vault BACKLOG #3771: ``_reauth_redirect``'s default continuation is now the new
+#: ``_routed_path``, the decoded path the request was routed on, encoded once. The snapshot hashes
+#: the helpers a gate calls, so the digest moved. No engine surface changed. Re-derived with
+#: ``--write``, from ``4033184244d47e90`` to ``be04f29ecb86c73b``.
+#:
 #: The digest below covers the surface DISCOVERED from the console's own imports and uses, which is
 #: strictly larger than the five hand-maintained tuples it replaced -- those had drifted, and the
 #: proof is that commit 40a4d5d9 added a REQUIRED ``UploadedFileList.scope`` field the console renders
 #: unconditionally while touching no seam file at all. Regenerate with
 #: ``python scripts/webconsole_seam_snapshot.py --write``; never hand-edit it to silence a gate.
-ENGINE_UI_SEAM: str = "4033184244d47e90"
+ENGINE_UI_SEAM: str = "be04f29ecb86c73b"
 
 
 @dataclass(frozen=True, slots=True)

@@ -33,6 +33,7 @@ import pytest
 
 from messagefoundry.config.models import ConnectorType, Destination, Source
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.tls_policy import HopPosture, active_hop_posture
 from messagefoundry.transports import build_destination, build_source
 from tests._egress_policy import permitting
 
@@ -112,7 +113,11 @@ def test_dialing_destination_builds_with_a_host(
         type=kind,
         settings={**settings, "host": "downstream.example.org"},
     )
-    connector = build_destination(config, egress=EgressSettings(deny_by_default=False))
+    # Under a non-enforcing posture, as serve stamps at [security].enforcement = warn: unstamped, an
+    # off-box cleartext hop is refused at construction (BACKLOG #4527), which would make this control
+    # raise for a reason other than the host.
+    with active_hop_posture(HopPosture(enforcing=False)):
+        connector = build_destination(config, egress=EgressSettings(deny_by_default=False))
     assert connector.host == "downstream.example.org"  # type: ignore[attr-defined]
 
 

@@ -58,6 +58,7 @@ def _scu_cstore(
 ) -> tuple[bool, int | None]:
     """Run a blocking pynetdicom SCU: associate + C-STORE ``data``. Returns
     ``(established, status)`` — ``status`` is the DIMSE C-STORE status (``None`` if not established).
+    An established association that gives no valid status raises ``AssertionError``.
     ``tls_args`` is pynetdicom's ``(client context, server hostname)`` for DICOM-over-TLS."""
     from pydicom import dcmread
     from pynetdicom import AE
@@ -71,6 +72,13 @@ def _scu_cstore(
         return (False, None)
     try:
         status = assoc.send_c_store(ds)
+        # pynetdicom answers an empty Dataset when no valid response came: the association was
+        # aborted or closed, the DIMSE timeout ran out, or the SCP sent an invalid response. Say
+        # so, rather than fail on reading ``Status``.
+        assert "Status" in status, (
+            "no valid C-STORE response: the association ended or timed out before one came, "
+            "or the response was invalid"
+        )
         return (True, int(status.Status))
     finally:
         assoc.release()

@@ -83,8 +83,10 @@ class WireMLLPDriver(MLLPDriver):
             return Exchange(REFUSED, detail=str(exc))
         with sock:
             sock.settimeout(self.timeout)
+            sent = False
             try:
                 sock.sendall(wire)
+                sent = True
                 sock.shutdown(socket.SHUT_WR)
             except TimeoutError:
                 # Not a reset: sendall's timeout bounds the whole send.
@@ -92,7 +94,25 @@ class WireMLLPDriver(MLLPDriver):
                     TIMEOUT, detail="send timed out: the engine did not read it in time"
                 )
             except OSError as exc:
-                return Exchange(RESET, detail=f"send failed: {exc}")
+                # The engine may have answered before the send or the half-close failed (a NAK,
+                # then a close), so read what already arrived, bounded as any reply read is. Best
+                # effort: a reset can discard received bytes on some platforms. Still a reset, which
+                # judge fails whatever the replies; the drain only stops a reply that did arrive
+                # from going unread (BACKLOG #7333).
+                detail = f"send failed: {exc}"
+                if not sent:
+                    # Half-close the side whose send failed, so a peer still reading sees
+                    # end-of-stream rather than holding the drain open for the whole timeout.
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError as closing:
+                        detail += f"; half-close failed: {closing}"
+                drained = _read_replies(sock)
+                if drained.outcome == RESET:
+                    detail += "; then reset"
+                elif drained.outcome not in (REPLY, CLOSED):
+                    detail += f"; then {drained.outcome}: {drained.detail}"
+                return Exchange(RESET, drained.replies, detail)
             return _read_replies(sock)
 
     def inject(self, payloads: Sequence[bytes]) -> list[Injection]:

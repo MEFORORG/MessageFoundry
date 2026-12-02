@@ -710,6 +710,15 @@ def test_generic_inbound_poll_refused_when_enforcing() -> None:
         DatabaseSource(_generic_source())
 
 
+def test_generic_inbound_poll_unstamped_fails_closed() -> None:
+    # The inbound cell shares InsecureHopGuard, so an unstamped build is judged as enforcing there
+    # too (BACKLOG #4527), naming the missing posture; a stamped non-enforcing one is the control.
+    with pytest.raises(InsecureHopRefused, match="no hop posture was stamped"):
+        DatabaseSource(_generic_source())
+    with active_hop_posture(STAGING_PHI):
+        assert DatabaseSource(_generic_source())
+
+
 def test_generic_refused_on_an_enforcing_synthetic_instance() -> None:
     # ADR 0153 removed is_phi from the authority, so the refusal keys on the enforcement dial alone --
     # an enforcing instance refuses this hop whether or not it declares itself PHI-carrying.
@@ -876,10 +885,12 @@ def test_generic_non_enforcing_instance_warns() -> None:
         assert DatabaseDestination(_generic_dest())
 
 
-def test_generic_unstamped_posture_is_a_noop() -> None:
-    # Identical semantics to every other InsecureHopGuard cell: the enforced build_check gate is the
-    # authority, so a live-serve rebuild / direct embedding must not re-refuse what it already vetted.
-    assert DatabaseDestination(_generic_dest())
+def test_generic_unstamped_posture_fails_closed() -> None:
+    # Identical semantics to every other InsecureHopGuard cell: an unstamped build (a direct test or
+    # embedding; serve's live builds stamp) is judged as enforcing since BACKLOG #4527, so the
+    # off-box generic hop with no TLS keyword is refused, naming the missing posture. It used to no-op.
+    with pytest.raises(InsecureHopRefused, match="no hop posture was stamped"):
+        DatabaseDestination(_generic_dest())
 
 
 def test_generic_send_reasserts_at_the_byte_crossing() -> None:
@@ -887,7 +898,8 @@ def test_generic_send_reasserts_at_the_byte_crossing() -> None:
     so this backstop can only ever fire as a tripwire -- what it has to prove is that ``send()``
     consults the guard BEFORE any I/O, not that a normally-built destination raises. So the guard is
     swapped for a refusing one and the send must not reach the pool (no aioodbc import, no bind)."""
-    dest = DatabaseDestination(_generic_dest())  # unstamped posture -> the construction gate no-ops
+    with active_hop_posture(STAGING_PHI):  # a non-enforcing posture -> the construction gate warns
+        dest = DatabaseDestination(_generic_dest())
     assert dest._cleartext_guard is not None
     with active_hop_posture(PROD_PHI):
         refusing = generic_cleartext_hop_guard(

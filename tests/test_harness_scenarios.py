@@ -11,6 +11,7 @@ it names one, its sink. Also covers the driver/sink/endpoint/registry plumbing a
 from __future__ import annotations
 
 import importlib
+import re
 import threading
 import time
 from collections.abc import Iterator, Sequence
@@ -408,6 +409,33 @@ def test_endpoint_resolution_order_is_override_then_environment_then_default() -
         Endpoints({"mllp_in": "x"}).port("mllp_in")
     with pytest.raises(ValueError, match="out of the port range"):
         Endpoints({"mllp_in": "70000"}).port("mllp_in")
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+@pytest.mark.parametrize("key", ["mllp_in", "host", "file_in"])
+def test_a_blank_environment_value_is_refused_not_defaulted(key: str, blank: str) -> None:
+    """BACKLOG #7328: a variable set blank fell back to the default, where the engine keeps it as a
+    value and so never reaches the graph's default. It is refused now, by value() itself, so a
+    caller that skips validate() cannot aim a driver or sink at the working directory."""
+    from messagefoundry.config.environments import environment_values_from_bytes
+
+    name = f"MEFOR_VALUE_HARNESS_{key.upper()}"
+    engine = environment_values_from_bytes(None, path=Path("dev.toml"), environ={name: blank})
+    # The engine keeps the blank as a value, so the harness must not default it either.
+    assert engine[f"harness_{key}"] == blank
+    eps = Endpoints(environ={name: blank})
+    message = f"harness endpoint '{key}' is set blank by {name}"
+    with pytest.raises(ValueError, match=re.escape(message)):
+        eps.value(key)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        eps.validate()
+    # An override still wins over the blank variable, and an unset variable still defaults.
+    assert Endpoints({key: "x"}, environ={name: blank}).value(key) == "x"
+    assert Endpoints(environ={}).value(key) == endpoints.registry()[key].default
+    # A blank override is refused the same way, never passed through.
+    blank_override = Endpoints({key: blank}, environ={})
+    with pytest.raises(ValueError, match=re.escape(f"'{key}' is set blank by its override")):
+        blank_override.validate()
 
 
 def test_the_cli_refuses_a_malformed_endpoint(capsys: pytest.CaptureFixture[str]) -> None:

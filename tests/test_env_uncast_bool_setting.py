@@ -27,6 +27,7 @@ from messagefoundry.auth.trust_anchors import registry_anchor_specs
 from messagefoundry.config import wiring
 from messagefoundry.config.models import bool_setting
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.tls_policy import HopPosture
 from messagefoundry.config.wiring import (
     _COMPOSER_BOOL_SETTINGS,
     MLLP,
@@ -1236,11 +1237,13 @@ def test_the_build_check_refuses_a_capture_with_no_reply_once_resolved(tmp_path:
     )
 
     def check(spelling: str) -> None:
+        # A non-enforcing posture, as serve stamps at [security].enforcement = warn: unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527).
         build_check_registry(
             reg,
             inbound_bind_host="127.0.0.1",
             env_values={"flag": spelling},
             egress=EgressSettings(deny_by_default=False),
+            posture=HopPosture(enforcing=False),
         )
 
     with pytest.raises(WiringError, match="requires expect_reply=True"):
