@@ -46,6 +46,16 @@ async def _is_open(store: MessageStore, subject: str) -> bool:
     return bool(rows)
 
 
+async def _cancel_this_stop() -> None:
+    """What the monitor passing a cancel of Engine.stop on looks like: the stopping task is itself
+    cancelled. A bare ``raise CancelledError`` with no cancel of the task is a leak, which
+    Engine.stop reads as a step failure (BACKLOG #8190)."""
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    await asyncio.sleep(0)
+
+
 def _sweeper(store: MessageStore, node: str | None) -> IntakeBoundMonitor:
     """A live process's monitor: its own depth is fine, and it sweeps the shared store."""
     return IntakeBoundMonitor(
@@ -421,7 +431,7 @@ async def test_a_cancel_passed_on_by_the_monitor_still_lets_the_engine_close_the
     class _CancelledStop:
         async def stop(self) -> None:
             await real_monitor.stop()
-            raise asyncio.CancelledError
+            await _cancel_this_stop()
 
     engine._intake_monitor = cast(IntakeBoundMonitor, _CancelledStop())
     closed: list[bool] = []
@@ -461,7 +471,7 @@ async def test_a_later_teardown_step_that_raises_still_closes_the_store(
         async def stop(self) -> None:
             await real_monitor.stop()
             if monitor_cancels:
-                raise asyncio.CancelledError
+                await _cancel_this_stop()
 
     engine._intake_monitor = cast(IntakeBoundMonitor, _MaybeCancelledStop())
     real_drain = engine.drain_config_writes
@@ -547,7 +557,7 @@ async def test_a_store_close_that_raises_does_not_replace_the_deferred_cancel(
     class _CancelledStop:
         async def stop(self) -> None:
             await real_monitor.stop()
-            raise asyncio.CancelledError
+            await _cancel_this_stop()
 
     engine._intake_monitor = cast(IntakeBoundMonitor, _CancelledStop())
     real_close = engine.store.close
@@ -681,7 +691,9 @@ async def test_engine_stop_keeps_the_right_exception_when_the_close_also_raises(
 
     async def drain(timeout: float) -> None:
         await real_drain(timeout)
-        if step_raises is not None:
+        if step_raises is asyncio.CancelledError:
+            await _cancel_this_stop()
+        elif step_raises is not None:
             raise step_raises
 
     monkeypatch.setattr(engine, "drain_config_writes", drain)

@@ -10,11 +10,12 @@ Handler graph.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -241,6 +242,99 @@ class _StopBudget:
         """The event-loop time a wait that splits its own share must end by, with ``kept``
         seconds held back for the steps after it; None with no budget."""
         return None if self._deadline is None else StopDeadline(self._deadline - kept)
+
+
+class _StopSteps:
+    """The guard :meth:`Engine.stop` runs each of its steps under (BACKLOG #8190).
+
+    A step that raises or is cancelled does not skip the steps after it, the store's close above
+    all, so the guard is per step, as the managed lifespan's teardown is. A cancel of the stop is
+    told apart from a CancelledError a step leaked from a task of its own by the stopping task's
+    cancel count: only a count that rose during the step is a cancel of the stop. That cancel is
+    held, and raised by :meth:`finish` in place of any error, which is then logged. A leaked
+    CancelledError is a step failure like any other. The first failure is held and raised by
+    :meth:`finish`; each later one is logged when it happens, except that a SystemExit or
+    KeyboardInterrupt replaces a held ordinary error, and is never replaced by a cancel.
+
+    A ``barrier`` step is one whose failure or cancel leaves the graph possibly still live: the
+    registry runner's stop raises before it cancels the drain side's workers (ADR 0157 Amendment
+    B). The stop then raises what is held at once, so the coordinator is not deregistered and the
+    store is not closed under a live graph. GeneratorExit is not caught either, so a stop coroutine
+    that is being closed runs no further step; what was held is logged then."""
+
+    def __init__(self) -> None:
+        self._task = asyncio.current_task()
+        # Read at entry: a cancel the caller took before calling stop() is not the stop's, and one
+        # a step swallowed still counts at the end.
+        self._baseline = self._cancels()
+        self._cancelled = False
+        self._failure: BaseException | None = None
+
+    def _cancels(self) -> int:
+        return 0 if self._task is None else self._task.cancelling()
+
+    @contextlib.contextmanager
+    def step(self, label: str, *, barrier: bool = False) -> Iterator[None]:
+        before = self._cancels()
+        try:
+            yield
+        except GeneratorExit:
+            if self._failure is not None:
+                log.error(
+                    "the engine stop was closed during step %r; a held stop failure is dropped: %s",
+                    label,
+                    safe_exc(self._failure),
+                )
+            raise
+        except asyncio.CancelledError as exc:
+            if self._cancels() > before:
+                self._cancelled = True
+            else:
+                leaked = RuntimeError(
+                    f"engine stop step {label!r} ended cancelled, though the stop was not cancelled"
+                )
+                leaked.__cause__ = exc
+                self._hold(label, leaked)
+            if barrier:
+                self.finish()
+        except BaseException as exc:  # noqa: BLE001 - held, and raised once every step has run
+            self._hold(label, exc)
+            if barrier:
+                self.finish()
+
+    def _hold(self, label: str, exc: BaseException) -> None:
+        held = self._failure
+        if held is None:
+            self._failure = exc
+            return
+        dropped = exc
+        if isinstance(held, Exception) and not isinstance(exc, Exception):
+            self._failure, dropped = exc, held  # an interrupt or exit is never dropped
+        # Rendered, not traced: an inbound stop's OSError can carry a partner file name.
+        log.error(
+            "engine stop step %r failed while another stop failure was held; this one is logged "
+            "and not raised: %s",
+            label,
+            safe_exc(dropped),
+        )
+
+    def finish(self) -> None:
+        """Raise what the steps left: SystemExit or KeyboardInterrupt first, then a cancel of the
+        stop, then the first failure."""
+        failure = self._failure
+        if failure is not None and not isinstance(failure, Exception):
+            raise failure
+        if self._cancelled or self._cancels() > self._baseline:
+            if failure is not None:
+                # The cancel replaces this error, so it is logged here or not at all.
+                log.error(
+                    "an engine stop step or the store close failed after the stop was cancelled: "
+                    "%s",
+                    safe_exc(failure),
+                )
+            raise asyncio.CancelledError
+        if failure is not None:
+            raise failure
 
 
 #: How long a connection flag toggle waits for the lock, then again for the store (BACKLOG #2623). A
@@ -4580,10 +4674,15 @@ class Engine:
         they wait for (the owner ruled on 2026-11-22 that the budget wins).
         docs/SERVICE.md, *Start / stop / status*, says what each cut loses.
 
+        Each step runs under :class:`_StopSteps`, so a step that raises or is cancelled does not
+        skip the steps after it or the store's close; what the steps raised is raised once the
+        close has run. The exception is the registry runner's stop: one that fails or is cancelled
+        may leave the graph live, so the stop raises at once, before any later step or the close.
+
         Last, once the store's close has run or raised, this engine's lease on the Transit pools
-        is released, once (BACKLOG #3929). A stop that raises before it reaches the close keeps the
-        lease, since the store and the graph may still be using the pools; a later stop that
-        reaches the close releases it. It waits for the pools' running calls only when the steps
+        is released, once (BACKLOG #3929). A stop that ends before it reaches the close, at that
+        barrier or because its coroutine is closed, keeps the lease, since the store and the graph may still be using the pools; a later
+        stop that reaches the close releases it. It waits for the pools' running calls only when the steps
         ended or raised an ordinary error; a cancel, KeyboardInterrupt or SystemExit gets no
         wait."""
         budget = _StopBudget(budget_seconds)
@@ -4632,6 +4731,11 @@ class Engine:
         watch_kept = alert_kept + _STOP_WAIT_SHARE_SECONDS + config_kept
         crl_kept = watch_kept + _STOP_WAIT_SHARE_SECONDS + STOP_FLOOR_SECONDS
         retention_kept = crl_kept + _STOP_WAIT_SHARE_SECONDS
+        # Every step below runs under its own guard (BACKLOG #8190): one that raises or is cancelled
+        # is held, the steps after it still run, and the store still closes. What the steps raised
+        # is raised once the store has closed (_StopSteps.finish). The one exception is the
+        # registry runner's barrier, below.
+        steps = _StopSteps()
         # Quiesce the active-passive graph supervisor FIRST (Workstream A1) so it can't reconcile (and
         # re-start the graph) while we tear down. A no-op single-node (never spawned). Cooperative: set
         # the stop event and let any in-flight reconcile finish under the lock (so we never abandon a
@@ -4646,152 +4750,138 @@ class Engine:
             self._graph_wake.set()
             supervisor = self._graph_supervisor
             self._graph_supervisor = None
-            try:
-                await asyncio.wait_for(supervisor, timeout=_GRAPH_SUPERVISOR_STOP_SECONDS)
-            except TimeoutError:
-                # wait_for already cancelled the task on timeout; absorb its cancellation.
-                await asyncio.gather(supervisor, return_exceptions=True)
-        retention_cancelled = False
+            with steps.step("graph supervisor"):
+                try:
+                    await asyncio.wait_for(supervisor, timeout=_GRAPH_SUPERVISOR_STOP_SECONDS)
+                except TimeoutError:
+                    # wait_for already cancelled the task on timeout; absorb its cancellation.
+                    await asyncio.gather(supervisor, return_exceptions=True)
         if self._retention_runner is not None:
             retention = self._retention_runner
-            try:
+            # BACKLOG #6526: the retention stop passes a cancel of this stop on once its own
+            # bounded wait ends; the guard holds it until the store has closed.
+            with steps.step("retention runner"):
                 await retention.stop(
                     timeout=budget.wait(retention.stop_timeout_seconds, kept=retention_kept)
                 )
-            except asyncio.CancelledError:
-                # BACKLOG #6526: the retention stop passes a cancel of this stop on once its own
-                # bounded wait ends. It is held, as the intake monitor's below is, so this stop
-                # still closes the store, and raised once the store has closed. A cancel that
-                # lands in a later step before the guarded teardown still leaves at once.
-                retention_cancelled = True
         if self._backup_runner is not None:
-            await self._backup_runner.stop()
+            with steps.step("backup runner"):
+                await self._backup_runner.stop()
         if self._cert_expiry_runner is not None:
-            await self._cert_expiry_runner.stop()
+            with steps.step("certificate expiry runner"):
+                await self._cert_expiry_runner.stop()
         if self._crl_reload_runner is not None:
             crl = self._crl_reload_runner
-            await crl.stop(timeout=budget.wait(crl.stop_timeout_seconds, kept=crl_kept))
-            self._crl_reload_runner = None
+            with steps.step("CRL reload runner"):
+                await crl.stop(timeout=budget.wait(crl.stop_timeout_seconds, kept=crl_kept))
+                self._crl_reload_runner = None
         if self._log_forward_watch is not None:
-            await self._log_forward_watch.stop()
-            self._log_forward_watch = None
+            with steps.step("log forwarding watch"):
+                await self._log_forward_watch.stop()
+                self._log_forward_watch = None
         if self._secret_rotation_runner is not None:
-            await self._secret_rotation_runner.stop()
+            with steps.step("secret rotation runner"):
+                await self._secret_rotation_runner.stop()
         if self._update_check_runner is not None:
-            await self._update_check_runner.stop()
+            with steps.step("update check runner"):
+                await self._update_check_runner.stop()
         # Stop the leader sweep before deregistering membership (it consults the coordinator's gate, so
         # it must quiesce while the coordinator is still up). A no-op when single-node (never spawned).
         if self._leader_maintenance is not None:
-            await self._leader_maintenance.stop()
+            with steps.step("leader maintenance"):
+                await self._leader_maintenance.stop()
         # Stop the config-convergence loop before the coordinator (it polls the coordinator's cached
         # version). A no-op when single-node (never spawned).
         if self._config_convergence is not None:
-            await self._config_convergence.stop()
+            with steps.step("config convergence"):
+                await self._config_convergence.stop()
         # Stop the transform-state convergence loop before the coordinator/pool tear down (it polls the
         # store). A no-op when single-node (never spawned). (Track B Step 6b.)
         if self._state_convergence is not None:
-            await self._state_convergence.stop()
-            self._state_convergence = None
+            with steps.step("state convergence"):
+                await self._state_convergence.stop()
+                self._state_convergence = None
         if self._reference_runner is not None:
-            await self._reference_runner.stop()
+            with steps.step("reference sync runner"):
+                await self._reference_runner.stop()
         if self._registry_runner is not None:
-            await self._registry_runner.stop()
+            # A barrier: a stop that fails or is cancelled raises before the graph's workers are
+            # cancelled, so its listener may still be live. Nothing below may run then: not the
+            # gate's release, the GCM settle or the coordinator's deregistration, and not the
+            # store's close (ADR 0157 Amendment B).
+            with steps.step("registry runner", barrier=True):
+                await self._registry_runner.stop()
         # After the graph, so the listeners are already closed when the monitor opens the gate on its
-        # way out; stopping it first would let a paused listener read again during shutdown.
-        # A count, not a flag, as in IntakeBoundMonitor.stop: a cancel of this stop from any step
-        # below is held until the store has closed, then raised in place of any error.
-        me = asyncio.current_task()
-        baseline = me.cancelling() if me is not None else 0
-        monitor_cancelled = False
+        # way out; stopping it first would let a paused listener read again during shutdown. The
+        # monitor passes a cancel of this stop on once its gate is open (BACKLOG #3269).
         if self._intake_monitor is not None:
             monitor, self._intake_monitor = self._intake_monitor, None
-            try:
+            with steps.step("intake monitor"):
                 await monitor.stop()
-            except asyncio.CancelledError:
-                # The monitor passes a cancel of this stop on once its gate is open (BACKLOG
-                # #3269). Finish the teardown below first, so the store still drains and closes.
-                monitor_cancelled = True
-        # The rest of the teardown is guarded (BACKLOG #3269): the store closes even if a later step
-        # raises or is cancelled. A pending cancel is raised last, in place of any error a step or the
-        # close raised, which is then logged. A SystemExit or KeyboardInterrupt is never replaced.
-        cancelled = monitor_cancelled or retention_cancelled
-        failure: BaseException | None = None
-        try:
-            # Vault BACKLOG #2613: after the graph, so a clear raised here does not say a graph that is
-            # still serving has gone, and ahead of the alert-state drain, which gives its write a chance.
-            if self.on_graph_stopped is not None:
+        # Vault BACKLOG #2613: after the graph, so a clear raised here does not say a graph that is
+        # still serving has gone, and ahead of the alert-state drain, which gives its write a chance.
+        if self.on_graph_stopped is not None:
+            with steps.step("graph-stopped callback"):
                 try:
                     self.on_graph_stopped()
                 except Exception as exc:  # noqa: BLE001 - a stop must go on to close the store
                     log.warning("a graph-stopped callback failed: %s", type(exc).__name__)
-            # Vault BACKLOG #2742: after the graph, so a script refused during the drain is still
-            # reported by the watch's last pass. That pass may write an audit row and raise an alert,
-            # so it runs while the store is open, and ahead of the alert-state drain at the end.
-            if self._remote_debug_watch is not None:
+        # Vault BACKLOG #2742: after the graph, so a script refused during the drain is still
+        # reported by the watch's last pass. That pass may write an audit row and raise an alert,
+        # so it runs while the store is open, and ahead of the alert-state drain at the end.
+        if self._remote_debug_watch is not None:
+            with steps.step("remote-debug refusal watch"):
                 await self._remote_debug_watch.stop(deadline=budget.deadline(kept=watch_kept))
                 self._remote_debug_watch = None
-            # Settle the GCM invocation bound only AFTER the message graph has quiesced. stop() spends the
-            # unused remainder of this process's reserved block and unhooks the refill signal, so anything
-            # that encrypts after it runs is charged against no reservation with no checkpointer left to
-            # refill one. The registry runner is what drives those encrypts, so settling ahead of it would
-            # silently under-count every write performed during the shutdown drain.
-            if self._gcm_invocation_runner is not None:
+        # Settle the GCM invocation bound only AFTER the message graph has quiesced. stop() spends the
+        # unused remainder of this process's reserved block and unhooks the refill signal, so anything
+        # that encrypts after it runs is charged against no reservation with no checkpointer left to
+        # refill one. The registry runner is what drives those encrypts, so settling ahead of it would
+        # silently under-count every write performed during the shutdown drain.
+        if self._gcm_invocation_runner is not None:
+            with steps.step("GCM invocation runner"):
                 await self._gcm_invocation_runner.stop()
                 self._gcm_invocation_runner = None
+        with steps.step("cipher refusal alert"):
             self._disarm_cipher_refusal_alert()
+        with steps.step("seal page"):
             self._disarm_seal_page()
-            # Deregister cluster membership after the runner has quiesced but before the store closes (the
-            # coordinator marks its node left over the same pool). stop() is idempotent and safe even if
-            # start() raised (then there's just nothing to cancel). NullCoordinator is a no-op.
-            # ADR 0157 Inc 5: drop the edge-trigger BEFORE stopping the coordinator, so a clean
-            # step-down cannot fire a wake into a supervisor that is already gone.
-            if isinstance(self._coordinator, _SupportsDemoteHook):
+        # Deregister cluster membership after the runner has quiesced but before the store closes (the
+        # coordinator marks its node left over the same pool). stop() is idempotent and safe even if
+        # start() raised (then there's just nothing to cancel). NullCoordinator is a no-op.
+        # ADR 0157 Inc 5: drop the edge-trigger BEFORE stopping the coordinator, so a clean
+        # step-down cannot fire a wake into a supervisor that is already gone.
+        if isinstance(self._coordinator, _SupportsDemoteHook):
+            with steps.step("coordinator demote hook"):
                 self._coordinator.set_on_demote(None)
+        with steps.step("coordinator"):
             await self._coordinator.stop()
-            # Cancel the background pool warm-up if still running (best-effort; the store is about to close).
-            # It releases any connections it holds in its own finally, but at shutdown the pool closes anyway.
-            if self._warm_pool_task is not None:
+        # Cancel the background pool warm-up if still running (best-effort; the store is about to close).
+        # It releases any connections it holds in its own finally, but at shutdown the pool closes anyway.
+        if self._warm_pool_task is not None:
+            with steps.step("pool warm-up"):
                 self._warm_pool_task.cancel()
                 await asyncio.gather(self._warm_pool_task, return_exceptions=True)
                 self._warm_pool_task = None
-            # A config write whose caller was cancelled is still running, and its row needs the store
-            # (BACKLOG #2623). Under the managed API lifespan a drain has already run, bounded by its
-            # shutdown budget (BACKLOG #3191), and closed the gate. A write it left running gets only
-            # the short late wait here, inside this step's reserve; with none running it costs nothing.
-            # A caller whose shutdown ran no drain gets the fixed bound.
+        # A config write whose caller was cancelled is still running, and its row needs the store
+        # (BACKLOG #2623). Under the managed API lifespan a drain has already run, bounded by its
+        # shutdown budget (BACKLOG #3191), and closed the gate. A write it left running gets only
+        # the short late wait here, inside this step's reserve; with none running it costs nothing.
+        # A caller whose shutdown ran no drain gets the fixed bound.
+        with steps.step("config write drain"):
             await self.drain_config_writes(
                 _CONFIG_WRITE_LATE_DRAIN_SECONDS
                 if self._config_writes_closed
                 else _CONFIG_WRITE_DRAIN_SECONDS
             )
-            # Clears raised on the way out are background writes: an unpinned cluster node's intake
-            # alerts (BACKLOG #2272) and the coordinator's leadership release. Give them a bounded chance
-            # to land before the store closes. Last, so it covers every stop step above.
-            drain = getattr(self._alert_sink, "drain_state", None)
-            if drain is not None:
+        # Clears raised on the way out are background writes: an unpinned cluster node's intake
+        # alerts (BACKLOG #2272) and the coordinator's leadership release. Give them a bounded chance
+        # to land before the store closes. Last, so it covers every stop step above.
+        drain = getattr(self._alert_sink, "drain_state", None)
+        if drain is not None:
+            with steps.step("alert-state drain"):
                 await drain(budget.wait(_ALERT_STATE_DRAIN_SECONDS, kept=alert_kept))
-        except asyncio.CancelledError:
-            cancelled = True
-        except BaseException as exc:  # noqa: BLE001 - held until the store closes, then re-raised
-            failure = exc
         self._store_close_reached = True  # stop() releases the Transit pool lease from here on
-        try:
+        with steps.step("store close"):
             await self.store.close()
-        except Exception as exc:
-            if failure is None:
-                failure = exc
-            else:
-                log.exception("the store close failed after an engine stop step failed")
-        cancelled = cancelled or (me is not None and me.cancelling() > baseline)
-        if failure is not None and not isinstance(failure, Exception):
-            raise failure  # SystemExit, KeyboardInterrupt: never swallowed by a cancel
-        if cancelled:
-            if failure is not None:
-                # The cancel replaces this error, so it is logged here or not at all.
-                log.error(
-                    "an engine stop step or the store close failed after the stop was cancelled",
-                    exc_info=failure,
-                )
-            raise asyncio.CancelledError
-        if failure is not None:
-            raise failure
+        steps.finish()
