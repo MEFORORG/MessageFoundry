@@ -637,6 +637,31 @@ _WS_FRAME_SECONDS = 1.0  # one /ws/stats frame this often; the caller is re-reso
 
 _CONNECTION_NAME_ADAPTER: TypeAdapter[str] = TypeAdapter(ConnectionName)
 
+#: What :func:`_parse_json_body` returns for a body that is not JSON, and for an empty one.
+_UNPARSEABLE: Final = object()
+_EMPTY_BODY: Final = object()
+
+#: The request body ``POST /connections/{name}/flag`` reads itself (BACKLOG #6638), declared to
+#: OpenAPI as FastAPI would have declared the model it used to take.
+_FLAG_REQUEST_OPENAPI: Final[dict[str, Any]] = {
+    "requestBody": {
+        "required": True,
+        "content": {"application/json": {"schema": ConnectionFlagRequest.model_json_schema()}},
+    }
+}
+
+
+def _parse_json_body(raw: bytes) -> object:
+    """``raw`` decoded as JSON, :data:`_EMPTY_BODY` when it is empty, or :data:`_UNPARSEABLE`. One
+    parse, so a route's scope check and its model read the same value (a duplicated key included).
+    A body over the size limit never reaches here (``_limit_request_body``)."""
+    if not raw:
+        return _EMPTY_BODY
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return _UNPARSEABLE
+
 
 def _valid_connection_name(value: str) -> bool:
     """Whether ``value`` passes the ``ConnectionName`` rule the ``reveal`` query is validated by.
@@ -2525,6 +2550,15 @@ def _posture_loosenings(
     # stash-or-default pattern — settings-scoped, so this route reports it completely even with no
     # graph loaded, unlike the connection-scoped cleartext_accepted set below.
     alerts_settings = getattr(state, "alerts_settings", None) or AlertsSettings()
+    if visible is not None and any(rule.id is not None for rule in alerts_settings.rules):
+        # BACKLOG #6638 item 1: a rule's id is operator free text that may name a connection, and
+        # GET /alerts/rules shows a channel-scoped caller no id, so the reminder entry labels each
+        # rule by its position alone for such a reader.
+        alerts_settings = alerts_settings.model_copy(
+            update={
+                "rules": [rule.model_copy(update={"id": None}) for rule in alerts_settings.rules]
+            }
+        )
     # BACKLOG #1004: [secret_rotation] carries the store DEK's calendar-expiry opt-out. Same
     # stash-or-default pattern — settings-scoped, so this route reports it completely with no graph.
     secret_rotation_settings = (
@@ -5911,8 +5945,9 @@ def create_app(
         only for an inbound in its own scope that the graph holds, in at least ``loosenings``,
         ``static_credential_hops``, ``security``'s static-credential opt-outs and the audit row.
         ``loosenings_scope`` and ``static_credential_hops_scope`` then say the reading is narrowed.
-        The rest is shown whole, and some of it is operator free text, such as an alert rule's id or
-        an attestation reason, which may name a connection."""
+        An alert rule is labelled by its position alone, with no ``id``, as ``GET /alerts/rules``
+        shows it no id (BACKLOG #6638). The rest is shown whole, and some of it is operator free
+        text, such as an attestation reason, which may name a connection."""
         # The live cipher posture (on/off + key fingerprint only). cipher_info() is the public Store
         # accessor — the route never touches engine.store._cipher.
         info = engine.store.cipher_info()
@@ -6748,7 +6783,76 @@ def create_app(
             engine, identity, name, "restart", client=client_ip(request)
         )
 
-    @app.post("/connections/{name}/flag")
+    async def _refuse_connection_flag(
+        engine: Engine, identity: Identity, name: str, direction: object, client: str | None
+    ) -> None:
+        """The flag routes' one scope refusal: :func:`_deny_connection` for a channel-scoped
+        caller's target it may not flag, and nothing for any other caller (BACKLOG #1152, #3378).
+
+        ``direction`` is whatever the request carried, unvalidated, so a caller's direction that
+        names neither side is refused here, audited, before any validation can answer 422 (BACKLOG
+        #6638). The JSON route and the web console's flag route both call this, the console across
+        the seam, so the refusal is written once."""
+        if identity.allowed_channels is None:
+            return
+        rr = engine.registry_runner
+        wrong_direction = direction != "inbound"
+        if (
+            wrong_direction
+            or not identity.can_access_channel(name)
+            # inbound_names(), as the engine's own guard reads it: an engine shard's view holds only
+            # its own inbounds, and a caller's in-scope inbound on a sibling is no denial.
+            or (rr is not None and name not in rr.registry.inbound_names())
+        ):
+            await _deny_connection(
+                engine,
+                identity,
+                name,
+                client,
+                # The row's marker, for a row that names an in-scope inbound (BACKLOG #3378).
+                flag_direction_not_inbound=wrong_direction,
+            )
+
+    @app.post("/connections/{name}/flag", openapi_extra=_FLAG_REQUEST_OPENAPI)
+    async def connection_flag_route(
+        # Not annotated, and the body is read here rather than declared: FastAPI validates both
+        # before the handler runs, so a channel-scoped caller's malformed name or body answered 422
+        # with no denial row (BACKLOG #6638). The scope refusal runs first; the name rule and the
+        # body model then answer the 422 they answered before.
+        name: str,
+        request: Request,
+        engine: Engine = Depends(_get_engine),
+        identity: Identity = Depends(require_paced(Permission.CONFIG_DEPLOY)),
+    ) -> dict[str, object]:
+        """``POST /connections/{name}/flag``: the scope refusal, then the request's validation,
+        then :func:`set_connection_flag`, which says what the toggle does."""
+        body = _parse_json_body(await request.body())
+        direction = body.get("direction") if isinstance(body, dict) else None
+        await _refuse_connection_flag(engine, identity, name, direction, client_ip(request))
+        errors: list[Any] = []
+        try:
+            _CONNECTION_NAME_ADAPTER.validate_python(name)
+        except ValidationError as exc:
+            errors += [
+                {**err, "loc": ("path", "name", *err["loc"])}
+                for err in exc.errors(include_url=False)
+            ]
+        req: ConnectionFlagRequest | None = None
+        if body is _EMPTY_BODY:
+            errors.append({"type": "missing", "loc": ("body",), "msg": "Field required"})
+        elif body is _UNPARSEABLE:
+            errors.append({"type": "json_invalid", "loc": ("body",), "msg": "JSON decode error"})
+        else:
+            try:
+                req = ConnectionFlagRequest.model_validate(body)
+            except ValidationError as exc:
+                errors += [
+                    {**err, "loc": ("body", *err["loc"])} for err in exc.errors(include_url=False)
+                ]
+        if errors or req is None:
+            raise RequestValidationError(errors)
+        return await set_connection_flag(name, req, request, engine=engine, identity=identity)
+
     async def set_connection_flag(
         name: ConnectionName,
         req: ConnectionFlagRequest,
@@ -6771,37 +6875,23 @@ def create_app(
 
         A channel-scoped caller may flag only an inbound in its own scope (BACKLOG #1152). Every
         other target gets :func:`_deny_connection`, the per-name routes' one refusal, before the
-        engine looks the name up, so a 200 against a 409 cannot tell it which names exist.
+        engine looks the name up, so a 200 against a 409 cannot tell it which names exist. The JSON
+        route and the console's flag route give it before they validate the request
+        (:func:`_refuse_connection_flag`, BACKLOG #6638).
 
-        The test is written here rather than through :func:`_resolve_connection`, which the other
-        per-name routes share, because the two ask whether a name exists in different sets
-        (BACKLOG #3378). Those routes act on this process's runner, so they read its own inbounds.
-        The flag lives in the store, so this one reads ``inbound_names()``, every inbound in the
-        deployment, and a caller's in-scope inbound on a sibling engine shard is no denial. Both
-        give the same refusal for an outbound and for a name outside the scope, and so does the web
-        console's flag route for a direction that names neither side. A change to that refusal has
-        to be made in at least those three places. :func:`alerts_rules` reads the same
+        That test is written in :func:`_refuse_connection_flag` rather than through
+        :func:`_resolve_connection`, which the other per-name routes share, because the two ask
+        whether a name exists in different sets (BACKLOG #3378). Those routes act on this process's
+        runner, so they read its own inbounds. The flag lives in the store, so this one reads
+        ``inbound_names()``, every inbound in the deployment, and a caller's in-scope inbound on a
+        sibling engine shard is no denial. Both give the same refusal for an outbound and for a
+        name outside the scope. :func:`alerts_rules` reads the same
         ``inbound_names()`` set for a scoped caller in its own code. The two differ at least with no
         graph loaded, where this route lets an in-scope name reach the engine and that one
         withholds every rule naming a connection, and on a name the runner also knows as an
         outbound, which that one withholds and this one admits for ``direction=inbound``."""
-        rr = engine.registry_runner
-        wrong_direction = req.direction != "inbound"
-        if identity.allowed_channels is not None and (
-            wrong_direction
-            or not identity.can_access_channel(name)
-            # inbound_names(), as the engine's own guard reads it: an engine shard's view holds only
-            # its own inbounds, and a caller's in-scope inbound on a sibling is no denial.
-            or (rr is not None and name not in rr.registry.inbound_names())
-        ):
-            await _deny_connection(
-                engine,
-                identity,
-                name,
-                client_ip(request),
-                # The row's marker, for a row that names an in-scope inbound (BACKLOG #3378).
-                flag_direction_not_inbound=wrong_direction,
-            )
+        # Again here, though the JSON route ran it already: the console calls this handler directly.
+        await _refuse_connection_flag(engine, identity, name, req.direction, client_ip(request))
         try:
             await engine.set_connection_flag(
                 name,
@@ -6869,6 +6959,9 @@ def create_app(
         """The UNREDACTED metadata row for ``name``, after the per-channel scope check. Only
         :func:`connection_metadata` calls it, and it redacts the row before returning it."""
         rr, direction = await _guarded_direction(engine, identity, name, client_ip(request))
+        # BACKLOG #6638: the labels are operator free text, which may name a connection outside a
+        # channel-scoped caller's scope, so such a caller is shown none, and told they were withheld.
+        withheld = identity.allowed_channels is not None
         if direction == "in":
             ic = rr.registry.inbound[name]
             in_failed, in_filtered = rr.inbound_failed(name), rr.inbound_filtered(name)
@@ -6878,7 +6971,8 @@ def create_app(
                 method=ic.spec.type.value,
                 running=rr.inbound_running(name),
                 router=ic.router,
-                metadata=dict(ic.metadata) if ic.metadata else None,
+                metadata=None if withheld or not ic.metadata else dict(ic.metadata),
+                metadata_withheld=withheld,
                 settings=redacted_settings(ic.spec.settings),
                 # ADR 0031 failure reason, or the #61 (ADR 0048) DR-parked reason — whichever applies.
                 error=in_failed or in_filtered,
@@ -6893,7 +6987,8 @@ def create_app(
             # BACKLOG #5762: the lane's display state, as the graph node reads it, not the graph's
             # running flag alone, which read running for a lane that delivers nothing.
             running=_outbound_display_status(rr, name, oc) == "running",
-            metadata=dict(oc.metadata) if oc.metadata else None,
+            metadata=None if withheld or not oc.metadata else dict(oc.metadata),
+            metadata_withheld=withheld,
             settings=redacted_settings(oc.spec.settings),
             simulated=rr.outbound_simulated(name),
             # ADR 0031 failure reason, or the #61 (ADR 0048) DR-parked reason — whichever applies.
@@ -11255,6 +11350,7 @@ def create_app(
                     recipient_count=len(r.recipients) if r.recipients else 0,
                     # #138 — the operator rule label ({rule_id}); withheld per the docstring (#3378)
                     id=r.id if show_ids else None,
+                    id_withheld=not show_ids,
                     control_action=r.control_action,  # #144 — auto-remediation action
                     control_target=r.control_target,
                     mute=r.mute,  # #143 — static per-rule notification mute
@@ -12508,6 +12604,7 @@ def create_app(
                 metrics_history=metrics_history,
                 graph_edges=graph_edges,
                 set_connection_flag=set_connection_flag,
+                refuse_connection_flag=_refuse_connection_flag,
                 list_approvals=list_approvals,
                 approve_action=approve_action,
                 reject_action=reject_action,

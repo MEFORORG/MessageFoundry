@@ -12,7 +12,6 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from messagefoundry.api._ui_seam import UiDeps
-from messagefoundry.api.message_scope import CONNECTION_DENIED_DETAIL
 from messagefoundry.api.models import (
     ConnectionFlagRequest,
     PendingApprovalResponse,
@@ -214,10 +213,11 @@ def register(app: FastAPI, deps: UiDeps) -> None:
 
     @app.post("/ui/connections/{name}/flag")
     async def ui_set_connection_flag(
-        # Annotated like the other per-name routes (BACKLOG #1740). This one is the reason not to
-        # leave it for later: it is the only one of the five that WRITES, reaching the store through
-        # core.set_connection_flag.
-        name: ConnectionName,
+        # NOT annotated, unlike the other per-name routes, for the reason ui_purge_confirm's dest
+        # is not: FastAPI would answer a bad name 422 before the scope refusal below, so a
+        # channel-scoped caller's probe wrote no denial row (BACKLOG #6638). The name rule
+        # (BACKLOG #1740) is checked in the body instead, after that refusal.
+        name: str,
         request: Request,
         engine: Any = Depends(deps.get_engine),
         identity: Identity = Depends(require_ui(Permission.CONFIG_DEPLOY)),
@@ -230,16 +230,13 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         assert_same_origin(request)
         form = dict(parse_qsl((await request.body()).decode("utf-8", "replace")))
         direction = form.get("direction", "")
+        # BACKLOG #3378, #6638: the engine's one flag refusal, on the raw name and direction, before
+        # either is validated, so a channel-scoped caller's bad name or direction is the audited
+        # 403 the JSON route gives, not the 422 or 404 below. It returns for any other caller.
+        await core.refuse_connection_flag(engine, identity, name, direction, client_ip(request))
+        if refuse(CONNECTION_RULE, name) is not None:
+            raise HTTPException(422, CONNECTION_RULE.refusal)
         if direction not in ("inbound", "outbound"):
-            # BACKLOG #3378: for a bad direction, a channel-scoped caller gets the audited 403 the
-            # API handler gives a non-inbound target, not the 404 below. That 404 returns before the
-            # handler's scope check, so on a first deployment such a caller's probe here would leave
-            # no denial row. The row's marker is the handler's; docs/SECURITY.md says what it tells.
-            if identity.allowed_channels is not None:
-                await core.audit_channel_denied(
-                    engine, identity, name, client_ip(request), flag_direction_not_inbound=True
-                )
-                raise HTTPException(403, CONNECTION_DENIED_DETAIL)
             raise HTTPException(404, "unknown connection direction")
         req = ConnectionFlagRequest(
             flagged=form.get("flagged") == "true",

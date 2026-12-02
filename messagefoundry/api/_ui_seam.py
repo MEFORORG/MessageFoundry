@@ -1011,12 +1011,18 @@ from typing import Any
 #: failure is what refuses that pair. Re-derived with ``--write``, from ``605d329d7e840bb8`` to
 #: ``4033184244d47e90``.
 #:
+#: BACKLOG #6638: ``CoreHandlers`` gained ``refuse_connection_flag``, the engine's one flag-route
+#: scope refusal, which the console's flag route now calls in place of its own copy, so the console
+#: no longer imports ``api.message_scope.CONNECTION_DENIED_DETAIL`` (the blind spot the #3378 entry
+#: above names). ``AlertRuleInfo`` gained ``id_withheld``. Re-derived with ``--write``, from
+#: ``4033184244d47e90`` to ``649e40ac2b7f6902``.
+#:
 #: The digest below covers the surface DISCOVERED from the console's own imports and uses, which is
 #: strictly larger than the five hand-maintained tuples it replaced -- those had drifted, and the
 #: proof is that commit 40a4d5d9 added a REQUIRED ``UploadedFileList.scope`` field the console renders
 #: unconditionally while touching no seam file at all. Regenerate with
 #: ``python scripts/webconsole_seam_snapshot.py --write``; never hand-edit it to silence a gate.
-ENGINE_UI_SEAM: str = "4033184244d47e90"
+ENGINE_UI_SEAM: str = "649e40ac2b7f6902"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1112,6 +1118,10 @@ class CoreHandlers:
     # arrives once a shutdown's drain has begun or reaches the engine's write lock after that. One
     # still queued for that lock when its wait runs out is refused 503 instead.
     set_connection_flag: Callable[..., Awaitable[Any]]
+    # BACKLOG #6638: the flag routes' one scope refusal (``_refuse_connection_flag``), which the
+    # console runs on the form's raw direction before it validates the form, so a channel-scoped
+    # caller's bad name or direction is the audited 403 the JSON route gives.
+    refuse_connection_flag: Callable[..., Awaitable[Any]]
     # Dual-control approvals (ASVS 2.3.5, BACKLOG #1982): the console's Approvals page. The JSON
     # gates are require(APPROVALS_APPROVE) on the list and require_paced(APPROVALS_APPROVE) on
     # reject, so those /ui routes assert approvals:approve through require_ui, which paces a /ui

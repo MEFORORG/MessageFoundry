@@ -357,6 +357,8 @@ _MAPPED_MODEL_NON_PHI_FIELDS: dict[str, frozenset[str]] = {
             "direction",
             "fault",
             "metadata",
+            # A boolean: whether a scoped reader's labels were withheld (BACKLOG #6638).
+            "metadata_withheld",
             "method",
             "name",
             "router",
