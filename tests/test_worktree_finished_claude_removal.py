@@ -1614,3 +1614,17 @@ def test_a_session_record_the_registry_read_as_a_pattern_or_skipped_occupies(
     rows = remove(fx, [tree], apply=True)
     assert rows["clean"]["Outcome"] == "REMOVED", rows["clean"]
     assert not tree.exists()
+
+
+def test_the_tree_activity_reading_has_one_definition_both_removals_call() -> None:
+    """#8251 item 44. Get-TreeActivity lived only in prune-merged.ps1, and this removal combined the
+    git and working-tree readings by hand, so the two could drift apart. It is defined once, in
+    worktree-gates.ps1, which both dot-source, and both call it."""
+    worktree = ROOT / "scripts" / "worktree"
+    definition = re.compile(r"^\s*function\s+Get-TreeActivity\b", re.M | re.I)
+    defined_in = sorted(
+        p.name for p in worktree.glob("*.ps1") if definition.search(p.read_text(encoding="utf-8"))
+    )
+    assert defined_in == ["worktree-gates.ps1"], defined_in
+    for name in ("prune-merged.ps1", "finished-worktree-removal.ps1"):
+        assert "Get-TreeActivity -Path" in (worktree / name).read_text(encoding="utf-8"), name
