@@ -324,6 +324,30 @@ def test_other_commands_with_a_class_c_path_staged_run(sb: Sandbox, command: str
     assert not _denied(_run(sb, command, cwd=repo)), command
 
 
+def test_a_class_c_commit_only_another_reading_sees_is_recorded_not_stopped(sb: Sandbox) -> None:
+    # Hold item C on PR 3540: bash runs one echo, and only the reading that ignores the escape sees
+    # a commit. The stop is not taken from that reading, but its hit is recorded.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    out = _run(sb, 'echo "x \\"; git commit -m y; echo \\""', cwd=repo, cloud=False)
+    assert not _denied(out), out
+    assert out is not None and "scripts/hooks/g.ps1" in out["additionalContext"], out
+    assert "Recorded as tripwire d" in out["additionalContext"]
+    (spooled,) = sb.spool()
+    rec = json.loads(spooled.read_text(encoding="utf-8"))
+    assert rec["outcome"] == "detected" and "scripts/hooks/g.ps1" in rec["note"]
+
+
+def test_a_record_slower_than_eight_seconds_is_still_written(sb: Sandbox) -> None:
+    # Hold item A on PR 3540: origin/main ran decision.ps1 in-process under the dispatcher's
+    # 75-second timeout, so a record that took 9 seconds was written there; an 8-second kill lost it.
+    repo = _staged(sb)
+    slow = sb.repo / "scripts" / "coord" / "decision.ps1"
+    slow.write_text("Start-Sleep -Seconds 9\n'LOGGED dslowrecord1'\n", encoding="utf-8")
+    out = _run(sb, "git commit -m x", cwd=repo, cloud=False)
+    assert _denied(out), out
+    assert "Recorded as tripwire dslowrecord1" in _reason(out), _reason(out)
+
+
 def test_the_commit_directory_follows_cd_and_dash_c(sb: Sandbox, tmp_path: Path) -> None:
     repo = _staged(sb)
     elsewhere = tmp_path / "elsewhere"
