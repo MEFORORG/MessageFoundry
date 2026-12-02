@@ -426,8 +426,9 @@ def _core(*ops: str) -> Field:
 
 
 #: Every ``CoreHandlers`` and ``AdminHandlers`` field. 66 endpoints by identity, as ADR 0215
-#: slice 1 measured (ADR 0207 moved one to a core and added one of each), 18 cores a JSON route runs
-#: past its gate (BACKLOG #5559 added ``admin.checked_user``), 2 sharing a helper with a JSON
+#: slice 1 measured (ADR 0207 moved one to a core and added one of each), 19 cores a JSON route runs
+#: past its gate (BACKLOG #5559 added ``admin.checked_user``, #6638 ``core.refuse_connection_flag``),
+#: 2 sharing a helper with a JSON
 #: route, and 3 with no JSON route that carries the console's use.
 _SEAM_FIELDS: dict[str, Field] = {
     "core.list_connections": _endpoint("GET /connections"),
@@ -496,6 +497,9 @@ _SEAM_FIELDS: dict[str, Field] = {
     "core.metrics_history": _endpoint("GET /metrics/history"),
     "core.graph_edges": _endpoint("GET /graph/edges"),
     "core.set_connection_flag": _endpoint("POST /connections/{name}/flag"),
+    # The flag routes' one scope refusal (BACKLOG #6638), which the JSON route runs in a dependency
+    # before its validation errors are raised, and again in its handler.
+    "core.refuse_connection_flag": _core("POST /connections/{name}/flag"),
     "core.list_approvals": _endpoint("GET /approvals"),
     "core.approve_action": _endpoint("POST /approvals/{approval_id}/approve"),
     "core.reject_action": _endpoint("POST /approvals/{approval_id}/reject"),
@@ -1075,7 +1079,8 @@ _UI_ROUTES: dict[str, Ui] = {
         f"core.audit_channel_denied core.dual_role_control {_E}",
     ),
     "POST /ui/connections/{name}/flag": _J(
-        "POST /connections/{name}/flag", f"core.audit_channel_denied core.set_connection_flag {_E}"
+        "POST /connections/{name}/flag",
+        f"core.refuse_connection_flag core.set_connection_flag {_E}",
     ),
     "GET /ui/connections/purge-confirm": _J(
         "ADD GET /connections/quiesced;GET /auth/check/messages:purge",
@@ -1518,9 +1523,9 @@ def test_every_seam_field_is_classified_as_the_app_holds(live: _Live) -> None:
 def test_the_seam_field_counts_are_the_measured_ones() -> None:
     """ADR 0215 slice 1 measured 86 fields, 66 of them a JSON route's endpoint by identity. ADR
     0207 moved one endpoint to a core and added one endpoint and one core, and BACKLOG #5559 added
-    one core: 89 in all."""
+    one core: 89 in all. BACKLOG #6638 added one core: 90."""
     counts = Counter(f.kind for f in _SEAM_FIELDS.values())
-    assert counts == {"endpoint": 66, "core": 18, "shared": 2, "helper": 3}, counts
+    assert counts == {"endpoint": 66, "core": 19, "shared": 2, "helper": 3}, counts
 
 
 def test_every_ui_deps_field_is_classified() -> None:

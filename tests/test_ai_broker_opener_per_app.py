@@ -16,11 +16,16 @@ endpoints and keys are synthetic.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import gc
 import inspect
 import ssl
+import threading
 import urllib.request
 import weakref
+from collections.abc import Callable
+from concurrent.futures import Executor, ThreadPoolExecutor
 
 import pytest
 
@@ -85,6 +90,72 @@ async def _chat(app: object) -> int:
     return r.status_code
 
 
+#: The pool a default-pool call made from this request's context goes to, while
+#: ``_chat_on_a_held_worker`` runs it. ``None`` everywhere else.
+_REQUEST_POOL: contextvars.ContextVar[Executor | None] = contextvars.ContextVar(
+    "test_ai_request_pool", default=None
+)
+
+#: The name prefix of the one worker thread ``_chat_on_a_held_worker`` runs the request's calls on.
+_WORKER_PREFIX = "test-ai-chat"
+
+
+async def _chat_on_a_held_worker(
+    app: object, monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, ThreadPoolExecutor]:
+    """``_chat``, with the request's ``asyncio.to_thread`` calls run on a one-worker pool of their
+    own, flushed before this returns and left running, for a test that then asks whether anything
+    still holds what the route built. It returns the status and the pool. The caller shuts the pool
+    down with ``_shut_down``, in a ``finally``, only after its liveness checks.
+
+    A ``to_thread`` worker completes the call's future and only then drops its work item, which
+    holds the call (``AiBroker.chat`` bound to the broker, so the opener and its context). The
+    loop can resume the route, finish the request and run the caller's next line in between, and
+    on a loaded runner a worker can wait there for longer than all of that takes. A strong
+    reference from a live thread's frame is not something ``gc.collect`` frees, so without a flush
+    a liveness check races that worker. The flush is a no-op submitted to the one worker and
+    awaited: the worker drops each work item before it takes the next, so once the no-op is done
+    no frame of the request's calls remains. The thread itself stays alive through the check, so
+    what is thread-local to it still counts: a check passes only if neither the engine, the app,
+    nor the worker thread's own state holds the context. Ending the thread before the check would
+    free its thread-local state and hide a leak there.
+
+    Only a default-pool call made in this request's context goes to the pool: the context
+    variable is set around the request alone, and the tasks the request makes inherit it. A
+    call from any other task on the loop, which the whole session shares, still goes to the
+    loop's own pool, which is never replaced. The flush awaits the worker without blocking the
+    event loop."""
+    loop = asyncio.get_running_loop()
+    real = loop.run_in_executor
+
+    def to_the_request_pool(
+        executor: Executor | None, func: Callable[..., object], *args: object
+    ) -> asyncio.Future[object]:
+        pool = _REQUEST_POOL.get()
+        if executor is None and pool is not None:
+            executor = pool
+        return real(executor, func, *args)
+
+    monkeypatch.setattr(loop, "run_in_executor", to_the_request_pool)
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=_WORKER_PREFIX)
+    token = _REQUEST_POOL.set(pool)
+    try:
+        try:
+            status = await _chat(app)
+        finally:
+            _REQUEST_POOL.reset(token)
+        await asyncio.wrap_future(pool.submit(lambda: None))
+    except BaseException:
+        await _shut_down(pool)
+        raise
+    return status, pool
+
+
+async def _shut_down(pool: ThreadPoolExecutor) -> None:
+    """Shut the pool down and join its worker, off the event loop."""
+    await asyncio.to_thread(pool.shutdown, True)
+
+
 async def test_two_apps_each_hold_their_own_anchored_opener(
     engine: Engine,  # noqa: F811 - the imported fixture
     monkeypatch: pytest.MonkeyPatch,
@@ -126,11 +197,19 @@ async def test_an_app_whose_anchor_stops_narrowing_lets_its_held_context_go(
     app = create_app(
         engine, ai_settings=ai, allow_no_auth=True, tls_settings=TlsSettings(crl_file=pki.crl_file)
     )
-    assert await _chat(app) == 200
-    assert _still_held(seen[0])  # the control: held while the app's anchor narrows
-    app.state.tls_settings = TlsSettings()
-    assert await _chat(app) == 200
-    assert not _still_held(seen[0])
+    status, first = await _chat_on_a_held_worker(app, monkeypatch)
+    try:
+        assert status == 200
+        assert _still_held(seen[0])  # the control: held while the app's anchor narrows
+        app.state.tls_settings = TlsSettings()
+        status, second = await _chat_on_a_held_worker(app, monkeypatch)
+        try:
+            assert status == 200
+            assert not _still_held(seen[0])
+        finally:
+            await _shut_down(second)
+    finally:
+        await _shut_down(first)
 
 
 async def test_nothing_outside_the_app_holds_its_anchored_opener(
@@ -150,9 +229,51 @@ async def test_nothing_outside_the_app_holds_its_anchored_opener(
         allow_no_auth=True,
         tls_settings=TlsSettings(crl_file=pki.crl_file),
     )
-    assert await _chat(app) == 200
-    assert _still_held(seen[0])  # the control: held while the app holds it
-    app.state.ai_opener_slot = None
+    status, pool = await _chat_on_a_held_worker(app, monkeypatch)
+    try:
+        assert status == 200
+        assert _still_held(seen[0])  # the control: held while the app holds it
+        app.state.ai_opener_slot = None
+        assert not _still_held(seen[0])
+    finally:
+        await _shut_down(pool)
+
+
+async def test_an_opener_the_worker_thread_keeps_is_seen_as_still_held(
+    engine: Engine,  # noqa: F811 - the imported fixture
+    monkeypatch: pytest.MonkeyPatch,
+    pki: _Pki,  # noqa: F811 - the imported fixture
+) -> None:
+    """The control for ``_chat_on_a_held_worker``: an opener the request's worker thread keeps in
+    a ``threading.local`` is still held when the liveness check runs, so a per-thread leak fails
+    the check in the test above. Red with a helper that joined the worker before the check: the
+    thread's end freed its thread-local state, and the check passed with the leak in place."""
+    seen = _record_contexts(monkeypatch)
+    recording_chat = ai_broker_mod.AiBroker.chat
+    per_thread = threading.local()
+    workers: list[str] = []
+
+    def planting_chat(self: AiBroker, prompt: str) -> str:
+        per_thread.opener = self._opener
+        workers.append(threading.current_thread().name)
+        return recording_chat(self, prompt)
+
+    monkeypatch.setattr(ai_broker_mod.AiBroker, "chat", planting_chat)
+    app = create_app(
+        engine,
+        ai_settings=_managed_ai(),
+        allow_no_auth=True,
+        tls_settings=TlsSettings(crl_file=pki.crl_file),
+    )
+    status, pool = await _chat_on_a_held_worker(app, monkeypatch)
+    try:
+        assert status == 200
+        assert workers[0].startswith(_WORKER_PREFIX)  # planted on the helper's own worker
+        app.state.ai_opener_slot = None
+        assert _still_held(seen[0])  # the plant is seen
+    finally:
+        await _shut_down(pool)
+    # The worker thread's state was the only holder left: ending the thread lets the context go.
     assert not _still_held(seen[0])
 
 

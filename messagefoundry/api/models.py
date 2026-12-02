@@ -1818,7 +1818,14 @@ class ConnectionMetadata(PhiGatedModel):
     method: str  # connector type, e.g. "mllp" / "file" / "rest"
     running: bool
     router: str | None = None  # inbound only
-    metadata: dict[str, Any] | None = None  # operator labels
+    metadata: dict[str, Any] | None = None  # operator labels; None = none, unless metadata_withheld
+    # True when ``metadata`` is null because it was withheld from a channel-scoped caller: it is
+    # operator free text, which may name a connection outside that caller's scope (BACKLOG #6638).
+    metadata_withheld: bool = False
+    # True when an inbound's ``settings["reply_from"]``, if the inbound has one, is null because it
+    # was withheld from a channel-scoped caller: it names an outbound, which that caller may not
+    # reach (BACKLOG #6638). Set on every inbound row such a caller is shown, with or without one.
+    reply_from_withheld: bool = False
     settings: dict[str, Any]  # secret-scrubbed view
     simulated: bool | None = None  # outbound only; True = egress-suppressed shadow lane (#15)
     # Why this connection failed to start (ADR 0031) or was DR-parked (ADR 0048). Rated in
@@ -1846,9 +1853,12 @@ class AlertRuleInfo(BaseModel):
     recipient_count: int = (
         0  # #146 — per-rule email recipients (count only; 0 = uses global email_to)
     )
-    # #138 — operator rule label ({rule_id} template var); None = unlabelled, or withheld from the
-    # caller (docs/SECURITY.md, GET /alerts/rules; #3378).
+    # #138 — operator rule label ({rule_id} template var). None = unlabelled, unless ``id_withheld``.
     id: str | None = None
+    # True when ``id`` is null because it was withheld from the caller, not because the rule has none
+    # (docs/SECURITY.md, GET /alerts/rules; #3378, #6638). Set on every rule a channel-scoped caller
+    # is shown, labelled or not, so the flag does not tell it which rules carry a label.
+    id_withheld: bool = False
     control_action: str | None = (
         None  # #144 — restart_inbound/restart_outbound fired on match (None = none)
     )

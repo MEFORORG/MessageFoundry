@@ -509,7 +509,9 @@ class InsecureHopGuard:
 
     def _posture(self) -> HopPosture:
         """The captured posture, or the fail-closed enforcing one when none was stamped (BACKLOG
-        #4527), as the HTTP family's guard and this module's other posture-keyed cells already do."""
+        #4527), as the HTTP family's guard and this module's inbound CA check already do. Not every
+        posture-keyed cell here does: the RevocationHopGuard MLLPDestination builds does nothing
+        with no posture."""
         return HopPosture.fail_closed(enforcing=None) if self.posture is None else self.posture
 
     def _refusal_detail(self) -> str:

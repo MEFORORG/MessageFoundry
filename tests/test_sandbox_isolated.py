@@ -23,6 +23,7 @@ import asyncio
 import os
 import threading
 import time
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -1017,14 +1018,32 @@ def test_cut_off_waiters_never_start_a_second_call_on_a_hung_connection(
         env=None,
         graph=None,
     )
+
+    retry_until = time.monotonic() + 30.0  # inside the 60 s per-test watchdog
+
+    def dispatch_until(reached: Callable[[], bool], what: str) -> None:
+        # On a loaded runner a worker can send its lookup only after its cap fired, or its helper
+        # can start only then (CI run 46863103581). That dispatch served nothing: it neither calls
+        # the runner nor builds a refusal, so it is sent again. Every dispatch still hits the cap.
+        while True:
+            with pytest.raises(SandboxError, match="exceeded the 4.0s wall cap"):
+                _bodies(registry, "h_db", session)
+            assert len(calls) <= 1, "a second runner call started on the hung connection"
+            if reached():
+                return
+            if time.monotonic() > retry_until:
+                pytest.fail(f"no dispatch {what} before the retry budget ran out")
+
     try:
         with db_lookup_mod.activated(hung):
-            for _ in range(3):  # A hangs; B and C each find the connection busy
-                with pytest.raises(SandboxError, match="exceeded the 4.0s wall cap"):
-                    _bodies(registry, "h_db", session)
-            # B's and C's helpers must be over before the count is read, or a late call could land
-            # after it. Each named itself in the refusal it was building when its cap fired.
-            assert len(refusing_helpers) == 2
+            dispatch_until(lambda: bool(calls), "reached the runner")  # A hangs
+            # B and C each find the connection busy.
+            dispatch_until(lambda: len(refusing_helpers) >= 1, "found the connection busy")
+            dispatch_until(lambda: len(refusing_helpers) >= 2, "found the connection busy")
+            # Every refusing helper must be over before the count is read, or a late call could
+            # land after it. Each named itself in the refusal it was building when its cap fired;
+            # a retry can add one beyond B's and C's. A helper too late to refuse returned before
+            # it could register, so it never reaches the runner either.
             for thread in refusing_helpers:
                 thread.join(10)
                 assert not thread.is_alive()

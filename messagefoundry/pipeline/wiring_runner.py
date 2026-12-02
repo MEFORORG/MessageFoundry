@@ -6534,6 +6534,10 @@ class RegistryRunner:
         # (start/reload/API), which isolates the connection as ADR-0031 `failed` — the opt-in alternative
         # to the historical run-time deferral (a dead directory logged-and-retried every poll). Placed at
         # bind, NOT build_check: an intermittently-available dir must still let the graph BUILD.
+        # The hook is not only that opt-in check: a source may run an unconditional start-time
+        # refusal here too, and the remote-file inbound does, refusing on a text content type an
+        # `encoding` the ingress decode cannot use whatever validate_directory says (BACKLOG #6400).
+        # So never skip this call when the flag is off.
         await source.validate_startup()
         # Bind BEFORE registering: a failed bind (e.g. port in use) must not leave a dead source in
         # _sources, where inbound_running() would report True and a retry would no-op (review M-9).
@@ -17148,7 +17152,10 @@ def _allowlist_weighed(settings: Mapping[str, Any]) -> bool:
     ``intake_auth`` value but a mode judged alone, ``none`` or one ``Http()`` would have refused.
     One reading, so :func:`check_http_intake_auth` names the list's shortfall exactly when
     :func:`_has_effective_peer_control` weighed the list."""
-    return str(settings.get("intake_auth") or "none") not in _INTAKE_MODES_JUDGED_ALONE
+    mode = settings.get("intake_auth") or "none"
+    # Only a plain str is judged alone, as only a plain str passes Http() and the listener
+    # (BACKLOG #6979); str() of an enum member equal to a mode may read as that mode.
+    return type(mode) is not str or mode not in _INTAKE_MODES_JUDGED_ALONE
 
 
 def _has_effective_peer_control(settings: Mapping[str, Any]) -> bool:

@@ -13,7 +13,8 @@ Two guards now hold, and each is tested with a control that shows the test can p
 * ``harden_cipher_suites`` refuses a finished context below the stock level, through
   ``refuse_lowered_security_level``. Every seam calls it after applying an operator string.
 
-``tests/test_connection_tls_ciphers.py`` runs both guards over the four MLLP and DICOM seams. The
+``tests/test_connection_tls_ciphers.py`` runs both guards over every seam in its ``SEAMS`` list,
+the MLLP, DICOM and remote-file FTPS ones at least. The
 handshake tests at the end are the harm itself, measured on a real TLS exchange in memory.
 """
 

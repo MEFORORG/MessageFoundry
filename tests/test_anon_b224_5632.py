@@ -115,6 +115,15 @@ _ESCAPED_SITE_CODES = pytest.mark.parametrize(
         "\\X2D\\971234",
         "971234\\X2D\\",
         "971234\\X41\\",
+        "Call 971234, today\\.br\\",
+        "Call (971234) today\\.br\\",
+        "Ref:971234\\.br\\",
+        "971234;X\\.br\\",
+        "Site 971234.\\.br\\",
+        "Call 971234\N{FULLWIDTH COMMA} today\\.br\\",
+        "ORD-971234\\.br\\",
+        "Call 97\\XAD\\1234, today\\.br\\",
+        "Call 97\N{ZERO WIDTH SPACE}1234 today\\.br\\",
     ],
     ids=[
         "component-escape",
@@ -163,6 +172,15 @@ _ESCAPED_SITE_CODES = pytest.mark.parametrize(
         "after-hex-dash",
         "before-hex-dash",
         "before-hex-letter",
+        "punctuation-comma",
+        "punctuation-parentheses",
+        "punctuation-colon",
+        "punctuation-semicolon",
+        "punctuation-full-stop",
+        "punctuation-fullwidth-comma",
+        "punctuation-hyphen",
+        "punctuation-soft-hyphen-inside",
+        "spaced-zero-width-inside",
     ],
 )
 
@@ -193,6 +211,10 @@ def test_an_escaped_site_code_is_found_and_scrubbed(
         "20260101\\S\\971",
         "Call\t971234\ttoday",
         "Order\t971234",
+        "Call 971234X, today\\.br\\",
+        "Call 9712345, today\\.br\\",
+        "Call A971234, today\\.br\\",
+        "Call 971234, today",
     ],
     ids=[
         "seven-digits",
@@ -202,6 +224,10 @@ def test_an_escaped_site_code_is_found_and_scrubbed(
         "date",
         "tab-separated-free-text",
         "tab-before",
+        "punctuated-glued-letter",
+        "punctuated-seven-digits",
+        "punctuated-letter-before",
+        "punctuated-no-escape-character",
     ],
 )
 def test_a_site_code_run_inside_a_longer_value_is_left(
@@ -331,3 +357,19 @@ def test_anonymize_checked_emits_no_escaped_site_code(anon: ModuleType, site_pre
     out = anon.anonymize_checked(_zpd("971234\\S\\X"), salt=_SALT)
     assert "971234" not in out
     assert not engine_surrogates.message_has_site_code(out)
+
+
+@_NO_SCANNER
+@_SIDES
+@pytest.mark.parametrize(
+    "value",
+    ["Call 971234, today\\.br\\", "Ref:971234\\.br\\"],
+    ids=["comma", "colon"],
+)
+def test_anonymize_checked_emits_no_site_code_set_apart_by_punctuation(
+    anon: ModuleType, site_prefix: str, value: str
+) -> None:
+    """In a part that holds an escape character, punctuation sets a code apart as whitespace does
+    (BACKLOG #5654)."""
+    out = anon.anonymize_checked(_zpd(value), salt=_SALT)
+    assert "971234" not in out
