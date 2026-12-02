@@ -480,6 +480,48 @@ try { Get-LabUsernameDomains 'lab.mefor.internal' @('foreign.example,evil.exampl
     ]
 
 
+@pytest.mark.parametrize(
+    "shell",
+    [
+        _PWSH,
+        pytest.param(
+            _WINPS,
+            marks=pytest.mark.skipif(_WINPS is None, reason="Windows PowerShell 5.1 not on PATH"),
+        ),
+    ],
+    ids=["pwsh", "winps51"],
+)
+def test_a_stray_mefor_variable_does_not_reach_the_child(shell: str | None, tmp_path: Path) -> None:
+    """Serve, provision-admin and verify inherited every MEFOR_* variable of the caller's window, so
+    a stray MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS could silently widen L18's allow-list."""
+    body = r"""
+$env:MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS = 'stray-value-domains.example'
+$env:MEFOR_ZZ_STRAY = 'stray-value-zz'
+$env:MEFOR_AUTH_AD_BIND_PASSWORD = 'stray-value-caller-bind'
+$code = "import os; print('CHILD ' + ' '.join(sorted(k.upper() + '=' + v for k, v in os.environ.items() if k.upper().startswith('MEFOR_'))))"
+Invoke-WithLabEnvironment ([ordered]@{ MEFOR_AUTH_AD_BIND_PASSWORD = 'synthetic-set' }) { & $Arg -I -c $code }
+"AFTER $env:MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS $env:MEFOR_ZZ_STRAY $env:MEFOR_AUTH_AD_BIND_PASSWORD"
+"""
+    out = _ps(
+        _START,
+        body,
+        tmp_path,
+        functions=("Invoke-WithLabEnvironment",),
+        arg=sys.executable,
+        shell=shell,
+    )
+    lines = out.splitlines()
+    child = next(line for line in lines if line.startswith("CHILD"))
+    assert child == "CHILD MEFOR_AUTH_AD_BIND_PASSWORD=synthetic-set", out
+    cleared = next(line for line in lines if "cleared for this run" in line)
+    # Names only: the two strays, never the variable the script sets itself, and never a value.
+    assert "MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS" in cleared and "MEFOR_ZZ_STRAY" in cleared
+    assert "MEFOR_AUTH_AD_BIND_PASSWORD" not in cleared
+    assert "stray-value" not in cleared
+    # The caller's window gets its own values back.
+    assert "AFTER stray-value-domains.example stray-value-zz stray-value-caller-bind" in lines, out
+
+
 # --- acceptance: serve starts on the generated config ---------------------------------------------
 
 

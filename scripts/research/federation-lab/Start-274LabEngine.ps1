@@ -22,6 +22,10 @@
   only, through MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS (cell L18's legitimate leg). Without it
   that variable is not set, and the config file's list is in force. The file is not changed.
 
+  Every other MEFOR_* variable in this window is cleared for the child (serve, provision-admin or
+  verify) and restored after it exits, so a stray value cannot override the lab config. The cleared
+  names are printed; their values never are.
+
   CIRCUIT BREAKERS (CLAUDE.md section 5): the computer name must be -LabHost, and the Hyper-V
   data-exchange values must name -LabVM on -HyperVHost.
 
@@ -98,6 +102,29 @@ function Get-LabUsernameDomains([string]$Domain, [string[]]$Also) {
     @($out) -join ','
 }
 
+function Invoke-WithLabEnvironment([System.Collections.IDictionary]$Vars, [scriptblock]$Run) {
+    # Runs $Run with every MEFOR_* variable cleared except $Vars, which it sets. A stray caller value
+    # such as MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS would otherwise override the lab config (cell
+    # L18). It prints the cleared NAMES only, never a value, and restores the caller's values after.
+    $saved = @{}
+    foreach ($e in @([Environment]::GetEnvironmentVariables('Process').GetEnumerator())) {
+        $n = [string]$e.Key
+        if ($n.ToUpperInvariant().StartsWith('MEFOR_')) { $saved[$n] = [string]$e.Value }
+    }
+    $cleared = @(@($saved.Keys) | Where-Object { -not $Vars.Contains($_) } | Sort-Object)
+    if ($cleared.Count) { Write-Host "MEFOR_* variables cleared for this run (names only): $($cleared -join ', ')" }
+    try {
+        # Remove-Item on the Env: drive, not SetEnvironmentVariable($n, $null): under pwsh 7 the
+        # latter still handed the child the name with an empty value (measured by the test).
+        foreach ($n in @($saved.Keys)) { Remove-Item -LiteralPath "Env:$n" -ErrorAction SilentlyContinue }
+        foreach ($k in @($Vars.Keys)) { [Environment]::SetEnvironmentVariable([string]$k, [string]$Vars[$k], 'Process') }
+        & $Run
+    } finally {
+        foreach ($k in @($Vars.Keys)) { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
+        foreach ($n in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
+    }
+}
+
 function ConvertFrom-Secure([Security.SecureString]$Secure) {
     $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
     try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
@@ -138,12 +165,12 @@ function Invoke-LabEngine {
     }
     Push-Location -LiteralPath $EngineRoot
     try {
-        foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Process') }
-        Write-Host "running: $py $($engineArgs -join ' ')"
-        & $py @engineArgs
-        Write-Host "it exited with code $LASTEXITCODE"
+        Invoke-WithLabEnvironment $vars {
+            Write-Host "running: $py $($engineArgs -join ' ')"
+            & $py @engineArgs
+            Write-Host "it exited with code $LASTEXITCODE"
+        }
     } finally {
-        foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $null, 'Process') }
         Pop-Location
     }
 }
