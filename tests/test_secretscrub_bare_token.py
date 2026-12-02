@@ -101,9 +101,13 @@ def test_a_jwe_is_hidden_whole() -> None:
     """Failed on round four of this change, which capped a JWT at two dots, so the ciphertext and
     tag segments of a five-segment JWE printed. A "." is a stop position now, not an end."""
     line = f"upstream rejected {_JWE} at login"
+    segments = _JWE.split(".")
+    # The floors: five segments to look for, on every surface, so an empty walk cannot pass.
+    assert len(segments) >= 5, segments
+    assert len(_SURFACES) >= 3
     for surface, apply in _SURFACES:
         out = apply(line)
-        printed = [part[3:] for part in _JWE.split(".") if part[3:] in out]
+        printed = [part[3:] for part in segments if part[3:] in out]
         assert not printed, (surface, out)
 
 
@@ -118,7 +122,9 @@ _GLUED_LABEL = "MEFOR_DB:\\\"''" + _JWT + ".secret:{}Ck2"
 def test_a_label_glued_on_by_a_dot_stays_a_label_on_later_handlers() -> None:
     readings = sink_readings(_GLUED_LABEL)
     assert len(readings) == 3
-    printed = [n for n, out in enumerate(readings[1:], start=2) if "Ck2" in out]
+    later = readings[1:]
+    assert len(later) >= 2, readings
+    printed = [n for n, out in enumerate(later, start=2) if "Ck2" in out]
     assert not printed, (readings, printed)
     assert "Ck2" not in (_shipped_reading(_GLUED_LABEL) or "")
     # The label survives the token pass on the first handler, so a later one reads it.
@@ -147,7 +153,10 @@ _GLUED_LABELS = (
 )
 def test_a_label_glued_on_by_a_separator_stays_a_label_on_later_handlers(line: str) -> None:
     readings = sink_readings(line)
-    printed = [n for n, out in enumerate(readings[1:], start=2) if "Ck2" in out]
+    later = readings[1:]
+    # Handlers 2 and 3 are the ones that printed the label, so both must be read.
+    assert len(later) >= 2, readings
+    printed = [n for n, out in enumerate(later, start=2) if "Ck2" in out]
     assert not printed, (readings, printed)
 
 
@@ -232,9 +241,13 @@ def test_the_stop_words_are_the_label_families() -> None:
 def test_a_jws_is_still_hidden_whole() -> None:
     """A three-segment JWS is hidden whole, the label glued after it left in place, on every
     surface."""
+    segments = _JWT.split(".")
+    # The floors: three segments to look for, on every surface, so an empty walk cannot pass.
+    assert len(segments) >= 3, segments
+    assert len(_SURFACES) >= 3
     for surface, apply in _SURFACES:
         out = apply(_GLUED_LABEL)
-        printed = [part for part in _JWT.split(".") if part[3:] in out]
+        printed = [part for part in segments if part[3:] in out]
         assert not printed, (surface, out)
     out = scrub_credentials(f"upstream rejected {_JWT}")
     assert out == f"upstream rejected {CREDENTIAL_PLACEHOLDER}", out
