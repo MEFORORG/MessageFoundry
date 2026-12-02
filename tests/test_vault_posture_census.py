@@ -118,18 +118,10 @@ _HANDED_DOWN = frozenset(
 
 Row = tuple[str, str, str, str]
 
-#: The one expression ``serve`` derives its posture with, where it is written inline.
-_SERVE_DERIVATION = (
-    "hop_posture_from_ai(ai_settings, enforcement=(security_settings or "
-    "SecuritySettings()).enforcement) if ai_settings else None"
-)
 #: Each listed call that passes something other than a name it was handed, and why that is right.
-#: A new one must be argued here, in review.
+#: A new one must be argued here, in review. The Engine in create_managed_app's lifespan left this
+#: list in BACKLOG #4527: it now takes the lifespan's own _hop_posture instead of deriving it inline.
 _NOT_HANDED_DOWN: dict[Row, str] = {
-    ("api/app.py", "create_managed_app.lifespan", "Engine", _SERVE_DERIVATION): (
-        "derived on the spot from the instance's own [ai] and [security] settings, by the same "
-        "function as the lifespan's _hop_posture"
-    ),
     (
         "harness/load/connscale/runner.py",
         "_store_reader._read",
@@ -314,7 +306,7 @@ _CENSUS: list[Row] = sorted(
         ("__main__.py", "_rotate_key.run", "open_store", "posture"),
         ("__main__.py", "_store_transit_bound.run", "open_store", "posture"),
         ("api/app.py", "create_app", "build_store_cipher", "posture"),
-        ("api/app.py", "create_managed_app.lifespan", "Engine", _SERVE_DERIVATION),
+        ("api/app.py", "create_managed_app.lifespan", "Engine", "_hop_posture"),
         (
             "harness/load/connscale/runner.py",
             "_store_reader._read",
@@ -542,7 +534,6 @@ _DERIVATIONS = sorted(
         ("__main__.py", "_warn_on_an_unrevoked_store_hop", "settings.security.enforcement"),
         ("api/app.py", "create_app", _SERVE_DIAL),
         ("api/app.py", "create_app", "_phi_read_enforcement"),
-        ("api/app.py", "create_managed_app.lifespan", _SERVE_DIAL),
         ("api/app.py", "create_managed_app.lifespan", _SERVE_DIAL),
         ("checks.py", "_check_build", "settings.security.enforcement"),
         ("verify/federation.py", "_revocation_row", "settings.security.enforcement"),

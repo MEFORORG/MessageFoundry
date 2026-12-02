@@ -16350,8 +16350,10 @@ def build_check_registry(
     as the active hop posture for the whole connector-construction block so each cell keys its
     posture-keyed insecure-hop refusal on the LOADED config's posture rather than guessing — the ENFORCED
     construction-time gate that fires at ``messagefoundry check`` and on a reload, dry run included. ``None`` (an
-    embedding/test that doesn't derive a posture) leaves the posture unstamped: a cell then fail-closes
-    (treats each hop as prod-PHI). Every ``serve``/``reload`` caller passes the config's real posture.
+    embedding/test that doesn't derive a posture) leaves the posture unstamped, and clears any
+    ``active_hop_posture`` around the call: the cleartext-hop guard then judges each hop as enforcing
+    (BACKLOG #4527), and at least ``RevocationHopGuard`` does nothing. Every ``serve``/``reload``
+    caller passes the config's real posture.
 
     ``trust_anchor_policy`` (#190, ADR 0093) is the instance ``[tls]`` client trust-anchor policy the
     internal-outbound TLS context builders resolve their org internal-CA fallback against. ``None`` → the

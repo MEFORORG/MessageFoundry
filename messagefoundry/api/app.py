@@ -14021,9 +14021,10 @@ def create_managed_app(
                 # #200 (ADR 0092): the posture the connector-construction gate keys its posture-keyed
                 # insecure-hop refusal on, so every runner this engine builds refuses/warns identically.
                 # The same _hop_posture the lifespan derived above, from [security].enforcement. It is
-                # None only when ai_settings is None, never on a falsy one; serve passes settings.ai,
-                # which is never None, so serve always stamps (BACKLOG #4527, pinned by
-                # tests/test_hop_refusal_serve_clamp.py). What None then does is stated at
+                # None only when ai_settings is None, never on a falsy one; serve passes settings.ai
+                # (__main__._serve), which its type keeps from being None, so serve always stamps
+                # (BACKLOG #4527). tests/test_hop_refusal_serve_clamp.py pins this function's half,
+                # not that serve passes it. What None then does is stated at
                 # RegistryRunner._hop_posture.
                 hop_posture=_hop_posture,
                 # #190 (ADR 0093): the [tls] client trust-anchor policy (internal-CA fallback for internal

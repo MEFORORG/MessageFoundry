@@ -2,13 +2,15 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """#200 (ADR 0092) apply-findings coverage: the LIVE serve/reload connector-build sites stamp the derived
 posture (so the raw/MLLP/HTTP hop guards actually decide against the real posture on ``serve`` — not the
-unstamped fail-closed/no-op default), and the strict verify-off cells (MLLP/anonymous FTPS
+unstamped default, which the raw/MLLP and HTTP guards both judge as enforcing since BACKLOG #4527), and
+the strict verify-off cells (MLLP/anonymous FTPS
 ``tls_verify=false``, engine<->store TLS) CLAMP the ``MEFOR_ALLOW_INSECURE_TLS`` escape so it can never
 relax a production-PHI hop (decision 2). Credentialed plain-ftp was such a cell until vault BACKLOG
 #2636 made it absolute.
 
 These guard the exact regressions the review found: ``engine.start()`` never calls ``build_check``, so the
-guards no-op / fail-closed on the primary serve path unless the build sites stamp the posture themselves.
+guards would judge every hop as enforcing on the primary serve path unless the build sites stamp the
+posture themselves. (Before BACKLOG #4527 the raw guards no-op'd there instead.)
 """
 
 from __future__ import annotations
@@ -106,7 +108,7 @@ async def test_serve_crosses_a_non_enforcing_cleartext_tcp_outbound(store: Messa
 
 
 #: A connection name of a length a site would use (the CONNECTIONS.md convention), not a short
-#: stub: the recorded reason is cut at 200 characters and the name comes first, so the length is
+#: stub: the recorded reason is cut at safe_exc's limit and the name comes first, so the length is
 #: part of what the arm below pins.
 _LANE = "OB_ACME_LAB_RESULTS"
 
@@ -139,11 +141,14 @@ async def test_an_embedded_warn_engine_with_no_hop_posture_refuses_a_cleartext_h
     """BACKLOG #4527, the embedder consequence. ``security_enforcement`` is not where the cleartext
     guard reads its level: it reads the ``hop_posture`` the engine passes to its runners. An embedder
     that sets ``[security].enforcement = warn`` and passes no ``hop_posture`` is judged as enforcing,
-    so the off-box plaintext lane is refused, and the refusal names the argument that fixes it."""
+    so the off-box plaintext lane is refused. The recorded reason, cut at safe_exc's limit, keeps
+    the cause and the refused host:port; the remedies after them are the exception's own text."""
     failed, degraded = await _embedded_engine_lane(store, hop_posture=None)
     assert failed is not None
     assert _LANE in degraded
-    assert "hop_posture=" in degraded[_LANE], degraded[_LANE]
+    reason = degraded[_LANE]
+    assert "no hop posture was stamped" in reason, reason
+    assert f"{REMOTE}:5000" in reason, reason
 
 
 async def test_control_the_same_warn_engine_with_its_hop_posture_crosses(

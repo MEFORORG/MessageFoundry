@@ -874,10 +874,13 @@ class Engine:
         # Fail-closed outbound destination allowlist (WP-11c); passed to every runner this engine builds
         # (and the reload dry-run checker), so a denied destination is refused at start + on reload.
         self._egress_settings = egress_settings
-        # #200 (ADR 0092): the instance's derived security posture (PHI? production?), passed to every
-        # RegistryRunner this engine builds (and the reload dry-run checker) so the connector-construction
-        # gate keys each cell's posture-keyed insecure-hop refusal on this config's posture. None → a cell
-        # fail-closes (treats the hop as prod-PHI); serve derives it from [ai] and passes it in.
+        # #200 (ADR 0092): the instance's derived security posture, passed to every RegistryRunner this
+        # engine builds (and the reload dry-run checker) so the connector-construction gate keys each
+        # cell's posture-keyed insecure-hop refusal on this config's posture. serve derives it from
+        # [security].enforcement and passes it in. It is NOT derived from security_enforcement above.
+        # None leaves the runners unstamped: what that does is stated at RegistryRunner._hop_posture
+        # (the cleartext-hop guard judges the hop as enforcing, but at least RevocationHopGuard does
+        # nothing; BACKLOG #4527).
         self._hop_posture = hop_posture
         # #190 (ADR 0093): the instance [tls] client trust-anchor policy, passed to every RegistryRunner
         # this engine builds so the internal-outbound TLS context builders resolve the same org

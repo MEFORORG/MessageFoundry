@@ -260,11 +260,13 @@ def test_construction_unstamped_fails_closed(build_cfg, connector) -> None:
         connector(build_cfg(REMOTE))
     message = str(refused.value)
     assert "no hop posture was stamped" in message
-    # The remedies an embedder can use. For a runner, the hop_posture= argument: it stamps its own
-    # posture around each build, so with hop_posture=None it clears one wrapped around it. For a
-    # direct build like this one, active_hop_posture. Each of these outbounds can also declare
-    # cleartext_accepted, so the refusal names it.
-    assert "hop_posture=" in message
+    # The remedies an embedder can use, one per entry point. A runner stamps its own posture
+    # around each build, so with hop_posture=None it clears one wrapped around it, and
+    # build_check_registry does the same with posture=; a direct build like this one takes
+    # active_hop_posture. Each of these outbounds can also declare cleartext_accepted.
+    assert "hop_posture= to Engine or RegistryRunner" in message
+    assert "posture= to build_check_registry" in message
+    assert "ai_settings= to create_managed_app" in message
     assert "tls_policy.active_hop_posture" in message
     assert HOP_ATTESTATION_LEVER in message
     assert "cleartext_accepted=true with a cleartext_reason" in message
@@ -288,6 +290,23 @@ def test_control_unstamped_still_crosses_what_an_enforcing_instance_crosses(
     connector(build_cfg(LOOPBACK))
     connector(build_cfg(REMOTE, attested=True, reason="proxy-terminated trusted segment"))
     connector(build_cfg(REMOTE, accepted=True))
+
+
+@pytest.mark.parametrize(("build_cfg", "connector"), PLAINTEXT_BUILDERS)
+def test_unstamped_attested_and_accepted_hops_are_recorded(build_cfg, connector, caplog) -> None:
+    """The changelog's claim for an unstamped build (BACKLOG #4527): an attested or accepted
+    off-box hop used to cross silently, and is now recorded as on an enforcing instance. The
+    attestation is logged as one, and the acceptance is warned and audited as one."""
+    with caplog.at_level("INFO"):
+        connector(build_cfg(REMOTE, attested=True, reason="proxy-terminated trusted segment"))
+    assert any("operator attestation" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        connector(build_cfg(REMOTE, accepted=True, accept_reason="vendor firmware predates TLS"))
+    assert any("insecure transport hop permitted" in r.getMessage() for r in caplog.records)
+    assert any(
+        "cleartext hop crossed on an operator acceptance" in r.getMessage() for r in caplog.records
+    )
 
 
 # --- TLS-on connectors carry no cleartext guard ------------------------------

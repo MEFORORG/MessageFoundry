@@ -430,22 +430,22 @@ def _outgoing_control_id(payload: str) -> str | None:
 # imported by dicom.py/remotefile.py too, so the gradient is applied in exactly one place, never re-forked.
 
 
-#: The cause and remedies an :class:`InsecureHopGuard` refusal carries when no hop posture was stamped
-#: for the build (BACKLOG #4527). For a runner the posture remedy is the ``hop_posture=`` argument:
-#: the runner stamps its own posture around every build, so with ``hop_posture=None`` it clears any
-#: ``active_hop_posture`` wrapped around it. A connector built directly takes ``active_hop_posture``.
-#: The cause and the ``hop_posture=`` remedy come BEFORE the hop detail, because a runner records a
-#: failed lane's reason through ``safe_exc``, which keeps 200 characters. They survive that cut only
-#: where ``connection '<name>'; <cell>: `` is short, and the later remedies never do; the exception
-#: itself carries the whole text. A TLS setting is not named: not every guarded cell has one. The
-#: text is the same for an inbound guard, which cannot declare ``cleartext_accepted``, so that
-#: remedy is qualified "on an outbound".
-_UNSTAMPED_HOP_CAUSE = (
-    "no hop posture was stamped, so judged as enforce (pass hop_posture= to Engine or "
-    "RegistryRunner, or build a connector inside tls_policy.active_hop_posture)"
-)
-_UNSTAMPED_HOP_OTHER_REMEDIES = (
-    f"or declare {HOP_ATTESTATION_LEVER} on the connection, or, on an outbound, "
+#: The cause an :class:`InsecureHopGuard` refusal leads with when no hop posture was stamped for the
+#: build (BACKLOG #4527). It is short and comes before the hop detail, because a runner records a
+#: failed lane's reason through ``safe_exc``, whose length limit keeps the cause and the host:port
+#: only where ``connection '<name>'; <cell>: `` is short; the remedies after them are cut there, and
+#: the exception itself carries the whole text.
+_UNSTAMPED_HOP_CAUSE = "no hop posture was stamped, so judged as enforcing"
+#: The remedies that follow the hop detail. The posture one depends on the entry point: a runner
+#: stamps its own posture around every build, so with ``hop_posture=None`` it clears any
+#: ``active_hop_posture`` wrapped around it, and ``build_check_registry`` does the same with its
+#: ``posture``. A TLS setting is not named: not every guarded cell has one. The text is the same for
+#: an inbound guard, which cannot declare ``cleartext_accepted``, so that remedy is qualified.
+_UNSTAMPED_HOP_REMEDIES = (
+    "the hop was judged as at [security].enforcement = enforce. Pass the instance's posture: "
+    "hop_posture= to Engine or RegistryRunner, posture= to build_check_registry, or ai_settings= "
+    "to create_managed_app, or build a connector directly inside tls_policy.active_hop_posture. "
+    f"Or declare {HOP_ATTESTATION_LEVER} on the connection, or, on an outbound, "
     "cleartext_accepted=true with a cleartext_reason"
 )
 
@@ -521,11 +521,10 @@ class InsecureHopGuard:
     def _refusal_detail(self) -> str:
         """:meth:`_detail`, with the cause and the remedies where the refusal comes from a missing
         posture rather than from this instance's own enforcement level (BACKLOG #4527). The cause
-        and the ``hop_posture=`` remedy lead; ``_UNSTAMPED_HOP_CAUSE`` says how far that carries
-        through a 200-character ``safe_exc`` cut."""
+        leads and the remedies follow the detail; ``_UNSTAMPED_HOP_CAUSE`` says why."""
         if self.posture is not None:
             return self._detail()
-        return f"{_UNSTAMPED_HOP_CAUSE}: {self._detail()}; {_UNSTAMPED_HOP_OTHER_REMEDIES}"
+        return f"{_UNSTAMPED_HOP_CAUSE}: {self._detail()}; {_UNSTAMPED_HOP_REMEDIES}"
 
     def _disposition(self, posture: HopPosture) -> HopDisposition:
         return insecure_hop_disposition(
