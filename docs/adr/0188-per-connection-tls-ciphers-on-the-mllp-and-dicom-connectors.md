@@ -510,7 +510,12 @@ setting said.
   `harden_verify_flags`. Those two do not change what it reads, the suites and the security level,
   and `relax_verify_expiry` changes the verify flags after it. The context builder logs its loosening WARNINGs only after
   every refusal of its own, so a context build it refuses logs none.
-  `tests/test_remotefile_ftps_context.py` pins both orders. That is the context build only: a
+  `tests/test_remotefile_ftps_context.py` pins both orders. It records the client certificate
+  load, `harden_verify_flags`, `harden_kex_groups`, `apply_connection_tls_ciphers`,
+  `harden_cipher_suites` and `relax_verify_expiry`, with `tls_allow_expired` set, and requires
+  them in that order, with the two verify-flag steps on the verify path only. It also requires that no loosening WARNING is logged
+  before a refusal from the certificate load, the suite validator or the suite assertion. That is
+  the context build only: a
   remote-file connector constructor can still refuse after the context is built, and so after its
   WARNINGs.
 

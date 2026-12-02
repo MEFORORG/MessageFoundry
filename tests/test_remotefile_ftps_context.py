@@ -175,7 +175,7 @@ def test_unset_tls_ciphers_still_narrows_to_the_approved_default() -> None:
     assert _suites(_ftps_ssl_context({"host": "ftps.example.invalid"})) == _suites(reference)
 
 
-# --- order: the suite assertion runs last, and no loosening is logged before a refusal ------------
+# --- order: the build's steps in sequence, and no loosening is logged before a refusal ------------
 
 
 def _record_calls(monkeypatch: pytest.MonkeyPatch, calls: list[str], *names: str) -> None:
@@ -194,8 +194,10 @@ def _record_calls(monkeypatch: pytest.MonkeyPatch, calls: list[str], *names: str
 def test_the_suite_assertion_runs_after_the_cert_chain_and_the_verify_flags(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, verify: bool
 ) -> None:
-    """The "assert last" order tls_policy states for every seam (BACKLOG #6102): the assertion
-    reads the context after everything else that configures it."""
+    """The order of the context build (BACKLOG #6102). The suite assertion runs after
+    ``set_ciphers``, the client certificate load, ``harden_verify_flags`` and
+    ``harden_kex_groups``. It is not last: ``relax_verify_expiry`` changes the verify flags after
+    it, on the verify path only, and never touches the suites the assertion reads."""
     if not verify:
         request.getfixturevalue("_verify_off_permitted")
     calls: list[str] = []
@@ -203,20 +205,30 @@ def test_the_suite_assertion_runs_after_the_cert_chain_and_the_verify_flags(
         monkeypatch,
         calls,
         "harden_verify_flags",
+        "harden_kex_groups",
         "apply_connection_tls_ciphers",
         "harden_cipher_suites",
+        "relax_verify_expiry",
     )
     # The chain load itself needs real files; recording the call is what this test measures.
     monkeypatch.setattr(
         remotefile, "load_connection_cert_chain", lambda *a, **k: calls.append("cert_chain")
     )
     _ftps_ssl_context(
-        {"host": "ftps.example.invalid", "tls_verify": verify, "tls_cert_file": "client.pem"}
+        {
+            "host": "ftps.example.invalid",
+            "tls_verify": verify,
+            "tls_cert_file": "client.pem",
+            # Set on both arms: the verify-off arm must not relax anything.
+            "tls_allow_expired": True,
+        }
     )
     expected = ["cert_chain"]
     if verify:
         expected.append("harden_verify_flags")
-    expected += ["apply_connection_tls_ciphers", "harden_cipher_suites"]
+    expected += ["harden_kex_groups", "apply_connection_tls_ciphers", "harden_cipher_suites"]
+    if verify:
+        expected.append("relax_verify_expiry")
     assert calls == expected
 
 
