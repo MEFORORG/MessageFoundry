@@ -919,19 +919,27 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST, "AD passwords are managed in AD, not by this engine"
             )
-        # ADR 0197 Amendment A, AC-A3: asked BEFORE the current password, so a holder who must enrol
-        # first is not asked for a password the service would then refuse. The service refuses on
-        # its own as well (below); this is the courtesy, that is the control.
-        if await service.must_enrol_before_rotating(identity):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, ENROL_AUTHENTICATOR_FIRST)
-        # Counts toward the account lockout and against this session's re-proof budget; the failure
-        # that exhausts the budget revokes the session (BACKLOG #1138).
-        check = await service.verify_current_password(
-            identity,
-            body.current_password,
-            token=session if isinstance(session, str) else None,
-            client=client_ip(request),
-        )
+        try:
+            # ADR 0197 Amendment A, AC-A3: asked BEFORE the current password, so a holder who must
+            # enrol first is not asked for a password the service would then refuse. The service
+            # refuses on its own as well (below); this is the courtesy, that is the control.
+            if await service.must_enrol_before_rotating(identity):
+                raise HTTPException(status.HTTP_403_FORBIDDEN, ENROL_AUTHENTICATOR_FIRST)
+            # Counts toward the account lockout and against this session's re-proof budget; the
+            # failure that exhausts the budget revokes the session (BACKLOG #1138).
+            check = await service.verify_current_password(
+                identity,
+                body.current_password,
+                token=session if isinstance(session, str) else None,
+                client=client_ip(request),
+            )
+        except UserSealRefused as exc:
+            # BACKLOG #8262: both checks read the caller's record, so a record that fails its seal
+            # or that Vault transit cannot verify is the change's own 423, reported, not a 500.
+            raise HTTPException(status.HTTP_423_LOCKED, str(exc)) from exc
+        except TransitSealUnavailableError as exc:
+            # A Vault transit Outage there, paged by the service: nothing was checked or set.
+            raise _seal_outage_503() from exc
         if check is CurrentPasswordCheck.SESSION_ENDED:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session ended; sign in again")
         if check is CurrentPasswordCheck.EXPIRED:
