@@ -664,6 +664,10 @@ def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> N
             for t in refusing
         ),
     }
+    # An empty table would leave nothing to miss, so the absence assertion below would pass on it.
+    assert len(refuses) >= 3, (
+        f"the directory-branch guard checks {sorted(refuses)}, not the lapse, the lock and TOTP off."
+    )
     missing = sorted(name for name, found in refuses.items() if not found)
     assert not missing, (
         f"verify_mfa's directory branch no longer refuses on {missing}, which the local path "
