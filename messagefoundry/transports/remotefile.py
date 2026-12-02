@@ -2517,23 +2517,29 @@ def _validate_common(
     return protocol
 
 
-def _usable_encoding(s: Mapping[str, Any], *, direction: str, connection: str | None) -> str:
+def _usable_encoding(
+    s: Mapping[str, Any], *, direction: Literal["inbound", "outbound"], connection: str | None
+) -> str:
     """The codec name the ``encoding`` setting declares, refused if it is unusable (BACKLOG #6400).
 
     The backstop for a spec built past config load (``Registry.encoding_problems``). Unchecked, the
     outbound raised on every send and the inbound recorded each file as an ERROR row and consumed
-    it. It refuses what load refuses, with one difference: ``None`` and empty read as ``utf-8``
+    it. It refuses what load refuses, with two differences. ``None`` and empty read as ``utf-8``
     here, in either direction, as they did before (vault BACKLOG #3044), where load refuses both on
-    an outbound and an empty name on an inbound.
+    an outbound and an empty name on an inbound. And the inbound refuses a ``str`` subclass whose
+    ``str()`` names no codec, which load accepts (below).
 
     Every other non-``str`` is refused, falsy ones included, as load refuses them: its ``str()``
     names a codec only by accident (``1252`` reads as ``cp1252``). That is stricter than
     :func:`declared_encoding`, which the database and timer sources and the ingress decode read
     past load, and which takes the ``str()``; for a plain ``str`` the two agree. A ``str`` subclass
-    that load accepts, such as a ``(str, Enum)`` member, is probed and kept as its plain string value,
-    because its ``str()`` can be its member name (``'Charset.UTF8'``). The value is withheld, as
-    the load-time refusal withholds it. Called before anything that can log a hop crossing, so a
-    build refused here has logged none."""
+    that load accepts, such as a ``(str, Enum)`` member, can differ: its ``str()`` is its
+    class-qualified member name (``'Charset.UTF8'``). The outbound encodes with what this returns,
+    so it probes and keeps the plain string value, and such a member builds. The inbound probes by
+    :func:`declared_encoding`, because the ingress decode reads the setting by that rule: a member
+    whose ``str()`` names no codec would fail every file there, so it is refused here instead.
+    The value is withheld, as the load-time refusal withholds it. Called before anything that can
+    log a hop crossing, so a build refused here has logged none."""
     declared = s.get("encoding")
     label = f"{hop_name_prefix(connection)}REMOTEFILE {direction} connection's 'encoding'"
     if declared is not None and not isinstance(declared, str):
@@ -2541,11 +2547,18 @@ def _usable_encoding(s: Mapping[str, Any], *, direction: str, connection: str | 
             f"{label} has type {type(declared).__name__}, not a codec name string; write the name "
             "quoted, such as 'utf-8', 'latin-1' or 'cp1252'"
         )
-    name = declared_encoding(str.__str__(declared) if declared is not None else None)
+    kind = type(declared)
+    if direction == "outbound" and declared is not None:
+        declared = str.__str__(declared)
+    name = declared_encoding(declared)
     if not _is_text_codec(name):
+        # A str subclass the inbound refuses may hold a good codec as its value; name the type so
+        # the operator is not sent hunting a misspelling.
+        subclass = direction == "inbound" and kind not in (str, type(None))
+        read_as = f" (a {kind.__name__}, read by its str())" if subclass else ""
         raise ValueError(
-            f"{label} names no usable text codec (value withheld); use a codec name such as "
-            "'utf-8', 'latin-1' or 'cp1252'"
+            f"{label} names no usable text codec{read_as} (value withheld); use a plain codec "
+            "name string such as 'utf-8', 'latin-1' or 'cp1252'"
         )
     return name
 

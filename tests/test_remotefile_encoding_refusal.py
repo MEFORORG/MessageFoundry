@@ -7,12 +7,14 @@ the load path was never the defect. A spec built past load, by hand, reached the
 unchecked: the outbound raised at least a ``TypeError``, ``LookupError`` or ``UnicodeError`` on
 every send, and the inbound
 recorded each file as an ``ERROR`` row and consumed it. The constructors now run the probe config
-load runs. ``None`` and empty still read as ``utf-8`` there (vault BACKLOG #3044)."""
+load runs, with two differences: ``None`` and empty still read as ``utf-8`` there (vault BACKLOG
+#3044), and the inbound refuses a ``str`` subclass whose ``str()``, which the ingress decode reads,
+names no codec."""
 
 from __future__ import annotations
 
 import textwrap
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -142,11 +144,35 @@ class _Charset(str, Enum):  # noqa: UP042 -- the mixed form is the case under te
     UTF8 = "utf-8"
 
 
-@pytest.mark.parametrize("direction", ["outbound", "inbound"])
-def test_a_str_enum_member_builds_with_its_string_value(direction: str) -> None:
-    """Config load accepts a ``str`` subclass, so the constructor probes its plain string value,
-    not its ``str()``, and keeps that value."""
-    built = _build(direction, _Charset.UTF8)
-    assert isinstance(built, (RemoteFileDestination, RemoteFileSource))
+class _StrCharset(StrEnum):
+    """A ``StrEnum``: its ``str()`` is its value, ``'utf-8'``."""
+
+    UTF8 = "utf-8"
+
+
+def test_an_outbound_str_enum_member_builds_with_its_string_value() -> None:
+    """Config load accepts a ``str`` subclass, and the outbound encodes with what its constructor
+    keeps, so it probes the member's plain string value, not its ``str()``, and keeps that."""
+    built = _build("outbound", _Charset.UTF8)
+    assert isinstance(built, RemoteFileDestination)
     assert built._encoding == "utf-8"
     assert type(built._encoding) is str
+
+
+def test_an_inbound_str_enum_member_is_still_refused() -> None:
+    """The ingress decode reads the setting by ``declared_encoding``, which takes its ``str()``
+    (``'_Charset.UTF8'``). Built, this inbound would fail every file it picked up, so the
+    constructor probes by the same rule and refuses it."""
+    with pytest.raises(ValueError, match="names no usable text codec") as info:
+        _build("inbound", _Charset.UTF8)
+    message = str(info.value)
+    assert "REMOTEFILE inbound connection's 'encoding'" in message
+    assert "(a _Charset, read by its str())" in message  # the type, so no misspelling hunt
+
+
+def test_an_inbound_strenum_member_whose_str_is_its_value_builds() -> None:
+    """Control: a ``StrEnum`` member's ``str()`` is its value, so the ingress decode can use it and
+    the inbound builds; the refusal above is about ``str()``, not about ``str`` subclasses."""
+    built = _build("inbound", _StrCharset.UTF8)
+    assert isinstance(built, RemoteFileSource)
+    assert built._encoding == "utf-8"
