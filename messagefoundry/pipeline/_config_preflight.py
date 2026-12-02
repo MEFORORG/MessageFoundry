@@ -42,7 +42,10 @@ def main(argv: list[str]) -> int:
     except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent, none is raised
         # ONE line, whatever the message holds: the parent selects it by its prefix.
         summary = f"{type(exc).__name__}: {' '.join(str(exc).split())}"
-        print(f"{SUMMARY_PREFIX}{summary}", file=sys.stderr, flush=True)
+        # One write, newline included: print() makes two, and another thread's hook line could
+        # land between them and join the summary.
+        sys.stderr.write(f"{SUMMARY_PREFIX}{summary}\n")
+        sys.stderr.flush()
         # The loader wraps a config module's failure, so the import error is the cause.
         failed_import = isinstance(exc, ImportError) or isinstance(exc.__cause__, ImportError)
         return EXIT_IMPORT if failed_import else EXIT_OTHER

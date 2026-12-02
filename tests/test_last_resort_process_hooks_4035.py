@@ -187,6 +187,27 @@ def test_the_hook_scrubs_credentials_from_the_line(capsys: pytest.CaptureFixture
     assert "S3cretPw9" not in err and "hunter2" not in err, err
 
 
+def test_a_callers_narrow_dsn_reading_does_not_reach_the_hook(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The hook runs on whatever thread and context a collection lands in, the audit tee's
+    narrowing switch included, so it scrubs in a fresh context."""
+    from messagefoundry.secretscrub import dsn_readings_as_before_batch_20010
+
+    dsn = "postgres://ops@srv:@Kv5Sec7@h/db"
+    with dsn_readings_as_before_batch_20010():
+        _unraisablehook(_unraisable(ConnectionError(dsn)))
+    err = capsys.readouterr().err
+    assert "ConnectionError" in err
+    assert "Kv5Sec7" not in err, err
+
+
+def test_a_utf8_stderr_keeps_the_characters(capsys: pytest.CaptureFixture[str]) -> None:
+    """The ASCII form is a fallback for a stream that refuses a character, not the rule."""
+    _unraisablehook(_unraisable(ValueError("café failed")))
+    assert "café failed" in capsys.readouterr().err
+
+
 class _Cp1252Strict:
     """A stderr whose encoding refuses what cp1252 cannot hold, as a strict console stream does."""
 
@@ -287,8 +308,8 @@ def test_install_goes_beneath_the_remote_debug_guards_quiet_wrapper(
 
 
 def test_install_goes_beneath_a_quiet_wrapper_over_none(stock_hooks: None) -> None:
-    """None beneath the wrapper makes Python use the raw default writer, so it is replaced like
-    the default."""
+    """None beneath the wrapper is replaced like the default: the wrapper would call it, raise
+    TypeError, and Python would report only that error, losing the original report."""
     wrapper = remotedebug.QuietUnraisableHook(None)  # type: ignore[arg-type]
     sys.unraisablehook = wrapper
     install_unraisablehook()
@@ -368,14 +389,9 @@ def test_the_config_preflight_child_reports_an_unraisable_exception_redacted(
     assert "DOE" not in err and "JANE" not in err, err
 
 
-async def test_the_supervisor_reads_the_summary_past_a_late_unraisable_line(
-    tmp_path: Path,
-) -> None:
-    """An ``atexit`` callback runs after the child prints its summary, and the unraisable hook
-    writes its line then, below the summary. The supervisor must still report the summary."""
-    from messagefoundry.pipeline import _config_preflight
-    from messagefoundry.pipeline.supervisor import preflight_shard_config
-
+def _late_unraisable_config(tmp_path: Path) -> Path:
+    """A config that fails an import, and whose ``atexit`` callback makes the unraisable hook
+    write after the child has printed its summary."""
     config = tmp_path / "config"
     config.mkdir()
     (config / "graph.py").write_text(
@@ -393,6 +409,14 @@ async def test_the_supervisor_reads_the_summary_past_a_late_unraisable_line(
         ),
         encoding="utf-8",
     )
+    return config
+
+
+def test_the_late_unraisable_line_follows_the_preflight_summary(tmp_path: Path) -> None:
+    """The case reproduces in the real child: the hook's line is its last, below the summary."""
+    from messagefoundry.pipeline import _config_preflight
+
+    config = _late_unraisable_config(tmp_path)
     done = subprocess.run(
         [*python_child_argv("messagefoundry.pipeline._config_preflight"), str(config)],
         capture_output=True,
@@ -402,11 +426,18 @@ async def test_the_supervisor_reads_the_summary_past_a_late_unraisable_line(
     )
     assert done.returncode == _config_preflight.EXIT_IMPORT
     lines = [ln for ln in done.stderr.decode("utf-8", "replace").splitlines() if ln.strip()]
-    # The case reproduces: the hook's line is the child's last, below the summary.
     assert lines[-1].startswith("last-resort: unraisable exception"), lines
     assert any(ln.startswith(_config_preflight.SUMMARY_PREFIX) for ln in lines[:-1]), lines
 
-    refusal = await preflight_shard_config(str(config))
+
+async def test_the_supervisor_reads_the_summary_past_a_late_unraisable_line(
+    tmp_path: Path,
+) -> None:
+    """With that late line below the summary, the supervisor must still report the summary."""
+    from messagefoundry.pipeline import _config_preflight
+    from messagefoundry.pipeline.supervisor import preflight_shard_config
+
+    refusal = await preflight_shard_config(str(_late_unraisable_config(tmp_path)))
     assert refusal is not None
     assert "no_such_helper_4035" in refusal, refusal
     assert "last-resort" not in refusal and _config_preflight.SUMMARY_PREFIX not in refusal

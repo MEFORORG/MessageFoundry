@@ -63,10 +63,9 @@ def main() -> int:
     # escape, a `BaseException`, and what Python cannot raise would otherwise reach the stdlib
     # defaults. The two exception hooks' records go to tray.log through its scrub once
     # `_setup_logging` has run; the unraisable hook writes to stderr, which `pythonw` leaves None.
-    # `last_resort` imports the standard library and `redaction` only. ADR 0113 lets the tray import
-    # `redaction`; it does not list `last_resort`, as the package docstring says. Imported here, not
-    # at module scope, so importing this module loads nothing new, but every tray process, the
-    # transient first one included, loads it when `main` runs.
+    # What `last_resort` imports, and that ADR 0113 does not list it, is in the package docstring.
+    # Imported here, not at module scope, so importing this module loads nothing new, but every
+    # tray process, the transient first one included, loads it when `main` runs.
     from messagefoundry.last_resort import install_process_hooks
 
     install_process_hooks()

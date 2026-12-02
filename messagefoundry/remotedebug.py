@@ -365,15 +365,16 @@ def put_beneath_quiet_wrapper(hook: Callable[[sys.UnraisableHookArgs], object]) 
     other report reaches ``hook``. Nothing changes, and the answer is False, where no quiet wrapper
     is the hook in place, or where the hook beneath the wrappers is not the stdlib default: someone
     else's hook is left alone. Two wrappers stand where a cut-off probe made a later install wrap
-    again; the innermost one is the one changed. A None beneath them counts as the default, since
-    Python then uses the same raw writer. Taken under the install's lock, so it does not
+    again; the innermost one is the one changed. A None beneath them is replaced as the default
+    is: the wrapper would call it and raise, and Python would report only that error. Taken under the install's lock, so it does not
     interleave with an install's own changes to the hook."""
     with _install_lock:
         outer: QuietUnraisableHook | None = None
         current: object = sys.unraisablehook
         while isinstance(current, QuietUnraisableHook):
             outer, current = current, current.__wrapped__
-        # None beneath the wrapper makes Python use the same raw writer as the default.
+        # None beneath the wrapper is replaced too: the wrapper would call it and raise TypeError,
+        # and Python would then report only that TypeError, losing the original report.
         if outer is None or (current is not None and current is not sys.__unraisablehook__):
             return False
         outer.__wrapped__ = hook

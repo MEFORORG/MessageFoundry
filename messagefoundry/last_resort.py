@@ -17,6 +17,7 @@ nowhere to raise, such as one from a ``__del__`` or a collected generator's ``fi
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import sys
@@ -204,11 +205,14 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
     verdict's ``finally`` is one such case (``config.wiring.accepts_verdict``). This writes ONE line
     to the same stderr instead: the type and the redacted text from :func:`safe_exc`, and the place
     by :func:`_where`, never by ``err_msg`` or an object's ``repr``, which is author code and can
-    render a field value. The line then takes the credential pass the log handlers apply,
-    :func:`~messagefoundry.secretscrub.scrub_credentials`, because it never reaches a handler. CR,
-    LF and the other control characters are escaped, so the line stays one line, and it is written
-    as ASCII with backslash escapes, so a stream with a strict narrow encoding, such as cp1252,
-    cannot refuse it.
+    render a field value. The line never reaches a log handler, so it then takes one of the
+    handlers' passes itself, :func:`~messagefoundry.secretscrub.scrub_credentials`, run in a fresh
+    context so a caller's DSN-reading switch does not narrow it. It does NOT take every pass a
+    handler applies: at least the query-parameter pass, the binary-carriage pass and the key-block
+    mask are not run, and :func:`safe_exc` has already rewritten a key block's markers by then. CR,
+    LF and the other control characters are escaped, so the line stays one line. Where the stream
+    refuses a character, as a strict cp1252 stream does, the line is written again as ASCII with
+    backslash escapes rather than dropped.
 
     IT WRITES TO STDERR, NOT THROUGH ``logging``, AND AT ONCE. Python calls it wherever a
     collection or a decref lands, which can be inside code holding a lock that is not reentrant,
@@ -231,7 +235,10 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
         exc = unraisable.exc_value
         text = safe_exc(exc) if exc is not None else unraisable.exc_type.__name__
         line = scrub_log_argument(
-            scrub_credentials(f"last-resort: unraisable exception in {_where(unraisable)}: {text}")
+            contextvars.Context().run(
+                scrub_credentials,
+                f"last-resort: unraisable exception in {_where(unraisable)}: {text}",
+            )
         )
     except BaseException:  # noqa: BLE001 - never-raise: see the docstring
         line = "last-resort: unraisable exception (its text and place could not be rendered)"
@@ -239,7 +246,10 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
     if stream is None:
         return
     try:
-        stream.write(line.encode("ascii", "backslashreplace").decode("ascii") + "\n")
+        try:
+            stream.write(line + "\n")
+        except UnicodeEncodeError:
+            stream.write(line.encode("ascii", "backslashreplace").decode("ascii") + "\n")
         stream.flush()
     except Exception:  # noqa: BLE001, S110 - never-raise: a closed or reentered stream drops the line
         pass
