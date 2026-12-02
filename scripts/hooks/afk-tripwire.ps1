@@ -295,7 +295,9 @@
       * A record lost where origin/main wrote one, at least: one decision.ps1 would finish within
         the last 5 seconds of the dispatcher's 75, or within the time this hook spends before the
         record (the transcript read, its git calls and file system checks) and starting the
-        record's child process, which origin/main did not spend; and, where the process start time
+        record's child process, which origin/main did not spend; one that starts more than 62
+        seconds after the process did, which gets less than 8 seconds and none past 70, so that
+        the deny is written before the dispatcher's timeout; and, where the process start time
         cannot be read, one that takes more than 8 seconds. The transcript read is bounded in size
         (4 MiB), not in time.
       * Every non-shell tool. Covering another tool needs a wider matcher in .claude/settings.json,
@@ -1089,58 +1091,46 @@ function Get-TripwireProbeLeft {
     return [int][Math]::Max(0, $script:ProbeBudgetMs - $script:ProbeClock.ElapsedMilliseconds)
 }
 
-function Test-TripwireExists([string]$Path, [switch]$Directory, [bool]$OnTimeout) {
-    # File.Exists or Directory.Exists, bounded by the shared file system budget: a path on a share
-    # whose server does not answer can hold a probe for tens of seconds. Past the budget it returns
-    # $OnTimeout and sets ProbeTimedOut, which stops every commit and merge act in the call. The
-    # probe runs on a thread-pool thread, which does not hold the process open if it never returns.
-    if (-not $Path) { return $false }
-    $method = if ($Directory) { $script:DirectoryExists } else { $script:FileExists }
-    $probe = [System.Delegate]::CreateDelegate([Func[bool]], $Path, $method)
-    $task = [System.Threading.Tasks.Task[bool]]::new($probe)
+$script:ReadAllText = [System.IO.File].GetMethod('ReadAllText', [type[]]@([string]))
+$script:ReadAllBytes = [System.IO.File].GetMethod('ReadAllBytes', [type[]]@([string]))
+
+function Invoke-TripwireBoundedRead([System.Reflection.MethodInfo]$Method, [string]$Path) {
+    # One static file call that takes a path (File.Exists, Directory.Exists, File.ReadAllText,
+    # File.ReadAllBytes), bounded by the shared file system budget: a path on a share whose server
+    # does not answer can hold it for tens of seconds. @{ Done = $true; Value } when it finished,
+    # @{ Done = $false } when it ran out of the budget, which also sets ProbeTimedOut. An error the
+    # call raises is thrown here, as it would have been in-process. The call runs on a thread-pool
+    # thread, a background thread, so one that never returns does not hold the process open.
+    $types = switch ($Method.ReturnType.Name) {
+        'Boolean' { [Func[bool]], [System.Threading.Tasks.Task[bool]] }
+        'String' { [Func[string]], [System.Threading.Tasks.Task[string]] }
+        default { [Func[byte[]]], [System.Threading.Tasks.Task[byte[]]] }
+    }
+    $call = [System.Delegate]::CreateDelegate($types[0], $Path, $Method)
+    $task = [System.Activator]::CreateInstance($types[1], $call)
     $script:ProbeClock.Start()
     try {
         $task.Start()
-        $done = $task.Wait((Get-TripwireProbeLeft))
-    } finally {
-        $script:ProbeClock.Stop()
-    }
-    if ($done) { return $task.Result }
-    $script:ProbeTimedOut = $true
-    return $OnTimeout
-}
-
-function Invoke-TripwireBoundedRead([string]$Script, [object[]]$ArgList) {
-    # Runs $Script, a file read, in a runspace of its own, bounded by the shared file system budget:
-    # @{ Done = $true; Value } when it finished, @{ Done = $false } when it ran out of the budget,
-    # which also sets ProbeTimedOut. An error the read raises is thrown here, as it would have been
-    # in-process. A runspace's thread does not hold the process open if the read never returns.
-    # $Script opens with its param() block, so the error preference is set in a statement before it.
-    $ps = [powershell]::Create()
-    # Opened before the budget's clock starts: opening is local work, not a wait on the file system.
-    $ps.Runspace = [runspacefactory]::CreateRunspace()
-    $ps.Runspace.Open()
-    $null = $ps.AddScript("`$ErrorActionPreference = 'Stop'").AddStatement().AddScript($Script)
-    foreach ($a in $ArgList) { $null = $ps.AddArgument($a) }
-    $script:ProbeClock.Start()
-    try {
-        $async = $ps.BeginInvoke()
-        $done = $async.AsyncWaitHandle.WaitOne((Get-TripwireProbeLeft))
+        # WaitAny, unlike Wait, does not throw for a call that failed; its error is thrown below.
+        $done = [System.Threading.Tasks.Task]::WaitAny([System.Threading.Tasks.Task[]]@($task), (Get-TripwireProbeLeft)) -eq 0
     } finally {
         $script:ProbeClock.Stop()
     }
     if (-not $done) {
         $script:ProbeTimedOut = $true
-        # Asked to stop, not waited on: a read blocked on a dead share may never return.
-        try { $null = $ps.BeginStop($null, $null) } catch { $null = $_ }
         return [pscustomobject]@{ Done = $false; Value = $null }
     }
-    try {
-        return [pscustomobject]@{ Done = $true; Value = @($ps.EndInvoke($async)) }
-    } finally {
-        $ps.Runspace.Dispose()
-        $ps.Dispose()
-    }
+    if ($task.IsFaulted) { throw $task.Exception.InnerException }
+    return [pscustomobject]@{ Done = $true; Value = $task.Result }
+}
+
+function Test-TripwireExists([string]$Path, [switch]$Directory, [bool]$OnTimeout) {
+    # File.Exists or Directory.Exists, bounded (Invoke-TripwireBoundedRead). Past the budget it
+    # returns $OnTimeout, and ProbeTimedOut stops the call's commits.
+    if (-not $Path) { return $false }
+    $read = Invoke-TripwireBoundedRead $(if ($Directory) { $script:DirectoryExists } else { $script:FileExists }) $Path
+    if ($read.Done) { return [bool]$read.Value }
+    return $OnTimeout
 }
 
 # What Resolve-TripwireDir returns for a directory that does not exist: `git -C` there fails, and so
@@ -1488,22 +1478,17 @@ function Get-ClassCFingerprint([string]$Dir, [string]$GitDir, $Touched, $Files) 
     }
     $unique = @($Files | Select-Object -Unique)
     if (-not $unique.Count) { return $sb.ToString() }
-    # A file a `git rm` named may be gone; that is content too. Another process may be writing it.
-    # The reads share the file system budget: past it the act gets no code, as for a failed read.
-    try {
-        $read = Invoke-TripwireBoundedRead @'
-param([string[]]$Files)
-foreach ($f in $Files) {
-    if (-not [System.IO.File]::Exists($f)) { 'missing'; continue }
-    $fs = [System.IO.FileStream]::new($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
-        [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
-    try { [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($fs)) } finally { $fs.Dispose() }
-}
-'@ @(, [string[]]$unique)
-    } catch { return $null }
-    if (-not $read.Done -or @($read.Value).Count -ne $unique.Count) { return $null }
-    for ($i = 0; $i -lt $unique.Count; $i++) {
-        $null = $sb.Append($unique[$i]).Append([char]0).Append([string]$read.Value[$i]).Append([char]0)
+    # A file a `git rm` named may be gone; that is content too. The reads share the file system
+    # budget: past it the act gets no code, as for a failed read. File.ReadAllBytes shares the file
+    # for reading only, so a file another process holds open for writing gives no code either.
+    foreach ($f in $unique) {
+        if (-not (Test-TripwireExists $f -OnTimeout $true)) { $content = 'missing' }
+        else {
+            try { $read = Invoke-TripwireBoundedRead $script:ReadAllBytes $f } catch { return $null }
+            if (-not $read.Done) { return $null }
+            $content = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([byte[]]$read.Value))
+        }
+        $null = $sb.Append($f).Append([char]0).Append($content).Append([char]0)
     }
     return $sb.ToString()
 }
@@ -1522,9 +1507,9 @@ function Get-ClassCBase([string]$Dir) {
         $file = [System.IO.Path]::Combine($gd, $ref)
         # Past the file system budget, git's answer is unknown, and ProbeTimedOut stops the commit.
         if (-not (Test-TripwireExists $file -OnTimeout $true)) { continue }
-        $read = Invoke-TripwireBoundedRead 'param($f) [System.IO.File]::ReadAllText($f)' @($file)
+        $read = Invoke-TripwireBoundedRead $script:ReadAllText $file
         if (-not $read.Done) { return $null }
-        $oid = (([string]$read.Value[0]).Split("`n")[0]).Trim()
+        $oid = (([string]$read.Value).Split("`n")[0]).Trim()
         if ($oid -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') { return $null }
         $args3 = switch ($ref) {
             'MERGE_HEAD' { @('merge-tree', '--write-tree', 'HEAD', $oid) }
@@ -1611,9 +1596,9 @@ function Get-MainRed([datetime]$Now) {
     $file = [System.IO.Path]::Combine(([string]$r.Out).Trim(), 'mefor-coord', 'pr-state.json')
     # Past the file system budget, ProbeTimedOut stops every merge act in the call.
     if (-not (Test-TripwireExists $file -OnTimeout $false)) { return $null }
-    $read = Invoke-TripwireBoundedRead 'param($f) [System.IO.File]::ReadAllText($f)' @($file)
+    $read = Invoke-TripwireBoundedRead $script:ReadAllText $file
     if (-not $read.Done) { return $null }
-    $doc = [string]$read.Value[0] | ConvertFrom-Json
+    $doc = [string]$read.Value | ConvertFrom-Json
     if ((Get-TripwireProp $doc 'schemaVersion') -ne 1) { return $null }
     $repo = Get-RepoSlug ([string](Get-TripwireProp $doc 'repo'))
     $data = Get-TripwireProp $doc 'data'
@@ -1920,7 +1905,8 @@ try {
                 # A record-only judgement needs no approval code, so it reads no fingerprint.
                 try { $change = Get-ClassCChanges $c.Dir $c.Args @($c.Staged) -NoFingerprint:(-not $pass.Stop) } catch {
                     $change = $null
-                    [Console]::Error.WriteLine("afk-tripwire: the Class C path tripwire could not judge a commit, so it stopped nothing: $($_.Exception.Message)")
+                    $unjudged = if ($pass.Stop) { 'a commit, so it stopped nothing' } else { 'a commit only a record-only reading saw, so it recorded nothing for it' }
+                    [Console]::Error.WriteLine("afk-tripwire: the Class C path tripwire could not judge ${unjudged}: $($_.Exception.Message)")
                 }
                 if ($change -and @($change.Items).Count) {
                     $list = @($change.Items) -join ', '

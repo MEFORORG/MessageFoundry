@@ -337,6 +337,21 @@ def test_a_class_c_commit_only_another_reading_sees_is_recorded_not_stopped(sb: 
     assert rec["outcome"] == "detected" and "scripts/hooks/g.ps1" in rec["note"]
 
 
+def test_the_record_deadline_leaves_the_deny_inside_the_dispatcher_timeout() -> None:
+    # The record may run until RecordEndsAfterStart seconds after the dispatcher started; a hook
+    # past the dispatcher's own timeout lets a stopped command run, so 5 seconds must stay.
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    timeouts = [
+        hook["timeout"]
+        for entry in settings["hooks"]["PreToolUse"]
+        for hook in entry.get("hooks", [])
+        if any(str(a).endswith("afk-tripwire.ps1") for a in hook.get("args", []))
+    ]
+    match = re.search(r"\$script:RecordEndsAfterStart = (\d+)", HOOK.read_text(encoding="utf-8"))
+    assert timeouts and match, (timeouts, match)
+    assert all(int(match.group(1)) <= t - 5 for t in timeouts), (timeouts, match.group(1))
+
+
 def test_a_stopped_commit_another_reading_also_sees_is_not_reported_twice(sb: Sandbox) -> None:
     # The escape makes the two readings' words differ for one commit; the stop already covers it.
     repo = _staged(sb, "scripts/hooks/g.ps1")
