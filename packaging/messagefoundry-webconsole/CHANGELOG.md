@@ -51,13 +51,17 @@ this line.**
   redirect, or one past the re-auth page's 512-character cap on `next`, continues to the account
   page instead. A seam change. (`BACKLOG #3771`)
 - **Disagreeing lines of `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Fetch-User` and `Origin` are
-  refused.** The fetch-metadata middleware kept the last line of each, while the Kerberos and OIDC
-  sign-in routes and the origin check read the first, so two checks could rule on different values
-  of one request: `GET /ui/sso`, cross-site, with `Sec-Fetch-Mode: cors` then `navigate`, passed
-  the middleware and was refused by the route. Neither let through a request the other refused.
-  Each header now has one reader, and lines that carry different values are refused with a 403,
-  as `Sec-Fetch-Site` lines already were. Repeated lines with one value are that value. A seam
-  change. (`BACKLOG #3782`)
+  refused.** The fetch-metadata middleware kept the last line of each `Sec-Fetch-*` header, while
+  the Kerberos and OIDC sign-in routes read the first `Sec-Fetch-Mode` line, so two checks could
+  rule on different values of one request: `GET /ui/sso`, cross-site, with `Sec-Fetch-Mode: cors`
+  then `navigate`, passed the middleware and was refused by the route. Neither let through a
+  request the other refused. The middleware now refuses lines of one `Sec-Fetch-*` header that
+  carry different values with a 403, as it did for `Sec-Fetch-Site`, and the sign-in routes and
+  the form-POST origin check read through one helper that refuses the same way, `Origin`
+  included. Repeated lines with one value are that value. The middleware answers such a request
+  before a sign-in route runs, so the route's audited `non_navigation_fetch` refusal no longer
+  records it. The `/ws/stats` handshake keeps its own rule, which refuses any repeated `Origin`.
+  A seam change. (`BACKLOG #3782`)
 
 ### Changed
 
