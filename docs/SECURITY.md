@@ -1188,9 +1188,13 @@ The administrative paths it is asked about are at least these:
   `backup`, and `restore` with and without the key's name;
 - when the connector-secret token talks to the same Vault address as the store (read as written,
   so two spellings of one server read as two), every path the store hop calls, and its keys' paths
-  above. A grant there that creates, rewrites or deletes the store key, or uses it (such as
-  `update` on `transit/decrypt/<KEK>`), is in the refusing class; any other grant on the key's own
-  path warns. A token shared by both hops is judged as the shared-token rule above says instead.
+  above. On a path the store hop calls, a `create`, `update`, `patch`, `delete`, `sudo` or `root`
+  grant is in the refusing class: on the key's own path it creates, rewrites or deletes the store
+  key, and on any other it uses the key (such as `update` on `transit/decrypt/<KEK>`). Any other
+  grant there, such as `read` or `list`, warns. A token shared by both hops is judged as the
+  shared-token rule above says instead. When either hop's probe failed or timed out before it read
+  its token, whether the two share one is unknown, so such a grant on a path other than the key's
+  own warns rather than refuses, and the hop says why; shared, it would only warn.
 
 On a Transit key's own path a `create`, `update`, `patch`, `delete`, `sudo` or `root` grant creates,
 rewrites or deletes the key, and is in the refusing class. Any other grant there that the engine
@@ -1272,8 +1276,9 @@ at that moment. The over-grants above fall in two classes:
 
 - **The refusing class:** the `root` policy, any grant on an administrative path the probe asks
   about (the list above, which includes a write of the token's own policies and each Transit key's
-  control, export, backup and restore paths), and a grant that creates, rewrites or deletes a
-  Transit key. Under the shipped `enforcement = enforce` such a token **refuses to start**.
+  control, export, backup and restore paths; on a path the store hop calls, only the grants that
+  list names), a grant that creates, rewrites or deletes a Transit key, and a `create`, `update`,
+  `patch`, `delete`, `sudo` or `root` grant on a path that uses the store hop's key. Under the shipped `enforcement = enforce` such a token **refuses to start**.
   The audited opt-out is `[security].allow_over_granted_vault_token = true`: it logs an `AUDIT:`
   line, marks the `vault_privilege_preflight` audit row `over_grant_accepted`, and is named on
   `GET /security/posture`.
@@ -1293,7 +1298,9 @@ The probes run side by side, and a probe still running after 150 seconds is cut 
 timeout, which only warns. A token whose `auth/token/lookup-self` is denied (a 403, so only a
 warning) cannot name its own policies, so whether it can rewrite them is not asked; its hop says
 so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`;
-a channel-scoped reader is shown each hop's state and counts, not its text.
+a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit
+row, the refusing reasons and the detail are cut to a length cap, and `refusing_count` keeps the
+true count. A probe that cannot start its thread reads as not observed and only warns.
 
 Under `enforcement = warn` nothing refuses. The probe's limits stay: it asks about exact paths only,
 so a wildcard grant such as `secret/data/*` would read clean, and a token made with `-no-default-policy` reads
