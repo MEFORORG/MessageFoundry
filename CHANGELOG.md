@@ -12,6 +12,14 @@ All notable changes to MessageFoundry are documented here. The format follows
   `LIN` or `PAT` in a 270), was kept in `X12SegmentError.segment_id` and `message`, as the 0.5.3
   notes said. It is now `None`, shown as `?`, and `line` still locates it. Sender text the walk
   accepts as a segment at that point is still kept. (`BACKLOG #5370`)
+- **`serve` refuses an alert email relay that `[alerts].smtp_allowed_hosts` omits when the alert
+  email transport dials it, not only the security notifier.** With
+  `[auth].notify_security_events` off and the alert email transport configured (`email_smtp_host`,
+  `email_from` and `email_to`), a relay off a non-empty list passed the start check, and the start
+  then failed with a traceback when the alert notifier refused to build. It now exits 2 before the
+  API listens, naming the settings and the remedy: list the relay, or point `email_smtp_host` at a
+  listed host. The `smtp_allowed_hosts` entry in `docs/CONFIGURATION.md` gives the full remedy.
+  (`BACKLOG #6600`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
