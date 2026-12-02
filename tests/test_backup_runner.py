@@ -1720,7 +1720,7 @@ async def test_a_config_file_whose_first_screen_meets_an_unreachable_share_fails
         monkeypatch, checked, _os_error(2, "No such file or directory")
     )
     result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
-    assert faulted, "the control's fault ran"
+    assert faulted == [checked], "the control's fault ran"
     assert "config/swapped.toml" not in names  # the control: a file gone is left out
     assert result.config_skipped_files == ()
     monkeypatch.undo()
@@ -1730,7 +1730,7 @@ async def test_a_config_file_whose_first_screen_meets_an_unreachable_share_fails
     )
     with pytest.raises(BackupError, match="swapped.toml"):
         await _pass_with_bytes(tmp_path, key_b64, cfg)
-    assert faulted, "the fault ran"
+    assert faulted == [checked], "the fault ran"
 
 
 @pytest.mark.parametrize(
@@ -2173,7 +2173,7 @@ _REFUSALS = {
         ("file-unreadable", 59),
         ("dir-holds-links", 57),
         ("dir-unreadable", 61),
-        ("dir-held-open", 15),
+        ("dir-held-open", 68),
         ("final-path", 41),
     ],
 )
@@ -2324,7 +2324,7 @@ async def test_a_root_hold_that_reports_no_such_path_while_the_dir_is_there_fail
     assert failed, "the fault ran"
     text = str(raised.value)
     assert "config dir not held: The system cannot find the path" in text
-    assert "close what holds it open, or include_config = false" in text
+    assert "close what holds it open" not in text  # that remedy is a sharing violation's only
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a Windows sharing violation")
@@ -2346,7 +2346,7 @@ async def test_a_config_dir_another_handle_holds_open_for_delete_fails_naming_th
     text = str(raised.value)
     assert "config dir not held" in text and "WinError 32" in text
     # The BackupError's text is already cut at 200 characters, so the remedy survives the cut.
-    assert "close what holds it open, or include_config = false" in text
+    assert "in use by another process; close what holds it open, or include_config = false" in text
     assert "feed.py" not in text
     (tmp_path / "control").mkdir()
     _result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)

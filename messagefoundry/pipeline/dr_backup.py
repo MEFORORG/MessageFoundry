@@ -3827,7 +3827,11 @@ def _open_config_file(
                 except OSError as screen_exc:
                     if is_absent(screen_exc):
                         return "gone"
-            raise _config_dir_error(base, exc, remedy=_UNHELD_DIR_REMEDY) from exc
+            # A sharing violation is given in short with its remedy, so the 200-character cut
+            # the dr_backup audit row's error makes keeps both and still names the dir.
+            held_open = getattr(exc, "winerror", None) == _WIN_SHARING_VIOLATION
+            reason = _HELD_OPEN_REASON if held_open else None
+            raise _config_dir_error(base, exc, reason) from exc
         # The volume does not do what the hold asked: a step of the open, as below, except that a
         # refusal names the config dir, whose step it was.
         failed: OSError = exc
@@ -3974,23 +3978,26 @@ def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
     return _error_like(exc, what, None)
 
 
-_UNHELD_DIR_REMEDY = "close what holds it open, or include_config = false"
+#: Windows ERROR_SHARING_VIOLATION: another process holds the config dir open without the sharing
+#: the hold asks for.
+_WIN_SHARING_VIOLATION = 32
+#: The config dir refusal's cause and remedy for a sharing violation. As ``safe_exc`` renders the
+#: error, its class included, the text before the dir is then 143 characters, so a dir of up to
+#: 68 characters survives the ``dr_backup`` audit row's 200-character cut whole beside them, as
+#: long a dir as Windows' own text left room for (``tests/test_backup_runner.py`` pins it).
+_HELD_OPEN_REASON = "in use by another process; close what holds it open, or include_config = false"
 
 
-def _config_dir_error(
-    base: Path, exc: OSError, reason: str | None = None, *, remedy: str | None = None
-) -> OSError:
+def _config_dir_error(base: Path, exc: OSError, reason: str | None = None) -> OSError:
     """The error that fails the backup when the config dir ``base`` itself could not be held as
     itself (vault BACKLOG #6573), naming the dir rather than a file under it, and keeping
     ``exc``'s codes. It gives ``reason``, else ``exc``'s text less the period Windows ends it
-    with, then ``remedy`` where one is given. The dir comes after those (:func:`_refusal`), so
-    the 200-character cut the ``dr_backup`` audit row's error makes takes a long path before the
-    cause and the remedy."""
+    with. The dir comes after that (:func:`_refusal`), so the 200-character cut the ``dr_backup``
+    audit row's error makes takes a long path before the cause."""
     cause = reason if reason is not None else exc.strerror if exc.strerror is not None else str(exc)
-    cause = cause.rstrip().removesuffix(".")
-    if remedy is not None:
-        cause = f"{cause}; {remedy}"
-    return _refusal(exc, "config dir not held", cause, scrub_log_argument(str(base)))
+    return _refusal(
+        exc, "config dir not held", cause.rstrip().removesuffix("."), scrub_log_argument(str(base))
+    )
 
 
 def _rel_name(path: Path, base: Path) -> str:
