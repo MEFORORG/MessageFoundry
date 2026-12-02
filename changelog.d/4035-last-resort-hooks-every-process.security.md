@@ -6,8 +6,9 @@
   command line, also replaces the stdlib `sys.unraisablehook` with one that writes the exception
   to stderr as one line: its text as `safe_exc` redacts it, then through the credential-value
   pass `scrub_credentials`, with control characters escaped. That is not every pass a log handler
-  applies: at least the query-parameter pass, the binary-carriage pass and the private-key block
-  mask do not run on it. That hook takes an exception from at least a
+  applies: at least the query-parameter pass and the binary-carriage pass do not run on it, and a
+  private-key block's body is not masked, because `safe_exc` rewrites the block's markers first.
+  That hook takes an exception from at least a
   `__del__`, a collected generator's `finally`, such as a refused `accepts=` verdict's, or an
   `atexit` callback. It names the place by the functions, file names and lines involved, never by
   an object's `repr`. It writes to stderr, where the stdlib default wrote, rather than through
