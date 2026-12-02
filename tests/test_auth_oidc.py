@@ -21,17 +21,19 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from decimal import Decimal
 from fractions import Fraction
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from pydantic import ValidationError
 
 from messagefoundry.auth import oidc
 from messagefoundry.auth.oidc import claims as claims_mod
 from messagefoundry.auth.oidc.jwks import JwksRefreshBusy
 from messagefoundry.config.models import SignatureAlgorithm
-from messagefoundry.config.settings import AuthSettings
+from messagefoundry.config.settings import AuthSettings, load_settings
 from messagefoundry.transports.signing import CompactJwtSigner
 
 # --- helpers ---------------------------------------------------------------------------------------
@@ -368,16 +370,52 @@ def test_a_blank_ad_domain_is_no_suffix_source(blank: str) -> None:
     assert AuthSettings(ad_domain=blank).effective_oidc_username_domains == ()
 
 
-def test_a_list_of_only_blanks_keeps_the_fallback_out_and_its_env_form_does_not() -> None:
-    """A pin of the stated difference, so that changing it is a decision: the TOML form is truthy,
-    so it suppresses ``ad_domain``, and the env string form loses its blanks at the split.
+@pytest.mark.parametrize(
+    "value",
+    [["   "], ["", " "], ("\t",), "", "   ", " , ,"],
+    ids=["toml-one-blank", "toml-blanks", "tuple-blank", "env-empty", "env-blank", "env-commas"],
+)
+def test_a_value_of_only_blanks_refuses_in_both_forms(value: object) -> None:
+    """BACKLOG #5131. The TOML list of blanks disabled the ``ad_domain`` fallback while the same
+    blanks in the env string fell back to it, so a blank variable over a real TOML list moved the
+    check to a suffix the setting never named. Both forms now refuse at load, OIDC on or off.
 
-    Mutation: test the stripped entries, not the list, in the property. Red: the first assertion."""
+    Mutation: drop the refusal from ``_username_domains_name_a_suffix``. Red: every id."""
+    with pytest.raises(ValidationError, match=r"oidc_allowed_username_domains holds only blank"):
+        AuthSettings.model_validate(
+            {"ad_domain": "corp.example", "oidc_allowed_username_domains": value}
+        )
+
+
+def test_a_blank_env_value_over_a_real_toml_list_refuses_at_load(tmp_path: Path) -> None:
+    """The row's own case, end to end: the env layer replaces the TOML list, and a blank variable
+    no longer loads as the empty default with the check moved to ``ad_domain``. The refusal quotes
+    nothing of the value, so a canary in it stays out of the error.
+
+    Mutation: drop the refusal. Red: DID NOT RAISE."""
+    cfg = tmp_path / "messagefoundry.toml"
+    cfg.write_text(
+        '[auth]\nad_domain = "corp.example"\noidc_allowed_username_domains = ["corp.example"]\n',
+        encoding="utf-8",
+    )
+    canary = "   ,\t"
+    with pytest.raises(ValidationError) as caught:
+        load_settings(config_path=cfg, environ={"MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS": canary})
+    assert "holds only blank entries" in str(caught.value)
+    assert repr(canary) not in str(caught.value)
+
+
+def test_the_default_empty_list_still_falls_back_and_blanks_beside_a_suffix_drop() -> None:
+    """The controls for the refusal above: the unset default still takes ``ad_domain``, and a
+    blank beside a real suffix is dropped in both forms, as the claim-value lists drop it.
+
+    Mutation: refuse any list holding a blank. Red: the mixed cases."""
     fields = {"ad_domain": "corp.example"}
-    toml = AuthSettings.model_validate({**fields, "oidc_allowed_username_domains": ["   "]})
-    assert toml.effective_oidc_username_domains == ()
-    env = AuthSettings.model_validate({**fields, "oidc_allowed_username_domains": "   "})
-    assert env.effective_oidc_username_domains == ("corp.example",)
+    assert AuthSettings.model_validate(fields).effective_oidc_username_domains == ("corp.example",)
+    for value in (["  ", " Other.Example "], " , Other.Example"):
+        settings = AuthSettings.model_validate({**fields, "oidc_allowed_username_domains": value})
+        assert settings.oidc_allowed_username_domains == ["Other.Example"]
+        assert settings.effective_oidc_username_domains == ("other.example",)
 
 
 def test_the_ad_domain_fallback_keeps_a_non_ascii_suffix_as_written() -> None:

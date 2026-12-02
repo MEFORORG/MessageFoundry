@@ -4378,7 +4378,6 @@ class AuthSettings(_Section):
         "oidc_allowed_endpoints",
         "oidc_scopes",
         "oidc_signing_algorithms",
-        "oidc_allowed_username_domains",
         mode="before",
     )
     @classmethod
@@ -4388,6 +4387,23 @@ class AuthSettings(_Section):
         # The string form only: these lists keep a TOML list as written (BACKLOG #2325 scoped the
         # list-form cleanup to the claim-value lists below).
         return _normalise_claim_value_list(v) if isinstance(v, str) else v
+
+    @field_validator("oidc_allowed_username_domains", mode="before")
+    @classmethod
+    def _username_domains_name_a_suffix(cls, v: object) -> object:
+        # Compared with a token claim, so both forms are normalised as the claim-value lists are
+        # (BACKLOG #2325). BACKLOG #5131: a value that names something but holds only blanks is
+        # refused in both forms. Dropped, it would read as the empty default and move the check to
+        # [auth].ad_domain, a suffix the value never named; kept, it disabled that fallback in the
+        # TOML form only. The default empty list still falls back. The value is not quoted.
+        out = _normalise_claim_value_list(v)
+        if out == [] and (isinstance(v, str) or (isinstance(v, list | tuple) and v)):
+            raise ValueError(
+                "[auth].oidc_allowed_username_domains holds only blank entries, so it names no UPN "
+                "suffix; list at least one suffix, or leave the setting unset to fall back to "
+                "[auth].ad_domain"
+            )
+        return out
 
     @field_validator(
         "oidc_mfa_amr_values",
@@ -5032,9 +5048,8 @@ class AuthSettings(_Section):
         # name the engine resolves, and a UPN suffix may be non-ASCII or hold an underscore,
         # both of which the shared rule refuses. upn_suffix_key is the form the claim is compared
         # in, so a change to one side of this compare cannot stop or start a match on its own.
-        # A TOML list of only blanks still takes this arm: it gives () and keeps ad_domain out, so
-        # with OIDC enabled and stripping on the load refusal above fires even when ad_domain is
-        # set. The env string form lost its blanks at the split, so it falls back instead.
+        # A list of only blanks, in either form, is refused at its field (BACKLOG #5131), so a
+        # non-empty list here names a suffix. The blank filter stays for a model built past that.
         if self.oidc_allowed_username_domains:
             return tuple(
                 upn_suffix_key(d.strip()) for d in self.oidc_allowed_username_domains if d.strip()
