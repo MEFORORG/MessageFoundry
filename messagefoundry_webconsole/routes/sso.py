@@ -22,6 +22,7 @@ from messagefoundry.api.security import (
 
 from .. import pages
 from .._auth import (
+    request_header_line,
     set_session_cookie,
     superseded_session_token,
 )
@@ -69,7 +70,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # A cross-site TOP-LEVEL navigation is allowed (intranet links keep working; the
         # residual harm of a forced navigation is self-login only — server-minted token, no
         # fixation, ADR 0068 §9 threat model).
-        mode = request.headers.get("Sec-Fetch-Mode")
+        mode = request_header_line(request, "sec-fetch-mode")
         if mode is not None and mode != "navigate":
             await auth.audit_kerberos_reject("non_navigation_fetch", client=client)
             return RedirectResponse("/ui/login?e=sso_failed", status_code=303)

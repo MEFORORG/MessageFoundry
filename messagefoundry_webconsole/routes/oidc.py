@@ -88,6 +88,7 @@ from .._auth import (
     must_change_target,
     oidc_flow_cookie_name,
     reauth_landing,
+    request_header_line,
     session_token,
     set_oidc_flow_cookie,
     set_session_cookie,
@@ -405,7 +406,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 scrub_log_argument(client or "<unknown>"),
             )
             return RedirectResponse("/ui/login?e=rate_limited", status_code=303)
-        mode = request.headers.get("Sec-Fetch-Mode")
+        mode = request_header_line(request, "sec-fetch-mode")
         if mode is not None and mode != "navigate":
             # A non-navigation fetch of a login leg is drive-by probing. Audited (behind the limiter).
             await auth.audit_oidc_reject("non_navigation_fetch", client=client)
@@ -586,7 +587,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 scrub_log_argument(client or "<unknown>"),
             )
             return RedirectResponse("/ui/login?e=rate_limited", status_code=303)
-        mode = request.headers.get("Sec-Fetch-Mode")
+        mode = request_header_line(request, "sec-fetch-mode")
         if mode is not None and mode != "navigate":
             # On a step-up return the row also draws that return's audit budget, kept per user
             # with a backstop across all users (BACKLOG #3965). Over it the refusal is the same and

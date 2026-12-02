@@ -464,6 +464,89 @@ async def test_a_sign_in_post_with_disagreeing_sec_fetch_site_lines_is_refused(
         assert ok.status_code == 303
 
 
+# --- repeated lines of the other fetch-metadata headers and Origin (vault BACKLOG #3782) ---------
+
+#: Two values of each header the middleware walks besides Sec-Fetch-Site, as a pair a request
+#: could carry in either order.
+_OTHER_FETCH_PAIRS = {
+    "sec-fetch-mode": ("cors", "navigate"),
+    "sec-fetch-dest": ("empty", "document"),
+    "sec-fetch-user": ("?0", "?1"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_OTHER_FETCH_PAIRS))
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_disagreeing_fetch_metadata_lines_get_one_ruling(name: str, method: str) -> None:
+    """RED when: the middleware keeps one line of ``Sec-Fetch-Mode``, ``-Dest`` or ``-User`` while
+    the routes read another. The reproduction was ``GET /ui/sso``, cross-site, ``Sec-Fetch-Mode:
+    cors`` then ``navigate``: the middleware kept ``navigate`` and passed it, the route read
+    ``cors`` and refused it. Both now refuse disagreeing lines with one 403, in either order, and
+    whatever the site says.
+
+    Controls: the same two values sent once each are judged on that value (the cross-site
+    navigation passes the middleware), so the refusal is the disagreement."""
+    refusal = webconsole_auth.conflicting_lines_refusal(name)
+    navigation = {
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-dest": "document",
+        "sec-fetch-user": "?1",
+    }
+    for site in ("cross-site", "same-origin"):
+        others = [(h, v) for h, v in navigation.items() if h != name]
+        for lines in (_OTHER_FETCH_PAIRS[name], _OTHER_FETCH_PAIRS[name][::-1]):
+            headers = [("sec-fetch-site", site), *others, *((name, v) for v in lines)]
+            for path in ("/ui/sso", "/ui/oidc/start"):
+                answer = await fetch_metadata_answer(method, headers, path=path)
+                assert answer == (403, refusal.encode()), (site, lines, path)
+            request = origin_check_request(method, [("host", "t"), *headers])
+            with pytest.raises(HTTPException) as refused:
+                webconsole_auth.request_header_line(request, name)
+            assert (refused.value.status_code, refused.value.detail) == (403, refusal), lines
+    if method == "GET":
+        one = [("sec-fetch-site", "cross-site"), *navigation.items()]
+        assert await fetch_metadata_answer("GET", one, path="/ui/sso") == (200, b"inner")
+        twice = [*one, (name, navigation[name])]
+        assert await fetch_metadata_answer("GET", twice, path="/ui/sso") == (200, b"inner")
+        request = origin_check_request("GET", twice)
+        assert webconsole_auth.request_header_line(request, name) == navigation[name]
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_disagreeing_origin_lines_are_refused_where_origin_decides(method: str) -> None:
+    """RED when: ``assert_same_origin`` reads the first ``Origin`` line of a request carrying two.
+    With no ``Sec-Fetch-Site`` the ``Origin`` decides, so a matching first line and a foreign second
+    line, in either order, are refused as disagreeing rather than judged on one of them.
+
+    Controls: the matching ``Origin`` twice is accepted, and the foreign one alone is refused as
+    cross-origin, so the refusal above is the disagreement."""
+    refusal = webconsole_auth.conflicting_lines_refusal("origin")
+    for lines in (("http://t", EVIL_ORIGIN), (EVIL_ORIGIN, "http://t")):
+        request = origin_check_request(method, [("host", "t"), *(("origin", v) for v in lines)])
+        with pytest.raises(HTTPException) as refused:
+            webconsole_auth.assert_same_origin(request)
+        assert (refused.value.status_code, refused.value.detail) == (403, refusal), lines
+    twice = origin_check_request(
+        method, [("host", "t"), ("origin", "http://t"), ("origin", "http://t")]
+    )
+    webconsole_auth.assert_same_origin(twice)
+    foreign = origin_check_request(method, {"host": "t", "origin": EVIL_ORIGIN})
+    with pytest.raises(HTTPException) as refused:
+        webconsole_auth.assert_same_origin(foreign)
+    assert refused.value.detail == _CROSS_ORIGIN
+
+
+def test_the_sign_in_routes_read_sec_fetch_mode_through_the_one_reader() -> None:
+    """RED when: a sign-in route reads ``Sec-Fetch-Mode`` with ``headers.get`` again, which reads
+    the first of two lines. Static, because the middleware answers such a request first over
+    HTTP, so no request can reach the route's own read to show it."""
+    routes = Path(messagefoundry_webconsole.__file__).parent / "routes"
+    for module, reads in (("sso.py", 1), ("oidc.py", 2)):
+        text = (routes / module).read_text(encoding="utf-8")
+        assert text.count('request_header_line(request, "sec-fetch-mode")') == reads, module
+        assert 'Sec-Fetch-Mode")' not in text, module
+
+
 async def test_login_with_neither_header_fails_closed_without_setting_a_cookie(
     engine: Engine,
 ) -> None:

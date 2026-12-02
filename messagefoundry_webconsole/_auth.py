@@ -16,8 +16,9 @@ import os
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from urllib.parse import quote, urlsplit
 
 from fastapi import HTTPException, Request, Response, WebSocket, status
@@ -317,9 +318,6 @@ _SAME_ORIGIN_FETCH = frozenset({"same-origin", "none"})
 #: settle :func:`assert_same_origin`. Any other non-empty value is refused on a write and counts as
 #: absent on a GET (B291-R1). Not hashed into the UI seam: the walk follows functions only.
 _KNOWN_FETCH_SITE = _CROSS_ORIGIN_FETCH | _SAME_ORIGIN_FETCH
-#: The refusal for a request whose ``Sec-Fetch-Site`` lines disagree. Shared with
-#: :class:`._security.UiFetchMetadataMiddleware`, which gives the same answer to the same request.
-_CONFLICTING_FETCH_SITE = "conflicting Sec-Fetch-Site lines rejected"
 
 
 #: ASVS 14.3.1 — the header that ends a session's browser-visible life, sent by the emitters below.
@@ -770,10 +768,27 @@ def _origin_matches(app_state: object, origin: str, host: str | None) -> bool:
     return host is not None and urlsplit(origin).netloc.lower() == host.lower()
 
 
-def _fetch_site_lines_disagree(values: Sequence[str]) -> bool:
-    """Whether a request's ``Sec-Fetch-Site`` lines carry more than one value.
+#: The request headers a browser sends at most once that the console judges, by wire name (ASGI
+#: lower-case), each with the name its refusal gives. Each is read through
+#: :func:`request_header_line` on a route and walked whole by
+#: :class:`._security.UiFetchMetadataMiddleware` (``Origin`` excepted, which only
+#: :func:`assert_same_origin` reads), and lines that disagree are refused by both (vault BACKLOG
+#: #3316 item 2 for ``Sec-Fetch-Site``, #3782 for the rest).
+ONE_LINE_HEADERS: Mapping[str, str] = MappingProxyType(
+    {
+        "sec-fetch-site": "Sec-Fetch-Site",
+        "sec-fetch-mode": "Sec-Fetch-Mode",
+        "sec-fetch-dest": "Sec-Fetch-Dest",
+        "sec-fetch-user": "Sec-Fetch-User",
+        "origin": "Origin",
+    }
+)
 
-    The one statement of "disagree", used by :func:`_sec_fetch_site` and by
+
+def _header_lines_disagree(values: Sequence[str]) -> bool:
+    """Whether one header's lines carry more than one value.
+
+    The one statement of "disagree", used by :func:`request_header_line` and by
     :class:`._security.UiFetchMetadataMiddleware`, so the two cannot drift apart on it. Values are
     compared exactly as received: no trimming, no case folding, and a comma-joined value folded
     into one line by an intermediary is one value, judged by the rules for any other value.
@@ -781,19 +796,31 @@ def _fetch_site_lines_disagree(values: Sequence[str]) -> bool:
     return len(set(values)) > 1
 
 
-def _sec_fetch_site(request: Request) -> str | None:
-    """The request's one ``Sec-Fetch-Site`` value, or ``None`` when it carries no such line.
+def conflicting_lines_refusal(name: str) -> str:
+    """The 403 text for a request whose ``name`` lines disagree; ``name`` is a key of
+    :data:`ONE_LINE_HEADERS`. The route and the middleware give the same text."""
+    return f"conflicting {ONE_LINE_HEADERS[name]} lines rejected"
 
-    A browser sets this header once. Lines that all carry one value are that value. Lines that
-    carry DIFFERENT values are refused with a 403 rather than judged on one of them, because
-    ``headers.get`` reads the first line and :class:`._security.UiFetchMetadataMiddleware` walks
-    them all, so judging one line let the two checks rule on different values of one request. The
-    middleware refuses the same requests, so the two now agree on every request either one sees.
+
+def request_header_line(request: Request, name: str) -> str | None:
+    """The request's one value of the header ``name``, or ``None`` when it carries no such line.
+
+    ``name`` is a key of :data:`ONE_LINE_HEADERS`. A browser sets each of these once. Lines that
+    all carry one value are that value. Lines that carry DIFFERENT values are refused with a 403
+    rather than judged on one of them: ``headers.get`` reads the first line and the middleware
+    walks them all, so judging one line let two checks rule on different values of one request
+    (vault BACKLOG #3782, after #3316 item 2). The middleware refuses the same requests for its
+    four headers, so the two agree on every request either one sees.
     """
-    values = request.headers.getlist("sec-fetch-site")
-    if _fetch_site_lines_disagree(values):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, _CONFLICTING_FETCH_SITE)
+    values = request.headers.getlist(name)
+    if _header_lines_disagree(values):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, conflicting_lines_refusal(name))
     return values[0] if values else None
+
+
+def _sec_fetch_site(request: Request) -> str | None:
+    """The request's one ``Sec-Fetch-Site`` value, by :func:`request_header_line`."""
+    return request_header_line(request, "sec-fetch-site")
 
 
 def assert_not_cross_site(request: Request) -> None:
@@ -852,6 +879,10 @@ def assert_same_origin(request: Request) -> None:
       that carry different values are refused with a 403 on every method, by
       :func:`_sec_fetch_site`, and :class:`._security.UiFetchMetadataMiddleware` refuses the same
       requests. ``test_ui_origin_guard.py`` drives both.
+    * More than one ``Origin`` line, where ``Origin`` is read (any row whose ``Sec-Fetch-Site`` is
+      not one of the four named values). Lines that all carry one value are that value. Lines
+      that carry different values are refused with a 403, by :func:`request_header_line` (vault
+      BACKLOG #3782).
     * Values are compared as this function receives them. "any other value" is any non-empty value
       outside the four named, so another letter case or padding is another value HERE; an HTTP
       server may trim padding before the request arrives.
@@ -917,7 +948,7 @@ def assert_same_origin(request: Request) -> None:
     # absent and Origin decides (B291-R1), as an EMPTY line does on every method.
     if write and site:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "unrecognised Sec-Fetch-Site value rejected")
-    origin = request.headers.get("origin")
+    origin = request_header_line(request, "origin")
     if not origin:
         if write:
             raise HTTPException(

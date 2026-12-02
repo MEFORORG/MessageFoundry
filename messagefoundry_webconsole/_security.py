@@ -234,10 +234,10 @@ from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ._auth import (
-    _CONFLICTING_FETCH_SITE,
     _CROSS_ORIGIN_FETCH,
-    _fetch_site_lines_disagree,
+    _header_lines_disagree,
     browser_hardening_enabled,
+    conflicting_lines_refusal,
     security_headers_context,
 )
 from ._html import reset_csp_nonce, set_csp_nonce
@@ -371,12 +371,14 @@ class UiFetchMetadataMiddleware:
     builds its client with no headers at all. So this rejects only a header that is PRESENT and says
     cross-site or same-site.
 
-    **``Sec-Fetch-Site`` LINES THAT DISAGREE ARE REFUSED, ON EVERY METHOD.** A browser sets the
-    header once. This walk used to keep the last line while ``_auth``'s checks read the first, so the
-    two could rule on different values of one request. Both now refuse such a request with the same
-    403 (``_auth._sec_fetch_site``), and repeated lines with one value are that value. This refuses
-    only requests carrying two values, which no browser sends, so the absence rule below is
-    unchanged.
+    **LINES THAT DISAGREE ARE REFUSED, ON EVERY METHOD, for each of ``Sec-Fetch-Site``,
+    ``Sec-Fetch-Mode``, ``Sec-Fetch-Dest`` and ``Sec-Fetch-User``.** A browser sets each header
+    once. This walk used to keep the last line while ``_auth``'s checks and the sign-in routes read
+    the first, so two checks could rule on different values of one request. Both now refuse such a
+    request with the same 403 (``_auth.request_header_line``; vault BACKLOG #3316 item 2 for the
+    site, #3782 for the other three), and repeated lines with one value are that value. This
+    refuses only requests carrying two values of one header, which no browser sends, so the
+    absence rule below is unchanged.
 
     **403, NEVER 404.** The tray classifies 404 as DISABLED and every other status as ENABLED, so a
     404 here would make it report a healthy console as switched off. A later "return 404 rather than
@@ -415,6 +417,11 @@ class UiFetchMetadataMiddleware:
     this middleware shipped a 403 on every real SSO login once already.
     """
 
+    #: The headers this walks, as ASGI wire names, in the order it judges their lines (each a key
+    #: of ``_auth.ONE_LINE_HEADERS``). Spelled here, in the class, because
+    #: ``test_browser_support_doc.py`` derives the headers the server reads from this source.
+    _FETCH_METADATA = (b"sec-fetch-site", b"sec-fetch-mode", b"sec-fetch-dest", b"sec-fetch-user")
+
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
 
@@ -424,21 +431,16 @@ class UiFetchMetadataMiddleware:
             return
         # Read from the raw scope rather than building a Request: this runs for every /ui asset, and
         # header names on the wire are lower-cased bytes by ASGI contract.
-        mode = dest = user = None
-        sites: list[str] = []
+        lines: dict[bytes, list[str]] = {name: [] for name in self._FETCH_METADATA}
         for key, value in scope.get("headers") or ():
-            if key == b"sec-fetch-site":
-                sites.append(value.decode("latin-1"))
-            elif key == b"sec-fetch-mode":
-                mode = value.decode("latin-1")
-            elif key == b"sec-fetch-dest":
-                dest = value.decode("latin-1")
-            elif key == b"sec-fetch-user":
-                user = value.decode("latin-1")
-        if _fetch_site_lines_disagree(sites):
-            await PlainTextResponse(_CONFLICTING_FETCH_SITE, status_code=403)(scope, receive, send)
-            return
-        site = sites[0] if sites else None
+            if key in lines:
+                lines[key].append(value.decode("latin-1"))
+        for name, values in lines.items():
+            if _header_lines_disagree(values):
+                refusal = conflicting_lines_refusal(name.decode("latin-1"))
+                await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
+                return
+        site, mode, dest, user = (values[0] if values else None for values in lines.values())
         if site is None or site not in _CROSS_ORIGIN_FETCH:
             await self.app(scope, receive, send)
             return
