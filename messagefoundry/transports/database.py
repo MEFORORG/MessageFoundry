@@ -743,14 +743,15 @@ def _refuse_none(value: object, *, what: str, connection: str | None) -> None:
         raise ValueError(f"{hop_name_prefix(connection)}DATABASE {what} must not be None")
 
 
-def _refuse_boolean(value: object, *, what: str, connection: str | None) -> None:
+def _refuse_boolean(
+    value: object, *, what: str, connection: str | None, remedy: str = "write the value as a string"
+) -> None:
     """A ValueError when ``value`` is a boolean (BACKLOG #2705, #5033). ``str()`` would send the text
     ``True`` or ``False``, which no driver is known to spell its own way (psqlODBC reads
     ``SSLmode=True`` as disable). A TOML ``true`` arrives as this same ``bool``."""
     if isinstance(value, bool):
         raise ValueError(
-            f"{hop_name_prefix(connection)}DATABASE {what} must not be a boolean; write the "
-            "driver's own spelling as a string"
+            f"{hop_name_prefix(connection)}DATABASE {what} must not be a boolean; {remedy}"
         )
 
 
@@ -790,7 +791,15 @@ def odbc_param_text(name: str, value: object, *, connection: str | None) -> str:
     ``None``, a boolean, and anything :func:`_odbc_literal` refuses. The one judgement the build and
     the lane check (``auth.trust_anchors.database_ca_anchor_spec``) both run, so the lane check
     refuses what the build refuses, in the build's words (vault BACKLOG #5197)."""
-    return _odbc_literal(value, what=f"odbc_params value for '{name}'", connection=connection)
+    what = f"odbc_params value for '{name}'"
+    # Ahead of _odbc_literal's own boolean check, for the remedy that fits a driver keyword.
+    _refuse_boolean(
+        value,
+        what=what,
+        connection=connection,
+        remedy="write the driver's own spelling as a string",
+    )
+    return _odbc_literal(value, what=what, connection=connection)
 
 
 # The ``sslmode`` values psqlODBC reads: libpq's six modes, exactly, in lower case (BACKLOG #2705).
@@ -2120,11 +2129,11 @@ def _build_odbc_dsn(s: dict[str, Any], *, connection: str | None = None) -> str:
 
     Every value must be printable ASCII (STORE-5 injection guard). ``database``, ``username`` and
     every ``odbc_params`` value are sent WITHOUT braces (:func:`_odbc_literal`, BACKLOG #2705), so
-    they refuse at least ``;``, ``{``, ``}``, ``=``, a quote, an empty or blank value and a leading
-    or trailing space. ``server`` refuses the same characters, a leading or trailing space,
+    they refuse at least ``;``, ``{``, ``}``, ``=``, a quote, a blank value and a leading or trailing
+    space; an empty ``odbc_params`` value is refused too. ``server`` refuses the same characters, a leading or trailing space,
     and a ``server`` that :func:`~messagefoundry.hostlist.names_no_host` reads is refused whatever
     the posture or declaration (BACKLOG #5512). ``server`` and every ``odbc_params`` value refuse
-    ``None``; an unset ``database`` or ``username`` is left out instead. All four refuse a boolean,
+    ``None``; an unset or empty ``database`` or ``username`` is left out instead. All four refuse a boolean,
     ``False`` included (BACKLOG #5033), and ``sslmode`` takes only the spellings
     :func:`_refuse_unread_sslmode` accepts for the driver. ``odbc_driver`` is braced and
     refuses ``;``, ``{`` and ``}``, and must be on the generic driver allowlist. ``password`` is

@@ -921,9 +921,10 @@ def test_a_boolean_server_database_or_username_is_refused(setting: str, value: b
         _build(**{setting: value})
     message = str(refused.value)
     assert _CONNECTION in message
-    assert "as a string" in message
-    # The control: the same setting as a string builds.
-    assert _build(**{setting: "results"})
+    assert "write the value as a string" in message
+    # The control: the same setting as a string builds and is sent.
+    keyword = {"server": "SERVER", "database": "DATABASE", "username": "UID"}[setting]
+    assert f"{keyword}=results;" in _build(**{setting: "results"})
 
 
 @pytest.mark.parametrize("server", [" db.test", "db.test ", " db.test "])
