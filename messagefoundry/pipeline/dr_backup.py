@@ -1530,12 +1530,13 @@ class BackupRunner:
                 "DR backup: the config bundle of %s added %d file(s) without the check that each "
                 "was reached through no link: %d whose final path Windows could not report, and "
                 "%d opened by name because a step of the confined open is unsupported on a volume "
-                "that reports it holds no reparse points (%s). At least these go undetected: for "
-                "the first kind, a folder above the config dir swapped for a link after the backup "
+                "that reports it holds no reparse points. At least these go undetected: for the "
+                "first kind, a folder above the config dir swapped for a link after the backup "
                 "resolved the dir, and a held folder swapped for a link and back between a file's "
                 "open and the re-check of the held folders, which sees one instant; for the "
-                "second, which held nothing, any link on a volume that reports its reparse-point "
-                "support falsely. First %d by name: %s",
+                "second, which held nothing, a folder above the config dir or the dir itself "
+                "swapped for a link, and any link on a volume that reports its reparse-point "
+                "support falsely. Codes seen for both kinds: %s. First %d by name: %s",
                 base,
                 len(unverified_names),
                 len(unverified_names) - by_name_count,
@@ -3846,16 +3847,17 @@ def _open_config_file(
 
 def _open_where_no_link_can_be(
     path: Path, base: Path, root_real: Path, exc: OSError
-) -> tuple[int, _Unchecked] | Literal["gone"]:
+) -> tuple[int, _Unchecked] | Literal["gone", "passed-over"]:
     """The config file ``path``, whose confined open failed with ``exc``, a code that says the
     volume does not do what a step of the open asked, opened by name as it was before vault
     BACKLOG #6573, but only where the config dir's volume reports it holds no reparse points, so
     no link can be there to follow. The file is opened down from ``root_real``, the dir whose
-    volume answered, so the open crosses no link at ``base`` or above it. A volume that reports it
-    holds reparse points, or whose answer cannot be read, fails the backup, naming the file, the
-    cause and the remedy. The error keeps ``exc``'s codes. Its fixed text is short, so with a file
-    name of up to about 60 characters the remedy survives the 200-character cut an alert and the
-    audit row make; a longer name pushes the remedy past it."""
+    volume answered, not through ``base`` again. Nothing is held, so at least a folder above
+    ``root_real``, or ``root_real`` itself, swapped for a link before the open is still followed.
+    A volume that reports it holds reparse points, or whose answer cannot be read, fails the
+    backup, naming the file, the cause and the remedy. The error keeps ``exc``'s codes. Its fixed
+    text is short, so with a file name of up to about 60 characters the remedy survives the
+    200-character cut an alert and the audit row make; a longer name pushes the remedy past it."""
     name = scrub_log_argument(path.relative_to(base).as_posix())
     what = f"config file {name} not added"
     try:
@@ -3867,10 +3869,10 @@ def _open_where_no_link_can_be(
         )
         raise _error_like(exc, what, reason) from query_exc
     if flags & _FILE_SUPPORTS_REPARSE_POINTS:
-        # Usually a local volume whose filter driver refused the step, so moving is no remedy.
+        # A local filter driver, or a share's client, refused the step.
         reason = (
             "volume can hold links yet refused a no-link open; "
-            "check its filter drivers or include_config = false"
+            "fix its filter or share, or include_config = false"
         )
         raise _error_like(exc, what, reason) from exc
     try:
@@ -3881,6 +3883,14 @@ def _open_where_no_link_can_be(
     except OSError as open_exc:
         if is_absent(open_exc):
             return "gone"
+        # Windows refuses to open a folder as a file with an access error, so a name swapped
+        # for a folder since the screen is passed over, as the confined open's failure is.
+        try:
+            again = path.lstat()
+        except OSError:
+            raise _config_file_error(path, base, open_exc) from open_exc
+        if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
+            return "passed-over"
         raise _config_file_error(path, base, open_exc) from open_exc
     return fd, _Unchecked(True, exc)
 
@@ -3909,12 +3919,11 @@ def _reader_over(fd: int) -> io.BufferedReader:
         raise
 
 
-def _config_file_error(path: Path, base: Path, exc: OSError, reason: str | None = None) -> OSError:
+def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
     """The error that fails the backup for the config file ``path``, naming it relative to
-    ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and ``reason``,
-    else its text."""
+    ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and its text."""
     name = scrub_log_argument(path.relative_to(base).as_posix())
-    return _error_like(exc, f"the config file {name} could not be added to the backup", reason)
+    return _error_like(exc, f"the config file {name} could not be added to the backup", None)
 
 
 def _config_dir_error(base: Path, exc: OSError) -> OSError:

@@ -1907,9 +1907,35 @@ async def test_an_unsupported_open_step_on_a_volume_that_may_hold_links_fails_th
     if sys.platform == "win32":  # POSIX keeps no Windows code on an OSError it builds
         assert "WinError 50" in text
     if volume == "holds-links":
-        assert "can hold links" in text and "filter drivers" in text
+        assert "can hold links" in text and "filter or share" in text
     else:
         assert "unreadable (WinError 5)" in text and "NTFS or ReFS" in text
+
+
+async def test_a_name_swapped_for_a_folder_before_the_open_by_name_is_passed_over(
+    tmp_path, key_b64, monkeypatch
+) -> None:
+    """On a volume that reports it holds no reparse points, a config file swapped for a folder
+    after the walk screened it and before the open by name is passed over and recorded, and the
+    backup succeeds, as on the confined open: Windows refuses to open a folder as a file with an
+    access error, which must not read as a locked config file (vault BACKLOG #6573). Faked, so it
+    runs on POSIX too, where the folder opens and the walk passes it over as no regular file."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    faulted = _fault_the_open(monkeypatch, checked, _os_error(22, "Not supported", 50))
+    swapped: list[Path] = []
+
+    def volume_flags(path: Path) -> int:
+        os.replace(checked, tmp_path / "aside.toml")
+        checked.mkdir()
+        swapped.append(checked)
+        return 0
+
+    monkeypatch.setattr("messagefoundry.pipeline.dr_backup._win_volume_flags", volume_flags)
+    result, names, _bytes = await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted == [checked] and swapped == [checked], "the swap ran"
+    assert "config/swapped.toml" not in names
+    assert result.config_skipped_files == ("swapped.toml",)
 
 
 def _fail_the_root_hold(monkeypatch: pytest.MonkeyPatch, exc: OSError) -> list[Path]:
