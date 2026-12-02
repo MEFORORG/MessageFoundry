@@ -654,23 +654,29 @@ async def test_a_probe_raising_a_base_exception_refuses() -> None:
 
 
 async def test_a_probe_thread_whose_logging_raises_still_refuses() -> None:
-    """Delivered whatever raises, logging included: with every log call on a probe thread raising,
-    the probe's own failure and the thread's fallback warning both raise, and the start must still
-    get a reading, which refuses under enforce rather than leaving the start waiting."""
+    """Delivered whatever raises, logging included: every log call on a probe thread raises, the
+    probe's own included, and the start must still get a reading, which refuses under enforce
+    naming the logging failure, rather than being left waiting. Before the fix the thread's own
+    warnings raised too and the thread died undelivered, which the ``wait_for`` turns into a
+    failure instead of a hung test."""
+    fired: list[str] = []
 
     class RaiseOnProbeThreads(logging.Filter):
         def filter(self, record: logging.LogRecord) -> bool:
-            if threading.current_thread().name.startswith("vault-privilege-probe-"):
+            name = threading.current_thread().name
+            if name.startswith("vault-privilege-probe-"):
+                fired.append(name)
                 raise RuntimeError("synthetic logging failure")
             return True
 
     def fail(consumer: VaultConsumer) -> VaultTokenReading:
+        vault_preflight.log.warning("synthetic probe log line")
         raise ValueError("synthetic probe failure")
 
     raising = RaiseOnProbeThreads()
     vault_preflight.log.addFilter(raising)
     try:
-        with pytest.raises(VaultPrivilegeError, match="vault.store"):
+        with pytest.raises(VaultPrivilegeError, match=r"vault\.store: RuntimeError"):
             await asyncio.wait_for(
                 run_vault_privilege_preflight(
                     _VAULT_SETTINGS,
@@ -679,10 +685,12 @@ async def test_a_probe_thread_whose_logging_raises_still_refuses() -> None:
                     over_grant_accepted=False,
                     probe=fail,
                 ),
-                5,
+                10,
             )
     finally:
         vault_preflight.log.removeFilter(raising)
+    # The positive control: the raising filter fired, so a logger left disabled cannot pass this.
+    assert fired
 
 
 async def test_a_cancelled_start_does_not_wait_on_a_probe_thread() -> None:

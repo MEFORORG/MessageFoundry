@@ -44,7 +44,6 @@ sent.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import json
 import logging
@@ -77,12 +76,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from messagefoundry.config.settings import ServiceSettings
 
 log = logging.getLogger(__name__)
-
-#: A probe thread's reading until its probe returns one: what it delivers if something raises
-#: before a reading of its own is built. Unexcused, so it refuses under enforce.
-_UNDELIVERED = VaultTokenReading(
-    problems=("the probe failed before it built a reading",), unexcused=("BaseException",)
-)
 
 __all__ = [
     "VAULT_PRIVILEGE_ALERT_SUBJECT",
@@ -183,23 +176,20 @@ def _alert(sink: VaultPrivilegeAlertSink, hop: HopPrivilege, outcome: PreflightO
         log.exception("vault privilege preflight: the alert sink raised")
 
 
-def _probe_one(
-    consumer: VaultConsumer, probe: Callable[[VaultConsumer], VaultTokenReading]
-) -> VaultTokenReading:
-    """One consumer's reading. A probe that raises never aborts the start here: the probe reports
-    its own failures, but a token re-read or an unrouted consumer kind can still raise, and under
-    ``enforcement = warn`` nothing here may refuse. The raise becomes a reading with one problem.
-    Unless :func:`~messagefoundry.privilege_probes.excused_failure` excuses it, the reading also
-    names it in ``unexcused``, which refuses under ``enforce``: a code defect is never a pass. Only
+def _probe_failed(consumer: VaultConsumer, exc: BaseException) -> VaultTokenReading:
+    """The reading for a probe that raised ``exc``. A probe that raises never aborts the start
+    here: the probe reports its own failures, but a token re-read or an unrouted consumer kind can
+    still raise, and under ``enforcement = warn`` nothing here may refuse. The raise becomes a
+    reading with one problem. Unless :func:`~messagefoundry.privilege_probes.excused_failure`
+    excuses it, the reading also names it in ``unexcused``, which refuses under ``enforce``: a code
+    defect is never a pass. A ``BaseException`` that is not an ``Exception`` is never excused. Only
     the exception's type is kept, so no library or server text reaches the log or the audit row."""
-    try:
-        return probe(consumer)
-    except Exception as exc:  # noqa: BLE001 - classified below, never a pass
-        problem = f"the probe raised {type(exc).__name__}"
-        log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
-        cause = unexcused_cause(exc)
-        unexcused = () if cause is None else (cause,)
-        return VaultTokenReading(problems=(problem,), unexcused=unexcused)
+    name = type(exc).__name__
+    problem = f"the probe raised {name}"
+    cause = unexcused_cause(exc) if isinstance(exc, Exception) else name
+    unexcused = () if cause is None else (cause,)
+    log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
+    return VaultTokenReading(problems=(problem,), unexcused=unexcused)
 
 
 async def _probe_all(
@@ -222,35 +212,32 @@ async def _probe_all(
     preload_vault_probe_imports()
 
     async def one(consumer: VaultConsumer) -> VaultTokenReading:
-        done: asyncio.Future[VaultTokenReading] = loop.create_future()
+        done: asyncio.Future[VaultTokenReading | BaseException] = loop.create_future()
         # Under the caller's context, as asyncio.to_thread would run it.
         context = contextvars.copy_context()
 
-        def deliver(reading: VaultTokenReading) -> None:
+        def deliver(outcome: VaultTokenReading | BaseException) -> None:
             if not done.done():  # the start was cancelled, so nobody reads it
-                done.set_result(reading)
+                done.set_result(outcome)
 
         def run() -> None:
-            # A failure until the probe returns a reading, and delivered from the ``finally``, so
-            # whatever raises here, a log call included, the start still gets a reading and is not
-            # left waiting on this thread. Every failure is one the ruling does not excuse, so it
-            # refuses under enforce. The delivery path itself logs nothing.
-            reading = _UNDELIVERED
+            # The thread only runs the probe and hands back its reading or whatever it raised, a
+            # raising log call inside the probe included. Nothing between the probe and the
+            # delivery logs or classifies, so nothing there can raise and leave the start waiting
+            # on this thread; the loop classifies and logs a raise (:func:`_probe_failed`).
+            outcome: VaultTokenReading | BaseException
             try:
-                reading = context.run(_probe_one, consumer, probe)
-            except BaseException as exc:  # noqa: BLE001 - _probe_one catches Exception; this is the rest, a raising log call in it included
-                name = type(exc).__name__
-                reading = VaultTokenReading(
-                    problems=(f"the probe raised {name}",), unexcused=(name,)
+                outcome = context.run(probe, consumer)
+            except BaseException as exc:  # noqa: BLE001 - every raise is delivered, never a pass
+                outcome = exc
+            try:
+                loop.call_soon_threadsafe(deliver, outcome)
+            except RuntimeError:  # the loop closed after a cancelled start stopped waiting
+                # Nobody waits on this thread any more, so a log call that raises here holds
+                # nothing up.
+                log.debug(
+                    "vault privilege preflight: %s finished after its loop closed", consumer.hop
                 )
-                log.warning(
-                    "vault privilege preflight: %s: the probe raised %s", consumer.hop, name
-                )
-            finally:
-                # A RuntimeError here is a loop closed after a cancelled start stopped waiting:
-                # nobody reads the reading then.
-                with contextlib.suppress(RuntimeError):
-                    loop.call_soon_threadsafe(deliver, reading)
 
         try:
             threading.Thread(
@@ -263,7 +250,10 @@ async def _probe_all(
             problem = f"the probe could not start a thread ({type(exc).__name__})"
             log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
             return VaultTokenReading(problems=(problem,), unexcused=(type(exc).__name__,))
-        return await done
+        outcome = await done
+        if isinstance(outcome, BaseException):
+            return _probe_failed(consumer, outcome)
+        return outcome
 
     return list(await asyncio.gather(*(one(c) for c in consumers)))
 
