@@ -19084,8 +19084,9 @@ class AuthService:
         # or recovery code and charges nothing to the lockout: the caller did not guess wrong, the
         # directory could not vouch for the account. This only ADDS a refusal; a confirmed
         # directory account meets the same lock and lockout feed. A local account is not asked.
-        # BACKLOG #3780 item 2, THE ONE STATEMENT OF THIS RULE: no holder re-read follows the
-        # lookup here, because the in-queue re-read below is that read. Only the queue's
+        # BACKLOG #3780 item 2, the rule the docstrings here and on the directory helpers cite: no
+        # holder re-read follows the lookup here, because the in-queue re-read below is that read.
+        # Only the queue's
         # acquisition awaits between the two, and nothing is spent before the in-queue read, so it
         # still refuses, before any code is checked, a revocation, a disable or a lock the lookup
         # let land. A directory account comes back as the row the directory check's role test read
@@ -19102,10 +19103,14 @@ class AuthService:
         # read refuses the same way, with the same ``session_lost`` reason, whenever the keys
         # moved and no check before it refused. An attempt the dropped re-read refused for the
         # race is still refused, unless the move was put back before the queue read. Wider than
-        # main, which refused only when the race was lost. A local account was never re-read
-        # after a lookup, so neither this refusal nor the lock-first order below applies to it.
-        # Both only add or reorder refusals.
+        # main, which refused only when the race was lost. It also refuses when the directory
+        # object id the lookup asked by moved before the role test read the row, and it ends the
+        # session it calls lost (vault BACKLOG #8242 items 4 and 1). A local account was never
+        # re-read after a lookup, so neither this refusal nor the lock-first order below applies
+        # to it.
+        # Both only add or reorder refusals, and end only a session they refuse.
         directory = _is_directory_account(user)
+        probed = user  # the row whose directory object id the lookup asks by
         vouched = await self._directory_vouches_for_factor(
             token, user, event="auth.mfa_failed", client=client, report_lock=True, reread=False
         )
@@ -19142,7 +19147,9 @@ class AuthService:
                 if directory:
                     # The dropped re-read's order: the lock is asked first, on the row just read,
                     # and its row written, so a lock that landed during the lookup or its role test
-                    # is audited as ``locked`` whatever else landed with it. With TOTP on, the lapse
+                    # is audited as ``locked`` alongside a TOTP disable, a lapse or a key move that
+                    # landed with it. Not alongside a lost session or account: the read above
+                    # answers those first, and no lock row is written. With TOTP on, the lapse
                     # is asked next, of a locked account and of one whose keys moved too, and ends
                     # its session, as a lapse during the wait did ahead of the lock and of a rename;
                     # so a lock and a lapse together keep both rows and the ended session. With TOTP
@@ -19157,11 +19164,21 @@ class AuthService:
                         return Elevation(session_lost=True)
                     if locked:
                         return Elevation(locked=True)
-                    if _lookup_keys(user) != _lookup_keys(vouched):
+                    if (
+                        _lookup_keys(user) != _lookup_keys(vouched)
+                        or user.directory_object_id != probed.directory_object_id
+                    ):
                         # The account's lookup keys moved after the role test read them (see the
-                        # comment above the lookup's call). The session may still be live, and the
-                        # token still authenticate; ``session_lost`` is the answer and the row the
-                        # dropped re-read gave when such a move raced its read.
+                        # comment above the lookup's call), or the directory object id the lookup
+                        # asked by moved before the role test read the row, so the directory
+                        # vouched for an id this row no longer holds (vault BACKLOG #8242 item 4).
+                        # ``session_lost`` is the answer and the row the dropped re-read gave when
+                        # such a move raced its read. The route answers it "session ended; sign in
+                        # again" and the browser drops its token, so the session is ended here too
+                        # rather than left live behind the dropped token (#8242 item 1).
+                        moved_hash = hash_token(token)
+                        await self._store.revoke_session(moved_hash)
+                        self._forget_reproof_counts((moved_hash,))
                         await self._audit_session_lost(
                             "auth.mfa_failed", actor=user.username, client=client, phase=None
                         )
@@ -19361,8 +19378,10 @@ class AuthService:
                 ):
                     return Elevation(session_lost=True)
                 # ORDER-CRITICAL: the session stamps below land against the OLD hash, and only then
-                # does the session rotate. Moving a stamp after the rotation writes NOTHING and
-                # reports success — every session stamp UPDATE is rowcount-blind. The group is not
+                # does the session rotate. Moving a stamp after the rotation writes NOTHING, and
+                # neither stamp here says so: ``mark_session_reauthed`` returns nothing, and
+                # ``mark_session_mfa_verified``, called with no anchor, returns False whether or
+                # not its write landed (its docstring; vault BACKLOG #8242 item 20). The group is not
                 # all-or-nothing: a stamp whose seal is refused ends the session (BACKLOG #2592),
                 # and a factor stamp written before a refused reauth stamp stays on the revoked row.
                 # So each refusal check must stay ahead of the rotation, and of the success writes
@@ -19939,8 +19958,9 @@ class AuthService:
 
         For a check that must land just before a factor is written, after awaits in which a
         revocation, a disable or a lock could have landed (BACKLOG #3068).
-        :meth:`_directory_vouches_for_factor` runs it after a confirmed lookup, for every caller
-        but :meth:`verify_mfa`, whose in-queue read takes its place (BACKLOG #3780 item 2). Both
+        :meth:`_directory_vouches_for_factor` runs it after a confirmed lookup unless its caller
+        passes ``reread=False``, as at least :meth:`verify_mfa` does, whose in-queue read takes its
+        place (BACKLOG #3780 item 2). Both
         second-factor legs run it right before ``mark_session_mfa_verified``. And
         :meth:`verify_mfa` runs it on a matched code whose spend failed, before it decides the
         charge. A session

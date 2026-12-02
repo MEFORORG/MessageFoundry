@@ -893,7 +893,8 @@ async def test_a_key_move_with_a_lapse_ends_the_session(
     in-queue read then ended the lapsed session with ``auth.temp_password_expired``, so the lapse
     is asked before a key move is refused. RED when: the key move answers ``session_lost`` and
     leaves the lapsed session live. ``control`` has no lapse: the key move is refused as
-    ``session_lost`` and the session stays live."""
+    ``session_lost`` with its own row and ends the session without a lapse row (vault BACKLOG
+    #8242 item 1)."""
     e = await _enrolled_directory_session(store, monkeypatch)
     real_roles_lost = e.service._directory_roles_lost
     real_lapsed = e.service._credential_lapsed
@@ -922,8 +923,107 @@ async def test_a_key_move_with_a_lapse_ends_the_session(
         assert not await _live_session(store, e.token), "the lapsed session was not ended"
     else:
         assert expired == []
-        assert await _live_session(store, e.token)
+        # Vault BACKLOG #8242 item 1: the key-move refusal ends the session it calls lost.
+        assert not await _live_session(store, e.token)
         assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
+
+
+@pytest.mark.parametrize("window", ["role-test", "while-queued"])
+async def test_a_key_move_refused_as_a_lost_session_ends_the_session(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch, window: str
+) -> None:
+    """Vault BACKLOG #8242 item 1. A directory account's lookup keys move after the role test, so
+    the in-queue read refuses the attempt as ``session_lost``. The route answers that with "session
+    ended; sign in again", and the browser drops its token on it. The session is ended too, so the
+    answer is true and the dropped token no longer authenticates. RED when: the refusal leaves the
+    session live, so the token the caller was told had ended still authenticates."""
+    e = await _enrolled_directory_session(store, monkeypatch)
+    real_roles_lost = e.service._directory_roles_lost
+    real_lock = e.service._account_credential_lock
+
+    async def _rename() -> None:
+        assert await store.set_user_username(
+            e.user_id, "jdoe-renamed", expected_username="jdoe", audits=()
+        )
+
+    async def _roles_lost(*args: Any, **kwargs: Any) -> str | None:
+        if window == "role-test":
+            await _rename()
+        return await real_roles_lost(*args, **kwargs)
+
+    @asynccontextmanager
+    async def _queue(username: str) -> AsyncIterator[None]:
+        if window == "while-queued":
+            await _rename()
+        async with real_lock(username):
+            yield
+
+    monkeypatch.setattr(e.service, "_directory_roles_lost", _roles_lost)
+    monkeypatch.setattr(e.service, "_account_credential_lock", _queue)
+    assert await _live_session(store, e.token)
+
+    answer = await e.service.verify_mfa(e.token, totp.totp(e.secret, now=_T1))
+
+    assert answer.ok is False and answer.session_lost is True and answer.locked is False
+    assert not await _live_session(store, e.token), "the session called lost was left live"
+    assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
+    assert await store.list_audit(action="auth.mfa_verified") == []
+
+
+@pytest.mark.parametrize("change", ["rename", "re-key"])
+async def test_a_directory_object_id_moved_during_the_probe_is_refused(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Vault BACKLOG #8242 item 4. The directory is asked about the account by the directory object
+    id the row read before the lookup holds. A re-key that lands during the probe moves that id
+    before the role test reads the row, and the in-queue read compares against the role-test row,
+    so on its own it cannot see that the directory vouched for a different id. The id the probe
+    asked by is compared too, and a move refuses as a lost session and ends it. RED when: the code
+    is checked and the session elevated on a row the directory was not asked about. ``rename`` is
+    the control: a rename during the probe moves no key the directory was asked by, so the code is
+    checked once and verifies."""
+    e = await _enrolled_directory_session(store, monkeypatch)
+    real_probe = e.service._probe_principal
+    real_verify = e.service._verify_second_factor
+    checks = 0
+
+    async def _probe_while_the_row_moves(user: Any) -> reconcile.Probe:
+        probe = await real_probe(user)
+        if change == "rename":
+            assert await store.set_user_username(
+                e.user_id, "jdoe-renamed", expected_username="jdoe", audits=()
+            )
+        else:
+            # Straight to the column, as the id-less test above plants its row, so the move is the
+            # only thing that lands and the session this leg needs stays as it was.
+            await store._db.execute(
+                "UPDATE users SET directory_object_id = ? WHERE id = ?",
+                ("0b7c9e14-5a2d-4f3e-8c61-2d4e6f8a9b0c", e.user_id),
+            )
+            await store._db.commit()
+        return probe
+
+    async def _counted(*args: Any, **kwargs: Any) -> bool:
+        nonlocal checks
+        checks += 1
+        return await real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(e.service, "_probe_principal", _probe_while_the_row_moves)
+    monkeypatch.setattr(e.service, "_verify_second_factor", _counted)
+
+    answer = await e.service.verify_mfa(e.token, totp.totp(e.secret, now=_T1))
+
+    if change == "rename":
+        assert answer.ok is True
+        assert checks == 1, "the counter did not see the code check"
+        return
+    assert answer.ok is False and answer.session_lost is True and answer.locked is False
+    assert checks == 0, "the code was checked on a row the directory was not asked about"
+    assert not await _live_session(store, e.token), "the session called lost was left live"
+    assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
+    assert await store.list_audit(action="auth.mfa_verified") == []
+    user = await store.get_user(e.user_id)
+    assert user is not None and user.second_step_failed_attempts == 0
 
 
 async def test_a_local_rename_while_queued_rejoins_the_queue_under_the_new_name(
@@ -977,8 +1077,10 @@ async def test_a_lock_set_during_the_lookup_is_refused_as_locked_whatever_else_l
     store: MessageStore, monkeypatch: pytest.MonkeyPatch, also: str, window: str
 ) -> None:
     """BACKLOG #3780 item 2. A lock that lands during the lookup, in the probe or in the role test
-    that follows it, writes its ``auth.mfa_failed`` locked row whatever else landed in the same
-    window, as the re-read the item dropped did. With a self-service TOTP disable it answers
+    that follows it, writes its ``auth.mfa_failed`` locked row when a TOTP disable or a lapse
+    landed in the same window, as the re-read the item dropped did. A revocation, a disable or a
+    delete landing with it is not covered here: the in-queue read answers those as a lost session
+    first, with no lock row. With a self-service TOTP disable it answers
     ``locked``, as main did. With a temporary credential that lapsed, main answered ``locked`` and
     left the session live, never asking about the lapse; now the lapse is asked too and ends the
     session with its ``auth.temp_password_expired`` row, a stronger end state, so both rows are
