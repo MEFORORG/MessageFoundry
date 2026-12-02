@@ -6616,8 +6616,14 @@ def _remove_placed_store(dest_store_path: Path) -> bool:
                 now = os.lstat(dest_store_path)
             except FileNotFoundError:
                 return True
-            except OSError:
-                continue  # `refused` keeps the unlink's own error, the one the log names
+            except OSError as exc:
+                # `refused` keeps the unlink's own error, the one the final line names.
+                log.warning(
+                    "could not read %s to retry its removal, so this attempt is skipped: %s",
+                    dest_store_path,
+                    safe_exc(exc),
+                )
+                continue
             if (now.st_dev, now.st_ino) != placed:
                 return True
         try:
@@ -6629,8 +6635,14 @@ def _remove_placed_store(dest_store_path: Path) -> bool:
                     found = os.lstat(dest_store_path)
                 except FileNotFoundError:
                     return True  # gone since the refusal, as a delete-pending file goes
-                except OSError:
-                    break  # its identity cannot be read, so no retry can be sure of it
+                except OSError as exc:
+                    # Its identity cannot be read, so no retry can be sure of it.
+                    log.warning(
+                        "could not read %s after its removal was refused, so it is not retried: %s",
+                        dest_store_path,
+                        safe_exc(exc),
+                    )
+                    break
                 placed = (found.st_dev, found.st_ino)
             continue
         return True
@@ -6704,9 +6716,11 @@ def _finish_rollback(
     Returns whether the store this restore placed is still at ``dest_store_path``."""
     _discard_partial_restore(None if store_removed else dest_store_path, written)
     left = dest_store_path is not None and not store_removed and _still_there(dest_store_path)
-    if left:
+    if left and spared_reason != _SPARE_ROLLBACK_FAILED:
         # At ERROR on every caller's path, since a note on the failure is not printed (BACKLOG
-        # #8251 item 25); a staged copy still spared beside it is named too.
+        # #8251 item 25); a staged copy still spared beside it is named too. Where the handler
+        # relabelled that copy rollback-failed it already logged this store and that copy at
+        # ERROR, so one leftover is one line.
         log.error(
             "the failed restore's rollback left a store behind: %s%s",
             _kept_at_dest(dest_store_path),

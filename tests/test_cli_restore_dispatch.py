@@ -2284,6 +2284,9 @@ def test_a_failed_rollback_leaves_its_spared_staged_store_reported_and_unswept(
     assert any("rollback could not remove" in m and str(staged) in m for m in errors.messages), (
         errors.messages
     )
+    # One leftover, one rollback line: the handler's names the store and its staged copy, so the
+    # rollback's own line for the store left behind is not logged as well (BACKLOG #8251 review).
+    assert not any("rollback left a store behind" in m for m in errors.messages), errors.messages
 
     # The operator deletes the placed store; the staged copy is now the only one, at one link, so
     # even a fail-safe that reads the link count would empty it. The next sweep reports it instead.
@@ -3665,6 +3668,8 @@ def test_a_failed_copy_placement_never_labels_its_staged_copy_a_second_name(
         mp.setattr(os.path, "samefile", samefile)
         mp.setattr(store_mod, "_secure_store_file", fails)
         mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", ())
+        # The staging directory survives, so the checks on what the teardown left in it run.
+        _restore_staging_that_cannot_be_removed(mp)
         _hold(mp, lambda p: p == dest or _is_staged_store(p))
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) != 0
     capsys.readouterr()
@@ -3674,11 +3679,12 @@ def test_a_failed_copy_placement_never_labels_its_staged_copy_a_second_name(
     assert any("rollback left a store behind" in m for m in errors.messages), errors.messages
     assert not any("a second name for it" in m for m in errors.messages), errors.messages
     assert not any("staged copy" in m and "kept beside it" in m for m in errors.messages)
-    for marker in dest.parent.glob("mefor-restore-*/*.mefor-spared"):
+    (staging,) = dest.parent.glob("mefor-restore-*")
+    (staged,) = staging.glob("extracted_store.db")
+    for marker in staging.glob("*.mefor-spared"):
         assert marker.read_text() != "rollback-failed", marker
-    # The unspared staged copy was emptied or removed by the teardown, never kept full.
-    for staged in dest.parent.glob("mefor-restore-*/extracted_store.db"):
-        assert staged.stat().st_size == 0, staged
+    # The unspared staged copy was emptied by the teardown, never kept full.
+    assert staged.stat().st_size == 0, staged
     for leftover in dest.parent.glob("mefor-restore-*"):
         shutil.rmtree(leftover)
 
