@@ -431,15 +431,18 @@ def _outgoing_control_id(payload: str) -> str | None:
 
 
 #: The cause and remedies an :class:`InsecureHopGuard` refusal carries when no hop posture was stamped
-#: for the build (BACKLOG #4527). The posture remedy is the ``hop_posture=`` argument, because the
-#: runner stamps its own posture around every build, so with ``hop_posture=None`` it clears any
-#: ``active_hop_posture`` an embedder wrapped around it. The cause and that remedy come BEFORE the hop
-#: detail: a runner records a failed lane's reason through ``safe_exc``, which keeps 200 characters,
-#: and they must survive that cut. A TLS setting is not named: not every guarded cell has one.
-#: ``cleartext_accepted`` is named for an outbound only, since an inbound cannot declare it.
+#: for the build (BACKLOG #4527). For a runner the posture remedy is the ``hop_posture=`` argument:
+#: the runner stamps its own posture around every build, so with ``hop_posture=None`` it clears any
+#: ``active_hop_posture`` wrapped around it. A connector built directly takes ``active_hop_posture``.
+#: The cause and the ``hop_posture=`` remedy come BEFORE the hop detail, because a runner records a
+#: failed lane's reason through ``safe_exc``, which keeps 200 characters. They survive that cut only
+#: where ``connection '<name>'; <cell>: `` is short, and the later remedies never do; the exception
+#: itself carries the whole text. A TLS setting is not named: not every guarded cell has one. The
+#: text is the same for an inbound guard, which cannot declare ``cleartext_accepted``, so that
+#: remedy is qualified "on an outbound".
 _UNSTAMPED_HOP_CAUSE = (
-    "no hop posture was stamped, so judged as enforce "
-    "(pass hop_posture= to Engine or RegistryRunner)"
+    "no hop posture was stamped, so judged as enforce (pass hop_posture= to Engine or "
+    "RegistryRunner, or build a connector inside tls_policy.active_hop_posture)"
 )
 _UNSTAMPED_HOP_OTHER_REMEDIES = (
     f"or declare {HOP_ATTESTATION_LEVER} on the connection, or, on an outbound, "
@@ -518,7 +521,8 @@ class InsecureHopGuard:
     def _refusal_detail(self) -> str:
         """:meth:`_detail`, with the cause and the remedies where the refusal comes from a missing
         posture rather than from this instance's own enforcement level (BACKLOG #4527). The cause
-        and the posture remedy lead, so a 200-character ``safe_exc`` cut keeps them."""
+        and the ``hop_posture=`` remedy lead; ``_UNSTAMPED_HOP_CAUSE`` says how far that carries
+        through a 200-character ``safe_exc`` cut."""
         if self.posture is not None:
             return self._detail()
         return f"{_UNSTAMPED_HOP_CAUSE}: {self._detail()}; {_UNSTAMPED_HOP_OTHER_REMEDIES}"

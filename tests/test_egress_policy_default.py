@@ -60,18 +60,26 @@ _SEAMS: list[tuple[str, Callable[..., Any], str]] = [
 ]
 
 
+# The posture serve stamps at [security].enforcement = warn. A refusal arm and its control both take
+# it, so they differ only in the egress policy: an unstamped off-box cleartext hop is refused at
+# construction since BACKLOG #4527, which would be a second cause beside the policy.
+_NOT_ENFORCING = HopPosture(enforcing=False)
+
+
 def _mllp(host: str) -> Destination:
     return Destination(name="OB", type=ConnectorType.MLLP, settings={"host": host, "port": 2575})
 
 
 def test_the_settings_model_denies_an_unlisted_destination() -> None:
     assert EgressSettings().deny_by_default is True
-    with pytest.raises(WiringError, match="block_unlisted_outbound"):
+    with (
+        active_hop_posture(_NOT_ENFORCING),
+        pytest.raises(WiringError, match="block_unlisted_outbound"),
+    ):
         build_destination(_mllp("unlisted.example"), egress=EgressSettings())
     # Control: the audited opt-out still restores the per-list posture, so the refusal above is the
-    # default speaking and not a host the seam refuses for some other reason. Non-enforcing, as serve
-    # stamps at [security].enforcement = warn: unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527).
-    with active_hop_posture(HopPosture(enforcing=False)):
+    # default speaking and not a host the seam refuses for some other reason.
+    with active_hop_posture(_NOT_ENFORCING):
         build_destination(_mllp("unlisted.example"), egress=EgressSettings(deny_by_default=False))
 
 
@@ -95,10 +103,9 @@ def test_every_seam_requires_an_explicit_policy(
 
 def test_the_build_seam_refuses_with_a_listed_control() -> None:
     policy = EgressSettings(allowed_mllp=["partner.example:2575"])
-    # Non-enforcing, as serve stamps at [security].enforcement = warn: unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527).
-    with active_hop_posture(HopPosture(enforcing=False)):
+    with active_hop_posture(_NOT_ENFORCING):
         build_destination(_mllp("partner.example"), egress=policy)  # listed: builds
-    with pytest.raises(WiringError, match="allowed_mllp"):
+    with active_hop_posture(_NOT_ENFORCING), pytest.raises(WiringError, match="allowed_mllp"):
         build_destination(_mllp("other.example"), egress=policy)
     db_source = Source(
         name="IB_DB", type=ConnectorType.DATABASE, settings={"server": "sql.example", "port": 1433}
@@ -135,7 +142,9 @@ def _registry(tmp_path: Path) -> Registry:
 async def test_a_stock_runner_policy_denies(tmp_path: Path) -> None:
     store = await MessageStore.open(tmp_path / "x.db")
     try:
-        runner = RegistryRunner(_registry(tmp_path), store, egress=EgressSettings())
+        runner = RegistryRunner(
+            _registry(tmp_path), store, egress=EgressSettings(), hop_posture=_NOT_ENFORCING
+        )
         with pytest.raises(WiringError, match="block_unlisted_outbound"):
             runner.build_check(runner.registry)
         with pytest.raises(WiringError, match="block_unlisted_outbound"):
@@ -145,9 +154,7 @@ async def test_a_stock_runner_policy_denies(tmp_path: Path) -> None:
             _registry(tmp_path),
             store,
             egress=EgressSettings(allowed_mllp=["partner.example"]),
-            hop_posture=HopPosture(
-                enforcing=False
-            ),  # unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527)
+            hop_posture=_NOT_ENFORCING,
         )
         listed.build_check(listed.registry)
     finally:

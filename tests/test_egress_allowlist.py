@@ -28,6 +28,11 @@ from messagefoundry.transports.egress import (
     check_source_allowed,
 )
 
+# The posture serve stamps at [security].enforcement = warn. Both arms of each build_check test
+# below take it, so they differ only in the egress policy: an unstamped off-box cleartext hop is
+# refused at construction since BACKLOG #4527, which would be a second cause beside the policy.
+_NOT_ENFORCING = HopPosture(enforcing=False)
+
 
 def _mllp(host: str, port: int) -> Destination:
     return Destination(name="OB", type=ConnectorType.MLLP, settings={"host": host, "port": port})
@@ -83,7 +88,9 @@ async def test_build_check_refuses_disallowed_outbound(tmp_path: Path) -> None:
     try:
         egress = EgressSettings(allowed_mllp=["good.partner.org:2575"])
         # A non-allowed destination is refused at config validation (→ WiringError → 422 / refused reload).
-        bad = RegistryRunner(_registry(tmp_path, "evil.example"), store, egress=egress)
+        bad = RegistryRunner(
+            _registry(tmp_path, "evil.example"), store, egress=egress, hop_posture=_NOT_ENFORCING
+        )
         with pytest.raises(WiringError, match="allowed_mllp"):
             bad.build_check(bad.registry)
         # An allowed destination build-checks cleanly.
@@ -91,9 +98,7 @@ async def test_build_check_refuses_disallowed_outbound(tmp_path: Path) -> None:
             _registry(tmp_path, "good.partner.org"),
             store,
             egress=egress,
-            hop_posture=HopPosture(
-                enforcing=False
-            ),  # unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527)
+            hop_posture=_NOT_ENFORCING,
         )
         good.build_check(good.registry)  # no raise
     finally:
@@ -155,6 +160,7 @@ async def test_build_check_deny_by_default_refuses_unlisted(tmp_path: Path) -> N
             _registry(tmp_path, "good.partner.org"),
             store,
             egress=EgressSettings(deny_by_default=True),
+            hop_posture=_NOT_ENFORCING,
         )
         with pytest.raises(WiringError, match="block_unlisted_outbound"):
             refused.build_check(refused.registry)
@@ -163,9 +169,7 @@ async def test_build_check_deny_by_default_refuses_unlisted(tmp_path: Path) -> N
             _registry(tmp_path, "good.partner.org"),
             store,
             egress=EgressSettings(deny_by_default=True, allowed_mllp=["good.partner.org:2575"]),
-            hop_posture=HopPosture(
-                enforcing=False
-            ),  # unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527)
+            hop_posture=_NOT_ENFORCING,
         )
         allowed.build_check(allowed.registry)  # no raise
     finally:

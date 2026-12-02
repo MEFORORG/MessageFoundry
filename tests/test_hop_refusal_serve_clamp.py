@@ -105,13 +105,19 @@ async def test_serve_crosses_a_non_enforcing_cleartext_tcp_outbound(store: Messa
         await runner.stop()
 
 
+#: A connection name of a length a site would use (the CONNECTIONS.md convention), not a short
+#: stub: the recorded reason is cut at 200 characters and the name comes first, so the length is
+#: part of what the arm below pins.
+_LANE = "OB_ACME_LAB_RESULTS"
+
+
 async def _embedded_engine_lane(
     store: MessageStore, *, hop_posture: HopPosture | None
 ) -> tuple[str | None, dict[str, str]]:
     """Start an off-box plaintext raw-TCP lane through an embedder's ``Engine`` at
     ``[security].enforcement = warn``, and return the lane's failure and the degraded outbounds."""
     reg = Registry()
-    reg.add_outbound(build_outbound_connection("OB_TCP", Tcp(host=REMOTE, port=5000)))
+    reg.add_outbound(build_outbound_connection(_LANE, Tcp(host=REMOTE, port=5000)))
     engine = Engine(
         store,
         poll_interval=0.02,
@@ -122,7 +128,7 @@ async def _embedded_engine_lane(
     runner = engine.add_registry(reg)
     await runner.start()
     try:
-        return runner.outbound_failed("OB_TCP"), dict(runner.degraded_outbound())
+        return runner.outbound_failed(_LANE), dict(runner.degraded_outbound())
     finally:
         await runner.stop()
 
@@ -136,8 +142,8 @@ async def test_an_embedded_warn_engine_with_no_hop_posture_refuses_a_cleartext_h
     so the off-box plaintext lane is refused, and the refusal names the argument that fixes it."""
     failed, degraded = await _embedded_engine_lane(store, hop_posture=None)
     assert failed is not None
-    assert "OB_TCP" in degraded
-    assert "hop_posture=" in degraded["OB_TCP"], degraded["OB_TCP"]
+    assert _LANE in degraded
+    assert "hop_posture=" in degraded[_LANE], degraded[_LANE]
 
 
 async def test_control_the_same_warn_engine_with_its_hop_posture_crosses(
@@ -148,11 +154,12 @@ async def test_control_the_same_warn_engine_with_its_hop_posture_crosses(
     stamped = hop_posture_from_ai(AiSettings(), enforcement=SecurityEnforcement.WARN)
     failed, degraded = await _embedded_engine_lane(store, hop_posture=stamped)
     assert failed is None
-    assert "OB_TCP" not in degraded
+    assert _LANE not in degraded
 
 
 class _FalsyAiSettings(AiSettings):
-    """An ``[ai]`` section that tests false. None does today; this pins that ``create_managed_app``
+    """An ``[ai]`` section that tests false. No real ``AiSettings`` does (it defines no ``__bool__``
+    or ``__len__``); this arm is the one that discriminates: it pins that ``create_managed_app``
     tests ``ai_settings`` against None, not its truthiness, before it skips stamping."""
 
     def __bool__(self) -> bool:
@@ -163,10 +170,12 @@ class _FalsyAiSettings(AiSettings):
 async def test_the_managed_app_stamps_its_engine_whenever_ai_settings_is_given(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ai_settings: AiSettings
 ) -> None:
-    """BACKLOG #4527: ``serve`` always stamps. ``serve`` passes ``settings.ai``, which is never None
-    (asserted here), and ``create_managed_app`` gives its engine the posture derived from
-    ``[security].enforcement`` whenever ``ai_settings`` is not None, so ``serve``'s runners are never
-    built unstamped. The probe records the engine's posture at ``engine.start`` and fails startup."""
+    """BACKLOG #4527: ``serve`` always stamps. ``serve`` passes ``settings.ai``, which its
+    ``ai: AiSettings`` annotation keeps from being None (the assert checks only the default), and
+    ``create_managed_app`` gives its engine the posture derived from ``[security].enforcement``
+    whenever ``ai_settings`` is not None, so ``serve``'s runners are never built unstamped. The
+    ``ai`` arm passed before this change too; ``falsy_ai`` is the one that failed. The probe
+    records the engine's posture at ``engine.start`` and fails startup."""
     assert ServiceSettings().ai is not None
     seen: list[HopPosture | None] = []
 

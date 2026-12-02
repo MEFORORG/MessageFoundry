@@ -260,12 +260,12 @@ def test_construction_unstamped_fails_closed(build_cfg, connector) -> None:
         connector(build_cfg(REMOTE))
     message = str(refused.value)
     assert "no hop posture was stamped" in message
-    # The remedies an embedder can use. The posture one is the hop_posture= argument, not
-    # active_hop_posture: the runner stamps its own posture around each build, so with
-    # hop_posture=None it clears a posture wrapped around it. Each of these outbounds can also
-    # declare cleartext_accepted, so the refusal names it.
+    # The remedies an embedder can use. For a runner, the hop_posture= argument: it stamps its own
+    # posture around each build, so with hop_posture=None it clears one wrapped around it. For a
+    # direct build like this one, active_hop_posture. Each of these outbounds can also declare
+    # cleartext_accepted, so the refusal names it.
     assert "hop_posture=" in message
-    assert "active_hop_posture" not in message
+    assert "tls_policy.active_hop_posture" in message
     assert HOP_ATTESTATION_LEVER in message
     assert "cleartext_accepted=true with a cleartext_reason" in message
 

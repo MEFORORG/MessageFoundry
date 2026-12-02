@@ -14031,7 +14031,7 @@ def create_managed_app(
                 trust_anchor_policy=tls_settings.policy() if tls_settings else None,
                 shadow_settings=shadow_settings,
                 sandbox_settings=sandbox_settings,
-                active_environment=ai_settings.environment if ai_settings else None,
+                active_environment=ai_settings.environment if ai_settings is not None else None,
                 env_values=env_values,
                 env_values_provider=env_values_provider,
                 coordinator=coordinator,
