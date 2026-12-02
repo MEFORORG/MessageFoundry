@@ -5044,9 +5044,13 @@ def _serve(args: argparse.Namespace) -> int:
                 "[alerts].security_notifications_required=false to rely on the pull-only feed"
             )
         if alert_email_ready:
+            # Order matters: a rule or tier still naming email once email_to is cleared fails the
+            # notifier build as an unconfigured transport, and transports = [] silences it.
             no_mail.append(
-                "clear [alerts].email_to and remove the email transport from every "
-                "[[alerts.rules]] entry and escalation tier that names it"
+                "first, in every [[alerts.rules]] entry and escalation tier that names the email "
+                "transport, replace email with the transports that remain, or delete that rule or "
+                "tier on purpose (never leave transports = [], which silences it); then clear "
+                "[alerts].email_to"
             )
         print(
             f"error: {lead}. [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, so "

@@ -3418,7 +3418,10 @@ def test_serve_alert_email_relay_refusal_comes_first_and_names_the_later_checks(
     err = capsys.readouterr().err
     assert "the [alerts] email transport cannot send; refusing to start" in err
     assert "the security-notification channel check" in err
-    assert "remove the email transport from every [[alerts.rules]] entry" in err
+    # Rules and tiers first, never left empty, then email_to.
+    assert "replace email with the transports that remain" in err
+    assert "never leave transports = []" in err
+    assert err.index("replace email with") < err.index("then clear [alerts].email_to")
 
 
 def test_serve_starts_with_an_alert_email_relay_the_smtp_allowlist_lists(
