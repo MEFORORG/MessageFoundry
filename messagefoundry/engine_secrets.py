@@ -30,8 +30,8 @@ the readers of those settings go through. The design is ADR 0214.
   neither file.
 
 **What this slice does not do**, at least: refuse a secret found in the environment (slice B
-later made the NSSM reading in :mod:`messagefoundry.serviceenv` refuse one in the service's own
-lists, where it can find that service and read them; that module says what it misses);
+later made the NSSM reading in :mod:`messagefoundry.serviceenv` refuse some, as that module
+says);
 create the directory (the Windows service installer does, slice C, and names it to the service);
 wrap a file with DPAPI (a plain file restricted by
 its access list is the control, and whether a Windows file is also wrapped waits on a spike); and
@@ -415,13 +415,10 @@ def vault_token_unset(variable: str, subject: str, platform: str | None = None) 
 
     On Windows the token is to go in the secrets directory only, never in the service's environment
     (owner ruling 2026-10-01), so that text never points a Windows operator at the environment.
-    :mod:`messagefoundry.serviceenv` refuses it in the service's own environment lists when it can
-    tell which NSSM service started the engine and can read those lists, and not, for one, under a
-    ``cmd.exe`` or PowerShell wrapper between NSSM and Python; that module says what else it
-    refuses and what it misses. Wherever it refuses nothing, :func:`secret_settings` still reads a
-    token from the environment when no secrets directory file supplies it, an unset
-    :data:`SECRETS_DIRECTORY_VARIABLE` included. The Windows refusal of such a token is BACKLOG
-    #4800 item 1, not built."""
+    :mod:`messagefoundry.serviceenv` says where a token in the environment refuses the start and
+    what it misses. :func:`secret_settings` still reads the environment's token when the secrets
+    directory is unset or holds no file for it; refusing that on Windows is one limb of vault
+    BACKLOG #4800 item 1."""
     if (platform or sys.platform) == "win32":
         return (
             f"{variable} is not set or is empty, so the {subject} is not known. On Windows, supply "
