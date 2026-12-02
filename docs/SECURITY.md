@@ -1300,8 +1300,10 @@ token variable, another Vault error status, and an answer that names no capabili
 Under `enforce` such a failure **refuses to start**, the audit row names it under `unexcused`, and
 the opt-out does not lift it.
 
-The probes run side by side, and a probe still running after 150 seconds is cut off and reads as a
-timeout, which only warns. A token whose `auth/token/lookup-self` is denied (a 403, so only a
+The probes run side by side. The preflight abandons its wait on a probe still running after 150
+seconds, and that probe reads as a timeout, which only warns, whatever held it up. Its thread is
+not stopped: it may run on until the Vault client's own request timeouts end it, and what it reads
+then is dropped. A token whose `auth/token/lookup-self` is denied (a 403, so only a
 warning) cannot name its own policies, so whether it can rewrite them is not asked; its hop says
 so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`;
 a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit
