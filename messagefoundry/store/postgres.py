@@ -8988,9 +8988,11 @@ class PostgresStore(ServerCipherWalk):
         ``done`` rows. ``cancelled`` rows are never touched. Returns rows requeued.
 
         A row whose body retention has ERASED is never re-queued (:data:`_REPLAYABLE_BODY`, BACKLOG
-        #1560), and the ``delivered_keys`` DELETE takes its ids from the UPDATE's ``RETURNING``, so it
-        never drops the idempotency entry of a row the UPDATE skipped, and never leaves the entry of
-        a row it re-pended, at any isolation level. Mirrors :meth:`MessageStore.replay`, whose
+        #1560). In the re-send branch the ``delivered_keys`` DELETE takes its ids from the UPDATE's
+        ``RETURNING``, so at any isolation level it never drops the idempotency entry of a row the
+        UPDATE skipped, and never leaves the entry of a DONE row it re-pended. The recover branch
+        drops no entry: a DEAD or PENDING row that has one was already delivered, and the claim's
+        skip-and-complete relies on it. Mirrors :meth:`MessageStore.replay`, whose
         docstring carries the reasoning — including why the ``stuck`` count deliberately does not.
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
         ``audit``'s row commits with the replay (BACKLOG #2624)."""
