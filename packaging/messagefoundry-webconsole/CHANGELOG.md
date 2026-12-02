@@ -77,10 +77,12 @@ this line.**
   row such as `auth.login_failed`, `auth.reauth`, `auth.webauthn_failed` or `auth.mfa_denied` is
   still written, and the 403 then replaces its answer. Where that leg handed the browser a
   session, the sign-in's new one or the step-up's re-keyed one, it is signed out first, so a
-  refused re-authentication ends the session it was proving. A refused sign-in keeps the session
-  the browser already held; minting and ending its own still has the effects of a sign-in that
-  succeeded, at least the session cap and the sign-in notices, as before #3782. The `/ws/stats` handshake keeps its own rule, which refuses any repeated `Origin`.
-  A seam change. (`BACKLOG #3782`)
+  refused re-authentication that re-keyed the session ends it, deleting its cookie with
+  `Clear-Site-Data`; one that re-keyed nothing leaves it as it was. A refused sign-in keeps the
+  session the browser already held; minting and ending its own still has the effects of a sign-in
+  that succeeded, at least the session cap and the sign-in notices, as before #3782. The
+  `/ws/stats` handshake keeps its own rule, which refuses any repeated `Origin`. A seam change.
+  (`BACKLOG #3782`)
 
 ### Changed
 

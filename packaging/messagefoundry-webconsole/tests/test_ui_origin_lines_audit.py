@@ -15,6 +15,8 @@ Each test names the mutation that must turn it RED.
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 from _ui_clients import PW, SAME_ORIGIN, held_totp_code, provision
@@ -108,8 +110,11 @@ async def test_a_right_step_up_password_with_disagreeing_origin_lines_ends_the_s
             headers=_origins(True),
         )
     assert r.status_code == 403 and _REFUSAL in r.text, (r.status_code, r.text)
-    assert "set-cookie" not in r.headers
-    assert await _actions(engine, "auth.reauth") - before == 1
+    # The re-keyed session is ended, and so is the browser's copy of the retired one.
+    assert "clear-site-data" in r.headers
+    rows = await engine.store.list_audit(action="auth.reauth", limit=500)
+    assert len(rows) - before == 1
+    assert json.loads(rows[0]["detail"] or "{}").get("ok") is True, rows[0]
     assert await service.list_sessions(user_id) == []
 
 
@@ -128,7 +133,7 @@ async def test_a_wrong_step_up_password_with_disagreeing_origin_lines_is_audited
     the ``auth.reauth`` row a wrong password earned before vault BACKLOG #3782 is lost; or when it
     lets the request through."""
     service = await _service(engine)
-    await provision(service, "op", [Role.OPERATOR.value])
+    user_id = await provision(service, "op", [Role.OPERATOR.value])
     async with _client(engine, service) as c:
         r = await c.post("/ui/login", data={"username": "op", "password": PW})
         assert r.status_code == 303, r.text
@@ -142,6 +147,9 @@ async def test_a_wrong_step_up_password_with_disagreeing_origin_lines_is_audited
         )
     assert r.status_code == 403 and _REFUSAL in r.text, (r.status_code, r.text)
     assert await _actions(engine, "auth.reauth") - before == (1 if own_first else 0)
+    # A step-up that re-keyed nothing leaves the session it was proving as it was.
+    assert "clear-site-data" not in r.headers
+    assert len(await service.list_sessions(user_id)) == 1
 
 
 @pytest.mark.parametrize("own_first", [True, False])

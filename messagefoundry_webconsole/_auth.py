@@ -19,11 +19,12 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from http.cookies import CookieError, SimpleCookie
 from types import MappingProxyType
 from urllib.parse import quote, urlsplit
 
 from fastapi import HTTPException, Request, Response, WebSocket, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 
 from messagefoundry.api.auth_models import LoginRequest
 from messagefoundry.api.security import (
@@ -1076,34 +1077,49 @@ def origin_conflict_refused_after(
     ``after_audit`` outside ``require_ui`` carries it, so an exit that forgets to raise the
     deferred refusal still ends in it.
 
-    **A session the leg handed over is ended before the refusal.** A correct sign-in mints one,
-    and a correct step-up re-keys the browser's session, retiring the token it presented. Neither
-    may outlive a refused request, so the session the answer's cookie named is signed out, and the
-    browser holds none: a refused re-authentication ends the session it was proving."""
+    **A session the leg handed over is ended before the refusal.** A correct sign-in mints a new
+    one, and a correct step-up re-keys the browser's session, retiring the token it presented.
+    Neither may outlive a refused request, so a session token the answer would have set, other than
+    the one the request presented, is signed out. A refused sign-in leaves the session the browser
+    already held as it was. Where the token the browser presented is no longer live, because the
+    step-up re-keyed it, the refusal also deletes the cookie and sends ``Clear-Site-Data``, as
+    :func:`clear_session_cookie` does for every ended session, so a refused re-authentication
+    ends the session it was proving."""
 
     @functools.wraps(handler)
     async def leg(request: Request) -> Response:
         response = await handler(request)
         conflict = deferred_origin_conflict(request)
-        if conflict is not None:
-            token = _session_cookie_set_by(response, session_cookie_name(request))
-            auth = get_auth(request)
-            if token and auth is not None:
-                await auth.logout(token, client=client_ip(request), proven_at=None)
+        if conflict is None:
+            return response
+        auth = get_auth(request)
+        presented = session_token(request)
+        handed = _session_cookie_set_by(response, session_cookie_name(request))
+        if auth is None or not handed or handed == presented:
             raise conflict
-        return response
+        await auth.logout(handed, client=client_ip(request), proven_at=None)
+        if presented and await auth.identity_for_token(presented) is None:
+            refused = PlainTextResponse(str(conflict.detail), status_code=conflict.status_code)
+            clear_session_cookie(refused, request)
+            return refused
+        raise conflict
 
     return leg
 
 
 def _session_cookie_set_by(response: Response, name: str) -> str | None:
-    """The value ``response`` sets the cookie ``name`` to, or ``None`` when it sets none."""
+    """The last non-empty value ``response`` sets the cookie ``name`` to, or ``None``."""
+    found: str | None = None
     for header in response.headers.getlist("set-cookie"):
-        pair = header.split(";", 1)[0]
-        key, sep, value = pair.partition("=")
-        if sep and key.strip() == name:
-            return value.strip() or None
-    return None
+        jar: SimpleCookie = SimpleCookie()
+        try:
+            jar.load(header)
+        except CookieError:
+            continue
+        morsel = jar.get(name)
+        if morsel is not None:
+            found = morsel.value or None
+    return found
 
 
 @dataclass(frozen=True, slots=True)
