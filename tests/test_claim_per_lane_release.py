@@ -7,7 +7,9 @@ S05-72).
 
 An engine error in the open step is set aside and logged, never raised (decision C1). The one
 error a per-lane claim, ``claim_ready``, ``claim_next_fifo`` or ``claim_next_fifo_batch``, still
-raises is a failed set-aside write. It then writes nothing more and hands every claimed ref to
+raises is a set-aside write that failed or that a fenced row refused; a row the write finds in
+flight under another claim's stamp is left to that claim, logged, and the claim returns. On the
+raise it writes nothing more and hands every claimed ref to
 ``held_out``, for a holder's ``repend_held`` (design M2, M3). No engine call site passes
 ``held_out`` yet (the runner holder, design M4, is not built), so until it is those rows stay
 ``inflight`` until ``reset_stale_inflight``. A cancellation leaves them ``inflight`` as well.
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import pathlib
 import sqlite3
 import time
@@ -34,7 +37,13 @@ from messagefoundry.store.crypto import (
     generate_key,
     make_cipher,
 )
-from messagefoundry.store.queue_tag import QueueOpenFault, QueueTagError, queue_open_fault
+from messagefoundry.store.queue_tag import (
+    TRANSIENT_OPEN_BACKOFF_SECONDS,
+    QueueOpenFault,
+    QueueTagError,
+    RependReport,
+    queue_open_fault,
+)
 from tests.test_claim_fifo_heads import (
     _BACKEND_MODULE,
     _POSTGRES_ON,
@@ -805,7 +814,8 @@ async def test_a_failed_set_aside_write_leaves_every_claimed_row_held_for_the_ho
         assert _rows(tmp_path) == [("inflight", 3)] * claimed + [("pending", 2)] * (3 - claimed)
         monkeypatch.undo()
         report = await store.repend_held(held, until=time.time() + 60.0)
-        assert report.matched == frozenset(i for i, _s in held) and report.landed
+        assert report.matched == frozenset(i for i, _s in held)
+        assert report.unaccounted == report.fenced == frozenset()
         assert _rows(tmp_path) == [("pending", 2)] * 3
     finally:
         await store.close()
@@ -824,7 +834,7 @@ async def _claim_holding(store: MessageStore, claim: Claim, held: list[Any]) -> 
 async def test_an_escaping_claim_error_carries_no_cause_or_context(
     tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed set-aside write is the one error a per-lane claim raises. It leaves with no cause
+    """A failed set-aside write is an error a per-lane claim raises. It leaves with no cause
     and no context, so the key service's error it was raised under (BACKLOG #2318) never travels
     with it, and it keeps its own traceback."""
     store, cipher = await _open(tmp_path)
@@ -956,10 +966,8 @@ async def test_repend_held_reports_each_id(any_store: Any, monkeypatch: pytest.M
     assert report.fenced == frozenset()
     if backend == "postgres":
         assert report.other_node == {c[0]} and report.unaccounted == frozenset()
-        assert report.landed
     else:
         assert report.unaccounted == {c[0]} and report.other_node == frozenset()
-        assert not report.landed
     rows = {
         r["id"]: r
         for r in await _query(
@@ -974,4 +982,278 @@ async def test_repend_held_reports_each_id(any_store: Any, monkeypatch: pytest.M
         assert float(rows[put_back]["next_attempt_at"]) == until
     assert rows[c[0]]["status"] == "inflight" and rows[c[0]]["attempts"] == 1
     again = await store.repend_held([a, d], until=until)
-    assert again.settled == {a[0], d[0]} and again.matched == frozenset() and again.landed
+    assert again.settled == {a[0], d[0]} and again.matched == frozenset()
+    assert again.unaccounted == again.fenced == frozenset()
+
+
+# --- a row held by another claim does not abort the claim; a fenced row does (#5723 finding 1) -----
+
+#: The body each row carries. No log record may hold it.
+_BODY = "BODY-SENTINEL"
+#: The words the WARNING for a row left to another claim carries.
+_LEFT = "in flight under another claim's stamp; left to that claim"
+
+
+async def _four_rows(store: MessageStore, tmp_path: pathlib.Path) -> list[str]:
+    """Four rows on one outbound lane, each tried twice already; their ids, oldest first."""
+    await store.enqueue_message(
+        channel_id="IB", raw="MSH|r", deliveries=[(_DEST, f"{_BODY}-{k}") for k in range(4)]
+    )
+    _start_at_two_attempts(tmp_path)
+    return [
+        str(i)
+        for (i,) in _side(
+            tmp_path / "claim.db",
+            "SELECT id FROM queue WHERE destination_name=? ORDER BY rowid",
+            (_DEST,),
+        )
+    ]
+
+
+def _restamping_opener(
+    store: MessageStore, db: pathlib.Path, *, fails: str, restamp: str
+) -> Callable[[Any], Any]:
+    """An opener that, on row ``fails``, first re-stamps row ``restamp`` from a side connection,
+    as another claim of that row would (still in flight, another ``updated_at``), then raises an
+    engine error."""
+    real = store._outbox_item_from_row
+
+    async def opener(row: Any) -> Any:
+        if row["id"] == fails:
+            _side(db, "UPDATE queue SET updated_at=updated_at+1.0 WHERE id=?", (restamp,))
+            raise TypeError(_SECRET)
+        return await real(row)
+
+    return opener
+
+
+def _queue_state(db: pathlib.Path) -> dict[str, tuple[str, int, float, float]]:
+    """Each row's ``(status, attempts, next_attempt_at, updated_at)``, by id."""
+    return {
+        str(i): (str(s), int(a), float(n), float(u))
+        for i, s, a, n, u in _side(
+            db,
+            "SELECT id, status, attempts, next_attempt_at, updated_at FROM queue"
+            " WHERE destination_name=?",
+            (_DEST,),
+        )
+    }
+
+
+def _left_warnings(caplog: pytest.LogCaptureFixture, row_id: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.levelno == logging.WARNING and row_id in r.getMessage()]
+
+
+def _assert_no_body_logged(caplog: pytest.LogCaptureFixture) -> None:
+    formatter = logging.Formatter()
+    assert not any(_BODY in formatter.format(r) for r in caplog.records)
+
+
+async def _fifo_claim_meets_a_restamped_tail(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[MessageStore, list[str], list[OutboxItem], list[tuple[str, float]], float, float]:
+    """A FIFO batch claim of four rows whose opener raises an engine error on row 2, after another
+    claim re-stamped row 3. Returns the store, the ids, the items, the held refs, and the clock
+    read before and after the claim."""
+    store, _cipher = await _open(tmp_path, 0)
+    try:
+        ids = await _four_rows(store, tmp_path)
+        opener = _restamping_opener(store, tmp_path / "claim.db", fails=ids[2], restamp=ids[3])
+        monkeypatch.setattr(store, "_outbox_item_from_row", opener)
+        held: list[tuple[str, float]] = []
+        before = time.time()
+        items = await store.claim_next_fifo_batch(_DEST, stage="outbound", limit=10, held_out=held)
+    except BaseException:
+        await store.close()
+        raise
+    return store, ids, items, held, before, time.time()
+
+
+async def test_a_fifo_claim_leaves_a_tail_row_another_claim_holds_and_returns_its_prefix(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Finding 1, test 1: the claim returns rows 0 and 1 and does not raise. Row 2 is set aside
+    with its attempt undone; row 3, which another claim re-stamped, is left exactly as that claim
+    left it, and one WARNING names it. No log record holds a body."""
+    caplog.set_level(logging.WARNING)
+    store, ids, items, held, before, after = await _fifo_claim_meets_a_restamped_tail(
+        tmp_path, monkeypatch
+    )
+    try:
+        assert [i.payload for i in items] == [f"{_BODY}-0", f"{_BODY}-1"]
+        stamp = held[0][1]
+        state = _queue_state(tmp_path / "claim.db")
+        status, attempts, due, _updated = state[ids[2]]
+        assert (status, attempts) == ("pending", 2)
+        assert before + TRANSIENT_OPEN_BACKOFF_SECONDS <= due
+        assert due <= after + TRANSIENT_OPEN_BACKOFF_SECONDS
+        status, attempts, _due, updated = state[ids[3]]
+        assert (status, attempts, updated) == ("inflight", 3, stamp + 1.0)
+        left = _left_warnings(caplog, ids[3])
+        assert len(left) == 1 and _LEFT in left[0].getMessage()
+        _assert_no_body_logged(caplog)
+    finally:
+        await store.close()
+
+
+async def test_the_prefix_a_fifo_claim_returns_is_still_its_own(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 1, test 5: after the claim above, rows 0 and 1 are still in flight under the
+    claim's own stamp, and they are the rows it returned, so none is stranded."""
+    store, ids, items, held, _before, _after = await _fifo_claim_meets_a_restamped_tail(
+        tmp_path, monkeypatch
+    )
+    try:
+        assert [i for i, _s in held] == ids
+        stamp = held[0][1]
+        assert [i.id for i in items] == ids[:2]
+        assert all(i.claim_stamp == stamp for i in items)
+        state = _queue_state(tmp_path / "claim.db")
+        for rid in ids[:2]:
+            status, attempts, _due, updated = state[rid]
+            assert (status, attempts, updated) == ("inflight", 3, stamp)
+    finally:
+        await store.close()
+
+
+async def test_an_unordered_claim_leaves_a_row_another_claim_holds_and_returns_the_rest(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Finding 1, test 2: ``claim_ready``, whose opener raises an engine error on row 1 after
+    another claim re-stamped that row. The claim returns every other row and does not raise; row
+    1 stays as the other claim left it, and one WARNING names it."""
+    caplog.set_level(logging.WARNING)
+    store, _cipher = await _open(tmp_path, 0)
+    try:
+        ids = await _four_rows(store, tmp_path)
+        db = tmp_path / "claim.db"
+        opener = _restamping_opener(store, db, fails=ids[1], restamp=ids[1])
+        monkeypatch.setattr(store, "_outbox_item_from_row", opener)
+        held: list[tuple[str, float]] = []
+        items = await store.claim_ready(10, destination_name=_DEST, held_out=held)
+        assert sorted(i.id for i in items) == sorted([ids[0], ids[2], ids[3]])
+        stamp = held[0][1]
+        status, attempts, _due, updated = _queue_state(db)[ids[1]]
+        assert (status, attempts, updated) == ("inflight", 3, stamp + 1.0)
+        left = _left_warnings(caplog, ids[1])
+        assert len(left) == 1 and _LEFT in left[0].getMessage()
+        _assert_no_body_logged(caplog)
+    finally:
+        await store.close()
+
+
+def _engine_error_at(backend: str, row_id: str) -> Callable[..., Any]:
+    """An opener for ``backend`` that raises an engine error on ``row_id`` and opens the rest."""
+
+    def opened(r: Any, *_a: Any) -> Any:
+        if r["id"] == row_id:
+            raise TypeError(_SECRET)
+        return "body" if backend == "sqlserver" else OutboxItem.from_row(r, "body")
+
+    return opened
+
+
+@_SERVER
+@_SERVER_CLAIMS
+async def test_a_server_claim_leaves_a_row_another_claim_holds_and_returns(
+    backend: str, which: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Finding 1, tests 1 and 2 on the offline server fakes: the set-aside report names the last
+    set-aside ref ``unaccounted``. The claim does not raise, returns every opened row ahead of the
+    failing one (FIFO) or every other row (``claim_ready``), and one WARNING names that ref."""
+    store = _server_store(backend, [])
+    writes = _Writes()
+    store.dead_letter_now = writes.dead_letter_now
+    store.record_audit = writes.record_audit
+    ids = _prepare(backend, which, store)
+    fails = ids[0] if which == "claim_next_fifo" else ids[1]
+    monkeypatch.setattr(store, _open_attr(backend), _engine_error_at(backend, fails))
+    left_to_other: list[str] = []
+
+    async def unaccounted(refs: Any, *, until: float, now: float | None = None) -> RependReport:
+        *mine, (other, _stamp) = refs
+        left_to_other.append(other)
+        return RependReport(matched=frozenset(i for i, _s in mine), unaccounted=frozenset({other}))
+
+    monkeypatch.setattr(store, "repend_held", unaccounted)
+    caplog.set_level(logging.WARNING)
+    held: list[tuple[str, float]] = []
+    got = await _server_claim(which, store, held)
+    if which == "claim_next_fifo":
+        assert got is None
+    elif which == "claim_ready":
+        assert [i.id for i in got] == [ids[0], ids[2]]
+    else:
+        assert [i.id for i in got] == [ids[0]]
+    assert [i for i, _s in held] == ids
+    assert len(left_to_other) == 1
+    left = _left_warnings(caplog, left_to_other[0])
+    assert len(left) == 1 and _LEFT in left[0].getMessage()
+
+
+@_SERVER
+@_SERVER_CLAIMS
+@pytest.mark.parametrize("outcome", ["fenced", "write-fails"])
+async def test_a_server_claim_escapes_bare_on_a_fenced_row_or_a_failed_set_aside_write(
+    backend: str, which: str, outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 1, tests 3 and 4: a set-aside report naming a ``fenced`` ref, or a set-aside write
+    that raises a store error, escapes the claim bare (no cause, no context): a bare
+    ``QueueOpenFault`` for the fenced ref, the store error itself for the write. The claim returns
+    no items, and ``held_out`` names every claimed ref."""
+    store = _server_store(backend, [])
+    writes = _Writes()
+    store.dead_letter_now = writes.dead_letter_now
+    store.record_audit = writes.record_audit
+    ids = _prepare(backend, which, store)
+    monkeypatch.setattr(store, _open_attr(backend), _engine_error_at(backend, ids[0]))
+    store_error = OSError("disk I/O error")
+
+    async def fenced(refs: Any, *, until: float, now: float | None = None) -> RependReport:
+        return RependReport(fenced=frozenset(i for i, _s in refs))
+
+    async def failing(*_a: Any, **_kw: Any) -> RependReport:
+        raise store_error
+
+    monkeypatch.setattr(store, "repend_held", fenced if outcome == "fenced" else failing)
+    held: list[tuple[str, float]] = []
+    got: Any = "nothing returned"
+    with pytest.raises(Exception) as raised:  # noqa: PT011 -- the type is asserted exactly below
+        got = await _server_claim(which, store, held)
+    if outcome == "fenced":
+        assert type(raised.value) is QueueOpenFault
+    else:
+        assert raised.value is store_error
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert got == "nothing returned"
+    assert [i for i, _s in held] == ids
+
+
+class _RecordingPgConn(_PgConn):
+    """A :class:`_PgConn` that claims nothing and records each ``fetch``'s statement and args."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.fetched: list[tuple[Any, ...]] = []
+
+    async def fetch(self, *a: Any) -> list[dict[str, Any]]:
+        self.fetched.append(a)
+        return []
+
+
+async def test_the_postgres_pooled_claim_writes_a_claim_stamp() -> None:
+    """``claim_fifo_heads`` on Postgres writes ``updated_at`` as a claim stamp, as SQLite does,
+    never the raw ``now``: two claims given the same ``now`` write different values, and the
+    not-due cutoff stays ``now``. A raw ``now`` equal to an earlier claim's stamp would read as
+    that claim's, and its holder's put-back would take a row this claim holds."""
+    store = _server_store("postgres", [])
+    conn = _RecordingPgConn()
+    store._timed_acquire = lambda: contextlib.nullcontext(conn)
+    at = 1000.0
+    for _ in range(2):
+        await store.claim_fifo_heads("ingress", [_LANE], now=at)
+    (sql, *first), (_sql, *second) = conn.fetched
+    assert "updated_at=$9" in sql and "updated_at=$4" not in sql
+    assert first[3] == second[3] == at  # $4, the not-due cutoff
+    assert at <= first[8] < second[8]  # $9, the stamp

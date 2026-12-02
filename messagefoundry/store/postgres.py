@@ -5647,8 +5647,9 @@ class PostgresStore(ServerCipherWalk):
         (BACKLOG #5723); the SQLite twin, :meth:`MessageStore._open_per_lane`, gives the full
         contract. Every claimed ref goes into ``held_out`` first. A row refused for its own
         content is dead-lettered (its own txn) and dropped; any other open failure sets the row
-        aside, with every later row when ``fifo``. An ``Exception`` that escapes, a failed set-aside
-        write, leaves every row for the holder and is raised with no cause or context."""
+        aside, with every later row when ``fifo``. An ``Exception`` that escapes, a set-aside write
+        that failed or that a fenced row refused, leaves every row for the holder and is raised
+        with no cause or context."""
         if held_out is not None:
             held_out.extend((r["id"], stamp) for r in rows)
         items: list[OutboxItem] = []
@@ -5998,20 +5999,24 @@ class PostgresStore(ServerCipherWalk):
         if not lane_list:
             return ClaimedHeads(by_lane={}, rearm=frozenset())
         # H1 FENCING TOKEN — identical to the single claim: a fenced ex-leader's UPDATE matches 0
-        # rows across all lanes. When fenced, the lease key + held epoch ride as $9/$10.
+        # rows across all lanes. When fenced, the lease key + held epoch ride as $10/$11.
         epoch_guard = ""
         claim_args: list[Any] = [
             stage,  # $1
             lane_list,  # $2 (lane array)
             OutboxStatus.PENDING.value,  # $3
-            now,  # $4 (updated_at + the not-due cutoff)
+            now,  # $4 (the not-due cutoff)
             per_lane_limit,  # $5
             OutboxStatus.INFLIGHT.value,  # $6
             self._owner,  # $7
             lease_until,  # $8
+            # $9: updated_at, a claim stamp (BACKLOG #5723 design M1), as every per-lane claim and
+            # SQLite's claim_fifo_heads write it. A raw ``now`` could equal a stamp an earlier
+            # claim of the same row wrote, and that claim's holder would then put this row back.
+            self._stamp(now),
         ]
         if self._leader_epoch is not None:
-            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=9, h=10)
+            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=10, h=11)
             claim_args.extend([self._lease_key, self._leader_epoch])
         claim_sql = (
             "WITH cand AS MATERIALIZED ("  # STEP 1: plain MVCC snapshot read, non-locking
@@ -6039,7 +6044,7 @@ class PostgresStore(ServerCipherWalk):
             " AND NOT EXISTS (SELECT 1 FROM locked k WHERE k.id = p.id))"
             "), claimed AS ("
             " UPDATE queue q"  # STEP 5: claim exactly the kept prefixes
-            " SET status=$6, attempts=attempts+1, updated_at=$4, owner=$7, lease_expires_at=$8"
+            " SET status=$6, attempts=attempts+1, updated_at=$9, owner=$7, lease_expires_at=$8"
             f" FROM keep WHERE q.id = keep.id{epoch_guard}"
             " RETURNING q.*"
             ")"
@@ -6274,8 +6279,10 @@ class PostgresStore(ServerCipherWalk):
     ) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim, through
-        :meth:`repend_held` under the claim's ``stamp`` (BACKLOG #5723). If this write fails, or
-        leaves a row unaccounted, the error escapes the claim and the holder re-pends its refs."""
+        :meth:`repend_held` under the claim's ``stamp`` (BACKLOG #5723). If this write fails, or a
+        fenced row refuses it, the error escapes the claim and the holder re-pends its refs; a row
+        in flight under another claim's stamp is left to that claim and logged
+        (:func:`~messagefoundry.store.queue_tag.set_aside_held`)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
             " its dead-letter write raised, for a reason the claim could not settle",

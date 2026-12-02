@@ -16229,7 +16229,9 @@ class MessageStore:
         there, so the lane never delivers past it.
 
         **A claim never puts rows back itself when an error escapes** (design M3). The one error
-        that can escape is a set-aside write that failed or left a row unaccounted. The claim then
+        that can escape is a set-aside write that failed, or that a fenced row refused
+        (:func:`~messagefoundry.store.queue_tag.set_aside_held`); a row it finds in flight under
+        another claim's stamp is left to that claim, and the claim goes on. On an escape it then
         writes nothing more: it empties its opened bodies, and raises the error with no cause or
         context and its own traceback (:func:`~messagefoundry.store.queue_tag.raise_bare`), so a key
         service's error it was raised under never travels with it. The holder re-pends the rows from
@@ -16347,9 +16349,10 @@ class MessageStore:
         are claimed through them. None of their callers binds ``infra_fault_policy``, so such a
         row is retried for as long as the fault lasts, with no cap and no alert from the store;
         only ``claim_fifo_heads`` hands a fault to T17. The write is :meth:`repend_held` under the
-        claim's own ``stamp`` (BACKLOG #5723 design M2). If it fails, or leaves a row it cannot
-        account for, the error escapes the claim and the holder re-pends the claim's refs
-        (:meth:`_open_per_lane`)."""
+        claim's own ``stamp`` (BACKLOG #5723 design M2). If it fails, or a fenced row refuses it,
+        the error escapes the claim and the holder re-pends the claim's refs
+        (:meth:`_open_per_lane`); a row in flight under another claim's stamp is left to that
+        claim and logged (:func:`~messagefoundry.store.queue_tag.set_aside_held`)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
             " its dead-letter write raised, for a reason the claim could not settle",

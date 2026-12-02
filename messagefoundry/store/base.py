@@ -684,8 +684,12 @@ class QueueStore(StoreLifecycle, Protocol):
         as a stamp unique within the store instance (``max(now, nextafter(last stamp))``), and its
         items carry it as ``claim_stamp``. Right after its commit it writes each claimed row's ref,
         ``(id, stamp)``, into ``held_out``. The one error that can escape its open step is a
-        set-aside write that failed or left a row unaccounted; the claim then writes nothing more,
+        set-aside write that failed, or that the leader-epoch or owner guard refused for a row
+        still under the claim's stamp (``fenced``); the claim then writes nothing more,
         empties the opened bodies its frames hold, and raises that error with no cause or context.
+        A set-aside row in flight under another claim's stamp (``unaccounted``) is left to that
+        claim and logged at WARNING by id; the claim does not raise for it and returns the rows it
+        opened, which on a FIFO claim are the rows ahead of the first row it set aside.
         Only then does the holder owe the refs: it puts the rows back from ``held_out``
         (:meth:`repend_held`). When the claim returns, ``held_out`` still names every claimed row,
         the returned items' rows among them, which are now the caller's to deliver; a holder must

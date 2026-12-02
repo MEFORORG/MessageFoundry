@@ -339,12 +339,6 @@ class RependReport:
     unaccounted: frozenset[str] = frozenset()
     fenced: frozenset[str] = frozenset()
 
-    @property
-    def landed(self) -> bool:
-        """Every ref is put back, settled, or held by another node: nothing is left in flight that
-        this holder may still owe."""
-        return not self.unaccounted and not self.fenced
-
 
 def repend_report(
     refs: Sequence[ClaimRef],
@@ -393,13 +387,27 @@ class _Repender(Protocol):
 
 async def set_aside_held(store: _Repender, refs: Sequence[ClaimRef], until: float) -> None:
     """A per-lane claim's set-aside write (BACKLOG #5735), through ``store.repend_held`` under the
-    claim's own refs (BACKLOG #5723 design M2). A report that is not complete is an error, raised
-    as a failed write is, so it escapes the claim and the holder re-pends the claim's refs."""
+    claim's own refs (BACKLOG #5723 design M2). Two outcomes escape the claim, and the holder then
+    re-pends the claim's refs: the write itself raising, and a ``fenced`` ref, still under this
+    claim's stamp but refused by the leader-epoch or owner guard, which means this node is a
+    superseded leader and must deliver nothing. Both escape as raised here, before any other row
+    is returned.
+
+    An ``unaccounted`` ref is in flight under another claim's stamp: another claim has re-stamped
+    the row and holds it now. It is left to that claim and logged at WARNING by row id alone, and
+    the write returns normally, so the claim still returns the rows it opened ahead of it (BACKLOG
+    #5723 finding 1). Raising there would leave those rows in flight with no holder, while the
+    rows this write put back could be delivered ahead of them."""
     report = await store.repend_held(refs, until=until)
-    if not report.landed:
+    if report.fenced:
         raise QueueOpenFault(
-            f"the set-aside write left {len(report.unaccounted) + len(report.fenced)} claimed"
-            " row(s) in flight that it could not account for"
+            f"the set-aside write's leader-epoch or owner guard refused {len(report.fenced)}"
+            " claimed row(s) still under this claim's stamp"
+        )
+    for row_id in sorted(report.unaccounted):
+        _log.warning(
+            "claimed queue row %s is in flight under another claim's stamp; left to that claim",
+            row_id,
         )
 
 

@@ -11999,8 +11999,9 @@ class SqlServerStore(ServerCipherWalk):
         (BACKLOG #5723); the SQLite twin, :meth:`MessageStore._open_per_lane`, gives the full
         contract. Every claimed ref goes into ``held_out`` first. A row refused for its own
         content is dead-lettered and dropped; any other open failure sets the row aside, with every
-        later row when ``fifo``. An ``Exception`` that escapes, a failed set-aside write, leaves
-        every row for the holder and is raised with no cause or context. Only the single FIFO
+        later row when ``fifo``. An ``Exception`` that escapes, a set-aside write that failed or
+        that a fenced row refused, leaves every row for the holder and is raised with no cause or
+        context. Only the single FIFO
         claim's OUTPUT projects ``created_at``, which ADR 0082's batch window and BHS-7 read, so it
         passes ``with_created_at`` and a missing column fails loudly; the other claims' items carry
         ``None``."""
@@ -12084,9 +12085,11 @@ class SqlServerStore(ServerCipherWalk):
     ) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim, through
-        :meth:`repend_held` under the claim's ``stamp`` (BACKLOG #5723). If this write fails, or
-        leaves a row unaccounted, the error escapes the claim and the holder re-pends its refs; a
-        claim here sets no lease, so nothing else recovers them before ``reset_stale_inflight``."""
+        :meth:`repend_held` under the claim's ``stamp`` (BACKLOG #5723). If this write fails, or a
+        fenced row refuses it, the error escapes the claim and the holder re-pends its refs; a
+        claim here sets no lease, so nothing else recovers them before ``reset_stale_inflight``. A
+        row in flight under another claim's stamp is left to that claim and logged
+        (:func:`~messagefoundry.store.queue_tag.set_aside_held`)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
             " its dead-letter write raised, for a reason the claim could not settle",
