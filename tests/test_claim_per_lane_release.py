@@ -558,7 +558,7 @@ async def _settle(backend: str, tmp_path: pathlib.Path, exc: Exception) -> tuple
         try:
             store.dead_letter_now = writes.dead_letter_now  # type: ignore[method-assign]
             store.record_audit = writes.record_audit  # type: ignore[method-assign]
-            return await store._dead_letter_unopenable(row, exc), writes
+            return await store._dead_letter_unopenable(row, exc), writes  # type: ignore[arg-type]
         finally:
             await store.close()
     store = _server_store(backend, [])
@@ -769,6 +769,7 @@ async def test_two_claims_of_one_row_in_one_store_never_share_a_stamp(
         await store.release_claimed([first.id])
         second = await store.claim_next_fifo(_DEST, now=at)
         assert second is not None and second.id == first.id
+        assert first.claim_stamp is not None and second.claim_stamp is not None
         assert second.claim_stamp > first.claim_stamp >= at
         stored = _side(
             tmp_path / "claim.db", "SELECT updated_at FROM queue WHERE id=?", (first.id,)
