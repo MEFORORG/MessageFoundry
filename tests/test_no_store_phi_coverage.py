@@ -168,7 +168,7 @@ _RESPONSE_FIELD_COLUMN: dict[tuple[str, str], str | None] = {
     # through redact_log_line and cut to 300 characters. Its PERSISTED twin is audit_log.detail
     # (PL-4), not either of the PL-2 `detail` columns this field NAME collides with.
     ("StorePrivilegeView", "detail"): None,
-    # The Vault privilege preflight's per-hop judgment (BACKLOG #4851). app.py copies it from the
+    # The Vault privilege preflight's per-hop judgment (vault BACKLOG #4851). app.py copies it from the
     # in-memory HopPrivilege list the serve lifespan stashed on app.state.vault_privilege, so the
     # route reads no store row. The string names Vault policies, paths and capabilities, cut by
     # vault_preflight.capped_detail, and is withheld for a channel-scoped reader. Its PERSISTED twin
