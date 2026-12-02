@@ -504,8 +504,11 @@ setting said.
   line, so a set value is checked by `validate_tls_ciphers` and applied, and unset narrows to the
   approved default as before. A refused string fails the build and names the connection.
 - `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too.
-- The assertion runs after the client certificate load and the verify flags, so it reads the
-  context as the connector will use it. The context builder logs its loosening WARNINGs only after
+- Where the text above says four seams, or the 2026-09-23 table lists FTPS among the hops that
+  narrow directly, read at least five seams, FTPS through `apply_connection_tls_ciphers`.
+- The assertion runs after `set_ciphers`, and also after the client certificate load and
+  `harden_verify_flags`. Those two do not change what it reads, the suites and the security level,
+  and `relax_verify_expiry` changes the verify flags after it. The context builder logs its loosening WARNINGs only after
   every refusal of its own, so a context build it refuses logs none.
   `tests/test_remotefile_ftps_context.py` pins both orders. That is the context build only: a
   remote-file connector constructor can still refuse after the context is built, and so after its
