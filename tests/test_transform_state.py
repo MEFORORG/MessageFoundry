@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -33,7 +34,7 @@ from messagefoundry.config.wiring import (
     StateKeyError,
     WiringError,
 )
-from messagefoundry.parsing.message import Message
+from messagefoundry.parsing.message import Message, RawMessage
 from messagefoundry.pipeline.dryrun import dry_run, transform_one
 from messagefoundry.pipeline.retention import RetentionRunner
 from messagefoundry.store.crypto import MARKER_PREFIX, generate_key, make_cipher
@@ -91,7 +92,7 @@ def test_setstate_accepts_json_serializable_values() -> None:
 
 def test_setstate_rejects_non_serializable_value() -> None:
     with pytest.raises(WiringError, match="JSON-serializable"):
-        SetState("ns", "k", object())
+        SetState("ns", "k", object())  # type: ignore[arg-type]
 
 
 def test_setstate_rejects_empty_namespace_or_key() -> None:
@@ -295,7 +296,7 @@ async def test_rerun_after_recovery_reapplies_identically(store: MessageStore) -
     calls = {"n": 0}
     real_event = store._event
 
-    async def fail_once(*a: object, **k: object) -> None:
+    async def fail_once(*a: Any, **k: Any) -> None:
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("crash on first attempt")
@@ -581,10 +582,10 @@ def test_dry_run_resolves_state_get_and_captures_ops() -> None:
 
 def test_dry_run_state_get_sees_earlier_handler_write() -> None:
     # Two handlers, second reads what the first declared (self-consistent simulation).
-    def h1(msg: Message) -> SetState:
+    def h1(msg: Message | RawMessage) -> SetState:
         return SetState("ns", "k", "from-h1")
 
-    def h2(msg: Message):
+    def h2(msg: Message | RawMessage) -> Send:
         assert state_get("ns", "k") == "from-h1"
         return Send("out", msg)
 
