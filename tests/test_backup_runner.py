@@ -1903,12 +1903,69 @@ async def test_an_unsupported_open_step_on_a_volume_that_may_hold_links_fails_th
     # Whole within the 200 characters an alert and the audit row keep.
     text = str(raised.value)
     assert len(text) < 200, text
-    assert "swapped.toml" in text and "WinError 50" in text
-    assert "include_config = false" in text and "NTFS or ReFS" in text
+    assert "swapped.toml" in text and "include_config = false" in text
+    if sys.platform == "win32":  # POSIX keeps no Windows code on an OSError it builds
+        assert "WinError 50" in text
     if volume == "holds-links":
-        assert "can hold links" in text
+        assert "can hold links" in text and "filter drivers" in text
     else:
-        assert "unreadable (WinError 5)" in text
+        assert "unreadable (WinError 5)" in text and "NTFS or ReFS" in text
+
+
+def _fail_the_root_hold(monkeypatch: pytest.MonkeyPatch, exc: OSError) -> list[Path]:
+    """Fail the confined open's hold of the config dir itself with ``exc``, and leave every other
+    hold alone. Returns the list each failed hold appends the dir to."""
+    import messagefoundry.transports.file as file_mod
+
+    real_hold = file_mod._win_hold_dirs
+    failed: list[Path] = []
+
+    def hold(root: Path, dirs: tuple[str, ...], **kwargs: bool) -> list[int]:
+        if kwargs.get("hold_root"):
+            failed.append(root)
+            raise exc
+        return real_hold(root, dirs, **kwargs)
+
+    monkeypatch.setattr(file_mod, "_win_hold_dirs", hold)
+    return failed
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the root hold is Windows-only")
+async def test_a_root_hold_the_volume_does_not_support_asks_the_volume_like_any_open_step(
+    tmp_path, key_b64, monkeypatch
+) -> None:
+    """The hold of the config dir is a step of the confined open, so when it fails with a code
+    saying the volume does not do what it asked, the volume is asked whether it holds reparse
+    points, as for any other step, rather than the backup failing as the dir's own fault (vault
+    BACKLOG #6573). Here the volume reports it holds none, so each file is added by name."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    failed = _fail_the_root_hold(monkeypatch, _os_error(22, "Not supported", 50))
+    asked = _fake_volume_flags(monkeypatch, 0)
+    _result, names, _bytes = await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert failed and asked, "the fault ran"
+    assert names == [
+        "config/feed.py",
+        "config/keep/plain.txt",
+        "config/sub/secret.txt",
+        "config/swapped.toml",
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the root hold is Windows-only")
+async def test_a_root_hold_that_reports_no_such_path_while_the_dir_is_there_fails_naming_it(
+    tmp_path, key_b64, monkeypatch
+) -> None:
+    """A hold of the config dir that reports a path not found while the dir is still there is a
+    fault, not a dir gone since the listing: the backup fails naming the config dir, rather than
+    leaving every file out unrecorded (vault BACKLOG #6573)."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    failed = _fail_the_root_hold(
+        monkeypatch, _os_error(2, "The system cannot find the path specified", 3)
+    )
+    with pytest.raises(BackupError) as raised:
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert failed, "the fault ran"
+    assert "the config dir" in str(raised.value) and "could not be held" in str(raised.value)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a Windows sharing violation")
@@ -1928,7 +1985,7 @@ async def test_a_config_dir_another_handle_holds_open_for_delete_fails_naming_th
     finally:
         _close(handle)
     text = str(raised.value)
-    assert "the config dir" in text and "could not be held" in text and str(cfg) in text
+    assert "the config dir" in text and "could not be held" in text and "WinError 32" in text
     assert "feed.py" not in text
     (tmp_path / "control").mkdir()
     _result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)

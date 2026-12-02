@@ -359,38 +359,13 @@ def test_the_opt_in_raises_a_final_path_query_that_fails_with_any_other_code(
 def _hold_for_delete(path: Path) -> int:
     """Open the directory ``path`` with DELETE access, shared for everything, as another process
     might, and return the handle, which the caller closes with ``_close``."""
-    if sys.platform != "win32":  # narrows mypy; every caller is Windows-only
-        pytest.skip("a Windows handle")
-    import ctypes
-    from ctypes import wintypes
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateFileW.restype = wintypes.HANDLE
-    k32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    # DELETE, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
-    handle = k32.CreateFileW(str(path), 0x00010000, 0x7, None, 3, 0x02000000, None)
-    if handle in (None, ctypes.c_void_p(-1).value):
-        raise ctypes.WinError(ctypes.get_last_error())
-    return int(handle)
+    return file_mod._win_create(
+        path, file_mod._DELETE, file_mod._SHARE_ALL, file_mod._FLAG_BACKUP_SEMANTICS
+    )
 
 
 def _close(handle: int) -> None:
-    if sys.platform != "win32":  # narrows mypy; every caller is Windows-only
-        return
-    import ctypes
-    from ctypes import wintypes
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle(handle)
+    file_mod._kernel32().CloseHandle(handle)
 
 
 @_WINDOWS_ONLY
@@ -418,3 +393,26 @@ def test_the_opt_in_names_the_root_when_another_handle_holds_it_open_for_delete(
             os.close(fd)
     finally:
         _close(handle)
+
+
+@_WINDOWS_ONLY
+@_VOLUME_CODES
+def test_a_root_hold_the_volume_does_not_support_is_raised_as_it_came(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winerror: int
+) -> None:
+    """A hold of the root that fails with a code saying the volume does not do what it asked is
+    a step of the open like any other, so it is raised as it came, not as the root's own fault,
+    and the caller can ask the volume whether it holds reparse points."""
+    root = tmp_path / "config"
+    root.mkdir()
+    (root / "a.toml").write_bytes(b"own")
+
+    def hold(_root: Path, _dirs: tuple[str, ...], **_kwargs: bool) -> list[int]:
+        raise OSError(22, "the volume does not do that", None, winerror)
+
+    monkeypatch.setattr(file_mod, "_win_hold_dirs", hold)
+    with pytest.raises(OSError) as raised:
+        fd, _st = file_mod._open_confined(root / "a.toml", root, root.resolve(), unverified=[])
+        os.close(fd)
+    assert getattr(raised.value, "winerror", None) == winerror
+    assert not isinstance(raised.value, file_mod._RootUnheld)

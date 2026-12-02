@@ -3274,7 +3274,8 @@ def _open_confined(
     ``unverified``, where given, opts in to trusting a handle whose final path cannot be read (vault
     BACKLOG #6573); the file connector never passes it. On Windows the root is then held and
     refused if it names another path too, as each folder below it is (:func:`_win_hold_dirs`); a
-    root that cannot be held for any other reason raises :class:`_RootUnheld`. Once the file is
+    root that cannot be held for any other reason raises :class:`_RootUnheld`, except a code in
+    ``_WIN_UNSUPPORTED``, which is raised as it came, as a step of the open. Once the file is
     open, each held folder, the root included, is checked again by its handle before it is
     released, and the file is refused if any of them now names another path
     (:func:`_win_open_confined_rechecked`). That re-check sees one instant, so a folder swapped for
@@ -3303,6 +3304,8 @@ def _open_confined(
             except _Unconfined:
                 raise
             except OSError as exc:
+                if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
+                    raise  # the volume does not do what the hold asked: a step of the open
                 raise _RootUnheld.from_error(exc) from exc
             try:
                 fd = _win_open_confined_rechecked(root_real, parts, access)
@@ -3691,12 +3694,14 @@ def _win_open_confined_rechecked(root_real: Path, parts: tuple[str, ...], access
 
 
 def _win_recheck_held(held: list[int]) -> None:
-    """Windows: refuse, as :func:`_win_hold_dirs` does when it opens them, if any of the folder
-    handles ``held`` is no longer a plain directory or now names another path (vault BACKLOG
-    #6573)."""
+    """Windows: refuse if any of the folder handles ``held`` is no longer a plain directory or is
+    now a reparse point that names another path (vault BACKLOG #6573). The tag is read only where
+    the reparse attribute is set, since Windows leaves it undefined otherwise."""
     for handle in held:
         attributes, tag = _attribute_tag(handle)
-        if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY or tag & _NAME_SURROGATE:
+        if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY or (
+            attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and tag & _NAME_SURROGATE
+        ):
             raise _Unconfined("a held folder became a link or a junction")
 
 

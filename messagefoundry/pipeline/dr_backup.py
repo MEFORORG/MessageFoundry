@@ -1530,11 +1530,12 @@ class BackupRunner:
                 "DR backup: the config bundle of %s added %d file(s) without the check that each "
                 "was reached through no link: %d whose final path Windows could not report, and "
                 "%d opened by name because a step of the confined open is unsupported on a volume "
-                "that reports it holds no reparse points (%s). At least these go undetected for "
-                "them: a folder above the config dir swapped for a link after the backup resolved "
-                "the dir; a held folder swapped for a link and back between a file's open and the "
-                "re-check of the held folders, which sees one instant; and a link on a volume that "
-                "reports its reparse-point support falsely. First %d by name: %s",
+                "that reports it holds no reparse points (%s). At least these go undetected: for "
+                "the first kind, a folder above the config dir swapped for a link after the backup "
+                "resolved the dir, and a held folder swapped for a link and back between a file's "
+                "open and the re-check of the held folders, which sees one instant; for the "
+                "second, which held nothing, any link on a volume that reports its reparse-point "
+                "support falsely. First %d by name: %s",
                 base,
                 len(unverified_names),
                 len(unverified_names) - by_name_count,
@@ -3810,9 +3811,15 @@ def _open_config_file(
     except (_Unconfined, _Replaced):
         return "passed-over"
     except _RootUnheld as exc:
-        if is_absent(exc.error):
-            return "gone"  # the config dir is gone since the listing, so this file is too
         # Another process holding the config dir open for delete, say: the fault is the dir's.
+        # A dir gone since the listing leaves its files gone too, but a step of the hold can
+        # report a name it did not find although the dir is there, so the dir is screened again.
+        if is_absent(exc.error):
+            try:
+                root_real.lstat()
+            except OSError as screen_exc:
+                if is_absent(screen_exc):
+                    return "gone"
         raise _config_dir_error(base, exc) from exc
     except OSError as exc:
         if isinstance(exc, FileNotFoundError) and not is_absent(exc):
@@ -3843,25 +3850,34 @@ def _open_where_no_link_can_be(
     """The config file ``path``, whose confined open failed with ``exc``, a code that says the
     volume does not do what a step of the open asked, opened by name as it was before vault
     BACKLOG #6573, but only where the config dir's volume reports it holds no reparse points, so
-    no link can be there to follow. A volume that reports it does, or whose answer cannot be read,
-    fails the backup, naming the file, the cause and the remedy. The error keeps ``exc``'s codes,
-    and its text is kept short, because an alert and the audit row cut it at 200 characters."""
-    remedy = "use local NTFS or ReFS or include_config = false"
+    no link can be there to follow. The file is opened down from ``root_real``, the dir whose
+    volume answered, so the open crosses no link at ``base`` or above it. A volume that reports it
+    holds reparse points, or whose answer cannot be read, fails the backup, naming the file, the
+    cause and the remedy. The error keeps ``exc``'s codes. Its fixed text is short, so with a file
+    name of up to about 60 characters the remedy survives the 200-character cut an alert and the
+    audit row make; a longer name pushes the remedy past it."""
+    name = scrub_log_argument(path.relative_to(base).as_posix())
+    what = f"config file {name} not added"
     try:
         flags = _win_volume_flags(root_real)
     except OSError as query_exc:
-        raise _config_file_error(
-            path,
-            base,
-            exc,
-            f"volume's link support unreadable ({_error_code(query_exc)}); {remedy}",
-        ) from query_exc
+        reason = (
+            f"volume link support unreadable ({_error_code(query_exc)}); "
+            "use local NTFS or ReFS or include_config = false"
+        )
+        raise _error_like(exc, what, reason) from query_exc
     if flags & _FILE_SUPPORTS_REPARSE_POINTS:
-        raise _config_file_error(
-            path, base, exc, f"volume can hold links but refused a no-link open; {remedy}"
-        ) from exc
+        # Usually a local volume whose filter driver refused the step, so moving is no remedy.
+        reason = (
+            "volume can hold links yet refused a no-link open; "
+            "check its filter drivers or include_config = false"
+        )
+        raise _error_like(exc, what, reason) from exc
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        fd = os.open(
+            root_real.joinpath(*path.relative_to(base).parts),
+            os.O_RDONLY | getattr(os, "O_BINARY", 0),
+        )
     except OSError as open_exc:
         if is_absent(open_exc):
             return "gone"
@@ -3904,8 +3920,9 @@ def _config_file_error(path: Path, base: Path, exc: OSError, reason: str | None 
 def _config_dir_error(base: Path, exc: OSError) -> OSError:
     """The error that fails the backup when the config dir ``base`` itself could not be held as
     itself (vault BACKLOG #6573), naming the dir rather than a file under it, and keeping
-    ``exc``'s codes and text."""
-    what = f"the config dir {scrub_log_argument(str(base))} could not be held for the backup"
+    ``exc``'s codes and text. A long path can push the text past the 200-character cut an alert
+    and the audit row make; the Windows code, ahead of the path, survives it."""
+    what = f"the config dir {scrub_log_argument(str(base))} could not be held"
     return _error_like(exc, what, None)
 
 
