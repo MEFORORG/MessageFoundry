@@ -2,13 +2,14 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """#200 (ADR 0092) apply-findings coverage: the LIVE serve/reload connector-build sites stamp the derived
 posture (so the raw/MLLP/HTTP hop guards actually decide against the real posture on ``serve`` — not the
-unstamped fail-closed/no-op default), and the strict verify-off cells (MLLP/anonymous FTPS
+unstamped fail-closed default; the raw/MLLP guards no-op'd there until BACKLOG #4527), and the strict verify-off cells (MLLP/anonymous FTPS
 ``tls_verify=false``, engine<->store TLS) CLAMP the ``MEFOR_ALLOW_INSECURE_TLS`` escape so it can never
 relax a production-PHI hop (decision 2). Credentialed plain-ftp was such a cell until vault BACKLOG
 #2636 made it absolute.
 
 These guard the exact regressions the review found: ``engine.start()`` never calls ``build_check``, so the
-guards no-op / fail-closed on the primary serve path unless the build sites stamp the posture themselves.
+guards fail closed on the primary serve path unless the build sites stamp the posture themselves (the
+raw/MLLP ones no-op'd there until BACKLOG #4527).
 """
 
 from __future__ import annotations
@@ -72,6 +73,28 @@ async def test_serve_refuses_prod_phi_cleartext_tcp_outbound(store: MessageStore
         degraded = runner.degraded_outbound()
         assert "OB_TCP" in degraded
         assert "InsecureHopRefused" in degraded["OB_TCP"] or "no verified TLS" in degraded["OB_TCP"]
+    finally:
+        await runner.stop()
+
+
+async def test_serve_crosses_a_non_enforcing_cleartext_tcp_outbound(store: MessageStore) -> None:
+    """The NEGATIVE CONTROL for the arm above (BACKLOG #4527). An unstamped raw guard judges a hop as
+    enforcing now, so a refusal there no longer shows the live build stamped. A non-enforcing
+    instance's off-box plaintext raw-TCP lane must come up: that holds only if the live build stamps
+    the runner's posture, since an unstamped build would refuse it."""
+    reg = Registry()
+    reg.add_outbound(build_outbound_connection("OB_TCP", Tcp(host=REMOTE, port=5000)))
+    runner = RegistryRunner(
+        reg,
+        store,
+        poll_interval=0.02,
+        hop_posture=STAGING_PHI,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    await runner.start()
+    try:
+        assert runner.outbound_failed("OB_TCP") is None  # built and live, not refused
+        assert "OB_TCP" not in runner.degraded_outbound()
     finally:
         await runner.stop()
 

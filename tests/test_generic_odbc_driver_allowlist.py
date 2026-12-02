@@ -172,9 +172,13 @@ def test_both_connection_kinds_refuse_it_at_construction() -> None:
     with pytest.raises((ValueError, WiringError), match=_REFUSED) as inbound:
         build_source(_source(_ORACLE, "poll.example.invalid"), egress=open_egress)
     assert "inbound:IB_ELSEWHERE" in str(inbound.value)
-    # The control: the same connections build under a name on the list.
-    build_destination(_destination("PostgreSQL Unicode", "db.example.invalid"), egress=open_egress)
-    build_source(_source("PostgreSQL Unicode", "poll.example.invalid"), egress=open_egress)
+    # The control: the same connections build under a name on the list, under a non-enforcing
+    # posture as serve stamps at [security].enforcement = warn: unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527).
+    with active_hop_posture(HopPosture(enforcing=False)):
+        build_destination(
+            _destination("PostgreSQL Unicode", "db.example.invalid"), egress=open_egress
+        )
+        build_source(_source("PostgreSQL Unicode", "poll.example.invalid"), egress=open_egress)
 
 
 _ENFORCING = HopPosture(enforcing=True)

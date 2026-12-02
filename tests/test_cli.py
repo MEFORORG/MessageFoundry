@@ -49,6 +49,12 @@ def _out_json(capsys: pytest.CaptureFixture[str]) -> object:
     return json.loads(capsys.readouterr().out)
 
 
+def _out_dict(capsys: pytest.CaptureFixture[str]) -> dict[str, Any]:
+    out = _out_json(capsys)
+    assert isinstance(out, dict), out
+    return out
+
+
 def test_gen_key_prints_a_valid_store_key(capsys: pytest.CaptureFixture[str]) -> None:
     import base64
 
@@ -97,7 +103,7 @@ def test_validate_reports_problems(tmp_path: Path, capsys: pytest.CaptureFixture
 
 def test_graph_of_sample(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["graph", "--config", str(SAMPLES_CONFIG), "--json"]) == 0
-    g = _out_json(capsys)
+    g = _out_dict(capsys)
     inbound = {c["name"]: c for c in g["inbound"]}
     # samples/config ships: the ADT file-archive route, the env()-driven ACME route, the X12 EDI route
     # (IB_PARTNER_X12, ADR 0012), the WS-* SOAP submit (ADR 0015), and the X12 RTE route (ADR 0016).
@@ -495,7 +501,7 @@ def test_hl7schema_emits_segments(capsys: pytest.CaptureFixture[str]) -> None:
     from messagefoundry_toolkit.__main__ import main as toolkit_main
 
     assert toolkit_main(["hl7schema", "--json"]) == 0
-    schema = _out_json(capsys)
+    schema = _out_dict(capsys)
     assert schema["version"] == "2.5.1"
     assert "PID" in schema["segments"]
 
@@ -3796,13 +3802,14 @@ def _seed_both_locks(db: Path) -> None:
     import asyncio
     import time
 
-    from messagefoundry.store.store import MessageStore
+    from messagefoundry.store.store import LockoutCounter, MessageStore
 
     async def seed() -> None:
         s = await MessageStore.open(db)
         try:
             now = time.time()
-            for counter, cycles in (("sign_in", 2), ("second_step", 1)):
+            plan: tuple[tuple[LockoutCounter, int], ...] = (("sign_in", 2), ("second_step", 1))
+            for counter, cycles in plan:
                 for cycle in range(cycles):
                     for _ in range(5):
                         await s.increment_login_failure(

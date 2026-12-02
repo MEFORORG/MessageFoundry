@@ -14132,10 +14132,12 @@ def create_managed_app(
                 api_listener=api_listener,
                 reference_settings=reference_settings,
                 egress_settings=egress_settings,
-                # #200 (ADR 0092): the derived (PHI? production?) posture the connector-construction gate keys
-                # its posture-keyed insecure-hop refusal on. Derived from [ai] here (the one place ai_settings
-                # is in scope) so every runner this engine builds refuses/warns identically. None when the
-                # instance declares no [ai] (test/embedding) — a cell then fail-closes.
+                # #200 (ADR 0092): the posture the connector-construction gate keys its posture-keyed
+                # insecure-hop refusal on, so every runner this engine builds refuses/warns identically.
+                # hop_posture_from_ai reads only [security].enforcement for it. serve always passes
+                # ai_settings, so serve always gets one; None only for a caller that passes no [ai]
+                # (a test/embedding). What None then does is stated at RegistryRunner._hop_posture
+                # (BACKLOG #4527).
                 hop_posture=(
                     hop_posture_from_ai(
                         ai_settings,

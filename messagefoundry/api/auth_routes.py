@@ -16,7 +16,8 @@ import io
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
@@ -393,18 +394,27 @@ def _seal_outage_503() -> HTTPException:
     )
 
 
+@contextmanager
+def _seal_refusals_answered() -> Iterator[None]:
+    """Answer a refused account record as a route does: :class:`UserSealRefused` as 423 with its
+    fixed text, which names no field of the record, and a Vault transit Outage as the
+    :func:`_seal_outage_503` (BACKLOG #5520, #5902, #8262)."""
+    try:
+        yield
+    except UserSealRefused as exc:
+        raise HTTPException(status.HTTP_423_LOCKED, str(exc)) from exc
+    except TransitSealUnavailableError as exc:
+        raise _seal_outage_503() from exc
+
+
 async def _checked_user(service: AuthService, user_id: str) -> VerifiedUser:
     """The account an admin route reads, its record checked against its seal (BACKLOG #5520), or
     the route's refusal: 404 when no row is there, 423 when the row's record fails its check, with
     nothing of the row answered. What the 423 reports, rate-limited per account, is
     :class:`~messagefoundry.auth.service.UserSealRefused`'s to say; docs/SECURITY.md, *What an
     admin user read reports*, is the operator's statement of it."""
-    try:
+    with _seal_refusals_answered():
         user = await service.checked_user(user_id)
-    except UserSealRefused as exc:
-        raise HTTPException(status.HTTP_423_LOCKED, str(exc)) from exc
-    except TransitSealUnavailableError as exc:
-        raise _seal_outage_503() from exc
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such user")
     return user
@@ -919,19 +929,26 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST, "AD passwords are managed in AD, not by this engine"
             )
-        # ADR 0197 Amendment A, AC-A3: asked BEFORE the current password, so a holder who must enrol
-        # first is not asked for a password the service would then refuse. The service refuses on
-        # its own as well (below); this is the courtesy, that is the control.
-        if await service.must_enrol_before_rotating(identity):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, ENROL_AUTHENTICATOR_FIRST)
-        # Counts toward the account lockout and against this session's re-proof budget; the failure
-        # that exhausts the budget revokes the session (BACKLOG #1138).
-        check = await service.verify_current_password(
-            identity,
-            body.current_password,
-            token=session if isinstance(session, str) else None,
-            client=client_ip(request),
-        )
+        # BACKLOG #8262: both checks read the caller's record, so a record that fails its seal or
+        # that Vault transit cannot verify is the change's own 423, reported, and an Outage the
+        # paged 503, not a 500. Nothing has been set when either answers; docs/SECURITY.md says
+        # what a refusal after the verify has already charged.
+        with _seal_refusals_answered():
+            # ADR 0197 Amendment A, AC-A3: asked BEFORE the current password, so a holder who must
+            # enrol first is not asked for a password the service would then refuse. The service
+            # refuses on its own as well (below); this is the courtesy, that is the control.
+            if await service.must_enrol_before_rotating(identity):
+                raise HTTPException(status.HTTP_403_FORBIDDEN, ENROL_AUTHENTICATOR_FIRST)
+            # A wrong password is charged to this session's re-proof budget and, where the record
+            # reads back and no sign-in lock is live, counted on the account; the failure that
+            # exhausts the budget revokes the session (BACKLOG #1138). A Transit refusal after the
+            # verify leaves that charge unaudited and uncounted (docs/SECURITY.md).
+            check = await service.verify_current_password(
+                identity,
+                body.current_password,
+                token=session if isinstance(session, str) else None,
+                client=client_ip(request),
+            )
         if check is CurrentPasswordCheck.SESSION_ENDED:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session ended; sign in again")
         if check is CurrentPasswordCheck.EXPIRED:
@@ -952,9 +969,12 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
                 status.HTTP_400_BAD_REQUEST, "new password must differ from the current password"
             )
         try:
-            violations = await service.change_password(
-                identity, body.new_password, client=client_ip(request)
-            )
+            # BACKLOG #5902: a record that fails its seal is the 423, and a Vault transit Outage
+            # on it the 503; either way nothing was set.
+            with _seal_refusals_answered():
+                violations = await service.change_password(
+                    identity, body.new_password, client=client_ip(request)
+                )
         except FactorEnrolmentRequired as exc:
             raise HTTPException(status.HTTP_403_FORBIDDEN, ENROL_AUTHENTICATOR_FIRST) from exc
         except BreachCorpusUnavailable as exc:
@@ -967,13 +987,6 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
             ) from exc
         except PasswordChangeNotApplied as exc:
             raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
-        except UserSealRefused as exc:
-            # BACKLOG #5902: the caller's record fails its seal, so nothing was set. The admin
-            # reads' 423, with the same fixed text, which names no field of the record.
-            raise HTTPException(status.HTTP_423_LOCKED, str(exc)) from exc
-        except TransitSealUnavailableError as exc:
-            # A Vault transit Outage on the record's seal: nothing was set; retry once Vault answers.
-            raise _seal_outage_503() from exc
         except ValueError as exc:
             if str(exc) != "no such user":
                 raise
