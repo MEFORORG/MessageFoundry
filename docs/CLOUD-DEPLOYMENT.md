@@ -330,8 +330,8 @@ holds end to end). The same property protects the cloud engine's inbound. This s
 objection (a WAN-crossing, TLS-less MLLP feed) **without changing the engine**:
 
 - MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in cleartext.
-- The relay→cloud hop rides the **private link** (VPN / Direct Connect / ExpressRoute) — and you
-  can run the relay's outbound MLLP with `tls=True` (MLLP-over-TLS).
+- The relay→cloud hop rides the **private link** (VPN / Direct Connect / ExpressRoute) — and
+  run the relay's outbound MLLP with `tls=True` (MLLP-over-TLS).
 - A WAN outage is a **buffered queue**, not lost messages.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA

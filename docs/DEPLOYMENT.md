@@ -1106,7 +1106,7 @@ a PHI instance with **no** allow-list populated, and `block_unlisted_outbound` n
 
 ### Exit codes — a startup-stage refusal exits **3**, not 2
 
-Every refusal listed above, except the four inbound listener gates, happens in `serve`'s pre-flight,
+Every refusal listed above, except the inbound listener gates, happens in `serve`'s pre-flight,
 before the web server starts, and exits **2**. The inbound gates do not end `serve`, as the MLLP
 bullet says. One refusal happens later and exits **3**: the PHI **security-notice deliverability** gate
 ([ADR 0167](adr/0167-phi-security-notification-readiness-gates-on-a-deliverable-address-checked-early-in-the-asgi-lifespan.md)).

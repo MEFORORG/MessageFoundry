@@ -806,7 +806,8 @@ So **before you RESUME** the old primary:
    If you made the DR engine promotable at activation (runbook step 5), set `[cluster].promotable =
    false` in its service config again, so a later stray start cannot take the lease. Also undo
    any activation change to `acquire_delay_seconds` in the file, and to `MEFOR_CLUSTER_PROMOTABLE`
-   or `MEFOR_CLUSTER_ACQUIRE_DELAY_SECONDS` in the service's environment. Then run this
+   or `MEFOR_CLUSTER_ACQUIRE_DELAY_SECONDS` in the service's environment
+   ([SERVICE.md](SERVICE.md#start--stop--status)). Then run this
    on the DR engine VM, in an elevated PowerShell, with the same `$n` as the §5.1 line. It sets the
    start type back to manual and stops the service. The clean stop releases the lease immediately,
    and the primary-DC standby promotes in ≈ one heartbeat: this is §5.3's recovery mechanism, used
