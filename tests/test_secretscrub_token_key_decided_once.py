@@ -146,11 +146,13 @@ _WORST_UNIT = (
 #: A bytes tail at the head of the line, so both readings of the masked tails' control run and
 #: :func:`token_key_decided_once` runs them again with the union off.
 _WORST_HEAD = "MEFOR_DB=b'vq1 vq2' "
-#: The longest line the settle checks read (Lander hold on PR 3543, item 3). A longer one, up to
-#: the redaction window the chain clamps a record to, reaches no settle.
-_CLAMP = scrub_mod._SETTLE_MAX_CHARS
-#: Generous on purpose: it is here to catch a pass that went quadratic, which on this line would
-#: take minutes, not to measure the cost (measured 2026-12-02 at about 0.9 seconds on a
+#: Half the longest line the settle checks read (Lander hold on PR 3543, item 3), so the scrubbed
+#: text the bare-token pass reads, which is longer, stays under it too and its two settles run. A
+#: line past ``_SETTLE_MAX_CHARS``, up to the redaction window the chain clamps a record to,
+#: reaches no settle; the test times one of those too.
+_CLAMP = scrub_mod._SETTLE_MAX_CHARS // 2
+#: Generous on purpose: it is here to catch a pass that went quadratic, which on the window-length
+#: line would take minutes, not to measure the cost (measured 2026-12-02 at about 0.9 seconds on a
 #: developer box for a 64 KB line, before the settle checks stopped at ``_SETTLE_MAX_CHARS``).
 _CEILING_SECONDS = 10.0
 
@@ -197,11 +199,15 @@ def test_a_clamp_length_line_that_runs_every_settle_pass_stays_under_its_ceiling
     # every one runs the full count.
     assert reran == [True, False], reran
     assert passes, "the line reached no settle, so it times nothing"
+    # The union's check's two settles and the token pass's two (measured 2026-12-02).
+    assert len(passes) >= 4, passes
     assert all(count == scrub_mod._SETTLE_PASSES for count in passes), passes
-    started = time.perf_counter()
-    scrub_credentials(line)
-    took = time.perf_counter() - started
-    assert took < _CEILING_SECONDS, f"{took:.2f}s for {len(line)} characters"
+    window = (_WORST_HEAD + _WORST_UNIT * (_REDACT_WINDOW // len(_WORST_UNIT) + 1))[:_REDACT_WINDOW]
+    for text in (line, window):
+        started = time.perf_counter()
+        scrub_credentials(text)
+        took = time.perf_counter() - started
+        assert took < _CEILING_SECONDS, f"{took:.2f}s for {len(text)} characters"
 
 
 #: A PRIVATE KEY block after a bytes tail, then a token key quoted before "=": the key-block

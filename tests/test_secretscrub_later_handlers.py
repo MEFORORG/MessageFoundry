@@ -110,9 +110,9 @@ def test_without_the_settle_check_a_later_handler_prints(monkeypatch: pytest.Mon
 def test_the_settle_checks_skip_an_over_long_line_and_count_as_fired() -> None:
     """Failed on 4b6657994f0 (Lander hold on PR 3543, item 3): the settle checks read a 64 KB line
     up to ``_SETTLE_PASSES`` times in the logging filters, 0.33 s and 0.20 s a call on a dev box.
-    Past ``_SETTLE_MAX_CHARS`` neither reads it, and each falls back as when it fires: the union's
-    check answers True, and the bare-token pass leaves the line as it found it. The bound is loose,
-    about a fifth of that box's time for the three calls of each, so a slow runner does not flake."""
+    Past ``_SETTLE_MAX_CHARS`` neither reads it: the union's check answers True, and the bare-token
+    pass leaves a token with a label glued after it as it found it. The bound is loose, about a
+    fifth of that box's time for the three calls of each, so a slow runner does not flake."""
     import time
 
     unit = "'token'=Bearer {v0}v1,pass\"=\"v4' v5\";" + _VAULT + "pass = {v}w "
@@ -130,6 +130,21 @@ def test_the_settle_checks_skip_an_over_long_line_and_count_as_fired() -> None:
     assert took < 0.3, f"the settle checks took {took:.2f}s on a 64 KB line"
 
 
+def test_an_unglued_bare_token_past_the_settle_cap_is_still_hidden() -> None:
+    """Failed on this change's first commit for item 3 (code review): past ``_SETTLE_MAX_CHARS``
+    the bare-token pass printed every token, which the head before the cap hid at any length. A
+    token no label may be glued to is hidden there; one ending in a label word, as
+    ``<token>pass = {v}w``, prints, as on ``origin/main``, since hiding it took the label ``w``
+    needs on a later handler."""
+    filler = " body=" + "lorem ipsum " * 800
+    line = "upstream replied with " + _VAULT + " ok;" + filler
+    assert len(line) > scrub_mod._SETTLE_MAX_CHARS
+    for n, out in enumerate([scrub_credentials(line), *sink_readings(line)]):
+        assert _VAULT not in out, (n, out[:200])
+    glued = "upstream replied with " + _VAULT + "pass = {v}w;" + filler
+    assert _VAULT in scrub_credentials(glued)
+
+
 def test_the_settle_check_grows_linearly_in_line_length() -> None:
     """The check reads a line up to ``_SETTLE_PASSES`` more times, each pass linear; a line built of
     quoted token keys whose values run into one another takes it on every unit."""
@@ -141,5 +156,6 @@ def test_the_settle_check_grows_linearly_in_line_length() -> None:
         def build(n: int, unit: str = unit) -> str:
             return (unit * (n // len(unit) + 1))[:n]
 
+        assert len(build(_SPAN[1])) < scrub_mod._SETTLE_MAX_CHARS
         growth = _growth_between(scrub_credentials, build(_SPAN[0]), build(_SPAN[1]), rounds=5)
         assert growth < _MAX_GROWTH, f"{shape} grew {growth:.1f}x for 8x the length"

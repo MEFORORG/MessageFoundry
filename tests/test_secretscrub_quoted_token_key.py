@@ -218,7 +218,8 @@ def test_the_differential_sees_the_reading_applied_without_its_union(
 
 
 #: The span and growth bound the module's other growth arms use: 8x the length, linear near 8.
-_SPAN = (2048, 16384)
+#: Both ends under ``secretscrub._SETTLE_MAX_CHARS``, so the long end still runs the settle checks.
+_SPAN = (1000, 8000)
 _MAX_GROWTH = 24.0
 
 
