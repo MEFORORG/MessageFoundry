@@ -56,8 +56,11 @@ nothing it counted unmapped goes uncounted (:func:`_quieter`).
 ``test_no_raw_list_is_quieter_than_main`` asks the same of lists drawn with no grammar. The scan
 amendment (BACKLOG #313 added items 1 and 2, ``_SCAN_313_AMENDMENTS``) loads last, onto
 ``step1_labelled``: the handle scan counts a ``MsgCreate`` into a handle as a foreign overwrite,
-takes a case variant of the input for the input, and holds nothing where it cannot name the tree
-a copy or a ``MsgCreate`` replaces. ``test_the_scan_amendment_is_never_quieter`` holds it to the
+counts an overwrite of a handle under any spelling that differs only in case as an overwrite of
+that handle, and holds nothing where it cannot name the tree
+a copy or a ``MsgCreate`` replaces. It counts a markup-free ``MsgTreeCopy <source> to <handle>[/]``
+as an overwrite of that handle from a source it does not read, and skips a copy the role layer
+splits past two operands at one ``to`` into a node inside a handle, as main did. ``test_the_scan_amendment_is_never_quieter`` holds it to the
 same never-quieter rule over the battery and the lists drawn with no grammar, on lists holding a
 copy or a ``MsgCreate`` only.
 
@@ -715,20 +718,53 @@ _SCAN_FOREIGN_INPUT = (
     "        kept = [(s, d) for s, d in root_copies if s not in foreign and d not in foreign]\n"
 )
 _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
-    # A markup-free copy or MsgCreate names no tree the scan knows.
+    # A markup-free copy or MsgCreate names no tree the scan knows, except a markup-free
+    # ``MsgTreeCopy <source> to <handle>[/]``, which overwrites that handle from a source not read.
     (
         _SCAN_SKIP,
         "        if not tokens:\n"
-        '            if data and _split_verb(strip_markup(data))[0].lower() in ("msgtreecopy",'
-        ' "msgcreate"):\n'
-        "                return frozenset(), frozenset()\n"
+        '            flat = strip_markup(data) if data else ""\n'
+        '            if flat and _split_verb(flat)[0].lower() in ("msgtreecopy", "msgcreate"):\n'
+        "                parts = tokenize_statement(flat)\n"
+        "                if not (\n"
+        "                    flat == data.strip()\n"
+        "                    and len(parts) == 4\n"
+        '                    and parts[0].lower() == "msgtreecopy"\n'
+        '                    and parts[2].lower() == "to"\n'
+        '                    and re.fullmatch(r"%[A-Za-z][A-Za-z0-9_]{0,39}",'
+        ' parts[3].removesuffix("/"), re.ASCII)\n'
+        "                ):\n"
+        "                    return frozenset(), frozenset()\n"
+        '                dst = parts[3].removesuffix("/")\n'
+        '                root_copies.extend((("", dst), ("", dst + "/")))\n'
         "            continue\n",
     ),
+    # A copy without two operands names no tree it replaces, except one that splits at a single
+    # ``to`` into a node inside a handle (an indexed ``%OUT/OBX[$i]``), which replaces none.
     (
         _SCAN_COPY,
         '        elif verb.lower() == "msgtreecopy":\n'
         "            if len(operands) != 2:\n"
-        "                return frozenset(), frozenset()\n"
+        "                cuts = [\n"
+        "                    i\n"
+        "                    for i, t in enumerate(tokens)\n"
+        '                    if (t.role == "text" and t.text.strip())\n'
+        '                    or (t.role == "keyword" and t.text.strip().lower() == "to")\n'
+        "                ]\n"
+        '                if len(cuts) != 1 or tokens[cuts[0]].text.strip().lower() != "to":\n'
+        "                    return frozenset(), frozenset()\n"
+        "                head_ops = _operands_from_roles(tokens[: cuts[0]])\n"
+        "                tail_ops = _operands_from_roles(tokens[cuts[0] + 1 :])\n"
+        "                if not (\n"
+        "                    head_ops\n"
+        "                    and tail_ops\n"
+        '                    and tail_ops[0].kind == "path"\n'
+        "                    and tail_ops[0].handle\n"
+        '                    and not _is_root_path(tail_ops[0].text.split("[", 1)[0])\n'
+        "                    and not any(o.handle for o in tail_ops[1:])\n"
+        "                ):\n"
+        "                    return frozenset(), frozenset()\n"
+        "                continue\n"
         "            src, dst = (_whole_tree(o) for o in operands)\n"
         "            if dst:\n"
         "                root_copies.append((src, dst))\n"
@@ -3791,6 +3827,55 @@ def test_the_scan_bound_sees_each_breach() -> None:
     assert any(b.startswith("(rule)") for b in _scan_313_breaches(plain, was, now))
 
 
+def _obx_at(handle_class: str, handle: str, *, nested: bool) -> str:
+    """``<handle>/OBX[$i]``, the index a ``variable`` span, nested in the path span or beside it."""
+    if nested:
+        return _span(handle_class, handle) + _span("path", "/OBX[" + _span("variable", "$i") + "]")
+    path = _span("path", "/OBX[") + _span("variable", "$i") + _span("path", "]")
+    return _span(handle_class, handle) + path
+
+
+_CLONE_OUT = _line(
+    f"{_kw('MsgTreeCopy')} {_span('input-handle', '%ADT')}{_span('path', '/')} to "
+    f"{_span('other-handle', '%OUT')}{_span('path', '/')}"
+)
+_SEND_OUT = _line(
+    f"{_kw('MsgSend')} {_span('other-handle', '%OUT')} to connection {_lit('OB_OUT')}"
+)
+
+
+@pytest.mark.parametrize(
+    "xml",
+    [
+        *(
+            pytest.param(
+                _CLONE_OUT
+                + _line(
+                    f"{_kw('MsgTreeCopy')} {_obx_at('input-handle', '%ADT', nested=nested)} to "
+                    f"{_obx_at('other-handle', '%OUT', nested=nested)}"
+                )
+                + _SEND_OUT,
+                id=f"indexed-node-copy-{'nested' if nested else 'beside'}",
+            )
+            for nested in (False, True)
+        ),
+        pytest.param(
+            '<Line Data="MsgTreeCopy %NEW/ to %SCRATCH/"/>' + _WRITE_ADT + _SEND_ADT,
+            id="markup-free-copy-between-other-trees",
+        ),
+    ],
+)
+def test_the_scan_amendment_renders_a_copy_replacing_no_held_tree_as_main(xml: str) -> None:
+    """The restore half of the #313 scan amendment: a copy into a node inside a handle, an indexed
+    one included, and a markup-free copy between two trees neither of which is the input or a clone
+    of it, render byte for byte as the tree the amendment loads onto, in the baseline and in the
+    head. A markup-free copy into a clone is refused instead, a deliberate change from main."""
+    was = _generate(step1_labelled, xml)
+    assert _generate(step1, xml) == was
+    assert _generate(head, xml) == was
+    assert "raise NotImplementedError" not in was[0]
+
+
 def test_no_raw_list_breaks_the_scan_bound() -> None:
     """The #313 scan amendment over the lists drawn with no grammar: within its bound, and the head
     renders each one the gate declines as the baseline does."""
@@ -3884,7 +3969,9 @@ _RAW_TAGS = (
 )
 _RAW_DATA = (
     *(None, None, None, "Section", "MsgLog %ADT", "MsgSend %ADT [OB_X]", "ItemClear %ADT/PID-19"),
-    *("MsgTreeCopy %ADT/ to %OUT/", "If (x)", "Else", "ElseIf (y)", "Catch", 'Matching "M"'),
+    # A markup-free copy INTO the input, so the #313 scan amendment's markup-free arm empties the
+    # set and the raw lists reach it: one into any other handle leaves the input held.
+    *("MsgTreeCopy %OUT/ to %ADT/", "If (x)", "Else", "ElseIf (y)", "Catch", 'Matching "M"'),
     *(
         "ChooseFrom (x)",
         'ActionListCall "Sub"',

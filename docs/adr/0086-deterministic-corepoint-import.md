@@ -195,9 +195,16 @@ On the step 1 path, that is in a list the whole-list gate of §2(b‴) does not 
 role-parsed `MsgSend` now sends only when its handle is in the set the handle scan holds
 (`_message_handles` in `corepoint_import.py`): the list's single input handle and its whole-tree
 clones. The overwrites the scan counts include at least a role-parsed `MsgTreeCopy` whose
-destination it reads as a whole tree, and a role-parsed `MsgCreate`, each on a `<Line>`, under any
+destination it reads as a whole tree, a role-parsed `MsgCreate`, and a markup-free
+`MsgTreeCopy <source> to <handle>[/]`, whose source it does not read, each on a `<Line>`, under any
 spelling of the handle that differs only in case, and from any source outside the clone set
-(`_message_handles` is the statement of record). A handle so overwritten drops out of the set.
+(`_message_handles` is the statement of record). A handle so overwritten drops out of the set. A
+role-parsed copy into a node inside a handle, an indexed one such as `%OUT/OBX[$i]` included,
+writes into that tree rather than replacing it, so it is not counted and leaves the set as it was.
+An indexed one counts so only where its one connective is a `to`, unstyled or styled as a
+keyword, and its destination names no other handle (`_copies_into_a_node`); any other copy the
+role layer splits into more than two operands, unstyled brackets around the index included,
+empties the set. A markup-free copy into anything but a bare handle empties the set too.
 The scan empties the whole set where `_message_handles` returns an empty pair, at least: when
 `_label_statement` names a statement on an element other than a `<Line>`; on its returns for a
 `MsgTreeCopy` or `MsgCreate` whose replaced tree it cannot name; when the input itself is
@@ -236,7 +243,9 @@ At least these gaps remain:
   send of it on the step 1 path stays live and sends the unchanged input where Corepoint sends the
   replaced tree. Known examples include at least a `MsgParse` or a `MsgLoad` into the handle, an
   `ItemCopy` of a root into it, a `MsgTreeCopy` into a root path carrying a suffix the scan reads
-  as a node, a `MsgTreeMerge` into it, and a statement on an element other than a `<Line>`. Do not
+  as a node, a `MsgTreeMerge` into it, and a replacement on an element other than a `<Line>` whose
+  `@Data` `_label_statement` does not name as a statement (one it names empties the set, as
+  above). Do not
   rely on the scan to catch a replacement it does not list (`_message_handles` says what it
   counts). A markup-free send is not gated by the scan's held handles at all (the first gap above).
 - The handle scan does not see statement order or branches. A send that runs before its clone is
@@ -606,10 +615,12 @@ At least these limits remain:
   90 characters is cut. Under a `@Disabled` ancestor the preview shows only the verb.
 - A statement with no role markup names no handle the scan can read. So a write that takes the
   flat reading still maps onto `msg` and such a send still sends it, in such a list as in any
-  other. A `MsgTreeCopy` or a `MsgCreate` with no role markup is the exception: the scan cannot
-  name the tree it replaces, so the list holds nothing (the `not tokens` return in
-  `_message_handles`), and its role-parsed sends raise. Its
-  markup-free sends do not, so a list that replaces its input and sends it markup-free still
+  other. A `MsgTreeCopy` or a `MsgCreate` with no role markup is the exception: where the scan
+  cannot name the tree it replaces, the list holds nothing (the `not tokens` return, or the
+  `_unread_markup` arm, in `_message_handles`), and its role-parsed sends raise. A markup-free
+  `MsgTreeCopy <source> to <handle>[/]` names its tree, and counts as an overwrite of that handle
+  from outside the clone set. A list's
+  markup-free sends are not gated by the scan, so a list that replaces its input and sends it markup-free still
   renders a send of `msg` (BACKLOG #313). Which statements take the flat reading is stated once,
   in the first gap under §2(b″) (BACKLOG #5556).
 - The overwrites the handle scan counts, and where it empties the set, are stated once under

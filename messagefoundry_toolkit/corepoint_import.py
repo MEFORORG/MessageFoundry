@@ -941,16 +941,19 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     **plus its whole-tree clones**. A clone — a ``MsgTreeCopy`` of the input's ROOT into another
     handle — holds exactly the input's content, so a write to it is a write to what ``msg`` will be; a
     *partial* copy is not, and is excluded, because the destination tree then holds only the sub-node
-    that was copied. A handle that ALSO receives, in a copy the scan reads (a markup-free one holds
-    nothing, below), a whole-tree copy of anything else (another tree, a ``$variable``, a partial path) is not
+    that was copied. A handle that ALSO receives, in a copy the scan reads (a markup-free one is read
+    as below), a whole-tree copy of anything else (another tree, a ``$variable``, a partial path) is not
     held, since its content may be that other thing; when that handle is the input itself, nothing
     is held. Whether Corepoint folds case is unverified, so an overwrite of a spelling that differs
     only in case counts as an overwrite of the handle, the input's included. A ``MsgCreate`` into a handle replaces it with a new
     message, so it counts as such a foreign copy, and a ``MsgCreate`` into the input holds nothing.
     A copy or a ``MsgCreate`` whose replaced tree the scan cannot name holds nothing either: a
-    role-parsed copy without exactly two operands, a copy into a path in no handle, a ``MsgCreate``
-    naming no whole tree first, and either verb in markup the role layer does not read or on a
-    markup-free element (BACKLOG #313). A copy into a ``$variable`` or a literal replaces no tree and
+    role-parsed copy without exactly two operands (unless :func:`_copies_into_a_node` reads it as a
+    copy into a node, below), a copy into a path in no handle, a ``MsgCreate`` naming no whole tree
+    first, either verb in markup the role layer does not read, and on a markup-free element a
+    ``MsgCreate`` or any copy but ``MsgTreeCopy <source> to <handle>[/]`` (BACKLOG #313). That one
+    markup-free form counts as an overwrite of its destination from outside the clone set, since the
+    scan does not read its source (:func:`_flat_copy_destination`). A copy into a ``$variable`` or a literal replaces no tree and
     is not counted. Nor is a copy into a node INSIDE a handle (a partial path): it writes into that
     tree rather than replacing it, and the render leaves it a TODO, as it leaves any write it does
     not map, so it is hand-finished like one. A ``MsgTreeMerge`` and the other verbs that write into
@@ -997,8 +1000,14 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
                 return frozenset(), frozenset()
             continue
         if not tokens:
-            if data and _split_verb(strip_markup(data))[0].lower() in _REPLACING_VERBS:
-                return frozenset(), frozenset()  # a markup-free copy or MsgCreate: tree not known
+            flat = strip_markup(data) if data else ""
+            if flat and _split_verb(flat)[0].lower() in _REPLACING_VERBS:
+                dst = _flat_copy_destination(flat)
+                if not dst:  # a MsgCreate, or a copy into no bare handle: tree not known
+                    return frozenset(), frozenset()
+                # Its source is not read, so it counts as foreign. Both spellings, with and without
+                # the root ``/``, so a role-parsed handle spelled either way matches it.
+                root_copies.extend((("", dst), ("", dst + "/")))
             continue  # no span read, and not a Line in unread markup: no handle roles to learn from
         inputs.update(t.text for t in tokens if t.source_class == "input-handle")
         # Every live element's handles count, an unmodelled tag included. Past the rule above, a
@@ -1009,7 +1018,11 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
             delivered.add(_first_tree(operands))  # "" is never held
         elif verb.lower() == "msgtreecopy":
             if len(operands) != 2:
-                return frozenset(), frozenset()  # which tree it overwrites is not known (#313)
+                # An indexed copy into a node inside a handle replaces no tree; any other copy
+                # without two operands overwrites a tree the scan cannot name (#313).
+                if not _copies_into_a_node(tokens):
+                    return frozenset(), frozenset()
+                continue
             src, dst = (_whole_tree(o) for o in operands)
             if dst:
                 # A source that is not a whole tree ("") overwrites ``dst`` with something foreign.
@@ -1083,6 +1096,43 @@ def _live_elements(action_list: Element) -> list[Element]:
 
 #: The verbs whose statement replaces a whole message tree, as the handle scan reads them.
 _REPLACING_VERBS = frozenset({"msgtreecopy", "msgcreate"})
+
+
+def _copies_into_a_node(tokens: tuple[RoleToken, ...]) -> bool:
+    """Whether a role-parsed ``MsgTreeCopy`` the role layer splits into more than two operands
+    still reads as ONE source and ONE destination, joined by a single ``to`` (unstyled or styled as
+    a keyword), whose destination begins with a node INSIDE a handle, as an indexed
+    ``%OUT/OBX[$i]`` does, and names no other handle. Such a copy writes into that tree rather than
+    replacing it, so :func:`_message_handles` does not count it. An index on the root itself
+    (``%OUT/[$i]``) is not a node (BACKLOG #313)."""
+    cuts = [
+        i
+        for i, t in enumerate(tokens)
+        if (t.role == "text" and t.text.strip())
+        or (t.role == "keyword" and t.text.strip().lower() == "to")
+    ]
+    if len(cuts) != 1 or tokens[cuts[0]].text.strip().lower() != "to":
+        return False
+    source = _operands_from_roles(tokens[: cuts[0]])
+    target = _operands_from_roles(tokens[cuts[0] + 1 :])
+    return (
+        bool(source)
+        and bool(target)
+        and target[0].kind == "path"
+        and bool(target[0].handle)
+        and not _is_root_path(target[0].text.split("[", 1)[0])
+        and not any(o.handle for o in target[1:])
+    )
+
+
+def _flat_copy_destination(statement: str) -> str:
+    """The handle a markup-free ``MsgTreeCopy <source> to <handle>[/]`` replaces as a whole tree, or
+    ``""`` for any other statement, a markup-free ``MsgCreate`` included (BACKLOG #313)."""
+    parts = tokenize_statement(statement)
+    if len(parts) != 4 or parts[0].lower() != "msgtreecopy" or parts[2].lower() != "to":
+        return ""
+    dst = parts[3].removesuffix("/")
+    return dst if _HANDLE_NAME.fullmatch(dst) else ""
 
 
 def _first_tree(operands: tuple[Operand, ...]) -> str:
