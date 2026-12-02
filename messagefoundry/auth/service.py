@@ -1602,8 +1602,9 @@ class Elevation:
       directory lookup, the account queue or the proof check, with the proof checked or not. Or
       (:meth:`AuthService.verify_mfa`, a directory account, BACKLOG #3780) the account's lookup keys
       moved after the directory check read the row, or the directory object id the lookup asked
-      by moved before that read, with the proof unchecked: the session is then revoked (vault
-      BACKLOG #8242 items 1 and 4), unless that revoke raised. Fails
+      by moved before that read, with the proof unchecked. That session, and one the in-queue read
+      found live with its account read empty, is ended first (vault BACKLOG #8242 items 1 and 4);
+      a store error in that end raises rather than answering. Fails
       CLOSED: no token is handed back. Held apart from a wrong proof so a route answers 401 rather
       than re-prompting on a session that is gone or unreachable. For a password re-auth, the
       ``auth.reauth`` row's ``session_revoked`` says which cause applied.
@@ -19088,8 +19089,8 @@ class AuthService:
         # holder re-read follows the lookup here, because the in-queue re-read below is that read.
         # Only the queue's acquisition awaits between the two, and nothing is spent before the
         # in-queue read, so it still refuses, before any code is checked, a revocation, a disable
-        # or a lock the lookup let land. A directory account comes back as the row the directory check's role test read
-        # after the lookup, so the queue is keyed by the account's name as it was then; the
+        # or a lock the lookup let land. A directory account comes back as the row the directory
+        # check's role test read after the lookup, so the queue is keyed by the account's name as it was then; the
         # dropped re-read keyed it by the name it read itself, a moment later. A session lost
         # during the lookup is named by the in-queue read, with the account's current name while
         # its row is still there (#2291 class); the dropped re-read named it with the name read
@@ -19134,6 +19135,11 @@ class AuthService:
                 session = await self._load_session(hash_token(token))
                 loaded = await self._load_user(user.id if session is None else session.user_id)
                 if session is None or loaded is None or loaded.disabled:
+                    if session is not None and loaded is None:
+                        # A live session whose account read came back empty, at least when a key
+                        # move raced the seal check's two reads: ended, as the key-move refusal
+                        # below ends it (vault BACKLOG #8242 item 1).
+                        await self._end_lost_factor_session(session.token_hash)
                     await self._audit_session_lost(
                         "auth.mfa_failed",
                         actor=(loaded or user).username,
@@ -19174,8 +19180,7 @@ class AuthService:
                         # such a move raced its read. The route answers it "session ended; sign in
                         # again" and the browser drops its token, so the session is ended here too
                         # rather than left live behind the dropped token (#8242 item 1).
-                        await self._store.revoke_session(session.token_hash)
-                        self._forget_reproof_counts((session.token_hash,))
+                        await self._end_lost_factor_session(session.token_hash)
                         await self._audit_session_lost(
                             "auth.mfa_failed", actor=user.username, client=client, phase=None
                         )
@@ -19849,6 +19854,23 @@ class AuthService:
             return False
         await self._audit_session_lost(event, actor=actor, client=client, phase="enroll")
         return True
+
+    async def _end_lost_factor_session(self, token_hash: str) -> None:
+        """End a session :meth:`verify_mfa` answers ``session_lost`` for while it may still be live,
+        so the "session ended; sign in again" the route answers is true (vault BACKLOG #8242 item
+        1). Through :meth:`_supersede_session`, the store's one atomic revoke, which follows a
+        rotation that committed first within :attr:`supersession_lineage_seconds`, as a sign-in's
+        supersession does; the token ended is the caller's own. Re-proof counts are dropped only
+        for a session it ended. A store error raises."""
+        ended = await self._supersede_session(
+            token_hash, now=time.time(), lineage_seconds=self.supersession_lineage_seconds
+        )
+        if ended is None:
+            return
+        hashes = {token_hash}
+        if isinstance(ended, SessionRecord):
+            hashes.add(ended.token_hash)
+        self._forget_reproof_counts(hashes)
 
     async def _audit_session_lost(
         self, event: str, *, actor: str, client: str | None, phase: str | None

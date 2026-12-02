@@ -3974,21 +3974,25 @@ and `/ui/mfa` and `/ui/reauth` say the same. A local account is never looked up.
 inside the account's queue and before any code is checked (BACKLOG #3780 item 2).** That one read
 takes the place of a re-read right after the lookup, so a revocation, a disable or a lock that
 landed during the lookup or the wait is still refused before the code is checked. For a directory
-account the lock is asked first, so a lock that landed with a TOTP disable, a lapse or a key move is
-refused as locked. **A key move is refused as a lost session, and the session is ended (vault
-BACKLOG #8242 items 1 and 4).** When the account's lookup keys, at least its name, its OIDC binding
-and its directory object id, moved after the directory check's role test read the row, or the
-directory object id the lookup asked by moved before that read, the attempt checks no code, charges
-nothing to the lockout, revokes the session and is audited as `auth.mfa_failed` with
-`reason=session_lost`. `POST /auth/mfa-verify` answers **401** `session ended; sign in again`. A
-rename that lands during the lookup itself, before the role test reads the row, moves no key the
-directory was asked by and is not refused. **A change put back before the in-queue read is not
-refused.** The read judges the row as it finds it, so at least a lock or a disable cleared again, a
-rename, rebind or re-key put back, and an account record that failed its seal and was repaired, are
-not refused when they are put back before that read, where the re-read right after the lookup that
-the code leg ran before BACKLOG #3780 item 2 could refuse them. That narrowing rests on a class B
-seat decision (d20261115T094952511-9613d3, amending d20261115T060617206-4b0db2), not an owner
-ruling, and is on the owner's queue.
+account the lock is asked first and its locked row written. A lock that landed with a TOTP disable
+or a key move is then refused as locked; with a temporary credential that lapsed and TOTP on, the
+lapse is asked next and ends the session, so the attempt is refused as a lost session with both
+rows. **A key move is refused as a lost session, and the session is ended (vault BACKLOG #8242 items
+1 and 4).** When the account's lookup keys, at least its name, its OIDC binding and its directory
+object id, moved after the directory check's role test read the row, or the directory object id
+the lookup asked by moved before that read, the attempt checks no code, charges nothing to the
+lockout and ends the session. Unless a lock or a lapse answered first, it is audited as
+`auth.mfa_failed` with `reason=session_lost`. A live session whose account the in-queue read finds
+no record for, at least when a key move races that read's seal check, is ended the same way.
+`POST /auth/mfa-verify` answers **401** `session ended; sign in again`. A rename that lands during
+the lookup itself, before the role test reads the row, moves no key the directory was asked by and
+is not refused. **A change put back before the in-queue read can go unrefused.** The read judges
+the row as it finds it, so at least a lock or a disable cleared again, and an account record that
+failed its seal and was repaired, are not refused when they are put back before that read. A
+rename, rebind or re-key put back is not refused when the role test read the row on the same side
+of the change as the in-queue read: both before it, or both after it was put back. One the role
+test read mid-change is refused, as above. The re-read right after the lookup that the code leg ran
+before BACKLOG #3780 item 2 could refuse at least some of these.
 
 **The passkey leg asks the same question before it marks the factor (BACKLOG #2239).** A passkey
 marks the factor met. So without the check, an account disabled in the

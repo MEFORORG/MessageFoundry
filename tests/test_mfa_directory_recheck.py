@@ -930,6 +930,42 @@ async def test_a_key_move_with_a_lapse_ends_the_session(
         assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
 
 
+async def test_an_account_read_lost_in_the_queue_ends_the_live_session(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vault BACKLOG #8242 item 1. The in-queue account read can come back empty while the session
+    is still live, as when a rename or re-key races the seal check's two reads (``_verified``).
+    That is answered ``session_lost`` too, which the route turns into "session ended; sign in
+    again", so the session is ended as the key-move refusal ends it. RED when: the empty read
+    answers ``session_lost`` and leaves the session live."""
+    e = await _enrolled_directory_session(store, monkeypatch)
+    real_lock = e.service._account_credential_lock
+    real_load_user = e.service._load_user
+    queued = False
+
+    @asynccontextmanager
+    async def _queue(username: str) -> AsyncIterator[None]:
+        nonlocal queued
+        async with real_lock(username):
+            queued = True
+            yield
+
+    async def _load_user(*args: Any, **kwargs: Any) -> Any:
+        if queued:
+            return None  # the in-queue read finds no account it can vouch for
+        return await real_load_user(*args, **kwargs)
+
+    monkeypatch.setattr(e.service, "_account_credential_lock", _queue)
+    monkeypatch.setattr(e.service, "_load_user", _load_user)
+
+    answer = await e.service.verify_mfa(e.token, totp.totp(e.secret, now=_T1))
+
+    assert queued
+    assert answer.ok is False and answer.session_lost is True
+    assert not await _live_session(store, e.token), "the session called lost was left live"
+    assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
+
+
 @pytest.mark.parametrize("change", ["rename", "re-key"])
 async def test_a_directory_object_id_moved_during_the_probe_is_refused(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch, change: str
