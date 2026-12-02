@@ -2524,43 +2524,40 @@ def _usable_encoding(
 
     The backstop for a spec built past config load (``Registry.encoding_problems``). Unchecked, the
     outbound raised on every send and the inbound recorded each file as an ERROR row and consumed
-    it. It refuses what load refuses, with two differences. ``None`` and empty read as ``utf-8``
-    here, in either direction, as they did before (vault BACKLOG #3044), where load refuses both on
-    an outbound and an empty name on an inbound. And the inbound refuses a ``str`` subclass whose
-    ``str()`` names no codec, which load accepts (below).
+    it. The rule: a value is refused when its real type is neither ``str``, a ``str`` subclass nor
+    ``None``, or when its plain string value names no usable text codec, the probe load runs.
+    ``None`` and empty read as ``utf-8`` here, in either direction, as they did before (vault
+    BACKLOG #3044), where load refuses both on an outbound and an empty name on an inbound, so this
+    rule and load's are not the same rule.
 
-    Every other non-``str`` is refused, falsy ones included, as load refuses them: its ``str()``
-    names a codec only by accident (``1252`` reads as ``cp1252``). That is stricter than
-    :func:`declared_encoding`, which the database and timer sources and the ingress decode read
-    past load, and which takes the ``str()``; for a plain ``str`` the two agree. A ``str`` subclass
-    that load accepts, such as a ``(str, Enum)`` member, can differ: its ``str()`` is its
-    class-qualified member name (``'Charset.UTF8'``). The outbound encodes with what this returns,
-    so it probes and keeps the plain string value, and such a member builds. The inbound probes by
-    :func:`declared_encoding`, because the ingress decode reads the setting by that rule: a member
-    whose ``str()`` names no codec would fail every file there, so it is refused here instead.
+    The real type is read, never ``isinstance``, so an object that only claims ``str`` through
+    ``__class__`` is refused like any non-``str``. Falsy non-``str`` values are refused too, as
+    load refuses them: their ``str()`` names a codec only by accident (``1252`` reads as
+    ``cp1252``).
+
+    What this returns is what each side reads. The outbound encodes with the plain string value,
+    so a ``(str, Enum)`` member builds and encodes with its value. The inbound keeps
+    :func:`declared_encoding`'s reading, the ``str()``, which the ingress decode also reads and
+    which for such a member is its class-qualified member name (``'Charset.UTF8'``). Whether that
+    name is used depends on the content type, which the runner injects after the build, so
+    :meth:`RemoteFileSource.validate_startup` refuses it on a text type and a binary type starts.
     The value is withheld, as the load-time refusal withholds it. Called before anything that can
     log a hop crossing, so a build refused here has logged none."""
     declared = s.get("encoding")
     label = f"{hop_name_prefix(connection)}REMOTEFILE {direction} connection's 'encoding'"
-    if declared is not None and not isinstance(declared, str):
+    kind = type(declared)
+    if declared is not None and not issubclass(kind, str):
         raise ValueError(
-            f"{label} has type {type(declared).__name__}, not a codec name string; write the name "
+            f"{label} has type {kind.__name__}, not a codec name string; write the name "
             "quoted, such as 'utf-8', 'latin-1' or 'cp1252'"
         )
-    kind = type(declared)
-    if direction == "outbound" and declared is not None:
-        declared = str.__str__(declared)
-    name = declared_encoding(declared)
-    if not _is_text_codec(name):
-        # A str subclass the inbound refuses may hold a good codec as its value; name the type so
-        # the operator is not sent hunting a misspelling.
-        subclass = direction == "inbound" and kind not in (str, type(None))
-        read_as = f" (a {kind.__name__}, read by its str())" if subclass else ""
+    plain = declared_encoding(None if declared is None else str.__str__(declared))
+    if not _is_text_codec(plain):
         raise ValueError(
-            f"{label} names no usable text codec{read_as} (value withheld); use a plain codec "
+            f"{label} names no usable text codec (value withheld); use a plain codec "
             "name string such as 'utf-8', 'latin-1' or 'cp1252'"
         )
-    return name
+    return plain if direction == "outbound" else declared_encoding(declared)
 
 
 class RemoteFileDestination(DestinationConnector):
@@ -2887,6 +2884,8 @@ class RemoteFileSource(SourceConnector):
         self._encoding: str = _usable_encoding(
             s, direction="inbound", connection=self._connection or None
         )
+        # Named in validate_startup's refusal of a str subclass whose str() names no codec.
+        self._encoding_type = type(s.get("encoding")).__name__
         _validate_common(s, connection=self._connection or None)
         # Vault BACKLOG #2370: the poller verifies its FTPS server under [tls], as the outbound does,
         # and its warnings and refusals spell it inbound:<name>, as _validate_common above does.
@@ -3051,7 +3050,22 @@ class RemoteFileSource(SourceConnector):
         the remote poll dir must be reachable and listable now — a listing failure (no-such-dir,
         connect/auth) raises :class:`SourceStartupError` so the runner isolates the connection as
         ADR-0031 ``failed`` rather than logging-and-retrying every poll. Listing is the read-only probe
-        the source does anyway; it never creates the directory."""
+        the source does anyway; it never creates the directory.
+
+        Not opt-in, and first: an ``encoding`` the ingress decode cannot use is refused here on a
+        text content type (BACKLOG #6400). The constructor admits a ``str`` subclass whose plain
+        value names a codec, such as a ``(str, Enum)`` member, but the decode reads its ``str()``,
+        the class-qualified member name, so every file would fail. The content type is injected
+        after the build, and a binary one is never text-decoded, so only here can the two be told
+        apart; ``None`` reads as ``hl7v2``, as the poll reads it. The value is withheld."""
+        text = self.content_type is None or not self.content_type.is_binary
+        if text and not _is_text_codec(self._encoding):
+            where = hop_name_prefix(self._connection or None)
+            raise SourceStartupError(
+                f"{where}REMOTEFILE inbound connection's 'encoding' names no usable text codec "
+                f"(a {self._encoding_type}, read by its str()) (value withheld); use a plain codec "
+                "name string such as 'utf-8', 'latin-1' or 'cp1252'"
+            )
         if not self._validate_directory:
             return
         try:
