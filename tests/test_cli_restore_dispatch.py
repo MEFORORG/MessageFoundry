@@ -3647,9 +3647,11 @@ def test_a_failed_copy_placement_never_labels_its_staged_copy_a_second_name(
     archive, toml = _make_archive(tmp_path, key_b64, capsys)
     dest = tmp_path / "restored" / "msg.db"
     real_samefile = os.path.samefile
+    unanswered: list[str] = []
 
     def samefile(a: object, b: object) -> bool:
         if Path(str(a)).name == "extracted_store.db":
+            unanswered.append(str(b))
             raise PermissionError(13, "synthetic: cannot stat")
         return real_samefile(a, b)  # type: ignore[arg-type]
 
@@ -3665,7 +3667,12 @@ def test_a_failed_copy_placement_never_labels_its_staged_copy_a_second_name(
         _hold(mp, lambda p: p == dest or _is_staged_store(p))
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) != 0
     capsys.readouterr()
+    # Positive controls: the copy was placed and kept by the held unlink, and the same-file test
+    # was reached and could not answer, so the path under test ran.
+    assert dest.exists() and unanswered == [str(dest)], unanswered
+    assert any("rollback left a store behind" in m for m in errors.messages), errors.messages
     assert not any("a second name for it" in m for m in errors.messages), errors.messages
+    assert not any("staged copy" in m and "kept beside it" in m for m in errors.messages)
     for marker in dest.parent.glob("mefor-restore-*/*.mefor-spared"):
         assert marker.read_text() != "rollback-failed", marker
     for leftover in dest.parent.glob("mefor-restore-*"):
