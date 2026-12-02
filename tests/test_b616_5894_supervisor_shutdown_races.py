@@ -1272,10 +1272,15 @@ async def _run_until_a_timeout_once_the_child_waits(
     """``_run_supervisor`` under the caller's own timeout, which expires once the supervisor is
     waiting on ``proc``, so the timeout always lands while a child is up and the drain has one to
     stop. ``asyncio.wait_for`` is this same ``asyncio.timeout`` scope, so the cancellation is the
-    one a ``wait_for`` deadline makes. A fixed deadline instead raced the supervisor's start: on a
-    loaded runner it could expire before the first spawn, so no child was ever started or
-    stopped."""
-    async with asyncio.timeout(None) as deadline:
+    one a ``wait_for`` deadline makes. A fixed 0.5 s deadline instead raced the supervisor's
+    start: on a loaded runner it could expire before the first spawn, so no child was ever started
+    or stopped.
+
+    The scope's initial 10 s deadline is a backstop only, never the expiry a passing run takes. If
+    the supervisor never waits on ``proc``, it still ends the run, with no child stopped, so the
+    test fails on that well inside its 30 s ``pytest-timeout``, which would end the whole worker
+    process instead."""
+    async with asyncio.timeout(10) as deadline:
 
         async def expire_once_the_child_waits() -> None:
             await proc.waiting.wait()
@@ -1287,13 +1292,17 @@ async def _run_until_a_timeout_once_the_child_waits(
                 sup, specs, install_signal_handlers=install_signal_handlers
             )
         finally:
-            expiry.cancel()
+            if expiry.done():
+                expiry.result()  # an error from the expiry itself is the test's to report
+            else:
+                expiry.cancel()
 
 
 @pytest.mark.timeout(30)
 def test_a_timeout_under_asyncio_runs_own_handler_is_still_raised() -> None:
     # asyncio.run's SIGINT handler is installed, but has taken no Ctrl-C, so the main task's
-    # wait_for timeout is the caller's cancellation and comes back as TimeoutError, not exit 0.
+    # timeout (the asyncio.timeout scope wait_for uses) is the caller's cancellation and comes back
+    # as TimeoutError, not exit 0.
     previous = _save_signals()
     proc = _Proc(exit_on_terminate=True)
     specs = [_spec("default")]
@@ -1319,7 +1328,8 @@ def test_a_timeout_under_asyncio_runs_own_handler_is_still_raised() -> None:
 @pytest.mark.timeout(30)
 def test_an_outside_cancel_off_the_main_thread_is_still_raised() -> None:
     # Off the main thread no handler can be installed, asyncio.run's included, so a cancellation
-    # there is never a Ctrl-C: a wait_for timeout still comes back as TimeoutError, not exit 0.
+    # there is never a Ctrl-C: the caller's timeout (the asyncio.timeout scope wait_for uses)
+    # still comes back as TimeoutError, not exit 0.
     import threading
 
     proc = _Proc(exit_on_terminate=True)
@@ -1345,9 +1355,10 @@ def test_an_outside_cancel_off_the_main_thread_is_still_raised() -> None:
     thread.start()
     thread.join(20)
     assert not thread.is_alive()
-    assert proc.terminated.is_set()
+    # The outcome first, so an unexpected exception from the thread is what a failure shows.
     [result] = outcome
-    assert isinstance(result, TimeoutError)
+    assert isinstance(result, TimeoutError), repr(result)
+    assert proc.terminated.is_set()
 
 
 @pytest.mark.timeout(30)

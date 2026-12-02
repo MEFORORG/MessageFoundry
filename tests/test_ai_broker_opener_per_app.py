@@ -22,7 +22,8 @@ import inspect
 import ssl
 import urllib.request
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Executor, ThreadPoolExecutor
 
 import pytest
 
@@ -98,18 +99,32 @@ async def _chat_and_join_workers(app: object) -> int:
     on a loaded runner a worker can wait there for longer than all of that takes. A strong
     reference from a live thread's frame is not something ``gc.collect`` frees, so without the
     join a liveness check races that worker. Joining the pool's threads ends their frames, so only
-    what the engine and the app hold can keep the context alive afterwards. The loop is then
-    given a fresh pool, so later ``to_thread`` calls, the fixtures' teardown included, still run;
-    the loop's earlier pool is no longer referenced, and its idle workers exit once it is
-    collected."""
+    what the engine and the app hold can keep the context alive afterwards.
+
+    Only calls made for the loop's default pool while the request runs are sent to this pool. The
+    loop's own pool is never replaced: the loop is shared by the whole session. The routing is
+    taken off before the join, and the join runs on the loop's own pool, so the event loop never
+    blocks on it."""
     loop = asyncio.get_running_loop()
     pool = ThreadPoolExecutor(thread_name_prefix="test-ai-chat")
-    loop.set_default_executor(pool)
+    real = loop.run_in_executor
+    # Put back exactly what was there: an earlier test's patch may have left its own attribute.
+    shadowed = "run_in_executor" in vars(loop)
+
+    def to_the_pool(
+        executor: Executor | None, func: Callable[..., object], *args: object
+    ) -> asyncio.Future[object]:
+        return real(pool if executor is None else executor, func, *args)
+
+    loop.run_in_executor = to_the_pool  # type: ignore[method-assign,assignment]
     try:
         return await _chat(app)
     finally:
-        pool.shutdown(wait=True)
-        loop.set_default_executor(ThreadPoolExecutor())
+        if shadowed:
+            loop.run_in_executor = real  # type: ignore[method-assign]
+        else:
+            del loop.run_in_executor
+        await real(None, pool.shutdown, True)
 
 
 async def test_two_apps_each_hold_their_own_anchored_opener(
