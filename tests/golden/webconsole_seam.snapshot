@@ -7,7 +7,7 @@
 # by hand (BACKLOG #1220) - so a newly rendered DTO is covered with nobody editing a list.
 
 ## ENGINE_UI_SEAM
-c4b5ccf2426b91bb
+55c01eec8a5e8c61
 
 ## dataclass messagefoundry.api._ui_seam.UiDeps
 engine_seam
@@ -347,8 +347,8 @@ messagefoundry.api.models.UploadedFileList: files, limit, offset, scope, total
 messagefoundry.api.models.UploadedMessageSearchRequest: content, control_id, field_path, field_value, limit, message_type, offset, target
 messagefoundry.api.models.UploadedMessageSummary: control_id, index, message_type, size
 messagefoundry.api.models.UploadedMessagesResult: file_id, filename, matched, messages, scanned, total_messages, truncated
-messagefoundry.api.models.VaultPrivilegeHopView: detail, hop, partial, refusing, state, unexcused
-messagefoundry.api.models.VaultPrivilegeView: hops, status
+messagefoundry.api.models.VaultPrivilegeHopView: detail, hop, partial, refusing, refusing_count, state, unexcused
+messagefoundry.api.models.VaultPrivilegeView: hops, scope, status
 
 ## enum members reachable from those DTOs
 messagefoundry.config.ai_policy.SecurityEnforcement: ENFORCE, WARN

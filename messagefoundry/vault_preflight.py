@@ -7,10 +7,12 @@ ADR 0216, ASVS 13.2.2).
 preflight (:mod:`messagefoundry.store.privilege`, ADR 0199) and under the same teardown discipline.
 It probes each Vault consumer with the probe ``check-privileges`` runs
 (:func:`messagefoundry.privilege_probes.probe_vault`): a client built by the provider's own
-constructor, with the token read again from the source the provider reads it from, the process
-environment. The store provider read the same variable when the store opened, and nothing in the
-engine writes it in between, so the two read one token; a token replaced later is judged at the
-next start. It judges the readings with :func:`messagefoundry.privilege_check.vault_hops`. The
+constructor, with the token read again from the source the provider reads it from (the variable,
+or the secrets-directory file, which is read afresh on every call). So a token replaced between
+the store open and this read is the one judged, while a provider that keeps the client it built,
+such as the Transit cipher, goes on using the token it read; a token replaced after this read is
+judged only at the next start. It judges the readings with
+:func:`messagefoundry.privilege_check.vault_hops`. The
 probes run side by side, each bounded by :data:`VAULT_PROBE_TIMEOUT_S`, and the judged hops are
 kept for ``GET /security/posture``.
 
@@ -44,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING, Protocol
@@ -94,9 +97,11 @@ _AUDIT_REASON_LIMIT = 300
 
 #: How long, in seconds, the preflight waits for each Vault probe (vault BACKLOG #4851). The probes
 #: run side by side, so this is about the longest a start waits on them all. Each probe sends two
-#: requests on a client with hvac's 30-second default; this bounds the rest too, such as a name
-#: that does not resolve.
-VAULT_PROBE_TIMEOUT_S = 75.0
+#: requests on a client with hvac's 30-second default, which requests applies to the connect and
+#: to each read apart, so a Vault that answers within those limits finishes inside 2 x (30 + 30)
+#: seconds; the rest is margin. The bound ends what those limits do not, at least a name that does
+#: not resolve and a reply that trickles in. A probe it ends reads as a timeout, which only warns.
+VAULT_PROBE_TIMEOUT_S = 150.0
 
 
 class VaultPrivilegeError(RuntimeError):
@@ -186,14 +191,32 @@ async def _probe_all(
     """Every consumer's reading, the probes run side by side, each off the event loop and each
     bounded by ``timeout`` seconds (vault BACKLOG #4851). A probe still running at the bound reads
     as a timeout, which the owner ruling of 2026-10-04 lets only warn. Its thread cannot be
-    stopped and runs on until the client's own request timeouts end it; nothing waits on it, and
-    its reading is dropped."""
+    stopped and runs on until the client's own request timeouts end it, and its reading is
+    dropped. It is a daemon thread of its own, not the loop's default executor, so neither the
+    loop's shutdown nor the interpreter's exit waits on it."""
+    loop = asyncio.get_running_loop()
 
     async def bounded(consumer: VaultConsumer) -> VaultTokenReading:
+        done: asyncio.Future[VaultTokenReading] = loop.create_future()
+
+        def deliver(reading: VaultTokenReading) -> None:
+            if not done.done():  # cancelled by the bound, so nobody reads it
+                done.set_result(reading)
+
+        def run() -> None:
+            reading = _probe_one(consumer, probe)
+            try:
+                loop.call_soon_threadsafe(deliver, reading)
+            except RuntimeError:  # the loop closed after the bound gave up on this probe
+                log.debug(
+                    "vault privilege preflight: %s finished after its loop closed", consumer.hop
+                )
+
+        threading.Thread(
+            target=run, name=f"vault-privilege-probe-{consumer.hop}", daemon=True
+        ).start()
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(_probe_one, consumer, probe), timeout=timeout
-            )
+            return await asyncio.wait_for(done, timeout=timeout)
         except TimeoutError:
             problem = f"the probe did not finish within {timeout:g}s (a timeout)"
             log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
@@ -267,6 +290,7 @@ async def run_vault_privilege_preflight(
             "state": hop.state.value,
             "refusing": [r[:_AUDIT_REASON_LIMIT] for r in hop.refusing[:_AUDIT_REFUSING_LIMIT]],
             "refusing_count": len(hop.refusing),
+            "partial": hop.partial,
             "unexcused": list(hop.unexcused),
             "detail": hop.detail[:_AUDIT_DETAIL_LIMIT],
             "enforcing": enforcing,

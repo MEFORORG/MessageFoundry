@@ -15,6 +15,7 @@ is a synthetic string. No test opens a socket.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -74,7 +75,9 @@ from tests.test_vault_privilege_preflight import (
         f"transit/keys/{_KEK}/import_version",
         f"transit/export/encryption-key/{_KEK}/latest",
         f"transit/export/hmac-key/{_KEK}/latest",
+        f"transit/byok-export/messagefoundry-check-privileges/{_KEK}",
         f"transit/restore/{_KEK}",
+        "transit/restore",
     ],
 )
 def test_each_newly_asked_path_is_in_the_refusing_class(path: str) -> None:
@@ -139,18 +142,35 @@ def test_a_secrets_token_that_can_export_the_store_key_refuses() -> None:
     assert alone.refusing == ()
 
 
-def test_a_failure_naming_the_other_hops_keys_still_reads_the_token() -> None:
+@pytest.mark.parametrize("cap", ["delete", "update"])
+def test_a_secrets_token_that_can_delete_or_rewrite_the_store_key_refuses(cap: str) -> None:
+    key = f"transit/keys/{_KEK}"
+    vault = _FakeVault(caps={_KV_PATH: ["read"], key: [cap]})
+    hop = vault_hop(_KV, _kv_reading(vault, other_keys=lambda: [key]))
+    assert any(r.startswith(f"{key} grants {cap}, which creates") for r in hop.refusing)
+
+
+def test_a_secrets_token_reading_the_store_key_only_warns() -> None:
+    key = f"transit/keys/{_KEK}"
+    vault = _FakeVault(caps={_KV_PATH: ["read"], key: ["read"]})
+    hop = vault_hop(_KV, _kv_reading(vault, other_keys=lambda: [key]))
+    assert hop.state is HopState.OVER_GRANTED and hop.refusing == ()
+    assert f"{key} grants read; the engine never calls it with this token" in hop.detail
+
+
+def test_a_failure_naming_the_other_hops_keys_is_a_problem_not_a_clean_read() -> None:
     def unset() -> list[str]:
         raise ValueError("no key name")
 
     reading = _kv_reading(_FakeVault(caps={_KV_PATH: ["read"]}), other_keys=unset)
-    assert reading.capabilities and reading.problems == ()
+    assert reading.capabilities
+    assert any("store hop's Transit keys could not be named" in p for p in reading.problems)
+    assert reading.unexcused == ()
+    hop = vault_hop(_KV, reading)
+    assert hop.state is HopState.UNOBSERVABLE and hop.partial
 
 
-def test_probe_vault_hands_the_store_keys_to_the_secrets_probe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("MEFOR_STORE_VAULT_TRANSIT_KEY", _KEK)
+def _probe_kv_keys(monkeypatch: pytest.MonkeyPatch) -> Any:
     seen: dict[str, Any] = {}
 
     def fake(*args: Any, other_keys: Any = None) -> VaultTokenReading:
@@ -159,10 +179,30 @@ def test_probe_vault_hands_the_store_keys_to_the_secrets_probe(
 
     monkeypatch.setattr("messagefoundry.privilege_probes.read_vault_token", fake)
     probe_vault(_KV, _VAULT_SETTINGS)
-    assert f"transit/keys/{_KEK}" in seen["keys"]
-    assert set(vault_admin_paths({}, (), transit_mount="transit", other_keys=seen["keys"])) >= {
-        f"transit/export/encryption-key/{_KEK}"
+    return seen["keys"]
+
+
+def test_probe_vault_hands_the_store_keys_to_the_secrets_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEFOR_STORE_VAULT_TRANSIT_KEY", _KEK)
+    monkeypatch.setenv("MEFOR_STORE_VAULT_ADDR", _VAULT_ADDR)
+    monkeypatch.setenv("MEFOR_SECRETS_VAULT_ADDR", _VAULT_ADDR + "/")
+    keys = _probe_kv_keys(monkeypatch)
+    assert f"transit/keys/{_KEK}" in keys
+    assert set(vault_admin_paths({}, (), transit_mount="transit", other_keys=keys)) >= {
+        f"transit/keys/{_KEK}",
+        f"transit/export/encryption-key/{_KEK}",
     }
+
+
+def test_the_store_keys_are_not_asked_of_a_token_on_another_vault(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEFOR_STORE_VAULT_TRANSIT_KEY", _KEK)
+    monkeypatch.setenv("MEFOR_STORE_VAULT_ADDR", _VAULT_ADDR)
+    monkeypatch.setenv("MEFOR_SECRETS_VAULT_ADDR", "https://other-vault.mefor.invalid:8200")
+    assert _probe_kv_keys(monkeypatch) == ()
 
 
 # --- a denied lookup-self ----------------------------------------------------------------------
@@ -173,6 +213,9 @@ def test_a_denied_lookup_self_says_the_policy_write_check_did_not_run() -> None:
     hop = _hop(caps=caps, lookup_error=Forbidden("denied"))
     assert hop.partial
     assert "whether it can rewrite them was not asked" in hop.detail
+    assert hop.as_dict()["partial"] is True
+    # What was not read comes before the warning-class text, so a length cap keeps it.
+    assert hop.detail.index("could not observe") < hop.detail.index("over-granted:")
     verdict = serve_verdict(_sqlite_report(), _VAULT_SETTINGS, [hop])
     assert "part of the token on vault.store could not be read here" in verdict
     # The control: the same grant read whole says nothing of the kind.
@@ -215,6 +258,7 @@ async def test_the_audit_row_caps_the_refusing_reasons() -> None:
             probe=_probe(_FakeVault(caps=caps, policies=("default", "x" * 500))),
         )
     [(_, detail)] = store.audits
+    assert detail["partial"] is False
     assert detail["refusing_count"] > 20
     assert len(detail["refusing"]) == 20
     assert all(len(r) <= 300 for r in detail["refusing"])
@@ -267,7 +311,8 @@ async def test_the_probes_run_side_by_side(monkeypatch: pytest.MonkeyPatch) -> N
         probe=meet,
     )
     assert [h.hop for h in hops] == ["vault.store", "vault.secrets"]
-    assert all("did not finish" not in h.detail for h in hops)
+    # Run one after the other, the first would break the barrier and read as a probe that raised.
+    assert [h.state for h in hops] == [HopState.CLEAN, HopState.CLEAN]
 
 
 def test_the_default_bound_is_finite() -> None:
@@ -301,3 +346,50 @@ async def test_posture_without_a_preflight_says_not_probed() -> None:
     fields = SecurityPosture.model_fields
     default = fields["vault_privilege"].get_default(call_default_factory=True)
     assert default.status == "not_probed" and default.hops == []
+
+
+async def test_a_channel_scoped_reader_sees_no_vault_hop_text(tmp_path: Path) -> None:
+    """The secrets hop's detail names KV paths, which can name another channel's connection."""
+    import httpx
+
+    from messagefoundry.api import create_app
+    from messagefoundry.api.models import POSTURE_NARROWED_TO_SCOPE
+    from messagefoundry.auth import Role
+    from messagefoundry.auth.identity import ALL_CHANNELS
+    from messagefoundry.config.settings import EgressSettings
+    from messagefoundry.pipeline import Engine
+    from tests._bound_proof import reproving_transport
+    from tests.test_channel_scope_posture_users_reload import MINE, PW, _login, _service, _user
+
+    engine = await Engine.create(
+        tmp_path / "scope4851.db",
+        poll_interval=0.02,
+        egress_settings=EgressSettings(deny_by_default=False),
+    )
+    try:
+        service = await _service(engine)
+        await _user(service, "scoped", [Role.VIEWER.value], [MINE])
+        await _user(service, "wide", [Role.VIEWER.value], [ALL_CHANNELS])
+        app = create_app(engine, auth=service)
+        caps = {_KV_PATH: ["list", "read"], "auth/token/create": ["update"]}
+        reading = read_vault_token(
+            lambda: _TOKEN,
+            lambda: _VAULT_ADDR,
+            lambda a, t: _FakeVault(caps=caps),
+            lambda: {_KV_PATH: frozenset({"read"})},
+        )
+        app.state.vault_privilege = [vault_hop(_KV, reading)]
+        transport = reproving_transport(PW, app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            scoped = (await c.get("/security/posture", headers=await _login(c, "scoped"))).json()
+            wide = (await c.get("/security/posture", headers=await _login(c, "wide"))).json()
+    finally:
+        await engine.stop()
+    assert _KV_PATH in json.dumps(wide["vault_privilege"])
+    assert wide["vault_privilege"]["scope"] is None
+    view = scoped["vault_privilege"]
+    assert _KV_PATH not in json.dumps(view)
+    assert view["scope"] == POSTURE_NARROWED_TO_SCOPE
+    [hop] = view["hops"]
+    assert hop["state"] == "over_granted"
+    assert hop["refusing_count"] == 1 and hop["refusing"] == []

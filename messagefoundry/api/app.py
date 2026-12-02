@@ -6021,20 +6021,24 @@ def create_app(
         )
         # Vault BACKLOG #4851: each Vault token as the startup preflight judged it; None means no
         # preflight ran in this process, which reads as not_probed, never as clean.
+        # A hop's detail and reasons name KV paths, which can name a connection, so a channel-scoped
+        # reader (BACKLOG #3189) is shown each hop's state and counts, never its text.
         vault_privilege = getattr(request.app.state, "vault_privilege", None)
         vault_privilege_view = (
             VaultPrivilegeView(status=STORE_PRIVILEGE_NOT_PROBED)
             if vault_privilege is None
             else VaultPrivilegeView(
                 status="probed",
+                scope=None if visible is None else POSTURE_NARROWED_TO_SCOPE,
                 hops=[
                     VaultPrivilegeHopView(
                         hop=h.hop,
                         state=h.state.value,
-                        refusing=list(h.refusing),
+                        refusing=list(h.refusing) if visible is None else [],
+                        refusing_count=len(h.refusing),
                         unexcused=list(h.unexcused),
                         partial=h.partial,
-                        detail=h.detail,
+                        detail=h.detail if visible is None else "",
                     )
                     for h in vault_privilege
                 ],

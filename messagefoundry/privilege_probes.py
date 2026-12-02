@@ -298,9 +298,9 @@ def read_vault_token(
     is returned, so one run names every one that is missing.
 
     ``other_keys`` returns the Transit key paths another hop requires, so this token is asked
-    about their control and export paths too (vault BACKLOG #4851). A failure to name them is a
-    problem of that other hop, which reports it on its own reading; here it is logged and the
-    token is asked about its own keys alone.
+    about their own, control and export paths too (vault BACKLOG #4851). A failure to name them is
+    recorded as a problem, not as unexcused, since the other hop's own reading names the cause; the
+    token is then asked about its own keys alone.
 
     Every failure is recorded as a problem. One that :func:`excused_failure` does not excuse is
     also named in ``unexcused``, so a code defect swallowed here still refuses an enforcing start."""
@@ -384,8 +384,16 @@ def read_vault_token(
     if other_keys is not None:
         try:
             foreign = tuple(other_keys())
-        except Exception as exc:  # noqa: BLE001 - the other hop's own reading reports it
-            logger.info("privilege probe: another hop's Transit keys not named: %s", _why(exc))
+        except Exception as exc:  # recorded: this token was then not asked about those keys
+            # Not in ``unexcused``: the cause is the other hop's (an unset key name or address),
+            # and that hop's own reading names it. It is a problem here, so this hop never reads
+            # clean, nor resolves an open warning, on a read that skipped the store keys.
+            problems.append(
+                _problem(
+                    "the store hop's Transit keys could not be named, so this token was not asked "
+                    f"whether it can export or delete them: {_why(exc)}"
+                )
+            )
     admin = vault_admin_paths(needed, policies, transit_mount=TRANSIT_MOUNT, other_keys=foreign)
     capabilities: dict[str, tuple[str, ...]] = {}
     paths = [*needed, *admin]
@@ -457,7 +465,6 @@ def probe_vault(
             other_keys=functools.partial(_store_transit_keys, settings),
         )
     from messagefoundry.store.keyprovider_vault import (
-        kek_required_capabilities,
         store_vault_address,
         store_vault_client,
         store_vault_token,
@@ -469,38 +476,56 @@ def probe_vault(
         revocation_reason=settings.store.vault_revocation_attested_reason,
         posture=posture,
     )
-    if kind == "transit":
-        from messagefoundry.store.crypto_transit import transit_cipher_required_capabilities
-
+    if kind in ("transit", "kek"):
         return read_vault_token(
             store_vault_token,
             store_vault_address,
             store_client,
-            transit_cipher_required_capabilities,
-        )
-    if kind == "kek":
-        return read_vault_token(
-            store_vault_token, store_vault_address, store_client, kek_required_capabilities
+            functools.partial(_store_required, kind),
         )
     # Unreachable while VaultKind has three members; a fourth must be routed here, not defaulted.
     raise ValueError(f"no Vault probe for consumer kind {kind!r}")
 
 
-def _store_transit_keys(settings: ServiceSettings) -> tuple[str, ...]:
-    """The Transit key paths the store hop requires, or none when the store uses no Vault key.
-    The connector-secret token is asked about these keys' control and export paths too, so a token
-    that never calls the store key still reads over-granted when it can export it (vault BACKLOG
-    #4851). Raises as the store's own required-path helper does, for an unset key name."""
-    store = settings.store
-    if store.cipher_provider == "vault_transit":
+def _store_required(kind: str) -> Mapping[str, frozenset[str]]:
+    """The paths the store consumer of ``kind`` calls, from the provider's own helper. One map for
+    :func:`probe_vault` and :func:`_store_transit_keys`, so the two cannot disagree."""
+    if kind == "transit":
         from messagefoundry.store.crypto_transit import transit_cipher_required_capabilities
 
-        return tuple(transit_cipher_required_capabilities())
-    if store.key_provider == "vault":
-        from messagefoundry.store.keyprovider_vault import kek_required_capabilities
+        return transit_cipher_required_capabilities()
+    from messagefoundry.store.keyprovider_vault import kek_required_capabilities
 
-        return tuple(kek_required_capabilities())
-    return ()
+    return kek_required_capabilities()
+
+
+def _same_vault(a: str, b: str) -> bool:
+    """Whether two configured Vault addresses name one server, read as written: the case and a
+    trailing slash are ignored, and nothing is resolved. Two spellings of one server read as two,
+    and the cost is that the store keys go unasked of the other token, never a false refusal."""
+    return a.rstrip("/").casefold() == b.rstrip("/").casefold()
+
+
+def _store_transit_keys(settings: ServiceSettings) -> tuple[str, ...]:
+    """The Transit key paths the store hop requires, when the connector-secret token talks to the
+    same Vault; otherwise none. The connector-secret token is asked about these keys' own, control
+    and export paths too, so a token that never calls the store key still reads over-granted when
+    it can export or delete it (vault BACKLOG #4851). The store consumer is the one
+    :func:`~messagefoundry.privilege_check.vault_consumers` names, so the dispatch is that
+    function's. Raises as the store's helpers do, for an unset address or key name."""
+    from messagefoundry.privilege_check import vault_consumers
+
+    store = next((c for c in vault_consumers(settings) if c.kind in ("kek", "transit")), None)
+    if store is None:
+        return ()
+    from messagefoundry.config.secretprovider_vault import secrets_vault_address
+    from messagefoundry.store.keyprovider_vault import store_vault_address
+
+    # A key of the same name on another Vault is another key: asking this token about it would
+    # refuse a start for a grant that reaches nothing of the store's.
+    if not _same_vault(store_vault_address(), secrets_vault_address()):
+        return ()
+    return tuple(_store_required(store.kind))
 
 
 def read_ldap_bind(settings: ServiceSettings, posture: HopPosture | None) -> BindAccountReading:

@@ -992,7 +992,7 @@ class AlertSink(Protocol):
         """The Vault privilege preflight found a Vault token over-granted, or could not read it, at
         start (BACKLOG #2903, ADR 0216). ``finding`` is ``"over_granted"`` or ``"unobservable"``.
         ``refusing_count`` is how many of the over-grants are in the class that refuses a start
-        under ``enforce`` (the root policy, a grant on an administrative path); it is 0 for a token
+        under ``enforce`` (``privilege_check.VAULT_REFUSING_CLASS``); it is 0 for a token
         whose over-grants are all in the warning class, and means nothing for ``"unobservable"``.
         ``name`` is the subject, ``vault:<hop>`` (``vault:store`` or ``vault:secrets``). ``detail``
         is the hop's judgment with control characters escaped: policy names, paths and capabilities

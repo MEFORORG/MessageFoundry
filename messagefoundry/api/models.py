@@ -1574,6 +1574,7 @@ class VaultPrivilegeHopView(BaseModel):
     hop: str
     state: str
     refusing: list[str] = Field(default_factory=list)
+    refusing_count: int = 0
     unexcused: list[str] = Field(default_factory=list)
     partial: bool = False
     detail: str = ""
@@ -1585,9 +1586,12 @@ class VaultPrivilegeView(BaseModel):
     ``status`` is ``probed`` (the preflight ran; ``hops`` holds one entry per token, and is empty
     when no Vault consumer is configured) or ``not_probed`` (no preflight ran in this process: an
     embedding, or an app built without the service settings that name the tokens). ``not_probed``
-    is never a pass."""
+    is never a pass. ``scope`` is ``None`` for a whole reading; for a channel-scoped reader
+    (BACKLOG #3189) it says the reading is narrowed, and each hop's ``detail`` and ``refusing`` are
+    withheld, since they name KV paths that can name a connection. ``refusing_count`` stays."""
 
     status: str
+    scope: str | None = None
     hops: list[VaultPrivilegeHopView] = Field(default_factory=list)
 
 
