@@ -17140,7 +17140,10 @@ def _allowlist_weighed(settings: Mapping[str, Any]) -> bool:
     ``intake_auth`` value but a mode judged alone, ``none`` or one ``Http()`` would have refused.
     One reading, so :func:`check_http_intake_auth` names the list's shortfall exactly when
     :func:`_has_effective_peer_control` weighed the list."""
-    return str(settings.get("intake_auth") or "none") not in _INTAKE_MODES_JUDGED_ALONE
+    mode = settings.get("intake_auth") or "none"
+    # Only a plain str is judged alone, as only a plain str passes Http() and the listener
+    # (BACKLOG #6979); str() of an enum member equal to a mode may read as that mode.
+    return type(mode) is not str or mode not in _INTAKE_MODES_JUDGED_ALONE
 
 
 def _has_effective_peer_control(settings: Mapping[str, Any]) -> bool:

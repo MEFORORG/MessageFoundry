@@ -164,6 +164,9 @@ _BODY_CHUNK_BYTES = 64 * 1024
 #: (BACKLOG #6979). Written here rather than read from the config layer, so a mode added there and
 #: not enforced here is refused rather than served unauthenticated; a test pins the two equal.
 _INTAKE_AUTH_MODES = ("none", "api_key", "bearer", "mtls_subject")
+#: Added to the unknown-mode refusal when the value is a ``str`` subclass, such as an enum member,
+#: which is refused for its type alone; it names the remedy without naming the value.
+_PLAIN_STR_HINT = ", as a plain str: pass the string itself, such as an enum member's .value"
 #: The ``Retry-After`` seconds on the ``503`` refusing a body the in-flight budget has no room for.
 #: The budget frees as soon as the bodies ahead of it are committed, so a short wait is enough.
 BODY_BUDGET_RETRY_AFTER_SECONDS = 5
@@ -1118,12 +1121,14 @@ class HttpSource(SourceConnector):
             # would check no credential. Only an absent key reads as "none"; an explicit None,
             # an empty value, a False or a 0 is refused, as the factory refuses it. Only a plain
             # str passes: a str subclass, such as a (str, Enum) member equal to "api_key", is
-            # equal to a mode yet may render as another string, so the value checked here is
-            # exactly the value stored and enforced below. The value is withheld, as the factory
-            # withholds it.
+            # equal to a mode yet str() may render it as another string, so the value checked
+            # here is exactly the value stored and enforced below, with no str() between them.
+            # The value is withheld, as the factory withholds it.
+            subclass = isinstance(intake_auth, str) and type(intake_auth) is not str
+            hint = _PLAIN_STR_HINT if subclass else ""
             raise ValueError(
                 f"HTTP source {self._log_name}: intake_auth must be one of "
-                f"{'/'.join(_INTAKE_AUTH_MODES)} (value withheld)"
+                f"{'/'.join(_INTAKE_AUTH_MODES)}{hint} (value withheld)"
             )
         if intake_auth == "mtls_subject" and s.get("intake_auth_health") == "allow":
             # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way, and

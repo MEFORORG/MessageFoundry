@@ -4141,17 +4141,25 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
     * ``intake_client_subjects`` under ``api_key`` or ``bearer`` — the same reason: only
       ``mtls_subject`` reads a client certificate (vault BACKLOG #2287);
     * ``intake_auth_health="allow"`` under ``mtls_subject`` — the certificate is checked before the
-      method is read, so the exemption would exempt nothing (BACKLOG #6979).
+      method is read, so the exemption would exempt nothing (BACKLOG #6979);
+    * an ``intake_auth`` that is not a plain ``str``, such as an enum member equal to a mode: the
+      listener refuses it at build, so this refuses it at load (BACKLOG #6979).
 
     The secret itself must be an ``env()`` reference with no default and no cast, mirroring
     ``File(credential_password=...)`` (ADR 0132): a fallback credential is a silent credential.
     """
     mode = settings["intake_auth"]
-    # A plain str only: a str subclass, such as a (str, Enum) member equal to "api_key", passes
-    # membership yet renders as another string where the listener reads it (BACKLOG #6979).
+    # A plain str only, as the listener requires (BACKLOG #6979): a str subclass, such as a
+    # (str, Enum) member equal to "api_key", passes membership yet str() may render it as another
+    # string, so refusing it here reports at load what the listener would refuse at build.
     if type(mode) is not str or mode not in INTAKE_AUTH_MODES:
+        hint = (
+            ", as a plain str: pass the string itself, such as an enum member's .value"
+            if isinstance(mode, str) and type(mode) is not str
+            else ""
+        )
         raise WiringError(
-            f"Http intake_auth must be one of {'/'.join(INTAKE_AUTH_MODES)} (value withheld)"
+            f"Http intake_auth must be one of {'/'.join(INTAKE_AUTH_MODES)}{hint} (value withheld)"
         )
     if settings["intake_auth_health"] not in ("require", "allow"):
         raise WiringError("Http intake_auth_health must be 'require' or 'allow' (value withheld)")
