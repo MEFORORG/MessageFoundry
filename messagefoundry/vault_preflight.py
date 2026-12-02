@@ -216,8 +216,9 @@ async def _probe_all(
     loop's shutdown nor the interpreter's exit waits on it."""
     loop = asyncio.get_running_loop()
     # The probes import their providers lazily. Done here, once, before any probe thread starts,
-    # so the probe threads do not import side by side, and none abandoned at the bound is left
-    # part way through an import (vault BACKLOG #4851).
+    # so the probe threads do not import those modules side by side, and one abandoned at the
+    # bound is not part way through importing one of them (vault BACKLOG #4851). This runs in the
+    # startup preflight, before any listener binds.
     preload_vault_probe_imports()
 
     async def bounded(consumer: VaultConsumer) -> VaultTokenReading:
@@ -254,11 +255,12 @@ async def _probe_all(
                 target=run, name=f"vault-privilege-probe-{consumer.hop}", daemon=True
             ).start()
         except RuntimeError as exc:  # no thread to be had, such as at the thread limit
-            # A reading with a problem and nothing unexcused, so it warns and never aborts the
-            # start, under warn or enforce (vault BACKLOG #4851).
+            # A reading rather than a raise, so warn never aborts the start (vault BACKLOG
+            # #4851). The token went unread for a reason the ruling does not excuse, so it is
+            # named unexcused, as any other failure here is, and refuses under enforce.
             problem = f"the probe could not start a thread ({type(exc).__name__})"
             log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
-            return VaultTokenReading(problems=(problem,))
+            return VaultTokenReading(problems=(problem,), unexcused=(type(exc).__name__,))
         try:
             return await asyncio.wait_for(done, timeout=timeout)
         except TimeoutError:
@@ -317,7 +319,7 @@ async def run_vault_privilege_preflight(
                 hop.state.value,
                 enforcing,
                 hop.partial,
-                scrub_log_argument(hop.detail[:_AUDIT_DETAIL_LIMIT]),
+                scrub_log_argument(capped_detail(hop)),
                 "; REFUSING to start" if refusing else "",
             )
         if accepted:

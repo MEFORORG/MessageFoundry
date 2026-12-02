@@ -187,6 +187,19 @@ def test_read_or_list_on_another_hops_non_key_path_only_warns(cap: str) -> None:
     )
 
 
+@pytest.mark.parametrize("cap", ["subscribe", "Update", "update​"])
+def test_a_capability_nobody_recognises_on_another_hops_path_refuses(cap: str) -> None:
+    """Fail closed: a string that is not read or list may call the path that uses the key."""
+    decrypt = f"transit/decrypt/{_KEK}"
+    vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: [cap]})
+    paths = [f"transit/keys/{_KEK}", decrypt]
+    hop = vault_hop(_KV, _kv_reading(vault, other_required=lambda: paths))
+    assert len(hop.refusing) == 1
+    assert vault_preflight_outcome(hop, enforcing=True, over_grant_accepted=False) is (
+        PreflightOutcome.REFUSE
+    )
+
+
 def _unread_store_and_secrets(store_token: str | None) -> list[Any]:
     """The store's reading with ``store_token`` as its token reference, and a secrets reading on
     another token that can decrypt with the store key."""
@@ -278,6 +291,8 @@ def test_a_shared_token_whose_store_read_failed_reports_the_skipped_grant() -> N
     _, blind = vault_hops([_STORE, _KV], [store, unread])
     assert blind.refusing == ()
     assert f"whose read of {decrypt} failed, so the grant there was not judged" in blind.detail
+    # Nothing was seen there, so the hop is not observed in part, never over-granted.
+    assert blind.state is HopState.UNOBSERVABLE and blind.partial
 
 
 def test_one_token_on_both_hops_reports_the_store_grants_once_and_only_warns() -> None:
@@ -496,27 +511,42 @@ async def test_the_probes_run_side_by_side(monkeypatch: pytest.MonkeyPatch) -> N
     assert [h.state for h in hops] == [HopState.CLEAN, HopState.CLEAN]
 
 
-@pytest.mark.parametrize("enforcing", [False, True])
-async def test_a_probe_thread_that_cannot_start_warns_and_never_aborts(
-    monkeypatch: pytest.MonkeyPatch, enforcing: bool
-) -> None:
-    class NoThread(threading.Thread):
-        def start(self) -> None:
-            raise RuntimeError("can't start new thread")
+class _NoThread(threading.Thread):
+    def start(self) -> None:
+        raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(threading, "Thread", NoThread)
+
+async def test_a_probe_thread_that_cannot_start_only_warns_under_warn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(threading, "Thread", _NoThread)
     store = _AuditStore()
     [hop] = await run_vault_privilege_preflight(
         _VAULT_SETTINGS,
         store,
-        enforcing=enforcing,
+        enforcing=False,
         over_grant_accepted=False,
         probe=_probe(_FakeVault(caps=_least_caps())),
     )
     assert hop.state is HopState.UNOBSERVABLE
-    assert hop.refusing == () and hop.unexcused == ()
+    assert hop.refusing == () and hop.unexcused == ("RuntimeError",)
     assert "could not start a thread (RuntimeError)" in hop.detail
     assert store.audits[0][1]["refused"] is False
+
+
+async def test_a_probe_thread_that_cannot_start_refuses_under_enforce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token nobody read is never a pass; the refusal is the preflight's own, not a raise."""
+    monkeypatch.setattr(threading, "Thread", _NoThread)
+    with pytest.raises(VaultPrivilegeError, match="RuntimeError"):
+        await run_vault_privilege_preflight(
+            _VAULT_SETTINGS,
+            _AuditStore(),
+            enforcing=True,
+            over_grant_accepted=False,
+            probe=_probe(_FakeVault(caps=_least_caps())),
+        )
 
 
 async def test_the_lazy_imports_run_before_any_probe_thread(
@@ -544,13 +574,16 @@ def test_the_preload_imports_what_it_can_and_never_raises(
 
     from messagefoundry import privilege_probes
 
+    # A module taken out of sys.modules first, so only the preload can put it back.
+    monkeypatch.delitem(sys.modules, "colorsys", raising=False)
     monkeypatch.setattr(
         privilege_probes,
         "_VAULT_PROBE_IMPORTS",
-        ("messagefoundry.store.keyprovider_vault", "messagefoundry_no_such_module_4851"),
+        ("messagefoundry_no_such_module_4851", "colorsys"),
     )
+    assert "colorsys" not in sys.modules
     privilege_probes.preload_vault_probe_imports()
-    assert "messagefoundry.store.keyprovider_vault" in sys.modules
+    assert "colorsys" in sys.modules
 
 
 def test_the_default_bound_is_finite() -> None:

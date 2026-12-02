@@ -274,11 +274,16 @@ _TRANSIT_KEY_ADMIN = (
 #: (vault BACKLOG #4851); any other extra capability there only warns.
 _TRANSIT_KEY_CONTROL_CAPS = frozenset({"create", "update", "patch", "delete", "sudo", "root"})
 
+#: The capabilities on a path another hop calls, other than a Transit key's own path, that only
+#: warn: neither calls the path, which Transit serves only to a write. Every other one, a string
+#: nobody recognises included, is in the refusing class (vault BACKLOG #4851).
+_HARMLESS_ON_ANOTHER_HOPS_PATH = frozenset({"read", "list"})
+
 #: The refusing class, in the words every refusal and audit line uses, stated once here (ADR 0216).
 VAULT_REFUSING_CLASS = (
     "the root policy, or a grant on an administrative path, on a Transit key's control, export, "
-    "backup or restore path, or one that creates, rewrites or deletes a Transit key, or a create, "
-    "update, patch, delete, sudo or root grant on a path that uses another hop's key"
+    "backup or restore path, or one that creates, rewrites or deletes a Transit key, or any grant "
+    "but read or list on a path that uses another hop's key"
 )
 
 
@@ -457,9 +462,10 @@ def vault_hop(
     ``unmatched`` names each other hop whose reading, or this one, carries no token to compare
     (its probe failed, timed out or found the token unset), so whether it holds this same token is
     unknown. A grant on a path only such a hop calls, other than on a Transit key's own path, then
-    warns rather than refuses: had the token been compared and found shared, the grant would be
-    that hop's own and warn, so the outcome would otherwise turn on whether a probe finished (vault
-    BACKLOG #4851).
+    warns rather than refuses, and says why: had the token been compared and found shared, the
+    grant would be that hop's own and warn, so a refusal would rest on a comparison never made
+    (vault BACKLOG #4851). Not shared, the same grant refuses once both probes name their tokens,
+    so whether it refuses still turns on whether the other hop's probe finished.
 
     Over-granted: a ``root`` policy; any capability beyond the one a configured path needs; any
     capability but ``deny`` on an administrative path the engine never calls; or, when ``shared``
@@ -471,11 +477,12 @@ def vault_hop(
 
     **Two classes (ADR 0216, owner ruling 2026-10-04).** :data:`VAULT_REFUSING_CLASS` is the
     REFUSING class, kept in :attr:`HopPrivilege.refusing`: the paths :func:`vault_admin_paths`
-    names, except a path another hop calls, and :data:`_TRANSIT_KEY_CONTROL_CAPS` on a Transit
-    key's own path or on a path another hop calls. Everything else is the WARNING class, at least:
-    read or list on a path another hop calls, a token shared
-    by two hops, an extra capability on a path the engine calls, and a policy name the probe cannot
-    tell from root by reading it, which means it cannot judge rather than that it saw root."""
+    names, except a path another hop calls; :data:`_TRANSIT_KEY_CONTROL_CAPS` on a Transit key's
+    own path, this hop's or another's; and any grant but read or list on another path another hop
+    calls, unless ``unmatched`` leaves sharing unknown. Everything else is the WARNING class, at
+    least: read or list on a path another hop calls, a token shared by two hops, an extra
+    capability on a path the engine calls, and a policy name the probe cannot tell from root by
+    reading it, which means it cannot judge rather than that it saw root."""
     grave: list[str] = []
     over: list[str] = []
     notes: list[str] = []
@@ -524,28 +531,28 @@ def vault_hop(
         if path in shared_paths or not extra:
             continue
         if path in reading.other_paths:
-            # A path another hop calls: only a create, update, patch, delete, sudo or root grant
-            # is in the refusing class, as on the hop's own key path above; read, list or any
-            # other grant warns. On a path that is not the key's own, such a grant is what uses
-            # the key, as update on transit/decrypt/<KEK> does (vault BACKLOG #4851).
+            # A path another hop calls (vault BACKLOG #4851). On the key's own path, the grants
+            # that create, rewrite or delete it refuse, as on the hop's own key path above. On any
+            # other, which uses the key as transit/decrypt/<KEK> does, every grant but read and
+            # list refuses, so a capability string nobody recognises fails closed.
             is_key = path in reading.transit_keys
-            control = extra & _TRANSIT_KEY_CONTROL_CAPS
+            if is_key:
+                control = extra & _TRANSIT_KEY_CONTROL_CAPS
+                what = ", which creates, rewrites or deletes another hop's key;"
+            else:
+                control = extra - _HARMLESS_ON_ANOTHER_HOPS_PATH
+                what = "; that path uses another hop's key, and"
             if control and unmatched and not is_key:
-                # Shared or not is unknown, and a shared token's grant here would only warn.
+                # Shared or not is unknown: shared, this grant would be that hop's own and warn.
                 over.append(
                     f"{path} grants {_caps(control)} on a path that uses another hop's key; it "
                     f"warns rather than refuses because whether {', '.join(unmatched)} holds this "
                     "same token is unknown, a token not having been read"
                 )
-            elif control and is_key:
-                grave.append(
-                    f"{path} grants {_caps(control)}, which creates, rewrites or deletes another "
-                    "hop's key; the engine calls it only with that hop's token"
-                )
             elif control:
                 grave.append(
-                    f"{path} grants {_caps(control)}; that path uses another hop's key, and the "
-                    "engine calls it only with that hop's token"
+                    f"{path} grants {_caps(control)}{what} the engine calls it only with that "
+                    "hop's token"
                 )
             if extra - control:
                 over.append(
@@ -554,6 +561,7 @@ def vault_hop(
                 )
         else:
             grave.append(f"{path} grants {_caps(extra)}; the engine never calls it")
+    unjudged: list[str] = []
     for other_hop, other in (shared or {}).items():
         for path in other.required:
             if path in reading.required:
@@ -576,12 +584,13 @@ def vault_hop(
                     f"(read on this hop; {other_hop}'s own read of it failed)"
                 )
             elif path not in reading.capabilities:
-                over.append(
+                # Nothing was seen there, so it is a part not read, not an over-grant.
+                unjudged.append(
                     f"the same token serves {other_hop}, whose read of {path} failed, so the "
                     "grant there was not judged on either hop"
                 )
 
-    unread = list(reading.problems)
+    unread = [*reading.problems, *unjudged]
     if not reading.looked_up and reading.capabilities:
         # The policy names come from lookup-self, so without it a write of the token's own
         # policies was never asked about (vault BACKLOG #4851). Said, so a reading that is
@@ -647,8 +656,11 @@ def vault_hops(
 ) -> list[HopPrivilege]:
     """Judge every Vault hop, each against the union of grants of every hop that holds its token.
 
-    Two hops hold one token when lookup-self named the same token for both (``same_token_as``); a
-    reading that could not name its token is judged alone."""
+    Two hops hold one token when lookup-self named the same token for both (``same_token_as``). A
+    reading that could not name its token is judged alone, and it also leaves every other hop's
+    sharing unknown, which turns another hop's refusal for a grant on a path only the unnamed hop
+    calls, other than a Transit key's own path, into a warning (``unmatched`` in
+    :func:`vault_hop`)."""
     hops: list[HopPrivilege] = []
     for consumer, reading in zip(consumers, readings, strict=True):
         others = [

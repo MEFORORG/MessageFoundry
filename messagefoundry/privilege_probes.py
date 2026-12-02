@@ -448,15 +448,21 @@ def read_vault_token(
     )
 
 
-#: Every module :func:`probe_vault` and :func:`read_vault_token` import lazily, and hvac, which the
-#: Vault clients they build import. :func:`preload_vault_probe_imports` imports them all.
+#: Modules the Vault probe imports lazily, on its own thread: at least those :func:`probe_vault`,
+#: :func:`read_vault_token` and their failure classifiers import, and those the Vault clients they
+#: build import. :func:`preload_vault_probe_imports` imports them.
 _VAULT_PROBE_IMPORTS = (
+    "messagefoundry.auth.ldap",
     "messagefoundry.config.secretprovider",
     "messagefoundry.config.secretprovider_vault",
     "messagefoundry.config.tls_policy",
+    "messagefoundry.redaction",
     "messagefoundry.store.crypto_transit",
     "messagefoundry.store.keyprovider",
     "messagefoundry.store.keyprovider_vault",
+    "messagefoundry.transports.rest",
+    "messagefoundry.transports.strict_requests",
+    "requests",
     "hvac",
     "hvac.exceptions",
 )
