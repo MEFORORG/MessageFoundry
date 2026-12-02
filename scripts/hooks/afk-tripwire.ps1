@@ -57,7 +57,9 @@
         white space). The places where these rules differ are at least a `#` right after a `)` or
         `}`, and a block comment's open or close. THESE RULES ARE NOT EVERY WAY A SHELL READS A `#`:
         at least bypasses 1, 3 and 4 below are places where the shell's reading is none of them.
-        The words after a block comment's close are also read as a command (over-stop 11). A quoted
+        The words after a block comment's close are also read as a command, as PowerShell runs
+        them after a comment that opens a command; where the comment is inline, or the close
+        follows a space, that is over-stop 11. A quoted
         word shaped like an assignment at a command's head is read both as the program and as an
         assignment skipped. A PowerShell assignment's value is read as the command it is, at least
         for a plain variable or `$env:` name with `=` or `+=` (`$env:X = git commit`); other
@@ -71,7 +73,7 @@
         add runs, which the hook cannot see (an over-stop where it does not). A removed root
         CLAUDE.md in the engine is judged as all of its sections, and an added one by the sections
         its work-tree diff changes when the hook runs, so a write to it earlier in the same command
-        is not seen. Each such file's content goes into the commit's approval code.
+        is not seen. Each such Class C file's content goes into the commit's approval code.
         A COMMIT IN A MOVED REPOSITORY IS STOPPED, whatever it touches, at least in these forms:
         one after GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR is GIVEN A VALUE (in
         front of the command, quoted or not, exported or declared with a value, a bare assignment,
@@ -93,9 +95,10 @@
         A run of the same call that went ahead starts the count again. A hook is left out because
         the guards here deny on state that changes, such as a time budget or another session's
         files. Trailing white space and a trailing `# MEFOR-CLASS-C-OWNER-OK` comment are ignored
-        when the text is matched; any other change makes it another call. An owner turn is a user entry the transcript marks
-        human, or one with no origin whose text does not open with a tag; at least an app notice
-        with no origin passes that test too. The two denials
+        when the text is matched; any other change makes it another call. An owner turn is a user
+        entry that holds text and that the transcript marks human, or one with no origin whose text
+        does not open with a tag; at least an app notice with no origin passes that test too, and
+        an owner turn holding only an image fails it, so it starts no count again. The two denials
         have already happened by then and could not be stopped, because nothing here sees a denial
         before it happens; what is stopped is every later attempt at the same call. The first retry
         still runs, so a transient refusal can be retried once. This stop takes NO approval code: an
@@ -120,23 +123,27 @@
     every flag and the message, and an assignment in front of it), and the whole command text, less
     a marker comment that ends it and trailing white space; for a commit in a moved repository, that
     command text alone; for a merge, the repository, the merge's own words and when main went red.
-    So `--no-verify`, `-n`, `--amend`, another message on the same content, or another command
-    around the commit (one that writes a file before it is added) is another act with another code.
+    So `--no-verify`, `-n`, `--amend`, another message on the same content given on the command
+    line, or another command around the commit (one that writes a file before it is added) is
+    another act with another code. A message read from a file (`-F`, `-C`, `-t`) is in the code
+    only as those words, so another message in that file is the same act (pinned by a test).
     The file content is read when the hook runs, before the command does, so the command text is
     what binds a write the command itself makes. An act runs only when the session's MOST RECENT
     owner turn, as the same-denial tripwire reads one, holds `MEFOR-CLASS-C-OWNER-OK <code>` for it,
     and a call with several stopped acts runs only when that turn names every one of their codes.
     These approve nothing, at least: the marker in the command, in any form; an older owner turn
-    while a later one parses; a peer's message, a subagent's brief, a meta or injected entry, an
-    AskUserQuestion answer (a tool result); and an owner turn older than the transcript tail read.
+    while a later one with text parses; a peer's message, a subagent's brief, a meta or injected
+    entry, an AskUserQuestion answer (a tool result); and an owner turn older than the transcript
+    tail read.
     ONE CODE MAY COVER MORE THAN ONE RUN, AND MORE THAN ONE ACT. It releases every run of its act
-    until the owner's next turn; for a commit, HEAD is in the code, so a commit that ran moves HEAD
-    and the next one is another act. At least two cases give one code to acts with other content:
-    a commit in a moved repository, whose code holds no HEAD and no index (bypass 6), and a commit
-    on an unborn branch, whose code is issued without a HEAD and, for `-a`, without the work tree
-    (bypass 10). At least two things other than the owner's own turn can approve: an app notice
-    with no origin field that passes the owner-turn test, and the owner turn before the most recent
-    one, when the most recent does not parse (each pinned by a test).
+    until the owner's next turn with text; for a commit, HEAD is in the code, so a commit that ran
+    moves HEAD and the next one is another act. At least two cases give one code to acts with other content:
+    a commit in a moved repository, whose code holds no repository, HEAD or index (bypass 6), and a
+    commit whose later diff read failed after an earlier one found a Class C path, whose code
+    covers only the reads that succeeded (bypass 10). At least two things other than the owner's
+    own most recent turn can approve: an app notice with no origin field that passes the
+    owner-turn test, and the owner turn before the most recent one, when the most recent does not
+    parse or holds no text, such as an image alone (each pinned by a test).
     NOTHING APPROVES A SUBAGENT'S STOPPED ACT, at least when the payload carries `agent_id`: when
     `agent_id` reads as a non-empty string, of any form, or the payload names an agent transcript,
     the approval reads no transcript at all, never the session's own, which holds the parent's
@@ -147,13 +154,14 @@
     reads as the session's own call. A run the owner approved is recorded with outcome
     `owner-approved`, and its note opens with RAN UNDER THE OWNER'S APPROVAL and names the codes, so
     the digest, which prints the note and not the outcome, tells it from a stopped act. An act gets
-    no code, and stays stopped, at least where a diff or file read for its fingerprint fails; a
-    HEAD read that fails does not withhold the code (bypass 10).
+    no code, and stays stopped, at least where a diff or file read for its fingerprint fails, or
+    its HEAD read times out or cannot start; a HEAD read git answers with an error, as on an unborn
+    branch, does not withhold the code (bypass 10).
 
     THE REMEDY FOR AN OVER-STOP is the owner's: the approval code in the owner's own most recent
     turn, where the stop gives one and the call is not a subagent's (a repeated denial takes no
-    code, and any owner turn starts its count again); otherwise the owner removes this hook from
-    the dispatcher's list in .claude/settings.json. A session has no sanctioned way to release a
+    code, and any owner turn with text starts its count again); otherwise the owner removes this
+    hook from the dispatcher's list in .claude/settings.json. A session has no sanctioned way to release a
     stop: routing around one, through a known bypass or otherwise, is the act it is for.
 
     UNREADABLE INPUT FAILS OPEN, as the rest of this hook does: a payload, transcript, cache, git
@@ -161,7 +169,8 @@
     so on stderr. THE EXCEPTION IS THE APPROVAL, at least in part: a transcript that is missing or
     cannot be read at all approves nothing, so an act stopped on what git or the cache said stays
     stopped, and stderr says so. A transcript line that does not parse is passed over, so an
-    unreadable most recent owner turn hands the approval to the turn before it (above). Each git
+    unreadable most recent owner turn hands the approval to the turn before it (above), as one
+    holding no text does. Each git
     call is bounded at 5 seconds, all of one tool call's git calls share a 6-second budget, past
     which none is made, and the record runs in a child process bounded at 8 seconds.
 
@@ -265,8 +274,9 @@
 
     KNOWN BYPASSES, AT LEAST, numbered as BACKLOG #4408's third review round numbered them, each
     pinned as it stands by a test named test_known_bypass_<n>_...:
-      1. A PowerShell `#` right after a closing quote, a `]`, a member name or an `=` opens a
-         comment no rule here reads, so an apostrophe in it opens a quote that hides the next lines.
+      1. A PowerShell `#` at least right after a closing quote, a `]`, a member name, an `=`, a
+         comma, an operator, a variable or a number opens a comment no rule here reads, so an
+         apostrophe in it opens a quote that hides the next lines.
       2. A command substitution in an argument (`echo $(git commit ...)`, bash backticks,
          `Write-Output $(git commit ...)`) is not read as a command.
       3. A bash `#` right after a `{` inside a word (`{#x`, `a{#b`) is read as a comment, where bash
@@ -275,17 +285,22 @@
       5. A PowerShell assignment in a form the hook does not skip, at least: typed
          (`[string]$r = ...`), multiple (`$a, $b = ...`), member or index (`$o.p = ...`), and `??=`.
       6. A commit in a moved repository: its code is the command text alone, so one approval
-         releases the same text on any HEAD and with any content until the owner's next turn.
+         releases the same text on any HEAD, with any content and in any repository or directory,
+         until the owner's next turn with text.
       7. `git mv <file> <dir>` into a Class C directory, judged by its source name only, and
          `git stage`, which is not read as an add.
       8. A repository move the hook does not read, at least: the PowerShell aliases `copy`, `cp`,
          `move`, `mv` and `ren`; a chained `$null = $env:X = ...`; and a quoted `'$null'` value,
          which is read as clearing the variable but sets it.
-      9. A `bash -c` or `pwsh -Command` body identical to one read earlier in the text is skipped,
-         so a file added between the two is not judged with the second commit.
-     10. A commit on an unborn branch: the failed HEAD read still gives a code, and for `-a` the
-         work-tree read fails after the index read found a Class C file, so the code holds the index
-         alone and an approval releases whatever `-a` then commits from the work tree.
+      9. A shell body (`bash -c`, `sh -c`, `pwsh -Command`, `cmd /c` and the like) identical to
+         one read earlier in the text is skipped, so a file added between the two is not judged
+         with the second commit.
+     10. A diff read that fails after an earlier one found a Class C path: the stop is kept on what
+         was read, and the code covers only the reads that succeeded. At least on an unborn branch,
+         where the HEAD and work-tree reads fail, an approval then releases whatever `-a` or `-i`
+         commits from the work tree; a work-tree read that runs out of time may do the same on any
+         branch. On an unborn branch a commit limited to paths, without `-i`, is not judged at all:
+         its only read, against HEAD, fails first.
     Reading PowerShell text with PowerShell's own parser would close at least 1, 5 and the
     PowerShell halves of 2 and 11; that is owed, not built.
 
@@ -297,8 +312,9 @@
      12. `git commit -z` or `--null`, which git runs as a `--porcelain` dry run, is judged as a
          commit.
      13. GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR given a bash value that is never
-         exported (a bare assignment, `declare` or `readonly` without `-x`, `read`, `printf -v`)
-         marks every later commit in the text as moved, though git never sees it.
+         exported (at least a bare assignment, `declare`, `typeset`, `local` or `readonly` without
+         `-x`, `read`, `mapfile`, `readarray` and `printf -v`) marks every later commit in the text
+         as moved, though git never sees it.
      14. `git commit -a` also reads the index, so a Class C change staged and then reverted in the
          work tree, which `-a` does not commit, stops it.
     Other over-stops named above, at least: the HEAD-as-is judging of a file added earlier, a quoted
@@ -1324,9 +1340,10 @@ function Get-ClassCFingerprint([string]$Dir, [string]$GitDir, $Touched, $Files) 
     # What the stopped commit is, exactly, for its approval code: the repository, HEAD, the full
     # diff of every Class C path it would record, and the content of each Class C file staged earlier
     # in the same command. Another commit, or other content at those paths, gives another code, at
-    # least where every read this act needed succeeded. $null when a diff read fails or a file
-    # cannot be read: the act then gets no code and stays stopped. A HEAD read that fails, as on an
-    # unborn branch, does not give $null: HEAD is then left out (the header's bypass 10).
+    # least where every read this act needed succeeded. $null when a diff read fails, a file
+    # cannot be read, or the HEAD read times out or cannot start: the act then gets no code and
+    # stays stopped. A HEAD read git answers with an error, as on an unborn branch, does not give
+    # $null: HEAD is then left out (the header's bypass 10).
     $head = Invoke-TripwireGit $Dir @('rev-parse', '-q', '--verify', 'HEAD')
     if (-not $head) { return $null }
     $sb = [System.Text.StringBuilder]::new()
@@ -1729,8 +1746,8 @@ try {
             if ($c.Moved) {
                 # The repository, work tree or index the commit uses is one this hook cannot read,
                 # so it cannot tell whether the diff touches a Class C path. The code is the
-                # command's own text, with no HEAD and no index, so an approval releases this text
-                # on any HEAD and with any content (the header's bypass 6).
+                # command's own text, with no repository, HEAD or index, so an approval releases
+                # this text anywhere, with any content (the header's bypass 6).
                 & $addStop ('a commit whose repository, work tree or index the command moves (GIT_DIR, GIT_WORK_TREE, ' +
                     'GIT_INDEX_FILE or GIT_COMMON_DIR given a value, or --git-dir, --work-tree or --bare), where this ' +
                     'hook cannot read whether its diff touches a Class C path, so the commit did not run') `
@@ -1747,8 +1764,9 @@ try {
                 $list = @($change.Items) -join ', '
                 # With no fingerprint the act gets no code, so nothing can approve it. The commit's
                 # own words and the whole command text are in the act, so another flag (--no-verify,
-                # --amend, another message, a global option), or another command around the commit
-                # (one that writes a file before it is added), is another act.
+                # --amend, another message on the command line, a global option), or another command
+                # around the commit (one that writes a file before it is added), is another act. A
+                # message file's content (-F) is not in it.
                 $act = if ($change.Fingerprint) { "commit|$list|$($change.Fingerprint)|$($c.Words)|$actText" } else { '' }
                 & $addStop ("a commit whose diff touches Class C paths: $list. A diff touching a Class C path is a Class C " +
                     'tripwire, so the commit did not run') "git commit touching Class C paths: $list" $act
