@@ -217,7 +217,7 @@ this amendment records the decision.
   a slow probe on a token holding root into a pass under `enforce`. So, as before this amendment,
   elapsed time alone never turns a probe into a reading. Only the Vault client's own per-request
   timeouts end a request, as they do for the store open, and they do not end everything: at least
-  a name that does not resolve, a reply that trickles in, or a hung read of the token file holds
+  a DNS server that never answers, a reply that trickles in, or a hung read of the token file holds
   the start for as long as it lasts.
 
 The same PR also added to the refusing set this ADR's Decision lists, at least the grants that

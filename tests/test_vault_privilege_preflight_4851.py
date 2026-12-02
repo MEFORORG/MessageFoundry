@@ -295,9 +295,10 @@ def _two_hops(
     return probe
 
 
-async def test_a_slow_store_probe_holding_root_refuses_under_enforce() -> None:
-    """While the probe is held, the loop's clock is moved far ahead, so every timer is due: a
-    limit on the wait, of any length, would end it there and read it as a timeout, which warns."""
+def test_a_slow_store_probe_holding_root_refuses_under_enforce() -> None:
+    """While the probe is held, the loop's clock is moved far ahead, so every timer on the loop is
+    due: a limit on the wait timed by the event loop's clock, of any length, would end it there and
+    read it as a timeout, which warns. A private loop, so no other test's timers see the jump."""
     started, release = threading.Event(), threading.Event()
     vault = _FakeVault(caps=_least_caps(), policies=("root",))
 
@@ -307,24 +308,28 @@ async def test_a_slow_store_probe_holding_root_refuses_under_enforce() -> None:
         return _reading(vault)
 
     store = _AuditStore()
-    task = asyncio.create_task(
-        run_vault_privilege_preflight(
-            _VAULT_SETTINGS, store, enforcing=True, over_grant_accepted=False, probe=probe
+
+    async def start() -> None:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        task = asyncio.create_task(
+            run_vault_privilege_preflight(
+                _VAULT_SETTINGS, store, enforcing=True, over_grant_accepted=False, probe=probe
+            )
         )
-    )
-    loop = asyncio.get_running_loop()
-    real_time = loop.time
-    try:
-        assert await asyncio.to_thread(started.wait, 5)
-        loop.time = lambda: real_time() + 10**9  # type: ignore[method-assign]
-        for _ in range(10):
-            await asyncio.sleep(0)
-        assert not task.done()
-    finally:
-        del loop.time
-        release.set()
-    with pytest.raises(VaultPrivilegeError, match="vault.store"):
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            loop.time = lambda: real_time() + 10**9  # type: ignore[method-assign]
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            loop.time = real_time  # type: ignore[method-assign]
+            release.set()
         await asyncio.wait_for(task, 10)
+
+    with pytest.raises(VaultPrivilegeError, match="vault.store"):
+        asyncio.run(start())
     [(_, row)] = store.audits
     assert row["state"] == "over_granted" and row["refused"] is True
 
@@ -652,8 +657,10 @@ async def test_a_cancelled_start_does_not_wait_on_a_probe_thread() -> None:
     thread is a daemon of its own, so the interpreter's exit does not wait on it."""
     started = threading.Event()
     release = threading.Event()
+    ran_on: list[threading.Thread] = []
 
     def hang(consumer: VaultConsumer) -> VaultTokenReading:
+        ran_on.append(threading.current_thread())
         started.set()
         release.wait(10)
         return VaultTokenReading()
@@ -668,9 +675,10 @@ async def test_a_cancelled_start_does_not_wait_on_a_probe_thread() -> None:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 5)
-        probes = [t for t in threading.enumerate() if t.name == "vault-privilege-probe-vault.store"]
-        assert any(t.is_alive() and t.daemon for t in probes)
+        [thread] = ran_on
+        assert thread.is_alive() and thread.daemon
     finally:
+        task.cancel()
         release.set()
 
 

@@ -1303,7 +1303,7 @@ the opt-out does not lift it.
 The probes run side by side, and `serve` waits for each one to finish; the preflight never turns a
 probe into a timeout by itself. A limit on the whole wait was considered and declined (ADR 0216,
 Amendment B). Only the Vault client's own per-request timeouts end a request, as they do for the
-store open, and they do not end everything: at least a name that does not resolve, a reply that
+store open, and they do not end everything: at least a DNS server that never answers, a reply that
 trickles in, or a hung read of the token file holds the start, before any listener binds, for as
 long as it lasts. If a start is cancelled while a probe runs, the start does not wait for it, but
 the probe's thread runs on and may go on calling Vault with the token until the probe ends. A

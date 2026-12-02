@@ -203,7 +203,7 @@ async def _probe_all(
     the other: no elapsed time alone turns a probe into a reading (decision
     d20261202T202356290-48e563). Nothing here ends a probe early: only the client's own
     per-request timeouts end a request, as they do for the store open, and a hang they do not end,
-    such as a name that does not resolve or a reply that trickles in, holds the start. Each probe
+    such as a DNS server that never answers or a reply that trickles in, holds the start. Each probe
     runs on a daemon thread of its own, not the loop's default executor, so a start cancelled
     while a probe runs does not wait on it, nor does the interpreter's exit; the thread runs on,
     and may go on calling Vault with the token, until the probe ends."""
