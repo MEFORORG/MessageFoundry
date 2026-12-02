@@ -4786,6 +4786,12 @@ class AuthService:
         # caveat as _action_step_up_grants: a restart forgets the counts, and a topology that serves
         # the API from more than one process gives each process its own budget.
         self._reproof_session_failures: dict[str, tuple[int, float, str]] = {}
+        # BACKLOG #8289: stamped session hashes whose revoke the store refused, hash -> monotonic
+        # deadline (_owe_stamped_revoke). _load_session resolves none of them, so a stamp that
+        # committed before a fault refused every later write grants nothing in this process, and
+        # each load asks the store again until the revoke lands. PROCESS-LOCAL, with the caveat
+        # above: a restart forgets them, and another API process never saw them.
+        self._stamped_revokes_owed: dict[str, float] = {}
         # Where drop_reaped_reproof_counts starts its walk; it moves on one account each pass.
         self._reaped_drop_start = 0
         # Boot-time Kerberos acceptor preflight outcome (ADR 0068 §9): None = usable (or the
@@ -13480,7 +13486,11 @@ class AuthService:
         DEBUG. Its wording says the ceremony did not complete, which holds for every such caller,
         :meth:`verify_mfa`'s success writes after its rotation included (BACKLOG #5782), and names
         no window, since the rotation's own revoke happens after the window closed and a ceremony
-        may have none."""
+        may have none.
+
+        A ``stamped`` revoke the store refuses leaves the hash owed a revoke
+        (:meth:`_owe_stamped_revoke`, BACKLOG #8289), so it resolves nothing here even though its
+        row is still live in the store."""
         refused: list[str] = []
         for token_hash in (old_hash, new_hash):
             if token_hash is None:
@@ -13489,6 +13499,10 @@ class AuthService:
                 await self._store.revoke_session(token_hash)
             except _session_write_errors() as exc:
                 refused.append(type(exc).__name__)
+                if stamped:
+                    # BACKLOG #8289: the stamp may have committed, so the hash is ended here,
+                    # where no later store write is needed, and the store is asked again.
+                    self._owe_stamped_revoke(token_hash)
             else:
                 self._forget_reproof_counts((token_hash,))
         outcome = (
@@ -14003,6 +14017,52 @@ class AuthService:
             return False
         return user is not None and not user.disabled
 
+    def _owe_stamped_revoke(self, token_hash: str) -> None:
+        """Record that the store refused to revoke a stamped ``token_hash`` (BACKLOG #8289).
+
+        A ceremony's stamp window revokes the hash it stamped when anything raises before the
+        rotation. Under a fault where the stamp's write committed and then raised, and every later
+        write is refused, that revoke is refused too, and the row would stay live, stamped and
+        unrotated. This revoke needs no store write: :meth:`_load_session` resolves the hash to
+        nothing from here on, in this process, and asks the store again on each load
+        (:meth:`_pay_owed_revoke`). Kept for one absolute session lifetime, which no session row
+        outlives; expired entries are dropped here, so the map holds only refusals that recent."""
+        now = time.monotonic()
+        for owed, deadline in list(self._stamped_revokes_owed.items()):
+            if deadline <= now:
+                del self._stamped_revokes_owed[owed]
+        self._stamped_revokes_owed[token_hash] = now + self._settings.session_absolute_hours * 3600
+
+    async def _pay_owed_revoke(self, token_hash: str) -> bool:
+        """Whether ``token_hash`` is owed a stamped revoke (:meth:`_owe_stamped_revoke`), so it
+        resolves nothing. Each call asks the store to revoke it again; once that lands the debt is
+        dropped, since the store row now refuses it by itself. A refusal that
+        :func:`_session_write_errors` names keeps the debt and is logged at DEBUG, since a fault
+        that refuses it refuses much else too; any other exception propagates, as from the store's
+        own read below. The log names the session's 12-character ref only."""
+        deadline = self._stamped_revokes_owed.get(token_hash)
+        if deadline is None:
+            return False
+        if deadline <= time.monotonic():
+            self._stamped_revokes_owed.pop(token_hash, None)
+            return False
+        try:
+            await self._store.revoke_session(token_hash)
+        except _session_write_errors() as exc:
+            _log.debug(
+                "auth: session %s is still owed a revoke the store refused (%s)",
+                token_hash[:_SESSION_REF_LEN],
+                type(exc).__name__,
+            )
+            return True
+        self._stamped_revokes_owed.pop(token_hash, None)
+        self._forget_reproof_counts((token_hash,))
+        _log.info(
+            "auth: session %s, whose stamped revoke the store had refused, is now revoked",
+            token_hash[:_SESSION_REF_LEN],
+        )
+        return True
+
     async def _load_session(self, token_hash: str) -> SessionRecord | None:
         """The session ``token_hash`` names, or ``None`` (BACKLOG #2592). The ONLY reader of
         ``AuthStore.get_session`` in this service; ``tests/test_session_seal.py`` holds that.
@@ -14013,7 +14073,12 @@ class AuthService:
         :meth:`_session_seal_failed`, which ends it. On a keyless store there is no seal to check.
 
         The account's session epoch is checked where the account is read, in
-        :meth:`identity_for_token` and :meth:`list_sessions`, so this costs no extra statement."""
+        :meth:`identity_for_token` and :meth:`list_sessions`, so this costs no extra statement.
+
+        ``None`` too, with no read, for a hash still owed a stamped revoke the store refused
+        (BACKLOG #8289); see :meth:`_pay_owed_revoke`."""
+        if await self._pay_owed_revoke(token_hash):
+            return None
         try:
             session = await self._store.get_session(token_hash)
         except RowSealError:
