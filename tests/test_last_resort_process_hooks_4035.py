@@ -443,6 +443,57 @@ async def test_the_supervisor_reads_the_summary_past_a_late_unraisable_line(
     assert "last-resort" not in refusal and _config_preflight.SUMMARY_PREFIX not in refusal
 
 
+async def test_the_supervisor_falls_back_to_the_last_line_without_a_summary(
+    tmp_path: Path,
+) -> None:
+    """A child that dies before its summary, here by ``os._exit``, writes no prefixed line; the
+    supervisor reports its last line instead."""
+    from messagefoundry.pipeline.supervisor import preflight_shard_config
+
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "graph.py").write_text(
+        textwrap.dedent(
+            """
+            import os, sys
+            sys.stderr.write("exits-before-summary-4035\\n")
+            sys.stderr.flush()
+            os._exit(5)
+            """
+        ),
+        encoding="utf-8",
+    )
+    refusal = await preflight_shard_config(str(config))
+    assert refusal is not None
+    assert "(exits-before-summary-4035)" in refusal, refusal
+
+
+def test_the_preflight_summary_is_one_write(
+    stock_hooks: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``print`` writes the text and the newline apart, and another thread's hook line could land
+    between them; the summary goes out in one write."""
+    from messagefoundry.pipeline import _config_preflight
+
+    writes: list[str] = []
+
+    class _Recorder:
+        def write(self, text: str) -> int:
+            writes.append(text)
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "graph.py").write_text('raise ValueError("refused on purpose")\n', "utf-8")
+    monkeypatch.setattr(sys, "stderr", _Recorder())
+    assert _config_preflight.main(["preflight", str(config)]) == _config_preflight.EXIT_OTHER
+    summaries = [w for w in writes if w.startswith(_config_preflight.SUMMARY_PREFIX)]
+    assert len(summaries) == 1 and summaries[0].endswith("\n"), writes
+
+
 def test_the_sandbox_worker_child_installs_the_hooks_and_reports_redacted() -> None:
     """The worker manipulates fd 0 and fd 1, so its ``main`` runs in a child. Its stdin is the null
     device, so ``main`` reads EOF and returns; an object whose ``__del__`` raises is then collected

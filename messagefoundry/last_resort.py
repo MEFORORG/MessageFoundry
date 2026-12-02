@@ -208,8 +208,9 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
     render a field value. The line never reaches a log handler, so it then takes one of the
     handlers' passes itself, :func:`~messagefoundry.secretscrub.scrub_credentials`, run in a fresh
     context so a caller's DSN-reading switch does not narrow it. It does NOT take every pass a
-    handler applies: at least the query-parameter pass, the binary-carriage pass and the key-block
-    mask are not run, and :func:`safe_exc` has already rewritten a key block's markers by then. CR,
+    handler applies: at least the query-parameter pass and the binary-carriage pass are not run,
+    and a private-key block's body is not masked, because :func:`safe_exc` has already rewritten
+    the block's markers before any key-block pass can find them. CR,
     LF and the other control characters are escaped, so the line stays one line. Where the stream
     refuses a character, as a strict cp1252 stream does, the line is written again as ASCII with
     backslash escapes rather than dropped.
@@ -220,9 +221,8 @@ def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
     thread forever. A buffered stream raises on a reentrant write rather than waiting, which is the
     path the stdlib default takes too. Writing at once, rather than from a reporter thread, keeps a
     report made during interpreter shutdown, and keeps the order the default had relative to other
-    stderr output. That order puts a report made after the config-preflight child's summary, from an
-    ``atexit`` callback for one, below the summary, so the supervisor finds the summary by its
-    prefix, not by its position. The cost is that a configured log handler, the forwarder included,
+    stderr output, so a report can follow a child's last line of its own: see
+    :data:`messagefoundry.pipeline._config_preflight.SUMMARY_PREFIX`. The cost is that a configured log handler, the forwarder included,
     does not see the line. Where stderr is None, as under ``pythonw``, nothing is written, as with
     the default.
 

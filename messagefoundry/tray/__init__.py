@@ -23,9 +23,9 @@ that ``tray/logscrub.py`` composes for ``tray.log`` (amendment 2026-09-27), and
 ``messagefoundry.tls_sigalgs``, the signature-scheme narrower ``tray/probe.py`` applies to its TLS
 contexts (amendment 2026-10-20, BACKLOG #3414). ``tray/config.py`` also
 imports the stdlib-only ``messagefoundry.api_tls_source``, which the ADR does not list, and
-``tray/__main__.py`` imports ``messagefoundry.last_resort``, which imports the standard library,
-``messagefoundry.redaction``, ``messagefoundry.controlchars`` and ``messagefoundry.secretscrub``,
-for the process-wide last-resort hooks (BACKLOG #4035). The ADR does not list that one either. The
+``tray/__main__.py`` imports ``messagefoundry.last_resort``, for the process-wide last-resort
+hooks (BACKLOG #4035). It imports at least the standard library and ``messagefoundry.redaction``;
+the full list is at the top of that module. The ADR does not list that one either. The
 package must never import ``pipeline``/``store``/``transports``/``config``/``api`` (beyond the
 Pydantic models the apiclient returns), PySide6, or FastAPI.
 
