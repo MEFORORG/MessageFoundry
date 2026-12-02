@@ -782,10 +782,11 @@ def test_ci_wires_both_halves(needle: str, why: str) -> None:
 
 # ---------------------------------------------------------------------------------------------------
 # THE TIER'S LEGS, CHECKED FROM OUTSIDE THE TIER. ci.yml's `changes` job builds `tooling_matrix` from
-# the ubuntu list `TU`, and derives the windows list `TW` from it, so a shard dropped from `TU` is
-# dropped on both systems. tests/test_ci_tooling_gate.py checks the legs too, but that file runs in
-# one shard of the tier, so the edit that drops its own shard drops the check. These run on the
-# engine legs, which a ci.yml edit always sets `code=true` for.
+# the ubuntu list `TU`, and derives the windows list `TW` from it, so a test shard dropped from `TU`
+# is dropped on both systems. tests/test_ci_tooling_gate.py checks the legs too, but that file runs
+# in one test shard of the tier, so an edit that drops that test shard drops the check. These run on
+# the engine legs, which a ci.yml edit always sets `code=true` for. They check the matrix the step
+# emits, and not the `tooling` output or how the `tooling` job uses the matrix.
 #
 # THE LEGS ARE SPELLED OUT HERE, not imported from that file, so one edit cannot move both.
 # ---------------------------------------------------------------------------------------------------
@@ -804,7 +805,17 @@ def bash_path(tmp_path_factory: pytest.TempPathFactory) -> str:
 def _changes_step() -> str:
     """The `changes` job's detector step, read from the workflow once per process."""
     steps = yaml.safe_load(_CI.read_text(encoding="utf-8"))["jobs"]["changes"]["steps"]
-    return str(next(step["run"] for step in steps if step.get("id") == "f"))
+    found = [str(step["run"]) for step in steps if step.get("id") == "f"]
+    assert len(found) == 1, f"expected one `changes` step with id `f`, found {len(found)}"
+    return found[0]
+
+
+def _assert_legs(legs: list[tuple[str, str, str]], expected: list[tuple[str, str, str]]) -> None:
+    """The check itself, shared with its control so that the control cannot pass without it."""
+    assert legs == expected, (
+        f"ci.yml's `tooling_matrix` is not the legs the tier needs: {legs}, expected {expected}. If "
+        "the test shard count moved on purpose, move the legs in this file with it"
+    )
 
 
 def _tooling_legs(
@@ -812,10 +823,14 @@ def _tooling_legs(
 ) -> list[tuple[str, str, str]]:
     """Run the step and return its `tooling_matrix` legs as sorted (os, shard, of).
 
-    ``git`` is a shell function printing ``changed``, the only answer the step asks git for.
+    ``git`` is a shell function that answers the step's one diff with ``changed`` and fails on any
+    other call.
     """
     path = cwd / "changes.sh"
-    stub = "git() { printf '%s\\n' \"$CHANGED_PATH\"; }\n"
+    stub = (
+        'git() { [ "$*" = "diff --name-only --no-renames base...HEAD" ] || '
+        '{ echo "unexpected: git $*" >&2; return 1; }; printf \'%s\\n\' "$CHANGED_PATH"; }\n'
+    )
     path.write_text(stub + script, encoding="utf-8", newline="\n")
     plant_lists(cwd)
     out = cwd / "gh_output"
@@ -832,8 +847,8 @@ def _tooling_legs(
         cwd=str(cwd),
         env=env,
         capture_output=True,
-        # Under pytest-timeout's 60 seconds, so this error fires before that one ends the process.
-        timeout=45,
+        # Under the lowest per-test cap a leg sets (60 seconds), which also covers fixture setup.
+        timeout=30,
         check=False,
     )
     assert proc.returncode == 0, (
@@ -873,10 +888,7 @@ def test_the_tooling_matrix_has_every_leg(
     legs = _tooling_legs(
         bash_path, tmp_path, _changes_step(), event=event, repo=repo, changed=changed
     )
-    assert legs == expected, (
-        f"ci.yml's `tooling_matrix` is not the whole tier on {event}: {legs}. If the shard count "
-        "moved on purpose, move these legs with it"
-    )
+    _assert_legs(legs, expected)
 
 
 @pytest.mark.parametrize("leg", _UBUNTU_LEGS + _WINDOWS_LEGS, ids=lambda leg: f"{leg[0]}-{leg[1]}")
@@ -902,7 +914,8 @@ def test_a_dropped_tooling_leg_is_seen(
     gone = {leg, ("windows-2025", shard, of)}
     whole = _UBUNTU_LEGS + _WINDOWS_LEGS
     assert legs == [kept for kept in whole if kept not in gone], "the cut did not take as planted"
-    assert legs != whole
+    with pytest.raises(AssertionError, match="is not the legs the tier needs"):
+        _assert_legs(legs, whole)
 
 
 # ---------------------------------------------------------------------------------------------------
