@@ -6524,13 +6524,18 @@ def _render_if_test(edit: dict[str, Any], *, is_async: bool = False) -> str:
     )
 
 
-def _render_template(edit: dict[str, Any], *, is_async: bool = False) -> str:
+def _render_template(
+    edit: dict[str, Any], *, is_async: bool = False, body_unit: str = "    "
+) -> str:
     """Render an ADR 0106 structure/flow template to native Python source (LF-joined) for the paste path.
 
     Control templates seed a ``pass`` body (an empty suite is invalid Python); on readback the recognizer
-    splits the header into a control row + a ``pass`` code row, and further steps drop into that body."""
-    # Rendered at a 4-space "capture indent" (control bodies at 8): the paste path wraps the block in
-    # ``def _f():`` and needs an indented body, then re-indents from this base to the anchor's suite.
+    splits the header into a control row + a ``pass`` code row, and further steps drop into that body.
+    ``body_unit`` is the one level a control body adds; the caller passes a tab for a tab-indented suite."""
+    # Rendered at a 4-space "capture indent" (control bodies one ``body_unit`` deeper): the paste path wraps
+    # the block in ``def _f():`` and needs an indented body, then swaps this base for the anchor's suite
+    # indent, keeping each line's extra whitespace as written -- so the unit must match the suite's style.
+    body = f"    {body_unit}pass"
     template = edit.get("template")
     if template == "filter":
         return "    return []"
@@ -6550,9 +6555,9 @@ def _render_template(edit: dict[str, Any], *, is_async: bool = False) -> str:
         seg = edit.get("segment_id")
         if not isinstance(seg, str) or not seg:
             raise LensRewriteError("template 'for_each' requires a 'segment_id'")
-        return f"    for i in range(1, msg.count_segments({_str_lit(seg)}) + 1):\n        pass"
+        return f"    for i in range(1, msg.count_segments({_str_lit(seg)}) + 1):\n{body}"
     if template == "if":
-        return f"    if {_render_if_test(edit, is_async=is_async)}:\n        pass"
+        return f"    if {_render_if_test(edit, is_async=is_async)}:\n{body}"
     if template == "route":
         # ADR 0076 Amendment D — the router palette's "Route to handler(s)". An empty list is a
         # deliberate ``return []``: routed nowhere, the store disposition UNROUTED (logged, never dropped).
@@ -6584,10 +6589,16 @@ def _apply_insert_template(
     vocabulary name (``Send``); if the module does not already have it in scope its import is injected
     (idempotent), the same §6 H exception the wrapper insert uses. (Else If / Else are a clause-append —
     a separate ADR 0106 insert path.)"""
-    block = _render_template(edit, is_async=is_async)
-    result = _apply_paste_block(
-        src, line_start, line_end, {"block": block, "position": edit.get("position", "after")}
+    position = edit.get("position", "after")
+    # A tab-indented suite gets a tab-indented template body; the paste re-base below swaps only the
+    # capture prefix, so a 4-space unit would land as tab-plus-spaces (BACKLOG #7235).
+    anchor_indent = _paste_anchor_indent(
+        _physical_lines_keepends(src), line_start, line_end, str(position)
     )
+    block = _render_template(
+        edit, is_async=is_async, body_unit="\t" if "\t" in anchor_indent else "    "
+    )
+    result = _apply_paste_block(src, line_start, line_end, {"block": block, "position": position})
     # The paste path does not inject imports; ``Send`` is the only template symbol that needs one. The
     # imports are unchanged by the body splice, so the original module's last-import line still points
     # at the right insertion point in ``result``.
@@ -6649,9 +6660,10 @@ def _apply_insert_clause(
 ) -> str:
     """Append an ADR 0106 ``elif``/``else`` clause to the ``if`` chain anchored at ``line_start``.
 
-    A **pure line-insert**: the new clause (header + a seeded ``pass`` body, at the ``if``'s own indent)
-    is spliced in — an ``elif`` before an existing ``else:`` (or at the chain's end when there is none),
-    an ``else`` only at the end. No existing byte is touched, so every other row round-trips unchanged;
+    A **pure line-insert**: the new clause is spliced in -- a header at the ``if``'s own indent, and a
+    seeded ``pass`` body at the indent of the ``if``'s first body line, or one unit deeper for an inline
+    body. An ``elif`` goes before an existing ``else:`` (or at the chain's end when there is none), an
+    ``else`` only at the end. No existing byte is touched, so every other row round-trips unchanged;
     the caller's re-parse gate (:func:`_assert_reparses`) is the validity backstop. Refuses (zero change)
     when there is no ``if`` at the anchor, or an ``else`` is requested but the chain already has one."""
     clause = edit.get("clause")
@@ -6679,12 +6691,25 @@ def _apply_insert_clause(
 
     lines = _physical_lines_keepends(src)
     term = _dominant_terminator(src)
-    indent = " " * top.col_offset
+    # Copy the source's own whitespace rather than build it from ``col_offset``: a column counts a tab
+    # as one, so ``" " * col_offset`` mis-indents a tab-indented ``if`` and the edit is refused.
+    indent = _leading_ws(lines[top.lineno - 1])
+    first = top.body[0].lineno
+    body_indent = _leading_ws(lines[first - 1])
+    # Copy the body's indent only when its first statement starts a real suite line. An inline body
+    # (``if x: y``, including after a multi-line test) or one on a backslash continuation has no suite
+    # line to copy, so add one unit in the if's own style.
+    if (
+        len(body_indent) != top.body[0].col_offset
+        or len(body_indent) <= len(indent)
+        or lines[first - 2].rstrip("\r\n").endswith("\\")
+    ):
+        body_indent = indent + ("\t" if "\t" in indent else "    ")
     if clause == "elif":
         header = f"{indent}elif {_render_if_test(edit, is_async=isinstance(handler_node, ast.AsyncFunctionDef))}:{term}"
     else:
         header = f"{indent}else:{term}"
-    new_lines = [header, f"{indent}    pass{term}"]
+    new_lines = [header, f"{body_indent}pass{term}"]
 
     if has_else:
         # An ``elif`` slots in BEFORE the ``else:`` header (elif cannot follow else).

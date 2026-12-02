@@ -353,18 +353,29 @@ _SPELLING_WORDS = (
 )
 
 
+#: What the row says for a definite verdict whose every definite finding is one the check marks
+#: unconfirmed (vault BACKLOG #6063): at least a missing entry in a sticky shared folder, and a
+#: type or write-bit finding on a file the path continues past. It describes the condition only;
+#: what the engine does with it is the row's outcome, for the mode in force. No semicolon, as above.
+_UNCONFIRMED_WORDS = (
+    "has a condition the check treats as unsafe but did not confirm lets anyone replace it, such "
+    "as a missing entry in a shared sticky folder, or a file the path continues past that is not a "
+    "regular file or that a group or other can write"
+)
+
+
 def _path_words(path_ok: bool | None, check: PathVerdict | None) -> str:
     """The row's words for the path verdict. A definite verdict with any path-wide definite finding
     (kind ``path``) is a spelling refusal, whatever else was found: the engine's fix for it is the
-    move and respell, as its own refusal says."""
+    move and respell, as its own refusal says. One whose definite findings are all unconfirmed
+    (``ChainFinding.unconfirmed``) is not called replaceable."""
     from messagefoundry.auth.anchor_path import PATH
 
-    if (
-        path_ok is False
-        and check is not None
-        and any(f.insecure and f.kind == PATH for f in check.findings)
-    ):
+    definite = [f for f in check.findings if f.insecure] if check is not None else []
+    if path_ok is False and any(f.kind == PATH for f in definite):
         return _SPELLING_WORDS
+    if path_ok is False and definite and all(f.unconfirmed for f in definite):
+        return _UNCONFIRMED_WORDS
     return _PATH_WORDS[path_ok]
 
 
@@ -423,13 +434,26 @@ def _tls_row(
     There is no WARN status, and MANUAL is the one that means "a person must confirm this" without
     failing the run.
 
-    **An anchor reports its ACL and path verdict.** Only owner-only and not replaceable earns PASS.
-    The verdict belongs to the account that ran ``verify``, not the service account, and the row says
-    so: the path check trusts its own account as the engine's.
+    **An anchor reports its ACL and path verdict.** Only owner-only and not replaceable earns PASS,
+    and only where this read finds no pin mismatch. The verdict belongs to the account that ran
+    ``verify``, not the service account, and the row says so: the path check trusts its own account
+    as the engine's.
+
+    **The row reads the anchor a second time, after the engine's read built the context** (vault
+    BACKLOG #6063). Where this read is one the engine would refuse in the mode in force, a pin
+    mismatch or, at ``enforce``, a definite ACL or path finding, the row stays MANUAL and says the
+    engine would refuse it, never that it loads it. A pin is shown as matching only where this read
+    matched it.
 
     Returns the opener too, or ``None`` when it did not build, so ``fed.idp_revocation`` reads the
     same context rather than building and checking the anchor a second time (BACKLOG #1923)."""
-    from messagefoundry.auth.trust_anchors import ANCHOR_DIGEST, evaluate_anchor, oidc_anchor_spec
+    from messagefoundry.auth.trust_anchors import (
+        ANCHOR_DIGEST,
+        evaluate_anchor,
+        oidc_anchor_spec,
+        verdict_refusal,
+    )
+    from messagefoundry.config.settings import SecurityEnforcement
 
     rid, title = _TLS_ROW
     ca = settings.auth.oidc_tls_ca_cert_file
@@ -459,16 +483,16 @@ def _tls_row(
         ), opener
     check = verdict.path_check
     account = check.engine if check is not None and check.engine else "the account running verify"
+    pin_words = {None: "not set", True: "matches", False: "does not match"}[verdict.pin_ok]
     evidence = (
-        f"{ANCHOR_DIGEST}={verdict.fingerprint}; pin="
-        f"{'not set' if verdict.pin_ok is None else 'matches'}; "
+        f"{ANCHOR_DIGEST}={verdict.fingerprint}; pin={pin_words}; "
         f"acl={_ACL_WORDS[verdict.acl_ok]}; path={_path_words(verdict.path_ok, check)}; checked as {account}"
     )
     caller = (
         f" Checked as {account}, not as the service account, and the path check trusts the "
         "account it runs as. Run verify as the service account to read the engine's own answer."
     )
-    if verdict.acl_ok is True and verdict.path_ok is True:
+    if verdict.acl_ok is True and verdict.path_ok is True and verdict.pin_ok is not False:
         return CheckResult(
             rid,
             title,
@@ -477,13 +501,24 @@ def _tls_row(
             "replaceable through its path." + caller,
             evidence=evidence,
         ), opener
+    # The opener built, so the engine's own read passed. Where this second read is one the engine
+    # refuses in the mode in force, the row must not say the engine loads it (vault BACKLOG #6063).
+    enforcing = settings.security.enforcement is SecurityEnforcement.ENFORCE
+    refused = spec is not None and verdict_refusal(spec, verdict, enforcing=enforcing) is not None
+    outcome = (
+        "On this second read the engine would refuse it at this [security].enforcement setting, "
+        "though its own read let the context build, so the file or its path may have changed "
+        "between the two reads. A person must confirm it."
+        if refused
+        else "The engine loads it without refusing at this [security].enforcement setting, so a "
+        "person must confirm it."
+    )
     return CheckResult(
         rid,
         title,
         Status.MANUAL,
         f"pinned to {ca}, but ACL: {_ACL_WORDS[verdict.acl_ok]}; path: "
-        f"{_path_words(verdict.path_ok, check)}. The engine loads it without refusing at this "
-        "[security].enforcement setting, so a person must confirm it." + caller,
+        f"{_path_words(verdict.path_ok, check)}. {outcome}" + caller,
         evidence=evidence,
     ), opener
 
