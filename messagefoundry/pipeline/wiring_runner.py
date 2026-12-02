@@ -1482,8 +1482,9 @@ _PENDING_STOP_SETTLE_SECONDS = 10.0
 #: promptly a cut and a redo, and the DICOM cut hazard (Database guards its own row step). The
 #: bound honours the caller's cancel: a hung stop is cut here and then hangs in the unbounded
 #: registry_runner.stop() that Engine.stop() runs later in its sequence, after its other stop
-#: steps, which covers the rest. It saves no shutdown time on that path; it ADDS up to its own
-#: length there.
+#: steps, which covers the rest, unless that Engine.stop() holds a cancel of its own, which
+#: bounds its graph stop too (BACKLOG #8190). It saves no shutdown time on that path; it ADDS up
+#: to its own length there.
 _CANCELLED_STOP_GRACE_SECONDS = 2.0
 
 
@@ -3964,13 +3965,6 @@ class RegistryRunner:
 
     def inbound_running(self, name: str) -> bool:
         return name in self._sources
-
-    @property
-    def stop_may_wait_on_an_inbound(self) -> bool:
-        """Whether :meth:`stop` may wait on an inbound's stop: an inbound is still registered, or
-        the reload lock is held, so a reload or a per-connection call may be starting or stopping
-        one. False means that stop's source phase has nothing to join (BACKLOG #8190)."""
-        return bool(self._sources) or self._reload_lock.locked()
 
     # --- outbound operator pause: read accessors (connection controls) -------
 
