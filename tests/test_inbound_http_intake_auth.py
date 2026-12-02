@@ -142,6 +142,34 @@ def test_credential_configured_without_a_mode_is_refused() -> None:
         Http(port=8080, intake_client_subjects={PARTNER_CA: ["CN:partner.example"]})
 
 
+@pytest.mark.parametrize(
+    "mode", ["API_KEY", "apikey", "api-key", "mtls", "basic", " bearer", "a-pasted-credential"]
+)
+def test_the_listener_refuses_an_intake_auth_mode_it_does_not_know(mode: str) -> None:
+    """A Source built other than through ``Http()`` skips the factory's mode check, and the listener
+    read any mode it did not know as no authentication at all: a typo opened the intake socket to
+    every peer. It refuses instead, as the factory does, with the value withheld."""
+    with pytest.raises(ValueError, match="intake_auth must be one of") as refused:
+        HttpSource(
+            Source(
+                type=ConnectorType.HTTP,
+                name="IB_MODE",
+                settings={"host": "127.0.0.1", "port": 0, "intake_auth": mode},
+            )
+        )
+    assert repr(mode) not in str(refused.value)
+    assert "a-pasted-credential" not in str(refused.value)
+
+
+@pytest.mark.parametrize("mode", [None, "", "none", "api_key", "bearer"])
+def test_the_listener_builds_every_intake_auth_mode_it_knows(mode: str | None) -> None:
+    settings: dict[str, Any] = {"host": "127.0.0.1", "port": 0, "intake_auth": mode}
+    if mode in ("api_key", "bearer"):
+        settings["intake_api_key"] = KEY
+    source = HttpSource(Source(type=ConnectorType.HTTP, name="IB_MODE", settings=settings))
+    assert source.intake_auth == (mode or "none")
+
+
 def test_settings_are_carried_onto_the_spec() -> None:
     spec = Http(
         port=8080,
