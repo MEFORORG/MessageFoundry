@@ -603,8 +603,8 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
 
     Also refuses (vault BACKLOG #7016) an ``http_auth_user`` or ``http_auth_password`` that is
     not a string, a TOML number or boolean included: pass a ``str``, or quote the value in TOML.
-    ``env("...", cast=str)`` keeps only a plain decimal integer as written; it turns ``true`` into
-    ``"True"`` and ``1e3`` into ``"1000.0"``, and it never casts a ``default=``. It refuses a user
+    Where ``env()`` supplies a value that reads as a number or boolean, change the value: quote it
+    in the environment TOML file, or choose one that is not a number or boolean. It refuses a user
     holding anything but printable ASCII (a tab or any
     other control included) or holding a ``"`` or ending in ``\\``, and a password holding anything
     but ASCII.
@@ -650,8 +650,9 @@ def _screened_digest_credentials(s: Mapping[str, Any]) -> tuple[str, str] | None
         if value is not None and not isinstance(value, str):
             raise HttpAuthError(
                 f"{prefix}{name} must be a string, not {type(value).__name__}; pass a str or "
-                'quote the value in TOML (env("...", cast=str) keeps only a plain decimal integer '
-                "as written)"
+                "quote the value in TOML; where env() supplies a value that reads as a number or "
+                "boolean, change the value: quote it in the environment TOML file, or choose one "
+                "that is not a number or boolean"
             )
     # Blank means spaces only: a user of other whitespace takes the control refusal below.
     if not user or not password or not user.strip(" "):

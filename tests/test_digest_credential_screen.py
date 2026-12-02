@@ -90,7 +90,14 @@ def test_a_value_that_is_not_a_string_is_refused_by_setting_type_and_remedy(
     message = str(ei.value)
     # The refusal names the setting and its type, and the remedy, never the value.
     assert refused in message
-    assert 'pass a str or quote the value in TOML (env("...", cast=str) keeps only' in message
+    assert "pass a str or quote the value in TOML" in message
+    assert "where env() supplies a value that reads as a number or boolean, change the value" in (
+        message
+    )
+    assert "quote it in the environment TOML file" in message
+    # Vault BACKLOG #7016: no env() cast is offered, since a string cast rewrites a TOML boolean
+    # or a float rather than keeping the value as written.
+    assert "cast" not in message
     assert "1234" not in message and "svc" not in message
 
 
