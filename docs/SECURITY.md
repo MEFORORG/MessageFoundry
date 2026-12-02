@@ -3403,8 +3403,9 @@ throttled `approval.seal_check_unavailable` row under the actor `system` (vault 
 went unchecked, not who was refused, from where, or for which act. A route that meets it answers
 **503** with `Retry-After`; the gate's own read-back after a failed write, and the restart
 reconcile, meet the same check, try the row and answer nobody. The row is not tried when the check
-met a connection error, a timeout, or a gateway or server timeout reply (HTTP 408 or 504), so the
-refusal does not hold the store's writer lock for an audit MAC; that row is logged and paged as
+met an error that chains an `OSError` (at least a connection error, a timeout, a TLS or certificate
+refusal, a missing CA file, or a reply the HTTP client could not parse) or a gateway or server
+timeout reply (HTTP 408 or 504), so the refusal does not hold the store's writer lock for an audit MAC; that row is logged and paged as
 lost. Where it is tried, the 503 does not wait on it.
 Where it is tried it may still fail to write;
 [ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md),

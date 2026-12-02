@@ -1149,11 +1149,13 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   so where the Outage's error is a connection error, a timeout, or a gateway or server timeout
   reply (HTTP 408 or 504) (`TransitSealUnavailableError.unreachable`) the row is not tried, so the
   refusal does not hold the store's writer lock for an audit MAC; it is logged at ERROR and paged
-  as lost. Where Vault replied with any other failure the row is tried, as a task the gate tracks
+  as lost. Otherwise the row is tried, as a task the gate tracks
   and its shutdown drain waits for, which the 503 does not wait on, so no caller drops it; it may
-  still fail, and a Vault that stops replying between the check and the append
-  can still hold the lock until Transit's timeout. A failed or untried write is logged and paged
-  as the gate's other soft rows are, under the key `approval:<id>:seal-check`. Its page,
+  still fail, and a Vault that replies slowly with a failure, or stops replying between the check
+  and the append, can hold the store's writer lock until Transit's timeout, at most once per request
+  per throttle interval; before this change no append ran on this path. A failed or untried write
+  is logged and paged as the gate's other soft rows are, under the key `approval:<id>:seal-check`.
+  A write cancelled when the loop stops is logged at ERROR, not paged. Its page,
   WARNING and 503 text no longer say the request was refused, that nothing was done, or that Vault
   did not answer, as (c) item 4 requires (item 145), since the same check runs on the gate's
   read-back after a write or a release. Gaps (1) and (2) are still open, and so is at least the
