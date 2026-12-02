@@ -39,6 +39,16 @@ this line.**
   field; a failed proof read answers as the confirm page does with no proof held, the Continue, or
   the code form under the `require_action_step_up` opt-out. (`BACKLOG #5931`)
 
+### Security
+
+- **A step-up refusal continues to the path the browser sent.** A step-up route with no mapped
+  continuation built its `next` from the decoded path, so an encoded `/` in an id became a
+  separator: `POST /ui/dead-letters/A%2FB/replay` continued, after the re-auth, to the replay of
+  connection `A`'s destination `B`. The continuation is now the path as sent, still
+  percent-encoded, as the new-address continuation already builds it. A path the browser would
+  rewrite before following the redirect, such as one with an encoded `/`, `.` or `\`, continues
+  to the account page instead. A seam change. (`BACKLOG #3771`)
+
 ### Changed
 
 - **A refused account read on a user page answers a console page, not raw JSON.** Where the page
