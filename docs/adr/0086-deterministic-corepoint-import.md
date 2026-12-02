@@ -194,15 +194,18 @@ the message Corepoint built.
 On the step 1 path, that is in a list the whole-list gate of §2(b‴) does not fully understand, a
 role-parsed `MsgSend` now sends only when its handle is in the set the handle scan holds
 (`_message_handles` in `corepoint_import.py`): the list's single input handle and its whole-tree
-clones. Of the statements that replace a tree, the scan counts two, each on a `<Line>`: a
-role-parsed `MsgTreeCopy` whose destination it reads as a whole tree (a handle, or a path in that
-handle that `_is_root_path` reads as the root), and a role-parsed `MsgCreate`. A handle overwritten
-that way from outside the clone set drops out of the set, and so does every handle cloned from it,
-a clone made before the overwrite included; when the input is overwritten from outside the clone
-set, nothing is held. Other things empty the whole set too, at least a list with no single input
-handle, a statement on an element other than a `<Line>`, and the shapes of those two verbs the
-limits list under §2(b.4) names. A replacement the scan does not count leaves the handle held; the
-gaps below name some. A role-parsed send of anything outside the set renders as a TODO marker and
+clones. The overwrites the scan counts include at least a role-parsed `MsgTreeCopy` whose
+destination it reads as a whole tree, and a role-parsed `MsgCreate`, each on a `<Line>`, under any
+spelling of the handle that differs only in case, and from any source outside the clone set
+(`_message_handles` is the statement of record). A handle so overwritten drops out of the set.
+The scan empties the whole set where `_message_handles` returns an empty pair, at least: when
+`_label_statement` names a statement on an element other than a `<Line>`; on its returns for a
+`MsgTreeCopy` or `MsgCreate` whose replaced tree it cannot name; when the input itself is
+overwritten from outside the clone set (the `source.casefold() in foreign` return); and when the
+list has no single input handle (`len(inputs) != 1`). Any other replacement of a handle may leave
+it held, so a role-parsed send of it stays live and sends the unchanged input; the gaps below give
+examples. A
+role-parsed send of anything outside the set renders as a TODO marker and
 `raise NotImplementedError(...)` at the send site: another handle, a `$variable`, a partial path,
 or no handle. A `Try` whose body holds such a raise gains an `except NotImplementedError: raise` arm
 ahead of its `Catch` arms, so a `Catch` cannot swallow it. The destination stays declared and the
@@ -224,27 +227,24 @@ At least these gaps remain:
   the exporter meant: so is text holding a `<...>` run or an entity, a legacy one with no
   semicolon included. There a `MsgSend` is refused like a send of an unknown handle, a field write
   the flat reading would map is left unmapped, and the handle scan counts the send as a delivery of
-  no known handle and a `MsgTreeCopy` or a `MsgCreate` as holding nothing.
+  no known handle and a `MsgTreeCopy` or a `MsgCreate` as holding nothing (the `_unread_markup`
+  branch of `_message_handles`).
 - A field write that takes the flat reading checks no handle: the flat reading keeps only a path's
   leaf, so `ItemClear %OUT/PID-19`, read flat, writes `msg`, even in a list that delivers two
   handles. `ItemClear %OUT/MSH-2` and `ItemClear %OUT/OBX-5`, read flat, also map onto `msg`.
-- On a `<Line>`, the handle scan counts no replacement of a held handle's tree but the two above.
-  A `<Line>` that replaces it any other way leaves it held, so a role-parsed send of it on the step
-  1 path stays live and sends `msg` where Corepoint sends the replaced tree. Known misses include at
-  least a `MsgParse` or `MsgLoad` into the handle, role-parsed or markup-free, an `ItemCopy` of a
-  root into it, and a role-parsed `MsgTreeCopy` into it whose destination path carries a suffix
-  inside the path span that `_is_root_path` does not cut off, such as `%ADT/ [replace]` or
-  `%ADT/*`, which it reads as a node rather than the root. A suffix after ` (`, such as
-  `%ADT/ (replace)`, is cut off, so that copy is counted. A `MsgTreeMerge` into the handle and a
-  copy into a node inside it are not counted either: the limits list under §2(b.4) treats them as
-  writes into the tree, which the render leaves a TODO, so the message sent lacks them. A
-  markup-free send is not gated by the scan's held handles at all (the first gap above).
+- A replacement of a handle the scan does not count may leave the handle held, so a role-parsed
+  send of it on the step 1 path stays live and sends the unchanged input where Corepoint sends the
+  replaced tree. Known examples include at least a `MsgParse` or a `MsgLoad` into the handle, an
+  `ItemCopy` of a root into it, a `MsgTreeCopy` into a root path carrying a suffix the scan reads
+  as a node, a `MsgTreeMerge` into it, and a statement on an element other than a `<Line>`. Do not
+  rely on the scan to catch a replacement it does not list (`_message_handles` says what it
+  counts). A markup-free send is not gated by the scan's held handles at all (the first gap above).
 - The handle scan does not see statement order or branches. A send that runs before its clone is
   made, or a clone made on one branch only, still counts as `msg`. The same blindness over-refuses
-  on the step 1 path: `MsgCreate %OUT` followed by a clone of the input into `%OUT` leaves `%OUT`
-  unheld, so its send raises instead of sending, with refusal text saying `%OUT` is not the input
-  handle or a whole-tree clone of it. A clone into `%OUT` made before the input is overwritten from
-  outside the clone set raises too, with the refusal for a list that holds nothing.
+  on the step 1 path: after `MsgCreate %OUT` and then a clone of the input into `%OUT`, the send of
+  `%OUT` raises instead of sending, and the clone renders as a TODO. The refusal text is wrong for
+  that case: it says `%OUT` is not the input handle or a whole-tree clone of it, though the clone
+  made it one.
 
 Building the other tree, and the flow the scan cannot see, is step 2 of #313.
 
@@ -607,17 +607,14 @@ At least these limits remain:
 - A statement with no role markup names no handle the scan can read. So a write that takes the
   flat reading still maps onto `msg` and such a send still sends it, in such a list as in any
   other. A `MsgTreeCopy` or a `MsgCreate` with no role markup is the exception: the scan cannot
-  name the tree it replaces, so the list holds nothing, and its role-parsed sends raise. Its
+  name the tree it replaces, so the list holds nothing (the `not tokens` return in
+  `_message_handles`), and its role-parsed sends raise. Its
   markup-free sends do not, so a list that replaces its input and sends it markup-free still
   renders a send of `msg` (BACKLOG #313). Which statements take the flat reading is stated once,
   in the first gap under §2(b″) (BACKLOG #5556).
-- The handle scan counts a `MsgCreate` into a handle as a foreign overwrite of it, and an
-  overwrite of a spelling that differs only in case as one of the handle. It holds nothing where
-  it cannot name the tree a role-parsed copy or `MsgCreate` replaces: a copy without exactly two
-  operands, a copy into a path in no handle, or a `MsgCreate` naming no whole tree first. A copy
-  into a node inside a handle, and a `MsgTreeMerge`, write into a tree without replacing it, so
-  the scan does not count them; the render leaves each a TODO (BACKLOG #313). The scan's
-  docstring, `_message_handles` in `corepoint_import.py`, is the full statement.
+- The overwrites the handle scan counts, and where it empties the set, are stated once under
+  §2(b″), anchored to `_message_handles` in `corepoint_import.py`. A replacement it does not
+  count may leave the handle held (BACKLOG #313).
 - The refusal at a send on a `<Line>`, and the reason on a declined write, still name the two
   older causes: no single input handle, or an overwritten input. The marker carries the true one.
   A send in a Block's or a Call's `@Data` names its own cause in its refusal.
