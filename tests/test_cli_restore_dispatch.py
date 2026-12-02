@@ -151,10 +151,10 @@ def _cleanup_report(capsys, dest: Path | None = None) -> str:
     captured = capsys.readouterr()
     _assert_phi_free(captured.out, captured.err)
     if dest is not None:
-        assert f"OK: restored {dest}" in captured.out, captured.out
+        assert f"RESTORED, CLEANUP FAILED: restored {dest}" in captured.out, captured.out
         assert "newest audit row in it" in captured.out, captured.out
     else:  # the config-only route
-        assert "OK: restored the config bundle" in captured.out, captured.out
+        assert "RESTORED, CLEANUP FAILED: restored the config bundle" in captured.out
     assert RESTORE_ROLLBACK_NOTICE in captured.out, captured.out
     assert "restore failed" not in captured.err, captured.err
     assert "restore cleanup failed (cleanup): the restore completed, but" in captured.err
@@ -3563,5 +3563,40 @@ def test_a_completed_config_only_restore_whose_cleanup_fails_reports_the_bundle(
     err = _cleanup_report(capsys)
     assert f"the config bundle at {config_dest}" in err, err
     assert (config_dest / "feed.py").is_file()
-    for leftover in tmp_path.glob("mefor-restore-*"):
-        shutil.rmtree(leftover)
+    (leftover,) = tmp_path.glob("mefor-restore-*")
+    shutil.rmtree(leftover)
+
+
+def test_a_restore_whose_rollback_handler_raises_never_reports_a_completed_restore(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097: where the failure handler raised before its own staging release, the
+    # `finally`'s release was the first, and its leftover was reported as "the restore completed
+    # ... Intact: the restored store", while the outer `finally` rolled that store back. The
+    # leftover is now logged and noted on the real failure, and no completed restore is claimed.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    real_spare_of = dr_backup._spare_of
+    calls: list[int] = []
+
+    def spare_of_fails_once(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("synthetic failure in the rollback handler")
+        return real_spare_of(*args, **kwargs)  # type: ignore[arg-type]
+
+    errors = _ErrorRecords()
+    with pytest.MonkeyPatch.context() as mp, errors.on(dr_backup.log):
+        _restore_staging_that_cannot_be_removed(mp)
+        mp.setattr(dr_backup, "_empty_files_in_place", lambda staging: ["archive.tar"])
+        mp.setattr(dr_backup, "_MAX_CONFIG_MEMBERS", 1)
+        mp.setattr(dr_backup, "_spare_of", spare_of_fails_once)
+        rc = main(_restore_argv(archive, toml, dest, tmp_path / "bundle"))
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "the restore completed" not in captured.out + captured.err, captured.err
+    assert "cleanup" not in captured.err, captured.err
+    assert not dest.exists(), "the placed store was not rolled back"
+    assert any("left its staging directory" in m for m in errors.messages), errors.messages
+    (leftover,) = dest.parent.glob("mefor-restore-*")
+    shutil.rmtree(leftover)
