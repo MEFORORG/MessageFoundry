@@ -62,8 +62,10 @@ def main() -> int:
     # (BACKLOG #4035). The backstop below catches `Exception` on this thread only; a poller thread's
     # escape, a `BaseException`, and what Python cannot raise would otherwise reach the stdlib
     # defaults. Their records go to tray.log through its scrub once `_setup_logging` has run.
-    # `last_resort` imports the standard library and `redaction` only, which ADR 0113 lets the tray
-    # import. Imported here, not at module scope, so importing this module loads nothing new.
+    # `last_resort` imports the standard library and `redaction` only. ADR 0113 lets the tray import
+    # `redaction`; it does not list `last_resort`, as the package docstring says. Imported here, not
+    # at module scope, so importing this module loads nothing new, but every tray process, the
+    # transient first one included, loads it when `main` runs.
     from messagefoundry.last_resort import install_process_hooks
 
     install_process_hooks()

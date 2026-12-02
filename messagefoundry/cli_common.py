@@ -93,8 +93,9 @@ def run_cli(
     # whose except clauses are deliberately narrow -- the sandbox session's raw stdout reader catches
     # only OSError -- so anything else would otherwise reach the stdlib default and print an
     # unredacted traceback to the NSSM-captured stderr. The unraisable hook covers what Python could
-    # not raise, such as a raise in a collected generator's `finally`. A shipped process that does
-    # not come through here calls the same function itself.
+    # not raise, such as a raise in a collected generator's `finally`. At least the sandbox worker
+    # child, the config-preflight child and the tray do not come through here, and each calls the
+    # same function itself.
     from messagefoundry.last_resort import install_process_hooks
 
     install_process_hooks()

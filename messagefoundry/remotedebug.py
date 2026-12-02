@@ -129,6 +129,7 @@ __all__ = [
     "RemoteDebugPosture",
     "RemoteScriptRefused",
     "install_remote_debug_guard",
+    "put_beneath_quiet_wrapper",
     "remote_debug_loosening",
     "remote_debug_posture",
     "remote_debug_refusal",
@@ -341,9 +342,9 @@ class QuietUnraisableHook:
     """An unraisable hook that drops the interpreter's report of :class:`RemoteScriptRefused` and
     hands everything else to ``__wrapped__``. The module docstring says why.
 
-    ``__wrapped__`` is read at every call, not bound once, so
-    :func:`messagefoundry.last_resort.install_unraisablehook` can put its redacting hook where the
-    stdlib default stood beneath this one, and this one stays in front (BACKLOG #4035)."""
+    ``__wrapped__`` is read at every call, not bound once, so :func:`put_beneath_quiet_wrapper` can
+    put the redacting hook of :mod:`messagefoundry.last_resort` where the stdlib default stood
+    beneath this one, and this one stays in front (BACKLOG #4035)."""
 
     __slots__ = ("__wrapped__",)
 
@@ -354,6 +355,27 @@ class QuietUnraisableHook:
         if isinstance(unraisable.exc_value, RemoteScriptRefused):
             return
         self.__wrapped__(unraisable)
+
+
+def put_beneath_quiet_wrapper(hook: Callable[[sys.UnraisableHookArgs], object]) -> bool:
+    """Put ``hook`` where the stdlib default stands beneath this module's quiet wrapper, and say
+    whether it did (BACKLOG #4035).
+
+    The wrapper stays in front, so it still drops the interpreter's report of a refusal, and every
+    other report reaches ``hook``. Nothing changes, and the answer is False, where no quiet wrapper
+    is the hook in place, or where the hook beneath the wrappers is not the stdlib default: someone
+    else's hook is left alone. Two wrappers stand where a cut-off probe made a later install wrap
+    again; the innermost one is the one changed. Taken under the install's lock, so it does not
+    interleave with an install's own changes to the hook."""
+    with _install_lock:
+        outer: QuietUnraisableHook | None = None
+        current: object = sys.unraisablehook
+        while isinstance(current, QuietUnraisableHook):
+            outer, current = current, current.__wrapped__
+        if outer is None or current is not sys.__unraisablehook__:
+            return False
+        outer.__wrapped__ = hook
+        return True
 
 
 def _without_own_refusals(

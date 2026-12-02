@@ -30,6 +30,7 @@ from messagefoundry import last_resort, remotedebug
 from messagefoundry.childenv import engine_environment, python_child_argv
 from messagefoundry.last_resort import (
     _excepthook,
+    _flush_unraisable_reports,
     _thread_excepthook,
     _unraisablehook,
     install_process_hooks,
@@ -93,10 +94,66 @@ def test_the_unraisable_hook_logs_redacted_and_names_only_the_objects_type(
 ) -> None:
     with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
         _unraisablehook(_unraisable(ValueError(PHI), _ReprQuotesPhi()))
+        _flush_unraisable_reports()
     logged = " ".join(r.getMessage() for r in caplog.records)
     assert "last-resort" in logged and "ValueError" in logged
-    assert "_ReprQuotesPhi" in logged
+    # The innermost frame names the place, as code: this module's `_unraisable` raised it.
+    assert "_unraisable (test_last_resort_process_hooks_4035.py:" in logged
     assert "DOE" not in logged and "JANE" not in logged
+
+
+def test_without_a_traceback_the_hook_names_only_the_objects_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    args = cast(
+        "sys.UnraisableHookArgs",
+        SimpleNamespace(
+            exc_type=ValueError,
+            exc_value=ValueError(PHI),
+            exc_traceback=None,
+            err_msg=f"Exception ignored in: {PHI}",
+            object=_ReprQuotesPhi(),
+        ),
+    )
+    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
+        _unraisablehook(args)
+        _flush_unraisable_reports()
+    assert "an object of type _ReprQuotesPhi" in caplog.text
+    assert "DOE" not in caplog.text and "JANE" not in caplog.text
+
+
+class _StrRaises(Exception):
+    def __str__(self) -> str:
+        raise ValueError(PHI)
+
+
+def test_the_hook_never_raises_when_the_exception_cannot_be_rendered(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raise from the hook would reach the stdlib default, which prints it raw."""
+
+    def refuses(exc: BaseException) -> str:
+        raise ValueError(PHI)
+
+    monkeypatch.setattr(last_resort, "safe_exc", refuses)
+    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
+        _unraisablehook(_unraisable(_StrRaises()))
+        _flush_unraisable_reports()
+    assert "_StrRaises (its text could not be rendered)" in caplog.text
+    assert "DOE" not in caplog.text
+
+
+def test_an_installed_hook_logs_from_the_reporter_thread_not_the_calling_one(
+    stock_hooks: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Python calls the hook wherever a collection lands, which can be inside code holding a lock
+    that is not reentrant, so the hook queues and a daemon thread logs."""
+    install_unraisablehook()
+    with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
+        sys.unraisablehook(_unraisable(ValueError("planted")))
+        _flush_unraisable_reports()
+    [record] = [r for r in caplog.records if "planted" in r.getMessage()]
+    assert record.threadName == "messagefoundry-unraisable-reporter"
 
 
 def test_the_unraisable_hook_tolerates_a_missing_exc_value(
@@ -110,6 +167,7 @@ def test_the_unraisable_hook_tolerates_a_missing_exc_value(
     )
     with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
         _unraisablehook(args)
+        _flush_unraisable_reports()
     assert "RuntimeError" in caplog.text
 
 
@@ -156,8 +214,10 @@ def test_install_goes_beneath_the_remote_debug_guards_quiet_wrapper(
 
     with caplog.at_level(logging.ERROR, logger="messagefoundry.last_resort"):
         sys.unraisablehook(_unraisable(remotedebug.RemoteScriptRefused("refused")))
+        _flush_unraisable_reports()
         assert caplog.records == []  # the wrapper still drops its own refusal
         sys.unraisablehook(_unraisable(ValueError(PHI)))
+        _flush_unraisable_reports()
     assert "ValueError" in caplog.text and "DOE" not in caplog.text
 
 
@@ -169,6 +229,7 @@ def test_install_leaves_a_quiet_wrapper_over_someone_elses_hook(stock_hooks: Non
     sys.unraisablehook = wrapper
     install_unraisablehook()
     assert sys.unraisablehook is wrapper and wrapper.__wrapped__ is theirs
+    assert remotedebug.put_beneath_quiet_wrapper(_unraisablehook) is False
 
 
 # --- run_cli and the three processes that never call it ----------------------------------------
@@ -229,6 +290,7 @@ def test_the_config_preflight_child_reports_an_unraisable_exception_redacted(
     )
     err = done.stderr.decode("utf-8", "replace")
     assert "last-resort" in err and "ValueError" in err, err
+    assert "_Dies.__del__" in err, err  # the place, read from the traceback
     assert "DOE" not in err and "JANE" not in err, err
 
 
@@ -269,6 +331,7 @@ def test_the_sandbox_worker_child_installs_the_hooks_and_reports_redacted() -> N
     err = done.stderr.decode("utf-8", "replace")
     assert "HOOKS-INSTALLED=True" in err, err
     assert "last-resort" in err and "ValueError" in err, err
+    assert "_Dies.__del__" in err, err  # the place, read from the traceback
     assert "DOE" not in err and "JANE" not in err, err
 
 
