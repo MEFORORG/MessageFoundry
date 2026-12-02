@@ -7879,8 +7879,9 @@ def _looks_like_url(value: str) -> bool:
     an ASCII letter and then at least one more ASCII letter, digit, ``+``, ``.`` or ``-``. These
     settings take a LOCAL or UNC path. A fixed list of seven cloud schemes let ``sftp://`` or
     ``s3a://`` load as a bogus local path (vault BACKLOG #2600). This detects that one shape only;
-    the settings refuse through :func:`_is_local_or_unc_path`, which calls it and also refuses the
-    URL shapes it misses (BACKLOG #5110).
+    the settings refuse through :func:`_is_local_or_unc_path`, which calls it and also refuses at
+    least some URL shapes it misses (BACKLOG #5110). A one-letter scheme (``s://bucket/key``) passes
+    both and loads as a path, since it reads as a drive letter.
 
     It hands back no text, because a refusal quotes no part of the value: see
     :func:`settings_error_detail`."""
