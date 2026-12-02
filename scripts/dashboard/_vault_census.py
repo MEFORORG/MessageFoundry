@@ -132,18 +132,36 @@ def row_priority(item: Any, lines: Sequence[str]) -> str:
     return UNSCORED if found is None else ESTIMATE
 
 
-def priority_census(checker: Any, sources: Sequence[tuple[str, str]]) -> dict[str, dict[str, int]]:
-    """Rows per priority per status, over the same sources the weekly census reads."""
-    out: dict[str, dict[str, int]] = {}
+def row_census(
+    checker: Any, sources: Sequence[tuple[str, str]]
+) -> tuple[dict[str, dict[str, int]], dict[str, str]]:
+    """Over the same sources the weekly census reads: rows per priority per status, and each
+    row's status by its item number (a JSON key, so a string). A row with no status banner is in
+    neither. A number that is no whole number, or a number two ledger rows carry with different
+    statuses, including none, is left out of the second, so the batch tile reports it unread
+    rather than guess; two rows with the same status count as one. The vault's own gate refuses
+    a duplicate number, and the priority table is not this function's to judge."""
+    by_priority: dict[str, dict[str, int]] = {}
+    seen: dict[str, str | None] = {}
+    conflicting: set[str] = set()
     for _label, text in sources:
         lines = text.splitlines()
         for item in checker.parse_items(text):
             status = row_status(checker, item, lines)
+            num = getattr(item, "num", None)
+            # Read before a row with no status is skipped, so it still conflicts with a row of
+            # the same number that has one.
+            if isinstance(num, int) and not isinstance(num, bool):
+                key = str(num)
+                if key in seen and seen[key] != status:
+                    conflicting.add(key)
+                seen.setdefault(key, status)
             if status is None:
                 continue
-            bucket = out.setdefault(row_priority(item, lines), {})
+            bucket = by_priority.setdefault(row_priority(item, lines), {})
             bucket[status] = bucket.get(status, 0) + 1
-    return out
+    by_number = {k: s for k, s in seen.items() if s is not None and k not in conflicting}
+    return by_priority, by_number
 
 
 def census_json(report: Any, root: Path, through: dt.date) -> dict[str, Any]:
@@ -151,8 +169,10 @@ def census_json(report: Any, root: Path, through: dt.date) -> dict[str, Any]:
     sources = report.read_sources(paths, root, explicit=True)
     census, calls = clipped_census(report, sources, through)
     checker = _import(root, "backlog_status_check")
+    by_priority, row_statuses = row_census(checker, sources)
     return {
-        "by_priority": priority_census(checker, sources),
+        "by_priority": by_priority,
+        "row_status": row_statuses,
         "rows": int(census.rows),
         "per_source": [[str(label), int(n)] for label, n in census.per_source],
         "weeks": {str(w): {str(k): int(v) for k, v in c.items()} for w, c in census.weeks.items()},

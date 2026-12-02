@@ -15,6 +15,9 @@
         per-session marker under box/<key>/shown/ records that this session has seen it, so the same
         session is not shown it again at a later non-consuming event. Stop ignores the marker for
         display, as the bullet above says.
+      - WAKE MODE (-Wake; its shipped caller is scripts/hooks/mail-watch.ps1) shows and holds, even
+        when the payload names Stop. The -Wake parameter below states what it does and skips, including the
+        expired mail it still sweeps.
 
     WHY, AND IT IS MEASURED RATHER THAN ARGUED. On 2026-08-05, against a throwaway repo carrying only
     project-level .claude/settings.json hooks, the VS Code extension fired SessionStart TWICE, 43
@@ -79,10 +82,11 @@
     got the inversion confirmed. Only the running code disagreed, and only at a different site.
 
     What remains true either way: a marker cannot cause a consume at a NON-Stop event, because
-    consuming is gated by the EVENT allowlist below and no marker outcome reaches that decision. A
-    marker planted by any other local process suppresses one display -- inside this channel's stated
-    trust boundary, where the same process could simply delete the message (mail.ps1, "WHO CAN WRITE
-    TO A BOX"). It is not a defence against a local writer and must not be cited as one.
+    consuming is gated by the EVENT allowlist below, which wake mode can only switch off, and no
+    marker outcome reaches that decision. A marker planted by any other local process suppresses one
+    display -- inside this channel's stated trust boundary, where the same process could simply delete
+    the message (mail.ps1, "WHO CAN WRITE TO A BOX"). It is not a defence against a local writer and
+    must not be cited as one.
 
     THE MARKER IS NOT A CLAIM AND MUST NEVER BE CITED AS ONE. Its exclusion is an exclusive CreateNew,
     adequate precisely because it runs AFTER the display it records: losing it costs a duplicate
@@ -107,7 +111,9 @@
     UserPromptSubmit each pay it ONCE per turn. UserPromptSubmit is there for mail that landed while the
     session sat idle: without it that mail was shown only at the end of the next turn. It is a
     NON-CONSUMING event here (see $consuming below), so it shows and holds, like SessionStart. The urgent tier is a separate,
-    genuinely push-shaped mechanism -- see scripts/hooks/mail-watch.ps1 -- and it is not wired here.
+    genuinely push-shaped mechanism -- see scripts/hooks/mail-watch.ps1. No installer row runs this
+    script for it: the installer's opt-in rows run mail-watch.ps1, which runs this script in WAKE
+    MODE (below).
 
     AS A HOOK IT ALWAYS EXITS 0. A Stop hook that fails can end a turn badly and a SessionStart hook
     that fails replaces the chat's whole starting context. Nothing this script does is worth either.
@@ -978,10 +984,11 @@ try {
     $eventName = if ($hook -and $hook.hook_event_name) { [string]$hook.hook_event_name } else { 'SessionStart' }
     $sessionId = if ($hook) { [string]$hook.session_id } else { '' }
 
-    # THE LINE THE WHOLE SAFETY PROPERTY HANGS ON. Consuming is a function of the EVENT and of NOTHING
-    # ELSE -- an allowlist with one member. No marker outcome (absent, unwritable, invalid session id,
-    # unprovable) can restore the consuming behaviour, because the two decisions are not wired to each
-    # other. Marker state can only ever SUPPRESS A RE-DISPLAY.
+    # THE LINE THE WHOLE SAFETY PROPERTY HANGS ON. Consuming is a function of the EVENT -- an allowlist
+    # with one member -- and of wake mode, which can only switch it off, and of NOTHING ELSE. No marker
+    # outcome (absent, unwritable, invalid session id, unprovable) can restore the consuming behaviour,
+    # because the two decisions are not wired to each other. Marker state can only ever SUPPRESS A
+    # RE-DISPLAY.
     #
     # Stop is in the list because reaching it PROVES a turn happened, which is what a phantom session
     # never does. UserPromptSubmit is wired, but OUT of this list, so it shows and holds like
@@ -1192,7 +1199,7 @@ try {
     # account can produce one -- and a shown-marker path is built out of it, so it goes through the same
     # gate the message filename does. A failure means UNMARKABLE, never "use it anyway": no marker path
     # is constructed at all. Rendering is unaffected (failing to mark must never suppress a display) and
-    # consuming is unaffected (that is $consuming, decided above and by the event alone). Computed here
+    # consuming is unaffected (that is $consuming, decided above by the event and wake mode). Computed here
     # rather than beside $sessionId only because ConvertTo-SessionKey is dot-sourced just above.
     $sessionKey = ConvertTo-SessionKey -SessionId ([string]$sessionId)
     $markable = $null -ne $sessionKey
@@ -1333,10 +1340,11 @@ try {
     # emptying the inputs, so that every counter and flag the phases feed keeps its initial value on a
     # skipped pass: $receiptSweepSkipped stays false, because "a guard could not be evaluated" would be
     # a false statement about a sweep nobody started. At SessionStart and Stop this changes nothing.
+    # A wake skips these retention phases too: it is armed across idle time and polls, so a sweep would
+    # tax every arrival.
     # The by-message marker sweep further down is gated by the same flag. The dead-owner claim sweep
-    # is NOT a retention phase and still runs at every event: it feeds the stranded counters, and it
-    # reads only this box's claiming/.
-    # A wake skips them too: it is armed across idle time and polls, so a sweep would tax every arrival.
+    # is NOT a retention phase and still runs at every event, except in a wake: it feeds the stranded
+    # counters, and it reads only this box's claiming/.
     $retentionSweep = ($eventName -ne 'UserPromptSubmit') -and -not $Wake
     if ($retentionSweep) {
         $cutoff = [DateTime]::UtcNow.AddDays(-$RETAIN_DAYS)

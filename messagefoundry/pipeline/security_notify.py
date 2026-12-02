@@ -879,8 +879,10 @@ class SecurityEventNotifier(_BackgroundDispatcher[SecurityEvent]):
         # Returns whether the event was queued for sending, the contract on ``SecurityNotifier``,
         # which lists why it may answer False. Never a delivery receipt.
         #
-        # No deliverable address means nothing to email. The caller has audited the event; which
-        # events the /me/security-events feed shows is stated once, in auth/notifications.py.
+        # No deliverable address means nothing to email. The caller audits the event, usually
+        # before this call but not always: a TOTP enrolment confirm sends its notice before its
+        # row, and that row can fail (BACKLOG #8156). Which events the /me/security-events feed
+        # shows is stated once, in auth/notifications.py.
         # Non-blocking enqueue.
         #
         # **WHICH ADDRESS ``event.email`` HOLDS IS A CALLER'S PROPERTY, NOT AN INVARIANT THIS METHOD

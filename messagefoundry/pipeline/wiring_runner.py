@@ -6530,6 +6530,10 @@ class RegistryRunner:
         # (start/reload/API), which isolates the connection as ADR-0031 `failed` — the opt-in alternative
         # to the historical run-time deferral (a dead directory logged-and-retried every poll). Placed at
         # bind, NOT build_check: an intermittently-available dir must still let the graph BUILD.
+        # The hook is not only that opt-in check: a source may run an unconditional start-time
+        # refusal here too, and the remote-file inbound does, refusing on a text content type an
+        # `encoding` the ingress decode cannot use whatever validate_directory says (BACKLOG #6400).
+        # So never skip this call when the flag is off.
         await source.validate_startup()
         # Bind BEFORE registering: a failed bind (e.g. port in use) must not leave a dead source in
         # _sources, where inbound_running() would report True and a retry would no-op (review M-9).
