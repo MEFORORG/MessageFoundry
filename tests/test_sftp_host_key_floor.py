@@ -405,6 +405,7 @@ def test_a_known_hosts_mismatch_is_reported_as_a_mismatch_not_a_weak_key(
             client._connect()
     finally:
         thread.join(10)
+    assert not thread.is_alive(), "the loopback SSH server did not shut down"
     assert "does not match" in str(caught.value)
     assert "floor" not in str(caught.value)
     assert attempts == []
@@ -658,4 +659,65 @@ def test_a_session_with_no_transport_is_a_configuration_fault_that_says_the_cred
     with pytest.raises(_RemoteError) as caught:
         client._dial(fake, _Client())
     assert caught.value.permanent and caught.value.config_fault
-    assert "already been sent" in str(caught.value)
+    assert "has already been sent" in str(caught.value)
+
+
+def test_a_weak_key_only_the_system_known_hosts_names_is_refused_before_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_known_keys reads the system known_hosts first, as connect does. Without that branch, a weak
+    key named only there would pass the factory and be refused by the backstop, after the password
+    had been sent. The autouse fixture points the system file at an empty home; this test writes
+    the server's line into it and names no known_hosts setting."""
+    paramiko = _real_paramiko()
+    monkeypatch.setattr(remotefile, "_import_paramiko", lambda: paramiko)
+    weak = paramiko.RSAKey.generate(bits=1024)
+    port, attempts, thread = _server(paramiko, weak)
+    _known_hosts(tmp_path / "home" / ".ssh", port, weak)
+    try:
+        client = _SftpClient(
+            {
+                "host": "127.0.0.1",
+                "port": port,
+                "username": "u",
+                "password": "p",
+                "connect_timeout": 10,
+            },
+            name="OB_SFTP",
+        )
+        with pytest.raises(_RemoteError) as caught:
+            client._connect()
+    finally:
+        thread.join(10)
+    assert not thread.is_alive(), "the loopback SSH server did not shut down"
+    message = str(caught.value)
+    assert "RSA-1024" in message and "before login" in message, message
+    assert "WAS sent" not in message
+    assert attempts == []
+
+
+@pytest.mark.parametrize(
+    ("port", "looked_up"),
+    [(22, "sftp.example.invalid"), (2222, "[sftp.example.invalid]:2222")],
+)
+def test_known_keys_looks_the_host_up_by_the_name_connect_uses(port: int, looked_up: str) -> None:
+    """connect looks a host up bare on port 22 and as [host]:port otherwise; _known_keys must ask
+    for the same name, in the system file first, or the factory never sees a known key."""
+    asked: list[tuple[str, str]] = []
+
+    def _store(label: str, found: Any) -> Any:
+        def get(name: str) -> Any:
+            asked.append((label, name))
+            return found
+
+        return SimpleNamespace(get=get)
+
+    keys = {"ssh-ed25519": _key("ssh-ed25519", 256)}
+    client_stub = SimpleNamespace(
+        _system_host_keys=_store("system", None), get_host_keys=lambda: _store("own", keys)
+    )
+    client = _SftpClient(
+        {"host": "sftp.example.invalid", "port": port, "remote_dir": "/in"}, name="OB_SFTP"
+    )
+    assert client._known_keys(client_stub) is keys
+    assert asked == [("system", looked_up), ("own", looked_up)]

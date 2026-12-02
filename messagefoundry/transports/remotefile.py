@@ -1952,14 +1952,19 @@ def _refuse_weak_host_key(key: Any, *, connection: str, check: _HostKeyCheck = "
         if floor is not None
         else "a type the connector does not accept"
     )
+    # "weak" for a key under its floor; a type the table does not name is not weak, only refused.
+    line = "weak line" if floor is not None else "line naming this key"
     lines = (
-        "Delete or replace the weak line for this server in the file the known_hosts setting "
+        f"Delete or replace the {line} for this server in the file the known_hosts setting "
         "names or in the system known_hosts (paramiko asks first for the type of the first line "
         "it holds for a server, so a weak line above a strong one picks the weak key), or have "
         f"the server present a stronger key: {_STRONGER_HOST_KEY}."
     )
     if check == "after_login":
-        when = "refused only after login, so the credential WAS sent to this server; rotate it"
+        when = (
+            "refused only after login, so a password, if the connection uses one, WAS sent to "
+            "this server; rotate it (a key login sent only a signature)"
+        )
         fix = lines
     elif check == "unknown":
         when = (
@@ -1968,7 +1973,7 @@ def _refuse_weak_host_key(key: Any, *, connection: str, check: _HostKeyCheck = "
         )
         fix = (
             "The key is in no known_hosts, and the escape that accepts an unknown key never "
-            f"accepts one under the floor. Have the server present a stronger key: "
+            f"accepts one the floor refuses. Have the server present a stronger key: "
             f"{_STRONGER_HOST_KEY}."
         )
     else:
@@ -2225,8 +2230,12 @@ class _SftpClient(_RemoteClient):
         return client
 
     def _dial(self, paramiko: Any, client: Any) -> None:
-        """Load host keys, pick the host-key policy, and ``connect`` ``client``. Unclassified: every
-        exception is :meth:`_connect`'s to map."""
+        """Load host keys, pick the host-key policy, and ``connect`` ``client``. paramiko's
+        exceptions are left unclassified, for :meth:`_connect` to map. The host-key floor's
+        refusals (BACKLOG #4648), raised here, in the transport factory and in the escape's policy
+        wrapper, are a :class:`_RemoteError` already classified as a configuration fault, and
+        :meth:`_connect` re-raises them unchanged; an arm there that wrapped every exception would
+        strip that flag."""
         # Set by whichever floor check runs on this connect: the transport factory for a key
         # known_hosts names, the escape's policy wrapper for one it does not (BACKLOG #4648).
         floored: list[bool] = []
@@ -2315,9 +2324,10 @@ class _SftpClient(_RemoteClient):
             transport = client.get_transport()
             if transport is None:
                 raise _RemoteError(
-                    f"{hop_name_prefix(self._name)}SFTP logged in, so the credential has already "
-                    "been sent, but the session has no transport whose host key could be checked "
-                    "against the floor (BACKLOG #4648); refused. Rotate the credential if this "
+                    f"{hop_name_prefix(self._name)}SFTP logged in, so a password, if the "
+                    "connection uses one, has already been sent (a key login sent only a "
+                    "signature), but the session has no transport whose host key could be checked "
+                    "against the floor (BACKLOG #4648); refused. Rotate the password if this "
                     "server is not the one the connection means to reach.",
                     permanent=True,
                     # Every queued row would meet the same session shape, so the lane stops on it,
