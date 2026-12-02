@@ -36,6 +36,7 @@ import math
 import pathlib
 import re
 import warnings
+from typing import Any
 
 import pytest
 
@@ -80,7 +81,8 @@ def _rec(
     rate: float = 24.0,
     fd_peak: int | None = 100,
 ) -> ConnScaleRecord:
-    """A record carrying only the fields these SLOs read; the rest are inert placeholders.
+    """A record carrying only the fields these SLOs read; the rest are inert placeholders
+    (ACK latency 0.0 included: no test here reads it, and the field is a float).
 
     ``rate`` DEFAULTS TO THE RATE THAT PRODUCED THE HARVESTED READINGS, not to a round number. The
     herd-floor model divides by the offered aggregate rate, so a wrong default makes every predicted
@@ -120,9 +122,9 @@ def _rec(
         empty_claims_per_msg=per_msg,
         fd_count_peak=fd_peak,
         reload_seconds=None,
-        ack_p50_ms=None,
-        ack_p95_ms=None,
-        ack_p99_ms=None,
+        ack_p50_ms=0.0,
+        ack_p95_ms=0.0,
+        ack_p99_ms=0.0,
         claim_mode=claim_mode,
     )
 
@@ -401,7 +403,7 @@ def _report(*records: ConnScaleRecord) -> ConnScaleReport:
     )
 
 
-def _render(report: ConnScaleReport, **kw: object) -> str:
+def _render(report: ConnScaleReport, **kw: Any) -> str:
     return report.render_readings_markdown(_METRIC, _KEY, tolerance=_MONOTONIC_TOLERANCE, **kw)
 
 
@@ -710,7 +712,9 @@ def test_the_json_copy_carries_the_same_pairs_as_the_markdown(monkeypatch) -> No
         "empty_claims_per_msg", lambda r: r.empty_claims_per_msg, tolerance=0.25
     )
 
-    judged = [r for r in payload["readings"] if not r["first_in_lane"]]
+    readings = payload["readings"]
+    assert isinstance(readings, list)
+    judged = [r for r in readings if not r["first_in_lane"]]
     assert len(judged) == 1
     row = judged[0]
     assert row["ok"] is False, "30.0 is below 48.0 * 0.75 and both must say so"
@@ -733,7 +737,9 @@ def test_the_json_copy_is_not_capped_where_the_markdown_is(monkeypatch) -> None:
     payload = _report(*recs).readings_payload(
         "empty_claims_per_msg", lambda r: r.empty_claims_per_msg, tolerance=0.25
     )
-    assert len(payload["readings"]) == len(recs), "every reading must survive into the JSON"
+    readings = payload["readings"]
+    assert isinstance(readings, list)
+    assert len(readings) == len(recs), "every reading must survive into the JSON"
 
 
 def test_the_json_is_written_to_the_named_path(tmp_path, monkeypatch) -> None:

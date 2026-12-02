@@ -838,6 +838,95 @@ def test_a_block_the_load_stops_at_refuses_as_cafile_does(
     assert anchor_cadata(good.pem, _SPEC)
 
 
+#: A PEM block with no data, under a label ``cadata=`` reads as a certificate and one it skips,
+#: and with CRLF line ends.
+_EMPTY_BLOCKS = [
+    pytest.param(b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n", id="certificate"),
+    pytest.param(
+        b"-----BEGIN CERTIFICATE-----\r\n-----END CERTIFICATE-----\r\n", id="certificate-crlf"
+    ),
+    pytest.param(b"-----BEGIN X509 CRL-----\n-----END X509 CRL-----\n", id="crl"),
+]
+
+
+def _well_formed_crl() -> bytes:
+    """A parseable CRL from a throwaway issuer, for the control: ``cadata=`` skips it."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    crl = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "crl-issuer")]))
+        .last_update(_NB)
+        .next_update(_NA)
+        .sign(key, hashes.SHA256())
+    )
+    return crl.public_bytes(serialization.Encoding.PEM)
+
+
+@pytest.mark.parametrize("empty", _EMPTY_BLOCKS)
+@pytest.mark.parametrize("where", ["between", "after", "before"])
+def test_an_empty_pem_block_refuses_wherever_it_sits(
+    tmp_path: Path, cas: tuple[_Ca, _Ca], empty: bytes, where: str
+) -> None:
+    """A PEM block with no data, behind at least one certificate, stops the ``cadata=`` load
+    without an error: between two certificates the second never loads, and the load reports
+    success. ``cafile=`` refuses the file in every position, and so does the check, naming it.
+    Behind a certificate the read-to-end check finds the stop
+    (:func:`~messagefoundry.auth.trust_anchors._reads_to_the_end`, BACKLOG #5229). In front of
+    every certificate ``cadata=`` itself raises, and the check refuses with the error's text. That
+    text is CPython's, not OpenSSL's: ``_ssl.c`` raises ``no start line: cadata does not contain a
+    certificate`` whenever a PEM ``cadata=`` load adds no certificate, with no OpenSSL library or
+    reason on the error (measured on CPython 3.14.7 with OpenSSL 3.5.7, where an empty block, a
+    block of bad base64 and text with no PEM block at all each raise that same text). Both fixture
+    CAs stand for legitimate anchors here. The controls are in the next test.
+
+    Not marked :data:`_MEASURED_MARK_RULE`, unlike the byte-order-mark rows. That mark exists
+    because :func:`~messagefoundry.auth.trust_anchors.anchor_cadata` itself refuses a dropped mark
+    below the OpenSSL version it names, so those rows load on one version and refuse on another.
+    This refusal has no version branch: the read-to-end probe runs on every OpenSSL version.
+    What is version-bound here is what this test records of the libraries: the gap, that
+    ``cadata=`` stops without an error, measured on OpenSSL 3.5.7, and in the ``before`` rows
+    CPython's message text, measured on 3.14.7. If a later OpenSSL raises instead, or a later
+    CPython rewords the message, this test fails rather than skips, so the refusal's text and the
+    docs that describe the gap are read again."""
+    first, second = cas
+    data = {"between": first.pem + empty + second.pem, "after": first.pem + second.pem + empty}
+    data["before"] = empty + first.pem + second.pem
+    anchor = tmp_path / "ca.pem"
+    anchor.write_bytes(data[where])
+    with pytest.raises(ssl.SSLError):
+        ssl.create_default_context(cafile=str(anchor))
+    text = data[where].decode()
+    if where == "before":
+        with pytest.raises(ssl.SSLError, match="no start line"):
+            ssl.create_default_context(cadata=text)
+        refusal, reason = "cannot load", "no start line"
+    else:  # the gap: no error, and what loaded is all the caller learns
+        loaded = sorted(_subjects(ssl.create_default_context(cadata=text)))
+        assert loaded == ([first.name] if where == "between" else sorted([first.name, second.name]))
+        refusal, reason = "stops reading", "Remove or repair the block"
+    with pytest.raises(TrustAnchorError, match=refusal) as refused:
+        anchor_cadata(data[where], _SPEC)
+    assert refused.value.scope == "unloadable"
+    assert repr(_SPEC.path) in str(refused.value)
+    assert reason in str(refused.value)
+
+
+@pytest.mark.parametrize("middle", ["nothing", "a well-formed CRL"])
+def test_two_certificates_load_both_with_no_empty_block_between(
+    tmp_path: Path, cas: tuple[_Ca, _Ca], middle: str
+) -> None:
+    """The controls for the empty-block refusal above, under the same checks: the two
+    certificates with nothing between them, or a well-formed CRL, which ``cadata=`` skips, load
+    both by path, and the check passes them and returns text that loads both."""
+    first, second = cas
+    data = first.pem + (_well_formed_crl() if middle != "nothing" else b"") + second.pem
+    anchor = tmp_path / "ca.pem"
+    anchor.write_bytes(data)
+    both = sorted([first.name, second.name])
+    assert sorted(_subjects(ssl.create_default_context(cafile=str(anchor)))) == both
+    assert sorted(_subjects(ssl.create_default_context(cadata=anchor_cadata(data, _SPEC)))) == both
+
+
 def test_a_read_to_end_load_that_raises_refuses_naming_the_error(
     monkeypatch: pytest.MonkeyPatch, cas: tuple[_Ca, _Ca]
 ) -> None:

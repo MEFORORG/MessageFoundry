@@ -305,7 +305,7 @@ async def test_dead_letter_replay_reaches_the_handler_for_a_valid_name(
 
 
 async def test_purge_confirm_never_arms_a_name_no_outbound_has(admin: httpx.AsyncClient) -> None:
-    """``dest`` is the one name on this surface left unannotated, so this is what guards it instead.
+    """``dest`` is left unannotated, as the flag route's ``name`` is, so this is what guards it.
 
     The handler intersects the requested ``dest`` with ``rr.outbound_quiesced(d)``, which admits only
     live outbound names -- strictly narrower than the connection-name rule, so nothing is lost. The
