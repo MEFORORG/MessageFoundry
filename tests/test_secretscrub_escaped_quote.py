@@ -161,6 +161,7 @@ def test_a_label_prefix_after_an_escape_is_masked_too(line: str, atoms: tuple[st
     read ``\\tFn4`` as ``tFn4`` where ``_words`` reads ``Fn4``, so a copy after an escape printed;
     and the prefix reading did too, so ``\\nCk2_token`` sent the line to the reading without the
     escapes, which printed ``vq6``. Both now read an escape as a break."""
+    assert len(atoms) >= 2
     out = redact_log_line(line)
     printed = [atom for atom in atoms if atom in out]
     assert not printed, (line, out)

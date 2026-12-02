@@ -156,6 +156,8 @@ _LONG_LINES = (
 def test_the_readings_stay_on_past_the_settle_cap(line: str, value: str) -> None:
     assert len(line) > scrub_mod._SETTLE_MAX_CHARS
     outs = [scrub_credentials(line), *sink_readings(line), redact_log_line(line)]
+    # The scrubber, three sink readings and the log redactor; the floor is the lint's guard.
+    assert len(outs) >= 5
     assert len(outs) == 5
     printed = [n for n, out in enumerate(outs) if value in out]
     assert not printed, printed
