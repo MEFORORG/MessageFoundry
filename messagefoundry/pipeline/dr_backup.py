@@ -3892,6 +3892,16 @@ def _open_where_no_link_can_be(
         if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
             return "passed-over"
         raise _config_file_error(path, base, open_exc) from open_exc
+    # POSIX opens a name swapped for a folder, so what was opened is checked by its descriptor,
+    # as the confined open checks it, before a reader that would fail the backup is built on it.
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError as stat_exc:
+        os.close(fd)
+        raise _config_file_error(path, base, stat_exc) from stat_exc
+    if not regular:
+        os.close(fd)
+        return "passed-over"
     return fd, _Unchecked(True, exc)
 
 

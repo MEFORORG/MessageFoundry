@@ -1938,6 +1938,59 @@ async def test_a_name_swapped_for_a_folder_before_the_open_by_name_is_passed_ove
     assert result.config_skipped_files == ("swapped.toml",)
 
 
+def _directory_fd(path: Path) -> int:
+    """A descriptor open on the folder ``path``, as POSIX ``os.open`` gives one. Windows
+    ``os.open`` refuses a folder, so there the descriptor is built over a handle the file
+    connector's own ``CreateFileW`` opens."""
+    if sys.platform != "win32":
+        return os.open(path, os.O_RDONLY)
+    import messagefoundry.transports.file as file_mod
+
+    handle = file_mod._win_create(
+        path, file_mod._FILE_READ_ATTRIBUTES, file_mod._SHARE_ALL, file_mod._FLAG_BACKUP_SEMANTICS
+    )
+    return file_mod._fd_for(handle)
+
+
+def test_an_open_by_name_that_reaches_a_folder_passes_it_over_and_closes_it(
+    tmp_path, monkeypatch
+) -> None:
+    """The open by name on a volume that reports no reparse points checks what it opened, by its
+    descriptor: one that reached a folder, as POSIX ``os.open`` does for a name swapped for a
+    folder, is passed over and its descriptor closed, rather than handed to a reader that fails
+    the whole backup (vault BACKLOG #6573). The open is faked to reach a folder, so it runs on
+    Windows, whose own ``os.open`` refuses one. The control is the same call left alone, which
+    returns the file's descriptor."""
+    from messagefoundry.pipeline import dr_backup
+
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    checked = cfg / "a.toml"
+    checked.write_bytes(b"own")
+    (tmp_path / "folder").mkdir()
+    step = _os_error(22, "Not supported", 50)
+    _fake_volume_flags(monkeypatch, 0)
+
+    opened = dr_backup._open_where_no_link_can_be(checked, cfg, cfg.resolve(), step)
+    assert not isinstance(opened, str)  # the control
+    os.close(opened[0])
+
+    real_open = os.open
+    reached: list[int] = []
+
+    def open_by_name(path, flags, *args, **kwargs):
+        if os.fspath(path) == os.fspath(cfg.resolve() / "a.toml"):
+            reached.append(_directory_fd(tmp_path / "folder"))
+            return reached[-1]
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_by_name)
+    assert dr_backup._open_where_no_link_can_be(checked, cfg, cfg.resolve(), step) == "passed-over"
+    assert len(reached) == 1, "the fault ran"
+    with pytest.raises(OSError):
+        os.fstat(reached[0])  # closed
+
+
 def _fail_the_root_hold(monkeypatch: pytest.MonkeyPatch, exc: OSError) -> list[Path]:
     """Fail the confined open's hold of the config dir itself with ``exc``, and leave every other
     hold alone. Returns the list each failed hold appends the dir to."""
