@@ -143,10 +143,13 @@ _WORST_UNIT = (
     "\n1980-01-01'token'=" + _JWS + " token\"= MEFOR_X=}\n'token'=,token\"=1980-01-01token'="
     "\\'session:DOE1980-01-01='x''password='}\n'}'token'=Bearer "
 )
+#: A bytes tail at the head of the line, so both readings of the masked tails' control run and
+#: :func:`token_key_decided_once` runs them again with the union off.
+_WORST_HEAD = "MEFOR_DB=b'vq1 vq2' "
 #: The redaction window the chain clamps a record to before any pass reads it.
 _CLAMP = _REDACT_WINDOW
 #: Generous on purpose: it is here to catch a pass that went quadratic, which on this line would
-#: take minutes, not to measure the cost (measured 2026-12-01 at about 0.6 seconds on a
+#: take minutes, not to measure the cost (measured 2026-12-02 at about 0.9 seconds on a
 #: developer box).
 _CEILING_SECONDS = 10.0
 
@@ -154,8 +157,18 @@ _CEILING_SECONDS = 10.0
 def test_a_clamp_length_line_that_runs_every_settle_pass_stays_under_its_ceiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    line = (_WORST_UNIT * (_CLAMP // len(_WORST_UNIT) + 1))[:_CLAMP]
+    line = (_WORST_HEAD + _WORST_UNIT * (_CLAMP // len(_WORST_UNIT) + 1))[:_CLAMP]
     passes: list[int] = []
+    reran: list[bool] = []
+    real_decide = scrub_mod.token_key_decided_once
+
+    def decide(readings: Callable[[], object]) -> object:
+        def watched() -> object:
+            reran.append(scrub_mod._TOKEN_KEY_UNION_ON.get())
+            return readings()
+
+        return real_decide(watched)
+
     depth = [0]
     real_settle = scrub_mod._settled_before
     real_reading = scrub_mod._reading_before_token_key
@@ -176,8 +189,11 @@ def test_a_clamp_length_line_that_runs_every_settle_pass_stays_under_its_ceiling
     with monkeypatch.context() as patch:
         patch.setattr(scrub_mod, "_settled_before", settle)
         patch.setattr(scrub_mod, "_reading_before_token_key", reading)
+        patch.setattr(scrub_mod, "token_key_decided_once", decide)
         scrub_credentials(line)
-    # The control: the line reaches settles, and every one runs the full count.
+    # The controls: the readings ran again with the union off, the line reaches settles, and
+    # every one runs the full count.
+    assert reran == [True, False], reran
     assert passes, "the line reached no settle, so it times nothing"
     assert all(count == scrub_mod._SETTLE_PASSES for count in passes), passes
     started = time.perf_counter()

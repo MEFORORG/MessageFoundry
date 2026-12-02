@@ -1393,9 +1393,10 @@ _PRIVATE_KEY_BLOCK = re.compile(
 #: certificate holds too.
 _KEY_BLOCK_HINT = ("private key-----",)
 
-# BACKLOG #6131. A SELF-IDENTIFYING TOKEN WITH NO LABEL IN FRONT OF IT: a JWT of three or more
-# segments, a HashiCorp Vault service, batch or recovery token, a GitHub personal, OAuth, user,
-# server or refresh token or fine-grained personal token, a GitLab personal token and a Slack token.
+# BACKLOG #6131. A SELF-IDENTIFYING TOKEN WITH NO LABEL IN FRONT OF IT: a three-segment JWT, and
+# the first three segments of a longer one (below says which print), a HashiCorp Vault service,
+# batch or recovery token, a GitHub personal, OAuth, user, server or refresh token or fine-grained
+# personal token, a GitLab personal token and a Slack token.
 # Every other pattern here finds a credential by its label, and the admission gate held no word such
 # a token carries, so a library error echoing one bare, ``upstream rejected eyJ...`` or a Vault
 # client's ``permission denied for hvs....``, would print it on every surface. Each shape is a
@@ -1413,8 +1414,10 @@ _KEY_BLOCK_HINT = ("private key-----",)
 # encrypted key is read as its first three segments, so its ciphertext and tag segments print.
 # A JWE with an EMPTY encrypted-key segment (``alg`` ``dir``, ``eyJ<h>..<iv>.<ct>.<tag>``), and a
 # detached JWS (``eyJ<h>..<sig>``), are not read here at all, since the payload must not be
-# empty, and print whole. One under a label is read by that label's pattern. Legacy Vault tokens (``s.`` and 24 characters) are left out: ``s.`` is
-# ordinary text, so it would discriminate nothing.
+# empty, and print whole. One under a label is read by that label's pattern. Nor can the cap tell
+# a dotted label from a signature: in ``eyJ<h>.<p>.secret`` the label is taken as one. Legacy
+# Vault tokens (``s.`` and 24 characters) are left out: ``s.`` is ordinary text, so it would
+# discriminate nothing.
 #
 # THE START ANCHOR IS WHAT KEEPS THE SCAN LINEAR. A token's characters include "-" and "_", which
 # leave ``\b`` firing or not inside one, so a start allowed anywhere would let a long hyphenated
