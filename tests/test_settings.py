@@ -1973,6 +1973,10 @@ def test_vip_switched_off_block_is_a_no_op(
         ('address = "169.254.10.10"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
         ('address = "224.0.0.251"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
         ('address = "255.255.255.255"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
+        # All of 0.0.0.0/8 is "this network" (RFC 1122, section 3.2.1), not only 0.0.0.0 (BACKLOG #5132).
+        ('address = "0.0.0.0"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
+        ('address = "0.1.2.3"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
+        ('address = "0.255.255.254"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
         ('address = "192.0.2.0"\ninterface = "Ethernet0"\nprefix = 24\n', "network or broadcast"),
         ('address = "192.0.2.255"\ninterface = "Ethernet0"\nprefix = 24\n', "network or broadcast"),
         (_VIP_USABLE + "prefix = 0\n", "prefix must be 1-32"),
