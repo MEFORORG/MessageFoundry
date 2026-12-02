@@ -1742,6 +1742,11 @@ decoded-text, streaming-detach and strict-timeout arms. The parse and strict-fai
   as `undefined`, to the same row; it used to raise there, before the hand-off, so no row was
   written and the file was retried on every scan. What each source does is listed once in
   [`docs/CONNECTIONS.md`](../CONNECTIONS.md#an-inbound-encoding-follows-one-rule-on-every-source).
+  Since BACKLOG #6400 the remote-file source fails to build on a value that is not a string or a
+  string naming no usable text codec, so this bullet's account of it predates that change. A `str`
+  subclass whose `str()` names no codec, such as a `(str, Enum)` member, still builds: on a text
+  content type the source refuses it at start, and on a binary or `dicom` type it runs.
+  `messagefoundry check` does not run that start-time step.
 
 **MLLP's split for a streaming-detach budget is settled.** A body alone over the whole in-flight
 budget is over-size, answered `413` on the receipt path and `AR` on MLLP, and only a budget held by

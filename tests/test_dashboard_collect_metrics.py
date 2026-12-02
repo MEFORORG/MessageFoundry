@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import io
+import itertools
 import json
 import sys
 import zipfile
@@ -692,16 +693,20 @@ PARTIAL_LINE = re.compile(r"^> \\*\\*PARTIAL")
 
 
 class Item:
-    def __init__(self, line, banner):
+    def __init__(self, num, line, banner):
+        self.num = num
         self.line, self.body_line, self.section_lines = line, line + 1, []
         self.banner_lines = [(line, banner)]
         self.is_open = banner in (PRIORITIZED_BANNER, IN_PROGRESS_BANNER)
 
 
 def parse_items(text):
-    # One row per "filed" line: the first open, the rest shipped.
+    # One row per "filed" line, numbered from 101 in file order: the first open, the rest shipped.
     lines = [n for n, ln in enumerate(text.splitlines(), 1) if ln.startswith("filed ")]
-    return [Item(n, PRIORITIZED_BANNER if i == 0 else SHIPPED_BANNER) for i, n in enumerate(lines)]
+    return [
+        Item(101 + i, n, PRIORITIZED_BANNER if i == 0 else SHIPPED_BANNER)
+        for i, n in enumerate(lines)
+    ]
 """
 _FAKE_REPORT = """
 import datetime as dt
@@ -1410,22 +1415,20 @@ def test_xlsx_reader_reads_shared_inline_and_numbers() -> None:
 
 
 def test_batch_census_counts_by_state_and_skips_empty() -> None:
-    got = cm.batch_census(cm.xlsx_sheet_rows(_xlsx(_QUEUE), "Batch queue"))
+    queue = cm.xlsx_sheet_rows(_xlsx(_QUEUE), "Batch queue")
+    # Batch 8 is EMPTY, so row 3 is left out; 7.0 is batch 7 as Excel may store it; a blank line
+    # is skipped and an unreadable Row cell is named.
+    rows = [["Batch", "Row"], ["7", "1"], ["7.0", "2"], ["8", "3"], ["9", "4"], ["10", "5"]]
+    # An unreadable line under the EMPTY batch is reported like any other; row 3 is closed, so the
+    # EMPTY batch holds no uncounted open row.
+    rows += [["", ""], ["9", "x"], ["8", "y"]]
+    book = cm.runbook_batches(queue, rows)
+    got = cm.batch_census(book, {1: "closed", 2: "open", 3: "closed", 4: "declined", 5: "open"})
     assert got["batches"] == {"IN PROGRESS": 1, "DONE": 1, "FREE": 1}
-    assert (sum(got["rows_closed"].values()), sum(got["rows"].values())) == (5, 8)
-    assert got["unread"] == ["10"]
-
-
-def test_batch_progress_metric(tmp_path: Path) -> None:
-    book = tmp_path / "runbook.xlsx"
-    book.write_bytes(_xlsx(_QUEUE))
-    ctx = _ctx(tmp_path, _failing)
-    ctx.runbook = book
-    m = cm.Metric("batch_progress", "", "", "", "")
-    cm.c_batch_progress(ctx, m)
-    assert (m.value, m.status) == (62.5, "info")
-    assert m.detail["batches_total"] == 3
-    assert "1 batches carry no" in m.detail["partial_error"]
+    assert (got["closed"], got["known"], got["listed"]) == (2, 4, 4)
+    assert got["unreadable"] == ["batch 9 row x", "batch 8 row y"]
+    assert got["empty_only"] == got["off_queue_rows"] == []
+    assert got["not_in_ledger"] == got["off_queue"] == got["no_rows"] == got["repeated"] == []
 
 
 @pytest.mark.parametrize(
@@ -1433,7 +1436,6 @@ def test_batch_progress_metric(tmp_path: Path) -> None:
     [
         (b"not a zip", "unreadable workbook"),
         (_xlsx(_QUEUE, tab="Renamed"), "no 'Batch queue' tab"),
-        (_xlsx('<row r="1">' + _inline("A1", "Batch") + "</row>"), "no longer has the columns"),
         (_xlsx('<row r="1"><c r="A1" t="s"><v>9</v></c></row>'), "names no shared string"),
     ],
 )
@@ -1656,3 +1658,891 @@ def test_backlog_burn_flags_a_priority_table_that_disagrees(tmp_path: Path) -> N
     census = _census(by_priority={"P1": {"open": 10, "in progress": 2, "declined": 4}})
     cm.c_backlog_burn(_vault_ctx(tmp_path, census), m)
     assert "partial_error" not in m.detail
+
+
+# -- batch progress: the Rows tab's ledger rows, closed as the vault ledger reads them -------------
+#
+# Every workbook here is invented. The Batch queue header is the re-cut runbook's, whose
+# "Ledger closed / rows" column is blank in every row; the Rows tab is read by its Batch and Row
+# headers, as scripts/hooks/runbook_take_prompt.py reads it.
+
+_QUEUE_HEADER = (
+    "Batch", "State", "Subsystem", "Rows (hand over)", "Do not pair", "Take order",
+    "Ledger closed / rows", "Priority", "Status", "Manager / session", "Handed out", "Completed",
+    "Rows done", "Percent", "Notes",
+)  # fmt: skip
+
+
+def _col(i: int) -> str:
+    return chr(ord("A") + i)
+
+
+def _sheet(rows: Sequence[Sequence[str | int]]) -> str:
+    """Sheet XML: a str cell inline, an int cell as a number, an empty str cell left out."""
+    out = []
+    for r, row in enumerate(rows, 1):
+        cells = []
+        for i, v in enumerate(row):
+            ref = f"{_col(i)}{r}"
+            if isinstance(v, int):
+                cells.append(f'<c r="{ref}"><v>{v}</v></c>')
+            elif v:
+                cells.append(_inline(ref, v))
+        out.append(f'<row r="{r}">{"".join(cells)}</row>')
+    return "".join(out)
+
+
+def _book(tabs: dict[str, str]) -> bytes:
+    """A workbook holding each named tab, with no shared strings."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        sheets = "".join(
+            f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>' for i, name in enumerate(tabs, 1)
+        )
+        z.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{_MAIN}" xmlns:r="{_RELS}"><sheets>{sheets}</sheets></workbook>',
+        )
+        rels = "".join(
+            f'<Relationship Id="rId{i}" Type="x" Target="worksheets/sheet{i}.xml"/>'
+            for i in range(1, len(tabs) + 1)
+        )
+        z.writestr(
+            "xl/_rels/workbook.xml.rels", f'<Relationships xmlns="{_PKG}">{rels}</Relationships>'
+        )
+        for i, body in enumerate(tabs.values(), 1):
+            z.writestr(
+                f"xl/worksheets/sheet{i}.xml",
+                f'<worksheet xmlns="{_MAIN}"><sheetData>{body}</sheetData></worksheet>',
+            )
+    return buf.getvalue()
+
+
+def _queue(*batches: tuple[int, str]) -> str:
+    """The Batch queue tab: the live header, then each batch's number and State, the rest blank."""
+    blank: list[str | int] = [""] * (len(_QUEUE_HEADER) - 2)
+    body: list[Sequence[str | int]] = [[n, state, *blank] for n, state in batches]
+    return _sheet([_QUEUE_HEADER, *body])
+
+
+def _rows_tab(
+    *pairs: tuple[int, int], header: Sequence[str] = ("Batch", "Title", "Row", "Status")
+) -> str:
+    body: list[Sequence[str | int]] = [[b, "synthetic", r, "Not started"] for b, r in pairs]
+    return _sheet([header, *body])
+
+
+def _progress(tmp_path: Path, book: bytes, statuses: dict[int, str]) -> Any:
+    path = tmp_path / "runbook.xlsx"
+    path.write_bytes(book)
+    census = _census()
+    census.row_status = statuses
+    ctx = _vault_ctx(tmp_path, census)
+    ctx.runbook = path
+    m = cm.Metric("batch_progress", "", "", "", "")
+    cm.c_batch_progress(ctx, m)
+    return m
+
+
+_LEDGER = {101: "open", 102: "closed", 103: "closed", 104: "declined", 105: "superseded"}
+_FOUR_BATCHES = _queue((7, "IN PROGRESS"), (8, "EMPTY"), (9, "done"), (10, "FREE"))
+
+
+def test_batch_progress_counts_the_rows_tab_against_the_ledger(tmp_path: Path) -> None:
+    # Reason on the old code: it read only the blank "Ledger closed / rows" column, so it found no
+    # rows and raised "the runbook's batches hold no ledger rows".
+    book = _book(
+        {
+            "Batch queue": _FOUR_BATCHES,
+            # 102 sits under two batches and counts once; 103 is under an EMPTY batch only, and
+            # closed, so it is left out with no warning.
+            "Rows": _rows_tab((7, 101), (7, 102), (8, 103), (9, 102), (9, 104), (10, 105)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.value, m.status) == (75.0, "info")
+    d = m.detail
+    assert (d["rows_closed"], d["rows_total"]) == (3, 4)
+    assert d["batches_by_state"] == {"IN PROGRESS": 1, "DONE": 1, "FREE": 1}
+    assert d["batches_total"] == 3
+    assert d["rows_by_state"] == {"IN PROGRESS": 2, "DONE": 2, "FREE": 1}
+    assert d["rows_closed_by_state"] == {"IN PROGRESS": 1, "DONE": 2, "FREE": 1}
+    assert d["vault_origin_main"] == "abc"
+    assert d["closed_means"] == (
+        "rows whose newest closed banner is shipped, declined or superseded, and that the vault "
+        "checker does not read as open"
+    )
+    assert d["rows_total_is"] == _ROWS_TOTAL_IS
+    assert "partial_error" not in d
+
+
+_ROWS_TOTAL_IS = (
+    "distinct readable rows with at least one listing on the Rows tab under a Batch value that "
+    "exactly matches a live batch, and that have a status in the vault census; rows_listed counts "
+    "the same rows with or without a status. A value matches a batch only when the 'Batch queue' "
+    "tab has a batch of that name, 7.0 read as 7. A row whose readable listings are all under "
+    "values that match no live batch, such as '7, 8' or 'Batch 7' when the queue tab names no "
+    "such batch, is in neither count, even if the value names a live batch. A row two batches "
+    "share counts once here and under each one's state in rows_by_state, so that breakdown can "
+    "sum higher"
+)
+
+
+@pytest.mark.parametrize("value", ["7, 8", "Batch 7"])
+def test_a_row_also_listed_under_an_exact_live_batch_is_counted(tmp_path: Path, value: str) -> None:
+    # Reason at 838122ff0: rows_total_is said a row under "7, 8" was in neither count, though 101,
+    # also listed under batch 7, is in rows_listed and rows_total.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "FREE")),
+            "Rows": _sheet([("Batch", "Row"), (7, 101), (value, 101), (8, 102)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (50.0, 2, 2)
+    # Only the value is warned of; 101 is counted, so no uncounted-row warning names it.
+    assert m.detail["partial_error"] == f"1 {_OFF_QUEUE_VALUES}: {value}"
+    assert m.detail["rows_total_is"] == _ROWS_TOTAL_IS
+
+
+def test_a_queue_batch_named_like_a_list_is_an_exact_match(tmp_path: Path) -> None:
+    # Control for the text: when the queue tab has a batch named "7, 8", that value matches it.
+    book = _book(
+        {
+            "Batch queue": _sheet([("Batch", "State"), (7, "FREE"), ("7, 8", "FREE")]),
+            "Rows": _sheet([("Batch", "Row"), (7, 102), ("7, 8", 101)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (50.0, 2, 2)
+    assert "partial_error" not in m.detail
+
+
+def test_batch_progress_says_which_rows_and_batches_it_could_not_read(tmp_path: Path) -> None:
+    # Reason on the old code: as above, it raised before counting anything.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "IN PROGRESS"), (12, "FREE")),
+            # 999 is in no ledger file; batch 11 is not on the queue tab; batch 12 has no rows.
+            "Rows": _rows_tab((7, 101), (7, 102), (7, 999), (11, 104)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (1, 2)
+    partial = m.detail["partial_error"]
+    assert "1 rows have no status in the vault census" in partial
+    assert "a number two ledger rows carry with different statuses, including none): 999" in partial
+    assert (
+        "1 batch values on the 'Rows' tab do not match the 'Batch queue' tab; a value may name "
+        "more than one batch: 11" in partial
+    )
+    assert (
+        "1 live batches have no readable row on the 'Rows' tab under a Batch value that exactly "
+        "matches them: 12"
+    ) in partial
+
+
+def test_batch_progress_names_a_batch_the_queue_holds_twice(tmp_path: Path) -> None:
+    book = _book(
+        {
+            "Batch queue": _queue((7, "IN PROGRESS"), (7, "FREE")),
+            "Rows": _rows_tab((7, 101), (7, 102)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    # The lines differ, so the warning names the State read; it is the only warning here.
+    assert m.detail["partial_error"] == (
+        "1 batches are on the 'Batch queue' tab more than once: 7 (read as FREE)"
+    )
+    # The last State that is not EMPTY is read, and the batch's rows still count.
+    assert m.detail["batches_by_state"] == {"FREE": 1}
+    assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (50.0, 2, 2)
+
+
+@pytest.mark.parametrize(
+    ("lines", "state"),
+    [
+        # Reason on an earlier version of this PR: the last line's State replaced the first, so a
+        # trailing EMPTY line retired a live batch and dropped its rows from the total.
+        (("IN PROGRESS", "EMPTY"), "IN PROGRESS"),
+        (("EMPTY", "IN PROGRESS"), "IN PROGRESS"),
+        (("FREE", "BUILT", "EMPTY"), "BUILT"),
+    ],
+)
+def test_a_repeated_batch_reads_its_last_state_that_is_not_empty(
+    lines: tuple[str, ...], state: str
+) -> None:
+    queue = [["Batch", "State"], *[["7", s] for s in lines]]
+    rows = [["Batch", "Row"], ["7", "101"], ["7", "102"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.states == {"7": state}
+    assert book.repeated == ["7"]
+    got = cm.batch_census(book, {101: "closed", 102: "open"})
+    assert got["batches"] == {state: 1}
+    assert (got["closed"], got["known"], got["listed"]) == (1, 2, 2)
+    # The lines differ, so the warning names the State read.
+    assert got["repeated"] == [f"7 (read as {state})"]
+
+
+def test_a_repeated_batch_whose_lines_are_all_empty_is_empty() -> None:
+    queue = [["Batch", "State"], ["7", "EMPTY"], ["7", "empty"], ["8", "FREE"]]
+    rows = [["Batch", "Row"], ["7", "101"], ["7", "x"], ["8", "102"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.states == {"7": "EMPTY", "8": "FREE"}
+    assert book.repeated == ["7"]
+    # The unreadable line sits under the EMPTY batch, and is reported like any other.
+    assert book.unreadable == ["batch 7 row x"]
+    got = cm.batch_census(book, {101: "closed", 102: "open"})
+    assert got["batches"] == {"FREE": 1}
+    assert (got["closed"], got["known"], got["listed"]) == (0, 1, 1)
+
+
+@pytest.mark.parametrize(
+    ("lines", "state"),
+    [
+        # Every order of a live, an EMPTY and a blank line: the live one is read.
+        *[(order, "IN PROGRESS") for order in itertools.permutations(("IN PROGRESS", "EMPTY", ""))],
+        (("IN PROGRESS", ""), "IN PROGRESS"),
+        (("", "IN PROGRESS"), "IN PROGRESS"),
+        # No live line: EMPTY beats blank, in either order.
+        (("EMPTY", ""), "EMPTY"),
+        (("", "EMPTY"), "EMPTY"),
+        (("", ""), "(blank)"),
+    ],
+)
+def test_a_blank_state_never_overrides_a_live_or_empty_one(
+    lines: tuple[str, ...], state: str
+) -> None:
+    # Reason on an earlier version of this PR: a blank line was read as a State, so a trailing
+    # blank replaced a live State or an EMPTY one, and a blank before an EMPTY line kept the batch
+    # live as (blank).
+    queue = [["Batch", "State"], *[["7", s] for s in lines], ["8", "FREE"]]
+    rows = [["Batch", "Row"], ["7", "101"], ["8", "102"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.states == {"7": state, "8": "FREE"}
+    assert book.repeated == ["7"]
+    got = cm.batch_census(book, {101: "closed", 102: "open"})
+    # A blank line differs from a live or EMPTY one, so only an all-blank batch stands alone.
+    assert got["repeated"] == (["7"] if lines == ("", "") else [f"7 (read as {state})"])
+    if state == "EMPTY":
+        assert got["batches"] == {"FREE": 1}
+        assert got["known"] == 1
+    else:
+        assert got["batches"] == {state: 1, "FREE": 1}
+        assert got["known"] == 2
+
+
+@pytest.mark.parametrize(
+    ("state", "retired"),
+    [
+        ("EMPTY", True),
+        ("Empty", True),
+        ("empty - retired", True),
+        ("EMPTY (moved to 12)", True),
+        ("Empty(moved to 12)", True),
+        ("EMPTYING", False),
+        ("emptying", False),
+        # EMPTY must start the State, not only appear in it.
+        ("NOT EMPTY", False),
+        ("was empty", False),
+    ],
+)
+def test_a_state_is_empty_when_it_starts_with_the_whole_word(state: str, retired: bool) -> None:
+    # Reason on earlier versions of this PR: only a State that is exactly EMPTY retired a batch,
+    # so a note after it read the batch as live and its rows back into the tile.
+    queue = [["Batch", "State"], ["7", state], ["8", "FREE"]]
+    rows = [["Batch", "Row"], ["7", "101"], ["7", "x"], ["8", "102"]]
+    book = cm.runbook_batches(queue, rows)
+    got = cm.batch_census(book, {101: "closed", 102: "open"})
+    # An unreadable line is reported whether or not its batch is EMPTY.
+    assert book.unreadable == ["batch 7 row x"]
+    if retired:
+        assert got["batches"] == {"FREE": 1}
+        assert (got["closed"], got["known"]) == (0, 1)
+    else:
+        assert got["batches"] == {state.upper(): 1, "FREE": 1}
+        assert (got["closed"], got["known"]) == (1, 2)
+
+
+def test_an_empty_line_with_a_note_never_retires_a_repeated_live_batch() -> None:
+    # Reason on earlier versions of this PR: "EMPTY (MOVED TO 12)" was not EMPTY, so as the last
+    # line it was read as the batch's live State in place of IN PROGRESS.
+    queue = [["Batch", "State"], ["7", "IN PROGRESS"], ["7", "EMPTY (moved to 12)"]]
+    rows = [["Batch", "Row"], ["7", "101"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.states == {"7": "IN PROGRESS"}
+
+
+def test_a_repeated_batch_with_different_states_names_the_state_read(tmp_path: Path) -> None:
+    # Reason on an earlier version of this PR: the warning named only the batch number.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "IN PROGRESS"), (7, "EMPTY"), (9, "FREE"), (9, "free")),
+            "Rows": _rows_tab((7, 101), (9, 102)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    # Batch 9's lines agree once upper-cased, so its number stands alone. Its warning is the only
+    # one here, so the whole partial_error is compared.
+    assert m.detail["partial_error"] == (
+        "2 batches are on the 'Batch queue' tab more than once: 7 (read as IN PROGRESS), 9"
+    )
+
+
+def test_runbook_batches_names_unreadable_lines_briefly_and_in_order() -> None:
+    queue = [["Batch", "State"], ["7", "FREE"], ["9", "FREE"], ["10", "FREE"], ["8", "EMPTY"]]
+    rows = [["Batch", "Row"], ["7", "7.5"], ["", "101"], ["9", "a long pasted\nnote that runs on"]]
+    rows += [["8", "x"]]  # under the EMPTY batch, and named like any other
+    book = cm.runbook_batches(queue, rows)
+    assert book.unreadable == [
+        "batch 7 row 7.5",
+        "batch ? row 101",
+        "batch 9 row a long pasted note th...",
+        "batch 8 row x",
+    ]
+    got = cm.batch_census(book, _LEDGER)
+    assert got["no_rows"] == ["7", "9", "10"]  # numeric order, not "10" first
+
+
+def test_batch_progress_refuses_a_status_bucket_it_does_not_know(tmp_path: Path) -> None:
+    # A renamed bucket would otherwise read every row as open, a 0 percent with no error.
+    book = _book({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 101))})
+    with pytest.raises(cm.CollectError, match=r"does not know: \['shipped'\]"):
+        _progress(tmp_path, book, {101: "shipped"})
+
+
+def test_batch_progress_refuses_a_header_written_twice(tmp_path: Path) -> None:
+    header = ("Batch", "Row", "Row", "Status")
+    book = _book({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 101), header=header)})
+    with pytest.raises(cm.CollectError, match=r"more than one column headed \['Row'\]"):
+        _progress(tmp_path, book, _LEDGER)
+
+
+def test_a_broken_workbook_is_named_before_the_vault_is_read(tmp_path: Path) -> None:
+    path = tmp_path / "runbook.xlsx"
+    path.write_bytes(_book({"Batch queue": _sheet([["Batch"], [7]]), "Rows": _rows_tab()}))
+    ctx = _ctx(tmp_path, _failing)  # a vault read would fail with its own error
+    ctx.runbook = path
+    with pytest.raises(cm.CollectError, match="'Batch queue' tab no longer has the columns"):
+        cm.c_batch_progress(ctx, cm.Metric("x", "", "", "", ""))
+
+
+#: 616c9ed73's warning, kept: every row it named is still named here.
+_EMPTY_ONLY = (
+    "rows not read as closed are not counted because none of their readable listings exactly "
+    "matches a live batch, and all of their readable listings are under EMPTY batches"
+)
+#: Rows with a readable listing under a Batch value that matches no batch on the queue tab, and
+#: none that exactly matches a live batch. Such a value may still name a live batch, as "7, 8" does.
+_OFF_QUEUE_ROWS = (
+    "rows not read as closed are not counted because none of their readable listings exactly "
+    "matches a live batch on the 'Batch queue' tab, and at least one readable listing of each is "
+    "under a value that matches no batch there, though such a value may still name a live batch"
+)
+
+
+@pytest.mark.parametrize(
+    ("rows", "warning"),
+    [
+        # 101 is listed under EMPTY batch 8 and, unreadably, under live batch 7.
+        ([(7, 102), (8, 101), (7, "#101")], f"1 {_EMPTY_ONLY}: 101"),
+        # 101 is listed under off-queue value 8a and, unreadably, under live batch 7.
+        ([(7, 102), ("8a", 101), (7, "#101")], f"1 {_OFF_QUEUE_ROWS}: 101"),
+    ],
+)
+def test_uncounted_row_warnings_speak_only_of_readable_listings(
+    tmp_path: Path, rows: list[tuple[str | int, str | int]], warning: str
+) -> None:
+    # Reason at 838122ff0: the warnings said where a row is listed, and that it is not counted
+    # because it is not closed, though an unreadable listing of 101 under live batch 7 exists.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "EMPTY")),
+            "Rows": _sheet([("Batch", "Row"), *rows]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.detail["rows_total"], m.detail["rows_listed"]) == (1, 1)
+    warnings = m.detail["partial_error"].split("; ")
+    assert "1 'Rows' tab entries are unreadable: batch 7 row #101" in warnings
+    assert warning in warnings
+
+
+_OFF_QUEUE_VALUES = (
+    "batch values on the 'Rows' tab do not match the 'Batch queue' tab; a value may name more "
+    "than one batch"
+)
+
+
+def test_batch_progress_warns_of_open_rows_listed_only_under_empty_batches(
+    tmp_path: Path,
+) -> None:
+    # Reason before this change to the PR: an EMPTY batch's rows were dropped with no warning, so
+    # open work under it could leave the tile at 100 percent.
+    book = _book(
+        {
+            "Batch queue": _queue(
+                (7, "IN PROGRESS"), (8, "EMPTY"), (9, "EMPTY (moved to 12)"), (10, "Empty")
+            ),
+            # Under EMPTY batches only: 101 is open, 107 has no status, 104 is declined and so
+            # closed. 102 is under EMPTY batch 8 and live batch 7, so it is counted, not warned of.
+            "Rows": _rows_tab((7, 102), (8, 102), (8, 101), (9, 107), (10, 104)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    # Only 102 is counted, and it is closed.
+    assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (100.0, 1, 1)
+    assert m.detail["partial_error"] == f"2 {_EMPTY_ONLY}: 101, 107"
+
+
+def _mixed_rows() -> str:
+    """Rows under a live batch, EMPTY batches, an off-queue batch, or several of them."""
+    return _sheet(
+        [
+            ("Batch", "Row"),
+            # Live batch 7: 102 is closed and 105 is open. 105 is also under EMPTY batch 8 and
+            # off-queue batch 8a, so it is counted and never warned of.
+            (7, 102),
+            (7, 105),
+            (8, 105),
+            ("8a", 105),
+            # Under EMPTY batch 8 only: 101 open, 106 closed, 108 no status.
+            (8, 101),
+            (8, 106),
+            (8, 108),
+            # Under off-queue batch 8a only: 103 in progress, 107 no status, 109 declined.
+            ("8a", 103),
+            ("8a", 107),
+            ("8a", 109),
+            # Under EMPTY batch 9 and off-queue batch 8a: 104 partial, 110 no status, 111
+            # superseded.
+            (9, 104),
+            ("8a", 104),
+            (9, 110),
+            ("8a", 110),
+            (9, 111),
+            ("8a", 111),
+        ]
+    )
+
+
+_MIXED_LEDGER = {
+    101: "open",
+    102: "closed",
+    103: "in progress",
+    104: "partial",
+    105: "open",
+    106: "closed",
+    109: "declined",
+    111: "superseded",
+}
+
+
+def test_batch_census_names_every_uncounted_row_that_is_not_closed() -> None:
+    # Reason at 616c9ed73: only a row under EMPTY batches alone was named by number. An open row
+    # under an off-queue batch, alone or with an EMPTY one, was not: the off-queue warning named
+    # its batch value, 8a, but not the row.
+    queue = [["Batch", "State"], ["7", "FREE"], ["8", "EMPTY"], ["9", "EMPTY (moved to 12)"]]
+    rows = cm.xlsx_sheet_rows(_book({"Rows": _mixed_rows()}), "Rows")
+    got = cm.batch_census(cm.runbook_batches(queue, rows), _MIXED_LEDGER)
+    assert got["empty_only"] == [101, 108]
+    assert got["off_queue_rows"] == [103, 104, 107, 110]
+    assert got["off_queue"] == ["8a"]
+    assert (got["closed"], got["known"], got["listed"]) == (1, 2, 2)
+
+
+def test_batch_progress_warns_of_every_uncounted_row_not_read_as_closed(tmp_path: Path) -> None:
+    # Reason at 616c9ed73: as above. The off-queue warning named 8a, and the EMPTY-only warning
+    # named 101 and 108, but no warning named 103, 104, 107 or 110.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "EMPTY"), (9, "EMPTY (moved to 12)")),
+            "Rows": _mixed_rows(),
+        }
+    )
+    m = _progress(tmp_path, book, _MIXED_LEDGER)
+    assert (m.value, m.detail["rows_closed"], m.detail["rows_total"]) == (50.0, 1, 2)
+    assert m.detail["rows_listed"] == 2
+    assert m.detail["partial_error"] == (
+        f"1 {_OFF_QUEUE_VALUES}: 8a; 2 {_EMPTY_ONLY}: 101, 108; "
+        f"4 {_OFF_QUEUE_ROWS}: 103, 104, 107, 110"
+    )
+
+
+@pytest.mark.parametrize("value", ["7, 8", "Batch 7"])
+def test_a_row_under_a_value_that_does_not_exactly_match_is_named_as_such(
+    tmp_path: Path, value: str
+) -> None:
+    # Reason at 8a62ebc5e: the warning said 101 was "under no live batch", though "7, 8" names
+    # two live batches and "Batch 7" names one. The tile only knows the value matches no batch.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "FREE")),
+            "Rows": _sheet([("Batch", "Row"), (7, 102), (8, 104), (value, 101)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    partial = m.detail["partial_error"]
+    assert "no live batch" not in partial
+    assert partial == f"1 {_OFF_QUEUE_VALUES}: {value}; 1 {_OFF_QUEUE_ROWS}: 101"
+
+
+def test_an_empty_only_row_is_named_however_many_off_queue_rows_there_are(
+    tmp_path: Path,
+) -> None:
+    # Reason at 8a62ebc5e: one list held both kinds and showed its first ten numbers, so the ten
+    # off-queue rows 111 to 120, none with a status, pushed out 150, which is under EMPTY batch 8
+    # only and has no status either. 616c9ed73's EMPTY-only warning would name 150 here.
+    off = [("8a", n) for n in range(111, 122)]
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "EMPTY")),
+            "Rows": _sheet([("Batch", "Row"), (7, 102), *off, (8, 150)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    warnings = m.detail["partial_error"].split("; ")
+    assert f"1 {_EMPTY_ONLY}: 150" in warnings
+    # The eleven off-queue rows keep their own warning, which still shows ten numbers at most.
+    shown = ", ".join(str(n) for n in range(111, 121))
+    assert f"11 {_OFF_QUEUE_ROWS}: {shown}, ..." in warnings
+
+
+def _main_batch_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, statuses: Any) -> None:
+    """Make ``main`` run the batch tile alone, against the stand-in census, with no vault read."""
+    real = cm.collect
+    spec = next(s for s in cm.SPECS if s.id == "batch_progress")
+
+    def only_batch(ctx: Any) -> list[Any]:
+        census = _census()
+        census.row_status = statuses
+        ctx._vault = cm.VaultRead(sha="abc", root=tmp_path, census=census)
+        return list(real(ctx, [spec]))
+
+    monkeypatch.setattr(cm, "refuse_reason", lambda out: None)
+    monkeypatch.setattr(cm, "collect", only_batch)
+
+
+@pytest.mark.parametrize(
+    ("status", "rc", "partial"),
+    [("open", 3, f"1 {_EMPTY_ONLY}: 101"), ("closed", 0, None)],
+)
+def test_main_exits_3_for_an_open_row_under_empty_batches_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: str, rc: int, partial: str | None
+) -> None:
+    # An open row under EMPTY batches only makes the run exit 3; a closed one does not by itself.
+    # No off-queue value is used, because one gives exit 3 on its own.
+    book = tmp_path / "runbook.xlsx"
+    book.write_bytes(
+        _book(
+            {
+                "Batch queue": _queue((7, "FREE"), (8, "EMPTY")),
+                "Rows": _rows_tab((7, 102), (8, 101)),
+            }
+        )
+    )
+    _main_batch_only(monkeypatch, tmp_path, {101: status, 102: "closed"})
+    work = tmp_path / "work"
+    work.mkdir()
+    out = tmp_path / "snap.json"
+    argv = ["--vault", str(tmp_path), "--work-dir", str(work), "--out", str(out)]
+    assert cm.main([*argv, "--runbook", str(book), "--through", "2026-11-18"]) == rc
+    (metric,) = json.loads(out.read_text(encoding="utf-8"))["metrics"]
+    assert (metric["id"], metric["value"], metric["error"]) == ("batch_progress", 100.0, None)
+    assert metric["detail"].get("partial_error") == partial
+
+
+def test_runbook_census_names_unreadable_lines_under_empty_batches() -> None:
+    # Reason before this change to the PR: an unreadable line under an EMPTY batch was dropped
+    # unreported.
+    queue = [["Batch", "State"], ["7", "FREE"], ["8", "EMPTY"], ["9", "EMPTY (moved to 12)"]]
+    rows = [["Batch", "Row"], ["7", "101"], ["8", "x"], ["9", "7.5"]]
+    book = cm.runbook_batches(queue, rows)
+    assert book.unreadable == ["batch 8 row x", "batch 9 row 7.5"]
+    got = cm.batch_census(book, _LEDGER)
+    assert got["empty_only"] == got["off_queue_rows"] == []
+
+
+def test_a_row_also_under_an_off_queue_batch_is_named_with_the_off_queue_rows() -> None:
+    # Reason at 616c9ed73: 101 was named by no warning, because it is also under off-queue batch
+    # 8a; the off-queue warning named 8a but not the row.
+    queue = [["Batch", "State"], ["7", "FREE"], ["8", "EMPTY"]]
+    rows = [["Batch", "Row"], ["7", "102"], ["8", "101"], ["8a", "101"], ["8", "103"]]
+    got = cm.batch_census(cm.runbook_batches(queue, rows), {101: "open", 102: "open"})
+    # 101 is open under EMPTY batch 8 and off-queue batch 8a; 103 has no status.
+    assert got["off_queue"] == ["8a"]
+    assert got["empty_only"] == [103]
+    assert got["off_queue_rows"] == [101]
+
+
+def test_batch_progress_with_no_readable_live_row_names_what_it_left_out(
+    tmp_path: Path,
+) -> None:
+    # Reason before this change to the PR: the error said the tab lists no row and told the reader
+    # to add some, though rows were there, under an EMPTY batch, off the queue, or unreadable.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "EMPTY")),
+            "Rows": _sheet([("Batch", "Row"), (7, "x"), (11, 102), (8, 101)]),
+        }
+    )
+    with pytest.raises(cm.CollectError) as raised:
+        _progress(tmp_path, book, _LEDGER)
+    text = str(raised.value)
+    assert text.startswith(f"{_NO_EXACT_ROW}; ")
+    assert "lists no ledger row" not in text
+    assert "list each batch's rows there" not in text
+    assert "1 'Rows' tab entries are unreadable: batch 7 row x" in text
+    assert "1 batch values on the 'Rows' tab do not match the 'Batch queue' tab" in text
+    # 102 is under off-queue batch 11 only, but closed, so only 101 is named.
+    assert text.endswith(f"; 1 {_EMPTY_ONLY}: 101")
+
+
+def test_batch_progress_with_no_known_row_says_why_a_status_may_be_missing(
+    tmp_path: Path,
+) -> None:
+    # Reason before this change to the PR: the error said the rows were not in the ledger, though a
+    # row with no status banner, or a number two rows carry, is in it.
+    book = _book(
+        {
+            "Batch queue": _FOUR_BATCHES,
+            "Rows": _sheet([("Batch", "Row"), (7, 998), (9, 999), (9, 998), (8, 101)]),
+        }
+    )
+    with pytest.raises(cm.CollectError) as raised:
+        _progress(tmp_path, book, _LEDGER)
+    text = str(raised.value)
+    assert "is in the vault ledger" not in text
+    assert text == (
+        f"{_NO_EXACT_KNOWN.format(n=2)} (in no ledger file, no status banner, or a number two "
+        f"ledger rows carry with different statuses, including none); 1 {_EMPTY_ONLY}: 101"
+    )
+
+
+#: The first no-data error, which counts only rows under a value that exactly matches.
+_NO_EXACT_ROW = (
+    "no readable row on the 'Rows' tab is under a Batch value that exactly matches a live batch "
+    "on the 'Batch queue' tab"
+)
+#: The second, before its list of causes.
+_NO_EXACT_KNOWN = (
+    "none of the {n} distinct readable rows on the 'Rows' tab under a Batch value that exactly "
+    "matches a live batch has a usable status in the vault census at abc"
+)
+
+
+@pytest.mark.parametrize("value", ["7, 8", "Batch 7"])
+def test_the_no_data_errors_count_only_exact_matches(tmp_path: Path, value: str) -> None:
+    # Reason at 8a62ebc5e: the errors said no row was under a live batch, or counted "rows under
+    # live batches", though a value such as "7, 8" or "Batch 7" names a live batch the tile does
+    # not match. The off-queue rows are still named, by number.
+    queue = _queue((7, "FREE"), (8, "FREE"))
+    book = _book({"Batch queue": queue, "Rows": _sheet([("Batch", "Row"), (value, 101)])})
+    with pytest.raises(cm.CollectError) as raised:
+        _progress(tmp_path, book, _LEDGER)
+    assert str(raised.value) == (
+        f"{_NO_EXACT_ROW}; 1 {_OFF_QUEUE_VALUES}: {value}; 1 {_OFF_QUEUE_ROWS}: 101"
+    )
+    book = _book({"Batch queue": queue, "Rows": _sheet([("Batch", "Row"), (7, 998), (value, 101)])})
+    with pytest.raises(cm.CollectError) as raised:
+        _progress(tmp_path, book, _LEDGER)
+    assert str(raised.value).startswith(f"{_NO_EXACT_KNOWN.format(n=1)} (")
+    assert str(raised.value).endswith(f"; 1 {_OFF_QUEUE_ROWS}: 101")
+
+
+@pytest.mark.parametrize("value", ["7, 8", "Batch 8"])
+def test_rowless_warning_and_rows_listed_count_only_exact_matches(
+    tmp_path: Path, value: str
+) -> None:
+    # Reason at 8a62ebc5e: batch 8 was said to "list no readable row", and rows_listed to count
+    # "all" rows under live batches, though the value names batch 8 and lists 101 under it.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "FREE"), (8, "FREE")),
+            "Rows": _sheet([("Batch", "Row"), (7, 102), (value, 101)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (100.0, 1, 1)
+    warnings = m.detail["partial_error"].split("; ")
+    assert "list no readable row" not in m.detail["partial_error"]
+    assert (
+        "1 live batches have no readable row on the 'Rows' tab under a Batch value that exactly "
+        "matches them: 8"
+    ) in warnings
+    assert f"1 {_OFF_QUEUE_ROWS}: 101" in warnings
+    assert "counts all" not in m.detail["rows_total_is"]
+    assert m.detail["rows_total_is"] == _ROWS_TOTAL_IS
+
+
+def test_batch_warnings_brief_every_batch_name(tmp_path: Path) -> None:
+    # Reason before this change to the PR: an off-queue, rowless or plainly repeated batch was
+    # named in full. A mixed batch, one the queue holds twice with different States, is covered by
+    # the next test.
+    long = "a batch name pasted at great length"
+    other = "another batch name pasted at length"
+    book = _book(
+        {
+            # The long batch is on the queue twice with one State, and lists no row; the other
+            # is on the Rows tab only.
+            "Batch queue": _sheet(
+                [("Batch", "State"), (7, "FREE"), (long, "FREE"), (long, "FREE")]
+            ),
+            "Rows": _sheet([("Batch", "Row"), (7, 101), (other, 102)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    partial = m.detail["partial_error"]
+    assert long not in partial
+    assert other not in partial
+    assert f"more than once: {cm._brief(long)}" in partial
+    assert f"more than one batch: {cm._brief(other)}" in partial
+    assert f"exactly matches them: {cm._brief(long)}" in partial
+
+
+def test_batch_warnings_brief_a_mixed_batch_name_and_its_state(tmp_path: Path) -> None:
+    long = "a batch name pasted at great length"
+    state = "IN PROGRESS WITH A LONG PASTED NOTE"
+    book = _book(
+        {
+            # The long batch is on the queue twice with different States, so it is mixed.
+            "Batch queue": _sheet([("Batch", "State"), (long, "FREE"), (long, state)]),
+            "Rows": _sheet([("Batch", "Row"), (long, 101), (long, 102)]),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    partial = m.detail["partial_error"]
+    assert long not in partial
+    assert state not in partial
+    assert partial == (
+        "1 batches are on the 'Batch queue' tab more than once: "
+        f"{cm._brief(long)} (read as {cm._brief(state)})"
+    )
+
+
+class _Numbered(_Row):
+    def __init__(self, num: object, banners: list[str]) -> None:
+        super().__init__(banners)
+        self.num = num
+
+
+def test_row_census_leaves_out_numbers_it_cannot_trust() -> None:
+    vc = _load_driver()
+    items = [
+        _Numbered(1, ["S"]),
+        _Numbered(2, ["O"]),
+        _Numbered(2, ["S"]),  # the same number, a different status: neither is trusted
+        _Numbered(3, ["D"]),
+        _Numbered(3, ["D"]),  # the same number, the same status: one row
+        _Numbered(None, ["S"]),
+        _Numbered(True, ["S"]),
+    ]
+    checker = type("C", (_CHECKER,), {"parse_items": staticmethod(lambda text: items)})
+    by_priority, by_number = vc.row_census(checker, [("one", "## 1. Title\n> S\nbody\n")])
+    assert by_number == {"1": "closed", "3": "declined"}
+    assert sum(sum(c.values()) for c in by_priority.values()) == len(items)
+
+
+@pytest.mark.parametrize("first_has_status", [True, False])
+def test_row_census_leaves_out_a_number_one_of_whose_rows_has_no_status(
+    first_has_status: bool,
+) -> None:
+    # Reason before this change to the PR: a row with no status banner was skipped before its
+    # number was read, so the other row's status was trusted for the number.
+    vc = _load_driver()
+
+    def bare(num: int) -> _Numbered:
+        # A closed row with no closing banner: row_status gives it no status.
+        row = _Numbered(num, [])
+        row.is_open = False
+        return row
+
+    assert vc.row_status(_CHECKER, bare(4), []) is None  # the control
+    # A closed row and a row with no status, in either order, under number 4; number 5 has two
+    # rows with no status, which is no status at all.
+    pair = [_Numbered(4, ["S"]), bare(4)]
+    items = [*(pair if first_has_status else pair[::-1]), bare(5), bare(5), _Numbered(6, ["D"])]
+    checker = type("C", (_CHECKER,), {"parse_items": staticmethod(lambda text: items)})
+    by_priority, by_number = vc.row_census(checker, [("one", "## 1. Title\n> S\nbody\n")])
+    assert by_number == {"6": "declined"}
+    # The priority table is unchanged: the two rows with a status are counted there.
+    assert sum(sum(c.values()) for c in by_priority.values()) == 2
+
+
+@pytest.mark.parametrize(
+    ("tabs", "match"),
+    [
+        ({"Batch queue": _FOUR_BATCHES}, "no 'Rows' tab"),
+        (
+            {"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab()},
+            f"^{_NO_EXACT_ROW}$",
+        ),
+        (
+            {"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 101), header=("Batch", "Item"))},
+            r"'Rows' tab no longer has the columns \['Row'\]",
+        ),
+        (
+            {"Batch queue": _sheet([["Batch"], [7]]), "Rows": _rows_tab((7, 101))},
+            r"'Batch queue' tab no longer has the columns \['State'\]",
+        ),
+    ],
+)
+def test_batch_progress_without_rows_is_no_data_naming_the_tab(
+    tmp_path: Path, tabs: dict[str, str], match: str
+) -> None:
+    # Reason on the old code: it never opened the Rows tab, so it raised its own blank-column error.
+    with pytest.raises(cm.CollectError, match=match):
+        _progress(tmp_path, _book(tabs), _LEDGER)
+
+
+def test_batch_progress_with_no_row_in_the_ledger_is_no_data(tmp_path: Path) -> None:
+    # Reason on the old code: its error names the blank column, not the ledger.
+    book = _book({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 998), (9, 999))})
+    with pytest.raises(cm.CollectError) as raised:
+        _progress(tmp_path, book, _LEDGER)
+    assert str(raised.value).startswith(f"{_NO_EXACT_KNOWN.format(n=2)} (")
+
+
+def test_batch_progress_refuses_a_census_with_no_row_statuses(tmp_path: Path) -> None:
+    # Reason on the old code: its error names the blank column, not the census.
+    book = _book({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 101))})
+    with pytest.raises(cm.CollectError) as raised:
+        _progress(tmp_path, book, {})
+    assert str(raised.value) == (
+        "the vault census reported no row statuses at vault abc, so no batch row can be read as "
+        "closed; causes include _vault_census.py printing no row_status, the vault checker's "
+        "items carrying no whole-number num, or every number having no status or conflicting "
+        "statuses"
+    )
+
+
+def test_exit_text_says_a_figure_may_be_wrong() -> None:
+    def flat(text: str) -> str:
+        return " ".join(text.split())
+
+    doc = flat(cm.__doc__ or "")
+    assert "a figure may be missing, incomplete or wrong" in doc
+    assert "a figure may be missing or incomplete" not in doc
+    build = flat((_PATH.parent / "build.ps1").read_text(encoding="utf-8"))
+    assert "a figure may be missing, incomplete or wrong" in build
+    assert "a figure may be missing or incomplete" not in build
+    # Reason at 8a62ebc5e: "removed its own temporary directories" could be read as every run's,
+    # though the sweep keeps any under two hours old and ignores an error listing them.
+    assert "removed its own temporary directories" not in build
+    # Reason at 838122ff0: the text left out that exit 0 also needs the sweep to find no folder
+    # over two hours old that it could not remove.
+    assert (
+        "0 when the page was written, the collector found no metric error, no partial_error and "
+        "no cleanup failure, the temporary directory this run made, which holds the collector's "
+        "work directory, was removed, and the sweep found no directory older than two hours that "
+        "it could not remove; directories from other runs may remain, at least any under two "
+        "hours old and any the sweep could not list; this does not prove that every figure is "
+        "right;"
+    ) in build
+
+
+def test_read_vault_reports_each_rows_status(tmp_path: Path) -> None:
+    # Reason on the old code: the driver printed no per-row status, so the census had none.
+    ctx = _ctx(tmp_path, _vault_git)
+    ctx.run_raw = _fake_archive
+    assert ctx.vault_read().census.row_status == {101: "open", 102: "closed", 103: "closed"}
