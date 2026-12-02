@@ -3834,11 +3834,13 @@ def _open_config_file(
         raise _config_dir_error(base, exc) from exc
     except _FinalPathUnread as exc:
         # The file is open and regular; only the query for its final path failed, which at least a
-        # volume with no drive letter does for every file, so the text names that and the remedy.
+        # volume with no drive letter does for every file, so the text names that and the remedy,
+        # before the name; as safe_exc renders it, a name of up to 30 characters survives whole
+        # the 200-character cut _open_where_no_link_can_be names.
         if getattr(exc, "winerror", None) != _ERROR_PATH_NOT_FOUND:
             raise _config_file_error(path, base, exc.error) from exc
         reason = (
-            "final path unreadable, as at least on a volume with no drive letter; "
+            "final path unreadable, as without a drive letter; "
             "assign the volume a drive letter, or set include_config = false"
         )
         raise _refusal(exc.error, "config file not added", reason, _rel_name(path, base)) from exc
@@ -3876,17 +3878,20 @@ def _open_where_no_link_can_be(
     ``root_real``, or ``root_real`` itself, swapped for a link before the open is still followed.
     A volume that reports it holds reparse points, or whose answer cannot be read, fails the
     backup, naming the file, the cause and the remedy; where ``dir_step`` says the step was the
-    hold of the config dir, it names the config dir instead, after the cause and the remedy. The
-    error keeps ``exc``'s codes. Its fixed text is short, so with a file name of up to about 60
-    characters the remedy survives the 200-character cut an alert and the audit row make; a
-    longer name pushes the remedy past it."""
-    name = _rel_name(path, base)
+    hold of the config dir, it names the config dir instead. The error keeps ``exc``'s codes.
+    The name comes last (:func:`_refusal`), so the cause and the remedy survive the
+    200-character cut the ``dr_backup`` audit row's error makes, whatever the name's length. As
+    ``safe_exc`` renders the error, its class included, with a Windows code of up to two digits
+    for the step and for the volume query, the text before the name is at most 145 characters,
+    so a name of up to 55 characters survives whole beside them, and a longer one with no space
+    in it is dropped whole (``tests/test_backup_runner.py`` pins each arm's length). Where the
+    failed run also left its staging behind, that row's error starts with 18 more characters,
+    and the alert's text starts with the leftover, so neither is measured here."""
 
     def refused(reason: str) -> OSError:
         if dir_step:
-            where = scrub_log_argument(str(base))
-            return _refusal(exc, "config dir not held", reason, where)
-        return _error_like(exc, f"config file {name} not added", reason)
+            return _refusal(exc, "config dir not held", reason, scrub_log_argument(str(base)))
+        return _refusal(exc, "config file not added", reason, _rel_name(path, base))
 
     try:
         flags = _win_volume_flags(root_real)
@@ -3960,17 +3965,17 @@ def _reader_over(fd: int) -> io.BufferedReader:
 def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
     """The error that fails the backup for the config file ``path``, naming it relative to
     ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and its text."""
-    name = scrub_log_argument(path.relative_to(base).as_posix())
-    return _error_like(exc, f"the config file {name} could not be added to the backup", None)
+    what = f"the config file {_rel_name(path, base)} could not be added to the backup"
+    return _error_like(exc, what, None)
 
 
 def _config_dir_error(base: Path, exc: OSError) -> OSError:
     """The error that fails the backup when the config dir ``base`` itself could not be held as
     itself (vault BACKLOG #6573), naming the dir rather than a file under it, and keeping
-    ``exc``'s codes and text. A long path can push the text past the 200-character cut an alert
-    and the audit row make; the Windows code, ahead of the path, survives it."""
-    what = f"the config dir {scrub_log_argument(str(base))} could not be held"
-    return _error_like(exc, what, None)
+    ``exc``'s codes and text. The dir comes after the system's text (:func:`_refusal`), so the
+    200-character cut an alert and the audit row make takes a long path before the cause."""
+    cause = exc.strerror if exc.strerror is not None else str(exc)
+    return _refusal(exc, "config dir not held", cause, scrub_log_argument(str(base)))
 
 
 def _rel_name(path: Path, base: Path) -> str:

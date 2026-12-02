@@ -1999,6 +1999,100 @@ def test_an_open_by_name_that_reaches_a_folder_passes_it_over_and_closes_it(
         os.fstat(reached[0])  # closed
 
 
+#: Each refusal of a config file or the config dir whose cause and remedy must survive the cut:
+#: what the confined open raises, what the volume answers, the text that must survive, whether
+#: the dir is named rather than the file, and the longest name that survives whole beside them.
+_REFUSALS = {
+    "file-holds-links": ("step", 0x80, "fix its filter or share, or include_config = false", 0),
+    "file-unreadable": ("step", 5, "use local NTFS or ReFS or include_config = false", 0),
+    "dir-holds-links": ("root", 0x80, "fix its filter or share, or include_config = false", 1),
+    "dir-unreadable": ("root", 5, "use local NTFS or ReFS or include_config = false", 1),
+    "dir-held-open": ("held", None, "being used by another process", 1),
+    "final-path": (
+        "final",
+        None,
+        "assign the volume a drive letter, or set include_config = false",
+        0,
+    ),
+}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the steps that reach these are Windows-only")
+@pytest.mark.parametrize(
+    ("arm", "survives"),
+    [
+        ("file-holds-links", 55),
+        ("file-unreadable", 59),
+        ("dir-holds-links", 57),
+        ("dir-unreadable", 61),
+        ("dir-held-open", 68),
+        ("final-path", 30),
+    ],
+)
+def test_a_config_refusal_keeps_its_cause_and_remedy_through_the_200_character_cut(
+    tmp_path, monkeypatch, arm, survives
+) -> None:
+    """A refusal of a config file or of the config dir puts the cause and the remedy before the
+    name, so the text an alert and the ``dr_backup`` audit row keep, cut at 200 characters by
+    ``safe_exc``, holds them whatever the name's length (vault BACKLOG #6573). Before, the name
+    came first and a name of ordinary length pushed the remedy past the cut. The name itself
+    survives whole up to the length the docstrings state, and one character longer it is
+    dropped whole: the measured lengths are pinned here, so a longer text moves them."""
+    from messagefoundry.pipeline import dr_backup
+    from messagefoundry.redaction import safe_exc
+    from messagefoundry.transports import file as file_mod
+
+    kind, answer, kept, names_dir = _REFUSALS[arm]
+    step = _os_error(22, "Not supported", 50)
+    raised = {
+        "step": step,
+        "root": file_mod._RootUnheld.from_error(step),
+        "held": file_mod._RootUnheld.from_error(
+            _os_error(
+                13,
+                "The process cannot access the file because it is being used by another process",
+                32,
+            )
+        ),
+        "final": file_mod._FinalPathUnread.from_error(
+            _os_error(2, "The system cannot find the path specified", 3)
+        ),
+    }[kind]
+
+    def open_confined(*_args: object, **_kwargs: object) -> tuple[int, os.stat_result]:
+        raise raised
+
+    monkeypatch.setattr(dr_backup, "_open_confined", open_confined)
+    if answer is not None:
+        _fake_volume_flags(monkeypatch, answer if answer != 5 else _os_error(5, "denied", 5))
+    monkeypatch.chdir(tmp_path)
+
+    def rendered(length: int) -> tuple[str, str]:
+        # A relative name of ``length`` characters: the config dir's when the dir is named,
+        # else the file's below a one-letter dir.
+        name = "c" * length if names_dir else "c" * (length - 5) + ".toml"
+        base = Path(name) if names_dir else Path("d")
+        path = base / ("a.toml" if names_dir else name)
+        base.mkdir()
+        path.write_bytes(b"own")
+        try:
+            with pytest.raises(OSError) as err:
+                dr_backup._open_config_file(path, base, base.resolve())
+        finally:
+            path.unlink()
+            base.rmdir()
+        # What an alert and the audit row record: the failure as safe_exc renders it, which
+        # BackupError carries and safe_exc renders again, each cut at 200 characters.
+        return name, safe_exc(BackupError("write", safe_exc(err.value)))
+
+    name, text = rendered(survives)
+    assert kept in text and text.endswith(f": {name}"), text
+    name, text = rendered(survives + 1)
+    assert kept in text and name not in text, text
+    name, text = rendered(150)
+    assert kept in text and name not in text, text
+
+
 def _fail_the_root_hold(monkeypatch: pytest.MonkeyPatch, exc: OSError) -> list[Path]:
     """Fail the confined open's hold of the config dir itself with ``exc``, and leave every other
     hold alone. Returns the list each failed hold appends the dir to."""
@@ -2078,7 +2172,7 @@ async def test_a_root_hold_that_reports_no_such_path_while_the_dir_is_there_fail
     with pytest.raises(BackupError) as raised:
         await _pass_with_bytes(tmp_path, key_b64, cfg)
     assert failed, "the fault ran"
-    assert "the config dir" in str(raised.value) and "could not be held" in str(raised.value)
+    assert "config dir not held: The system cannot find the path" in str(raised.value)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a Windows sharing violation")
@@ -2098,7 +2192,7 @@ async def test_a_config_dir_another_handle_holds_open_for_delete_fails_naming_th
     finally:
         _close(handle)
     text = str(raised.value)
-    assert "the config dir" in text and "could not be held" in text and "WinError 32" in text
+    assert "config dir not held" in text and "WinError 32" in text
     assert "feed.py" not in text
     (tmp_path / "control").mkdir()
     _result, names, _bytes = await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
