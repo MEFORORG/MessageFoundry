@@ -165,9 +165,12 @@
     "prefix": "meforingesttime",
     "body": [
       "import datetime",
+      "import zoneinfo",
       "${1:ts} = current_ingest_time()  # re-run-stable (persisted enqueue time); None outside a run",
       "if ${1:ts} is not None and not msg[\"${2:OBR-7}\"]:",
-      "\tmsg[\"${2:OBR-7}\"] = datetime.datetime.fromtimestamp(${1:ts}).strftime(\"%Y%m%d%H%M%S\")"
+      "\t# A named zone, written with its offset: a naive stamp follows the host's clock and DST.",
+      "\twhen = datetime.datetime.fromtimestamp(${1:ts}, tz=zoneinfo.ZoneInfo(\"${3:UTC}\"))",
+      "\tmsg[\"${2:OBR-7}\"] = when.strftime(\"%Y%m%d%H%M%S%z\")"
     ],
     "description": "Date · Default an empty timestamp field to the message's re-run-stable ingest time"
   },

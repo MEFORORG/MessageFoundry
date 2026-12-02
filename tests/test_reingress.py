@@ -17,6 +17,7 @@ import pytest
 
 from messagefoundry.config.models import AckMode, ConnectorType, ContentType, Source
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.tls_policy import HopPosture
 from messagefoundry.config.wiring import (
     MLLP,
     ConnectionSpec,
@@ -149,11 +150,13 @@ async def test_finalizer_sees_pending_response_row(store: MessageStore) -> None:
 
 
 def _check(reg: Registry) -> None:
+    # A non-enforcing posture, as serve stamps at [security].enforcement = warn: unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527).
     build_check_registry(
         reg,
         inbound_bind_host="127.0.0.1",
         env_values={},
         egress=EgressSettings(deny_by_default=False),
+        posture=HopPosture(enforcing=False),
     )
 
 

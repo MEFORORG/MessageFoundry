@@ -785,12 +785,12 @@ def _job(name: str) -> dict:
     doc = yaml.safe_load(_CI.read_text(encoding="utf-8"))
     jobs = doc["jobs"]
     assert name in jobs, f"ci.yml has no {name!r} job -- jobs are {sorted(jobs)}"
-    return jobs[name]  # type: ignore[no-any-return]
+    return jobs[name]
 
 
 def _margin_check(job_name: str) -> dict:
     steps = _job(job_name)["steps"]
-    return next(s for s in steps if "--since" in str(s.get("run", "")))  # type: ignore[no-any-return]
+    return next(s for s in steps if "--since" in str(s.get("run", "")))
 
 
 def _matrix_legs() -> list[dict]:

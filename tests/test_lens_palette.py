@@ -313,6 +313,115 @@ def test_clause_else_appended_to_plain_if() -> None:
     assert _controls(out) == ["if", "else"]
 
 
+TAB_IF_SOURCE = (
+    "from messagefoundry import handler, set_field\n\n\n"
+    '@handler("H")\n'
+    "def h(msg):\n"
+    '\tif msg.field("PID-3.1") == "A":\n'
+    '\t\tset_field(msg, "OBX-11", "A")\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("clause", "spec", "header"),
+    [
+        ("else", {}, "\telse:\n"),
+        (
+            "elif",
+            {"field": "PID-3.1", "operator": "equals", "value": "B"},
+            '\telif msg.field("PID-3.1") == "B":\n',
+        ),
+    ],
+)
+def test_clause_copies_tab_indentation(clause: str, spec: dict, header: str) -> None:
+    # BACKLOG #7235: a column counts a tab as one, so building the indent as " " * col_offset gave a
+    # tab-indented `if` a one-space clause and the re-parse gate refused the edit. The clause and its
+    # seeded body must reuse the source's own tabs.
+    out = _clause(TAB_IF_SOURCE, _if_row(TAB_IF_SOURCE), clause=clause, **spec)
+    assert out == TAB_IF_SOURCE + header + "\t\tpass\n"
+    ast.parse(out)
+    assert _controls(out) == ["if", clause]
+
+
+def test_clause_inline_if_body_gets_one_unit_of_the_if_indent() -> None:
+    src = (
+        "from messagefoundry import handler, set_field\n\n\n"
+        '@handler("H")\n'
+        "def h(msg):\n"
+        '\tif msg.field("PID-3.1") == "A": set_field(msg, "OBX-11", "A")\n'
+    )
+    # An inline `if` is not tiled as a control row, so anchor on its physical line directly.
+    out = _clause(src, {"line_start": 6, "line_end": 6}, clause="else")
+    assert out == src + "\telse:\n\t\tpass\n"
+    ast.parse(out)
+
+
+def test_clause_body_copies_the_ifs_own_body_indent() -> None:
+    # A 2-space file: the seeded body must sit where the if's body sits (+2), not at a fixed +4 unit.
+    src = (
+        "from messagefoundry import handler, set_field\n\n\n"
+        '@handler("H")\n'
+        "def h(msg):\n"
+        '  if msg.field("PID-3.1") == "A":\n'
+        '    set_field(msg, "OBX-11", "A")\n'
+    )
+    out = _clause(src, _if_row(src), clause="else")
+    assert out == src + "  else:\n    pass\n"
+    ast.parse(out)
+
+
+def test_clause_inline_body_after_a_multi_line_test_is_one_unit_deep() -> None:
+    # The body sits on the test's closing line, so that line's whitespace is not a suite indent.
+    src = (
+        "from messagefoundry import handler, set_field\n\n\n"
+        '@handler("H")\n'
+        "def h(msg):\n"
+        '    if msg.field("PID-3.1") in (\n'
+        '        "A",\n'
+        '        "B",\n'
+        '    ): set_field(msg, "OBX-11", "A")\n'
+    )
+    out = _clause(src, _if_row(src), clause="else")
+    assert out == src + "    else:\n        pass\n"
+    ast.parse(out)
+
+
+def test_clause_body_on_a_backslash_continuation_is_one_unit_deep() -> None:
+    src = (
+        "from messagefoundry import handler, set_field\n\n\n"
+        '@handler("H")\n'
+        "def h(msg):\n"
+        '    if msg.field("PID-3.1"): \\\n'
+        '            set_field(msg, "OBX-11", "A")\n'
+    )
+    out = _clause(src, {"line_start": 6, "line_end": 6}, clause="else")
+    assert out == src + "    else:\n        pass\n"
+    ast.parse(out)
+
+
+@pytest.mark.parametrize("template", ["if", "for_each"])
+def test_template_body_in_a_tab_indented_suite_is_tab_indented(template: str) -> None:
+    # BACKLOG #7235: the paste re-base swaps only the capture prefix, so a 4-space body unit landed as
+    # tab-plus-spaces in a tab-indented handler.
+    src = (
+        "from messagefoundry import handler, set_field\n\n\n"
+        '@handler("H")\n'
+        "def h(msg):\n"
+        '\tset_field(msg, "OBX-11", "A")\n'
+    )
+    spec = (
+        {"field": "PID-3.1", "operator": "equals", "value": "A"}
+        if template == "if"
+        else {"segment_id": "OBX"}
+    )
+    out = _template(src, parse_source(src)[0]["rows"][0], template=template, **spec)
+    added = out[len(src) :].splitlines()
+    assert len(added) == 2
+    assert added[0].startswith("\t") and not added[0].startswith("\t ")
+    assert added[1] == "\t\tpass"
+    ast.parse(out)
+
+
 def test_clause_elif_inserted_before_existing_else() -> None:
     out = _clause(
         IF_ELSE_SOURCE, _if_row(IF_ELSE_SOURCE), clause="elif", field="PID-5.1", operator="exists"
