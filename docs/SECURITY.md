@@ -1879,7 +1879,7 @@ exempt like any other, and the save re-seals the row as it always has.
 | `GET` | `/security/posture` | `monitoring:read` | `require` |
 | `GET` | `/channels` | `monitoring:read` | `require` |
 | `GET` | `/connections` | `monitoring:read` | `require_monitoring_read` — `error` gated on `messages:view_summary` and masked; the `reveal=<connection name>` act also needs `messages:view_summary` (BACKLOG #2443) |
-| `GET` | `/connections/{name}/metadata` | `monitoring:read` | `require` — per-channel for inbound; a shared outbound is barred to scoped users; credentials scrubbed unconditionally; `error` gated on `messages:view_summary` and masked; the `reveal=true` act also needs `messages:view_summary` (BACKLOG #2443) |
+| `GET` | `/connections/{name}/metadata` | `monitoring:read` | `require` — per-channel for inbound; a shared outbound is barred to scoped users; a channel-scoped reader gets no `metadata` labels, which are operator free text that may name another connection, and `metadata_withheld: true`, so a null `metadata` there means "not shown"; nor an inbound's `settings.reply_from`, which names an outbound such a reader may not reach, so it is null with `reply_from_withheld: true` (BACKLOG #6638); credentials scrubbed unconditionally; `error` gated on `messages:view_summary` and masked; the `reveal=true` act also needs `messages:view_summary` (BACKLOG #2443) |
 | `GET` | `/events` | `monitoring:read` | `require` — data rule: *Single-route data rules* below (BACKLOG #1151) |
 | `GET` | `/connections/{name}/events` | `monitoring:read` | `require` |
 | `GET` | `/stats` | `monitoring:read` | `require_monitoring_read` |
@@ -2488,7 +2488,9 @@ the same permission set on the same method reds CI until it is listed here.
 > `auth.gate_refused` and `auth.mfa_denied`). An admitted caller's grant row is written under the
 > shipped default of `[security].audit_all_authorization_decisions`; with that switch off it is
 > written on the POST routes, whose permissions are in the sensitive set, and not on the GET routes.
-> The console checks the rule before it calls in. `record_channel_denied`
+> The console checks the rule before it calls in, except on its flag route, which hands a
+> channel-scoped caller's raw name to `refuse_connection_flag` first so the refusal is audited
+> (BACKLOG #6638); there the bound below is the only one. `record_channel_denied`
 > in `messagefoundry/api/message_scope.py`, which writes every `auth.channel_denied` row the API and
 > the console seam record (`audit_channel_denied` and `refuse_a_channel_scoped_reader` call it), checks the name it is given against the rule too, and records a name
 > that fails it as no channel, so `audit_log.channel_id` never holds a caller-chosen string of
@@ -2532,8 +2534,10 @@ the same permission set on the same method reds CI until it is listed here.
 > A row naming an in-scope inbound has at least one more cause, on any deployment: a
 > flag request refused for its direction. Such a row's detail carries
 > `"flag_direction_not_inbound": true`, so a row without that marker was not refused for its
-> direction (BACKLOG #3378). `POST /connections/{name}/flag` writes it for a direction of
-> `outbound`, and the web console's flag route for any direction other than `inbound`.
+> direction (BACKLOG #3378). Both flag routes write it for any direction they read other than
+> `inbound`, a request that names none or a malformed one included. The JSON route reads a
+> direction only from a body sent as JSON, so a scoped caller's body of any other type is refused
+> with a row that carries no marker, since it may have asked for `inbound` (BACKLOG #6638).
 > With an engine bound but not started there is no graph and no name exists. Every route still
 > checks the scope first, so a name outside it gets the 403. A name inside it gets 503 from the
 > first three routes and 404 from the control routes, with no denial row. With no engine bound at
@@ -2546,11 +2550,20 @@ the same permission set on the same method reds CI until it is listed here.
 > whole config, so unlike the routes above, an in-scope inbound that a sibling engine shard holds is
 > not refused by this one: the scope check does not refuse it, and `Engine.set_connection_flag` writes the flag
 > and its `connection_flag_set` row to the shared store. What that method refuses is in its
-> docstring. The JSON
-> route validates the body before any of this, so a direction other than `inbound` or `outbound`
-> gets a 422 there with no denial row, scoped caller or not. The web console's twin reads the
-> direction itself: for such a direction it gives a scoped caller the 403 and a denial row, and an
-> all-channels caller 404 with no row (BACKLOG #3378).
+> docstring. Both flag routes, the JSON route and the web console's twin, run this refusal on
+> the request's raw name and direction before they validate either (BACKLOG #3378, #6638). So a
+> scoped caller whose direction names neither side or is missing, or whose name fails the
+> connection-name rule, gets the 403 and a denial row marked `"flag_direction_not_inbound": true`
+> for the direction, the row naming no channel for a bad name. Only the name and the direction
+> are read first: a scoped caller's request on its own inbound with any other fault, such as a
+> `flagged` that is not a boolean or an unknown key, is still a 422 with no row. So is a body
+> sent as JSON that does not parse, for every caller, since the framework refuses it before the
+> JSON route's refusal runs. Sent as JSON means the framework's own test: a Content-Type whose type
+> is `application` and whose subtype is `json` or ends `+json`. A body of any other type, such as
+> `application/x/y+json`, is not parsed, so it names no direction to a scoped caller and is
+> refused, with a row that carries no direction marker. An all-channels caller gets the 422 for a
+> malformed name or body, and on the console 404 for a direction that names neither side, with no
+> row.
 > `GET /alerts/rules` shows a scoped caller
 > only the rules that name no connection outside its scope: `connection` is `*` or a name in its
 > scope, and `control_target` is unset or in it. Each name a rule carries must also be an inbound
@@ -2573,7 +2586,8 @@ the same permission set on the same method reds CI until it is listed here.
 > purpose. The batch Manager decided this on 2026-11-22. It read the owner's ruling as covering
 > rules and flagging, not instances. What the ack, resolve, suspend and resume routes admit is in their bullet under
 > *Single-route data rules*, below. Each rule it shows has a null `id`
-> (BACKLOG #3378). The id is the operator's free-text label, so whoever writes `[alerts]` can put any
+> and `id_withheld: true`, labelled or not, so a null `id` there means "not shown" (BACKLOG #3378,
+> #6638). The id is the operator's free-text label, so whoever writes `[alerts]` can put any
 > connection name in it, and nothing here reliably tells a label that names one from one that
 > does not. An
 > all-channels caller reads every id. A withheld id writes no audit row, since the rule itself is
@@ -2735,9 +2749,10 @@ the same permission set on the same method reds CI until it is listed here.
 >   own scope that the graph holds. That covers the loosenings, the static-credential hops and
 >   their opt-outs, and the audit row. `loosenings_scope` and `static_credential_hops_scope` then
 >   say the reading is narrowed, with or without a loaded graph. The audit row carries
->   `loosenings_scope` too, and the console's status page shows it. The rest is shown whole. Some
->   of it is operator free text, such as an alert rule's id or an attestation reason, which may
->   name a connection.
+>   `loosenings_scope` too, and the console's status page shows it. An alert rule is labelled by
+>   its position alone, with no `id`, as `GET /alerts/rules` shows such a reader no `id` (BACKLOG
+>   #6638). The rest is shown whole. Some of it is operator free text, such as an attestation
+>   reason, which may name a connection.
 > - `GET /users` sends each account's `channel_scope` and `channel_scope_source` only to a
 >   `users:manage` holder, the tier `GET /users/{user_id}/channel-scope` reads on. Everyone else
 >   gets null for both and `channel_scope_withheld: true`, so a null there means "not shown". The

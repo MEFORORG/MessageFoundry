@@ -32,6 +32,25 @@ All notable changes to MessageFoundry are documented here. The format follows
   transport before that build, and the start was refused naming the CA. It now exits 2 before the
   API listens, naming the settings and the primary remedy, and pointing to the `smtp_allowed_hosts` row of
   the `[alerts]` table in `docs/CONFIGURATION.md` for the full steps. (`BACKLOG #6600`)
+- **A channel-scoped caller's malformed flag request is refused 403, and audited, before it is
+  validated.** `POST /connections/{name}/flag` answered such a caller's direction that names
+  neither side or is missing, and a name that fails the connection-name rule, with a 422 and no
+  `auth.channel_denied` row. It now answers each with the 403 and an `auth.channel_denied` row, as
+  for a target outside the caller's scope; for a bad name the row names no channel and carries
+  `"malformed_name": true`. **This turns those 422s into 403s for such a caller.** A body sent as
+  JSON that does not parse is still a 422 with no row, as is any other fault in a request whose
+  name and direction pass. A body sent as any other type is refused too, with a row that carries
+  no `flag_direction_not_inbound` marker, since its direction was not read. An all-channels caller
+  still gets the 422.
+  (`BACKLOG #6638`)
+- **A channel-scoped reader sees no alert rule id or connection labels.** `GET /security/posture`
+  labels a credential-reminder-silencing alert rule by its position alone for such a reader, as
+  `GET /alerts/rules` shows it no id. `GET /connections/{name}/metadata` returns that reader no
+  `metadata` labels, with the new `metadata_withheld` true. Both are operator free text, which may
+  name a connection outside the reader's scope. That route also gives such a reader an inbound's
+  `settings.reply_from`, which names an outbound, as null, with the new `reply_from_withheld`
+  true. `AlertRuleInfo` gained `id_withheld`, so a null id
+  no longer means both "unlabelled" and "withheld". (`BACKLOG #6638`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
