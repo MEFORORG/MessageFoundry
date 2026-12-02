@@ -3813,58 +3813,61 @@ def _open_config_file(
     if not stat.S_ISREG(st.st_mode) or _stat_names_another_path(st):
         return "passed-over"
     unverified: list[OSError] = []
+    dir_step = False
     try:
         fd, _st = _open_confined(path, base, root_real, unverified=unverified)
     except (_Unconfined, _Replaced):
         return "passed-over"
     except _RootUnheld as exc:
-        if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
-            # The volume does not do what the hold asked: the volume is asked, as for any step of
-            # the open, and a refusal names the config dir, whose step it was.
-            return _open_where_no_link_can_be(path, base, root_real, exc.error, dir_step=True)
-        # Another process holding the config dir open for delete, say: the fault is the dir's.
-        # A dir gone since the listing leaves its files gone too, but a step of the hold can
-        # report a name it did not find although the dir is there, so the dir is screened again.
-        if is_absent(exc.error):
-            try:
-                root_real.lstat()
-            except OSError as screen_exc:
-                if is_absent(screen_exc):
-                    return "gone"
-        raise _config_dir_error(base, exc) from exc
-    except _FinalPathUnread as exc:
-        # The file is open and regular; only the query for its final path failed, which at least a
-        # volume with no drive letter does for every file, so the text names that and the remedy,
-        # before the name; as safe_exc renders it, a name of up to 30 characters survives whole
-        # the 200-character cut _open_where_no_link_can_be names.
-        if getattr(exc, "winerror", None) != _ERROR_PATH_NOT_FOUND:
-            raise _config_file_error(path, base, exc.error) from exc
-        reason = (
-            "final path unreadable, as without a drive letter; "
-            "assign the volume a drive letter, or set include_config = false"
-        )
-        raise _refusal(exc.error, "config file not added", reason, _rel_name(path, base)) from exc
+        if getattr(exc, "winerror", None) not in _WIN_UNSUPPORTED:
+            # Another process holding the config dir open for delete, say: the dir's fault. A dir
+            # gone since the listing leaves its files gone too, but a step of the hold can report
+            # a name it did not find although the dir is there, so the dir is screened again.
+            if is_absent(exc.error):
+                try:
+                    root_real.lstat()
+                except OSError as screen_exc:
+                    if is_absent(screen_exc):
+                        return "gone"
+            raise _config_dir_error(base, exc) from exc
+        # The volume does not do what the hold asked: a step of the open, as below, except that a
+        # refusal names the config dir, whose step it was.
+        failed: OSError = exc
+        dir_step = True
     except OSError as exc:
         if isinstance(exc, FileNotFoundError) and not is_absent(exc):
             # A share or network path that cannot be reached, which Windows maps to ENOENT: the
             # file was there at the screen, so this is a fault, as the add by name met it before.
             raise _config_file_error(path, base, exc) from exc
-        # Windows refuses to open a folder or a junction as a file with ERROR_ACCESS_DENIED, and a
-        # step of the confined open can report a name it did not find although the file is there,
-        # so the name is screened again rather than read from the error.
-        try:
-            again = path.lstat()
-        except OSError as screen_exc:
-            if is_absent(screen_exc):
-                return "gone"
-            raise _config_file_error(path, base, screen_exc) from screen_exc
-        if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
-            return "passed-over"
-        if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
-            # The volume does not do what a step of the open asked.
-            return _open_where_no_link_can_be(path, base, root_real, exc)
-        raise _config_file_error(path, base, exc) from exc
-    return fd, _Unchecked(False, unverified[0]) if unverified else None
+        failed = exc
+    else:
+        return fd, _Unchecked(False, unverified[0]) if unverified else None
+    # Windows refuses to open a folder or a junction as a file with ERROR_ACCESS_DENIED, and a
+    # step of the confined open can report a name it did not find although the file is there, so
+    # the name is screened again rather than read from the error.
+    try:
+        again = path.lstat()
+    except OSError as screen_exc:
+        if is_absent(screen_exc):
+            return "gone"
+        raise _config_file_error(path, base, screen_exc) from screen_exc
+    if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
+        return "passed-over"
+    winerror = getattr(failed, "winerror", None)
+    if winerror in _WIN_UNSUPPORTED:
+        # The volume does not do what a step of the open asked.
+        return _open_where_no_link_can_be(path, base, root_real, failed, dir_step=dir_step)
+    if isinstance(failed, _FinalPathUnread) and winerror == _ERROR_PATH_NOT_FOUND:
+        # The file was open and regular; only the query for its final path failed, which at least
+        # a volume with no drive letter does for every file, so the text names that and a remedy,
+        # before the name (_open_where_no_link_can_be says which cut that is for). As safe_exc
+        # renders it, a name of up to 41 characters survives that cut whole.
+        reason = (
+            "final path unreadable; if the volume has no drive letter, "
+            "assign it one, or set include_config = false"
+        )
+        raise _refusal(failed, "config file not added", reason, _rel_name(path, base)) from failed
+    raise _config_file_error(path, base, failed) from failed
 
 
 def _open_where_no_link_can_be(
@@ -3925,8 +3928,10 @@ def _open_where_no_link_can_be(
         if not stat.S_ISREG(again.st_mode) or _stat_names_another_path(again):
             return "passed-over"
         raise _config_file_error(path, base, open_exc) from open_exc
-    # POSIX opens a name swapped for a folder, so what was opened is checked by its descriptor,
-    # as the confined open checks it, before a reader that would fail the backup is built on it.
+    # What was opened is checked by its descriptor, as the confined open checks it, before a
+    # reader is built on it: a reader over a folder fails the whole backup. Only Windows reaches
+    # this open, where os.open refuses a folder, so this guards at least an object such as a
+    # device; POSIX os.open would open a folder, which the tests fake here.
     try:
         regular = stat.S_ISREG(os.fstat(fd).st_mode)
     except OSError as stat_exc:
@@ -3972,10 +3977,13 @@ def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
 def _config_dir_error(base: Path, exc: OSError) -> OSError:
     """The error that fails the backup when the config dir ``base`` itself could not be held as
     itself (vault BACKLOG #6573), naming the dir rather than a file under it, and keeping
-    ``exc``'s codes and text. The dir comes after the system's text (:func:`_refusal`), so the
-    200-character cut an alert and the audit row make takes a long path before the cause."""
+    ``exc``'s codes and text, less the period Windows ends it with. The dir comes after that text
+    (:func:`_refusal`), so the 200-character cut the ``dr_backup`` audit row's error makes takes a
+    long path before the cause."""
     cause = exc.strerror if exc.strerror is not None else str(exc)
-    return _refusal(exc, "config dir not held", cause, scrub_log_argument(str(base)))
+    return _refusal(
+        exc, "config dir not held", cause.rstrip().removesuffix("."), scrub_log_argument(str(base))
+    )
 
 
 def _rel_name(path: Path, base: Path) -> str:

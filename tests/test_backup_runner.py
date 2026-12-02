@@ -1566,6 +1566,67 @@ def _fault_the_open_and_its_screen(
     return faulted
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="the steps that raise these are Windows-only")
+@pytest.mark.parametrize("step", ["final-path", "root-hold"])
+@pytest.mark.parametrize("screen", ["gone", "folder"])
+async def test_a_name_gone_or_swapped_after_a_failed_final_path_or_root_hold_is_screened_again(
+    tmp_path, key_b64, monkeypatch, step, screen
+) -> None:
+    """A final-path query that fails with ERROR_PATH_NOT_FOUND, or a hold of the config dir
+    the volume does not support on a volume that reports it holds links, is screened again by
+    the file's name first, as any other failed open is: a name gone since the listing leaves the
+    file out unrecorded, and a name now a folder passes it over, and the backup succeeds, rather
+    than failing it as a refusal (vault BACKLOG #6573). The control is each fault with the name
+    still a regular file, which fails the backup."""
+    from messagefoundry.transports import file as file_mod
+
+    cfg, _host = _config_for_a_swap(tmp_path)
+    checked = cfg / "swapped.toml"
+    if step == "final-path":
+        fault: OSError = file_mod._FinalPathUnread.from_error(
+            _os_error(2, "The system cannot find the path specified", 3)
+        )
+    else:
+        fault = file_mod._RootUnheld.from_error(_os_error(22, "Not supported", 50))
+        _fake_volume_flags(monkeypatch, 0x80)
+
+    (tmp_path / "control").mkdir()
+    faulted = _fault_the_open(monkeypatch, checked, fault)
+    with pytest.raises(BackupError):
+        await _pass_with_bytes(tmp_path / "control", key_b64, cfg)
+    assert faulted == [checked], "the control's fault ran"
+    monkeypatch.undo()
+
+    if step == "root-hold":
+        _fake_volume_flags(monkeypatch, 0x80)
+    if screen == "gone":
+        faulted = _fault_the_open_and_its_screen(
+            monkeypatch, checked, fault, _os_error(2, "No such file or directory")
+        )
+    else:
+        faulted = _fault_the_open(monkeypatch, checked, fault)
+        real_lstat = os.lstat
+        key = os.path.normcase(os.fspath(checked))
+
+        def lstat(path, *args, **kwargs):
+            if (
+                faulted
+                and not args
+                and not kwargs
+                and isinstance(path, (str, os.PathLike))
+                and os.path.normcase(os.fspath(path)) == key
+            ):
+                return real_lstat(cfg / "sub")  # a folder now
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", lstat)
+    result, names, _bytes = await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert faulted == [checked], "the fault ran"
+    assert "config/swapped.toml" not in names
+    expected = () if screen == "gone" else ("swapped.toml",)
+    assert result.config_skipped_files == expected
+
+
 @pytest.mark.parametrize("winerror", [53, 67], ids=["bad-netpath", "bad-net-name"])
 async def test_a_config_file_on_an_unreachable_share_fails_the_backup(
     tmp_path, key_b64, monkeypatch, winerror
@@ -1629,6 +1690,19 @@ async def test_a_config_file_whose_screen_fails_after_a_failed_open_fails_the_ba
     with pytest.raises(BackupError, match="swapped.toml"):
         await _pass_with_bytes(tmp_path, key_b64, cfg)
     assert faulted == [checked], "the fault ran"
+
+
+def test_the_error_that_fails_the_backup_for_the_config_dir_drops_the_period_before_the_dir(
+    tmp_path,
+) -> None:
+    """The error that fails the backup when the config dir could not be held gives the system's
+    text without the period Windows ends it with, then the dir, so it does not read ``.:``
+    (vault BACKLOG #6573). Its codes are kept."""
+    from messagefoundry.pipeline.dr_backup import _config_dir_error
+
+    err = _config_dir_error(tmp_path, _os_error(13, "Access is denied.", 5))
+    assert str(err.strerror) == f"config dir not held: Access is denied: {tmp_path}"
+    assert err.errno == 13
 
 
 def test_the_error_that_fails_the_backup_for_a_config_file_keeps_its_codes(tmp_path) -> None:
@@ -1803,7 +1877,7 @@ async def test_a_config_file_whose_final_path_query_fails_otherwise_fails_the_ba
     assert not [r for r in caplog.records if "could not report" in r.getMessage()]
     text = str(raised.value)
     assert "swapped.toml" in text and f"WinError {winerror}" in text
-    remedy = "assign the volume a drive letter, or set include_config = false"
+    remedy = "if the volume has no drive letter, assign it one, or set include_config = false"
     assert (remedy in text) is (winerror == 3), text
     assert ("final path" in text) is (winerror == 3), text
 
@@ -2011,7 +2085,7 @@ _REFUSALS = {
     "final-path": (
         "final",
         None,
-        "assign the volume a drive letter, or set include_config = false",
+        "if the volume has no drive letter, assign it one, or set include_config = false",
         0,
     ),
 }
@@ -2026,7 +2100,7 @@ _REFUSALS = {
         ("dir-holds-links", 57),
         ("dir-unreadable", 61),
         ("dir-held-open", 68),
-        ("final-path", 30),
+        ("final-path", 41),
     ],
 )
 def test_a_config_refusal_keeps_its_cause_and_remedy_through_the_200_character_cut(
@@ -2038,6 +2112,8 @@ def test_a_config_refusal_keeps_its_cause_and_remedy_through_the_200_character_c
     came first and a name of ordinary length pushed the remedy past the cut. The name itself
     survives whole up to the length the docstrings state, and one character longer it is
     dropped whole: the measured lengths are pinned here, so a longer text moves them."""
+    import ctypes
+
     from messagefoundry.pipeline import dr_backup
     from messagefoundry.redaction import safe_exc
     from messagefoundry.transports import file as file_mod
@@ -2047,13 +2123,8 @@ def test_a_config_refusal_keeps_its_cause_and_remedy_through_the_200_character_c
     raised = {
         "step": step,
         "root": file_mod._RootUnheld.from_error(step),
-        "held": file_mod._RootUnheld.from_error(
-            _os_error(
-                13,
-                "The process cannot access the file because it is being used by another process",
-                32,
-            )
-        ),
+        # Windows' own text, which ends in a period.
+        "held": file_mod._RootUnheld.from_error(ctypes.WinError(32)),
         "final": file_mod._FinalPathUnread.from_error(
             _os_error(2, "The system cannot find the path specified", 3)
         ),
@@ -2089,7 +2160,8 @@ def test_a_config_refusal_keeps_its_cause_and_remedy_through_the_200_character_c
     assert kept in text and text.endswith(f": {name}"), text
     name, text = rendered(survives + 1)
     assert kept in text and name not in text, text
-    name, text = rendered(150)
+    # Long, but short enough that the file's path stays under MAX_PATH under tmp_path.
+    name, text = rendered(120)
     assert kept in text and name not in text, text
 
 

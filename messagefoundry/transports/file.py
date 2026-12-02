@@ -3282,19 +3282,18 @@ def _open_confined(
     the delete then act on. POSIX ignores it: there they act relative to the parent's descriptor.
 
     ``unverified``, where given, opts in to trusting a handle whose final path cannot be read (vault
-    BACKLOG #6573); the file connector never passes it. On Windows the root is then held and
-    refused if it names another path too, as each folder below it is (:func:`_win_hold_dirs`); a
-    root that cannot be held for any other reason raises :class:`_RootUnheld`, keeping the hold's
-    codes, so a caller can tell a code in ``_WIN_UNSUPPORTED`` apart. Once the file is
-    open, each held folder, the root included, is checked again by its handle before it is
-    released, and the file is refused if any of them now names another path
-    (:func:`_win_open_confined_rechecked`). That re-check sees one instant, so at least these go
-    undetected: a folder swapped for a link and back between the open and the re-check, and a
-    folder above the root. When the query for the final path then fails with a code in ``_WIN_UNSUPPORTED``, after
-    the regular-file check passed, the descriptor is returned all the same and the query's error
-    appended to ``unverified``; any other failure of that query raises :class:`_FinalPathUnread`.
-    A final path that is
-    read and names another path is still refused.
+    BACKLOG #6573); the file connector never passes it. On Windows the root is then held and refused
+    if it names another path too, as each folder below it is (:func:`_win_hold_dirs`); a root that
+    cannot be held for any other reason raises :class:`_RootUnheld`, keeping the hold's codes, so a
+    caller can tell a code in ``_WIN_UNSUPPORTED`` apart. Once the file is open, each held folder,
+    the root included, is checked again by its handle before it is released, and the file is refused
+    if any of them now names another path (:func:`_win_open_confined_rechecked`). That re-check sees
+    one instant, so at least these go undetected: a folder swapped for a link and back between the
+    open and the re-check, and a folder above the root. When the query for the final path then fails
+    with a code in ``_WIN_UNSUPPORTED``, after the regular-file check passed, the descriptor is
+    returned all the same and the query's error appended to ``unverified``; any other failure of
+    that query raises :class:`_FinalPathUnread`. A final path that is read and names another path is
+    still refused.
 
     Either way a link that stays inside the root is refused too. A hard link is not: see
     :func:`_pin_confined` for why."""
