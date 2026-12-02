@@ -9,10 +9,11 @@ locally and on PRs without the env. Requires the ``sqlserver`` extra (``aioodbc`
 The SQL Server sibling of :mod:`tests.test_cluster_failover_postgres`: it validates the real
 ``leader_lease`` T-SQL against a real database clock that the always-run unit tests cannot — the atomic
 ``MERGE leader_lease WITH (HOLDLOCK) ... WHEN MATCHED AND (owner = me OR expired)`` acquire/renew and the
-``leadership_lease`` read — plus two nodes claiming one row in turn (the claims are awaited one after
-the other, so HOLDLOCK's serialization of simultaneous claims is not exercised here), **takeover after a real TTL elapses against
-the DB clock**, clean release, and the full ``start()``/``stop()`` lifecycle electing exactly one leader
-and failing over on a clean stop. (Failover in-flight *row* recovery — the on-promotion
+``leadership_lease`` read — plus two nodes claiming one row in turn (the claims are awaited one
+after the other, so HOLDLOCK's serialization of simultaneous claims is not deterministically
+exercised here), **takeover after a real TTL elapses against the DB clock**, clean release, and
+the full ``start()``/``stop()`` lifecycle electing exactly one leader and failing over on a clean
+stop. (Failover in-flight *row* recovery — the on-promotion
 ``reset_stale_inflight`` — is covered as an engine unit test in ``tests/test_cluster_graph_gating.py``.)
 """
 
@@ -43,12 +44,9 @@ _TTL = 1.0
 _FENCE = 0.6
 _HEARTBEAT = 0.3
 
-# Longer timings for tests that assert a node leads after ONE tick and never wait in real time for a
-# lease to expire. Merge group run 46849381141 (2026-12-02) failed under the short ones: A's first
-# claim returned 1.1 s after it was issued, past the 0.6 s fence, so A rightly declined to lead; its
-# 1 s lease had expired by then, and B took it at epoch 2. These tests prove the lease predicates,
-# not the fence, so they take a 30 s TTL and a 20 s fence. A claim still runs under the coordinator's
-# own renew clamp, so a stall longer than that clamp still fails them, as it would fail a real node.
+# Longer timings for the three tests that assert a node leads after ONE tick and never wait for a
+# real lease expiry: a 30 s TTL and a 20 s fence, long enough that a slow first claim on a CI runner
+# does not exceed them. The short timings above stay for the tests that drive a real expiry.
 _ROOMY = {"leader_lease_ttl_seconds": 30.0, "leader_fence_timeout_seconds": 20.0}
 
 _CLUSTER_TABLES = ("leader_lease", "nodes", "cluster_config")
@@ -99,7 +97,7 @@ async def coords() -> AsyncIterator[tuple[Callable[..., SqlServerCoordinator], o
         await store.close()
 
 
-# --- the leadership-lease T-SQL with two nodes claiming one row in turn ------
+# --- the leadership-lease T-SQL: claim, take-over, release and lease read ----
 
 
 async def test_exactly_one_acquires_under_contention(coords) -> None:
