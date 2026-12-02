@@ -254,6 +254,45 @@ def test_a_jws_is_still_hidden_whole() -> None:
     assert out == f"upstream rejected {CREDENTIAL_PLACEHOLDER}", out
 
 
+#: A JWS whose header segment is 36 characters, past the support bundle's 24-character base64
+#: sweep, and whose payload and signature are shorter than that sweep reads.
+_LONG_HEADER_JWT = ".".join(
+    ("eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJ" + "zdWIiOiJ6cSJ9", "sig" + _B62[:13])
+)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "upstream rejected {} at login",
+        "2026-12-02 10:00:00 WARNING upstream rejected {}",
+        "user=bob password=b'v w' upstream rejected {}",
+    ],
+    ids=["plain", "timestamped", "beside-a-masked-tail"],
+)
+def test_a_jws_with_a_long_header_is_hidden_whole_on_the_support_bundle(line: str) -> None:
+    """The bundle's long-base64 sweep ran before the bare-token pass, so it hid a header of 24 or
+    more characters alone, and the pass no longer read what was left as a token: the payload and
+    signature printed. Every segment must be gone."""
+    segments = _LONG_HEADER_JWT.split(".")
+    assert len(segments[0]) == 36 and all(len(part) < 24 for part in segments[1:]), segments
+    out = redact_log_line(line.format(_LONG_HEADER_JWT))
+    printed = [part for part in segments if part in out]
+    assert not printed, out
+    # The floor: the line is still there, with the token's placeholder in it.
+    assert "upstream rejected" in out and "[REDACTED]" in out, out
+
+
+def test_base64_glued_on_a_long_header_jws_stays_hidden_on_the_support_bundle() -> None:
+    """Base64 glued on before the token by ``+`` or ``/``, too short for the sweep alone, was
+    hidden as one run with the token's header; hiding the token too must not print it."""
+    glued = "Ab3/Cd4+" + _LONG_HEADER_JWT
+    out = redact_log_line(f"upstream rejected {glued} at login")
+    assert not [word for word in ("Ab3", "Cd4") if word in out], out
+    assert not [part for part in _LONG_HEADER_JWT.split(".") if part in out], out
+    assert out.startswith("upstream rejected ") and out.endswith(" at login"), out
+
+
 def test_the_text_around_a_bare_token_survives() -> None:
     out = scrub_credentials(f"upstream rejected {_JWT} at login")
     assert out == f"upstream rejected {CREDENTIAL_PLACEHOLDER} at login", out

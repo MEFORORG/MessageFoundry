@@ -727,8 +727,9 @@ def redact_log_line(line: str) -> str:
     reading, over the whole line too (BACKLOG #5386). On a line a masked tail could fire on, the
     line is also read without the tails, the key-block pattern's included, and that reading is kept
     unless the tailed one differs from it only by characters written as "x" (the comment on the
-    comparison below says why). A final long-base64 sweep catches any residual key/token run, and
-    after it secretscrub's bare self-identifying token pattern (BACKLOG #6131). A line holding a
+    comparison below says why). Last, a long-base64 sweep for any residual key/token run and
+    secretscrub's bare self-identifying token pattern (BACKLOG #6131), each hiding what it matches
+    on the same text (:func:`_swept_as` says why), and the token pattern once more. A line holding a
     backslash escape is read twice, with and without BACKLOG #6297's escape readings, and the
     reading without them is kept where the other prints a value word it hid, label words and label
     prefixes left out of that count; a label prefix it hid is masked in the escape reading instead.
@@ -780,8 +781,8 @@ def redact_log_line(line: str) -> str:
 
     # Both readings leave a bare self-identifying token in place (BACKLOG #6131): a tail writes one
     # as "x" and that pass writes the placeholder, so read inside them it flipped the comparison
-    # below; secretscrub's _hide_bare_tokens says what that printed. It runs last instead, after the
-    # long-base64 sweep, which reads base64 glued in front of a token as one run with it.
+    # below; secretscrub's _hide_bare_tokens says what that printed. It runs last instead, beside
+    # the long-base64 sweep on the same text; _swept_as says why neither may run first.
     # THE MASKED TAILS' CONTROL (BACKLOG #5546 to #5550), stated on ``_NO_LABEL_BEFORE`` in
     # secretscrub. The first layer's tails mask text before the PHI pass reads it, and a masked
     # token can end a name run or an HL7 segment that pass would have hidden. So on a line a tail
@@ -808,12 +809,12 @@ def redact_log_line(line: str) -> str:
                 body = before
             elif body != before:
                 # The sweep reads a masked run as base64 and would join runs the reading before
-                # kept apart, so it hides exactly the runs it hides there, at the same places.
-                return _BARE_TOKEN.sub(_BARE_REPL, _swept_as(before, body))
+                # kept apart, so it hides exactly the runs it hides there, at the same places, and
+                # the tokens the token pass finds there with them.
+                return _BARE_TOKEN.sub(_BARE_REPL, _swept_as(before, body, _LONG_B64, _BARE_TOKEN))
         else:
             body = tailed()
-        body = _LONG_B64.sub(REDACTION_PLACEHOLDER, body)
-        return _BARE_TOKEN.sub(_BARE_REPL, body)
+        return _BARE_TOKEN.sub(_BARE_REPL, _swept_as(body, body, _LONG_B64, _BARE_TOKEN))
 
     # BACKLOG #6297's escape readings, kept only where they print no value word the reading without
     # them hid, as _value_words counts one, and with each label prefix that reading hid masked.
@@ -930,16 +931,37 @@ def _label_prefix_words(text: str) -> set[str]:
     return found
 
 
-def _swept_as(before: str, after: str) -> str:
-    """``after``, which is ``before`` with characters written as "x", with the long-base64 sweep's
-    matches on ``before`` replaced at the same spans, so the result is the swept ``before`` with
-    characters written as "x"."""
+def _swept_as(before: str, after: str, sweep: re.Pattern[str], tokens: re.Pattern[str]) -> str:
+    """``after``, which is ``before`` with characters written as "x", with every span the
+    long-base64 ``sweep`` or the bare-token pattern ``tokens`` matches on ``before`` replaced at the
+    same place, so
+    the result is ``before`` so replaced with characters written as "x". Overlapping spans are
+    hidden as one, ending in the replacement of the span that ends last, so a token's "_" written
+    back stays after its placeholder.
+
+    Both patterns read the one text, so each hides what it would hide run first. Run one after
+    the other, the sweep first hid a token's header of 24 or more characters alone, and the token
+    pass then no longer read the payload and signature as a token, so they printed; the token pass
+    first left base64 glued on before or after the token by ``+`` or ``/``, too short for the
+    sweep alone, which the sweep first read as one run with the token. The caller runs the token
+    pass once more over the result, as it ran over the swept line before."""
+    spans = sorted(
+        [(run.start(), run.end(), REDACTION_PLACEHOLDER) for run in sweep.finditer(before)]
+        + [(tok.start(), tok.end(), _BARE_REPL(tok)) for tok in tokens.finditer(before)]
+    )
+    merged: list[tuple[int, int, str]] = []
+    for start, end, repl in spans:
+        if merged and start < merged[-1][1]:
+            first, last, kept = merged[-1]
+            merged[-1] = (first, max(last, end), repl if end >= last else kept)
+        else:
+            merged.append((start, end, repl))
     out: list[str] = []
     pos = 0
-    for run in _LONG_B64.finditer(before):
-        out.append(after[pos : run.start()])
-        out.append(REDACTION_PLACEHOLDER)
-        pos = run.end()
+    for start, end, repl in merged:
+        out.append(after[pos:start])
+        out.append(repl)
+        pos = end
     out.append(after[pos:])
     return "".join(out)
 
