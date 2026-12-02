@@ -56,17 +56,21 @@ this line.**
   that path, and the role-edit mapping in `routes/admin.py` inserts the decoded role id unencoded.
   A seam change. (`BACKLOG #3771`)
 - **Disagreeing lines of `Sec-Fetch-Mode`, `Sec-Fetch-Dest` and `Sec-Fetch-User` are refused, and
-  so are disagreeing `Origin` lines where the form-POST origin check reads `Origin`.** The fetch-metadata middleware kept the last line of each `Sec-Fetch-*` header, while
-  the Kerberos and OIDC sign-in routes read the first `Sec-Fetch-Mode` line, so two checks could
-  rule on different values of one request: `GET /ui/sso`, cross-site, with `Sec-Fetch-Mode: cors`
-  then `navigate`, passed the middleware and was refused by the route. Both checks must pass, so
-  no request got through that either refused. The middleware now refuses lines of one `Sec-Fetch-*` header that
-  carry different values with a 403, as it did for `Sec-Fetch-Site`, and the sign-in routes and
-  the form-POST origin check read through one helper that refuses the same way, `Origin`
-  included, where that check reads it. Repeated lines with one value are that value. A sign-in
-  route still writes its audited `non_navigation_fetch` refusal, behind its limiter, for a request
-  with disagreeing `Sec-Fetch-Mode` lines that reached it before, then refuses it. The `/ws/stats` handshake keeps its own rule, which refuses any repeated `Origin`.
-  A seam change. (`BACKLOG #3782`)
+  so are disagreeing `Origin` lines where the form-POST origin check reads `Origin`.** The
+  fetch-metadata middleware kept the last line of each `Sec-Fetch-*` header, while the Kerberos
+  and OIDC sign-in routes read the first `Sec-Fetch-Mode` line, so two checks could rule on
+  different values of one request: `GET /ui/sso`, cross-site, with `Sec-Fetch-Mode: cors` then
+  `navigate`, passed the middleware and was refused by the route. Both checks must pass, so no
+  request got through that either refused. The middleware now refuses lines of one `Sec-Fetch-*`
+  header that carry different values with a 403, as it did for `Sec-Fetch-Site`. The form-POST
+  origin check reads `Sec-Fetch-Site` and `Origin` through one helper that refuses the same way,
+  and the sign-in routes read `Sec-Fetch-Mode` through another. Repeated lines with one value are
+  that value. A request with disagreeing `Sec-Fetch-Mode` lines that the middleware passed to a
+  sign-in route before still goes there: the route answers it as it did then where it answers
+  before reading the header, and otherwise still writes its audited `non_navigation_fetch`
+  refusal where it did then, behind its limiter, and refuses it with the same 403. The `/ws/stats`
+  handshake keeps its own rule, which refuses any repeated `Origin`. A seam change.
+  (`BACKLOG #3782`)
 
 ### Changed
 
