@@ -403,9 +403,12 @@ class _RemoteError(Exception):
     Only auth-refusal sites set it; it is threaded onto the :class:`NegativeAckError` so the delivery
     worker can STOP-and-retain rather than dead-letter the backlog.
 
-    ``config_fault`` (BACKLOG #2083) marks a permanent refusal of the connection's configuration
-    while the FTP session opens: see :func:`_ftp_connect_refusal`. It is threaded the same way, and
-    the worker stops the lane on it too, because every queued row would meet the same refusal.
+    ``config_fault`` (BACKLOG #2083) marks a permanent refusal of the connection's configuration,
+    at least while the FTP session opens (:func:`_ftp_connect_refusal`) and when an SFTP server's
+    host key is under the floor or a session has no transport to check it on
+    (:func:`_refuse_weak_host_key`, :meth:`_SftpClient._dial`, BACKLOG #4648). It is threaded the
+    same way, and the worker stops the lane on it too, because every queued row would meet the same
+    refusal.
 
     The connector maps a transient error to :class:`DeliveryError` (retry) and a permanent one to
     :class:`NegativeAckError` (dead-letter, or a STOP on either marker), so the client layer stays
@@ -1918,12 +1921,26 @@ def _disabled_sftp_host_keys(paramiko: Any) -> list[str]:
     return _not_approved(paramiko, "_preferred_keys", _APPROVED_SFTP_HOST_KEYS)
 
 
-def _refuse_weak_host_key(key: Any, *, connection: str, after_login: bool = False) -> None:
+#: Where :func:`_refuse_weak_host_key` runs, which decides what its text can truthfully say.
+#: ``known``: the transport factory, on a key a known_hosts line names, before login.
+#: ``unknown``: the escape's missing-key policy, on a key no known_hosts names, before it is pinned.
+#: ``after_login``: :meth:`_SftpClient._dial`'s backstop, once the credential has been sent.
+_HostKeyCheck = Literal["known", "unknown", "after_login"]
+
+#: The stronger keys every refusal below names.
+_STRONGER_HOST_KEY = f"Ed25519, ECDSA, or RSA of at least {_SFTP_MIN_RSA_BITS} bits"
+
+
+def _refuse_weak_host_key(key: Any, *, connection: str, check: _HostKeyCheck = "known") -> None:
     """Raise a permanent :class:`_RemoteError` if the server's host ``key`` is under
     :data:`_SFTP_HOST_KEY_MIN_BITS` for its type, or of a type that table does not name
-    (BACKLOG #4648). The text names the cause and the fix, and no host or path. ``after_login``
-    is the backstop's case in :meth:`_SftpClient._dial`: the credential has been sent by then, and
-    the text says so, so the operator knows to rotate it."""
+    (BACKLOG #4648). The text names the cause and the fix for where it ran (``check``, see
+    :data:`_HostKeyCheck`), and no host or path.
+
+    A ``known`` key matches a known_hosts line. paramiko asks the server first for the type of the
+    first line it holds for the host, so a weak line above a strong one for the same server picks
+    the weak key and is refused here, though the server holds the strong one too. The text says to
+    delete or replace the weak line, or to have the server present a stronger key."""
     kind = str(key.get_name())
     bits = int(key.get_bits())
     floor = _SFTP_HOST_KEY_MIN_BITS.get(kind)
@@ -1935,15 +1952,31 @@ def _refuse_weak_host_key(key: Any, *, connection: str, after_login: bool = Fals
         if floor is not None
         else "a type the connector does not accept"
     )
-    when = (
-        "refused only after login, so the credential WAS sent to this server; rotate it"
-        if after_login
-        else "refused after the key exchange and before login, so no credential was sent"
+    lines = (
+        "Delete or replace the weak line for this server in the file the known_hosts setting "
+        "names or in the system known_hosts (paramiko asks first for the type of the first line "
+        "it holds for a server, so a weak line above a strong one picks the weak key), or have "
+        f"the server present a stronger key: {_STRONGER_HOST_KEY}."
     )
+    if check == "after_login":
+        when = "refused only after login, so the credential WAS sent to this server; rotate it"
+        fix = lines
+    elif check == "unknown":
+        when = (
+            "refused after the key exchange and before login, so no credential was sent, and the "
+            "key was not pinned"
+        )
+        fix = (
+            "The key is in no known_hosts, and the escape that accepts an unknown key never "
+            f"accepts one under the floor. Have the server present a stronger key: "
+            f"{_STRONGER_HOST_KEY}."
+        )
+    else:
+        when = "refused after the key exchange and before login, so no credential was sent"
+        fix = lines
     raise _RemoteError(
         f"{hop_name_prefix(connection)}SFTP server presented an {shown} host key, {why}; {when} "
-        "(BACKLOG #4648). Have the server's operator install an Ed25519 or ECDSA host key, or an "
-        f"RSA host key of at least {_SFTP_MIN_RSA_BITS} bits, then update known_hosts with it.",
+        f"(BACKLOG #4648). {fix}",
         permanent=True,
         # Every queued row would meet the same server key, so the lane stops on it rather than
         # dead-lettering the backlog one row at a time (BACKLOG #2083).
@@ -2035,6 +2068,33 @@ class _PinEscapeHostKey:
 
     def missing_host_key(self, client: object, hostname: str, key: object) -> None:
         self._pin(hostname, key)
+
+
+class _FloorBeforeAccept:
+    """Wraps a missing-host-key policy that ACCEPTS an unknown key, so the host-key floor runs
+    before it accepts or pins one (BACKLOG #4648).
+
+    paramiko calls a policy only for a key no known_hosts names, after the key exchange and before
+    authentication. The transport factory in :meth:`_SftpClient._floored_transport` cannot judge
+    such a key: it runs before this call and cannot know whether the policy will accept. So the
+    floor for an unknown key runs here, before ``inner`` sees it, and a weak key is refused
+    without ever being pinned. A check that passed appends to ``floored``, so the backstop in
+    :meth:`_SftpClient._dial` does not refuse the login after the fact.
+
+    Only an accepting policy is wrapped (today, :class:`_PinEscapeHostKey`). ``RejectPolicy`` and
+    :class:`_RefuseUnknownHostKey` refuse every unknown key, so their unknown-host refusal comes
+    first by itself and no floor text can displace it; if one ever returned instead, the backstop
+    still checks the key after login."""
+
+    def __init__(self, inner: Any, *, connection: str, floored: list[bool]) -> None:
+        self._inner = inner
+        self._connection = connection
+        self._floored = floored
+
+    def missing_host_key(self, client: object, hostname: str, key: Any) -> None:
+        _refuse_weak_host_key(key, connection=self._connection, check="unknown")
+        self._inner.missing_host_key(client, hostname, key)
+        self._floored.append(True)
 
 
 class _SftpClient(_RemoteClient):
@@ -2167,6 +2227,9 @@ class _SftpClient(_RemoteClient):
     def _dial(self, paramiko: Any, client: Any) -> None:
         """Load host keys, pick the host-key policy, and ``connect`` ``client``. Unclassified: every
         exception is :meth:`_connect`'s to map."""
+        # Set by whichever floor check runs on this connect: the transport factory for a key
+        # known_hosts names, the escape's policy wrapper for one it does not (BACKLOG #4648).
+        floored: list[bool] = []
         client.load_system_host_keys()
         host_keys = client.get_host_keys()
         if self._known_hosts:
@@ -2194,7 +2257,14 @@ class _SftpClient(_RemoteClient):
             # Replaces the AutoAddPolicy above, which saves an accepted key into any save target.
             # This one pins it in memory only (vault BACKLOG #3533 item 8). Never for a password
             # login, whatever the flags say, so the refusal above stays the policy in effect.
-            client.set_missing_host_key_policy(_PinEscapeHostKey(self._pin_escape_key))
+            # Wrapped so the host-key floor runs before the pin: a weak unknown key is refused,
+            # never pinned (BACKLOG #4648). The two refusing policies above are not wrapped;
+            # _FloorBeforeAccept says why.
+            client.set_missing_host_key_policy(
+                _FloorBeforeAccept(
+                    _PinEscapeHostKey(self._pin_escape_key), connection=self._name, floored=floored
+                )
+            )
         pkey = self._load_key(paramiko)
         # Constrain the MAC proposal to the approved set (BACKLOG #1171), and the cipher proposal to
         # its own approved set. Both are passed on every connect, not behind a setting: a control an
@@ -2207,14 +2277,14 @@ class _SftpClient(_RemoteClient):
         # one. This shipped as ``{"mac": ...}`` and was therefore INERT from the day it landed: a
         # real handshake against a server pinned to 3des-cbc and hmac-md5 COMPLETED through it.
         # Do not "tidy" these to the singular names that read more naturally beside the helpers.
-        # "keys" is the server host-key allow-list (BACKLOG #4648); the factory below checks the
-        # size of the key the server then presents, before any credential is sent.
+        # "keys" is the server host-key allow-list (BACKLOG #4648). The size of the key the server
+        # then presents is checked before any credential is sent: by the factory below for a key
+        # known_hosts names, by the escape's policy wrapper above for one it does not.
         disabled = {
             "macs": _disabled_sftp_macs(paramiko),
             "ciphers": _disabled_sftp_ciphers(paramiko),
             "keys": _disabled_sftp_host_keys(paramiko),
         }
-        floored: list[bool] = []
         client.connect(
             disabled_algorithms=disabled,
             transport_factory=self._floored_transport(
@@ -2237,19 +2307,25 @@ class _SftpClient(_RemoteClient):
             look_for_keys=False,
         )
         if not floored:
-            # A backstop, so the floor cannot fail open: a paramiko that started the key exchange
-            # some other way never ran the check in the factory's start_client. The login has
-            # happened by now, so the refusal says the credential was sent. A client with no
-            # transport to read is refused too, rather than passed unchecked.
+            # A backstop, so the floor cannot fail open: neither check ran, for example because a
+            # paramiko started the key exchange some other way, or its host-key lookup disagreed
+            # with _known_keys. The login has happened by now, so the refusal says the credential
+            # was sent. A client with no transport to read is refused too, rather than passed
+            # unchecked.
             transport = client.get_transport()
             if transport is None:
                 raise _RemoteError(
-                    f"{hop_name_prefix(self._name)}SFTP connected with no transport whose host key "
-                    "could be checked against the floor (BACKLOG #4648); refused",
+                    f"{hop_name_prefix(self._name)}SFTP logged in, so the credential has already "
+                    "been sent, but the session has no transport whose host key could be checked "
+                    "against the floor (BACKLOG #4648); refused. Rotate the credential if this "
+                    "server is not the one the connection means to reach.",
                     permanent=True,
+                    # Every queued row would meet the same session shape, so the lane stops on it,
+                    # as on a weak key (BACKLOG #2083).
+                    config_fault=True,
                 )
             _refuse_weak_host_key(
-                transport.get_remote_server_key(), connection=self._name, after_login=True
+                transport.get_remote_server_key(), connection=self._name, check="after_login"
             )
 
     def _known_keys(self, client: Any) -> Any:
@@ -2281,10 +2357,16 @@ class _SftpClient(_RemoteClient):
         With an ``event``, ``start_client`` returns before the key exchange has run, so there is
         no key to read yet; that call is left to the backstop. ``connect`` passes none.
 
-        A key that differs from the one ``known_hosts`` names for the server is not judged here:
-        ``connect`` refuses it next, before login, as a mismatch, which is what it may be, an
-        impersonation. Judging its size first would report it as a weak key and send the operator
-        to edit ``known_hosts``."""
+        Only a key that MATCHES a known_hosts line for the server is judged here. This runs before
+        ``connect`` consults known_hosts or the missing-key policy, so for any other key it cannot
+        know what ``connect`` will do next, and judging the size first would put the floor's text,
+        with its advice about known_hosts, in place of the refusal that matters:
+
+        * A key that differs from the one known_hosts names is refused next by ``connect``, before
+          login, as a mismatch, which is what it may be, an impersonation.
+        * A key no known_hosts names goes to the missing-key policy. ``RejectPolicy`` and
+          :class:`_RefuseUnknownHostKey` refuse it as an unknown host; the escape's policy is
+          wrapped in :class:`_FloorBeforeAccept`, which runs the floor before it pins the key."""
         connection = self._name
 
         def factory(sock: Any, **kwargs: Any) -> Any:
@@ -2296,10 +2378,10 @@ class _SftpClient(_RemoteClient):
                 if event is None:
                     key = transport.get_remote_server_key()
                     known = known_keys()
-                    if known is not None and known.get(key.get_name()) != key:
-                        return  # a mismatch: connect refuses it next, before login
-                    _refuse_weak_host_key(key, connection=connection)
-                    floored.append(True)
+                    if known is not None and known.get(key.get_name()) == key:
+                        _refuse_weak_host_key(key, connection=connection, check="known")
+                        floored.append(True)
+                    # Any other key is connect's to refuse or the policy's to judge; see above.
 
             transport.start_client = start_client_with_floor
             return transport
