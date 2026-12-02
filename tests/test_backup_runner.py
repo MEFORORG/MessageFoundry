@@ -1790,14 +1790,21 @@ async def test_a_config_file_whose_final_path_query_fails_otherwise_fails_the_ba
     report one, such as ERROR_PATH_NOT_FOUND, ERROR_ACCESS_DENIED or ERROR_INVALID_HANDLE, is no
     proof the volume lacks the check, so the file is not trusted from its handle: the backup
     fails, naming the file (vault BACKLOG #6573). Before, any query error was trusted. The
-    codes that are trusted are the other arm, in the test above."""
+    codes that are trusted are the other arm, in the test above. ERROR_PATH_NOT_FOUND, which
+    at least a volume with no drive letter gives for every file, also names the query and the
+    remedy, since nothing else in the text would; the other codes keep the system's text."""
     cfg, _host = _config_for_a_swap(tmp_path)
     checked = cfg / "swapped.toml"
     failed = _fail_the_final_path_of(monkeypatch, winerror, checked)
-    with pytest.raises(BackupError, match="swapped.toml"):
+    with pytest.raises(BackupError) as raised:
         await _pass_with_bytes(tmp_path, key_b64, cfg)
     assert len(failed) == 1, "the final-path fault ran"
     assert not [r for r in caplog.records if "could not report" in r.getMessage()]
+    text = str(raised.value)
+    assert "swapped.toml" in text and f"WinError {winerror}" in text
+    remedy = "assign the volume a drive letter, or set include_config = false"
+    assert (remedy in text) is (winerror == 3), text
+    assert ("final path" in text) is (winerror == 3), text
 
 
 async def test_a_config_file_whose_open_step_fails_with_path_not_found_fails_the_backup(

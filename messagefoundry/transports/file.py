@@ -3148,17 +3148,15 @@ class _Replaced(OSError):
     for the same reason as :class:`_Unconfined`, and its message never carries a file name."""
 
 
-class _RootUnheld(OSError):
-    """The confined open, opted in through ``unverified``, could not hold the root as itself for a
-    reason other than finding it a link (vault BACKLOG #6573), such as another process holding the
-    root open for delete. It keeps the hold's errno, Windows code and text, and the hold's own error
-    as ``error``, so a caller can name the root rather than the file. Its message never carries a
-    path."""
+class _StepFailed(OSError):
+    """A step of the confined open, opted in through ``unverified``, that failed with ``error``
+    (vault BACKLOG #6573), raised as its own class so a caller can say which step it was. It keeps
+    ``error``'s errno, Windows code and text. Its message never carries a path."""
 
     error: OSError
 
     @classmethod
-    def from_error(cls, exc: OSError) -> _RootUnheld:
+    def from_error(cls, exc: OSError) -> Self:
         winerror = getattr(exc, "winerror", None)
         if isinstance(winerror, int):
             made = cls(exc.errno, exc.strerror, None, winerror)
@@ -3166,6 +3164,18 @@ class _RootUnheld(OSError):
             made = cls(exc.errno, exc.strerror)
         made.error = exc
         return made
+
+
+class _RootUnheld(_StepFailed):
+    """The confined open, opted in, could not hold the root as itself for a reason other than
+    finding it a link, such as another process holding the root open for delete, so a caller can
+    name the root rather than the file."""
+
+
+class _FinalPathUnread(_StepFailed):
+    """The confined open, opted in, opened a regular file whose final path Windows could not
+    report, with a code that does not say the volume cannot report one, such as the
+    ERROR_PATH_NOT_FOUND at least a volume with no drive letter gives."""
 
 
 class _OverCap(Exception):
@@ -3282,7 +3292,8 @@ def _open_confined(
     undetected: a folder swapped for a link and back between the open and the re-check, and a
     folder above the root. When the query for the final path then fails with a code in ``_WIN_UNSUPPORTED``, after
     the regular-file check passed, the descriptor is returned all the same and the query's error
-    appended to ``unverified``; any other failure of that query is raised. A final path that is
+    appended to ``unverified``; any other failure of that query raises :class:`_FinalPathUnread`.
+    A final path that is
     read and names another path is still refused.
 
     Either way a link that stays inside the root is refused too. A hard link is not: see
@@ -3328,8 +3339,10 @@ def _open_confined(
             try:
                 final = _handle_final_path(handle)
             except OSError as exc:
-                if unverified is None or getattr(exc, "winerror", None) not in _WIN_UNSUPPORTED:
+                if unverified is None:
                     raise
+                if getattr(exc, "winerror", None) not in _WIN_UNSUPPORTED:
+                    raise _FinalPathUnread.from_error(exc) from exc
                 unverified.append(exc)
             else:
                 if os.path.normcase(_plain(final)) != expected:

@@ -354,6 +354,10 @@ def test_the_opt_in_raises_a_final_path_query_that_fails_with_any_other_code(
     assert getattr(raised.value, "winerror", None) == winerror
     assert not isinstance(raised.value, file_mod._Unconfined)
     assert unverified == []
+    # Raised as the final-path query's own failure, keeping its code, so the caller can say it
+    # was that query and give the remedy, rather than a bare text naming no step.
+    assert isinstance(raised.value, file_mod._FinalPathUnread)
+    assert getattr(raised.value.error, "winerror", None) == winerror
 
 
 def _hold_for_delete(path: Path) -> int:

@@ -118,6 +118,7 @@ from messagefoundry.transports.file import (
     _attribute_tag,
     _fd_for,
     _file_id,
+    _FinalPathUnread,
     _handle_final_path,
     _open_confined,
     _os_handle,
@@ -3783,6 +3784,11 @@ class _Unchecked(NamedTuple):
     error: OSError
 
 
+#: Windows ERROR_PATH_NOT_FOUND, which at least a volume with no drive letter gives for a query of
+#: a file's final path.
+_ERROR_PATH_NOT_FOUND = 3
+
+
 def _open_config_file(
     path: Path, base: Path, root_real: Path
 ) -> tuple[int, _Unchecked | None] | Literal["gone", "passed-over"]:
@@ -3822,6 +3828,16 @@ def _open_config_file(
                 if is_absent(screen_exc):
                     return "gone"
         raise _config_dir_error(base, exc) from exc
+    except _FinalPathUnread as exc:
+        # The file is open and regular; only the query for its final path failed, which at least a
+        # volume with no drive letter does for every file, so the text names that and the remedy.
+        if getattr(exc, "winerror", None) != _ERROR_PATH_NOT_FOUND:
+            raise _config_file_error(path, base, exc.error) from exc
+        reason = (
+            "final path unreadable, as at least on a volume with no drive letter; "
+            "assign the volume a drive letter, or set include_config = false"
+        )
+        raise _refusal(exc.error, "config file not added", reason, _rel_name(path, base)) from exc
     except OSError as exc:
         if isinstance(exc, FileNotFoundError) and not is_absent(exc):
             # A share or network path that cannot be reached, which Windows maps to ENOENT: the
@@ -3943,6 +3959,18 @@ def _config_dir_error(base: Path, exc: OSError) -> OSError:
     and the audit row make; the Windows code, ahead of the path, survives it."""
     what = f"the config dir {scrub_log_argument(str(base))} could not be held"
     return _error_like(exc, what, None)
+
+
+def _rel_name(path: Path, base: Path) -> str:
+    """The config file ``path`` named relative to ``base``, scrubbed for a log line."""
+    return scrub_log_argument(path.relative_to(base).as_posix())
+
+
+def _refusal(exc: OSError, what: str, reason: str, where: str) -> OSError:
+    """An ``OSError`` reading ``what: reason: where``, with ``exc``'s codes as :func:`_error_like`
+    keeps them. ``where``, a name whose length is not fixed, comes last, so the cut a failure
+    record makes takes it before the cause and the remedy in ``reason``."""
+    return _error_like(exc, what, f"{reason}: {where}")
 
 
 def _error_like(exc: OSError, what: str, reason: str | None) -> OSError:
