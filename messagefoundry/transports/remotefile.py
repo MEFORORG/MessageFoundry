@@ -916,8 +916,10 @@ def _ftps_ssl_context(
     label = f"{hop_name_prefix(name)}remote-file (FTPS) connection"
     harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
     # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
-    # and DICOM builders do (BACKLOG #6102). Then the assertion, last, on the context as the
-    # connector will use it: the "assert last" order tls_policy.apply_connection_tls_ciphers states.
+    # and DICOM builders do (BACKLOG #6102). Then the assertion, after set_ciphers, as
+    # tls_policy.apply_connection_tls_ciphers requires. It also runs after the client certificate
+    # load and harden_verify_flags, though it reads only the suites and the security level, which
+    # neither touches; relax_verify_expiry below changes the verify flags after it.
     apply_connection_tls_ciphers(ctx, settings, connector=label)
     harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
     # Every refusal this function raises is above this line, so a loosening WARNING below is never

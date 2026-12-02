@@ -45,8 +45,9 @@ def _suites(ctx: ssl.SSLContext) -> set[str]:
 
 
 def _tls12(ctx: ssl.SSLContext) -> set[str]:
-    # set_ciphers governs TLS 1.2 and below; TLS 1.3 suites are configured apart, so compare these.
-    return {c["name"] for c in ctx.get_ciphers() if c["protocol"] == "TLSv1.2"}
+    # set_ciphers governs TLS 1.2 and below; TLS 1.3 suites are configured apart, so compare every
+    # suite but those. A suite OpenSSL tags TLSv1 or SSLv3 is kept, so a stray CBC-SHA1 suite shows.
+    return {c["name"] for c in ctx.get_ciphers() if c["protocol"] != "TLSv1.3"}
 
 
 # --- claim 1: an omitted host is not loopback ----------------------------------------------------
@@ -240,7 +241,7 @@ def _loosenings(caplog: pytest.LogCaptureFixture) -> list[str]:
         pytest.param({"tls_verify": False}, id="verify-off"),
     ],
 )
-@pytest.mark.parametrize("refusal", ["cert-chain", "suites"])
+@pytest.mark.parametrize("refusal", ["cert-chain", "suites", "suite-assertion"])
 @pytest.mark.usefixtures("_verify_off_permitted")
 def test_no_loosening_warning_is_logged_before_a_refusal(
     monkeypatch: pytest.MonkeyPatch,
@@ -265,9 +266,17 @@ def test_no_loosening_warning_is_logged_before_a_refusal(
         monkeypatch.setattr(remotefile, "load_connection_cert_chain", _refuse)
         full["tls_cert_file"] = "client.pem"
         expected = "cert chain refused"
-    else:
+    elif refusal == "suites":
         full["tls_ciphers"] = "AES256-SHA"
         expected = "tls_ciphers rejected"
+    else:
+        # A refusal raised by the assertion itself, past the validator (for example a lowered
+        # security level on the client shape), so its place in the order is pinned too.
+        def _refuse_suites(*_a: Any, **_k: Any) -> None:
+            raise ValueError("suite assertion refused")
+
+        monkeypatch.setattr(remotefile, "harden_cipher_suites", _refuse_suites)
+        expected = "suite assertion refused"
     with caplog.at_level(logging.WARNING), pytest.raises(ValueError, match=expected):
         _ftps_ssl_context(full, name="OB_FTPS")
     assert not _loosenings(caplog)
