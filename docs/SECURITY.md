@@ -5281,10 +5281,10 @@ rather than raising, at least a message with a cell that fails its tag, is unmar
 one corrupt under an in-process key the store holds, and one refused only for a key or key version
 the store does not hold. So a 200 does not mean every scanned message opened. With
 `[store].allow_unmarked_ciphertext` set, an unmarked cell is scanned instead, with no audit row or
-alert. A failed tag, an
-unmarked cell and a non-text cell are still audited as `integrity.message_tag_failed`, as on any
-scan. A failed tag and a non-text cell also raise the `integrity_drift` alert, and an unmarked
-cell the cipher's own alert. A keyless store does not refuse a sealed message cell; it scans the
+alert. Without that setting,
+an unmarked cell is audited as `integrity.message_tag_failed` and raises the cipher's own alert. A
+failed tag and a non-text cell are audited so either way, as on any scan, and also raise the
+`integrity_drift` alert. A keyless store does not refuse a sealed message cell; it scans the
 ciphertext as text.
 
 A cipher error on which the key service gave no verdict answers 503 with `Retry-After`, logged at
