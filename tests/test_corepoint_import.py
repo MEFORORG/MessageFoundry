@@ -1742,16 +1742,10 @@ def _copy_line(*operands: str) -> str:
     return _role_line(_span("keyword", "MsgTreeCopy") + " " + " to ".join(operands))
 
 
-_TYPE_AND_VERSION = " as " + _span("literal", '"ADT^A04"') + " version " + _span("literal", '"2.5"')
-
-
 def test_a_msgcreate_into_the_input_holds_nothing() -> None:
     """Item 1: a MsgCreate into the input replaces it with a new message, so a send of the input
     delivers that message, not msg. The scan holds nothing, and the render refuses the send."""
-    create = _role_line(
-        _span("keyword", "MsgCreate") + " " + _span("input-handle", "%ADT") + _TYPE_AND_VERSION
-    )
-    body = create + _WRITE_INPUT + _SEND_INPUT
+    body = _create("%ADT", handle_class="input-handle") + _WRITE_INPUT + _SEND_INPUT
     assert _scan(body) == (frozenset(), frozenset())
     handler = _handler_body(_handler_source(body))
     assert 'set_field(msg, "MSH-6", "X")' not in handler
@@ -1761,19 +1755,29 @@ def test_a_msgcreate_into_the_input_holds_nothing() -> None:
     assert _scan(_WRITE_INPUT + _SEND_INPUT) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
 
 
+def test_a_msgcreate_into_a_case_variant_of_the_input_holds_nothing() -> None:
+    """Item 1: whether Corepoint folds case is unverified, so ``%adt`` may be the input."""
+    assert _scan(_create("%adt") + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
+
+
+def test_a_markup_free_msgcreate_beside_role_lines_holds_nothing() -> None:
+    """Item 1: a markup-free MsgCreate names no tree the scan reads, so it may be the input."""
+    create = '<Line Data="MsgCreate %ADT as &quot;ADT^A04&quot; version &quot;2.5&quot;"/>'
+    body = create + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
 def test_a_msgcreate_into_a_clone_drops_the_clone() -> None:
     """Item 1, on a clone: a MsgCreate into ``%OUT`` replaces the copy of the input it held, so
     ``%OUT`` is no longer held, while the input still is."""
-    create = _role_line(
-        _span("keyword", "MsgCreate") + " " + _span("other-handle", "%OUT") + _TYPE_AND_VERSION
-    )
     assert _scan(_CLONE_LINE + _SEND_COPY)[0] == frozenset({"%OUT"})
-    assert _scan(_CLONE_LINE + create + _SEND_COPY) == (frozenset(), frozenset({"%ADT"}))
+    assert _scan(_CLONE_LINE + _create("%OUT") + _SEND_COPY) == (frozenset(), frozenset({"%ADT"}))
 
 
 def test_a_msgcreate_naming_no_handle_holds_nothing() -> None:
     """Item 1: a MsgCreate whose tree the scan cannot name may have replaced the input."""
-    create = _role_line(_span("keyword", "MsgCreate") + _TYPE_AND_VERSION)
+    create = _role_line(_span("keyword", "MsgCreate") + _ADT_A04)
     assert _scan(create + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
 
 
@@ -1805,20 +1809,32 @@ def test_a_copy_without_two_operands_holds_nothing(operands: tuple[str, ...]) ->
     assert "raise NotImplementedError" in _handler_body(_handler_source(body))
 
 
-def test_a_copy_into_no_handle_holds_nothing() -> None:
-    """Item 2: a copy whose destination names no handle overwrites a tree the scan cannot name."""
+def test_a_copy_into_a_path_in_no_handle_holds_nothing() -> None:
+    """Item 2: a copy into a path that names no handle overwrites a tree the scan cannot name."""
     copy = _copy_line(_span("other-handle", "%NEW") + _span("path", "/"), _span("path", "/"))
     assert _scan(copy + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
 
 
+def test_a_copy_into_a_variable_replaces_no_tree() -> None:
+    """Item 2's control: a copy into a ``$variable`` leaves every message tree as it was, so the
+    input stays held and its write still maps."""
+    copy = _copy_line(_span("input-handle", "%ADT") + _span("path", "/"), _span("variable", "$V"))
+    body = copy + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+    assert 'set_field(msg, "MSH-6", "X")' in _handler_body(_handler_source(body))
+
+
 def test_a_copy_into_a_node_of_a_handle_is_not_a_replacement() -> None:
     """Item 2's control: a copy into a node INSIDE the input writes into it rather than replacing
-    it. The render refuses the copy as it refuses every copy, and the input stays held."""
+    it. The render leaves the copy a TODO, as it leaves any write it does not map, and the input
+    stays held."""
     copy = _copy_line(
         _span("other-handle", "%NEW") + _span("path", "/PID"),
         _span("input-handle", "%ADT") + _span("path", "/PID"),
     )
-    assert _scan(copy + _SEND_INPUT) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+    body = copy + _SEND_INPUT
+    assert _scan(body) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+    assert "# TODO: Corepoint MsgTreeCopy" in _handler_body(_handler_source(body))
 
 
 def _run_handler(tmp_path: Path, body: str) -> object:
@@ -2125,10 +2141,8 @@ def _write(handle_class: str, handle: str, value: str, path: str = "/MSH-6") -> 
     )
 
 
-def _create(handle: str, operands: str = _ADT_A04) -> str:
-    return _role_line(
-        _span("keyword", "MsgCreate") + " " + _span("other-handle", handle) + operands
-    )
+def _create(handle: str, operands: str = _ADT_A04, handle_class: str = "other-handle") -> str:
+    return _role_line(_span("keyword", "MsgCreate") + " " + _span(handle_class, handle) + operands)
 
 
 def _run_with(tmp_path: Path, body: str) -> tuple[object, Message]:
