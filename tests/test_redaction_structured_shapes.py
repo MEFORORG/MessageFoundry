@@ -424,13 +424,19 @@ _WINDOW_BUDGET = 40
 #: The absolute ceiling on one window's thread CPU, in seconds, held BESIDE :data:`_WINDOW_BUDGET`
 #: so a slowdown that hits both arms, which the relative bound moves with, still has a line (BACKLOG
 #: #4899). Set from the hosted readings of CI run 46831284618 (head a2c146b, the junit property
-#: ``top_cpu_seconds``): the dearest shape on every runner was ``[json-deep]``, at 0.234 s on
-#: ubuntu-latest, 0.177 s on windows-2022 and 0.146 s on windows-2025, one reading each. 0.6 s is
-#: about 2.5 times the highest of them. It is thread CPU, read by the same sampler as the relative
-#: bound, not the wall-clock 0.5 s :data:`_WINDOW_BUDGET` replaced, so time a runner spends away is
-#: not charged to it. The window control's redactor arm read 1.81, 1.59 and 0.86 s on those runners,
-#: but it is not asserted over this line: that subject's cost in seconds moves with the runner.
-_WINDOW_CPU_CEILING_SECONDS = 0.6
+#: ``top_cpu_seconds``), where the dearest shape on every runner was ``[json-deep]``. The window
+#: test read it at 0.234 s on ubuntu-latest, 0.177 s on windows-2022 and 0.146 s on windows-2025;
+#: the growth test's large arm, the same 64 KiB of the same shape, read 0.382, 0.240 and 0.188 s.
+#: 1.0 s is about 2.6 times the highest of those six readings. It also sits above what 40 walks
+#: cost in every window reading of that run, 0.35 to 0.82 s, so on those runners the relative
+#: bound fails first and this line binds only where a walk itself costs more than 25 ms.
+#:
+#: It is thread CPU, read by the same sampler as the relative bound, not the wall-clock 0.5 s that
+#: :data:`_WINDOW_BUDGET` replaced: time the thread spends descheduled is not charged to it. A
+#: shared core's cache and SMT contention, a hypervisor's stolen time, and coverage tracing of
+#: ``messagefoundry`` still are, and the per-call figure is a mean over the passes, not a minimum.
+#: ``test_the_window_cpu_ceiling_fails_a_subject_over_it`` is its control.
+_WINDOW_CPU_CEILING_SECONDS = 1.0
 
 #: The yardstick's input, as a shape :func:`_hostile` reads: short JSON tokens, 64 KiB of them. A
 #: fixed size, not ``redaction._REDACT_WINDOW``, so a wider window reads as more walks.
@@ -676,6 +682,7 @@ def test_a_full_window_of_hostile_structure_stays_affordable(
     reading = _window_cost(redact, shape)
     _record(record_property, reading, _WINDOW_BUDGET, over=False, unit="yardstick_walks")
     record_property("cpu_ceiling_seconds", _WINDOW_CPU_CEILING_SECONDS)
+    record_property("cpu_margin", _WINDOW_CPU_CEILING_SECONDS / reading.top)
     assert reading.ratio < _WINDOW_BUDGET, (
         f"one window of {shape!r} cost {reading.ratio:.1f} yardstick walks"
     )
@@ -689,9 +696,11 @@ def test_the_window_bound_fails_a_quadratic_pass(
     record_property: Callable[[str, object], None],
 ) -> None:
     """Control: the window bound above must fail :func:`_with_a_quadratic_pass`, or its passes
-    prove nothing. It asserts exactly the negation of that test's pass condition, on the same
-    instrument, at ``min_passes=1``, as the growth control says why. In the runs the growth test's
-    docstring describes it read 74 to 101 walks, and 73 to 90 under the unsized draft.
+    prove nothing. It asserts exactly the negation of that test's walk bound, on the same
+    instrument, at ``min_passes=1``, as the growth control says why; the thread-CPU ceiling beside
+    it has its own control, :func:`test_the_window_cpu_ceiling_fails_a_subject_over_it`. In the
+    runs the growth test's docstring describes it read 74 to 101 walks, and 73 to 90 under the
+    unsized draft.
 
     **What it shows, and what it does not.** Its quadratic pass is the walk itself, so it reads
     about 85 walks plus :func:`redact` on any runner: it shows the instrument and the bound reject
@@ -702,6 +711,40 @@ def test_the_window_bound_fails_a_quadratic_pass(
     assert reading.ratio >= _WINDOW_BUDGET, (
         f"a quadratic pass cost only {reading.ratio:.1f} yardstick walks"
     )
+
+
+#: What :func:`_over_the_ceiling` spends per call, in thread CPU seconds. The sampler's run
+#: brackets the spin's own reads of the same clock, so it charges the call at least this much.
+_OVER_THE_CEILING_SECONDS = _WINDOW_CPU_CEILING_SECONDS + 0.05
+
+
+def _over_the_ceiling(text: str) -> None:
+    """THE CEILING CONTROL'S SUBJECT: :func:`redact`, then a spin on this thread's CPU clock until
+    the call has spent :data:`_OVER_THE_CEILING_SECONDS`. Its cost is set in CPU seconds, not in
+    work, so it reads over the ceiling on any runner, fast or slow, loaded or idle."""
+    started = time.thread_time()
+    redact(text)
+    while time.thread_time() - started < _OVER_THE_CEILING_SECONDS:
+        pass
+
+
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
+def test_the_window_cpu_ceiling_fails_a_subject_over_it(
+    record_property: Callable[[str, object], None],
+) -> None:
+    """Control: the thread-CPU ceiling in the window test must fail a subject that spends more than
+    it, or that half of the test proves nothing. It asserts exactly the negation of that half, on
+    the sampler the window test reads its ``top`` arm from
+    (:func:`tests._cpu_clock.lockstep_thread_cpu`, here one arm and one pass), so it shows the
+    per-call figure is in absolute seconds and the line can be crossed. It does not show how
+    :func:`redact`'s own cost sits against the line on a given runner; the shape arms record that
+    as ``top_cpu_seconds``."""
+    text = _hostile(_YARDSTICK_SHAPE, redaction._REDACT_WINDOW)
+    top = lockstep_thread_cpu({"top": lambda: _over_the_ceiling(text)}, min_passes=1)["top"]
+    record_property("top_cpu_seconds", top)
+    record_property("cpu_ceiling_seconds", _WINDOW_CPU_CEILING_SECONDS)
+    record_property("side", "over")
+    assert top >= _WINDOW_CPU_CEILING_SECONDS, f"the subject read only {top:.3f} s of thread CPU"
 
 
 def _ticking_clock() -> Callable[[], float]:
