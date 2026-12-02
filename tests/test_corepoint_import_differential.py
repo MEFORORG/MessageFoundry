@@ -22,7 +22,7 @@ by the step 1 importer, vendored byte-for-byte from main at ``bca583f2a`` (blob 
 origin/main``, because once step 2 merges ``origin/main`` IS the head, and the comparison would become
 the head against itself; and because a CI checkout need not hold that ref. The vendored file is never
 edited. The baseline the guard runs is that file plus the amendments made as it loads: the changes
-the step 1 code path has gained on purpose since that tree. There are three. The copy amendment
+the step 1 code path has gained on purpose since that tree. There are four. The copy amendment
 (BACKLOG #5823, ``_COPY_AMENDMENTS``) loads beneath every tree :func:`_load_step1` builds unless
 it is passed ``copy=False``: an inline send of msg renders ``msg.copy()``.
 
@@ -31,17 +31,17 @@ bytes with no amendment at all; only ``test_the_copy_amendment_changes_only_the_
 it, with ``copy=False``. *The vendored tree* (``step1_vendored_tree``) is that file with the copy
 amendment alone. Every other tree :func:`_load_step1` builds is the vendored tree plus amendments of
 its own, at least ``step1_scan_skips`` (the fail-closed amendment's scan half), ``step1_unlabelled``
-(the fail-closed amendment whole), ``step1`` (both amendments in ``_STEP1_AMENDMENTS``, the
-baseline) and the control mutants. *Main*, in a bound, is the tree that bound compares against: the
-tree it loads on the ``was`` side, whatever its docstring calls it. A bound that compares two such
-trees is blind to the copy line's text, since both carry it. Of the checks that load the head,
+(the fail-closed amendment whole), ``step1_labelled`` (that and the label amendment), ``step1``
+(all three in ``_STEP1_AMENDMENTS``, the baseline) and the control mutants. *Main*, in a bound,
+is the tree that bound compares against: the tree it loads on the ``was`` side, whatever its
+docstring calls it. A bound that compares two such trees is blind to the copy line's text, since both carry it. Of the checks that load the head,
 one that compares its rendered text with a tree sees a head step 1 send that lost its copy, the
 head-equals-baseline check wherever the gate is closed among them. One that reads only the shape
 of the tree, or only whether a list raises, or that compares with ``step1_scan_skips`` by
 execution, does not. Outside this file, at least the unit tests that assert ``msg.copy()`` see it,
 test_a_step1_send_of_msg_is_not_changed_by_a_later_write among them.
 
-The two in ``_STEP1_AMENDMENTS`` load on top of the copy amendment. The fail-closed amendment (BACKLOG #2526) loads
+The three in ``_STEP1_AMENDMENTS`` load on top of the copy amendment. The fail-closed amendment (BACKLOG #2526) loads
 first: it switches off live code main rendered from switched-off or misplaced source, and
 ``test_the_fail_closed_amendment_adds_no_live_code`` bounds it against the vendored tree. The label
 amendment (BACKLOG #2632) loads on top of it, and
@@ -49,7 +49,12 @@ amendment (BACKLOG #2632) loads on top of it, and
 change against the tree it loads onto (``step1_unlabelled``). That bound is one rule: the amended
 baseline, and the head wherever the gate is closed, are never QUIETER than that tree. No refusal
 goes, no marked ending goes, and nothing it counted unmapped goes uncounted (:func:`_quieter`).
-``test_no_raw_list_is_quieter_than_main`` asks the same of lists drawn with no grammar.
+``test_no_raw_list_is_quieter_than_main`` asks the same of lists drawn with no grammar. The scan
+amendment (BACKLOG #313 added items 1 and 2, ``_SCAN_313_PAIR``) loads last, onto
+``step1_labelled``: the handle scan counts a ``MsgCreate`` into a handle as a foreign overwrite,
+and holds nothing where it cannot name the tree a copy or a ``MsgCreate`` replaces.
+``test_the_scan_amendment_is_never_quieter`` holds it to the same never-quieter rule, on lists
+holding a copy or a ``MsgCreate`` only.
 
 **The invariant (the whole-list gate, ADR 0086).** For every shape, EITHER the head's generated
 module and summary counts are step 1's byte for byte (the gate is closed), OR the guard's own
@@ -688,8 +693,36 @@ _SEND_OF_MSG = (
 _COPY_AMENDMENTS: tuple[tuple[str, str], ...] = (
     (_SEND_OF_MSG, _SEND_OF_MSG.replace(", msg))", ", msg.copy()))")),
 )
+# BACKLOG #313 added items 1 and 2: the scan counts a MsgCreate into a handle as a foreign
+# overwrite of it, and holds nothing where it cannot name the tree a copy or a MsgCreate replaces.
+_SCAN_COPY = (
+    '        elif verb.lower() == "msgtreecopy" and len(operands) == 2:\n'
+    "            src, dst = (_whole_tree(o) for o in operands)\n"
+    "            if dst:\n"
+    '                # A source that is not a whole tree ("") overwrites ``dst`` with something'
+    " foreign.\n"
+    "                root_copies.append((src, dst))\n"
+)
+_SCAN_313_PAIR = (
+    _SCAN_COPY,
+    '        elif verb.lower() == "msgtreecopy":\n'
+    "            if len(operands) != 2:\n"
+    "                return frozenset(), frozenset()\n"
+    "            src, dst = (_whole_tree(o) for o in operands)\n"
+    "            if dst:\n"
+    "                root_copies.append((src, dst))\n"
+    "            elif not operands[1].handle:\n"
+    "                return frozenset(), frozenset()\n"
+    '        elif verb.lower() == "msgcreate":\n'
+    '            dst = _whole_tree(operands[0]) if operands else ""\n'
+    "            if not dst:\n"
+    "                return frozenset(), frozenset()\n"
+    '            root_copies.append(("", dst))\n',
+)
+#: The amendments the #313 scan amendment loads onto, in the order they load.
+_PRE_313_AMENDMENTS = (*_FAIL_CLOSED_AMENDMENTS, *_LABEL_AMENDMENTS)
 #: Every amendment the baseline carries on top of the copy amendment, in the order it loads them.
-_STEP1_AMENDMENTS = (*_FAIL_CLOSED_AMENDMENTS, *_LABEL_AMENDMENTS)
+_STEP1_AMENDMENTS = (*_PRE_313_AMENDMENTS, _SCAN_313_PAIR)
 
 
 def _load_step1(name: str, amendments: tuple[tuple[str, str], ...], *, copy: bool = True) -> Any:
@@ -712,6 +745,8 @@ def _load_step1(name: str, amendments: tuple[tuple[str, str], ...], *, copy: boo
 
 #: The baseline: the step 1 code path as it stands, which a gate-declined list must match.
 step1: Any = _load_step1("_mefor_corepoint_import_step1", _STEP1_AMENDMENTS)
+#: The tree the #313 scan amendment loads onto, and the label amendment's amended side in its bound.
+step1_labelled: Any = _load_step1("_mefor_corepoint_import_step1_labelled", _PRE_313_AMENDMENTS)
 #: The vendored tree: the file as vendored with the copy amendment (BACKLOG #5823) alone.
 step1_vendored_tree: Any = _load_step1("_mefor_corepoint_import_step1_vendored_tree", ())
 #: The tree the label amendment (BACKLOG #2632) is bounded against: the vendored tree with the
@@ -3448,7 +3483,7 @@ def _todos(lines: Sequence[str]) -> Counter[tuple[int, str]]:
 
 def _quieter(was: _Out, now: _Out) -> list[str]:
     """Every way ``now`` is QUIETER than ``was``, the tree its caller compares against
-    (``step1_unlabelled`` in every caller). It must be none. The rule (ADR 0086 §2(b.4)):
+    (``step1_unlabelled``, or ``step1_labelled`` for the #313 scan amendment). It must be none. The rule (ADR 0086 §2(b.4)):
 
     (b) where main sends or refuses, ``now`` sends or refuses, at the same indent and to the same
         destination (:func:`_loud`). No ``try`` swallows a refusal main's does not
@@ -3551,10 +3586,12 @@ def _bound(name: str, xml: str) -> tuple[bool, list[str]]:
     and :func:`_structure_moved` compares the shape of its tree. A fully understood list takes
     the step 2 path, and neither reads the head there. On the battery the oracle checks it; on a
     raw list the gate opens, nothing here compares the head."""
-    was, now = _generate(step1_unlabelled, xml), _generate(step1, xml)
+    was, now = _generate(step1_unlabelled, xml), _generate(step1_labelled, xml)
     broken = [f"{name}: the amended baseline: {b}" for b in _breaches(xml, was, now)]
-    # The head's own output is judged only where it is not the baseline's, which was just judged.
-    if not _fully_understood(xml) and (ahead := _generate(head, xml)) != now:
+    # The head's own output is judged only where it is not the baseline's. The label amendment was
+    # just judged, and the #313 scan amendment on top of it has its own bound
+    # (test_the_scan_amendment_is_never_quieter).
+    if not _fully_understood(xml) and (ahead := _generate(head, xml)) != _generate(step1, xml):
         broken += [f"{name}: the head: {b}" for b in _breaches(xml, was, ahead)]
     return now != was, broken
 
@@ -3598,6 +3635,48 @@ def test_the_amendment_reaches_every_seed_written_for_it() -> None:
         _, tag, kind = shape.name.split("-", 2)
         expected = tag in ("Block", "Actions") if kind == "keyword" else tag != "not"
         assert _amendment_changes(shape) is expected, shape.name
+
+
+def _scan_313_breaches(xml: str, was: _Out, now: _Out) -> list[str]:
+    """Every way the #313 scan amendment (``step1``) breaks its bound against the tree it loads
+    onto (``step1_labelled``). It changes only a list holding a copy or a ``MsgCreate``, adds no
+    live send, no delivering closing ``return`` and no vocabulary call, and is never quieter
+    (:func:`_quieter`): it may only turn a delivery into a refusal, or a mapped step into a TODO."""
+    if now == was:
+        return []
+    found: list[str] = []
+    if not re.search(r"msgtreecopy|msgcreate", xml, re.I):
+        found.append("(rule) the list holds no copy and no MsgCreate")
+    if Counter(_live_sends(now[0])) - Counter(_live_sends(was[0])):
+        found.append("(a) a live send main does not make")
+    if Counter(_trailing_sends(now[0])) - Counter(_trailing_sends(was[0])):
+        found.append("(a) a closing return that delivers where main's does not")
+    if Counter(_VOCABULARY_CALL.findall(now[0])) - Counter(_VOCABULARY_CALL.findall(was[0])):
+        found.append("(a) a vocabulary call main does not make")
+    return found + _quieter(was, now)
+
+
+@pytest.mark.parametrize("chunk", range(_CHUNKS))
+def test_the_scan_amendment_is_never_quieter(chunk: int) -> None:
+    """BACKLOG #313 added items 1 and 2: the bound of :func:`_scan_313_breaches`, over the battery."""
+    broken: list[str] = []
+    for shape in _SHAPES[chunk::_CHUNKS]:
+        xml = _render(shape.nodes, shape.inp)
+        was, now = _generate(step1_labelled, xml), _generate(step1, xml)
+        broken.extend(f"{shape.name}: {b}" for b in _scan_313_breaches(xml, was, now))
+    assert not broken, "\n".join(broken[:20]) + f"\n... {len(broken)} in all"
+
+
+def test_the_scan_amendment_reaches_a_msgcreate_into_the_input() -> None:
+    """The bound above is not vacuous: a list that rebuilds its input with a MsgCreate and sends it
+    renders otherwise once the amendment loads."""
+    rebuilt = [s for s in _SHAPES if s.name.endswith("/rebuild-send")]
+    changed = [
+        s
+        for s in rebuilt
+        if _generate(step1_labelled, (xml := _render(s.nodes, s.inp))) != _generate(step1, xml)
+    ]
+    assert rebuilt and changed
 
 
 def _skeleton(module: Any, xml: str) -> tuple[Any, ...] | None:
@@ -3869,7 +3948,7 @@ def test_the_bound_sees_each_mutant_of_the_ending_and_the_guard(
     string. Each mutant breaks one of them, and the bound is red on the seed written for it."""
     shape = next(s for s in _label_statement_shapes() if s.name == seed)
     xml = _render(shape.nodes, shape.inp)
-    assert not _breaches(xml, _generate(step1_unlabelled, xml), _generate(step1, xml))
+    assert not _breaches(xml, _generate(step1_unlabelled, xml), _generate(step1_labelled, xml))
     found = _breaches(xml, _generate(step1_unlabelled, xml), _generate(_mutant(mutant), xml))
     assert any(b.startswith(breach) for b in found), found
 

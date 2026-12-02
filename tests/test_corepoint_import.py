@@ -1730,6 +1730,97 @@ def _root_copy(
     return line.replace("<Line ", '<Line Disabled="1" ', 1) if disabled else line
 
 
+# --- the scan names the tree each copy and MsgCreate replaces (BACKLOG #313 items 1, 2) ---------
+
+
+def _scan(body: str) -> tuple[frozenset[str], frozenset[str]]:
+    return _message_handles(_hardened_fromstring(_package(body))[0])
+
+
+def _copy_line(*operands: str) -> str:
+    """A role-marked ``MsgTreeCopy`` holding exactly ``operands``, joined by ``to``."""
+    return _role_line(_span("keyword", "MsgTreeCopy") + " " + " to ".join(operands))
+
+
+_TYPE_AND_VERSION = " as " + _span("literal", '"ADT^A04"') + " version " + _span("literal", '"2.5"')
+
+
+def test_a_msgcreate_into_the_input_holds_nothing() -> None:
+    """Item 1: a MsgCreate into the input replaces it with a new message, so a send of the input
+    delivers that message, not msg. The scan holds nothing, and the render refuses the send."""
+    create = _role_line(
+        _span("keyword", "MsgCreate") + " " + _span("input-handle", "%ADT") + _TYPE_AND_VERSION
+    )
+    body = create + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    handler = _handler_body(_handler_source(body))
+    assert 'set_field(msg, "MSH-6", "X")' not in handler
+    assert "Send(" not in handler
+    assert "raise NotImplementedError" in handler
+    # The control: without the MsgCreate the input is held, and its send is live.
+    assert _scan(_WRITE_INPUT + _SEND_INPUT) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+
+
+def test_a_msgcreate_into_a_clone_drops_the_clone() -> None:
+    """Item 1, on a clone: a MsgCreate into ``%OUT`` replaces the copy of the input it held, so
+    ``%OUT`` is no longer held, while the input still is."""
+    create = _role_line(
+        _span("keyword", "MsgCreate") + " " + _span("other-handle", "%OUT") + _TYPE_AND_VERSION
+    )
+    assert _scan(_CLONE_LINE + _SEND_COPY)[0] == frozenset({"%OUT"})
+    assert _scan(_CLONE_LINE + create + _SEND_COPY) == (frozenset(), frozenset({"%ADT"}))
+
+
+def test_a_msgcreate_naming_no_handle_holds_nothing() -> None:
+    """Item 1: a MsgCreate whose tree the scan cannot name may have replaced the input."""
+    create = _role_line(_span("keyword", "MsgCreate") + _TYPE_AND_VERSION)
+    assert _scan(create + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
+
+
+def test_a_msgcreate_in_unread_markup_holds_nothing() -> None:
+    """Item 1: a MsgCreate in markup the role layer does not read names no tree the scan knows."""
+    create = _role_line('<b>MsgCreate</b> %ADT as "ADT^A04" version "2.5"')
+    assert _scan(create + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
+
+
+@pytest.mark.parametrize(
+    "operands",
+    [
+        pytest.param(
+            (
+                _span("other-handle", "%NEW") + _span("path", "/"),
+                _span("input-handle", "%ADT") + _span("path", "/"),
+                _span("other-handle", "%OUT") + _span("path", "/"),
+            ),
+            id="three",
+        ),
+        pytest.param((_span("other-handle", "%NEW") + _span("path", "/"),), id="one"),
+    ],
+)
+def test_a_copy_without_two_operands_holds_nothing(operands: tuple[str, ...]) -> None:
+    """Item 2: which operand a copy without exactly two overwrites is not known, so it may be the
+    input. The scan used to skip such a copy and hold the input."""
+    body = _copy_line(*operands) + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
+def test_a_copy_into_no_handle_holds_nothing() -> None:
+    """Item 2: a copy whose destination names no handle overwrites a tree the scan cannot name."""
+    copy = _copy_line(_span("other-handle", "%NEW") + _span("path", "/"), _span("path", "/"))
+    assert _scan(copy + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
+
+
+def test_a_copy_into_a_node_of_a_handle_is_not_a_replacement() -> None:
+    """Item 2's control: a copy into a node INSIDE the input writes into it rather than replacing
+    it. The render refuses the copy as it refuses every copy, and the input stays held."""
+    copy = _copy_line(
+        _span("other-handle", "%NEW") + _span("path", "/PID"),
+        _span("input-handle", "%ADT") + _span("path", "/PID"),
+    )
+    assert _scan(copy + _SEND_INPUT) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+
+
 def _run_handler(tmp_path: Path, body: str) -> object:
     """Import a one-list package, load it through the real loader, and call its handler once."""
     from messagefoundry.config.wiring import load_config

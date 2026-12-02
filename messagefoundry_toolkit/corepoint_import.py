@@ -944,7 +944,13 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     that was copied. A handle that ALSO receives, in a copy the scan reads (it skips a markup-free
     one), a whole-tree copy of anything else (another tree, a ``$variable``, a partial path) is not
     held, since its content may be that other thing; when that handle is the input itself, nothing
-    is held.
+    is held. A ``MsgCreate`` into a handle replaces it with a new message, so it counts as such a
+    foreign copy, and a ``MsgCreate`` into the input holds nothing. A copy or a ``MsgCreate`` whose
+    replaced tree the scan cannot name holds nothing either: a role-parsed copy without exactly two
+    operands, a copy or a ``MsgCreate`` whose destination names no handle, and either one in markup
+    the role layer does not read (BACKLOG #313). A copy into a node INSIDE a handle (a partial path)
+    writes into that tree rather than replacing it; the render refuses it as it refuses every copy,
+    so the scan does not count it.
 
     ``subject`` is ``held`` when the scan reads no send (it skips a markup-free one), the handle the
     live sends it reads deliver when every one of them delivers that same handle and it is held, and
@@ -980,7 +986,7 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
             verb = _split_verb(strip_markup(data))[0]
             if _statement_kind("line", verb) == "send":
                 delivered.add("")  # "" is never held, as for a role-parsed send of no handle
-            elif verb.lower() == "msgtreecopy":
+            elif verb.lower() in ("msgtreecopy", "msgcreate"):
                 return frozenset(), frozenset()
             continue
         if not tokens:
@@ -992,11 +998,21 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
         operands = _operands_from_roles(tokens)
         if _statement_kind(_local(elem.tag), verb) == "send":
             delivered.add(_whole_tree(operands[0]) if operands else "")  # "" is never held
-        elif verb.lower() == "msgtreecopy" and len(operands) == 2:
+        elif verb.lower() == "msgtreecopy":
+            if len(operands) != 2:
+                return frozenset(), frozenset()  # which tree it overwrites is not known (#313)
             src, dst = (_whole_tree(o) for o in operands)
             if dst:
                 # A source that is not a whole tree ("") overwrites ``dst`` with something foreign.
                 root_copies.append((src, dst))
+            elif not operands[1].handle:
+                return frozenset(), frozenset()  # its destination names no tree (#313)
+        elif verb.lower() == "msgcreate":
+            # A MsgCreate replaces its handle with a new message, foreign to every other tree.
+            dst = _whole_tree(operands[0]) if operands else ""
+            if not dst:
+                return frozenset(), frozenset()  # which tree it replaces is not known (#313)
+            root_copies.append(("", dst))
     if len(inputs) != 1:
         return frozenset(), frozenset()
     source = next(iter(inputs))
