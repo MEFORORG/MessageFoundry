@@ -3,14 +3,16 @@
   FTP, cleartext SMTP and a generic-ODBC connection the engine classifies as cleartext did nothing
   when no posture was stamped. So a connector built outside the engine's construction gate, for
   example by an embedding that passes no `hop_posture` to `Engine` or `RegistryRunner`, crossed
-  such a hop with no refusal and no warning. It now judges the hop as at
+  such a hop with no refusal and, beyond the generic-ODBC cell's own TLS-keyword warning, no
+  warning. It now judges the hop as at
   `[security].enforcement = enforce`. **An embedding that runs at `[security].enforcement = warn`
   is judged as enforcing too, unless it also passes the posture:** the guard reads the posture the
   engine hands its runners, not the `security_enforcement` argument, so such an embedding now has
   its off-box cleartext lanes refused where they used to cross. The refusal leads with the missing
   posture and the refused host and port, then names the remedies. Pass the instance's posture:
   `hop_posture=` to `Engine` or `RegistryRunner`, `posture=` to `build_check_registry`, or
-  `ai_settings=` to `create_managed_app` (wrapping any of these in
+  `ai_settings=` to `create_managed_app`, whose posture takes its level from `security_settings`,
+  not `security_enforcement` (wrapping any of these in
   `tls_policy.active_hop_posture` does not help, because each stamps its own posture around the
   builds). Or build a connector you construct directly inside `tls_policy.active_hop_posture`. Or
   declare `tls_hop_attested=true` with a `tls_hop_attested_reason` on the connection, or, on an

@@ -433,8 +433,9 @@ def _outgoing_control_id(payload: str) -> str | None:
 #: The cause an :class:`InsecureHopGuard` refusal leads with when no hop posture was stamped for the
 #: build (BACKLOG #4527). It is short and comes before the hop detail, because a runner records a
 #: failed lane's reason through ``safe_exc``, whose length limit keeps the cause and the host:port
-#: only where ``connection '<name>'; <cell>: `` is short; the remedies after them are cut there, and
-#: the exception itself carries the whole text.
+#: only where ``connection '<name>'; <cell>: `` and the cell's description are both short (the
+#: generic-ODBC description pushes the host past the cut); the remedies after them are cut there,
+#: and the exception itself carries the whole text.
 _UNSTAMPED_HOP_CAUSE = "no hop posture was stamped, so judged as enforcing"
 #: The remedies that follow the hop detail. The posture one depends on the entry point: a runner
 #: stamps its own posture around every build, so with ``hop_posture=None`` it clears any
@@ -444,7 +445,8 @@ _UNSTAMPED_HOP_CAUSE = "no hop posture was stamped, so judged as enforcing"
 _UNSTAMPED_HOP_REMEDIES = (
     "the hop was judged as at [security].enforcement = enforce. Pass the instance's posture: "
     "hop_posture= to Engine or RegistryRunner, posture= to build_check_registry, or ai_settings= "
-    "to create_managed_app, or build a connector directly inside tls_policy.active_hop_posture. "
+    "to create_managed_app (its level is security_settings.enforcement, not "
+    "security_enforcement=), or build a connector directly inside tls_policy.active_hop_posture. "
     f"Or declare {HOP_ATTESTATION_LEVER} on the connection, or, on an outbound, "
     "cleartext_accepted=true with a cleartext_reason"
 )
@@ -515,7 +517,8 @@ class InsecureHopGuard:
 
     def _posture(self) -> HopPosture:
         """The captured posture, or the fail-closed enforcing one when none was stamped (BACKLOG
-        #4527), as the HTTP family's guard and this module's other posture-keyed cells already do."""
+        #4527), as the HTTP family's guard and this module's inbound mTLS CA check already do. Not
+        every cell does: the RevocationHopGuard an MLLPDestination builds does nothing unstamped."""
         return HopPosture.fail_closed(enforcing=None) if self.posture is None else self.posture
 
     def _refusal_detail(self) -> str:
