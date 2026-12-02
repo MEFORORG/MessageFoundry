@@ -637,31 +637,6 @@ _WS_FRAME_SECONDS = 1.0  # one /ws/stats frame this often; the caller is re-reso
 
 _CONNECTION_NAME_ADAPTER: TypeAdapter[str] = TypeAdapter(ConnectionName)
 
-#: What :func:`_parse_json_body` returns for a body that is not JSON, and for an empty one.
-_UNPARSEABLE: Final = object()
-_EMPTY_BODY: Final = object()
-
-#: The request body ``POST /connections/{name}/flag`` reads itself (BACKLOG #6638), declared to
-#: OpenAPI as FastAPI would have declared the model it used to take.
-_FLAG_REQUEST_OPENAPI: Final[dict[str, Any]] = {
-    "requestBody": {
-        "required": True,
-        "content": {"application/json": {"schema": ConnectionFlagRequest.model_json_schema()}},
-    }
-}
-
-
-def _parse_json_body(raw: bytes) -> object:
-    """``raw`` decoded as JSON, :data:`_EMPTY_BODY` when it is empty, or :data:`_UNPARSEABLE`. One
-    parse, so a route's scope check and its model read the same value (a duplicated key included).
-    A body over the size limit never reaches here (``_limit_request_body``)."""
-    if not raw:
-        return _EMPTY_BODY
-    try:
-        return json.loads(raw)
-    except (ValueError, RecursionError):
-        return _UNPARSEABLE
-
 
 def _valid_connection_name(value: str) -> bool:
     """Whether ``value`` passes the ``ConnectionName`` rule the ``reveal`` query is validated by.
@@ -6813,52 +6788,42 @@ def create_app(
                 flag_direction_not_inbound=wrong_direction,
             )
 
-    @app.post("/connections/{name}/flag", openapi_extra=_FLAG_REQUEST_OPENAPI)
-    async def connection_flag_route(
-        # Not annotated, and the body is read here rather than declared: FastAPI validates both
-        # before the handler runs, so a channel-scoped caller's malformed name or body answered 422
-        # with no denial row (BACKLOG #6638). The scope refusal runs first; the name rule and the
-        # body model then answer the 422 they answered before.
-        name: str,
+    # One dependency object, so the scope gate below and the handler share one admission and one
+    # pacing charge: FastAPI runs a dependency once per request, keyed by the callable.
+    flag_caller = require_paced(Permission.CONFIG_DEPLOY)
+
+    async def _flag_scope_gate(
         request: Request,
         engine: Engine = Depends(_get_engine),
-        identity: Identity = Depends(require_paced(Permission.CONFIG_DEPLOY)),
-    ) -> dict[str, object]:
-        """``POST /connections/{name}/flag``: the scope refusal, then the request's validation,
-        then :func:`set_connection_flag`, which says what the toggle does."""
-        body = _parse_json_body(await request.body())
-        direction = body.get("direction") if isinstance(body, dict) else None
-        await _refuse_connection_flag(engine, identity, name, direction, client_ip(request))
-        errors: list[Any] = []
+        identity: Identity = Depends(flag_caller),
+    ) -> None:
+        """Run :func:`_refuse_connection_flag` on the request's raw name and direction (BACKLOG
+        #6638). FastAPI raises a path or body validation error only after a route's dependencies
+        have run, so a channel-scoped caller's malformed name or direction is the audited 403 here,
+        not the 422. A body that is not JSON at all is refused before any dependency runs, so that
+        one is still a 422. This only ever refuses; validation follows for anything it lets by."""
+        if identity.allowed_channels is None:
+            return
         try:
-            _CONNECTION_NAME_ADAPTER.validate_python(name)
-        except ValidationError as exc:
-            errors += [
-                {**err, "loc": ("path", "name", *err["loc"])}
-                for err in exc.errors(include_url=False)
-            ]
-        req: ConnectionFlagRequest | None = None
-        if body is _EMPTY_BODY:
-            errors.append({"type": "missing", "loc": ("body",), "msg": "Field required"})
-        elif body is _UNPARSEABLE:
-            errors.append({"type": "json_invalid", "loc": ("body",), "msg": "JSON decode error"})
-        else:
-            try:
-                req = ConnectionFlagRequest.model_validate(body)
-            except ValidationError as exc:
-                errors += [
-                    {**err, "loc": ("body", *err["loc"])} for err in exc.errors(include_url=False)
-                ]
-        if errors or req is None:
-            raise RequestValidationError(errors)
-        return await set_connection_flag(name, req, request, engine=engine, identity=identity)
+            body = await request.json()
+        except (ValueError, RecursionError):
+            body = None
+        direction = body.get("direction") if isinstance(body, dict) else None
+        await _refuse_connection_flag(
+            engine, identity, request.path_params.get("name", ""), direction, client_ip(request)
+        )
 
+    @app.post("/connections/{name}/flag")
     async def set_connection_flag(
         name: ConnectionName,
         req: ConnectionFlagRequest,
         request: Request,
         engine: Engine = Depends(_get_engine),
-        identity: Identity = Depends(require_paced(Permission.CONFIG_DEPLOY)),
+        identity: Identity = Depends(flag_caller),
+        # After the gate, so it runs once the caller is admitted, and still before FastAPI raises
+        # the name's or the body's validation error (BACKLOG #6638). Unused on a direct call: the
+        # console runs core.refuse_connection_flag itself.
+        _scope_gate: None = Depends(_flag_scope_gate),
     ) -> dict[str, object]:
         """Set the object-of-interest flag on a connection in the running graph (#131, BACKLOG
         #2623). The store holds the flag, so a toggle runs no config module and writes no file, and
@@ -6890,7 +6855,9 @@ def create_app(
         graph loaded, where this route lets an in-scope name reach the engine and that one
         withholds every rule naming a connection, and on a name the runner also knows as an
         outbound, which that one withholds and this one admits for ``direction=inbound``."""
-        # Again here, though the JSON route ran it already: the console calls this handler directly.
+        # Again here, though the JSON route's gate and the console's flag route each ran it first:
+        # defence in depth for any other caller of this handler, which takes the name and the
+        # direction already validated.
         await _refuse_connection_flag(engine, identity, name, req.direction, client_ip(request))
         try:
             await engine.set_connection_flag(

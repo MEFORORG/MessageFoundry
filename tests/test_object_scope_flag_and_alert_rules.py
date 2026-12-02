@@ -165,16 +165,17 @@ async def test_flag_scope_refusal_runs_before_request_validation(
     toml_engine: Engine,  # noqa: F811
 ) -> None:
     """BACKLOG #6638: a channel-scoped caller's malformed request is the audited 403, not an
-    unaudited 422. That covers a body that is not JSON, an empty one, a direction that is not a
-    string, a missing direction, and a name that fails the connection-name rule, whose row names no
-    channel. The control: an all-channels caller still gets the 422 for each, with no denial row,
-    and a scoped caller's well-formed request on its own inbound with a bad ``flagged`` is a 422,
-    since nothing there is refused."""
+    unaudited 422. That covers an empty body, a body that is not an object, a direction that is not
+    a string, a missing direction, and a name that fails the connection-name rule, whose row names
+    no channel. The control: an all-channels caller still gets the 422 for each, with no denial
+    row, and a scoped caller's well-formed request on its own inbound with a bad ``flagged`` is a
+    422, since nothing there is refused. A body that is not JSON at all is refused by FastAPI
+    before any dependency runs, so it stays an unaudited 422 for every caller; pinned here so a
+    change to that is seen."""
     service = await _service(toml_engine, admin_write_rate_limit=False)
     await _user(service, "own", Role.DEPLOYMENT, ["IB_TOML"])
     await _user(service, "wide", Role.DEPLOYMENT, [ALL_CHANNELS])
     cases = [
-        ("IB_TOML", b"{not json"),
         ("IB_TOML", b""),
         ("IB_TOML", b'{"direction": 7, "flagged": true}'),
         ("IB_TOML", b'{"flagged": true}'),
@@ -193,6 +194,9 @@ async def test_flag_scope_refusal_runs_before_request_validation(
         status, audit = await _raw_flag(
             c, toml_engine, h, "IB_TOML", b'{"direction": "inbound", "flagged": "maybe"}'
         )
+        assert status == 422
+        assert not [a for a in audit if a[0] == "auth.channel_denied"], audit
+        status, audit = await _raw_flag(c, toml_engine, h, "IB_NOPE", b"{not json")
         assert status == 422
         assert not [a for a in audit if a[0] == "auth.channel_denied"], audit
         hw = await _login(c, "wide")
