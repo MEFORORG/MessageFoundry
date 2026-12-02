@@ -546,6 +546,42 @@ def _no_libpq_root_certificate_read() -> Iterator[None]:
             os.environ["PGSSLROOTCERT"] = before
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _private_pwsh_startup_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Give each pytest process its own pwsh startup cache, off Windows.
+
+    On Linux every pwsh reads at start, and rewrites at exit, one shared file with no lock:
+    ``$XDG_CACHE_HOME/powershell/StartupProfileData-NonInteractive``, by default under
+    ``~/.cache``, the .NET multicore-JIT startup profile. With several xdist workers starting pwsh
+    at once, one can read it half-written. That is a likely cause, NOT an established one, of the
+    pwsh host crashes at startup on the ubuntu leg of ``repo harness tests``:
+    ``System.IO.FileLoadException: The given assembly name was invalid.`` with a truncated name, or
+    exit -6 with ``Stack overflow.`` (runs 46899641437 and 46866766708; four processes on two
+    workers once crashed in the same second with the same truncated name). tests/_spawn_lock.py's
+    native-crash retry still records its crashes as unexplained. Each xdist worker is its own
+    process, so pointing ``XDG_CACHE_HOME`` at a per-session temporary folder removes the sharing
+    ACROSS workers. It does not remove the crash itself, and at least these still share one file:
+    pwsh launches that overlap inside one worker; a child given a hand-built environment that does
+    not start from ``os.environ``, or one copied from it at import; and pwsh spawned at collection
+    time, before this fixture runs. The cost: the pytest process and every child that reads
+    ``XDG_CACHE_HOME`` (at least pwsh, with its module analysis cache, pip, uv and pre-commit)
+    start each run with an empty cache, so a test that runs a real installer here would fetch
+    afresh. tests/test_pwsh_startup_cache_isolation.py pins that pwsh honours the variable. pwsh
+    on Windows does not read ``XDG_CACHE_HOME`` for that file, so nothing changes there."""
+    if sys.platform == "win32":
+        yield
+        return
+    before = os.environ.get("XDG_CACHE_HOME")
+    os.environ["XDG_CACHE_HOME"] = str(tmp_path_factory.mktemp("xdg-cache"))
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = before
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _no_qt_object_left_in_a_reference_cycle(request: pytest.FixtureRequest) -> Iterator[None]:
     """In a Qt test module, keep automatic garbage collection off until the module ends, then
