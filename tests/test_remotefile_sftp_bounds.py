@@ -259,6 +259,15 @@ def test_connect_bounds_the_banner_and_auth_phases(monkeypatch: pytest.MonkeyPat
         def connect(self, **kw: Any) -> None:
             captured.update(kw)
 
+        def get_transport(self) -> Any:
+            # A connected client has a transport, and the host-key floor's backstop reads its
+            # server key (BACKLOG #4648); an approved one, so this test reaches its own asserts.
+            return SimpleNamespace(
+                get_remote_server_key=lambda: SimpleNamespace(
+                    get_name=lambda: "ssh-ed25519", get_bits=lambda: 256
+                )
+            )
+
     _use_fake_paramiko(_CapturingClient, monkeypatch)
     _SftpClient({"host": "h", "port": 22, "remote_dir": "/in"})._connect()
 
