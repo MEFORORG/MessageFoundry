@@ -2532,8 +2532,8 @@ the same permission set on the same method reds CI until it is listed here.
 > A row naming an in-scope inbound has at least one more cause, on any deployment: a
 > flag request refused for its direction. Such a row's detail carries
 > `"flag_direction_not_inbound": true`, so a row without that marker was not refused for its
-> direction (BACKLOG #3378). `POST /connections/{name}/flag` writes it for a direction of
-> `outbound`, and the web console's flag route for any direction other than `inbound`.
+> direction (BACKLOG #3378). Both flag routes write it for any direction other than `inbound`,
+> a request that names none or a malformed one included (BACKLOG #6638).
 > With an engine bound but not started there is no graph and no name exists. Every route still
 > checks the scope first, so a name outside it gets the 403. A name inside it gets 503 from the
 > first three routes and 404 from the control routes, with no denial row. With no engine bound at
@@ -2546,11 +2546,12 @@ the same permission set on the same method reds CI until it is listed here.
 > whole config, so unlike the routes above, an in-scope inbound that a sibling engine shard holds is
 > not refused by this one: the scope check does not refuse it, and `Engine.set_connection_flag` writes the flag
 > and its `connection_flag_set` row to the shared store. What that method refuses is in its
-> docstring. The JSON
-> route validates the body before any of this, so a direction other than `inbound` or `outbound`
-> gets a 422 there with no denial row, scoped caller or not. The web console's twin reads the
-> direction itself: for such a direction it gives a scoped caller the 403 and a denial row, and an
-> all-channels caller 404 with no row (BACKLOG #3378).
+> docstring. Both flag routes, the JSON route and the web console's twin, run this refusal on
+> the request's raw name and direction before they validate either (BACKLOG #3378, #6638). So a
+> scoped caller's malformed request, such as a body that is not JSON, a direction that names
+> neither side, or a name that fails the connection-name rule, gets the 403 and a denial row, the
+> last naming no channel. An all-channels caller gets the 422 for a malformed name or body, and on
+> the console 404 for a direction that names neither side, with no row.
 > `GET /alerts/rules` shows a scoped caller
 > only the rules that name no connection outside its scope: `connection` is `*` or a name in its
 > scope, and `control_target` is unset or in it. Each name a rule carries must also be an inbound
@@ -2573,7 +2574,8 @@ the same permission set on the same method reds CI until it is listed here.
 > purpose. The batch Manager decided this on 2026-11-22. It read the owner's ruling as covering
 > rules and flagging, not instances. What the ack, resolve, suspend and resume routes admit is in their bullet under
 > *Single-route data rules*, below. Each rule it shows has a null `id`
-> (BACKLOG #3378). The id is the operator's free-text label, so whoever writes `[alerts]` can put any
+> and `id_withheld: true`, labelled or not, so a null `id` there means "not shown" (BACKLOG #3378,
+> #6638). The id is the operator's free-text label, so whoever writes `[alerts]` can put any
 > connection name in it, and nothing here reliably tells a label that names one from one that
 > does not. An
 > all-channels caller reads every id. A withheld id writes no audit row, since the rule itself is
@@ -2735,9 +2737,10 @@ the same permission set on the same method reds CI until it is listed here.
 >   own scope that the graph holds. That covers the loosenings, the static-credential hops and
 >   their opt-outs, and the audit row. `loosenings_scope` and `static_credential_hops_scope` then
 >   say the reading is narrowed, with or without a loaded graph. The audit row carries
->   `loosenings_scope` too, and the console's status page shows it. The rest is shown whole. Some
->   of it is operator free text, such as an alert rule's id or an attestation reason, which may
->   name a connection.
+>   `loosenings_scope` too, and the console's status page shows it. An alert rule is labelled by
+>   its position alone, with no `id`, as `GET /alerts/rules` shows such a reader no `id` (BACKLOG
+>   #6638). The rest is shown whole. Some of it is operator free text, such as an attestation
+>   reason, which may name a connection.
 > - `GET /users` sends each account's `channel_scope` and `channel_scope_source` only to a
 >   `users:manage` holder, the tier `GET /users/{user_id}/channel-scope` reads on. Everyone else
 >   gets null for both and `channel_scope_withheld: true`, so a null there means "not shown". The
