@@ -431,13 +431,15 @@ def _outgoing_control_id(payload: str) -> str | None:
 
 
 #: The cause and remedy an :class:`InsecureHopGuard` refusal carries when no hop posture was stamped
-#: for the build (BACKLOG #4527). Only remedies every guarded cell offers are named: not every one has
-#: a TLS setting, and an inbound cannot declare ``cleartext_accepted``.
+#: for the build (BACKLOG #4527). Not every guarded cell has a TLS setting, so none is named; the
+#: acceptance lever is named for an outbound only, since an inbound cannot declare it.
 _UNSTAMPED_HOP_REFUSAL = (
     "no hop posture was stamped for this build, so the hop is judged as at "
     "[security].enforcement = enforce. Pass the instance's posture to the engine (hop_posture= on "
-    "Engine or RegistryRunner, posture= on build_check_registry), or build the connector directly "
-    "inside tls_policy.active_hop_posture with it, or declare "
+    "Engine or RegistryRunner, posture= on build_check_registry, ai_settings= on "
+    "create_managed_app), or build the connector directly inside tls_policy.active_hop_posture "
+    "with it. Otherwise, on an outbound whose hop is cleartext, declare cleartext_accepted=true with "
+    "a cleartext_reason; or, where the hop is secure by means the engine cannot see, declare "
     f"{HOP_ATTESTATION_LEVER} on the connection"
 )
 

@@ -262,6 +262,7 @@ def test_construction_unstamped_fails_closed(build_cfg, connector) -> None:
     assert "no hop posture was stamped" in message
     assert "hop_posture=" in message  # the remedy for a build through the engine
     assert "active_hop_posture" in message  # the remedy for a direct build
+    assert "cleartext_accepted=true" in message  # the honest lever for a cleartext outbound
     assert HOP_ATTESTATION_LEVER in message
 
 
@@ -515,7 +516,7 @@ def test_assert_send_matrix() -> None:
         posture=STAGING_PHI,
     ).assert_send()
 
-    # Unstamped posture (None) → judged as enforcing, so it refuses (BACKLOG #4527); it used to
+    # Unstamped posture (None) is judged as enforcing, so it refuses (BACKLOG #4527); it used to
     # no-op. The runner stamps every live serve delivery's guard, so serve never reaches this arm.
     with pytest.raises(InsecureHopRefused, match="no hop posture was stamped"):
         InsecureHopGuard(
