@@ -3010,8 +3010,9 @@ _HELD_MARKER_NAME = ".lock-held"
 _LOCK_UNSUPPORTED = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
 
 #: A restore's spare marker, beside a file in its staging directory (BACKLOG #5617): the file's
-#: name plus this suffix, holding one of the reasons below, read by the staging teardown and
-#: sweeps. Held in memory alone, the decision lasted one run, and the next run's sweep of the
+#: name plus this suffix, holding one of the reasons below. The staging teardown reads it, both a
+#: restore's own teardown and the one a later sweep runs on a leftover. A restore's decision to
+#: spare a file was once held in memory alone and lasted one run, and the next run's sweep of the
 #: leftover handed the file to the fail-safe, which on a volume that hard-links and reports one
 #: link truncated the restored store through it.
 _SPARE_SUFFIX = ".mefor-spared"
@@ -3094,8 +3095,8 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def _write_spare_marker(item: Path, reason: str) -> bool:
-    """Write ``item``'s spare marker, holding ``reason``, beside it, read by the staging teardown
-    and sweeps.
+    """Write the spare marker holding ``reason`` beside ``item``. The staging teardown reads the
+    marker, both a restore's own teardown and the one a later sweep runs on a leftover.
     Atomic: written whole to a temporary name and renamed over the marker, so a reader finds the
     old reason or the new one, never part of one. Never raises; ``False``, logged, when it did not
     land."""
@@ -6172,6 +6173,15 @@ def _restore_blocking(
                 nonlocal published
                 published = True
 
+            # A copy placement makes the staged store no name for the placed one, whatever a
+            # same-file test could not answer (BACKLOG #8251 item 24).
+            copied = False
+
+            def _before_copy() -> None:
+                nonlocal copied
+                copied = True
+                _unspare_before_copy(snap)
+
             spared_item = snap
             try:
                 try:
@@ -6179,11 +6189,11 @@ def _restore_blocking(
                         snap,
                         dest_store_path,
                         before_link=lambda: _spare_before_link(snap),
-                        before_copy=lambda: _unspare_before_copy(snap),
+                        before_copy=_before_copy,
                         on_placed=_placed,
                     )
                 except BaseException:
-                    if not (
+                    if copied or not (
                         _still_there(dest_store_path) and _names_same_file(snap, dest_store_path)
                     ):
                         spared_item, spared_reason = _unspare(snap)
@@ -6253,15 +6263,10 @@ def _restore_blocking(
                 # staged name as the one full copy. Once this unlink succeeds the rollback must not
                 # unlink that path again: through the teardown it is free, and a file there by the
                 # time the rollback runs is another restore's, which won the exclusive create.
-                try:
-                    dest_store_path.unlink(missing_ok=True)
-                    store_removed = True
-                except OSError as unlink_exc:
-                    log.warning(
-                        "could not remove the partially restored store at %s: %s",
-                        dest_store_path,
-                        safe_exc(unlink_exc),
-                    )
+                # Retried on the staging teardown's schedule before that teardown runs, as a
+                # scanner's brief hold is (BACKLOG #8251 item 26): removed here, the staged copy
+                # need not be spared as a second name for a store the rollback could not remove.
+                store_removed = _remove_placed_store(dest_store_path)
             if spared_item is None or not spared_reason:
                 pass  # nothing spared, or already unspared above
             elif store_removed:
@@ -6374,9 +6379,19 @@ def _restore_blocking(
         if published and not completed and not rolled_back:
             # Only where the staging block's own handler did not reach its rollback.
             rolled_back = True
-            _finish_rollback(
+            if _finish_rollback(
                 dest_store_path, store_removed, config_written, spared_item, spared_reason
-            )
+            ):
+                # The handler that words the refusal did not run this far, so the store left at
+                # the destination is reported here (BACKLOG #8251 item 25).
+                kept = (
+                    f"the partially restored store at {dest_store_path} could not be removed: "
+                    "delete it by hand, or a retry refuses to overwrite it"
+                )
+                log.error("the failed restore's rollback left a store behind: %s", kept)
+                in_flight = sys.exception()
+                if in_flight is not None:
+                    _note_leftover(in_flight, kept)
         if not completed:
             # After the staging directory's own teardown and the rollback, so each is empty again.
             _remove_made_dirs(made_dirs)
@@ -6577,6 +6592,26 @@ def _unspare_before_copy(item: Path) -> None:
             f"could not remove, in {item.parent}, the record that the staged store must not be "
             "removed before copying it into place, so nothing was placed",
         )
+
+
+def _remove_placed_store(dest_store_path: Path) -> bool:
+    """Unlink the store a failed restore placed, retried on the staging teardown's schedule.
+    ``True`` once it is gone; ``False``, logged, when every attempt was refused."""
+    refused: OSError | None = None
+    for delay in (0.0, *_STAGING_REMOVE_DELAYS):
+        time.sleep(delay)
+        try:
+            dest_store_path.unlink(missing_ok=True)
+        except OSError as exc:
+            refused = exc
+            continue
+        return True
+    log.warning(
+        "could not remove the partially restored store at %s: %s",
+        dest_store_path,
+        safe_exc(cast(OSError, refused)),  # the loop runs at least once, and each miss sets it
+    )
+    return False
 
 
 def _names_same_file(item: Path, other: Path) -> bool:
