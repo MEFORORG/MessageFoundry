@@ -5267,12 +5267,25 @@ empty string, are refused by the store itself, which logs a WARNING and writes t
 key reads is refused too, as a cell the store's keys cannot open: a 423, with no store row or
 alert. The route tries to write its refusal row, and it is written only where the audit chain
 accepts it, for example on a store that was always keyless. On a store a key wrote and that is
-reopened with no key, the keyed audit chain refuses that row, so the only records are the
-route's rate-limited ERROR lines: the refusal and that it could not audit it. The store rate-limits its WARNING, alert and
-`integrity.preset_tag_failed` row for a repeated refusal, and the route rate-limits some of its
-refusal logs, including the failed-write ERROR. These limits are best effort and held in memory per
-engine process, and the AlertSink's per-subject re-alert cooldown applies on top, so the operator
-may see fewer notifications than refusals.
+reopened with no key, the keyed audit chain refuses that row, so the engine's only records of the
+cause are the route's rate-limited ERROR lines: the refusal and that it could not audit it. The
+API server's access log, where it is kept, also records the 423, without the cause. The store
+rate-limits its WARNING, alert and `integrity.preset_tag_failed` row for a repeated refusal, and
+the route rate-limits some of its refusal logs, including the failed-write ERROR. These limits are
+best effort and held in memory per engine process, and the AlertSink's per-subject re-alert
+cooldown applies on top, so the operator may see fewer notifications than refusals.
+
+Once every preset has opened, `GET /search/layered` scans the messages, and a cipher error the
+store raises there is a refusal, not a 500 (BACKLOG #5523). The store withholds a message sealed
+under a key it does not hold, or one that fails its tag, rather than raising. A key-service
+outage answers 503 with `Retry-After`, logged at WARNING: retry later. Any other cipher error
+answers 423, logged at ERROR by its class name only; its causes include at least a malformed,
+truncated or unknown-format cell, which a value written outside the store or a damaged one can
+be, and a Vault Transit refusal that names no key version. Each log line is rate-limited to about
+one an hour per cause, and the store writes no `integrity.preset_tag_failed` row or alert for
+a scan refusal. The route tries to write its `preset.layered_search` refusal row for each, best effort as above, with
+`scan` where a preset id would be. Neither log line names the message, so finding the cell takes
+a store-side check.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested

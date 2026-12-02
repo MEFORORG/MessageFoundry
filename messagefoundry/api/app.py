@@ -10842,7 +10842,9 @@ def create_app(
         if len(ids) > _MAX_PRESET_LAYERS:
             raise HTTPException(400, f"at most {_MAX_PRESET_LAYERS} presets may be layered")
 
-        async def refuse(preset_id: str, refusal: HTTPException, cause: str) -> HTTPException:
+        async def refuse(
+            preset_id: str, refusal: HTTPException, cause: str, *, what: str = "preset"
+        ) -> HTTPException:
             # BACKLOG #5523: a refused recall of a stored preset writes the route's own audit row,
             # naming the caller, the preset, the status and the error class, never a cipher text or
             # a criterion. A drift refusal also has the store's tag-failed row; this one records
@@ -10887,7 +10889,8 @@ def create_app(
                 return refusal
             if _layered_refusal_log.due((preset_id, f"audit:{cause}:{failed}")):
                 _log.error(
-                    "layered search could not audit its refusal of preset %s (%s %s; %s)",
+                    "layered search could not audit its refusal of %s %s (%s %s; %s)",
+                    what,
                     preset_id,
                     str(refusal.status_code),
                     cause,
@@ -11011,15 +11014,51 @@ def create_app(
             criterias.append(criteria)
         spec, meta = _compose_preset_layers(criterias, scan_limit=scan_limit)
         allowed = _scope(identity)
-        result = await engine.store.search_messages(
-            spec,
-            channel_id=meta["channel_id"],
-            status=meta["status"],
-            message_type=meta["message_type"],
-            control_id=meta["control_id"],
-            limit=limit,
-            allowed_channels=allowed,
-        )
+        scan_refusal: HTTPException | None = None
+        try:
+            result = await engine.store.search_messages(
+                spec,
+                channel_id=meta["channel_id"],
+                status=meta["status"],
+                message_type=meta["message_type"],
+                control_id=meta["control_id"],
+                limit=limit,
+                allowed_channels=allowed,
+            )
+        except CipherUnavailableError as exc:
+            # BACKLOG #5523 item 3: the scan opens every candidate message, and the store raises
+            # any cipher error there other than a failed tag or a key it does not hold. That
+            # answered 500. The key service gave no verdict, so a later try may succeed. As on
+            # the preset arm above, the class decides, and its text (a key id and a failure
+            # class) is logged, once per reason per interval.
+            scan_cause = type(exc).__name__
+            if _layered_refusal_log.due(("scan", f"{scan_cause}:{exc}")):
+                _log.warning("layered search answered 503 on its content scan: %s", str(exc))
+            scan_refusal = HTTPException(
+                503,
+                "the store's key service could not open the messages this search scans."
+                " Try again shortly",
+                headers={"Retry-After": str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)},
+            )
+        except CipherError as exc:
+            # Any other cipher error fails the read, as the store means it to: at least a
+            # malformed, truncated or unknown-format cell, and a Transit refusal that names no key
+            # version. A cell sealed under a key the store does not hold is withheld by the scan,
+            # never raised. The type name only: the text can echo fields cut from the stored
+            # value. ERROR, once per class per interval.
+            scan_cause = type(exc).__name__
+            if _layered_refusal_log.due(("scan", scan_cause)):
+                _log.error("layered search refused its content scan: %s", scan_cause)
+            scan_refusal = HTTPException(
+                423,
+                "a message this search scans cannot be opened with the store's keys, so the"
+                " search cannot run; a value written outside the store, or a damaged one, can"
+                " cause this",
+            )
+        if scan_refusal is not None:
+            # After the handler, so the refusal chains nothing (BACKLOG #1796). Audited as a
+            # preset refusal is, naming "scan" where a preset id would be.
+            raise await refuse("scan", scan_refusal, scan_cause, what="the content")
         messages = [_summary(r) for r in result.rows]
         messages = [redact_unauthorized(m, identity) for m in messages]
         await engine.store.record_audit(

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -731,6 +731,104 @@ async def test_a_repeated_outage_on_the_criteria_logs_one_warning(
     assert r.status_code == 503, r.text
     assert [rec.levelno for rec in _layered_refusal_log(caplog)] == [logging.WARNING]
     refused = {"presets": 1, "refused": pid, "status": 503, "cause": "CipherUnavailableError"}
+    assert await _refusal_audits(engine) == [refused, refused]
+
+
+def _refused_from_an_os_error() -> CipherError:
+    """A plain ``CipherError`` raised from an ``OSError``. The scan arm classes it by its class, as
+    the preset arm does, so it is the 423, not the outage's 503."""
+    err = CipherError("Transit decrypt failed (key='mf-store-secret'): MRN999")
+    err.__cause__ = ConnectionError("certificate verify failed")
+    return err
+
+
+@pytest.mark.parametrize(
+    ("make_error", "status", "cause", "level", "logged"),
+    [
+        (
+            lambda: CipherUnavailableError(
+                "Transit decrypt failed (key='mf-store-secret'): ConnectTimeout"
+            ),
+            503,
+            "CipherUnavailableError",
+            logging.WARNING,
+            "layered search answered 503 on its content scan:"
+            " Transit decrypt failed (key='mf-store-secret'): ConnectTimeout",
+        ),
+        (
+            lambda: CipherError("Transit decrypt refused (key='mf-store-secret'): MRN999"),
+            423,
+            "CipherError",
+            logging.ERROR,
+            "layered search refused its content scan: CipherError",
+        ),
+        (
+            _refused_from_an_os_error,
+            423,
+            "CipherError",
+            logging.ERROR,
+            "layered search refused its content scan: CipherError",
+        ),
+    ],
+    ids=["outage", "refused", "refused-from-os-error"],
+)
+async def test_a_cipher_error_in_the_layered_scan_is_a_refusal_not_a_500(
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    make_error: Callable[[], CipherError],
+    status: int,
+    cause: str,
+    level: int,
+    logged: str,
+) -> None:
+    """BACKLOG #5523 item 3: the content scan the layered search runs opens every candidate
+    message, and the store raises any cipher error there other than a failed tag or a key it does
+    not hold. That answered 500. A ``CipherUnavailableError`` is now a 503 with Retry-After, and
+    any other cipher error a 423, as the preset arm classes them, each raised after the handler so
+    it chains nothing, with no cipher text or key name in the answer. The outage's own text is
+    logged at WARNING, as the preset arm logs it; any other error by type name alone, since its
+    text can echo the cell. Each is logged once per interval, and each refusal writes the route's
+    refusal row, naming ``scan`` where a preset id would be. Control: the same preset recalls with
+    200 before the scan is patched."""
+    pytest.importorskip("psutil")
+    from messagefoundry.api import create_app
+    from messagefoundry.transports.http_listener import TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS
+
+    service = await _user(engine, Role.OPERATOR, "op")
+    app = create_app(engine, auth=service)
+    raised = _keep_raised(app)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        h = await _login(c, "op")
+        r = await c.post(
+            "/search/presets", json={"name": "n", "criteria": {"content": "MRN999"}}, headers=h
+        )
+        assert r.status_code == 200, r.text
+        pid = str(r.json()["id"])
+        r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+        assert r.status_code == 200, r.text  # control
+
+        async def _scan(*_a: Any, **_kw: Any) -> Any:
+            raise make_error()  # a fresh error each raise, so no traceback is shared
+
+        caplog.set_level(logging.WARNING, logger="messagefoundry.api.app")
+        with monkeypatch.context() as patched:
+            patched.setattr(engine.store, "search_messages", _scan)
+            for _ in range(2):
+                r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+                assert r.status_code == status, r.text
+    assert "mf-store-secret" not in r.text and "MRN999" not in r.text and "Transit" not in r.text
+    expected = str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS) if status == 503 else None
+    assert r.headers.get("Retry-After") == expected
+    assert raised[-1].__context__ is None and raised[-1].__cause__ is None
+    assert "mf-store-secret" not in repr(raised[-1].args)
+    # Two refusals, one record: the second falls inside the interval.
+    assert [(rec.levelno, rec.getMessage()) for rec in _layered_refusal_log(caplog)] == [
+        (level, logged)
+    ]
+    assert "unhandled error" not in caplog.text
+    refused = {"presets": 1, "refused": "scan", "status": status, "cause": cause}
     assert await _refusal_audits(engine) == [refused, refused]
 
 
