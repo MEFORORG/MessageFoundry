@@ -119,8 +119,7 @@ def _assert_the_password_remedy_keeps_it_out_of_files_and_code(message: str) -> 
     # TOML file or to an env() default= in code; it names the variable and, under an NSSM
     # service that refuses that variable, the secrets directory.
     assert "MEFOR_VALUE_<KEY>" in message
-    assert "secrets directory (MEFOR_SECRETS_DIRECTORY)" in message
-    assert "NSSM" in message
+    assert "NSSM service: a file of that name in MEFOR_SECRETS_DIRECTORY" in message
     assert "quote it in the environment TOML" not in message
     assert "default=" not in message
     assert "TOML" not in message

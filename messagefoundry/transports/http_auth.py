@@ -606,9 +606,9 @@ def refuse_http_digest_conflicts(s: Mapping[str, Any]) -> bool:
     never coerces one; the refusal's text names the remedy. For the user it covers a value written
     in code and one ``env()`` supplies. For the password it names the ``MEFOR_VALUE_<KEY>``
     variable, or under an NSSM service the secrets directory, and never the environment TOML file
-    or an ``env()`` default, which would put a secret in a versioned file or in code. It refuses a user holding anything but printable ASCII (a tab or any
-    other control included) or holding a ``"`` or ending in ``\\``, and a password holding anything
-    but ASCII.
+    or an ``env()`` default, which would put a secret in a versioned file or in code. It refuses
+    a user holding anything but printable ASCII (a tab or any other control included) or holding
+    a ``"`` or ending in ``\\``, and a password holding anything but ASCII.
     urllib writes the user into ``username="..."`` unescaped and hashes the user and the password
     as ASCII. Among what that does: a ``"``, or a ``\\`` before the closing quote, changes the
     response's parameters; a CR or LF reaches the ``Authorization`` value; and a non-ASCII user or
@@ -657,12 +657,11 @@ def _screened_digest_credentials(s: Mapping[str, Any]) -> tuple[str, str] | None
     # The password's remedy never points a secret at the versioned TOML file or at code.
     if password is not None and not isinstance(password, str):
         raise HttpAuthError(
+            # The NSSM route comes early: a stored failure reason is cut at 200 characters.
             f"{prefix}http_auth_password must be a string, not {type(password).__name__}; "
-            "supply it through env(), from the MEFOR_VALUE_<KEY> environment variable named for "
-            "its env() key, which is always text, and drop an env() cast= that returns a "
-            "non-string. Under a Windows service run by NSSM, which refuses any MEFOR_VALUE_* "
-            "variable, put it in the secrets directory (MEFOR_SECRETS_DIRECTORY) instead, as a "
-            "file named for that variable"
+            "set MEFOR_VALUE_<KEY> for its env() key (an NSSM service: a file of that name in "
+            "MEFOR_SECRETS_DIRECTORY); either is text. Drop a non-string env() cast=, and remove "
+            "the old value where it is set"
         )
     # Blank means spaces only: a user of other whitespace takes the control refusal below.
     if not user or not password or not user.strip(" "):
