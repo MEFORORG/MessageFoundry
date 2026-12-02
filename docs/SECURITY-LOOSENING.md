@@ -2311,8 +2311,7 @@ count is above `0` (vault BACKLOG #2613).
   token shared by two hops or an extra capability on a path the engine calls, and a probe that could
   not read the token because of a network failure, a timeout or a 403, only warn, so there is
   nothing for it to lift there. A probe that failed for any other reason, such as a code defect,
-  refuses under `enforce`, and this switch does not lift that refusal. The exception is a probe
-  still running at the 150-second bound: it reads as a timeout and only warns, whatever held it up.
+  refuses under `enforce`, and this switch does not lift that refusal.
 - **How to turn it off:** remove it, after the token's policy matches the grant
   [`SECURITY.md`](SECURITY.md) prescribes for that hop. `messagefoundry check-privileges` shows the
   grant and what `serve` would do with it.

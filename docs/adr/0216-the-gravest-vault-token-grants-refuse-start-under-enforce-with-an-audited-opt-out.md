@@ -179,15 +179,13 @@ it the notifier, or the logging sink when no notifier is configured.
 - **Best effort.** A sink that raises is logged and never masks the finding, the audit row or the
   refusal.
 
-## Amendment B (2026-12-01): the connector-secret token's grants on the store's paths can refuse, and serve's wait on a probe is bounded
+## Amendment B (2026-12-01): the connector-secret token's grants on the store's paths can refuse
 
-Vault BACKLOG #4851. Status unchanged: Proposed. The Lander decided both changes under the owner's
+Vault BACKLOG #4851. Status unchanged: Proposed. The Lander decided the change under the owner's
 delegation of 2026-12-01 (US Central), after an adversarial review; the question asked and the
 owner's answer are in decision record d20261202T053010258-eb19bb. That is a delegated decision,
-not an owner ruling. They move in opposite directions. The first tightens: it refuses a grant the
-owner's 2026-10-04 line *"Everything else warns, alerts and audits."* puts in the warning class.
-The second loosens a control: a probe that hangs for a reason the Decision does not excuse now
-warns rather than refuses. The operator-facing statement of both is
+not an owner ruling. It tightens: it refuses a grant the owner's 2026-10-04 line *"Everything else
+warns, alerts and audits."* puts in the warning class. The operator-facing statement is
 [SECURITY.md](../SECURITY.md#each-backend-hops-least-privilege-the-engine-probes-the-store-vault-and-ldap);
 this amendment records the decision.
 
@@ -205,22 +203,20 @@ this amendment records the decision.
   decrypt path: it now refuses a start under `enforce`, unless
   `[security].allow_over_granted_vault_token` accepts it (audited), as the gravest grants do. It
   still only warns in at least these cases: read or list on such a path; a path the other hop
-  calls when both hops hold this same token and the other hop's probe finished, which the
-  shared-token check reports; and a non-key
+  calls when both hops hold this same token, which the shared-token check reports; and a non-key
   grant while whether the other hop holds this same token is unknown. Unknown means either reading
-  carries no token reference (`privilege_check.vault_hops`). That includes a store probe ended by
-  the bound below before it built its Vault client. A store probe ended after that keeps its token
-  reference (`privilege_probes.VAULT_TOKEN_REF_SINK`), so the grant still refuses, and refuses on
-  a token both hops hold too, because the ended reading names none of the store hop's paths.
-- **Serve's wait on each probe is bounded at 150 seconds** (`vault_preflight.VAULT_PROBE_TIMEOUT_S`),
-  where before `serve` waited with no bound of its own. Only the wait is bounded: the probe's
-  thread is not stopped and may go on calling Vault with the token after the start, and
-  `check-privileges` runs the probes with no bound, so the two can disagree on a slow Vault. A
-  probe still running at the bound reads as a timeout, which warns. That holds whatever made the
-  probe hang, not only a network timeout. A probe stuck for another reason, such as a code defect
-  or a hung read of the token file, now warns and lets an enforcing start go ahead, where the
-  Decision above refuses any failure that is not a network failure, a timeout or a 403. This is
-  the loosening.
+  carries no token reference (`privilege_check.vault_hops`), at least when a token is unset, a
+  client could not be built, or a probe raised or could not start its thread.
+- **Serve still waits for each probe to finish.** The probes now run side by side, each on a
+  thread of its own off the event loop, and a start cancelled while one runs does not wait on its
+  thread. A limit on the whole wait, after which a probe still running would read as a timeout and
+  only warn, was considered and declined: decided by the Lander under the owner's delegation of
+  2026-11-29, decision record d20261202T202356290-48e563, which supersedes the probe-wait half of
+  d20261202T053010258-eb19bb. Such a limit would have turned a probe slow for a reason the Decision
+  does not excuse, a code defect or a hung read of the token file among them, into a warning, and
+  a slow probe on a token holding root into a pass under `enforce`. So, as before this amendment,
+  only the Vault client's own per-request timeouts limit a probe, as they limit the store open,
+  and elapsed time alone never turns a probe into a reading.
 
 The same PR also added to the refusing set this ADR's Decision lists, at least the grants that
 create, rewrite or delete the hop's own Transit key, more Transit key administration paths and more
@@ -229,7 +225,7 @@ key control"*; `privilege_check.VAULT_REFUSING_CLASS` states the class once. The
 warning-class example *"an extra capability on a path the engine calls"* no longer covers a grant
 that creates, rewrites or deletes the hop's own Transit key: that grant refuses.
 
-Undo for the first: judge the non-key cross-hop grant as a warning. Before this amendment the
+Undo for the cross-hop refusal: judge the non-key cross-hop grant as a warning. Before this amendment the
 connector-secret token was never asked about the store hop's paths, so the undo makes a new warning
 rather than restoring an earlier state, and leaves the unknown-sharing downgrade with nothing to
 soften.

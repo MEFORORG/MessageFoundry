@@ -13,8 +13,8 @@ the store open and this read is the one judged, while a provider that keeps the 
 such as the Transit cipher, goes on using the token it read; a token replaced after this read is
 judged only at the next start. It judges the readings with
 :func:`messagefoundry.privilege_check.vault_hops`. The
-probes run side by side, each bounded by :data:`VAULT_PROBE_TIMEOUT_S`, and the judged hops are
-kept for ``GET /security/posture``.
+probes run side by side, the start waits for each to finish, and the judged hops are kept for
+``GET /security/posture``.
 
 **What it refuses is** :func:`~messagefoundry.privilege_check.vault_preflight_outcome` **and nothing
 else**, which ADR 0216 and ``docs/SECURITY.md`` (*What serve does with a Vault finding*) describe:
@@ -66,7 +66,6 @@ from messagefoundry.privilege_check import (
     vault_refusal_reason,
 )
 from messagefoundry.privilege_probes import (
-    VAULT_TOKEN_REF_SINK,
     VaultTokenReading,
     preload_vault_probe_imports,
     unexcused_cause,
@@ -102,14 +101,6 @@ _AUDIT_DETAIL_LIMIT = 2000
 #: the row's ``refusing_count`` keeps the true number.
 _AUDIT_REFUSING_LIMIT = 20
 _AUDIT_REASON_LIMIT = 300
-
-#: How long, in seconds, the preflight waits for each Vault probe (vault BACKLOG #4851). The probes
-#: run side by side, so this is about the longest a start waits on them all. Each probe sends two
-#: requests on a client with hvac's 30-second default, which requests applies to the connect and
-#: to each read apart, so a Vault that answers within those limits finishes inside 2 x (30 + 30)
-#: seconds; the rest is margin. The bound ends what those limits do not, at least a name that does
-#: not resolve and a reply that trickles in. A probe it ends reads as a timeout, which only warns.
-VAULT_PROBE_TIMEOUT_S = 150.0
 
 
 def capped_refusing(hop: HopPrivilege) -> list[str]:
@@ -205,41 +196,36 @@ def _probe_one(
 
 
 async def _probe_all(
-    consumers: list[VaultConsumer],
-    probe: Callable[[VaultConsumer], VaultTokenReading],
-    timeout: float,
+    consumers: list[VaultConsumer], probe: Callable[[VaultConsumer], VaultTokenReading]
 ) -> list[VaultTokenReading]:
-    """Every consumer's reading, the probes run side by side, each off the event loop and each
-    bounded by ``timeout`` seconds (vault BACKLOG #4851). A probe still running at the bound reads
-    as a timeout, which the owner ruling of 2026-10-04 lets only warn; it keeps the token reference
-    the probe named before the bound, so another hop's grant is still judged against it. Its thread
-    cannot be stopped and runs on until the client's own request timeouts end it, and its reading
-    is dropped. It is a daemon thread of its own, not the loop's default executor, so neither the
-    loop's shutdown nor the interpreter's exit waits on it."""
+    """Every consumer's reading, the probes run side by side, each off the event loop (vault
+    BACKLOG #4851). The start waits for every probe to finish, as it did when they ran one after
+    the other: no elapsed time alone turns a probe into a reading (decision
+    d20261202T202356290-48e563). Nothing here ends a probe early: only the client's own
+    per-request timeouts limit it, as they limit the store open. Each probe runs on a daemon
+    thread of its own, not the loop's default executor, so a start cancelled while a probe runs
+    does not wait on it, nor does the interpreter's exit."""
     loop = asyncio.get_running_loop()
     # The probes import their providers lazily. Done here, once, before any probe thread starts,
-    # so the probe threads do not import those modules side by side, and one abandoned at the
-    # bound is not part way through importing one of them (vault BACKLOG #4851). This runs in the
-    # startup preflight, before any listener binds.
+    # so the probe threads do not import those modules side by side (vault BACKLOG #4851). This
+    # runs in the startup preflight, before any listener binds.
     preload_vault_probe_imports()
 
-    async def bounded(consumer: VaultConsumer) -> VaultTokenReading:
+    async def one(consumer: VaultConsumer) -> VaultTokenReading:
         done: asyncio.Future[VaultTokenReading] = loop.create_future()
+        # Under the caller's context, as asyncio.to_thread would run it.
         context = contextvars.copy_context()
-        named: list[str] = []
-        context.run(VAULT_TOKEN_REF_SINK.set, named.append)
 
         def deliver(reading: VaultTokenReading) -> None:
-            if not done.done():  # cancelled by the bound, so nobody reads it
+            if not done.done():  # the start was cancelled, so nobody reads it
                 done.set_result(reading)
 
         def run() -> None:
             try:
-                # Under the caller's context, as asyncio.to_thread would run it.
                 reading = context.run(_probe_one, consumer, probe)
             except BaseException as exc:  # noqa: BLE001 - _probe_one catches Exception; this is the rest
-                # Delivered rather than lost, so it is not read as a timeout, which only warns: a
-                # BaseException is not one the ruling excuses, so it refuses under enforce.
+                # Delivered rather than lost, so the start is not left waiting: a BaseException is
+                # not one the ruling excuses, so it refuses under enforce.
                 name = type(exc).__name__
                 log.warning(
                     "vault privilege preflight: %s: the probe raised %s", consumer.hop, name
@@ -249,7 +235,7 @@ async def _probe_all(
                 )
             try:
                 loop.call_soon_threadsafe(deliver, reading)
-            except RuntimeError:  # the loop closed after the bound gave up on this probe
+            except RuntimeError:  # the loop closed after a cancelled start stopped waiting
                 log.debug(
                     "vault privilege preflight: %s finished after its loop closed", consumer.hop
                 )
@@ -265,14 +251,9 @@ async def _probe_all(
             problem = f"the probe could not start a thread ({type(exc).__name__})"
             log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
             return VaultTokenReading(problems=(problem,), unexcused=(type(exc).__name__,))
-        try:
-            return await asyncio.wait_for(done, timeout=timeout)
-        except TimeoutError:
-            problem = f"the probe did not finish within {timeout:g}s (a timeout)"
-            log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
-            return VaultTokenReading(problems=(problem,), token_ref=named[0] if named else None)
+        return await done
 
-    return list(await asyncio.gather(*(bounded(c) for c in consumers)))
+    return list(await asyncio.gather(*(one(c) for c in consumers)))
 
 
 async def run_vault_privilege_preflight(
@@ -283,7 +264,6 @@ async def run_vault_privilege_preflight(
     over_grant_accepted: bool,
     probe: Callable[[VaultConsumer], VaultTokenReading],
     alert_sink: VaultPrivilegeAlertSink | None = None,
-    probe_timeout: float = VAULT_PROBE_TIMEOUT_S,
 ) -> list[HopPrivilege]:
     """Probe every Vault token ``settings`` puts to use, report each, and refuse where
     :func:`~messagefoundry.privilege_check.vault_preflight_outcome` says so.
@@ -302,7 +282,7 @@ async def run_vault_privilege_preflight(
     consumers = vault_consumers(settings)
     if not consumers:
         return []
-    readings = await _probe_all(consumers, probe, probe_timeout)
+    readings = await _probe_all(consumers, probe)
     hops = vault_hops(consumers, readings)
     outcomes = [
         vault_preflight_outcome(hop, enforcing=enforcing, over_grant_accepted=over_grant_accepted)

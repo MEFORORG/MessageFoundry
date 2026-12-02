@@ -6,8 +6,8 @@ In the conditional this repo requires (a not-deployed beta): an enforcing first 
 have started on a Vault token able to turn off an audit device, seal Vault, read its storage raw,
 start a root-token generation or a rekey, delete or restore the store key, trim it or export one
 version of it, and on a connector-secret token able to export the store key. ``GET
-/security/posture`` would not have said what the preflight read, and a probe that hung would have
-held the start for as long as hvac let it.
+/security/posture`` would not have said what the preflight read. The preflight still waits for each
+probe, as it did before (decision d20261202T202356290-48e563), and runs them side by side.
 
 Every Vault answer is MOCKED by the fake client the ``check-privileges`` tests use, and every token
 is a synthetic string. No test opens a socket.
@@ -15,9 +15,9 @@ is a synthetic string. No test opens a socket.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -237,77 +237,193 @@ def test_a_store_probe_with_no_token_still_refuses_a_grant_on_its_key() -> None:
     assert any(r.startswith(f"{key} grants delete") for r in hop.refusing)
 
 
-async def test_a_timed_out_store_probe_does_not_refuse_the_secrets_decrypt_grant(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(vault_preflight, "vault_consumers", lambda settings: [_STORE, _KV])
-    decrypt = f"transit/decrypt/{_KEK}"
+# --- a slow probe is waited for: elapsed time alone never makes a reading ----------------------
+#
+# The preflight waits for each probe as it did before vault BACKLOG #4851, so a slow probe is
+# judged on what it read (decision d20261202T202356290-48e563). "Slow" here is a lookup-self held
+# on an event a timer sets: the probe has named its token and waits on Vault's first answer.
+
+
+def _released_soon() -> threading.Event:
+    """An event a timer sets half a second on, so a probe waiting on it is slow, never stuck."""
     release = threading.Event()
+    timer = threading.Timer(0.5, release.set)
+    timer.daemon = True
+    timer.start()
+    return release
+
+
+def _slow(vault: _FakeVault, release: threading.Event) -> Any:
+    """``vault`` with its lookup-self held until ``release`` is set."""
+
+    def lookup_self() -> dict[str, Any]:
+        assert release.wait(10)
+        return vault.auth.token.lookup_self()
+
+    token = SimpleNamespace(lookup_self=lookup_self)
+    return SimpleNamespace(auth=SimpleNamespace(token=token), sys=vault.sys)
+
+
+def _shared_caps() -> dict[str, list[str]]:
+    """One token's grants, enough for both hops."""
+    return _least_caps() | {_KV_PATH: ["read"]}
+
+
+def _two_hops(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    slow_hop: str,
+    store_vault: _FakeVault,
+    secrets_vault: _FakeVault,
+    store_token: str = _TOKEN,
+) -> Any:
+    """A probe for the store and secrets hops, the one named ``slow_hop`` slow. The secrets token is
+    asked about the store's paths, as :func:`~messagefoundry.privilege_probes.probe_vault` asks it
+    when both hops name one Vault."""
+    monkeypatch.setattr(vault_preflight, "vault_consumers", lambda settings: [_STORE, _KV])
+    release = _released_soon()
 
     def probe(consumer: VaultConsumer) -> VaultTokenReading:
-        if consumer.hop == "vault.store":
-            release.wait(10)
-            return VaultTokenReading()
-        vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]})
-        return _kv_reading(vault, other_required=lambda: [f"transit/keys/{_KEK}", decrypt])
+        store = consumer.hop == "vault.store"
+        vault: Any = store_vault if store else secrets_vault
+        if consumer.hop == slow_hop:
+            vault = _slow(vault, release)
+        if store:
+            return _reading(vault, token=store_token)
+        return _kv_reading(vault, other_required=lambda: list(_least_caps()))
 
-    try:
-        hops = await run_vault_privilege_preflight(
+    return probe
+
+
+async def test_a_slow_store_probe_holding_root_refuses_under_enforce() -> None:
+    vault = _slow(_FakeVault(caps=_least_caps(), policies=("root",)), _released_soon())
+    store = _AuditStore()
+    with pytest.raises(VaultPrivilegeError, match="vault.store"):
+        await run_vault_privilege_preflight(
             _VAULT_SETTINGS,
-            _AuditStore(),
+            store,
             enforcing=True,
             over_grant_accepted=False,
-            probe=probe,
-            probe_timeout=0.2,
+            probe=_probe(vault),
         )
-    finally:
-        release.set()
-    store, secrets = hops
-    assert "did not finish within 0.2s" in store.detail
-    assert secrets.refusing == () and secrets.state is HopState.OVER_GRANTED
-    assert "is unknown" in secrets.detail
+    [(_, row)] = store.audits
+    assert row["state"] == "over_granted" and row["refused"] is True
 
 
-async def test_a_store_probe_ended_by_the_bound_keeps_its_token_and_the_refusal_holds(
+async def test_one_token_with_a_slow_store_probe_starts_with_a_warning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``read_vault_token`` names its token once it has built the client, before any network
-    call, so a store probe the bound ends there still names it, and a secrets token that differs
-    refuses the decrypt grant."""
-    monkeypatch.setattr(vault_preflight, "vault_consumers", lambda settings: [_STORE, _KV])
-    decrypt = f"transit/decrypt/{_KEK}"
-    release = threading.Event()
-    hung = SimpleNamespace(
-        auth=SimpleNamespace(token=SimpleNamespace(lookup_self=lambda: release.wait(10) and {}))
+    """The shared-token case the owner ruling lets only warn, the store's paths being that same
+    token's own: no refusal on either hop, and no text says the store calls them with another."""
+    probe = _two_hops(
+        monkeypatch,
+        slow_hop="vault.store",
+        store_vault=_FakeVault(caps=_shared_caps()),
+        secrets_vault=_FakeVault(caps=_shared_caps()),
     )
-
-    def probe(consumer: VaultConsumer) -> VaultTokenReading:
-        if consumer.hop == "vault.store":
-            return read_vault_token(
-                lambda: "synthetic-store-token",
-                lambda: _VAULT_ADDR,
-                lambda a, t: hung,
-                lambda: {decrypt: frozenset({"update"})},
-            )
-        vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]})
-        return _kv_reading(vault, other_required=lambda: [f"transit/keys/{_KEK}", decrypt])
-
     store = _AuditStore()
-    try:
-        with pytest.raises(VaultPrivilegeError, match="vault.secrets"):
-            await run_vault_privilege_preflight(
-                _VAULT_SETTINGS,
-                store,
-                enforcing=True,
-                over_grant_accepted=False,
-                probe=probe,
-                probe_timeout=2.0,
-            )
-    finally:
-        release.set()
+    hops = await run_vault_privilege_preflight(
+        _VAULT_SETTINGS, store, enforcing=True, over_grant_accepted=False, probe=probe
+    )
+    assert [h.refusing for h in hops] == [(), ()]
+    assert [h.state for h in hops] == [HopState.OVER_GRANTED, HopState.OVER_GRANTED]
+    assert [row["refused"] for _, row in store.audits] == [False, False]
+    for hop in hops:
+        assert "only with another hop's token" not in hop.detail
+        assert "only with that hop's token" not in hop.detail
+    assert "the same token serves vault.store" in hops[1].detail
+
+
+async def test_one_token_with_a_slow_secrets_probe_never_reads_the_store_clean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The secrets hop's grants are the same token's, so the store hop carries them as a warning
+    and never fires ``vault_privilege_clean``, which could resolve an open warning."""
+    from tests.test_vault_privilege_preflight import _RecordingSink
+
+    probe = _two_hops(
+        monkeypatch,
+        slow_hop="vault.secrets",
+        store_vault=_FakeVault(caps=_shared_caps()),
+        secrets_vault=_FakeVault(caps=_shared_caps()),
+    )
+    sink = _RecordingSink()
+    hops = await run_vault_privilege_preflight(
+        _VAULT_SETTINGS,
+        _AuditStore(),
+        enforcing=True,
+        over_grant_accepted=False,
+        probe=probe,
+        alert_sink=sink,
+    )
+    assert hops[0].hop == "vault.store" and hops[0].state is HopState.OVER_GRANTED
+    assert "vault:store" not in sink.cleared
+    assert "vault:store" in [e["name"] for e in sink.events]
+
+
+async def test_distinct_tokens_refuse_the_decrypt_grant_after_a_slow_store_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    decrypt = f"transit/decrypt/{_KEK}"
+    probe = _two_hops(
+        monkeypatch,
+        slow_hop="vault.store",
+        store_vault=_FakeVault(caps=_least_caps()),
+        secrets_vault=_FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]}),
+        store_token="synthetic-store-token",
+    )
+    store = _AuditStore()
+    with pytest.raises(VaultPrivilegeError, match="vault.secrets"):
+        await run_vault_privilege_preflight(
+            _VAULT_SETTINGS, store, enforcing=True, over_grant_accepted=False, probe=probe
+        )
     rows = {detail["hop"]: detail for _, detail in store.audits}
-    assert "did not finish within 2s" in rows["vault.store"]["detail"]
-    assert rows["vault.store"]["refused"] is False
+    assert rows["vault.store"]["state"] == "clean" and rows["vault.store"]["refused"] is False
+    assert any(r.startswith(f"{decrypt} grants update") for r in rows["vault.secrets"]["refusing"])
+
+
+async def test_one_token_with_delete_on_the_kek_refuses_after_a_slow_store_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = f"transit/keys/{_KEK}"
+    caps = _shared_caps() | {key: ["delete", "read"]}
+    probe = _two_hops(
+        monkeypatch,
+        slow_hop="vault.store",
+        store_vault=_FakeVault(caps=caps),
+        secrets_vault=_FakeVault(caps=caps),
+    )
+    store = _AuditStore()
+    with pytest.raises(VaultPrivilegeError, match="vault.store"):
+        await run_vault_privilege_preflight(
+            _VAULT_SETTINGS, store, enforcing=True, over_grant_accepted=False, probe=probe
+        )
+    rows = {detail["hop"]: detail for _, detail in store.audits}
+    assert any(r.startswith(f"{key} grants delete") for r in rows["vault.store"]["refusing"])
+
+
+async def test_distinct_tokens_refuse_when_the_slow_store_probe_ends_in_a_network_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The store probe named its token before the network failed, so the secrets token is still
+    compared with it, and the decrypt grant refuses; the network failure itself only warns."""
+    decrypt = f"transit/decrypt/{_KEK}"
+    down = ConnectionError("vault.invalid")
+    probe = _two_hops(
+        monkeypatch,
+        slow_hop="vault.store",
+        store_vault=_FakeVault(lookup_error=down, caps_error=down),
+        secrets_vault=_FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]}),
+        store_token="synthetic-store-token",
+    )
+    store = _AuditStore()
+    with pytest.raises(VaultPrivilegeError, match="vault.secrets"):
+        await run_vault_privilege_preflight(
+            _VAULT_SETTINGS, store, enforcing=True, over_grant_accepted=False, probe=probe
+        )
+    rows = {detail["hop"]: detail for _, detail in store.audits}
+    assert rows["vault.store"]["state"] == "unobservable"
+    assert rows["vault.store"]["unexcused"] == [] and rows["vault.store"]["refused"] is False
     assert any(r.startswith(f"{decrypt} grants update") for r in rows["vault.secrets"]["refusing"])
 
 
@@ -486,54 +602,57 @@ async def test_the_audit_row_caps_the_refusing_reasons() -> None:
     assert all(len(r) <= 300 for r in detail["refusing"])
 
 
-# --- the probes are bounded and run side by side -----------------------------------------------
+# --- the probes run side by side, off the event loop -------------------------------------------
 
 
-async def test_a_probe_raising_a_base_exception_refuses_rather_than_timing_out() -> None:
+async def test_a_probe_raising_a_base_exception_refuses() -> None:
+    """Delivered rather than lost: a lost reading would leave the start waiting, which the
+    ``wait_for`` here turns into a failure instead of a hung test."""
+
     class Stop(BaseException):
         pass
 
     def stop(consumer: VaultConsumer) -> VaultTokenReading:
         raise Stop
 
-    started = time.monotonic()
     with pytest.raises(VaultPrivilegeError, match="Stop"):
-        await run_vault_privilege_preflight(
-            _VAULT_SETTINGS,
-            _AuditStore(),
-            enforcing=True,
-            over_grant_accepted=False,
-            probe=stop,
-            probe_timeout=30,
+        await asyncio.wait_for(
+            run_vault_privilege_preflight(
+                _VAULT_SETTINGS,
+                _AuditStore(),
+                enforcing=True,
+                over_grant_accepted=False,
+                probe=stop,
+            ),
+            10,
         )
-    assert time.monotonic() - started < 10
 
 
-async def test_a_probe_that_hangs_is_cut_off_and_only_warns() -> None:
+async def test_a_cancelled_start_does_not_wait_on_a_probe_thread() -> None:
+    """The probe thread cannot be stopped, so a cancelled start returns while it runs on; it is a
+    daemon thread, so neither the loop's shutdown nor the interpreter's exit waits on it."""
+    started = threading.Event()
     release = threading.Event()
 
     def hang(consumer: VaultConsumer) -> VaultTokenReading:
+        started.set()
         release.wait(10)
         return VaultTokenReading()
 
-    store = _AuditStore()
-    started = time.monotonic()
-    try:
-        hops = await run_vault_privilege_preflight(
-            _VAULT_SETTINGS,
-            store,
-            enforcing=True,
-            over_grant_accepted=False,
-            probe=hang,
-            probe_timeout=0.2,
+    task = asyncio.create_task(
+        run_vault_privilege_preflight(
+            _VAULT_SETTINGS, _AuditStore(), enforcing=True, over_grant_accepted=False, probe=hang
         )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        probes = [t for t in threading.enumerate() if t.name == "vault-privilege-probe-vault.store"]
+        assert any(t.is_alive() and t.daemon for t in probes)
     finally:
         release.set()
-    assert time.monotonic() - started < 5
-    [hop] = hops
-    assert hop.state is HopState.UNOBSERVABLE and hop.unexcused == ()
-    assert "did not finish within 0.2s" in hop.detail
-    assert store.audits[0][1]["refused"] is False
 
 
 async def test_the_probes_run_side_by_side(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -632,10 +751,6 @@ def test_the_preload_imports_what_it_can_and_never_raises(
     assert "colorsys" not in sys.modules
     privilege_probes.preload_vault_probe_imports()
     assert "colorsys" in sys.modules
-
-
-def test_the_default_bound_is_finite() -> None:
-    assert 0 < vault_preflight.VAULT_PROBE_TIMEOUT_S < 600
 
 
 # --- the result reaches GET /security/posture --------------------------------------------------

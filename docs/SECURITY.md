@@ -1191,15 +1191,12 @@ The administrative paths it is asked about are at least these:
   above. The store key's own path is judged by the Transit-key rule in the next paragraph. On any
   other path the store hop calls, which uses the key (such as `update` on
   `transit/decrypt/<KEK>`), every grant but `read` and `list` is in the refusing class, and those
-  two warn. A token shared by both hops is judged as the shared-token rule above says instead,
-  except where the store hop's probe was cut off at the bound below: that reading names none of
-  the store hop's paths, so such a grant refuses even on a shared token.
+  two warn. A token shared by both hops is judged as the shared-token rule above says instead.
   When either hop's reading names no token, whether the two share one is unknown. At least these
-  leave it unnamed: an unset token, a client that could not be built, a probe cut off at the bound
-  below before it built its Vault client, and a probe that raised or could not start its thread;
-  most other probe failures keep it, a probe cut off later included. Then a refusing-class grant on a path the store hop calls, other than the key's own, only
-  warns, and the hop says why and is marked partial: shared, it would only warn. Under `enforce`
-  the start is still refused when the store hop's own failure is not one the excused list below
+  leave it unnamed: an unset token, a client that could not be built, and a probe that raised or
+  could not start its thread; most other probe failures keep it. Then a refusing-class grant on a
+  path the store hop calls, other than the key's own, only warns, and the hop says why and is
+  marked partial: shared, it would only warn. Under `enforce` the start is still refused when the store hop's own failure is not one the excused list below
   names (a network failure, a timeout or a 403).
 
 On a Transit key's own path a `create`, `update`, `patch`, `delete`, `sudo` or `root` grant creates,
@@ -1285,7 +1282,7 @@ at that moment. The over-grants above fall in two classes:
   control, export, backup and restore paths; on a path the store hop calls, only the grants that
   list names), a grant that creates, rewrites or deletes a Transit key, and any grant but `read` or
   `list` on a path that uses the store hop's key. That last grant only warns when either hop's
-  probe could not read its token, as the list above says. Under the shipped
+  reading names no token, as the list above says. Under the shipped
   `enforcement = enforce` such a token **refuses to start**.
   The audited opt-out is `[security].allow_over_granted_vault_token = true`: it logs an `AUDIT:`
   line, marks the `vault_privilege_preflight` audit row `over_grant_accepted`, and is named on
@@ -1302,12 +1299,11 @@ token variable, another Vault error status, and an answer that names no capabili
 Under `enforce` such a failure **refuses to start**, the audit row names it under `unexcused`, and
 the opt-out does not lift it.
 
-The probes run side by side. The preflight abandons its wait on a probe still running after 150
-seconds, and that probe reads as a timeout, which only warns, whatever held it up. Its thread is
-not stopped: it may run on, and go on calling Vault with the token after the start, for as long as
-whatever held it up lasts, and what it reads then is dropped. A token whose `auth/token/lookup-self` is denied (a 403, so only a
-warning) cannot name its own policies, so whether it can rewrite them is not asked; its hop says
-so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`;
+The probes run side by side, and `serve` waits for each one to finish: how long a probe takes never
+decides its outcome. Only the Vault client's own per-request timeouts limit a probe, as they limit
+the store open; a limit on the whole wait was considered and declined (ADR 0216, Amendment B). A
+token whose `auth/token/lookup-self` is denied (a 403, so only a warning) cannot name its own
+policies, so whether it can rewrite them is not asked; its hop says so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`;
 a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit
 row, the refusing reasons and the detail are cut to a length cap, and `refusing_count` keeps the
 true count, but nothing marks a reason or detail that was cut. A probe that cannot start its
