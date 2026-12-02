@@ -735,10 +735,20 @@ async def test_a_repeated_outage_on_the_criteria_logs_one_warning(
 
 
 def _refused_from_an_os_error() -> CipherError:
-    """A plain ``CipherError`` raised from an ``OSError``. The scan arm classes it by its class, as
-    the preset arm does, so it is the 423, not the outage's 503."""
+    """A plain ``CipherError`` raised from an ``OSError``, as a TLS failure reaching Vault is. The
+    key service gave no verdict on the value (``gave_no_verdict``), so the scan answers 503, as
+    ``GET /messages/{id}`` does."""
     err = CipherError("Transit decrypt failed (key='mf-store-secret'): MRN999")
     err.__cause__ = ConnectionError("certificate verify failed")
+    return err
+
+
+def _refused_from_a_403() -> CipherError:
+    """A plain ``CipherError`` raised from hvac's 403, a token Vault refused: the key service, not
+    the value, so a 503 too."""
+    hv = pytest.importorskip("hvac.exceptions")
+    err = CipherError("Transit decrypt failed (key='mf-store-secret'): MRN999")
+    err.__cause__ = hv.Forbidden(errors=["permission denied"])
     return err
 
 
@@ -752,25 +762,31 @@ def _refused_from_an_os_error() -> CipherError:
             503,
             "CipherUnavailableError",
             logging.WARNING,
-            "layered search answered 503 on its content scan:"
-            " Transit decrypt failed (key='mf-store-secret'): ConnectTimeout",
+            "layered search answered 503 on its content scan: CipherUnavailableError (cause none)",
         ),
         (
             lambda: CipherError("Transit decrypt refused (key='mf-store-secret'): MRN999"),
             423,
             "CipherError",
             logging.ERROR,
-            "layered search refused its content scan: CipherError",
+            "layered search refused its content scan: CipherError (cause none)",
         ),
         (
             _refused_from_an_os_error,
-            423,
+            503,
             "CipherError",
-            logging.ERROR,
-            "layered search refused its content scan: CipherError",
+            logging.WARNING,
+            "layered search answered 503 on its content scan: CipherError (cause ConnectionError)",
+        ),
+        (
+            _refused_from_a_403,
+            503,
+            "CipherError",
+            logging.WARNING,
+            "layered search answered 503 on its content scan: CipherError (cause Forbidden)",
         ),
     ],
-    ids=["outage", "refused", "refused-from-os-error"],
+    ids=["outage", "refused", "refused-from-os-error", "refused-from-403"],
 )
 async def test_a_cipher_error_in_the_layered_scan_is_a_refusal_not_a_500(
     engine: Engine,
@@ -783,12 +799,13 @@ async def test_a_cipher_error_in_the_layered_scan_is_a_refusal_not_a_500(
     logged: str,
 ) -> None:
     """BACKLOG #5523 item 3: the content scan the layered search runs opens every candidate
-    message, and the store raises any cipher error there other than a failed tag or a key it does
-    not hold. That answered 500. A ``CipherUnavailableError`` is now a 503 with Retry-After, and
-    any other cipher error a 423, as the preset arm classes them, each raised after the handler so
-    it chains nothing, with no cipher text or key name in the answer. The outage's own text is
-    logged at WARNING, as the preset arm logs it; any other error by type name alone, since its
-    text can echo the cell. Each is logged once per interval, and each refusal writes the route's
+    message, and the store raises a cipher error there that it does not withhold. That answered
+    500. An error on which the key service gave no verdict (``gave_no_verdict``: an outage, or a
+    plain ``CipherError`` from an ``OSError`` or a 403) is now a 503 with Retry-After, and any
+    other cipher error a 423, as ``GET /messages/{id}`` classes them, each raised after the handler
+    so it chains nothing, with no cipher text or key name in the answer. Each is logged by its
+    class and its cause's class only, never its text, which can echo the cell or name the key:
+    the 503 at WARNING, the 423 at ERROR, once per interval. Each refusal writes the route's
     refusal row, naming ``scan`` where a preset id would be. Control: the same preset recalls with
     200 before the scan is patched."""
     pytest.importorskip("psutil")
@@ -827,6 +844,7 @@ async def test_a_cipher_error_in_the_layered_scan_is_a_refusal_not_a_500(
         (level, logged)
     ]
     assert "unhandled error" not in caplog.text
+    assert "mf-store-secret" not in caplog.text and "MRN999" not in caplog.text
     refused = {"presets": 1, "refused": "scan", "status": status, "cause": cause}
     assert await _refusal_audits(engine) == [refused, refused]
     # Under the channel the preset named, as the search's own row is.

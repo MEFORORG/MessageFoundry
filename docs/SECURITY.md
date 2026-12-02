@@ -5276,19 +5276,26 @@ best effort and held in memory per engine process, and the AlertSink's per-subje
 cooldown applies on top, so the operator may see fewer notifications than refusals.
 
 Once every preset has opened, `GET /search/layered` scans the messages, and a cipher error the
-store raises there is a refusal, not a 500 (BACKLOG #5523). The store withholds a message sealed
-under a key it does not hold, one that fails its tag and one corrupt under a key it holds, rather
-than raising; a tag failure among them is still audited as `integrity.message_tag_failed` and
-alerted, as on any scan. A `CipherUnavailableError`, a key-service outage, answers 503 with
-`Retry-After`, logged at WARNING with the outage's text (a key id and a failure class): retry
-later. Any other cipher error answers 423, logged at ERROR by its class name only; its causes
-include at least a Vault Transit refusal that is neither the value's tag nor a key version the
-store does not hold, which a value written outside the store can raise. The ERROR is rate-limited
-to about one an hour per error class, and the WARNING to about one an hour per distinct outage
-text. The refusal itself writes no integrity row and raises no alert. The route tries to write its
-`preset.layered_search` refusal row for each, best effort as above, with `scan` where a preset id
-would be and the channel the presets named. Neither log line names the message, so finding the
-cell takes a store-side check.
+store raises there is a refusal, not a 500 (BACKLOG #5523). On a keyed store the scan leaves out,
+rather than raising, at least a message with a cell that fails its tag, is unmarked or is not text,
+one corrupt under an in-process key the store holds, and one refused only for a key or key version
+the store does not hold. So a 200 does not mean every scanned message opened. A failed tag, an
+unmarked cell and a non-text cell are still audited as `integrity.message_tag_failed`, as on any
+scan. A keyless store does not refuse a sealed message cell; it scans the ciphertext as text.
+
+A cipher error on which the key service gave no verdict answers 503 with `Retry-After`, logged at
+WARNING: retry later. Its causes include at least a `CipherUnavailableError`, a key-service
+outage, and a plain cipher error raised from an `OSError`, such as an unreachable Vault or a TLS
+failure, or from an `hvac` error other than Vault's 400, such as a 403. Any other cipher error
+answers 423, logged at ERROR; its causes include at least a Vault Transit 400 that is neither the
+value's tag nor a key version the store does not hold, which a value written outside the store can
+raise. Both log lines give the error's class and its cause's class only, never the error's text,
+and each is rate-limited to about one an hour per pair of those classes. The refusal itself writes
+no integrity row and raises no alert. The route tries to write its `preset.layered_search` refusal
+row for each, best effort as above, with `scan` where a preset id would be and the channel the
+presets named. Neither log line names the message. To find the cause, check the key service first,
+then run `messagefoundry cipher-audit` with the service's own key: it reads every sealed message
+cell back, read-only, and reports the first failing row of each cell, never a value.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested

@@ -568,7 +568,12 @@ from messagefoundry.store.content_search import (
     make_spec,
     sends_a_needle,
 )
-from messagefoundry.store.crypto import CipherError, CipherUnavailableError, audit_body_digests
+from messagefoundry.store.crypto import (
+    CipherError,
+    CipherUnavailableError,
+    audit_body_digests,
+    gave_no_verdict,
+)
 from messagefoundry.store.metadata import MetadataTooDeepError, user_metadata
 from messagefoundry.store.privilege import run_store_privilege_preflight
 from messagefoundry.store.row_seal import (
@@ -11022,8 +11027,8 @@ def create_app(
             criterias.append(criteria)
         spec, meta = _compose_preset_layers(criterias, scan_limit=scan_limit)
         allowed = _scope(identity)
-        scan_refusal: HTTPException | None = None
-        scan_cause = ""
+        # (gave no verdict, error class name, cause class name) of a cipher error from the scan.
+        scan_refused: tuple[bool, str, str] | None = None
         try:
             result = await engine.store.search_messages(
                 spec,
@@ -11034,40 +11039,49 @@ def create_app(
                 limit=limit,
                 allowed_channels=allowed,
             )
-        except CipherUnavailableError as exc:
-            # BACKLOG #5523 item 3: the scan opens every candidate message, and the store raises
-            # any cipher error there other than a failed tag or a key it does not hold. That
-            # answered 500. The key service gave no verdict, so a later try may succeed. As on
-            # the preset arm above, the class decides, and its text (a key id and a failure
-            # class) is logged, once per reason per interval.
-            scan_cause = type(exc).__name__
-            if _layered_refusal_log.due(("scan", f"{scan_cause}:{exc}")):
-                _log.warning("layered search answered 503 on its content scan: %s", str(exc))
-            scan_refusal = HTTPException(
-                503,
-                "the store's key service could not open the messages this search scans."
-                " Try again shortly",
-                headers={"Retry-After": str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)},
-            )
         except CipherError as exc:
-            # Any other cipher error fails the read, as the store means it to: at least a Vault
-            # Transit refusal that is neither the value's tag nor a key version it does not hold.
-            # A cell that fails its tag, is corrupt under a held key, or is sealed under a key the
-            # store does not hold is withheld by the scan, never raised. The type name only: the
-            # text can echo fields cut from the stored value. ERROR, once per class per interval.
-            # Classed as the preset arm classes, so one error answers alike on both arms.
-            scan_cause = type(exc).__name__
-            if _layered_refusal_log.due(("scan", scan_cause)):
-                _log.error("layered search refused its content scan: %s", scan_cause)
-            scan_refusal = HTTPException(
-                423,
-                "a message this search scans cannot be opened with the store's keys, so the"
-                " search cannot run; a value written outside the store, or a damaged one, can"
-                " cause this",
+            # BACKLOG #5523 item 3: the scan opens every candidate message, and the store raises a
+            # cipher error there that it does not withhold. That answered 500. Classed as
+            # GET /messages/{id} classes it (`gave_no_verdict`), not as the preset arm does: an
+            # outage, or a plain CipherError from an OSError (an unreachable Vault, a TLS failure)
+            # or an hvac error other than Vault's 400 (a 403, a 504), is the key service, so a
+            # 503 a later try may clear. Only names are kept: the cipher's text can echo fields cut
+            # from the stored value or name the key.
+            raised_from = exc.__cause__
+            scan_refused = (
+                gave_no_verdict(exc),
+                type(exc).__name__,
+                "none" if raised_from is None else type(raised_from).__name__,
             )
-        if scan_refusal is not None:
-            # After the handler, so the refusal chains nothing (BACKLOG #1796). Audited as a
-            # preset refusal is, naming "scan" where a preset id would be.
+        if scan_refused is not None:
+            # After the handler, so neither the log nor the refusal chains the cipher's error
+            # (BACKLOG #1796). The error class and the cause class only, once per pair per
+            # interval: the 503 at WARNING, as it says nothing about a cell; any other at ERROR.
+            no_verdict, scan_cause, cause_class = scan_refused
+            named = f"{scan_cause} (cause {cause_class})"
+            due = _layered_refusal_log.due(("scan", f"{no_verdict}:{named}"))
+            if no_verdict:
+                if due:
+                    _log.warning("layered search answered 503 on its content scan: %s", named)
+                scan_refusal = HTTPException(
+                    503,
+                    "the store's key service could not open the messages this search scans."
+                    " Try again shortly",
+                    headers={"Retry-After": str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)},
+                )
+            else:
+                # The value's, or a fault of the whole store: at least a Vault Transit 400 that is
+                # neither the value's tag nor a key version the store does not hold, which a value
+                # written outside the store can raise.
+                if due:
+                    _log.error("layered search refused its content scan: %s", named)
+                scan_refusal = HTTPException(
+                    423,
+                    "a message this search scans cannot be opened with the store's keys, so the"
+                    " search cannot run; a value written outside the store, or a damaged one, can"
+                    " cause this",
+                )
+            # Audited as a preset refusal is, naming "scan" where a preset id would be.
             raise await refuse(
                 "scan", scan_refusal, scan_cause, what="the content", channel_id=meta["channel_id"]
             )
