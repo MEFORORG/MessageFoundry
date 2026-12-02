@@ -23,9 +23,9 @@ redaction; Digest is pure stdlib ``urllib``.
 (both are in ``_SECRET_SETTING_KEYS``, redacted in ``/metadata``), never logged, and the minted bearer /
 digest response are runtime-only (never persisted). A token-endpoint or auth failure surfaces only the
 redacted host + HTTP status — never the credential or the response body (which may echo the token).
-One exception, vault BACKLOG #7015: an OAuth2 ``basic`` refusal also says when the percent-encoding
-changed the id or the secret, which tells a reader that one of them holds a character outside ASCII
-letters, digits and ``-._~``. It names neither value.
+One exception, vault BACKLOG #7015: an OAuth2 ``basic`` refusal carries a hint only when the
+percent-encoding changed the id or the secret, so the hint tells a reader that one of them holds a
+character outside ASCII letters, digits and ``-._~``. It names neither value.
 
 **NTLM / Negotiate (deferred).** NTLM's handshake is **connection-bound** (the type1/type2/type3 legs
 must ride one keep-alive TCP connection), which ``urllib.request`` — a new connection per ``open()`` —
@@ -65,6 +65,7 @@ from messagefoundry.transports.rest import (
     HttpAuthError,
     ProxyConfig,
     _ApprovedDigestMixin,
+    _redact_url,
     digest_proxy_meets_the_token_connect,
     enforce_outbound_length_limits,
     hop_declarations_from_settings,
@@ -194,14 +195,21 @@ class BearerTokenProvider(Protocol):
 # Vault BACKLOG #7015: the token endpoint statuses that can mean the server refused the client
 # credentials, and the fixed hint a refusal of an encoded ``basic`` credential carries. RFC 6749
 # section 5.2 sends invalid_client as a 401 or a 400; 403 is included because a server may answer a
-# refused client with it. safe_exc cuts a stored last_error, an alert and a test result at 200
-# characters. The hinted refusal is the plain one with the hint appended, so the redacted token host
-# and the status come first and survive that cut as they do without the hint. The hint is kept short
-# so it fits after a token URL of ordinary length; a long URL can push it, or its remedy, past the
-# cut. It names the setting as the connection setting ``oauth2_auth_style``, as the constructor's
-# own refusal does; the code-first keyword is ``auth_style``.
+# refused client with it.
+#
+# The length rule for the hinted refusal is stated here once. A stored last_error and a connection
+# event reason are cut to 200 characters by safe_text over the class-prefixed safe_exc rendering,
+# and at least an alert and a test-connection result are cut to 200 as well. The redacted token
+# path's length is the operator's choice, so the hinted refusal puts the token origin (scheme, host
+# and port), then the status, then the hint, and the path last. The status and the whole hint stay
+# inside the stored record's cut for an origin of up to 61 characters
+# (tests/test_oauth2_basic_credential_encoding.py pins that edge); a longer origin can cut the
+# hint, and a far longer one the status too. The hint appears only when the encoding changed the id or the
+# secret, so it does not spend characters restating that.
 _CLIENT_REFUSED_STATUSES = frozenset({400, 401, 403})
-_BASIC_ENCODING_HINT = 'id/secret percent-encoded; if not decoded, set oauth2_auth_style "post"'
+_BASIC_ENCODING_HINT = (
+    'if it does not percent-decode Basic, set auth_style (oauth2_auth_style) to "post"'
+)
 
 
 class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
@@ -363,11 +371,11 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
         (which carries the bearer). The grant's encode and length were checked at construction.
 
         Vault BACKLOG #7015: when the ``basic`` style's encoding changed the id or the secret, a
-        refusal at one of ``_CLIENT_REFUSED_STATUSES`` is the plain refusal with
-        ``_BASIC_ENCODING_HINT`` appended, which names that fact and the ``post`` style, never either
-        value; the module docstring says what that fact tells a reader. It sits here rather than in
-        the shared ``request_token``, which the SMART provider uses too, and reads the status from
-        the ``HTTPError`` that function chains."""
+        refusal at one of ``_CLIENT_REFUSED_STATUSES`` also carries ``_BASIC_ENCODING_HINT``, which
+        names the ``post`` style and neither value; the module docstring says what the hint's
+        presence tells a reader, and the comment on ``_CLIENT_REFUSED_STATUSES`` gives the order
+        and why. It sits here rather than in the shared ``request_token``, which the SMART provider
+        uses too, and reads the status from the ``HTTPError`` that function chains."""
         data, headers = self._grant()
         try:
             return self._post_token(data, headers)
@@ -379,7 +387,15 @@ class OAuth2ClientCredentialsProvider(_TokenEndpointProvider):
                 and cause.code in _CLIENT_REFUSED_STATUSES
             ):
                 raise
-            raise DeliveryError(f"{exc}; {_BASIC_ENCODING_HINT}") from exc
+            # A netloc holds no "/", so the first one after "://" starts the path. A withheld host
+            # renders as "<scheme>://<redacted>" with no path.
+            scheme, sep, rest = _redact_url(self.token_url).partition("://")
+            authority, slash, path = rest.partition("/")
+            where = f"; path {slash}{path}" if slash else ""
+            raise DeliveryError(
+                f"{self._LABEL} token endpoint {scheme}{sep}{authority} returned HTTP "
+                f"{cause.code}; {_BASIC_ENCODING_HINT}{where}"
+            ) from exc
 
 
 def refuse_a_digest_proxy_on_the_token_hop(s: Mapping[str, Any], *, connection: str | None) -> None:
@@ -784,14 +800,13 @@ def with_oauth2_client_credentials(
 
     **What this does not cover.** A token endpoint that does not decode the halves reads any other
     value as its encoded form, and refuses the client. When encoding changed either half, a refusal
-    at a status that can mean a refused client (``_CLIENT_REFUSED_STATUSES``) says so and names
-    the ``oauth2_auth_style`` setting's ``"post"`` value (``auth_style="post"`` here), which sends
-    the two in the form body, where a server reads them as form data. That is a remedy only for an
-    endpoint that accepts ``client_secret_post``. The hint follows the token host and status, so a
-    stored error, cut at 200 characters, keeps those first; a long token URL can cut the hint
-    from it. No setting sends the halves unencoded, so a Basic-only endpoint that
-    does not decode them cannot be reached by a client whose id or secret holds any other
-    character."""
+    at a status that can mean a refused client (``_CLIENT_REFUSED_STATUSES``) carries a hint naming
+    ``auth_style="post"`` (the ``oauth2_auth_style`` setting), which sends the two in the form
+    body, where a server reads them as form data. That is a remedy only for an endpoint that accepts
+    ``client_secret_post``. Where that hint lands in a stored error, and when its length cut drops
+    it, is in the comment on ``_CLIENT_REFUSED_STATUSES``. No setting sends the halves unencoded, so
+    a Basic-only endpoint that does not decode them cannot be reached by a client whose id or
+    secret holds any other character."""
     _require_http_spec(spec, "OAuth2 client-credentials")
     if enabled is True and isinstance(token_url, str) and not token_url.strip():
         raise HttpAuthError(
