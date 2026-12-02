@@ -64,8 +64,10 @@
       unmerged commits is reported as blocking, never as available. A landing phrase stands in for
       a status only where NO status line stands: an explicit OPEN line is the vault's own verdict,
       and outranks it (BACKLOG #5480 item 1). A row in both ledger files is OPEN if either copy is,
-      and a banner-shaped line opening with a symbol this copy of the grammar does not know holds
-      the claim (items 2 and 3) -- both as owed_ledger_acts.py reads the ledger.
+      and a line shaped `>`, one whitespace character, then a symbol of Unicode category So, an
+      unassigned code point or a lone surrogate that this copy of the grammar does not know holds
+      the claim (items 2 and 3); no other shape or category does -- both as owed_ledger_acts.py
+      reads the ledger.
 
     WHY THERE IS NO -Apply. `claim.ps1` owns the .history ledger: it writes the record BEFORE
     removing the file and refuses the release if the record cannot be written (BACKLOG #1068). A
