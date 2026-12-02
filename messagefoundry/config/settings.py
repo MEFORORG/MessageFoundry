@@ -144,7 +144,7 @@ from messagefoundry.remotedebug import (
 from messagefoundry.service_status import is_safe_service_name
 from messagefoundry.serviceenv import ServiceEnvPosture, service_env_loosenings
 from messagefoundry.startupcode import StartupPosture, startup_loosenings
-from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS, UNCACHED_URLSPLIT
 
 __all__ = [
     "StoreBackend",
@@ -2060,16 +2060,18 @@ class ApiSettings(_Section):
             return None
         # urlsplit's own message can quote the netloc, userinfo included (BACKLOG #5109), so the
         # refusal is raised after the handler ends: `from None` would still leave that error on
-        # __context__ (#1796), as _split_origin and urlscreen._split_or_refuse also note.
+        # __context__ (#1796), as _split_origin and urlscreen._split_or_refuse also note. Split
+        # uncached, so a value that may hold a password is not a key in urllib's cache (#5287).
         parts: SplitResult | None
         try:
-            parts = urlsplit(v)
+            parts = UNCACHED_URLSPLIT(v)
         except ValueError:
             parts = None
         if parts is None:
             raise ValueError(
                 "[security].web_console_public_address is not a URL that parses; it must be a "
-                "bare origin like 'https://ops.example.com'"
+                "bare origin like 'https://ops.example.com'. A password written into it, an "
+                "unbalanced '[' or a full-width character can cause this"
             )
         if (
             parts.scheme not in ("http", "https")
@@ -4979,11 +4981,12 @@ class AuthSettings(_Section):
             if parts.username is not None or parts.password is not None:
                 raise ValueError(f"[auth].{name} must not carry a user name or password")
             if parts.hostname not in allowed:
-                # The host is not quoted: it is read from the value, so the reason above for not
-                # quoting the URL holds for it (BACKLOG #5109). The allow-list is the operator's
-                # own host names, so it is still shown.
+                # Neither the host nor the allow-list is quoted (BACKLOG #5109): the host is read
+                # from the value, so the reason above for not quoting the URL holds for it, and an
+                # allow-list entry is not checked to be a host, so a pasted URL there can hold one.
                 raise ValueError(
-                    f"[auth].{name} host is not in oidc_allowed_endpoints {sorted(allowed)}"
+                    f"[auth].{name} host is not in oidc_allowed_endpoints (the URL's host is "
+                    "read in lower case and compared with each entry exactly)"
                 )
 
         # A gate that can never fire is worse than none: require at least one MFA family populated.
