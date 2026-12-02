@@ -2697,6 +2697,7 @@ def test_a_copy_that_fails_keeps_its_own_error_when_its_partial_file_will_not_go
         _hold(mp, held)
         mp.setattr(os, "link", no_link)
         mp.setattr(shutil, "copyfileobj", full)
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", ())
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) == 1
     (refusal,) = [line for line in _refusal(capsys).splitlines() if line.startswith("error:")]
     assert "No space left" in refusal and "held open" not in refusal, refusal
@@ -3675,6 +3676,9 @@ def test_a_failed_copy_placement_never_labels_its_staged_copy_a_second_name(
     assert not any("staged copy" in m and "kept beside it" in m for m in errors.messages)
     for marker in dest.parent.glob("mefor-restore-*/*.mefor-spared"):
         assert marker.read_text() != "rollback-failed", marker
+    # The unspared staged copy was emptied or removed by the teardown, never kept full.
+    for staged in dest.parent.glob("mefor-restore-*/extracted_store.db"):
+        assert staged.stat().st_size == 0, staged
     for leftover in dest.parent.glob("mefor-restore-*"):
         shutil.rmtree(leftover)
 
@@ -3704,6 +3708,9 @@ def test_a_store_the_outer_rollback_leaves_at_the_destination_is_reported(
         _hold(mp, lambda p: p == dest)
         assert main(_restore_argv(archive, toml, dest, tmp_path / "bundle")) == 1
     capsys.readouterr()
+    # Positive control: the handler's first `_spare_of` raised, so the outer `finally` ran the
+    # rollback.
+    assert len(calls) >= 2, calls
     assert dest.exists()
     assert any("rollback left a store behind" in m and str(dest) in m for m in errors.messages), (
         errors.messages
