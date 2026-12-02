@@ -4117,8 +4117,8 @@ def _validate_sync_reply(settings: Mapping[str, Any]) -> None:
 
 #: The intake-auth modes that carry a shared-secret credential (as opposed to a client certificate).
 _INTAKE_KEY_MODES = ("api_key", "bearer")
-#: Every intake-auth mode. Public because the HTTP listener refuses any other value too, for a
-#: source built other than through ``Http()`` (BACKLOG #6979).
+#: Every intake-auth mode ``Http()`` accepts. The HTTP listener keeps its own copy, the modes it
+#: enforces, and refuses any other value too; a test pins the two equal (BACKLOG #6979).
 INTAKE_AUTH_MODES = ("none", *_INTAKE_KEY_MODES, "mtls_subject")
 
 
@@ -4149,7 +4149,7 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
     mode = settings["intake_auth"]
     if mode not in INTAKE_AUTH_MODES:
         raise WiringError(
-            "Http intake_auth must be one of none/api_key/bearer/mtls_subject (value withheld)"
+            f"Http intake_auth must be one of {'/'.join(INTAKE_AUTH_MODES)} (value withheld)"
         )
     if settings["intake_auth_health"] not in ("require", "allow"):
         raise WiringError("Http intake_auth_health must be 'require' or 'allow' (value withheld)")

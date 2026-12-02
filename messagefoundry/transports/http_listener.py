@@ -60,7 +60,6 @@ from messagefoundry.config.listener_proxies import (
     read_trusted_proxies,
 )
 from messagefoundry.config.models import ConnectorType, Source
-from messagefoundry.config.wiring import INTAKE_AUTH_MODES
 from messagefoundry.credential import (
     OTHERNAMES_INTACT_KEY,
     VERIFIED_ISSUER_KEY,
@@ -160,6 +159,11 @@ DEFAULT_MAX_INFLIGHT_BODY_BYTES = 256 * 1024 * 1024
 #: The most body bytes one read takes while the budget is charged, so a share grows with the bytes
 #: actually received rather than with what a peer declared.
 _BODY_CHUNK_BYTES = 64 * 1024
+#: The intake_auth modes this listener enforces: ``_authorize_head`` checks the two key modes and
+#: ``_authorize_peer_cert`` the certificate one. Any other value is refused when the source is built
+#: (BACKLOG #6979). Written here rather than read from the config layer, so a mode added there and
+#: not enforced here is refused rather than served unauthenticated; a test pins the two equal.
+_INTAKE_AUTH_MODES = ("none", "api_key", "bearer", "mtls_subject")
 #: The ``Retry-After`` seconds on the ``503`` refusing a body the in-flight budget has no room for.
 #: The budget frees as soon as the bodies ahead of it are committed, so a short wait is enough.
 BODY_BUDGET_RETRY_AFTER_SECONDS = 5
@@ -1107,14 +1111,15 @@ class HttpSource(SourceConnector):
         self.port: int = port_setting(s["port"], transport="HTTP source")
         #: How this source names itself in a log line.
         self._log_name: str = config.name or f"{self.host}:{self.port}"
-        if s.get("intake_auth") not in (None, "", *INTAKE_AUTH_MODES):
+        if s.get("intake_auth", "none") not in _INTAKE_AUTH_MODES:
             # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way:
             # every check below reads a mode it does not know as no authentication, so a typo
-            # would check no credential. Only unset and empty read as "none", so a False or a 0
-            # is refused too. The value is withheld, as the factory withholds it.
+            # would check no credential. Only an absent key reads as "none"; an explicit None,
+            # an empty value, a False or a 0 is refused, as the factory refuses it. The value is
+            # withheld, as the factory withholds it.
             raise ValueError(
                 f"HTTP source {self._log_name}: intake_auth must be one of "
-                f"{'/'.join(INTAKE_AUTH_MODES)} (value withheld)"
+                f"{'/'.join(_INTAKE_AUTH_MODES)} (value withheld)"
             )
         if s.get("intake_auth") == "mtls_subject" and s.get("intake_auth_health") == "allow":
             # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way, and

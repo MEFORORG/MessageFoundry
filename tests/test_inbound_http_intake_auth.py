@@ -148,9 +148,9 @@ def test_credential_configured_without_a_mode_is_refused() -> None:
 )
 def test_the_listener_refuses_an_intake_auth_mode_it_does_not_know(mode: object) -> None:
     """A Source built other than through ``Http()`` skips the factory's mode check, and the listener
-    read any mode it did not know as no authentication at all: a typo opened the intake socket to
-    every peer. It refuses instead, as the factory does, with the value withheld."""
-    with pytest.raises(ValueError, match="intake_auth must be one of") as refused:
+    read any mode it did not know as no authentication: a typo checked no credential. It refuses
+    instead, as the factory does. The whole message is pinned, so no part of the value is in it."""
+    with pytest.raises(ValueError) as refused:
         HttpSource(
             Source(
                 type=ConnectorType.HTTP,
@@ -158,17 +158,46 @@ def test_the_listener_refuses_an_intake_auth_mode_it_does_not_know(mode: object)
                 settings={"host": "127.0.0.1", "port": 0, "intake_auth": mode},
             )
         )
-    assert repr(mode) not in str(refused.value)
-    assert "a-pasted-credential" not in str(refused.value)
+    assert str(refused.value) == (
+        "HTTP source IB_MODE: intake_auth must be one of "
+        "none/api_key/bearer/mtls_subject (value withheld)"
+    )
 
 
-@pytest.mark.parametrize("mode", [None, "", "none", "api_key", "bearer"])
-def test_the_listener_builds_every_intake_auth_mode_it_knows(mode: str | None) -> None:
-    settings: dict[str, Any] = {"host": "127.0.0.1", "port": 0, "intake_auth": mode}
+@pytest.mark.parametrize("mode", [None, ""])
+def test_the_listener_refuses_an_explicit_empty_intake_auth(mode: str | None) -> None:
+    """Only an absent key reads as ``none``; ``Http()`` refuses an explicit None or empty value."""
+    with pytest.raises(ValueError, match="intake_auth must be one of"):
+        HttpSource(
+            Source(
+                type=ConnectorType.HTTP,
+                name="IB_MODE",
+                settings={"host": "127.0.0.1", "port": 0, "intake_auth": mode},
+            )
+        )
+    with pytest.raises(WiringError, match="intake_auth must be one of"):
+        Http(port=8080, intake_auth=mode)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("mode", ["absent", "none", "api_key", "bearer"])
+def test_the_listener_builds_every_intake_auth_mode_it_knows(mode: str) -> None:
+    settings: dict[str, Any] = {"host": "127.0.0.1", "port": 0}
+    if mode != "absent":
+        settings["intake_auth"] = mode
     if mode in ("api_key", "bearer"):
         settings["intake_api_key"] = KEY
     source = HttpSource(Source(type=ConnectorType.HTTP, name="IB_MODE", settings=settings))
-    assert source.intake_auth == (mode or "none")
+    assert source.intake_auth == ("none" if mode == "absent" else mode)
+
+
+def test_the_listener_accepts_exactly_the_modes_the_factory_accepts() -> None:
+    """The listener keeps its own list, the modes it enforces, so a mode added to the factory alone
+    is refused rather than served unauthenticated; this pins the two lists equal. ``mtls_subject``
+    is built in ``tests/test_inbound_http_mtls_health.py``, which needs a TLS context."""
+    from messagefoundry.config.wiring import INTAKE_AUTH_MODES
+    from messagefoundry.transports.http_listener import _INTAKE_AUTH_MODES
+
+    assert _INTAKE_AUTH_MODES == INTAKE_AUTH_MODES
 
 
 def test_settings_are_carried_onto_the_spec() -> None:
