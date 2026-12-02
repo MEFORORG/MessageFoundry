@@ -5281,12 +5281,15 @@ rather than raising, at least a message with a cell that fails its tag, is unmar
 one corrupt under an in-process key the store holds, and one refused only for a key or key version
 the store does not hold. So a 200 does not mean every scanned message opened. A failed tag, an
 unmarked cell and a non-text cell are still audited as `integrity.message_tag_failed`, as on any
-scan. A keyless store does not refuse a sealed message cell; it scans the ciphertext as text.
+scan. A failed tag and a non-text cell also raise the `integrity_drift` alert, and an unmarked
+cell the cipher's own alert. A keyless store does not refuse a sealed message cell; it scans the
+ciphertext as text.
 
 A cipher error on which the key service gave no verdict answers 503 with `Retry-After`, logged at
-WARNING: retry later. Its causes include at least a `CipherUnavailableError`, a key-service
-outage, and a plain cipher error raised from an `OSError`, such as an unreachable Vault or a TLS
-failure, or from an `hvac` error other than Vault's 400, such as a 403. Any other cipher error
+WARNING. Its causes include at least a `CipherUnavailableError`, a key-service outage, and a plain
+cipher error raised from an `OSError`, such as a TLS failure, or from an `hvac` error other than
+Vault's 400, such as a 403. Not every one clears on a retry: a refused certificate or a revoked
+policy stays until the key service is fixed. Any other cipher error
 answers 423, logged at ERROR; its causes include at least a Vault Transit 400 that is neither the
 value's tag nor a key version the store does not hold, which a value written outside the store can
 raise. Both log lines give the error's class and its cause's class only, never the error's text,
@@ -5294,8 +5297,9 @@ and each is rate-limited to about one an hour per pair of those classes. The ref
 no integrity row and raises no alert. The route tries to write its `preset.layered_search` refusal
 row for each, best effort as above, with `scan` where a preset id would be and the channel the
 presets named. Neither log line names the message. To find the cause, check the key service first,
-then run `messagefoundry cipher-audit` with the service's own key: it reads every sealed message
-cell back, read-only, and reports the first failing row of each cell, never a value.
+then run `messagefoundry cipher-audit` with the service's own key settings: it reads every sealed
+value in the store back, the messages table's among them, read-only, and reports the first failing
+row of each table column, never a value.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested

@@ -11043,15 +11043,15 @@ def create_app(
             # BACKLOG #5523 item 3: the scan opens every candidate message, and the store raises a
             # cipher error there that it does not withhold. That answered 500. Classed as
             # GET /messages/{id} classes it (`gave_no_verdict`), not as the preset arm does: an
-            # outage, or a plain CipherError from an OSError (an unreachable Vault, a TLS failure)
-            # or an hvac error other than Vault's 400 (a 403, a 504), is the key service, so a
-            # 503 a later try may clear. Only names are kept: the cipher's text can echo fields cut
-            # from the stored value or name the key.
-            raised_from = exc.__cause__
+            # outage, or a plain CipherError from an OSError (a TLS failure, say) or an hvac error
+            # other than Vault's 400 (a 403, a 504), is the key service, so a 503. Only names are
+            # kept, and no local holds the cause past the handler: the cipher's text can echo
+            # fields cut from the stored value or name the key, and its traceback reaches the
+            # store frames that hold opened cells.
             scan_refused = (
                 gave_no_verdict(exc),
                 type(exc).__name__,
-                "none" if raised_from is None else type(raised_from).__name__,
+                "none" if exc.__cause__ is None else type(exc.__cause__).__name__,
             )
         if scan_refused is not None:
             # After the handler, so neither the log nor the refusal chains the cipher's error

@@ -809,6 +809,7 @@ async def test_a_cipher_error_in_the_layered_scan_is_a_refusal_not_a_500(
     refusal row, naming ``scan`` where a preset id would be. Control: the same preset recalls with
     200 before the scan is patched."""
     pytest.importorskip("psutil")
+    make_error()  # built once here, so a missing extra (hvac) skips before any request
     from messagefoundry.api import create_app
     from messagefoundry.transports.http_listener import TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS
 
