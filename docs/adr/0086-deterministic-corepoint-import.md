@@ -194,24 +194,17 @@ the message Corepoint built.
 On the step 1 path, that is in a list the whole-list gate of §2(b‴) does not fully understand, a
 role-parsed `MsgSend` now sends only when its handle is in the set the handle scan holds
 (`_message_handles` in `corepoint_import.py`): the list's single input handle and its whole-tree
-clones. The overwrites the scan counts include at least a role-parsed `MsgTreeCopy` whose
-destination it reads as a whole tree, a role-parsed `MsgCreate`, and a markup-free
-`MsgTreeCopy <source> to <handle>[/]`, whose source it does not read, each on a `<Line>`, under any
-spelling of the handle that differs only in case, and from any source outside the clone set
-(`_message_handles` is the statement of record). A handle so overwritten drops out of the set. A
-role-parsed copy into a node inside a handle, an indexed one such as `%OUT/OBX[$i]` included,
-writes into that tree rather than replacing it, so it is not counted and leaves the set as it was.
-An indexed one counts so only where its one connective is a `to`, unstyled or styled as a
-keyword, and its destination names no other handle (`_copies_into_a_node`); any other copy the
-role layer splits into more than two operands, unstyled brackets around the index included,
-empties the set. A markup-free copy into anything but a bare handle empties the set too.
-The scan empties the whole set where `_message_handles` returns an empty pair, at least: when
-`_label_statement` names a statement on an element other than a `<Line>`; on its returns for a
-`MsgTreeCopy` or `MsgCreate` whose replaced tree it cannot name; when the input itself is
-overwritten from outside the clone set (the `source.casefold() in foreign` return); and when the
-list has no single input handle (`len(inputs) != 1`). Any other replacement of a handle may leave
-it held, so a role-parsed send of it stays live and sends the unchanged input; the gaps below give
-examples. A
+clones. The overwrites the scan counts, the trees it marks as replaced but not named, and where it
+empties the set are stated once, in `_message_handles`; they include at least a role-parsed
+`MsgTreeCopy` whose destination it reads as a whole tree and a role-parsed `MsgCreate`. A handle
+the scan counts as overwritten from outside the clone set drops out of the set, and an overwritten
+input empties it. A role-parsed copy the role layer splits into more than two operands is skipped
+where `_copies_into_a_node` passes it, and otherwise empties the set; that reader checks spans,
+not that the copy has one destination. In a list holding a markup-free send, which the scan does
+not gate (the first gap below), the scan counts only what main counted: there the newer overwrites
+would only turn the writes that send carries into TODOs while it still sends. Any replacement the
+scan does not count may leave a handle held, so a role-parsed send of it stays live and sends the
+unchanged input; the gaps below give examples. A
 role-parsed send of anything outside the set renders as a TODO marker and
 `raise NotImplementedError(...)` at the send site: another handle, a `$variable`, a partial path,
 or no handle. A `Try` whose body holds such a raise gains an `except NotImplementedError: raise` arm
@@ -615,19 +608,14 @@ At least these limits remain:
   90 characters is cut. Under a `@Disabled` ancestor the preview shows only the verb.
 - A statement with no role markup names no handle the scan can read. So a write that takes the
   flat reading still maps onto `msg` and such a send still sends it, in such a list as in any
-  other. A `MsgTreeCopy` or a `MsgCreate` with no role markup is the exception: where the scan
-  cannot name the tree it replaces, the list holds nothing (the `not tokens` return, or the
-  `_unread_markup` arm, in `_message_handles`), and its role-parsed sends raise. A markup-free
-  `MsgTreeCopy <source> to <handle>[/]` names its tree, and counts as an overwrite of that handle
-  from outside the clone set. A list's
-  markup-free sends are not gated by the scan, so a list that replaces its input and sends it markup-free still
-  renders a send of `msg` (BACKLOG #313). Which statements take the flat reading is stated once,
-  in the first gap under §2(b″) (BACKLOG #5556).
+  other, so a list that replaces its input and sends it markup-free still renders a send of `msg`
+  (BACKLOG #313). Which statements take the flat reading is stated once, in the first gap under
+  §2(b″) (BACKLOG #5556).
 - The overwrites the handle scan counts, and where it empties the set, are stated once under
   §2(b″), anchored to `_message_handles` in `corepoint_import.py`. A replacement it does not
   count may leave the handle held (BACKLOG #313).
-- The refusal at a send on a `<Line>`, and the reason on a declined write, still name the two
-  older causes: no single input handle, or an overwritten input. The marker carries the true one.
+- A send on a `<Line>` refused where the scan holds nothing names no cause. The reason on a
+  declined write there may still say the list works on several messages, whatever emptied it.
   A send in a Block's or a Call's `@Data` names its own cause in its refusal.
 - A construct carrying a statement counts twice: once as the construct, as before, and once
   unmapped for the statement. A `<Call>` carrying one counts once, for the statement. A send in
@@ -655,8 +643,10 @@ is never edited and its blob id stays pinned. This amendment is
 listed in the guard's `_STEP1_AMENDMENTS`, with the rule copied as text, so a later change to the
 head's rule turns the guard red until the copy is amended on purpose. Two more tests,
 `test_the_amendment_changes_only_a_list_holding_a_statement_off_a_line` and
-`test_the_amendment_reaches_every_seed_written_for_it`, run the battery and compare `step1` with
-`step1_unlabelled`, the tree this amendment loads onto. *Corrected 2026-11-26 (BACKLOG #5823, code
+`test_the_amendment_reaches_every_seed_written_for_it`, run the battery and compare
+`step1_labelled`, the tree this amendment makes, with `step1_unlabelled`, the tree it loads onto.
+The #313 scan amendment loads onto `step1_labelled` to make `step1`, and is bounded against it
+(`_scan_313_breaches`). *Corrected 2026-11-26 (BACKLOG #5823, code
 review):* this said the guard loads this amendment alone and that the two tests run against the
 file as vendored. They check
 that the amendment changes only lists that may carry a statement off a `<Line>`, by a wider reading
@@ -682,7 +672,7 @@ counts by name, so a name main counted can go unseen where the amendment adds a 
 same name.
 
 It holds the head to the same bound, against the same tree (`step1_unlabelled`), wherever the
-gate is closed. And `test_no_raw_list_is_quieter_than_main` runs it over the 4,000 lists drawn
+gate is closed and the head renders otherwise than `step1`. And `test_no_raw_list_is_quieter_than_main` runs it over the 4,000 lists drawn
 with no grammar, which the next paragraphs describe. *Corrected 2026-10-02 (the Lander's second
 hold):* the bound checked none of that and read the battery alone. Every seed put a send main
 DELIVERS where a label belongs, so no shape it read held a refusal that could go.

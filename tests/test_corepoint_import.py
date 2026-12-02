@@ -1822,6 +1822,50 @@ def test_a_markup_free_msgcreate_beside_role_lines_holds_nothing() -> None:
     assert "raise NotImplementedError" in _handler_body(_handler_source(body))
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param("MsgCreate %NEW as &quot;ADT^A04&quot;", id="msgcreate"),
+        pytest.param("MsgTreeCopy %NEW/PID to %SCRATCH/PID", id="copy-into-a-node"),
+        pytest.param("MsgTreeCopy %NEW/ to %ADT/", id="copy-into-the-input"),
+    ],
+)
+def test_a_markup_free_send_keeps_the_write_it_carries(data: str) -> None:
+    """A markup-free send is not gated by ``held``, so beside one the scan counts only what main
+    counted: narrowing there would leave the role-parsed write a TODO while the send still goes,
+    without it. The write maps and the send is live, as on main."""
+    send = '<Line Data="MsgSend %ADT to connection &quot;OB_IN&quot;"/>'
+    body = f'<Line Data="{data}"/>' + _WRITE_INPUT + send
+    assert _scan(body) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+    handler = _handler_body(_handler_source(body))
+    assert 'set_field(msg, "MSH-6", "X")' in handler
+    assert 'sends.append(Send("OB_IN", msg.copy()))' in handler
+    # The control: with the send role-parsed, the same statement empties the set, and the send
+    # is refused.
+    refused = _handler_body(_handler_source(f'<Line Data="{data}"/>' + _WRITE_INPUT + _SEND_INPUT))
+    assert "Send(" not in refused
+    assert "raise NotImplementedError" in refused
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param("MsgTreeCopy %NEW/ to %SCRATCH-2/", id="copy-into-no-bare-handle"),
+        pytest.param("MsgCreate %OUT as &quot;ADT^A04&quot;", id="msgcreate"),
+    ],
+)
+def test_a_send_refused_where_an_unread_copy_empties_the_set_names_no_cause(data: str) -> None:
+    """Where the scan holds nothing because it cannot name the tree a statement replaces, the
+    refusal does not say the list has no single input handle or an overwritten input: it names
+    no cause, since the scan established none."""
+    body = f'<Line Data="{data}"/>' + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    handler = _handler_body(_handler_source(body))
+    assert "MsgSend delivers %ADT, and no handle in this action-list is known to be msg;" in handler
+    assert "single input handle" not in handler
+    assert "overwrites its input" not in handler
+
+
 def test_a_msgcreate_into_a_clone_drops_the_clone() -> None:
     """Item 1, on a clone: a MsgCreate into ``%OUT`` replaces the copy of the input it held, so
     ``%OUT`` is no longer held, while the input still is."""
@@ -1857,8 +1901,8 @@ def test_a_msgcreate_in_unread_markup_holds_nothing() -> None:
 )
 def test_a_copy_without_two_operands_holds_nothing(operands: tuple[str, ...]) -> None:
     """Item 2: which operand a copy without exactly two overwrites is not known, so it may be the
-    input. main skipped such a copy and held the input; only a copy with one ``to`` into a node
-    inside a handle is still skipped."""
+    input. main skipped such a copy and held the input; one :func:`_copies_into_a_node` passes is
+    still skipped."""
     body = _copy_line(*operands) + _WRITE_INPUT + _SEND_INPUT
     assert _scan(body) == (frozenset(), frozenset())
     assert "raise NotImplementedError" in _handler_body(_handler_source(body))

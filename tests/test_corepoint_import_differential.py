@@ -60,7 +60,9 @@ counts an overwrite of a handle under any spelling that differs only in case as 
 that handle, and holds nothing where it cannot name the tree
 a copy or a ``MsgCreate`` replaces. It counts a markup-free ``MsgTreeCopy <source> to <handle>[/]``
 as an overwrite of that handle from a source it does not read, and skips a copy the role layer
-splits past two operands at one ``to`` into a node inside a handle, as main did. ``test_the_scan_amendment_is_never_quieter`` holds it to the
+splits past two operands at one ``to`` into a node inside a handle, as main did. In a list holding
+a markup-free send it counts only what main counted, and a send refused where nothing is held
+names no cause. ``test_the_scan_amendment_is_never_quieter`` holds it to the
 same never-quieter rule over the battery and the lists drawn with no grammar, on lists holding a
 copy or a ``MsgCreate`` only.
 
@@ -717,26 +719,69 @@ _SCAN_FOREIGN_INPUT = (
     "            return frozenset(), frozenset()\n"
     "        kept = [(s, d) for s, d in root_copies if s not in foreign and d not in foreign]\n"
 )
+_SCAN_ROOT_COPIES = (
+    "    root_copies: list[tuple[str, str]] = []  # (source handle, destination handle)\n"
+)
+_SCAN_ONE_INPUT = (
+    "    if len(inputs) != 1:\n"
+    "        return frozenset(), frozenset()\n"
+    "    source = next(iter(inputs))\n"
+)
+_REFUSAL_NOT_HELD = (
+    '            f"MsgSend delivers {handle}, and no handle in this action-list is known to be msg'
+    ' (it "\n'
+    '            f"has no single input handle, or another tree overwrites its input); {refuse}"\n'
+)
 _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
+    # What only #313 counts is kept apart: beside a markup-free send, which ``held`` does not
+    # gate, it would only turn writes that send carries into TODOs, so there the scan is main's.
+    (
+        _SCAN_ROOT_COPIES,
+        _SCAN_ROOT_COPIES + "    created: list[tuple[str, str]] = []\n"
+        "    unnamed = False\n"
+        "    flat_send = False\n",
+    ),
+    (
+        _SCAN_ONE_INPUT,
+        "    if len(inputs) != 1:\n"
+        "        return frozenset(), frozenset()\n"
+        "    if unnamed and not flat_send:\n"
+        "        return frozenset(), frozenset()\n"
+        "    if not flat_send:\n"
+        "        root_copies.extend(created)\n"
+        "    source = next(iter(inputs))\n",
+    ),
     # A markup-free copy or MsgCreate names no tree the scan knows, except a markup-free
     # ``MsgTreeCopy <source> to <handle>[/]``, which overwrites that handle from a source not read.
+    # A copy in markup the role layer does not read holds nothing, as the head's arm for it does.
     (
         _SCAN_SKIP,
         "        if not tokens:\n"
         '            flat = strip_markup(data) if data else ""\n'
-        '            if flat and _split_verb(flat)[0].lower() in ("msgtreecopy", "msgcreate"):\n'
+        '            lowered = _split_verb(flat)[0].lower() if flat else ""\n'
+        "            plain = flat == data.strip()\n"
+        '            if lowered in ("msgtreecopy", "msgcreate"):\n'
+        '                if not plain and lowered == "msgtreecopy":\n'
+        "                    return frozenset(), frozenset()\n"
         "                parts = tokenize_statement(flat)\n"
-        "                if not (\n"
-        "                    flat == data.strip()\n"
+        "                if (\n"
+        "                    plain\n"
         "                    and len(parts) == 4\n"
         '                    and parts[0].lower() == "msgtreecopy"\n'
         '                    and parts[2].lower() == "to"\n'
         '                    and re.fullmatch(r"%[A-Za-z][A-Za-z0-9_]{0,39}",'
         ' parts[3].removesuffix("/"), re.ASCII)\n'
         "                ):\n"
-        "                    return frozenset(), frozenset()\n"
-        '                dst = parts[3].removesuffix("/")\n'
-        '                root_copies.extend((("", dst), ("", dst + "/")))\n'
+        '                    dst = parts[3].removesuffix("/")\n'
+        '                    created += [("", dst), ("", dst + "/")]\n'
+        "                else:\n"
+        "                    unnamed = True\n"
+        "            elif (\n"
+        "                plain\n"
+        '                and _local(elem.tag).lower() == "line"\n'
+        '                and _statement_kind("line", lowered) == "send"\n'
+        "            ):\n"
+        "                flat_send = True\n"
         "            continue\n",
     ),
     # A copy without two operands names no tree it replaces, except one that splits at a single
@@ -752,7 +797,8 @@ _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
         '                    or (t.role == "keyword" and t.text.strip().lower() == "to")\n'
         "                ]\n"
         '                if len(cuts) != 1 or tokens[cuts[0]].text.strip().lower() != "to":\n'
-        "                    return frozenset(), frozenset()\n"
+        "                    unnamed = True\n"
+        "                    continue\n"
         "                head_ops = _operands_from_roles(tokens[: cuts[0]])\n"
         "                tail_ops = _operands_from_roles(tokens[cuts[0] + 1 :])\n"
         "                if not (\n"
@@ -763,30 +809,36 @@ _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
         '                    and not _is_root_path(tail_ops[0].text.split("[", 1)[0])\n'
         "                    and not any(o.handle for o in tail_ops[1:])\n"
         "                ):\n"
-        "                    return frozenset(), frozenset()\n"
+        "                    unnamed = True\n"
         "                continue\n"
         "            src, dst = (_whole_tree(o) for o in operands)\n"
         "            if dst:\n"
         "                root_copies.append((src, dst))\n"
         '            elif operands[1].kind == "path" and not operands[1].handle:\n'
-        "                return frozenset(), frozenset()\n"
+        "                unnamed = True\n"
         '        elif verb.lower() == "msgcreate":\n'
         '            dst = _whole_tree(operands[0]) if operands else ""\n'
         "            if not dst:\n"
-        "                return frozenset(), frozenset()\n"
-        '            root_copies.append(("", dst))\n',
+        "                unnamed = True\n"
+        "            else:\n"
+        '                created.append(("", dst))\n',
     ),
-    # A handle overwritten under a spelling that differs only in case is overwritten.
+    # A handle overwritten under a spelling that differs only in case is overwritten, except
+    # beside a markup-free send, for the reason above.
     (
         _SCAN_FOREIGN_INPUT,
-        "        foreign = {dst.casefold() for src, dst in root_copies if src not in same}\n"
-        "        if source.casefold() in foreign:\n"
+        "        key = (lambda h: h) if flat_send else str.casefold\n"
+        "        foreign = {key(dst) for src, dst in root_copies if src not in same}\n"
+        "        if key(source) in foreign:\n"
         "            return frozenset(), frozenset()\n"
-        "        kept = [\n"
-        "            (s, d)\n"
-        "            for s, d in root_copies\n"
-        "            if s.casefold() not in foreign and d.casefold() not in foreign\n"
-        "        ]\n",
+        "        kept = [(s, d) for s, d in root_copies if key(s) not in foreign and key(d) not in foreign]\n",
+    ),
+    # A send refused where nothing is held names no cause: the scan also holds nothing where it
+    # cannot name the tree a copy or a MsgCreate replaces.
+    (
+        _REFUSAL_NOT_HELD,
+        '            f"MsgSend delivers {handle}, and no handle in this action-list is known to be msg;'
+        ' {refuse}"\n',
     ),
 )
 #: The amendments the #313 scan amendment loads onto, in the order they load.
@@ -3647,11 +3699,13 @@ def _only_more_disabled(xml: str, was: _Out, now: _Out) -> bool:
 
 
 def _bound(name: str, xml: str) -> tuple[bool, list[str]]:
-    """Whether the amended baseline renders the list ``xml`` otherwise than ``step1_unlabelled``
-    does, and every way it breaks the bound of :func:`_breaches`.
+    """Whether the label amendment's tree (``step1_labelled``) renders the list ``xml`` otherwise
+    than ``step1_unlabelled`` does, and every way it breaks the bound of :func:`_breaches`. The
+    #313 scan amendment on top of it is bounded against ``step1_labelled``, by
+    :func:`_scan_313_breaches`.
 
     The head is held to the same bound, against the same tree, wherever the gate is
-    closed. On the battery that is what the head-equals-baseline check already implies. On a list
+    closed and it renders otherwise than ``step1``. On the battery that is what the head-equals-baseline check already implies. On a list
     drawn with no grammar that the gate declines, this arm compares the head's render with main,
     and :func:`_structure_moved` compares the shape of its tree. A fully understood list takes
     the step 2 path, and neither reads the head there. On the battery the oracle checks it; on a
@@ -3707,25 +3761,39 @@ def test_the_amendment_reaches_every_seed_written_for_it() -> None:
         assert _amendment_changes(shape) is expected, shape.name
 
 
+#: A line carrying the refusal of a send where nothing is held, whose text #313 shortened.
+_NOT_HELD = re.compile(r"^.*no handle in this action-list is known to be msg.*$", re.MULTILINE)
+
+
 def _scan_313_breaches(xml: str, was: _Out, now: _Out) -> list[str]:
     """Every way the #313 scan amendment (``step1``) breaks its bound against the tree it loads
     onto (``step1_labelled``). It changes only a list holding a copy or a ``MsgCreate`` (read
     wider than the scan, in any attribute and with markup stripped), adds no live send, no
     delivering closing ``return`` and no vocabulary call, and is never quieter (:func:`_quieter`):
-    it may only turn a delivery into a refusal, or a mapped step into a TODO. Where no more steps
-    are unmapped, only comment lines and refusals change, and the counts stay as they were."""
+    it may only turn a delivery into a refusal, or a mapped step into a TODO, and (d) not the
+    second while a send main made stays live, which would send without that write. Where no more steps
+    are unmapped, only comment lines and refusals change, and the counts stay as they were. A
+    refusal where nothing is held no longer names a cause, in any list: the rule reads past it."""
     if now == was:
         return []
     found: list[str] = []
     plain = re.sub(r"&lt;.*?&gt;", "", xml)  # the escaped role markup, not the XML around it
-    if not re.search(r"msgtreecopy|msgcreate", plain, re.I):
+    if not re.search(r"msgtreecopy|msgcreate", plain, re.I) and _NOT_HELD.sub(
+        "", was[0]
+    ) != _NOT_HELD.sub("", now[0]):
         found.append("(rule) the list holds no copy and no MsgCreate")
-    if Counter(_live_sends(now[0])) - Counter(_live_sends(was[0])):
+    live_was, live_now = Counter(_live_sends(was[0])), Counter(_live_sends(now[0]))
+    last_was, last_now = Counter(_trailing_sends(was[0])), Counter(_trailing_sends(now[0]))
+    calls_was = Counter(_VOCABULARY_CALL.findall(was[0]))
+    calls_now = Counter(_VOCABULARY_CALL.findall(now[0]))
+    if live_now - live_was:
         found.append("(a) a live send main does not make")
-    if Counter(_trailing_sends(now[0])) - Counter(_trailing_sends(was[0])):
+    if last_now - last_was:
         found.append("(a) a closing return that delivers where main's does not")
-    if Counter(_VOCABULARY_CALL.findall(now[0])) - Counter(_VOCABULARY_CALL.findall(was[0])):
+    if calls_now - calls_was:
         found.append("(a) a vocabulary call main does not make")
+    if (calls_was - calls_now) and ((live_now & live_was) or (last_now & last_was)):
+        found.append("(d) a write main mapped is a TODO, and a send main made is still live")
     found.extend(_quieter(was, now))
     if _unmapped(now) <= _unmapped(was):
         was_lines, now_lines = Counter(was[0].splitlines()), Counter(now[0].splitlines())
@@ -3825,6 +3893,49 @@ def test_the_scan_bound_sees_each_breach() -> None:
     assert any(b.startswith("(counts)") for b in _scan_313_breaches(xml, was, counts))
     plain = _WRITE_ADT + _SEND_ADT
     assert any(b.startswith("(rule)") for b in _scan_313_breaches(plain, was, now))
+
+
+_SEND_ADT_FLAT = '<Line Data="MsgSend %ADT to connection &quot;OB_IN&quot;"/>'
+#: Lander hold 7358321278: a markup-free statement the #313 scan reads as replacing a tree it
+#: cannot name, then a role-parsed write and a markup-free send of the input.
+_LOST_WRITE_LISTS = (
+    '<Line Data="MsgCreate %NEW as &quot;ADT^A04&quot;"/>' + _WRITE_ADT + _SEND_ADT_FLAT,
+    '<Line Data="MsgTreeCopy %NEW/PID to %SCRATCH/PID"/>' + _WRITE_ADT + _SEND_ADT_FLAT,
+)
+
+
+def _no_flat_send_mutant() -> Any:
+    """``step1`` with the markup-free send never seen, so the #313 overwrites narrow beside one."""
+    amendments = tuple(
+        (found, made.replace("flat_send = True\n", "flat_send = False\n"))
+        for found, made in _STEP1_AMENDMENTS
+    )
+    assert amendments != _STEP1_AMENDMENTS
+    return _load_step1("_mefor_corepoint_import_step1_no_flat_send", amendments)
+
+
+def test_the_scan_bound_sees_a_write_lost_beside_a_live_send() -> None:
+    """Clause (d) of :func:`_scan_313_breaches`. Beside a markup-free send, which ``held`` does not
+    gate, the #313 scan counts only what main counted, so both lists of the hold render as main
+    in the baseline and in the head. A mutant that never sees that send is red on both, and on
+    the battery (23 shapes when written; the lists drawn with no grammar reach it on none)."""
+    mutant = _no_flat_send_mutant()
+    for xml in _LOST_WRITE_LISTS:
+        was = _generate(step1_labelled, xml)
+        assert 'set_field(msg, "MSH-6", "X")' in was[0] and 'Send("OB_IN"' in was[0]
+        assert _generate(step1, xml) == was
+        assert _generate(head, xml) == was
+        found = _scan_313_breaches(xml, was, _generate(mutant, xml))
+        assert any(b.startswith("(d)") for b in found), found
+    for shape in _SHAPES:
+        xml = _render(shape.nodes, shape.inp)
+        if 'Data="MsgSend' not in xml:
+            continue  # a cheap filter for the lists holding a markup-free send
+        found = _scan_313_breaches(xml, _generate(step1_labelled, xml), _generate(mutant, xml))
+        if any(b.startswith("(d)") for b in found):
+            break
+    else:
+        pytest.fail("no shape of the battery reaches clause (d) on the mutant")
 
 
 def _obx_at(handle_class: str, handle: str, *, nested: bool) -> str:

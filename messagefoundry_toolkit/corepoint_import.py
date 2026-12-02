@@ -947,20 +947,18 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     is held. Whether Corepoint folds case is unverified, so an overwrite of a spelling that differs
     only in case counts as an overwrite of the handle, the input's included. A ``MsgCreate`` into a handle replaces it with a new
     message, so it counts as such a foreign copy, and a ``MsgCreate`` into the input holds nothing.
-    A copy or a ``MsgCreate`` whose replaced tree the scan cannot name holds nothing either: a
-    role-parsed copy without exactly two operands (unless :func:`_copies_into_a_node` reads it as a
-    copy into a node, below), a copy into a path in no handle, a ``MsgCreate`` naming no whole tree
-    first, either verb in markup the role layer does not read, and on a markup-free element a
-    ``MsgCreate`` or any copy but ``MsgTreeCopy <source> to <handle>[/]`` (BACKLOG #313). That one
-    markup-free form counts as an overwrite of its destination from outside the clone set, since the
-    scan does not read its source (:func:`_flat_copy_destination`). A copy into a ``$variable`` or a literal replaces no tree and
-    is not counted. Nor is a copy into a node INSIDE a handle (a partial path): it writes into that
-    tree rather than replacing it, and the render leaves it a TODO, as it leaves any write it does
-    not map, so it is hand-finished like one. A ``MsgTreeMerge`` and the other verbs that write into
-    a tree without replacing it are not counted, for the same reason. Holding nothing gates only
-    role-parsed statements: a markup-free send or write takes the flat reading and is not gated by
-    ``held`` (ADR 0086 §2(b″)), so a list that replaces its input and sends it markup-free still
-    renders a send of ``msg``. That gap stays with #313 step 2.
+    Where the code below marks a replaced tree ``unnamed``, nothing is held either (BACKLOG #313).
+    A markup-free ``MsgTreeCopy <source> to <handle>[/]`` counts as an overwrite of its destination
+    from outside the clone set, since the scan does not read its source
+    (:func:`_flat_copy_destination`). A copy into a ``$variable`` or a literal replaces no tree and
+    is not counted. Nor is a copy into a node INSIDE a handle (a partial path), or one
+    :func:`_copies_into_a_node` passes: the render leaves it a TODO, as it leaves any write it does
+    not map. A ``MsgTreeMerge`` and the other verbs that write into a tree without replacing it are
+    not counted either. Holding nothing gates only role-parsed statements: a markup-free send or
+    write takes the flat reading and is not gated by ``held`` (ADR 0086 §2(b″)). So in a list
+    holding a markup-free send, the scan counts only what main counted: no ``MsgCreate``, no
+    markup-free copy, no ``unnamed`` tree and no case folding, which there would only turn writes
+    that send carries into TODOs while it still sends. That gap stays with #313 step 2.
 
     ``subject`` is ``held`` when the scan reads no send (it skips a markup-free one), the handle the
     live sends it reads deliver when every one of them delivers that same handle and it is held, and
@@ -985,29 +983,40 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     inputs: set[str] = set()
     delivered: set[str] = set()
     root_copies: list[tuple[str, str]] = []  # (source handle, destination handle)
+    # The #313 overwrites, kept apart from main's so a list with a markup-free send can drop them.
+    created: list[tuple[str, str]] = []
+    unnamed = flat_send = False  # a replaced tree not named; a send the flat reading renders
     for elem in _live_elements(action_list):
         data = _attr(elem, "Data")
         tokens = parse_roles(data) if data else ()
         if _label_statement(elem):
             return frozenset(), frozenset()  # see the docstring: nothing is held
-        if _local(elem.tag).lower() == "line" and data and _unread_markup(data, tokens):
+        line = _local(elem.tag).lower() == "line"
+        if line and data and _unread_markup(data, tokens):
             # A send or a clone in markup the role layer does not read, which the render refuses
             # or leaves unmapped: which tree it sends or overwrites is not known (BACKLOG #5556).
             verb = _split_verb(strip_markup(data))[0]
             if _statement_kind("line", verb) == "send":
                 delivered.add("")  # "" is never held, as for a role-parsed send of no handle
-            elif verb.lower() in _REPLACING_VERBS:
+            elif verb.lower() == "msgtreecopy":
                 return frozenset(), frozenset()
+            elif verb.lower() == "msgcreate":
+                unnamed = True
             continue
         if not tokens:
             flat = strip_markup(data) if data else ""
-            if flat and _split_verb(flat)[0].lower() in _REPLACING_VERBS:
+            verb = _split_verb(flat)[0] if flat else ""
+            if line and _statement_kind("line", verb) == "send":
+                flat_send = True
+            elif verb.lower() in _REPLACING_VERBS:
                 dst = _flat_copy_destination(flat)
-                if not dst:  # a MsgCreate, or a copy into no bare handle: tree not known
-                    return frozenset(), frozenset()
                 # Its source is not read, so it counts as foreign. Both spellings, with and without
-                # the root ``/``, so a role-parsed handle spelled either way matches it.
-                root_copies.extend((("", dst), ("", dst + "/")))
+                # the root ``/``, so a role-parsed handle spelled either way matches it. A
+                # MsgCreate, or a copy into no bare handle, replaces a tree not known.
+                if dst:
+                    created += [("", dst), ("", dst + "/")]
+                else:
+                    unnamed = True
             continue  # no span read, and not a Line in unread markup: no handle roles to learn from
         inputs.update(t.text for t in tokens if t.source_class == "input-handle")
         # Every live element's handles count, an unmodelled tag included. Past the rule above, a
@@ -1020,38 +1029,42 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
             if len(operands) != 2:
                 # An indexed copy into a node inside a handle replaces no tree; any other copy
                 # without two operands overwrites a tree the scan cannot name (#313).
-                if not _copies_into_a_node(tokens):
-                    return frozenset(), frozenset()
+                unnamed = unnamed or not _copies_into_a_node(tokens)
                 continue
             src, dst = (_whole_tree(o) for o in operands)
             if dst:
                 # A source that is not a whole tree ("") overwrites ``dst`` with something foreign.
                 root_copies.append((src, dst))
             elif operands[1].kind == "path" and not operands[1].handle:
-                return frozenset(), frozenset()  # a path in no handle: tree not known (#313)
+                unnamed = True  # a path in no handle: tree not known (#313)
         elif verb.lower() == "msgcreate":
             # A MsgCreate replaces its handle with a new message, foreign to every other tree.
             dst = _first_tree(operands)
-            if not dst:
-                return frozenset(), frozenset()  # which tree it replaces is not known (#313)
-            root_copies.append(("", dst))
+            if dst:
+                created.append(("", dst))
+            else:
+                unnamed = True  # which tree it replaces is not known (#313)
     if len(inputs) != 1:
         return frozenset(), frozenset()
+    if not flat_send:
+        # The #313 overwrites narrow what is held. A markup-free send is not gated by ``held``, so
+        # beside one they would only turn writes that send carries into TODOs: they are left out.
+        if unnamed:
+            return frozenset(), frozenset()
+        root_copies += created
+    # Whether Corepoint folds case is unverified, so a handle overwritten under any spelling that
+    # differs only in case counts as overwritten, the input and every clone alike. Not beside a
+    # markup-free send, for the reason above.
+    fold: Callable[[str], str] = str if flat_send else str.casefold
     source = next(iter(inputs))
     same = _clones_of(source, root_copies)
     while True:
         # A handle overwritten from outside the clone set may hold that other tree instead. Drop it,
         # and every copy into or out of it, until nothing more drops.
-        # Whether Corepoint folds case is unverified, so a handle overwritten under any spelling
-        # that differs only in case counts as overwritten, the input and every clone alike.
-        foreign = {dst.casefold() for src, dst in root_copies if src not in same}
-        if source.casefold() in foreign:
+        foreign = {fold(dst) for src, dst in root_copies if src not in same}
+        if fold(source) in foreign:
             return frozenset(), frozenset()
-        kept = [
-            (s, d)
-            for s, d in root_copies
-            if s.casefold() not in foreign and d.casefold() not in foreign
-        ]
+        kept = [(s, d) for s, d in root_copies if fold(s) not in foreign and fold(d) not in foreign]
         narrowed = _clones_of(source, kept)
         if narrowed == same:
             break
@@ -1099,12 +1112,13 @@ _REPLACING_VERBS = frozenset({"msgtreecopy", "msgcreate"})
 
 
 def _copies_into_a_node(tokens: tuple[RoleToken, ...]) -> bool:
-    """Whether a role-parsed ``MsgTreeCopy`` the role layer splits into more than two operands
-    still reads as ONE source and ONE destination, joined by a single ``to`` (unstyled or styled as
-    a keyword), whose destination begins with a node INSIDE a handle, as an indexed
-    ``%OUT/OBX[$i]`` does, and names no other handle. Such a copy writes into that tree rather than
-    replacing it, so :func:`_message_handles` does not count it. An index on the root itself
-    (``%OUT/[$i]``) is not a node (BACKLOG #313)."""
+    """Whether a role-parsed ``MsgTreeCopy`` the role layer splits into more than two operands has
+    one cut, a ``to`` (unstyled or styled as a keyword; any other unstyled text is a cut too), with
+    an operand before it, a first operand after it that is a path into a node INSIDE a handle, as
+    an indexed ``%OUT/OBX[$i]`` is, and no later operand read as a handle. :func:`_message_handles`
+    then does not count it, as a copy into a tree rather than a replacement of one. This reads
+    spans; it does not prove one destination. An index on the root itself (``%OUT/[$i]``) is not a
+    node (BACKLOG #313)."""
     cuts = [
         i
         for i, t in enumerate(tokens)
@@ -1660,10 +1674,8 @@ def _send_refusal(operands: tuple[Operand, ...], held: frozenset[str]) -> str:
         return f"MsgSend names no message handle this import can identify as msg; {refuse}"
     handle = _comment_text(sent, 60)
     if not held:
-        return (
-            f"MsgSend delivers {handle}, and no handle in this action-list is known to be msg (it "
-            f"has no single input handle, or another tree overwrites its input); {refuse}"
-        )
+        # No cause is named: the scan also holds nothing where it cannot read a replacement.
+        return f"MsgSend delivers {handle}, and no handle in this action-list is known to be msg; {refuse}"
     return (
         f"MsgSend delivers {handle}, which is not the input handle or a whole-tree clone of it, "
         f"so it is not msg; {refuse}"
