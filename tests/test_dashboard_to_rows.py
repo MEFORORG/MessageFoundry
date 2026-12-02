@@ -480,6 +480,70 @@ def test_batch_facts_count_an_unlisted_state_as_other() -> None:
     assert rows["batch_progress.batches_other"]["value"] == 2
 
 
+@pytest.mark.parametrize(
+    ("state", "key", "label"),
+    [("TAKEN", "batches_taken", "Taken"), ("PR OPEN", "batches_pr_open", "PR open")],
+)
+def test_batch_facts_give_taken_and_pr_open_their_own_line(
+    state: str, key: str, label: str
+) -> None:
+    # Reason on the old code: the runbook hooks tell a session to record TAKEN and PR OPEN, which
+    # the state list did not name, so those batches were counted under "Other state" and had no
+    # line.
+    data = {
+        "metrics": [
+            {
+                "id": "batch_progress",
+                "value": 1.0,
+                "detail": {"batches_by_state": {"FREE": 1, state: 2}},
+            }
+        ]
+    }
+    rows = {r["id"]: r for r in tr.metric_rows(tr.Snapshot(data))}
+    assert rows[f"batch_progress.{key}"]["value"] == 2
+    assert rows[f"batch_progress.{key}"]["label"] == label
+    assert rows["batch_progress.batches_other"]["value"] == 0
+
+
+def test_batch_note_names_the_ledger_it_counts_against() -> None:
+    # Reason on the old code: the note credited the workbook's own ledger sync, which the re-cut
+    # runbook no longer records.
+    data = {"metrics": [{"id": "batch_progress", "value": 1.0, "detail": {}}]}
+    note = _rows(data)["batch_progress"]["note"]
+    assert "vault ledger at origin/main" in note
+    assert "last ledger sync" not in note
+
+
+def test_batch_facts_label_rows_by_what_they_count() -> None:
+    # Reason before this change to the PR: "Rows in batches" counted only rows with a known
+    # status, and the rows listed under live batches had no line; then "Rows listed" did not say
+    # it counts only rows under live batches. Reason at 8a62ebc5e: the labels and the note read
+    # as every row in the live batches, though a row listed only under values such as "7, 8",
+    # which match no batch on the queue tab, is in no count. Reason at 838122ff0: the note said a
+    # row under "7, 8" is in no count, though one also listed under batch 7 is counted.
+    detail = {"rows_closed": 3, "rows_total": 4, "rows_listed": 6}
+    data = {"metrics": [{"id": "batch_progress", "value": 75.0, "detail": detail}]}
+    rows = _rows(data)
+    exact = "exact live-batch match"
+    assert rows["batch_progress.rows_closed"]["label"] == f"Known rows closed, {exact}"
+    assert rows["batch_progress.rows_total"]["label"] == f"Rows with a known status, {exact}"
+    assert (
+        rows["batch_progress.rows_listed"]["label"],
+        rows["batch_progress.rows_listed"]["value"],
+    ) == (
+        f"Rows listed, {exact}",
+        6,
+    )
+    note = rows["batch_progress"]["note"]
+    assert note == (
+        "Share of ledger rows closed. The percentage covers only readable rows with at least one "
+        "listing on the runbook's Rows tab under a Batch value that exactly matches a live batch, "
+        "and only those with a known status. The vault ledger at origin/main gives only each "
+        "row's status. A row whose readable listings all match no live batch, such as '7, 8' "
+        "when the queue tab names no such batch, is in no count."
+    )
+
+
 def test_series_rows_carry_the_ledger_history() -> None:
     data = {
         "weeks": ["2026-W46", "2026-W47"],

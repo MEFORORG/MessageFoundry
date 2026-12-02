@@ -3802,9 +3802,11 @@ def _open_config_file(
     ``base`` itself when the config dir could not be held."""
     try:
         st = path.lstat()
-    except FileNotFoundError:
-        return "gone"
-    except OSError:
+    except OSError as exc:
+        if is_absent(exc):
+            return "gone"
+        if isinstance(exc, FileNotFoundError):
+            raise _config_file_error(path, base, exc) from exc
         return "passed-over"
     if not stat.S_ISREG(st.st_mode) or _stat_names_another_path(st):
         return "passed-over"
@@ -3825,7 +3827,11 @@ def _open_config_file(
                 except OSError as screen_exc:
                     if is_absent(screen_exc):
                         return "gone"
-            raise _config_dir_error(base, exc) from exc
+            # A sharing violation is given in short with its remedy, so the 200-character cut
+            # the dr_backup audit row's error makes keeps both and still names the dir.
+            held_open = getattr(exc, "winerror", None) == _WIN_SHARING_VIOLATION
+            reason = _HELD_OPEN_REASON if held_open else None
+            raise _config_dir_error(base, exc, reason) from exc
         # The volume does not do what the hold asked: a step of the open, as below, except that a
         # refusal names the config dir, whose step it was.
         failed: OSError = exc
@@ -3970,6 +3976,16 @@ def _config_file_error(path: Path, base: Path, exc: OSError) -> OSError:
     ``base`` and keeping ``exc``'s errno, its Windows code where it has one, and its text."""
     what = f"the config file {_rel_name(path, base)} could not be added to the backup"
     return _error_like(exc, what, None)
+
+
+#: Windows ERROR_SHARING_VIOLATION: another process holds the config dir open without the sharing
+#: the hold asks for.
+_WIN_SHARING_VIOLATION = 32
+#: The config dir refusal's cause and remedy for a sharing violation. As ``safe_exc`` renders the
+#: error, a dir of up to 68 characters survives the ``dr_backup`` audit row's 200-character cut
+#: whole beside them, as long a dir as Windows' own text left room for
+#: (``tests/test_backup_runner.py`` pins that length, and that the docs row quotes this text).
+_HELD_OPEN_REASON = "in use by another process; close what holds it open, or include_config = false"
 
 
 def _config_dir_error(base: Path, exc: OSError, reason: str | None = None) -> OSError:

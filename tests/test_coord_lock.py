@@ -505,6 +505,499 @@ def test_a_name_seen_empty_gets_one_more_try_even_past_the_timeout(repo: Path) -
     assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
 
 
+@pytest.mark.parametrize("code", [0x21, 0xB7])
+def test_a_lock_violation_or_an_existing_name_on_create_is_waited_out(
+    repo: Path, code: int
+) -> None:
+    """BACKLOG #5873: ERROR_LOCK_VIOLATION (0x21) and ERROR_ALREADY_EXISTS (0xB7) are contention.
+
+    Both say the name is in someone's hands, like FILE_EXISTS and SHARING_VIOLATION, so the create is
+    retried rather than the wait aborted. The stub plays a holder: twice it leaves a file at the lock
+    path and raises the code, then removes the file and lets the real create run, so this can pass only
+    if the function retried.
+    """
+    script = (
+        f". '{LOCK}'\n"
+        "$realOpen = ${function:Open-CoordLockFile}\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++\n"
+        "  if ($script:attempts -le 2) { [IO.File]::WriteAllText($Path, 'pid=1 host=HOLDER'); "
+        f"throw [IO.IOException]::new('simulated', {code}) }}\n"
+        "  [IO.File]::Delete($Path); & $realOpen $Path }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}'\n"
+        "if ((Get-Content -LiteralPath $l -Raw) -match \"pid=$PID \") { Write-Output 'OWNED' }\n"
+        "Exit-CoordLock $l"
+    )
+    proc = _pwsh(script)
+    assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "attempts"),
+    [
+        (0x70, "simulated disk full", 1),
+        (0x21, "simulated lock violation, no file", 2),
+        (0xB7, "simulated already exists, no file", 2),
+    ],
+)
+def test_an_io_failure_that_is_not_contention_still_stops_at_once(
+    repo: Path, code: int, message: str, attempts: int
+) -> None:
+    """The controls for the test above.
+
+    A full disk (0x70) is never contention. A lock violation with no file at the lock path names no
+    holder, so waiting it out would end by blaming one that does not exist; it gets exactly one more
+    try, in case the holder released between the create and the look.
+    """
+    script = (
+        f". '{LOCK}'\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++; "
+        f"throw [IO.IOException]::new('{message}', {code}) }}\n"
+        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}' }}\n"
+        "catch { Write-Output $_.Exception.Message }\n"
+        'Write-Output "ATTEMPTS=$script:attempts"'
+    )
+    proc = _pwsh(script)
+    assert message in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert f"ATTEMPTS={attempts}" in proc.stdout, proc.stdout
+    if code != 0x70:
+        assert "no holder has it" in proc.stdout, proc.stdout
+
+
+def test_a_normal_wait_between_two_empty_names_gives_the_second_its_own_try(repo: Path) -> None:
+    """Hold item 5: a normal contention wait resets the empty-name retry.
+
+    The first empty 0x21 uses the one more try, a real holder is then waited out (0x50 with a file
+    there), and a second empty 0x21 must get its own try rather than throw.
+    """
+    script = (
+        f". '{LOCK}'\n"
+        "$realOpen = ${function:Open-CoordLockFile}\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++\n"
+        "  if ($script:attempts -eq 1) { throw [IO.IOException]::new('simulated', 0x21) }\n"
+        "  if ($script:attempts -eq 2) { [IO.File]::WriteAllText($Path, 'pid=1 host=HOLDER'); "
+        "throw [IO.IOException]::new('simulated', 0x50) }\n"
+        "  if ($script:attempts -eq 3) { [IO.File]::Delete($Path); "
+        "throw [IO.IOException]::new('simulated', 0x21) }\n"
+        "  & $realOpen $Path }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}'\n"
+        "if ((Get-Content -LiteralPath $l -Raw) -match \"pid=$PID \") { Write-Output 'OWNED' }\n"
+        "Exit-CoordLock $l"
+    )
+    proc = _pwsh(script)
+    assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+
+
+def test_a_holder_that_releases_between_the_create_and_the_look_is_not_an_error(
+    repo: Path,
+) -> None:
+    """A 0x21 whose holder's file is gone by the time the function looks gets its one more try."""
+    script = (
+        f". '{LOCK}'\n"
+        "$realOpen = ${function:Open-CoordLockFile}\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++\n"
+        "  if ($script:attempts -eq 1) { throw [IO.IOException]::new('simulated', 0x21) }\n"
+        "  & $realOpen $Path }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 30 -Repo '{repo}'\n"
+        "if ((Get-Content -LiteralPath $l -Raw) -match \"pid=$PID \") { Write-Output 'OWNED' }\n"
+        "Exit-CoordLock $l"
+    )
+    proc = _pwsh(script)
+    assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+
+
+# RELEASE TESTS (hold on PR 3521). Each takes a real lock in the temporary repository, so this call
+# has a saved record of the text it wrote, then drives the release through the test hooks lock.ps1
+# offers: Invoke-CoordLockDelete, Read-CoordLockText, Get-CoordLockPathState and
+# Get-CoordLockOwnership. Only temporary test repositories are touched.
+#
+# What a warning must say, checked by keyword rather than wording: a lock this session still owns
+# says "by hand"; a file whose owner is unclear says "could not confirm" and never "by hand"; no
+# warning at all once the lock is confirmed gone.
+OTHER = "pid=2 host=OTHERSESSION at=2026-07-29T00:00:00.0000000Z"
+
+# Wraps the real delete so a hook can fail some attempts and let the rest through. On a lock.ps1
+# with no hook, the wrapper falls back to the plain .NET delete.
+_HOOKS = (
+    "$script:realDelete = ${function:Invoke-CoordLockDelete}\n"
+    "if (-not $script:realDelete) { $script:realDelete = { param($p) [IO.File]::Delete($p) } }\n"
+    "$script:deletes = 0\n"
+)
+
+
+def _fail_first_delete(before_throw: str = "") -> str:
+    """A delete hook whose first attempt fails, after ``before_throw`` runs, and the rest go through."""
+    first = f"{before_throw}; " if before_throw else ""
+    return (
+        "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+        f"  if ($script:deletes -eq 1) {{ {first}"
+        "throw [IO.IOException]::new('simulated held delete') }\n"
+        "  & $script:realDelete $Path }\n"
+    )
+
+
+def _release(repo: Path, body: str, *, enter: bool = True) -> subprocess.CompletedProcess[str]:
+    """Take the lock (or only name it), run ``body``, release it, and print RETURNED."""
+    take = (
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}'\n"
+        if enter
+        else f"$l = '{_lock_file(repo)}'\n"
+    )
+    script = f". '{LOCK}'\n{take}{_HOOKS}{body}\nExit-CoordLock $l 3>&1\nWrite-Output 'RETURNED'"
+    return _pwsh(script)
+
+
+def _write_other(lock_var: str = "$l") -> str:
+    return f"[IO.File]::WriteAllText({lock_var}, '{OTHER}')"
+
+
+def test_a_delete_error_after_which_the_lock_is_gone_counts_as_released(repo: Path) -> None:
+    """Hold item 1: a delete that reports an error but took effect is a release, not a wedge."""
+    proc = _release(
+        repo,
+        "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+        "  & $script:realDelete $Path; throw [IO.IOException]::new('simulated late error') }\n",
+    )
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "by hand" not in proc.stdout, proc.stdout
+    assert "could not confirm" not in proc.stdout, proc.stdout
+    assert not _lock_file(repo).exists()
+
+
+def test_a_failed_check_does_not_prove_the_lock_gone(repo: Path) -> None:
+    """Hold item 1: a check that fails says ownership is unclear, and never calls the file safe."""
+    proc = _release(
+        repo,
+        "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+        "  throw [IO.DirectoryNotFoundException]::new('simulated path error') }\n"
+        "function Get-CoordLockPathState([string]$Path) { 'unknown' }\n",
+    )
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "could not confirm" in proc.stdout, proc.stdout
+    assert "by hand" not in proc.stdout, proc.stdout
+    assert _lock_file(repo).exists()
+
+
+def test_an_unclear_owner_warning_does_not_say_the_lock_remains(repo: Path) -> None:
+    """Hold 2 item 3: the delete may have worked and still reported an error.
+
+    So the warning says the delete reported an error or could not be confirmed, never that the lock
+    could not be removed or is still there, and it still says the file may be another session's.
+    """
+    proc = _release(
+        repo,
+        "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+        "  throw [IO.IOException]::new('simulated delete error') }\n"
+        "function Get-CoordLockPathState([string]$Path) { 'unknown' }\n",
+    )
+    out = proc.stdout.lower()
+    assert "returned" in out, f"{proc.stdout}{proc.stderr}"
+    assert "could not confirm" in out, proc.stdout
+    assert "another session" in out, proc.stdout
+    assert "could not remove" not in out, proc.stdout
+    assert "still holds" not in out, proc.stdout
+    assert "by hand" not in out, proc.stdout
+
+
+# A child script that inherits the lock functions from its caller but not the caller's record, which
+# lives in the caller's script scope. ``preference`` is set inside the child before anything runs.
+def _child_script(tmp_path: Path, repo: Path, preference: str, body: str) -> Path:
+    child = tmp_path / "child.ps1"
+    child.write_text(
+        f"{preference}\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}'\n"
+        "Write-Output 'ACQUIRED'\n"
+        f"{body}\n",
+        encoding="utf-8",
+    )
+    return child
+
+
+def test_a_child_script_without_the_record_releases_and_keeps_the_callers_error(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Hold 2 item 2: with no usable record, Exit-CoordLock must not throw over the caller's error.
+
+    The child stops on errors and fails inside its critical section; the release runs in its
+    finally block. The caller must see that original error, and the lock must be gone.
+    """
+    child = _child_script(
+        tmp_path,
+        repo,
+        "$ErrorActionPreference = 'Stop'",
+        "try { throw 'the original error' } finally { Exit-CoordLock $l }",
+    )
+    proc = _pwsh(
+        f". '{LOCK}'\n"
+        f"try {{ & '{child}' }} catch {{ Write-Output \"CAUGHT: $($_.Exception.Message)\" }}"
+    )
+    assert "ACQUIRED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "CAUGHT: the original error" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert not _lock_file(repo).exists(), proc.stdout
+
+
+def test_a_failed_record_save_with_verbose_stopping_neither_throws_nor_leaves_the_lock(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Hold 2 item 2: a record that cannot be saved, and a release with none, under a stopping
+    verbose preference: the acquire returns and the release removes the lock."""
+    child = _child_script(
+        tmp_path,
+        repo,
+        "$VerbosePreference = 'Stop'",
+        "Exit-CoordLock $l\nWrite-Output 'RELEASED'",
+    )
+    proc = _pwsh(
+        f". '{LOCK}'\n"
+        f"try {{ & '{child}' }} catch {{ Write-Output \"CAUGHT: $($_.Exception.Message)\" }}"
+    )
+    assert "ACQUIRED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "RELEASED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "CAUGHT" not in proc.stdout, proc.stdout
+    assert not _lock_file(repo).exists(), proc.stdout
+
+
+def test_a_directory_not_found_error_alone_is_not_a_release(repo: Path) -> None:
+    """Hold item 1: the file is still there and still this session's, so the warning names it."""
+    proc = _release(
+        repo,
+        "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+        "  throw [IO.DirectoryNotFoundException]::new('simulated path error') }\n",
+    )
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "by hand" in proc.stdout, proc.stdout
+    assert str(_lock_file(repo)) in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["later read fails", "first text is another session's", "no saved record"],
+)
+def test_a_retry_never_deletes_another_sessions_lock(repo: Path, case: str) -> None:
+    """Hold item 2: the first delete fails and the file is another session's; it survives every retry.
+
+    ``later read fails``: the file changes hands at the first attempt, and every read fails after.
+    ``first text is another session's``: the file changed hands before the release began.
+    ``no saved record``: the release has no record of what it wrote, so it may try only once.
+    """
+    if case == "later read fails":
+        body = _fail_first_delete(_write_other("$Path")) + (
+            "function Read-CoordLockText([string]$Path) { throw [IO.IOException]::new('simulated read') }\n"
+        )
+        proc = _release(repo, body)
+    elif case == "first text is another session's":
+        proc = _release(repo, _write_other() + "\n" + _fail_first_delete())
+    else:
+        lock = _lock_file(repo)
+        lock.write_text("pid=1 host=EARLIER at=2026-07-29T00:00:00.0000000Z", encoding="utf-8")
+        proc = _release(repo, _fail_first_delete(_write_other("$Path")), enter=False)
+    lock = _lock_file(repo)
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert lock.exists(), f"a retry deleted another session's lock: {proc.stdout}"
+    assert lock.read_text(encoding="utf-8") == OTHER
+    assert "by hand" not in proc.stdout, proc.stdout
+    assert "could not confirm" in proc.stdout, proc.stdout
+
+
+def test_a_change_of_owner_just_before_the_final_warning_is_seen(repo: Path) -> None:
+    """Hold item 1: the last ownership check runs right before the warning, and it decides it."""
+    body = (
+        "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+        "  throw [IO.IOException]::new('simulated held delete') }\n"
+        "$script:realOwnership = ${function:Get-CoordLockOwnership}\n"
+        "function Get-CoordLockOwnership { param([string]$Path, [string]$Expected, [switch]$Final)\n"
+        f"  if ($Final) {{ {_write_other('$Path')} }}\n"
+        "  & $script:realOwnership -Path $Path -Expected $Expected -Final:$Final }\n"
+    )
+    proc = _release(repo, body)
+    lock = _lock_file(repo)
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert lock.read_text(encoding="utf-8") == OTHER
+    assert "by hand" not in proc.stdout, proc.stdout
+    assert "could not confirm" in proc.stdout, proc.stdout
+
+
+def test_a_release_whose_delete_keeps_failing_says_so_and_does_not_throw(repo: Path) -> None:
+    """A lock this session still owns must be named, never left silently, and never throw.
+
+    The caller silences warnings, which must not silence this one, and a caller's Stop must not turn
+    it into a throw either.
+    """
+    for preference in ("SilentlyContinue", "Stop"):
+        proc = _release(
+            repo,
+            f"$WarningPreference = '{preference}'\n"
+            "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+            "  throw [IO.IOException]::new('simulated held delete') }\n",
+        )
+        assert "RETURNED" in proc.stdout, f"{preference}: {proc.stdout}{proc.stderr}"
+        assert str(_lock_file(repo)) in proc.stdout, f"{preference}: {proc.stdout}"
+        assert "by hand" in proc.stdout, f"{preference}: {proc.stdout}"
+        _lock_file(repo).unlink()
+
+
+def test_a_release_call_that_throws_keeps_the_record_and_warns(repo: Path) -> None:
+    """If the release call itself throws, the lock may still exist, so the record must survive.
+
+    Without it a later release of the same lock has no saved text and gets no checked retry. The
+    failure must be visible, whether the caller silences warnings or stops on them, must not throw,
+    and, since the file may already be another session's, must not tell anyone to remove it.
+    """
+    for preference in ("SilentlyContinue", "Stop"):
+        script = (
+            f". '{LOCK}'\n"
+            f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}'\n"
+            f"$WarningPreference = '{preference}'\n"
+            "function Remove-CoordLockFile { throw 'simulated release failure' }\n"
+            "Exit-CoordLock $l 3>&1\n"
+            "Write-Output 'RETURNED'\n"
+            "if ($script:CoordLockHeldText.ContainsKey((ConvertTo-CoordLockKey $l))) "
+            "{ Write-Output 'RECORD-KEPT' }\n"
+        )
+        proc = _pwsh(script)
+        out = f"{preference}: {proc.stdout}{proc.stderr}"
+        assert "RETURNED" in proc.stdout, out
+        assert "RECORD-KEPT" in proc.stdout, out
+        assert "simulated release failure" in proc.stdout, out
+        assert "could not confirm" in proc.stdout, out
+        assert "by hand" not in proc.stdout, out
+        _lock_file(repo).unlink()
+
+
+def test_a_release_whose_delete_fails_for_a_moment_still_frees_the_lock(
+    repo: Path, tmp_path: Path
+) -> None:
+    """BACKLOG #5873: a release that fails once must not leave the lock to wedge every later caller.
+
+    A real handle opened without delete sharing, as a virus scanner may hold one, makes the first
+    delete fail. The test closes it only on the release's own signal that the first attempt failed,
+    so this passes only if the release tried again.
+    """
+    acquired, go, failed = tmp_path / "acquired", tmp_path / "go", tmp_path / "failed"
+    script = (
+        f". '{LOCK}'\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}'\n"
+        f"{_HOOKS}"
+        "function Invoke-CoordLockDelete([string]$Path) { $script:deletes++\n"
+        "  try { & $script:realDelete $Path } catch {\n"
+        f"    if ($script:deletes -eq 1) {{ [IO.File]::WriteAllText('{failed}', '') }}; throw }} }}\n"
+        f"[IO.File]::WriteAllText('{acquired}', '')\n"
+        f"while (-not (Test-Path -LiteralPath '{go}')) {{ Start-Sleep -Milliseconds 10 }}\n"
+        "Exit-CoordLock $l 3>&1\nWrite-Output 'RETURNED'"
+    )
+    proc = subprocess.Popen(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    held = None
+    try:
+        deadline = time.monotonic() + 30
+        while not acquired.exists():
+            assert time.monotonic() < deadline, "the lock was never taken"
+            time.sleep(0.02)
+        held = _lock_file(repo).open("rb")
+        go.write_text("", encoding="utf-8")
+        while not failed.exists():
+            assert time.monotonic() < deadline, "the first delete never reported its failure"
+            time.sleep(0.01)
+        held.close()
+        out, err = proc.communicate(timeout=60)
+    finally:
+        if held is not None:
+            held.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
+    assert "RETURNED" in out, f"{out}{err}"
+    assert "by hand" not in out, out
+    assert not _lock_file(repo).exists(), (
+        f"the release gave up on its first failed delete: {out}{err}"
+    )
+
+
+def test_a_release_removes_its_own_read_only_lock(repo: Path) -> None:
+    """Remove-Item -Force removed a read-only lock file, and the release still does for its own."""
+    proc = _release(repo, "(Get-Item -LiteralPath $l).IsReadOnly = $true\n")
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert not _lock_file(repo).exists(), proc.stdout
+
+
+# A stream that writes only the first half of what it is given, then fails as a full disk would.
+_PARTIAL_STREAM = r"""
+Add-Type -TypeDefinition @'
+using System.IO;
+public class B5PartialStream : FileStream {
+    public B5PartialStream(string p) : base(p, FileMode.CreateNew, FileAccess.Write, FileShare.Read) { }
+    public override void Write(byte[] b, int o, int c) {
+        base.Write(b, o, c / 2); base.Flush();
+        throw new IOException("simulated disk full mid-write");
+    }
+}
+'@
+"""
+
+
+def test_a_partial_file_from_a_failed_write_is_tried_once_and_named(repo: Path) -> None:
+    """Hold item 2: a partial file cannot prove ownership, so the cleanup tries once and leaves it.
+
+    The first delete fails; with no full holder text to match, no retry may follow.
+    """
+    script = (
+        f". '{LOCK}'; {_PARTIAL_STREAM}\n"
+        f"{_HOOKS}"
+        "function Open-CoordLockFile([string]$Path) { New-Object B5PartialStream $Path }\n"
+        f"{_fail_first_delete()}"
+        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}' 3>&1 }}\n"
+        "catch { Write-Output $_.Exception.Message }\n"
+        'Write-Output "DELETES=$script:deletes"'
+    )
+    proc = _pwsh(script)
+    assert "simulated disk full mid-write" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert _lock_file(repo).exists(), proc.stdout
+    assert "DELETES=1" in proc.stdout, proc.stdout
+    assert "could not confirm" in proc.stdout, proc.stdout
+    assert "by hand" not in proc.stdout, proc.stdout
+
+
+def test_a_full_file_from_a_failed_close_is_retried_and_removed(repo: Path) -> None:
+    """Hold item 2: the file holds exactly what this call meant to write, so a retry may remove it."""
+    script = (
+        f". '{LOCK}'; {_FAILING_STREAM}\n"
+        f"{_HOOKS}"
+        "function Open-CoordLockFile([string]$Path) { New-Object B4FailingStream $Path, $false }\n"
+        f"{_fail_first_delete()}"
+        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}' 3>&1 }}\n"
+        "catch { Write-Output $_.Exception.Message }\n"
+    )
+    proc = _pwsh(script)
+    assert "simulated disk full on close" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert not _lock_file(repo).exists(), proc.stdout
+    assert "by hand" not in proc.stdout, proc.stdout
+
+
+def test_a_release_that_cannot_clear_warns_without_waiting(repo: Path) -> None:
+    """A directory at the lock path never clears, so the release names it rather than retrying.
+
+    Timed inside the process, so start-up is excluded: retrying would take the whole 2 s bound.
+    """
+    lock = _lock_file(repo)
+    lock.mkdir()
+    proc = _pwsh(
+        f". '{LOCK}'\n$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        f"Exit-CoordLock '{lock}' 3>&1\n"
+        'Write-Output "ELAPSED=$($sw.Elapsed.TotalSeconds)"'
+    )
+    assert "by hand" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    elapsed = float(proc.stdout.split("ELAPSED=")[1].split()[0])
+    assert elapsed < 1.5, f"the release waited {elapsed} s on a failure that cannot clear"
+    assert lock.is_dir()
+
+
 def test_a_successful_git_call_that_writes_stderr_is_not_fatal(repo: Path, shell: str) -> None:
     """GIT_TRACE makes a succeeding git write to stderr, which Stop makes fatal under 5.1."""
     script = (
