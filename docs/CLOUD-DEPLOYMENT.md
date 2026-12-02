@@ -371,7 +371,9 @@ and the engine's at-rest encryption does not cover them ([`PHI.md`](PHI.md) §2,
    *Residuals / gotchas* in [`docker/README.md`](../docker/README.md#residuals--gotchas).
 3. **Create the Secret** ([`docker/k8s/secret.example.yaml`](../docker/k8s/secret.example.yaml)) with
    `store-encryption-key`, `store-password`, `tls-revocation-attested`, and the API TLS cert/key (and
-   optional `api-tls-key-password`). Both manifests, `ha-postgres.yaml` and `statefulset.yaml`, read
+   optional `api-tls-key-password`). Load the store key and the passwords with `--from-file`, never
+   `--from-literal`, which would put them in the process list and your shell history; the example's
+   header shows how to write those files. Both manifests, `ha-postgres.yaml` and `statefulset.yaml`, read
    `MEFOR_TLS_REVOCATION_ATTESTED` from the `tls-revocation-attested` key, with no default and not
    optional, so without it the kubelet refuses each pod with `CreateContainerConfigError`, at the
    first container that reads it. The attestation is yours
