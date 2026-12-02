@@ -371,7 +371,7 @@ def test_a_key_wrapped_under_an_empty_passphrase_is_refused_and_says_why(
             key_setting="key",
             unlock_setting="key password",
         )
-    assert "The passphrase setting is empty" in str(caught.value)
+    assert "is set but empty" in str(caught.value)
 
 
 def test_a_missing_passphrase_refusal_carries_no_empty_setting_note(
@@ -388,7 +388,7 @@ def test_a_missing_passphrase_refusal_carries_no_empty_setting_note(
             key_setting="key",
             unlock_setting="key password",
         )
-    assert "The passphrase setting is empty" not in str(caught.value)
+    assert "is set but empty" not in str(caught.value)
 
 
 @pytest.mark.parametrize("site", sorted(_SSL_WITH_PASSPHRASE))
@@ -396,8 +396,28 @@ def test_an_ssl_loader_refuses_an_encrypted_key_with_an_empty_passphrase(
     tmp_path: Path, material: Material, site: str, spy_load_cert_chain: list[object]
 ) -> None:
     combined = _write(tmp_path, "both.pem", material.cert_pem + material.wraps["approved"])
-    with pytest.raises(KeyWrapRefused, match="no passphrase is configured"):
+    with pytest.raises(KeyWrapRefused, match="no passphrase is configured") as caught:
         _SSL_WITH_PASSPHRASE[site](combined, None, "")
+    assert spy_load_cert_chain == []
+    assert "is set but empty" in str(caught.value), site
+
+
+def test_a_weak_wrap_with_an_empty_passphrase_names_the_empty_setting(
+    tmp_path: Path, material: Material, spy_load_cert_chain: list[object]
+) -> None:
+    # Re-wrap advice alone would send the operator to a second refusal for the empty setting.
+    combined = _write(tmp_path, "both.pem", material.cert_pem + _legacy_pem(material.key))
+    with pytest.raises(KeyWrapRefused, match="legacy OpenSSL PEM encryption") as caught:
+        keywrap.load_checked_cert_chain(
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+            combined,
+            None,
+            "",
+            cert_setting="cert",
+            key_setting="key",
+            unlock_setting="key password",
+        )
+    assert "key password is set but empty" in str(caught.value)
     assert spy_load_cert_chain == []
 
 

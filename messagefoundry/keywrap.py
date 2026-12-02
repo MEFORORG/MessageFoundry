@@ -1248,14 +1248,17 @@ def key_wrap_refusal(
     setting: str,
     unlock_setting: str | None,
     passphrase_given: bool,
+    empty_passphrase: bool = False,
 ) -> str | None:
     """The refusal text for ``material``, or ``None`` when every key in it may be loaded.
 
     ``setting`` names where the key came from, for the message. ``unlock_setting`` names what
     carries its passphrase, in the words an operator would use to set it, or is ``None`` for a
     loader that takes no passphrase at all. ``passphrase_given`` says whether the loader is about to
-    pass one. The text holds no key bytes, passphrase or path, so a caller may raise it as its own
-    error type."""
+    pass one. ``empty_passphrase`` says the loader was given an empty one, which counts as none,
+    so the advice names the empty setting rather than only telling the operator to set it
+    (BACKLOG #6182). The text holds no key bytes, passphrase or path, so a caller may raise it as
+    its own error type."""
     if _too_large(material):
         return (
             f"{setting}: the key file is over {_MAX_KEY_FILE_BYTES} bytes, too large to check its "
@@ -1271,27 +1274,30 @@ def key_wrap_refusal(
             fix = _REENCODE
         else:
             fix = _REWRAP
+            if empty_passphrase:
+                fix = f"{fix}. {_empty_setting_note(unlock_setting)}"
         return f"{setting}: the private key {problem}. It is refused. {fix}"
     if encrypted and not passphrase_given:
-        fix = _DECRYPT if unlock_setting is None else f"Set {unlock_setting}"
+        if unlock_setting is None:
+            fix = _DECRYPT
+        elif empty_passphrase:
+            fix = _empty_setting_note(unlock_setting)
+        else:
+            fix = f"Set {unlock_setting}"
         return (
-            f"{setting}: {_NO_PASSPHRASE_REFUSAL}. It is refused before any library can try to "
-            f"open it. {fix}"
+            f"{setting}: the private key is encrypted and no passphrase is configured for it. It "
+            f"is refused before any library can try to open it. {fix}"
         )
     return None
 
 
-#: The heart of :func:`key_wrap_refusal`'s text for an encrypted key given no passphrase.
-_NO_PASSPHRASE_REFUSAL: Final = (
-    "the private key is encrypted and no passphrase is configured for it"
-)
-
-#: What :func:`load_checked_cert_chain` adds to that refusal when the passphrase it was given was
-#: empty, so an operator who did set the setting, to ``""``, is not told only to set it.
-_EMPTY_PASSPHRASE_NOTE: Final = (
-    "The passphrase setting is empty, and an empty passphrase counts as none: give the real "
-    "passphrase, or re-wrap a key encrypted under an empty passphrase under a non-empty one"
-)
+def _empty_setting_note(unlock_setting: str) -> str:
+    """The advice for a key whose passphrase setting is set to ``""``, which counts as none."""
+    return (
+        f"{unlock_setting} is set but empty, and an empty passphrase counts as none: set it to the "
+        "key's passphrase, and wrap a key that has none, or one encrypted under an empty "
+        "passphrase, under a non-empty one"
+    )
 
 
 def refuse_weak_key_wrap(
@@ -1300,6 +1306,7 @@ def refuse_weak_key_wrap(
     setting: str,
     unlock_setting: str | None,
     passphrase_given: bool,
+    empty_passphrase: bool = False,
 ) -> None:
     """Raise :class:`KeyWrapRefused` when :func:`key_wrap_refusal` refuses ``material``."""
     reason = key_wrap_refusal(
@@ -1307,6 +1314,7 @@ def refuse_weak_key_wrap(
         setting=setting,
         unlock_setting=unlock_setting,
         passphrase_given=passphrase_given,
+        empty_passphrase=empty_passphrase,
     )
     if reason is not None:
         raise KeyWrapRefused(reason)
@@ -1318,6 +1326,7 @@ def refuse_weak_key_file(
     setting: str,
     unlock_setting: str | None,
     passphrase_given: bool,
+    empty_passphrase: bool = False,
 ) -> None:
     """Read the key file at ``path`` and refuse it as :func:`refuse_weak_key_wrap` does.
 
@@ -1343,6 +1352,7 @@ def refuse_weak_key_file(
         setting=setting,
         unlock_setting=unlock_setting,
         passphrase_given=passphrase_given,
+        empty_passphrase=empty_passphrase,
     )
 
 
@@ -1354,6 +1364,7 @@ def refuse_weak_cert_chain_key(
     key_setting: str,
     unlock_setting: str | None,
     passphrase_given: bool,
+    empty_passphrase: bool = False,
 ) -> None:
     """Check the key an ``ssl.SSLContext.load_cert_chain(certfile, keyfile, ...)`` call would load.
 
@@ -1364,6 +1375,7 @@ def refuse_weak_cert_chain_key(
         setting=key_setting if keyfile else cert_setting,
         unlock_setting=unlock_setting,
         passphrase_given=passphrase_given,
+        empty_passphrase=empty_passphrase,
     )
 
 
@@ -1386,27 +1398,23 @@ def load_checked_cert_chain(
 
     The check and the load are one call, so a site cannot keep one and drop the other. OpenSSL
     reads the file a second time, and a file swapped between the two reads is not caught by the
-    check; the empty-passphrase callback passed for ``password=None`` is what keeps a swapped-in
-    encrypted key off a terminal prompt then.
+    check; the empty-passphrase callback, passed when ``password`` is ``None`` or empty, is what
+    keeps a swapped-in encrypted key off a terminal prompt then.
 
     An empty ``password`` counts as none given (BACKLOG #6182): a Kubernetes Secret or an env var
     set to ``""`` reads as "no passphrase". So an encrypted key with ``""`` gets the wrap check's
     no-passphrase refusal rather than a raw OpenSSL error on a wrong passphrase. A key wrapped
-    under an empty passphrase, which OpenSSL would load with ``""``, is refused the same way, and
-    the refusal says so: its wrap protects nothing."""
-    try:
-        refuse_weak_cert_chain_key(
-            certfile,
-            keyfile,
-            cert_setting=cert_setting,
-            key_setting=key_setting,
-            unlock_setting=unlock_setting,
-            passphrase_given=bool(password),
-        )
-    except KeyWrapRefused as exc:
-        if password is None or password or _NO_PASSPHRASE_REFUSAL not in str(exc):
-            raise
-        raise KeyWrapRefused(f"{exc}. {_EMPTY_PASSPHRASE_NOTE}") from None
+    under an empty passphrase, which OpenSSL would load with ``""``, is refused the same way: its
+    wrap protects nothing. Either refusal names the empty setting."""
+    refuse_weak_cert_chain_key(
+        certfile,
+        keyfile,
+        cert_setting=cert_setting,
+        key_setting=key_setting,
+        unlock_setting=unlock_setting,
+        passphrase_given=bool(password),
+        empty_passphrase=password is not None and not password,
+    )
     ctx.load_cert_chain(certfile, keyfile, password or _no_passphrase)
 
 
