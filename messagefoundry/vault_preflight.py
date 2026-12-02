@@ -200,8 +200,8 @@ def _clear_tracebacks(exc: BaseException) -> None:
     """Drop the traceback of ``exc`` and of every exception it carries, whose tracebacks reach the
     same probe frames, so those frames are freed now rather than at a collector pass. Best effort:
     a chain that cannot be walked whole keeps what it did not reach until that pass."""
-    exc.__traceback__ = None
     try:
+        exc.__traceback__ = None
         for link in exception_chain(exc):
             link.__traceback__ = None
     except Exception:  # noqa: BLE001 - freeing early is best effort; it judges nothing
@@ -244,6 +244,7 @@ async def _probe_all(
                     consumer.hop,
                     type(outcome).__name__,
                 )
+                _clear_tracebacks(outcome)
 
         def run() -> None:
             # The thread only runs the probe and hands back its reading or whatever it raised, a
@@ -272,14 +273,14 @@ async def _probe_all(
                         consumer.hop,
                         type(outcome).__name__,
                     )
+                    _clear_tracebacks(outcome)
                 else:
                     log.debug(
                         "vault privilege preflight: %s finished after its loop closed",
                         consumer.hop,
                     )
             finally:
-                # A raise nobody reads is freed with this frame. One that is read is freed when
-                # the loop clears its traceback.
+                # The loop, or the late branch here, clears a raise's traceback.
                 del outcome, hand_over
 
         try:
@@ -293,15 +294,21 @@ async def _probe_all(
             problem = f"the probe could not start a thread ({type(exc).__name__})"
             log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
             return VaultTokenReading(problems=(problem,), unexcused=(type(exc).__name__,))
-        outcome = await done
+        try:
+            outcome = await done
+        except asyncio.CancelledError:
+            # A raise handed over just before the cancel is logged, as one handed over after it.
+            if done.done() and not done.cancelled():
+                deliver(done.result())
+            raise
         if isinstance(outcome, BaseException):
             try:
                 return _probe_failed(consumer, outcome)
             finally:
                 # Its traceback, and those of the raises it carries, hold the probe's frames, the
                 # token among them, and the probe thread's ``run`` frame, which reaches it back
-                # through ``done``: a cycle only a collector pass would free. Cleared once read,
-                # they are freed here.
+                # through ``done``: a cycle only a collector pass would free. Cleared once read;
+                # an error the probe caught itself can still hold them until a collector pass.
                 _clear_tracebacks(outcome)
         return outcome
 

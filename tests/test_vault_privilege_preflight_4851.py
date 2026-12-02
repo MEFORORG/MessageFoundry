@@ -724,6 +724,74 @@ async def test_a_cancelled_start_does_not_wait_on_a_probe_thread() -> None:
         release.set()
 
 
+async def test_a_raise_delivered_just_before_a_cancel_is_still_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A raise handed over, and then the start cancelled before it read it: nobody reads it, so it
+    is logged, by its type, with none of its text. The loop is held while the probe thread hands
+    over, so the hand-over runs before the cancel and the cancel before the start reads it."""
+    started = threading.Event()
+    release = threading.Event()
+    ran_on: list[threading.Thread] = []
+
+    def late(consumer: VaultConsumer) -> VaultTokenReading:
+        ran_on.append(threading.current_thread())
+        started.set()
+        release.wait(10)
+        raise ValueError("synthetic secret text")
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(
+        run_vault_privilege_preflight(
+            _VAULT_SETTINGS, _AuditStore(), enforcing=True, over_grant_accepted=False, probe=late
+        )
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        with caplog.at_level(logging.DEBUG, logger=vault_preflight.log.name):
+            release.set()
+            [thread] = ran_on
+            # Held on purpose: the thread queues its hand-over while the loop cannot run it.
+            thread.join(10)
+            assert not thread.is_alive()
+            loop.call_soon(task.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+    finally:
+        task.cancel()
+        release.set()
+    late_lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == vault_preflight.log.name and r.levelno == logging.WARNING
+    ]
+    assert [("ValueError" in m, "stopped waiting" in m) for m in late_lines] == [(True, True)]
+    assert "synthetic secret text" not in caplog.text
+
+
+class _ReadOnlyTraceback(ValueError):
+    """A raise whose traceback cannot be set, as a library's exception class might define it."""
+
+    @property
+    def __traceback__(self) -> None:  # type: ignore[override]
+        return None
+
+
+async def test_a_raise_whose_traceback_cannot_be_cleared_still_starts_under_warn() -> None:
+    """Freeing early is best effort: a raise that refuses it is still a reading, and warn starts."""
+
+    def fail(consumer: VaultConsumer) -> VaultTokenReading:
+        raise _ReadOnlyTraceback("synthetic probe failure")
+
+    [hop] = await asyncio.wait_for(
+        run_vault_privilege_preflight(
+            _VAULT_SETTINGS, _AuditStore(), enforcing=False, over_grant_accepted=False, probe=fail
+        ),
+        10,
+    )
+    assert hop.unexcused == ("_ReadOnlyTraceback",)
+
+
 class _Held:
     """Something a probe holds while it runs, as it would hold the token and its client."""
 
