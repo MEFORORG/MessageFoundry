@@ -40,8 +40,11 @@
       Stop                                  -> scripts/hooks/wiki-write-prompt.ps1   (after real work, ask for one fleet wiki note)
       SessionStart, UserPromptSubmit        -> scripts/hooks/runbook-take-prompt.ps1 (a held batch the runbook reads FREE: give the session the --take command)
 
-    RETIRED, STRIPPED ON EVERY RUN AND NEVER ADDED
+    RETIRED, NEVER ADDED, AND STRIPPED ONLY BY A RUN THAT SELECTS IT
       Stop (async rewake)                   -> scripts/hooks/mail-watch.ps1          (the urgent tier's old arming; ADR 0161)
+    An install or -Uninstall run whose -Only, -Except and -Script filters keep this row strips it from
+    each root whose settings it can read; -Status reports it. An unfiltered run keeps it. A run whose
+    filters drop it, such as -Script mail-drain, neither strips nor reports an installed copy.
 
     OPT-IN, INSTALLED ONLY WHEN NAMED WITH -Script mail-watch
       UserPromptSubmit, Stop (async rewake) -> scripts/hooks/mail-watch.ps1          (the urgent mail tier, revived
@@ -196,8 +199,9 @@ $WIKI_MARKER = "mefor-wiki"
 $RUNBOOK_MARKER = "mefor-runbook"
 
 # An EIGHTH marker, for the urgent mail tier's opt-in rows (the 2026-11-29 revival). Not $WAKE_MARKER:
-# the retired Stop row strips every Stop entry carrying "mefor-wake" on every run, so a revived Stop
-# row under that marker would be stripped by the run that installs it. Same pairwise rule, re-checked:
+# the retired Stop row strips every Stop entry carrying "mefor-wake" in every run that selects it (the
+# header says which), so a revived Stop row under that marker would be stripped by the run that
+# installs it. Same pairwise rule, re-checked:
 #   mefor-coord / mefor-announce / mefor-mail / mefor-wake / mefor-seat / mefor-wiki /
 #   mefor-batch-done / mefor-runbook / mefor-urgent
 # No one of them contains another in either direction. A legacy Stop entry, which carries
@@ -396,9 +400,10 @@ $WIRING = @(
     # and is tracked by hook id, so the watcher cannot re-arm itself. Each Stop arms one. After a
     # delivery the session falls back to the drain until its next turn boundary.
     #
-    # RETIRED by owner ruling 2026-10-01 (BACKLOG #1215). The 2026-08-06 "NOT WIRED" decision in ADR 0161 stands, and
-    # that ADR records why. Retired means: the strip loop below still removes it from every root, -Status
-    # still reports it, and the install loop never adds it. KEEP THIS ROW. Strip and -Status walk only
+    # RETIRED by owner ruling 2026-10-01 (BACKLOG #1215), which upheld the 2026-08-06 "NOT WIRED"
+    # decision in ADR 0161. The owner reversed that for the tier on 2026-11-29 (ADR 0161, "Revived
+    # 2026-11-29"); this old row stays retired, and the OptIn rows below are the revival. Retired means
+    # the install loop never adds it; the header says which runs strip and report it. KEEP THIS ROW. Strip and -Status walk only
     # $WIRING, so deleting it would leave every copy already installed in place, and unreported.
     @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/mail-watch.ps1"; Timeout = 1200; Msg = "Watching for urgent mail"; Marker = $WAKE_MARKER; Shim = "wake"; Async = $true; Retired = $true }
 

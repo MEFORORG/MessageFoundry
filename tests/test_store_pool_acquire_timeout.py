@@ -499,7 +499,8 @@ class _SessionConn(_Conn):
         super().__init__("busy")
         self._statements = statements
 
-    def transaction(self) -> Any:
+    def transaction(self, *, isolation: str | None = None) -> Any:
+        # The session write's transaction names its isolation (BACKLOG #5737 item 1); unused here.
         from contextlib import asynccontextmanager
 
         @asynccontextmanager
