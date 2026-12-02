@@ -533,7 +533,9 @@ def _assert_safe_transport(base_url: str, *, allow_insecure: bool) -> bool:
         raise ApiError("refusing a base URL that does not parse as a URL.")
     scheme = url.scheme.lower()
     if scheme not in _ALLOWED_URL_SCHEMES:
-        found = f"scheme {scheme!r}" if scheme else "no scheme"
+        # The scheme is not quoted: the text in front of ':' is the URL's own, so a user name or
+        # password there would print (BACKLOG #5111).
+        found = "another scheme" if scheme else "no scheme"
         raise ApiError(
             f"refusing a base URL with {found}: this client permits only the "
             f"{' and '.join(sorted(_ALLOWED_URL_SCHEMES))} schemes."

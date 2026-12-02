@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -1313,9 +1314,8 @@ def test_auth_oidc_disabled_is_default(tmp_path: Path) -> None:
             _OIDC_ENV,
             "oidc_allowed_username_domains",
         ),
-        # a list of only blanks keeps a real ad_domain out, so this refusal fires with it set, as
-        # docs/CONFIGURATION.md says. Mutation: skip the refusal while the list is non-empty.
-        # Red: DID NOT RAISE.
+        # a list of only blanks is refused at its field with a real ad_domain set (BACKLOG #5131),
+        # as docs/CONFIGURATION.md says. Mutation: drop that refusal. Red: DID NOT RAISE.
         (
             _OIDC_AD + _OIDC_BLOCK + 'oidc_allowed_username_domains = ["   "]\n',
             _OIDC_ENV,
@@ -1876,6 +1876,7 @@ def test_cluster_acquire_delay_accepts_the_bound_itself() -> None:
 _VIP_PG = '[store]\nbackend = "postgres"\nserver = "pg"\ndatabase = "d"\nusername = "u"\n'
 _VIP_ON = _VIP_PG + "[cluster]\nenabled = true\n[cluster.vip]\nenabled = true\n"
 _VIP_USABLE = 'address = "192.0.2.50"\ninterface = "Ethernet0"\n'
+_IN_THIS_NETWORK = re.escape("cannot float between nodes: it is in 0.0.0.0/8")
 
 
 def test_vip_absent_section_is_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1969,10 +1970,14 @@ def test_vip_switched_off_block_is_a_no_op(
         ('interface = "Ethernet0"\nprefix = 24\n', "address is required"),
         ('address = "192.0.2"\ninterface = "Ethernet0"\nprefix = 24\n', "IPv4 address"),
         ('address = "2001:db8::50"\ninterface = "Ethernet0"\nprefix = 24\n', "IPv4 address"),
-        ('address = "127.0.0.1"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        ('address = "169.254.10.10"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        ('address = "224.0.0.251"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
-        ('address = "255.255.255.255"\ninterface = "Ethernet0"\nprefix = 24\n', "cannot float"),
+        ('address = "127.0.0.1"\ninterface = "Ethernet0"\nprefix = 24\n', "float.*it is loopback"),
+        ('address = "169.254.10.10"\ninterface = "Ethernet0"\nprefix = 24\n', "it is link-local"),
+        ('address = "224.0.0.251"\ninterface = "Ethernet0"\nprefix = 24\n', "it is multicast"),
+        ('address = "255.255.255.255"\ninterface = "Ethernet0"\nprefix = 24\n', "it is reserved"),
+        # The whole 0.0.0.0/8 block, not only 0.0.0.0 (BACKLOG #5132).
+        ('address = "0.0.0.0"\ninterface = "Ethernet0"\nprefix = 24\n', _IN_THIS_NETWORK),
+        ('address = "0.1.2.3"\ninterface = "Ethernet0"\nprefix = 24\n', _IN_THIS_NETWORK),
+        ('address = "0.255.255.254"\ninterface = "Ethernet0"\nprefix = 24\n', _IN_THIS_NETWORK),
         ('address = "192.0.2.0"\ninterface = "Ethernet0"\nprefix = 24\n', "network or broadcast"),
         ('address = "192.0.2.255"\ninterface = "Ethernet0"\nprefix = 24\n', "network or broadcast"),
         (_VIP_USABLE + "prefix = 0\n", "prefix must be 1-32"),
@@ -1997,6 +2002,17 @@ def test_vip_enabled_block_refuses_what_could_not_be_bound(
     cfg = _write(tmp_path / "messagefoundry.toml", _VIP_ON + lines)
     with pytest.raises(ValidationError, match=refusal):
         load_settings(config_path=cfg, environ={})
+
+
+def test_vip_first_address_past_the_this_network_block_loads(tmp_path: Path) -> None:
+    # The boundary control for the 0.0.0.0/8 refusals above (BACKLOG #5132): a check wider than the
+    # one block would refuse this too. A /32 has no network address to refuse, so the true first
+    # address past the block is the control. Built from its integer, so no routable literal sits in
+    # the tree.
+    first_past = str(ipaddress.IPv4Address(1 << 24))
+    lines = f'address = "{first_past}"\ninterface = "Ethernet0"\nprefix = 32\n'
+    cfg = _write(tmp_path / "messagefoundry.toml", _VIP_ON + lines)
+    assert load_settings(config_path=cfg, environ={}).cluster.vip.address == first_past
 
 
 def test_vip_release_grace_must_end_inside_the_fence_timeout(tmp_path: Path) -> None:
@@ -2496,12 +2512,14 @@ def test_a_missing_crl_path_is_refused_at_load_naming_its_own_setting(
     """harden_crl_check refuses a missing file too, but only when the hop's context is built, and
     until BACKLOG #299 its refusal began "[tls] crl file" for every caller. That sent an operator
     who mistyped [api].tls_client_crl_file to go and fix [tls].crl_file. The load-time refusal
-    names the setting the operator wrote, and nothing else but the path."""
-    absent = tmp_path / "absent-crl.pem"
+    names the setting the operator wrote, and since BACKLOG #5111 not the value, which has not
+    been shown to be a path."""
+    absent = tmp_path / "absent-crl-canary5111.pem"
     cfg = _write(tmp_path / "messagefoundry.toml", _toml(section, key, str(absent)))
     with pytest.raises(ValidationError) as excinfo:
         load_settings(config_path=cfg, environ={})
-    assert f"{name} path does not exist or is not a file: {str(absent)!r}" in str(excinfo.value)
+    assert f"{name} must be the path of an existing file" in str(excinfo.value)
+    assert "canary5111" not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(("section", "key", "name"), _CRL_KNOBS)

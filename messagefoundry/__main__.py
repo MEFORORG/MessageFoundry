@@ -5000,29 +5000,57 @@ def _serve(args: argparse.Namespace) -> int:
     # notifier now refuses to build, so this gate names the allowlist rather than reporting a
     # healthy channel. The test is alert_host_allowed, the one the build and every send apply. It
     # lives here and not in an AlertsSettings validator, so `messagefoundry check` does not catch it.
-    from messagefoundry.pipeline.alert_sinks import alert_host_allowed
+    from messagefoundry.pipeline.alert_sinks import (
+        alert_host_allowed,
+        configured_alert_transport_names,
+    )
 
     security_channel_ready = bool(
         settings.auth.notify_security_events
         and settings.alerts.email_smtp_host
         and settings.alerts.email_from
     )
-    if security_channel_ready and not alert_host_allowed(
+    # BACKLOG #6600: the [alerts] email transport, which carries at least the engine alerts and the
+    # credential reminders, dials the same relay. The lifespan builds it through
+    # notifier_from_settings, which refuses the relay with a ValueError the lifespan re-raises
+    # (unless an SMTP CA refusal already dropped the email transport): a traceback before the API
+    # listened, not a refusal naming the setting. So the gate covers it too.
+    # configured_alert_transport_names is the no-build mirror of that build's predicate.
+    alert_email_ready = "email" in configured_alert_transport_names(settings.alerts)
+    if (security_channel_ready or alert_email_ready) and not alert_host_allowed(
         settings.alerts.email_smtp_host or "", settings.alerts.smtp_allowed_hosts
     ):
-        # At every enforcement level and despite the waiver: the lifespan builds the security
-        # notifier on exactly this condition, and that build refuses the relay, so a start let
-        # through here would fail later, after the store opened. Refused here instead, naming the
-        # allowlist, so an operator is never told to configure an SMTP relay that is configured.
-        # The setting is named, never its value.
+        # At every enforcement level and despite the waiver: the lifespan builds each notifier on
+        # at least these conditions, and each build refuses the relay, so a start let through here
+        # would fail later. Refused here instead, naming the allowlist, so an operator is never
+        # told to configure an SMTP relay that is configured. The setting is named, never its
+        # value. Checked before the waiver's AUDIT line, so a start that never happens audits no
+        # waiver.
+        users: list[str] = []
+        if security_channel_ready:
+            users.append("the security notifier")
+        if alert_email_ready:
+            users.append("the alert notifier")
+        lead = (
+            "the out-of-band security-notification channel cannot send; refusing to start "
+            "(ASVS 6.3.5/6.3.7)"
+            if security_channel_ready
+            else "the [alerts] email transport cannot send; refusing to start"
+        )
+        # What was refused, why, and the primary remedy. The CLI names only that remedy; the
+        # full steps, including those to send no alert mail to the relay instead, live in the
+        # smtp_allowed_hosts row of the [alerts] table in docs/CONFIGURATION.md. One stderr line,
+        # so a line-oriented reader that keeps the error: line keeps the remedy too.
         print(
-            "error: the out-of-band security-notification channel cannot send; refusing to start "
-            "(ASVS 6.3.5/6.3.7). [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, "
-            "so the security notifier refuses to build and every notice to that relay would be "
-            "refused. List the relay in [alerts].smtp_allowed_hosts, or point "
-            "[alerts].email_smtp_host at a host it lists. [security].enforcement = warn and "
-            "[alerts].security_notifications_required=false do not admit it; to rely on the "
-            "pull-only feed instead, set that waiver and turn [auth].notify_security_events off.",
+            f"error: {lead}. [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, so "
+            f"{' and '.join(users)} would refuse to build and every message to that relay would "
+            "be refused, at every [security].enforcement level and whatever "
+            "[alerts].security_notifications_required says. "
+            "Remedy: check that [alerts].email_smtp_host (or MEFOR_ALERTS_EMAIL_SMTP_HOST; an "
+            "env var overrides the TOML) names the relay you meant; if it does, add that host to "
+            "[alerts].smtp_allowed_hosts (or MEFOR_ALERTS_SMTP_ALLOWED_HOSTS). The later start "
+            "checks still apply. To send no alert mail to it instead, see the smtp_allowed_hosts "
+            "row of the [alerts] table in docs/CONFIGURATION.md in the source repository.",
             file=sys.stderr,
         )
         return 2
@@ -14957,13 +14985,16 @@ def _ai_policy(args: argparse.Namespace) -> int:
     WHAT IT GUARANTEES, stated as what it is rather than as what it is not. This docstring said
     "Prints config only -- never message data (PHI-safe)" and nothing else. That sentence is TRUE --
     no HL7 reaches this function -- and it is what let a disclosure through review, because the value
-    that leaked was CONFIG, which the sentence says nothing about. So: NO MESSAGE DATA AND NO
-    CONFIGURED VALUE. On the success path that is the [ai] fields named in ``payload`` below; on the
-    failure path it is a field path and a message from
-    :func:`~messagefoundry.config.settings.settings_error_detail`, whose docstring carries the
-    argument for why ``str(exc)`` is not safe here. Measured at ``19c98e023``: this subcommand, on a
-    ``[store]`` missing ``server`` with ``MEFOR_STORE_PASSWORD`` set as it is on any server-DB node,
-    printed that password to the stdout the IDE's ``runJson`` bridge reads.
+    that leaked was CONFIG, which the sentence says nothing about. So: ON STDOUT, NO MESSAGE DATA,
+    and config only as follows. On the success path that is the [ai] fields named in ``payload``
+    below; on the failure path it is the text
+    :func:`~messagefoundry.config.settings.settings_error_detail` returns, which drops pydantic's
+    ``input`` but not a value an error's own message quotes. That function's docstring names at
+    least some messages that quote one, and carries the argument for not printing ``str(exc)``.
+    Stderr is not covered: the load's warnings go there, and some quote a configured value. Measured
+    at ``19c98e023``: this subcommand, on a ``[store]`` missing ``server`` with
+    ``MEFOR_STORE_PASSWORD`` set as it is on any server-DB node, printed that password to the stdout
+    the IDE's ``runJson`` bridge reads.
     ``tests/test_cli_ai_policy.py`` pins the absence with a planted secret and a control.
 
     ``OSError`` is in the catch for the reason ``_cluster_vip`` states at length: a
@@ -15024,7 +15055,8 @@ def _cluster_vip(args: argparse.Namespace) -> int:
     installer reads them, so ``test_cli_cluster_vip`` asserts them rather than leaving two fields in
     a machine contract with no reader at all.
 
-    Prints config only -- never message data (PHI-safe). Exit 2 and a ``{"error": ...}`` line on a
+    What it prints, and what that does not cover, is what :func:`_ai_policy` states for itself, with
+    ``payload`` below as the success path's fields. Exit 2 and a ``{"error": ...}`` line on a
     config that will not load, mirroring ``ai-policy``, so a caller parsing stdout as JSON sees the
     reason rather than an empty read. ``OSError`` is in the catch, and ``OSError`` is what the catch
     has to name: a ``--service-config`` that names a DIRECTORY passes ``Path.exists()`` and then
@@ -15034,14 +15066,16 @@ def _cluster_vip(args: argparse.Namespace) -> int:
     is an easy typo for the file inside the directory, and a traceback there would leave stdout empty
     and the caller reporting "printed nothing" instead of the reason.
 
-    THE ERROR IS RENDERED, NEVER STRINGIFIED. ``str(ValidationError)`` carries ``input_value=`` for
-    each failing field, and an ``after``-mode section validator's input is the whole section mapping
-    -- so a ``[store]`` missing ``server`` renders the env-supplied ``MEFOR_STORE_PASSWORD`` into
-    this line. The installer then puts that line in a ``throw`` (``Get-VipSettings``: "Could not read
-    [cluster.vip]: ..."), which lands in the operator's transcript and in whatever captured the
-    install. :func:`~messagefoundry.config.settings.settings_error_detail` gives the field path and
-    the message and no configured value; ``tests/test_cli_cluster_vip.py`` pins it with a planted
-    secret."""
+    A VALIDATION ERROR IS RENDERED, NEVER STRINGIFIED. ``str(ValidationError)`` carries
+    ``input_value=`` for each failing field, and an ``after``-mode section validator's input is the
+    whole section mapping -- so a ``[store]`` missing ``server`` renders the env-supplied
+    ``MEFOR_STORE_PASSWORD`` into this line. The installer then puts that line in a ``throw``
+    (``Get-VipSettings``: "Could not read [cluster.vip]: ..."), which lands in the operator's
+    transcript and in whatever captured the install.
+    :func:`~messagefoundry.config.settings.settings_error_detail` drops pydantic's ``input`` but not
+    a value an error's own message quotes, and its docstring names at least some messages that quote
+    one. ``tests/test_cli_settings_error_render.py`` pins the renderer on this
+    arm; ``tests/test_cli_cluster_vip.py`` pins the absence of a planted env secret."""
     from pydantic import ValidationError
 
     from messagefoundry.config.settings import load_settings, settings_error_detail

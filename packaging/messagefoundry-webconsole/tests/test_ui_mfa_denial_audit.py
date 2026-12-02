@@ -357,6 +357,9 @@ async def test_a_step_up_route_refusal_writes_an_mfa_denial_row(
 #: A connection name that puts its path past GET /ui/reauth's cap on ``next``.
 _LONG_NAME = "N" * 600
 
+#: A connection name of 150 CJK characters (U+4E2D), inside the cap on ``next`` unencoded.
+_CJK_NAME = "中" * 150
+
 
 @pytest.mark.parametrize(
     ("method", "path", "next_"),
@@ -393,6 +396,14 @@ _LONG_NAME = "N" * 600
         # An encoded letter names the page it was routed to. The path as sent, "/ui/users/%6eew",
         # would match the user-settings entry, which binds a grant, rather than the create form.
         pytest.param("GET", "/ui/users/%6eew", "/ui/users/new", id="encoded-letter"),
+        # A non-ASCII id is not percent-encoded before the cap on next. Encoded, each U+4E2D takes
+        # 9 characters, so 150 of them put the path past the cap and onto the account page.
+        pytest.param(
+            "POST",
+            f"/ui/dead-letters/{_CJK_NAME}/replay",
+            f"/ui/dead-letters/{_CJK_NAME}/replay",
+            id="non-ascii",
+        ),
         # A ".." segment, which the browser would remove before following the 303, and a path past
         # the cap on next, which GET /ui/reauth would answer with a 422: both land on the account page.
         pytest.param(

@@ -601,7 +601,9 @@ def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> N
     # BACKLOG #3780; _provider_reads counts either form). Since BACKLOG #3780 item 2 verify_mfa
     # reads it once itself, re-derived against the rows: for a directory account its in-queue
     # read stands in for the holder re-read the helper no longer runs for it, so it adds a
-    # refusal (lookup keys moved since the role test) and asks the lock before TOTP and the lapse.
+    # refusal (lookup keys moved since the role test, or the directory object id the lookup asked
+    # by moved before it; either ends that session, vault BACKLOG #8242 items 1 and 4) and asks the
+    # lock before TOTP and the lapse.
     # Both only add or reorder refusals; nothing is exempted, and the lockout feed below is pinned
     # as before.
     def _tree(func: object) -> ast.AST:
@@ -621,6 +623,56 @@ def test_the_rows_do_not_draw_the_directory_pathways_weaker_than_the_code() -> N
     ), (
         "verify_mfa's provider reads changed; re-derive the pathway rows, which say a directory "
         "account's TOTP leg feeds and meets the lockout."
+    )
+    # Vault BACKLOG #8242 item 5: the count above cannot tell a branch that exempts a directory
+    # account from one that adds a refusal. So verify_mfa's one branch on that reading is held to
+    # refuse, itself, on every check the local path after it refuses on: an ``if`` that returns on
+    # the lapse, one that returns on ``locked`` as ``_mfa_lock_refused`` set it, and one that
+    # returns on ``not ...totp_enabled``. A branch that dropped any of them would exempt a
+    # directory account. This reads the code's shape; the behaviour is pinned in
+    # tests/test_mfa_directory_recheck.py.
+    directory_branches = [
+        n
+        for n in ast.walk(verify_tree)
+        if isinstance(n, ast.If) and isinstance(n.test, ast.Name) and n.test.id == "directory"
+    ]
+    assert len(directory_branches) == 1, (
+        "verify_mfa no longer has exactly one `if directory:` branch; re-derive this guard and the "
+        "pathway rows it protects."
+    )
+    body = [n for stmt in directory_branches[0].body for n in ast.walk(stmt)]
+    refusing = [
+        n.test
+        for n in body
+        if isinstance(n, ast.If) and any(isinstance(b, ast.Return) for b in n.body)
+    ]
+    lock_set = any(
+        isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "locked" for t in n.targets)
+        and "_mfa_lock_refused" in _attrs(n.value)
+        for n in body
+    )
+    refuses = {
+        "the lapse": any("_mfa_lapsed" in _attrs(t) for t in refusing),
+        "the lock": lock_set
+        and any(isinstance(t, ast.Name) and t.id == "locked" for t in refusing),
+        "TOTP off": any(
+            isinstance(t, ast.UnaryOp)
+            and isinstance(t.op, ast.Not)
+            and isinstance(t.operand, ast.Attribute)
+            and t.operand.attr == "totp_enabled"
+            for t in refusing
+        ),
+    }
+    # An empty table would leave nothing to miss, so the absence assertion below would pass on it.
+    assert len(refuses) >= 3, (
+        f"the directory-branch guard checks {sorted(refuses)}, not the lapse, the lock and TOTP off."
+    )
+    missing = sorted(name for name, found in refuses.items() if not found)
+    assert not missing, (
+        f"verify_mfa's directory branch no longer refuses on {missing}, which the local path "
+        "refuses on, so it exempts a directory account; the pathway rows say it meets the same "
+        "checks."
     )
     assert "BACKLOG #2023" in _section(), (
         "the pathway section no longer names verify_mfa's directory check (BACKLOG #2023)."

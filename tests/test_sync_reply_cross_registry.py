@@ -18,6 +18,7 @@ from messagefoundry.config.models import ContentType, OrderingMode, RetryPolicy
 from messagefoundry.config.settings import DeliverySettings
 from messagefoundry.config.wiring import (
     Http,
+    InboundConnection,
     Registry,
     Rest,
     WiringError,
@@ -42,7 +43,7 @@ def _graph(
     ordering: OrderingMode | None = None,
     retry: RetryPolicy | None = None,
     outbound_name: str = "OB_PARTNER",
-) -> tuple[Registry, object]:
+) -> tuple[Registry, InboundConnection]:
     reg = Registry()
     ic = build_inbound_connection(
         "IB_HTTP",

@@ -1014,7 +1014,17 @@ from typing import Any
 #: Vault BACKLOG #3771: ``_reauth_redirect``'s default continuation is now the new
 #: ``_routed_path``, the decoded path the request was routed on, encoded once. The snapshot hashes
 #: the helpers a gate calls, so the digest moved. No engine surface changed. Re-derived with
-#: ``--write``, from ``4033184244d47e90`` to ``67ad337f8aa09bae``.
+#: ``--write``, from ``4033184244d47e90`` to ``be04f29ecb86c73b``.
+#:
+#: BACKLOG #6638: ``CoreHandlers`` gained ``refuse_connection_flag``, the engine's one flag-route
+#: scope refusal, which the console's flag route now calls in place of its own copy, so the console
+#: no longer imports ``api.message_scope.CONNECTION_DENIED_DETAIL`` (the blind spot the #3378 entry
+#: above names). ``AlertRuleInfo`` gained ``id_withheld``. Re-derived with ``--write``, from
+#: ``4033184244d47e90`` to ``649e40ac2b7f6902``.
+#:
+#: Merge of the #6638 entry with main after engine PR 3568 (#3771): each digest was derived without
+#: the other's change, so neither held for the merged surface. Re-derived with ``--write`` over
+#: both, from ``649e40ac2b7f6902`` and ``be04f29ecb86c73b`` to ``955191cd49e25c20``.
 #:
 #: Vault BACKLOG #3782: ``_fetch_site_lines_disagree`` became ``_header_lines_disagree``, read
 #: through the new ``request_header_line``, which ``_sec_fetch_site`` now calls, by
@@ -1023,14 +1033,14 @@ from typing import Any
 #: four ``Sec-Fetch-*`` headers, except those it passes to a sign-in leg; ``assert_same_origin``
 #: can defer its disagreeing-``Origin`` refusal to after a leg's audit row. The snapshot hashes
 #: the helpers a gate calls, so the digest moved. No engine surface changed. Re-derived with
-#: ``--write``, from ``67ad337f8aa09bae`` to ``8895dbe28921f586``.
+#: ``--write`` over main after engine PR 3568, from ``955191cd49e25c20`` to ``4123df668dd17f7c``.
 #:
 #: The digest below covers the surface DISCOVERED from the console's own imports and uses, which is
 #: strictly larger than the five hand-maintained tuples it replaced -- those had drifted, and the
 #: proof is that commit 40a4d5d9 added a REQUIRED ``UploadedFileList.scope`` field the console renders
 #: unconditionally while touching no seam file at all. Regenerate with
 #: ``python scripts/webconsole_seam_snapshot.py --write``; never hand-edit it to silence a gate.
-ENGINE_UI_SEAM: str = "8895dbe28921f586"
+ENGINE_UI_SEAM: str = "4123df668dd17f7c"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1126,6 +1136,10 @@ class CoreHandlers:
     # arrives once a shutdown's drain has begun or reaches the engine's write lock after that. One
     # still queued for that lock when its wait runs out is refused 503 instead.
     set_connection_flag: Callable[..., Awaitable[Any]]
+    # BACKLOG #6638: the flag routes' one scope refusal (``_refuse_connection_flag``), which the
+    # console runs on the form's raw direction before it validates the form, so a channel-scoped
+    # caller's bad name or direction is the audited 403 the JSON route gives.
+    refuse_connection_flag: Callable[..., Awaitable[Any]]
     # Dual-control approvals (ASVS 2.3.5, BACKLOG #1982): the console's Approvals page. The JSON
     # gates are require(APPROVALS_APPROVE) on the list and require_paced(APPROVALS_APPROVE) on
     # reject, so those /ui routes assert approvals:approve through require_ui, which paces a /ui

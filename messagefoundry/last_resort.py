@@ -9,20 +9,25 @@ awaited, any uncaught main-thread exception, and any exception that escapes a **
 genuinely-unhandled error can never escape as a raw traceback (which could quote a PHI-bearing
 argument) or die silently. It only fires for otherwise-unhandled errors; normal flow is untouched.
 
-The three hooks are separate stdlib surfaces and installing one does not cover another: the asyncio
-loop handler sees only loop tasks/callbacks, ``sys.excepthook`` only the main thread, and
-``threading.excepthook`` only the others.
+The four hooks are separate stdlib surfaces and installing one does not cover another: the asyncio
+loop handler sees only loop tasks/callbacks, ``sys.excepthook`` only the main thread,
+``threading.excepthook`` only the others, and ``sys.unraisablehook`` only an exception Python had
+nowhere to raise, such as one from a ``__del__`` or a collected generator's ``finally``.
 """
 
 from __future__ import annotations
 
+import contextvars
 import logging
+import os
 import sys
 import threading
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.redaction import safe_exc
+from messagefoundry.secretscrub import scrub_credentials
 
 if TYPE_CHECKING:  # annotations only -- see the runtime note on install_loop_exception_handler
     import asyncio
@@ -163,3 +168,122 @@ def install_thread_excepthook() -> None:
     """Replace ``threading.excepthook`` so an exception escaping a non-main thread is logged
     PHI-redacted instead of printed as a raw traceback to stderr."""
     threading.excepthook = _thread_excepthook
+
+
+def _frame_place(tb: TracebackType) -> str:
+    code = tb.tb_frame.f_code
+    return f"{code.co_qualname} ({os.path.basename(code.co_filename)}:{tb.tb_lineno})"
+
+
+def _where(unraisable: sys.UnraisableHookArgs) -> str:
+    """Where an unraisable exception was raised: the outermost and innermost frames' qualified
+    function names, file names and lines. That is code, never data. Python passes ``object=None``
+    for a ``__del__``, a generator's ``finally`` and a weakref callback, and puts the place in
+    ``err_msg``, which can hold an object's ``repr``, so the traceback is read instead. The
+    outermost frame is the finalizer that owned the raise, and the innermost the code that raised,
+    which can be a library function the finalizer called."""
+    tb = unraisable.exc_traceback
+    if tb is not None:
+        outer = tb
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        if tb is outer:
+            return _frame_place(tb)
+        return f"{_frame_place(outer)} -> {_frame_place(tb)}"
+    owner = unraisable.object
+    return "<unknown>" if owner is None else f"an object of type {type(owner).__qualname__}"
+
+
+def _unraisablehook(unraisable: sys.UnraisableHookArgs) -> None:
+    """``sys.unraisablehook``: report an exception Python could not raise, PHI-redacted (BACKLOG
+    #4035).
+
+    Python sends here an exception it has nowhere to raise: at least one from a ``__del__``, from a
+    generator's ``finally`` run when the generator is collected, from a weakref callback, from an
+    audit hook, or from an ``atexit`` callback. The stdlib default writes the exception's text and
+    traceback to stderr, and either can quote a value the code was holding. A refused ``accepts=``
+    verdict's ``finally`` is one such case (``config.wiring.accepts_verdict``). This writes ONE line
+    to the same stderr instead: the type and the redacted text from :func:`safe_exc`, and the place
+    by :func:`_where`, never by ``err_msg`` or an object's ``repr``, which is author code and can
+    render a field value. The line never reaches a log handler, so it then takes one of the
+    handlers' passes itself, :func:`~messagefoundry.secretscrub.scrub_credentials`, run in a fresh
+    context so a caller's DSN-reading switch does not narrow it. It does NOT take every pass a
+    handler applies: at least the query-parameter pass and the binary-carriage pass are not run,
+    and a private-key block's body is not masked, because :func:`safe_exc` has already rewritten
+    the block's markers before any key-block pass can find them. CR,
+    LF and the other control characters are escaped, so the line stays one line. Where the stream
+    refuses a character, as a strict cp1252 stream does, the line is written again as ASCII with
+    backslash escapes rather than dropped.
+
+    IT WRITES TO STDERR, NOT THROUGH ``logging``, AND AT ONCE. Python calls it wherever a
+    collection or a decref lands, which can be inside code holding a lock that is not reentrant,
+    such as a ``queue.Queue``'s in the log forwarder; a log call from there could wait on its own
+    thread forever. A buffered stream raises on a reentrant write rather than waiting, which is the
+    path the stdlib default takes too. Writing at once, rather than from a reporter thread, keeps a
+    report made during interpreter shutdown, and keeps the order the default had relative to other
+    stderr output, so a report can follow a child's last line of its own: see
+    :data:`messagefoundry.pipeline._config_preflight.SUMMARY_PREFIX`. The cost is that a configured log handler, the forwarder included,
+    does not see the line. Where stderr is None, as under ``pythonw``, nothing is written, as with
+    the default.
+
+    It never raises: a raise from here would reach the stdlib default, which prints it raw. Any
+    failure to render, a ``BaseException`` from author code included, leaves a fixed line naming
+    no value, and a failed write is dropped. Like the default, this reports and returns, so the
+    exception is still ignored. A ``MemoryError``, ``SystemExit`` or ``KeyboardInterrupt`` that
+    arrives here is reported and does not end the process."""
+    try:
+        exc = unraisable.exc_value
+        text = safe_exc(exc) if exc is not None else unraisable.exc_type.__name__
+        line = scrub_log_argument(
+            contextvars.Context().run(
+                scrub_credentials,
+                f"last-resort: unraisable exception in {_where(unraisable)}: {text}",
+            )
+        )
+    except BaseException:  # noqa: BLE001 - never-raise: see the docstring
+        line = "last-resort: unraisable exception (its text and place could not be rendered)"
+    stream = sys.stderr
+    if stream is None:
+        return
+    try:
+        try:
+            stream.write(line + "\n")
+        except UnicodeEncodeError:
+            stream.write(line.encode("ascii", "backslashreplace").decode("ascii") + "\n")
+        stream.flush()
+    except Exception:  # noqa: BLE001, S110 - never-raise: a closed or reentered stream drops the line
+        pass
+
+
+def install_unraisablehook() -> None:
+    """Route an unraisable exception through :func:`_unraisablehook` in place of the stdlib default.
+
+    It replaces only the stdlib default, ``sys.__unraisablehook__``, or None, which makes Python use
+    the same raw writer. A hook anyone else put in, such as a test runner's or an embedding host's,
+    is left alone, and so is this one when it is already in. The remote-debug guard's quiet wrapper
+    goes on at import of ``messagefoundry.__main__``, before :func:`run_cli
+    <messagefoundry.cli_common.run_cli>` runs, and it hands every report but its own refusal to the
+    hook it wraps. So where it stands, the default beneath it is replaced, through
+    :func:`messagefoundry.remotedebug.put_beneath_quiet_wrapper`, and the wrapper stays in front.
+    That module is read from ``sys.modules`` rather than imported: where nothing loaded it, no
+    wrapper of it can stand, and the tray, which does not import it, pays nothing for it."""
+    if sys.unraisablehook is None or sys.unraisablehook is sys.__unraisablehook__:
+        sys.unraisablehook = _unraisablehook
+        return
+    remotedebug = sys.modules.get("messagefoundry.remotedebug")
+    if remotedebug is not None:
+        remotedebug.put_beneath_quiet_wrapper(_unraisablehook)
+
+
+def install_process_hooks() -> None:
+    """Install the three process-wide last-resort hooks: ``sys.excepthook``, ``threading.excepthook``
+    and ``sys.unraisablehook``.
+
+    :func:`run_cli <messagefoundry.cli_common.run_cli>` calls this for every command line. So does
+    each shipped process that does not go through it: at least the sandbox worker child, the
+    supervisor's config-preflight child and the tray (BACKLOG #4035). The loop handler is per loop
+    and is installed by :func:`run_guarded` and the API lifespan instead. The three are looked up on
+    this module at call time, so a test that patches one of them here still reaches this call."""
+    install_excepthook()
+    install_thread_excepthook()
+    install_unraisablehook()

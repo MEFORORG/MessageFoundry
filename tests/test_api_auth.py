@@ -1032,14 +1032,13 @@ async def test_create_user_route_refuses_a_site_context_word(engine: Engine) -> 
         assert chosen.status_code == 422
         # A generator that can only produce the site's term cannot issue a credential: the create
         # answers 503 naming the setting, and writes no account.
-        real_secrets = service_module.secrets
-        service_module.secrets = SimpleNamespace(  # type: ignore[assignment]
-            token_urlsafe=lambda n=None: "zq-globex-" + "v" * 40
-        )
-        try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                service_module,
+                "secrets",
+                SimpleNamespace(token_urlsafe=lambda n=None: "zq-globex-" + "v" * 40),
+            )
             refused = await c.post("/users", headers=h, json=body)
-        finally:
-            service_module.secrets = real_secrets  # type: ignore[assignment]
         assert refused.status_code == 503
         assert "password_extra_context_words" in refused.json()["detail"]
         assert await service.store.get_user_by_username("siteterm") is None
@@ -1608,7 +1607,10 @@ async def test_audit_export_moves_the_idle_clock_once_a_quarter_window_since_the
         auth_routes, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
     )
     activity: list[bool] = []
-    real_recheck = auth_routes.recheck_standing
+    # auth_routes binds this same function at import; the monkeypatch below replaces its name.
+    from messagefoundry.api.security import recheck_standing as real_recheck
+
+    assert vars(auth_routes)["recheck_standing"] is real_recheck
 
     async def recording(service: AuthService, *args: Any, **kwargs: Any) -> Any:
         activity.append(bool(kwargs.get("activity")))
@@ -1684,7 +1686,8 @@ def test_externally_managed_predicate_mirrors_service_not_local_gate() -> None:
     # ``== AD``. An ``== AD`` check would wave a future third provider (e.g. "oidc") straight through
     # a ceremony the service then rejects, diverging the two layers. Assert the branch is taken for
     # *every* non-LOCAL provider, and only skipped for LOCAL.
-    from messagefoundry.api.auth_routes import AuthProvider, _externally_managed
+    from messagefoundry.api.auth_routes import _externally_managed
+    from messagefoundry.auth import AuthProvider
 
     # LOCAL — the one provider these ceremonies are FOR — is not externally managed.
     assert _externally_managed(AuthProvider.LOCAL) is False
@@ -1736,7 +1739,7 @@ async def test_admin_write_is_pace_limited_but_reads_are_not(engine: Engine) -> 
     await _add(service, "adm", Role.ADMINISTRATOR)
     async with _client(engine, service) as c:
         h = _auth((await _login(c, "adm")).json()["token"])
-        body = {"entries": []}
+        body: dict[str, list[object]] = {"entries": []}
         assert (await c.put("/ad-group-map", json=body, headers=h)).status_code == 200  # 1
         assert (await c.put("/ad-group-map", json=body, headers=h)).status_code == 200  # 2
         throttled = await c.put("/ad-group-map", json=body, headers=h)  # 3 — over the floor
@@ -1769,7 +1772,7 @@ async def test_admin_write_floor_has_headroom_over_a_legit_burst(
     async with _client(engine, service) as c:
         token = (await _login(c, "adm")).json()["token"]
         h = _auth(token)
-        body = {"entries": []}
+        body: dict[str, list[object]] = {"entries": []}
         _r, token = await _reauth(c, token)
         assert _r.status_code == 200  # uncounted (not a step-up route)
         h = _auth(token)  # the re-auth re-keyed the session (ASVS 7.2.4)
@@ -1804,7 +1807,7 @@ async def test_the_403_reauth_retry_burst_passes_at_the_default_floor(
     )
     defaults = AuthSettings()
     await _add(service, "adm", Role.ADMINISTRATOR)
-    body = {"entries": []}
+    body: dict[str, list[object]] = {"entries": []}
     async with _client(engine, service) as c:
         token = (await _login(c, "adm")).json()["token"]
         # Ten writes first, so the burst below lands on the last two slots of the budget.
@@ -3208,11 +3211,13 @@ async def _move_deadline_to(engine: Engine, user_id: str, deadline: float) -> No
 
     The gate reads the wall clock, so moving the stamp it measures from is the only way to drive it
     to a chosen boundary on the engine's own arithmetic."""
-    await engine.store._db.execute(
+    store = engine.store
+    assert isinstance(store, MessageStore)
+    await store._db.execute(
         "UPDATE users SET password_changed_at=? WHERE id=?",
         (deadline - _EXPIRY_HOURS * 3600, user_id),
     )
-    await engine.store._db.commit()
+    await store._db.commit()
 
 
 async def _stored_deadline(engine: Engine, user_id: str) -> float:
