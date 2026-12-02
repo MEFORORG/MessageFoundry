@@ -75,13 +75,17 @@ this line.**
   and refuses it with the same 403. Any other route gets it flagged and refuses it with the same
   403 at the form-POST origin check, or after the audit row it wrote before, as for disagreeing
   `Origin` lines below and at each `auth.mfa_denied` row of the second-factor gate; the
-  middleware answers any response a route did not refuse with that 403. Disagreeing `Origin`
+  middleware answers with that 403 any response other than a 403, and any fault, from such a
+  route. Disagreeing `Origin`
   lines whose first line the origin check accepts are refused the same way on
   `POST /ui/oidc/start`; on at least `POST /ui/login`, `POST /ui/mfa`, `POST /ui/reauth`,
-  `POST /ui/reauth/webauthn`, `POST /ui/reauth/oidc`, a pending session's refused write and a
-  write refused from a new address, the leg runs as before, so a row such as
+  `POST /ui/reauth/webauthn`, a pending session's write its route's own pending check refuses and
+  a write refused from a new address, the leg runs as before, so a row such as
   `auth.login_failed`, `auth.mfa_failed`, `auth.reauth`, `auth.webauthn_failed`, `auth.mfa_denied`
-  or `auth.new_address_reverify_required` is still written, and the 403 then replaces its answer.
+  or `auth.new_address_reverify_required` is still written, and the 403 then replaces its answer;
+  a refusal the leg raises itself, such as a 429, goes out as it is. `POST /ui/reauth/oidc` runs
+  as before up to its confinement exits and is refused before it claims a continuation or stages
+  a flow.
   A repeated session cookie on `POST /ui/login` is still the 400 before the password check. Where
   that leg handed the browser a session, the sign-in's new one or the second-factor check's or
   step-up's re-keyed one, it is signed out first, so a refused check or re-authentication that

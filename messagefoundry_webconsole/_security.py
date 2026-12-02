@@ -228,6 +228,7 @@ and requires each one here.
 
 from __future__ import annotations
 
+import logging
 import secrets
 
 from starlette.datastructures import MutableHeaders
@@ -244,6 +245,8 @@ from ._auth import (
     security_headers_context,
 )
 from ._html import reset_csp_nonce, set_csp_nonce
+
+_log = logging.getLogger(__name__)
 
 #: The route (registered in :mod:`.routes.core`) the browser POSTs CSP violation reports to, and the
 #: ``Reporting-Endpoints`` group name that references it.
@@ -463,7 +466,7 @@ class UiFetchMetadataMiddleware:
             # Lander hold on PR 3569: the route refuses it after the row it wrote before #3782,
             # and the backstop refuses whatever no route did.
             scope[FLAGGED_LINES_SCOPE_KEY] = refusal
-            await self.app(scope, receive, _refusing_unrefused(send, refusal))
+            await _serve_flagged(self.app, scope, receive, send, refusal)
             return
         # By name, never by position, so reordering the walk cannot hand one header's value to
         # another's check.
@@ -505,35 +508,35 @@ class UiFetchMetadataMiddleware:
         return _is_safe_top_level_navigation(site, mode, dest, user, method)
 
 
-def _refusing_unrefused(send: Send, refusal: str) -> Send:
-    """``send``, except that a response a flagged request's route did not refuse is replaced by the
-    flag's 403 (Lander hold on PR 3569). A route's own 403 goes out as it is: it refused, and it may
-    carry headers of its own, such as a cleared session cookie. Any other answer, its headers
-    included, is dropped, so a flagged request is never served."""
-    replaced = False
+async def _serve_flagged(
+    app: ASGIApp, scope: Scope, receive: Receive, send: Send, refusal: str
+) -> None:
+    """Run a flagged request's route, answering with the flag's 403 wherever the route did not
+    refuse it (Lander hold on PR 3569). A route's own 403 goes out as it is: it refused, and it
+    may carry headers of its own, such as a cleared session cookie. Any other answer, its headers
+    included, is dropped, so a flagged request is never served; so is a fault the route raises
+    before it answered, which is logged here and refused rather than turned into a 500."""
+    started = replaced = False
 
     async def wrapped(message: Message) -> None:
-        nonlocal replaced
+        nonlocal started, replaced
         if replaced:
             return
-        if message["type"] == "http.response.start" and message.get("status") != 403:
-            replaced = True
-            body = refusal.encode("utf-8")
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 403,
-                    "headers": [
-                        (b"content-type", b"text/plain; charset=utf-8"),
-                        (b"content-length", str(len(body)).encode("latin-1")),
-                    ],
-                }
-            )
-            await send({"type": "http.response.body", "body": body, "more_body": False})
-            return
+        if message["type"] == "http.response.start":
+            started = True
+            if message.get("status") != 403:
+                replaced = True
+                await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
+                return
         await send(message)
 
-    return wrapped
+    try:
+        await app(scope, receive, wrapped)
+    except Exception:
+        if started:
+            raise
+        _log.exception("a /ui route faulted on a request refused for disagreeing header lines")
+        await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
 
 
 class UiSecurityHeadersMiddleware:

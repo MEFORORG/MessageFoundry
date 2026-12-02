@@ -22,6 +22,7 @@ import pytest
 from _ui_clients import PW, SAME_ORIGIN, held_totp_code, provision
 from _webui_support import _client, _service
 from fastapi import FastAPI
+from starlette.types import Message, Receive, Scope, Send
 
 import messagefoundry_webconsole._auth as ui_auth
 from messagefoundry.api import create_app
@@ -334,6 +335,63 @@ async def test_a_page_no_route_refuses_with_disagreeing_mode_lines_is_still_refu
         assert control.status_code == 200, control.status_code
         r = await c.get("/ui/messages", headers=_MODES)
     assert r.status_code == 403 and r.text == _MODE_REFUSAL, (r.status_code, r.text)
+
+
+async def test_a_signed_in_write_with_disagreeing_mode_lines_is_refused_before_its_handler(
+    engine: Engine,
+) -> None:
+    """RED when: a signed-in session's flagged write runs its handler and is only then answered
+    with the middleware's 403, so the write is done though the browser sees it refused.
+
+    Control: the same delete, without the second line, removes the preset."""
+    service = await _service(engine)
+    user_id = await provision(service, "op", [Role.OPERATOR.value])
+    async with _client(engine, service) as c:
+        r = await c.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.status_code == 303, r.text
+        for name in ("kept", "control"):
+            r = await c.post(
+                "/ui/messages/search/presets",
+                data={"name": name, "content": "DOE"},
+                headers=SAME_ORIGIN,
+            )
+            assert r.status_code == 303, r.text
+        ids = {p["name"]: p["id"] for p in await engine.store.list_search_presets(user_id)}
+        delete = "/ui/messages/search/presets/{}/delete"
+        r = await c.post(delete.format(ids["control"]), headers=SAME_ORIGIN)
+        assert r.status_code == 303, r.text
+        r = await c.post(delete.format(ids["kept"]), headers=_MODES)
+    assert r.status_code == 403 and _MODE_REFUSAL in r.text, (r.status_code, r.text)
+    left = {p["name"] for p in await engine.store.list_search_presets(user_id)}
+    assert left == {"kept"}, left
+
+
+async def test_a_flagged_request_whose_route_faults_is_refused_not_a_500() -> None:
+    """RED when: a flagged request whose route raises before answering leaves the middleware as
+    the fault, which the server turns into a 500, where the previous head refused it with a 403
+    before the route ran."""
+
+    async def faulting(scope: Scope, receive: Receive, send: Send) -> None:
+        raise RuntimeError("synthetic route fault")
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope: Scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/ui/messages",
+        "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in _MODES],
+    }
+    await UiFetchMetadataMiddleware(faulting)(scope, receive, send)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    assert (start["status"], body.decode()) == (403, _MODE_REFUSAL)
 
 
 async def test_a_wrong_code_with_disagreeing_origin_lines_is_audited_then_refused(
