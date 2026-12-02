@@ -722,6 +722,13 @@ SITES: dict[str, Site] = {
         "can reach the join (vault BACKLOG #2595).",
         "messagefoundry/engine_secrets.py::open_secrets_directory",
     ),
+    "messagefoundry/engine_secrets.py::_link_above": Site(
+        1,
+        REVIEWED,
+        "Rebuilds the operator's own MEFOR_SECRETS_DIRECTORY path one of its own parts at a time, "
+        "from its anchor down, to lstat each folder above it; it adds no part the path lacks and "
+        "opens nothing (vault BACKLOG #4708).",
+    ),
     "messagefoundry/restricted_file.py::_posix_parent": Site(
         1,
         INTERNAL,
