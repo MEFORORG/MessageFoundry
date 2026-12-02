@@ -1279,6 +1279,87 @@ def test_a_reset_is_a_failure_whatever_the_replies() -> None:
         assert invariants.judge(reset, expected=2).problem.startswith("reset"), replies
 
 
+class _FailingSendSocket:
+    """A connected socket whose send fails at ``fail_on`` after the engine already wrote
+    ``replies``; the read then ends in a close, or in a reset when ``end_reset``. Only the calls
+    exchange makes."""
+
+    def __init__(self, fail_on: str, replies: bytes, *, end_reset: bool = False) -> None:
+        self.fail_on = fail_on
+        self.pending = [replies] if replies else []
+        self.end_reset = end_reset
+        self.calls: list[str] = []
+
+    def __enter__(self) -> _FailingSendSocket:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def settimeout(self, timeout: float) -> None:
+        return None
+
+    def sendall(self, data: bytes) -> None:
+        if self.fail_on == "sendall":
+            raise BrokenPipeError(32, "Broken pipe")
+
+    def shutdown(self, how: int) -> None:
+        self.calls.append("shutdown")
+        if self.fail_on == "shutdown":
+            raise ConnectionResetError(104, "Connection reset by peer")
+
+    def recv(self, size: int) -> bytes:
+        self.calls.append("recv")
+        if self.pending:
+            return self.pending.pop(0)
+        if self.end_reset:
+            raise ConnectionResetError(104, "Connection reset by peer")
+        return b""
+
+
+def _exchange_over(
+    monkeypatch: pytest.MonkeyPatch, sock: _FailingSendSocket, wire: bytes
+) -> Exchange:
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: sock)
+    return WireMLLPDriver("127.0.0.1", 1, timeout=1.0).exchange(wire)
+
+
+@pytest.mark.parametrize("fail_on", ["sendall", "shutdown"])
+def test_a_failed_send_still_reads_the_replies_already_sent(
+    monkeypatch: pytest.MonkeyPatch, fail_on: str
+) -> None:
+    """BACKLOG #7333: a send that failed returned RESET at once, so a NAK the engine wrote before
+    it stopped reading went unread. The replies are drained now; the outcome stays a reset, which
+    judge still fails, but the acknowledgement it carried is read and counted."""
+    payload = frames(_first(3, "none").data)[0]
+    nak = _plain_ack(payload, "AR")
+    sock = _FailingSendSocket(fail_on, frame(nak))
+    exchange = _exchange_over(monkeypatch, sock, frame(payload))
+    assert exchange.outcome == RESET, exchange
+    assert exchange.replies == (nak,)
+    assert exchange.detail.startswith("send failed:") and "; then" not in exchange.detail
+    # Exactly one half-close, before the drain: after a failed send, so a peer still reading sees
+    # end-of-stream; after a failed half-close, not again.
+    assert sock.calls[0] == "shutdown" and sock.calls.count("shutdown") == 1, sock.calls
+    judgement = invariants.judge(exchange, expected=1)
+    assert judgement.problem.startswith("reset: send failed")
+    assert [ack.code for ack in judgement.acks] == ["AR"]
+    # With nothing sent back, the reset reads as before.
+    bare = _exchange_over(monkeypatch, _FailingSendSocket(fail_on, b""), frame(payload))
+    assert (bare.outcome, bare.replies) == (RESET, ())
+    assert bare.detail.startswith("send failed:") and "; then" not in bare.detail
+    # A drain that itself ends in a reset keeps the reply it read, and says so once.
+    reset = _exchange_over(
+        monkeypatch, _FailingSendSocket(fail_on, frame(nak), end_reset=True), frame(payload)
+    )
+    assert (reset.outcome, reset.replies) == (RESET, (nak,))
+    assert reset.detail.endswith("; then reset"), reset.detail
+    # A drain cut off inside a reply frame names that, beside the send failure.
+    cut = _exchange_over(monkeypatch, _FailingSendSocket(fail_on, frame(nak)[:-2]), frame(payload))
+    assert (cut.outcome, cut.replies) == (RESET, ())
+    assert "; then malformed: the engine closed inside a reply frame" in cut.detail
+
+
 def test_decode_frames_cuts_at_the_byte_that_trips_the_cap() -> None:
     """The cut is the over-cap frame's start block, plus the cap's worth of payload, plus the byte
     the decoder refuses: held to the decoder itself, so the cut neither stops short of the trip,
