@@ -162,6 +162,8 @@ async def test_an_outage_refuses_the_route_with_a_503_and_pages_without_a_seal_f
     assert refused.value.status == 503
     assert refused.value.headers is not None and "Retry-After" in refused.value.headers
     assert pages == [TRANSIT_OUTAGE_SUBJECT]
+    # The best-effort row is written after the 503; let it land before reading the audit log.
+    assert await gate.drain(_BOUND_SECONDS) == []
     assert await _rows(store, AUTHORITY_SEAL_UNVERIFIABLE_ACTION, "a-1") == []
     assert await _rows(store, AUTHORITY_SEAL_FAILED_ACTION, "a-1") == []
     assert _sql(path, "SELECT status FROM pending_approvals WHERE id=?", ("a-1",)) == [
@@ -262,6 +264,7 @@ async def test_an_outage_names_no_refusal_and_no_outcome(
             await gate.list_executing()
     finally:
         backend.down = False
+    assert await gate.drain(_BOUND_SECONDS) == []
     assert len(reasons) == 1
     warnings = [
         r.getMessage()

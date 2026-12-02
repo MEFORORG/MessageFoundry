@@ -3398,9 +3398,11 @@ class ApprovalGate:
                 alert_key=alert_key,
             )
         )
-        self._inflight[task] = approval_id
+        # The scrubbed id, as every log line here uses: drain() and the orphan log print it, and
+        # it comes from a row whose seal went unchecked.
+        self._inflight[task] = ref
         task.add_done_callback(self._forget)
-        task.add_done_callback(lambda t: _log_orphaned_write(t, approval_id))
+        task.add_done_callback(lambda t: _log_orphaned_write(t, ref))
 
     async def _approval_seal_failed(self, approval_id: str) -> None:
         """Report a request whose row failed its integrity seal (BACKLOG #2592): a WARNING, an
