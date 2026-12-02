@@ -3284,8 +3284,8 @@ def _open_confined(
     ``unverified``, where given, opts in to trusting a handle whose final path cannot be read (vault
     BACKLOG #6573); the file connector never passes it. On Windows the root is then held and
     refused if it names another path too, as each folder below it is (:func:`_win_hold_dirs`); a
-    root that cannot be held for any other reason raises :class:`_RootUnheld`, except a code in
-    ``_WIN_UNSUPPORTED``, which is raised as it came, as a step of the open. Once the file is
+    root that cannot be held for any other reason raises :class:`_RootUnheld`, keeping the hold's
+    codes, so a caller can tell a code in ``_WIN_UNSUPPORTED`` apart. Once the file is
     open, each held folder, the root included, is checked again by its handle before it is
     released, and the file is refused if any of them now names another path
     (:func:`_win_open_confined_rechecked`). That re-check sees one instant, so at least these go
@@ -3315,8 +3315,6 @@ def _open_confined(
             except _Unconfined:
                 raise
             except OSError as exc:
-                if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
-                    raise  # the volume does not do what the hold asked: a step of the open
                 raise _RootUnheld.from_error(exc) from exc
             try:
                 fd = _win_open_confined_rechecked(root_real, parts, access)

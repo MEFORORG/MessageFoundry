@@ -3818,6 +3818,10 @@ def _open_config_file(
     except (_Unconfined, _Replaced):
         return "passed-over"
     except _RootUnheld as exc:
+        if getattr(exc, "winerror", None) in _WIN_UNSUPPORTED:
+            # The volume does not do what the hold asked: the volume is asked, as for any step of
+            # the open, and a refusal names the config dir, whose step it was.
+            return _open_where_no_link_can_be(path, base, root_real, exc.error, dir_step=True)
         # Another process holding the config dir open for delete, say: the fault is the dir's.
         # A dir gone since the listing leaves its files gone too, but a step of the hold can
         # report a name it did not find although the dir is there, so the dir is screened again.
@@ -3862,7 +3866,7 @@ def _open_config_file(
 
 
 def _open_where_no_link_can_be(
-    path: Path, base: Path, root_real: Path, exc: OSError
+    path: Path, base: Path, root_real: Path, exc: OSError, *, dir_step: bool = False
 ) -> tuple[int, _Unchecked] | Literal["gone", "passed-over"]:
     """The config file ``path``, whose confined open failed with ``exc``, a code that says the
     volume does not do what a step of the open asked, opened by name as it was before vault
@@ -3871,11 +3875,19 @@ def _open_where_no_link_can_be(
     volume answered, not through ``base`` again. Nothing is held, so at least a folder above
     ``root_real``, or ``root_real`` itself, swapped for a link before the open is still followed.
     A volume that reports it holds reparse points, or whose answer cannot be read, fails the
-    backup, naming the file, the cause and the remedy. The error keeps ``exc``'s codes. Its fixed
-    text is short, so with a file name of up to about 60 characters the remedy survives the
-    200-character cut an alert and the audit row make; a longer name pushes the remedy past it."""
-    name = scrub_log_argument(path.relative_to(base).as_posix())
-    what = f"config file {name} not added"
+    backup, naming the file, the cause and the remedy; where ``dir_step`` says the step was the
+    hold of the config dir, it names the config dir instead, after the cause and the remedy. The
+    error keeps ``exc``'s codes. Its fixed text is short, so with a file name of up to about 60
+    characters the remedy survives the 200-character cut an alert and the audit row make; a
+    longer name pushes the remedy past it."""
+    name = _rel_name(path, base)
+
+    def refused(reason: str) -> OSError:
+        if dir_step:
+            where = scrub_log_argument(str(base))
+            return _refusal(exc, "config dir not held", reason, where)
+        return _error_like(exc, f"config file {name} not added", reason)
+
     try:
         flags = _win_volume_flags(root_real)
     except OSError as query_exc:
@@ -3883,14 +3895,14 @@ def _open_where_no_link_can_be(
             f"volume link support unreadable ({_error_code(query_exc)}); "
             "use local NTFS or ReFS or include_config = false"
         )
-        raise _error_like(exc, what, reason) from query_exc
+        raise refused(reason) from query_exc
     if flags & _FILE_SUPPORTS_REPARSE_POINTS:
         # A local filter driver, or a share's client, refused the step.
         reason = (
-            "volume can hold links yet refused a no-link open; "
+            "volume holds links but refused a no-link open; "
             "fix its filter or share, or include_config = false"
         )
-        raise _error_like(exc, what, reason) from exc
+        raise refused(reason) from exc
     try:
         fd = os.open(
             root_real.joinpath(*path.relative_to(base).parts),

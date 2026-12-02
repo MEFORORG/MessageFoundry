@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from messagefoundry.config.settings import BackupSettings, StoreSettings
+from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.pipeline.cluster import NullCoordinator
 from messagefoundry.pipeline.dr_backup import BackupError, BackupResult, BackupRunner, _day_key
 from messagefoundry.store import MessageStore
@@ -1914,7 +1915,7 @@ async def test_an_unsupported_open_step_on_a_volume_that_may_hold_links_fails_th
     if sys.platform == "win32":  # POSIX keeps no Windows code on an OSError it builds
         assert "WinError 50" in text
     if volume == "holds-links":
-        assert "can hold links" in text and "filter or share" in text
+        assert "holds links" in text and "filter or share" in text
     else:
         assert "unreadable (WinError 5)" in text and "NTFS or ReFS" in text
 
@@ -2035,6 +2036,32 @@ async def test_a_root_hold_the_volume_does_not_support_asks_the_volume_like_any_
         "config/sub/secret.txt",
         "config/swapped.toml",
     ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the root hold is Windows-only")
+@pytest.mark.parametrize("volume", ["holds-links", "query-fails"])
+async def test_a_root_hold_the_volume_does_not_support_on_a_volume_that_may_hold_links_names_the_dir(
+    tmp_path, key_b64, monkeypatch, volume
+) -> None:
+    """When the hold of the config dir fails with a code saying the volume does not do what it
+    asked, and the volume reports it holds reparse points or its answer cannot be read, the
+    backup fails naming the config dir, whose step it was, after the cause and the remedy, and
+    not the first file, whose fault it is not (vault BACKLOG #6573). Before, the text named
+    ``feed.py``."""
+    cfg, _host = _config_for_a_swap(tmp_path)
+    failed = _fail_the_root_hold(monkeypatch, _os_error(22, "Not supported", 50))
+    answer: int | OSError = 0x80 if volume == "holds-links" else _os_error(5, "denied", 5)
+    asked = _fake_volume_flags(monkeypatch, answer)
+    with pytest.raises(BackupError) as raised:
+        await _pass_with_bytes(tmp_path, key_b64, cfg)
+    assert failed and asked == [cfg.resolve()], "the fault ran"
+    text = str(raised.value)
+    assert text.startswith("OSError: [WinError 50] config dir not held: volume "), text
+    assert "include_config = false" in text and "feed.py" not in text
+    # The dir comes after the remedy; the 200-character cut drops this test's long path whole.
+    err = raised.value.__cause__
+    assert isinstance(err, OSError)
+    assert str(err).endswith(f"include_config = false: {scrub_log_argument(str(cfg))}"), err
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the root hold is Windows-only")

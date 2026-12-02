@@ -401,12 +401,13 @@ def test_the_opt_in_names_the_root_when_another_handle_holds_it_open_for_delete(
 
 @_WINDOWS_ONLY
 @_VOLUME_CODES
-def test_a_root_hold_the_volume_does_not_support_is_raised_as_it_came(
+def test_a_root_hold_the_volume_does_not_support_is_raised_as_the_roots_keeping_its_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winerror: int
 ) -> None:
     """A hold of the root that fails with a code saying the volume does not do what it asked is
-    a step of the open like any other, so it is raised as it came, not as the root's own fault,
-    and the caller can ask the volume whether it holds reparse points."""
+    raised as the root's, keeping that code, so the caller can both ask the volume whether it
+    holds reparse points, as for any step of the open, and name the root rather than the file
+    when the answer fails the backup."""
     root = tmp_path / "config"
     root.mkdir()
     (root / "a.toml").write_bytes(b"own")
@@ -419,4 +420,5 @@ def test_a_root_hold_the_volume_does_not_support_is_raised_as_it_came(
         fd, _st = file_mod._open_confined(root / "a.toml", root, root.resolve(), unverified=[])
         os.close(fd)
     assert getattr(raised.value, "winerror", None) == winerror
-    assert not isinstance(raised.value, file_mod._RootUnheld)
+    assert isinstance(raised.value, file_mod._RootUnheld)
+    assert getattr(raised.value.error, "winerror", None) == winerror
