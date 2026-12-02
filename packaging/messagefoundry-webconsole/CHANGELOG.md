@@ -54,8 +54,8 @@ this line.**
   refused.** The fetch-metadata middleware kept the last line of each `Sec-Fetch-*` header, while
   the Kerberos and OIDC sign-in routes read the first `Sec-Fetch-Mode` line, so two checks could
   rule on different values of one request: `GET /ui/sso`, cross-site, with `Sec-Fetch-Mode: cors`
-  then `navigate`, passed the middleware and was refused by the route. Neither let through a
-  request the other refused. The middleware now refuses lines of one `Sec-Fetch-*` header that
+  then `navigate`, passed the middleware and was refused by the route. Both checks must pass, so
+  no request got through that either refused. The middleware now refuses lines of one `Sec-Fetch-*` header that
   carry different values with a 403, as it did for `Sec-Fetch-Site`, and the sign-in routes and
   the form-POST origin check read through one helper that refuses the same way, `Origin`
   included. Repeated lines with one value are that value. The middleware answers such a request
