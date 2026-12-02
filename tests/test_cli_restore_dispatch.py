@@ -141,6 +141,23 @@ def _refusal(capsys) -> str:
     return captured.err
 
 
+def _cleanup_report(capsys, dest: Path) -> str:
+    """The report of a restore that COMPLETED but whose staging teardown failed (BACKLOG #5097),
+    returning its stderr half.
+
+    Not a refusal, so not :func:`_refusal`: the restore is in place, so stdout carries the same
+    summary a whole restore prints, the restored path, the session count and the re-apply notice,
+    and stderr carries the leftover under a header that does not say the restore failed."""
+    captured = capsys.readouterr()
+    _assert_phi_free(captured.out, captured.err)
+    assert f"OK: restored {dest}" in captured.out, captured.out
+    assert "newest audit row in it" in captured.out, captured.out
+    assert RESTORE_ROLLBACK_NOTICE in captured.out, captured.out
+    assert "restore failed" not in captured.err, captured.err
+    assert "restore completed, cleanup failed (cleanup): the restore completed" in captured.err
+    return captured.err
+
+
 def _assert_phi_free(out: str, err: str) -> None:
     """Neither stream carries PHI.
 
@@ -1028,8 +1045,8 @@ def test_restore_keeps_a_whole_restore_when_its_staging_teardown_fails(
     # Reported, as a refusal line and not a traceback, under a kind that does not say the restore
     # failed -- because it did not.
     assert rc == 1
-    err = _refusal(capsys)
-    assert "restore failed (cleanup)" in err and "staging directory" in err, err
+    err = _cleanup_report(capsys, dest)
+    assert "staging directory" in err, err
     # The restore is whole, and no rollback ran. Two detectors on one event: the spy records a
     # rollback whether or not it deleted anything, and the file check catches one the spy missed.
     assert dest.is_file() and (config_dest / "feed.py").is_file()
@@ -2136,8 +2153,8 @@ def test_a_whole_restore_whose_staged_name_survives_is_never_truncated(
         _hold(mp, _is_staged_store)
         mp.setattr(dr_backup, "_truncate_unfollowed", _truncate_ignoring_links)
         rc = main(["restore", archive, "--to", str(dest), "--service-config", toml])
-    err = _refusal(capsys)
-    assert rc == 1 and "restore failed (cleanup)" in err, err
+    err = _cleanup_report(capsys, dest)
+    assert rc == 1, err
     assert "extracted_store.db (the restored store, not truncated)" in err, err
     assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
     (leftover,) = dest.parent.glob("mefor-restore-*")
@@ -2185,7 +2202,7 @@ def test_a_later_sweep_never_touches_a_staged_store_an_earlier_restore_spared(
         _restore_staging_that_cannot_be_removed(mp)
         _hold(mp, _is_staged_store)
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) == 1
-    assert "restore failed (cleanup)" in _refusal(capsys)
+    _cleanup_report(capsys, dest)
     (leftover,) = dest.parent.glob("mefor-restore-*")
     staged = leftover / "extracted_store.db"
     size = staged.stat().st_size
@@ -2990,7 +3007,7 @@ def test_a_release_whose_spare_check_raises_still_unlocks_and_tears_down(
         mp.setattr(dr_backup, "_spare_records", fails)
         mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", ())
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) == 1
-    assert "restore failed (cleanup)" in _refusal(capsys)
+    _cleanup_report(capsys, dest)
     assert any("could not check its spares" in m for m in errors.messages), errors.messages
     (leftover,) = dest.parent.glob("mefor-restore-*")
     # The teardown ran: the archive was emptied and the directory re-marked for the next sweep.
@@ -3466,3 +3483,53 @@ def test_restore_refuses_a_snapshot_with_no_table(tmp_path: Path) -> None:
     # Against nonzero counts the same file is data loss, and the reason must still say so.
     with pytest.raises(dr_backup.BackupError, match=_MISMATCH):
         dr_backup._verify_extracted_store(snap, {"row_counts": {"messages": 5, "queue": 0}})
+
+
+def test_a_completed_restore_whose_cleanup_fails_reports_what_it_restored_in_json(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097: a cleanup failure after a whole placement used to read "restore failed
+    # (cleanup)", with no audit time, session count or re-apply notice, so a scripted caller had
+    # nothing telling it the restored store's rolled-back accounts needed review. The error object
+    # now carries the whole restore's own summary beside the leftover.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    with pytest.MonkeyPatch.context() as mp:
+        _restore_staging_that_cannot_be_removed(mp)
+        _hold(mp, _is_staged_store)
+        rc = main(["restore", archive, "--to", str(dest), "--service-config", toml, "--json"])
+    captured = capsys.readouterr()
+    _assert_phi_free(captured.out, captured.err)
+    assert rc == 1
+    payload = _json_line(captured.out)
+    assert payload["code"] == "cleanup"
+    assert payload["error"].startswith("restore completed, cleanup failed (cleanup): "), payload
+    restored = payload["restored"]
+    assert restored["store"] == str(dest)
+    assert restored["rollback_notice"] == RESTORE_ROLLBACK_NOTICE
+    assert restored["sessions_revoked"] == 0
+    assert "last_audit_at" in restored and "archive_created_at" in restored
+    assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
+    (leftover,) = dest.parent.glob("mefor-restore-*")
+    shutil.rmtree(leftover)
+
+
+def test_an_os_error_the_primitive_does_not_translate_is_a_refusal_line(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097: `_restore` had no OSError arm, so an unreadable archive or destination met
+    # before the staging starts reached the dispatch floor rather than a refusal line.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError(13, "Access is denied", str(dest))
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(dr_backup, "_refuse_existing_destination", unreadable)
+        rc = main(["restore", archive, "--to", str(dest), "--service-config", toml])
+    err = _refusal(capsys)
+    assert rc == 1
+    assert "error: restore failed (os): PermissionError" in err, err
+    assert "Traceback" not in err, err
+    assert not dest.exists()
