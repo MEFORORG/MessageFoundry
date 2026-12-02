@@ -17,7 +17,8 @@
     Test-PresentOrThrow, Get-EntriesOrThrow (both moved here from remove.ps1, which dot-sources this file
     for them), Get-ReflogLastEntry, Get-WorktreeActivity (occupancy signal 2; prune-merged.ps1's header
     says what it can and cannot see), Test-WorktreeClean, Get-HiddenWorkReasons, Get-SetGitRedirects, Get-TipHolders, Test-ClaudeManagedPath,
-    Get-FlaggedFileCount, Get-WorkingTreeActivity, Get-WorktreeOnlyCommitCount, Read-CoordRecord,
+    Get-FlaggedFileCount, Get-WorkingTreeActivity, $WORKING_TREE_ACTIVITY_CACHE_CAP, Get-TreeActivity
+    (moved here from prune-merged.ps1, #8251 item 44), Get-WorktreeOnlyCommitCount, Read-CoordRecord,
     Get-ClaimedWorktreeIndex, Test-RegistryPresentOrThrow, Get-AllocationRefusal, Get-TreeClaimsDirs
     and Get-OwnershipHolds (moved here from finished-worktree-removal.ps1, so hygiene-report.ps1 reads
     them too), Get-FlaggedFiles,
@@ -82,10 +83,12 @@ $ACTIVITY_MTIME_FILES = @('index', 'HEAD', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_ED
 #: all they share.
 $WORKING_TREE_ACTIVITY_CACHES = @('.pytest_cache', '.ruff_cache', '.mypy_cache')
 
-#: The most entries one of those caches may hold and still be dated. Past it a cache is not sampled,
-#: so its tree cannot be dated: Get-WorkingTreeActivity returns $null and remove.ps1 refuses. One
-#: number, so a tree one route reads as undatable the other does not date and remove (#8251 item 45:
-#: remove.ps1 capped at 5000 where the others capped at 2000).
+#: The most one of those caches may hold and still be dated. Past it a cache is not sampled, so its
+#: tree cannot be dated: Get-WorkingTreeActivity returns $null and remove.ps1 refuses. The two count
+#: differently: Get-WorkingTreeActivity counts files, and remove.ps1 counts files and folders, so a
+#: cache Get-WorkingTreeActivity cannot date remove.ps1 cannot date either, and remove.ps1 alone may
+#: refuse a cache of many folders. #8251 item 45: remove.ps1 capped at 5000, so it dated and removed
+#: trees whose caches held 2001 to 5000 files, which the other removals cannot date.
 $WORKING_TREE_ACTIVITY_CACHE_CAP = 2000
 
 #: The ignored entries a removal may delete without asking: a `git status --porcelain --ignored` line

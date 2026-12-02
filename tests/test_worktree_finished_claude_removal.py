@@ -1623,8 +1623,16 @@ def test_the_tree_activity_reading_has_one_definition_both_removals_call() -> No
     worktree = ROOT / "scripts" / "worktree"
     definition = re.compile(r"^\s*function\s+Get-TreeActivity\b", re.M | re.I)
     defined_in = sorted(
-        p.name for p in worktree.glob("*.ps1") if definition.search(p.read_text(encoding="utf-8"))
+        p.relative_to(ROOT).as_posix()
+        for p in (ROOT / "scripts").rglob("*.ps1")
+        if definition.search(p.read_text(encoding="utf-8"))
     )
-    assert defined_in == ["worktree-gates.ps1"], defined_in
+    assert defined_in == ["scripts/worktree/worktree-gates.ps1"], defined_in
     for name in ("prune-merged.ps1", "finished-worktree-removal.ps1"):
         assert "Get-TreeActivity -Path" in (worktree / name).read_text(encoding="utf-8"), name
+    # The hand-combined reads are gone from the removal's refusal, which now reads the shared one.
+    src = HELPER.read_text(encoding="utf-8")
+    body = re.search(r"^function Get-ContentRefusal \{.*?^\}", src, re.M | re.S)
+    assert body, "the instrument found no Get-ContentRefusal"
+    for direct in ("Get-WorktreeActivity", "Get-WorkingTreeActivity"):
+        assert direct not in body.group(0), direct

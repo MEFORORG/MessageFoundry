@@ -942,8 +942,9 @@ if ($stateFiles.Count -eq 0) {
 # nothing else). The worktree's
 # `.git` file is a pointer, like `gitdir`.
 # A cache too big to read to the end cannot be dated, so it refuses rather than samples. The cap is
-# worktree-gates.ps1's, the one Get-WorkingTreeActivity reads to, so a tree the other removals cannot
-# date is not dated here either (#8251 item 45: this copy capped at 5000). A lost cap refuses.
+# worktree-gates.ps1's, the one Get-WorkingTreeActivity reads to. This counts files and folders where
+# that counts files, so a tree the other removals cannot date is not dated here either (#8251 item
+# 45: this copy capped at 5000). A lost cap refuses.
 $treeCacheCap = $WORKING_TREE_ACTIVITY_CACHE_CAP
 if (-not ($treeCacheCap -is [int]) -or $treeCacheCap -lt 1) {
     throw "The cache cap (worktree-gates.ps1) is not set, so the tree's last activity is unknown. Nothing was removed."
