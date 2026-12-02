@@ -152,6 +152,28 @@ def test_a_redirector_shape_after_another_prefix_is_not_read_as_a_share(answer: 
     contains a redirector-shaped run further on is still a folder. A search for the shape anywhere
     in the answer would read these as shares and pass them."""
     assert engine_secrets._drive_stands_for_a_folder(answer, "Z:") is True
+    # Control: the same redirector run with the prefix taken off is a share, so the prefix alone
+    # is what makes the answer a folder.
+    share = answer[answer.index("\\Device\\LanmanRedirector") :]
+    assert engine_secrets._drive_stands_for_a_folder(share, "Z:") is False
+
+
+@pytest.mark.parametrize(
+    ("answer", "letter", "a_folder"),
+    [
+        ("\\Device\\LanmanRedirector\\;Z:000000000001a2b3\\host\\share", "z:", False),
+        ("\\Device\\LanmanRedirector\\;z:000000000001a2b3\\host\\share", "z:", False),
+        ("\\Device\\LanmanRedirector\\;Y:000000000001a2b3\\host\\share", "z:", True),
+        # A Kelvin sign casefolds to 'k', but is no drive letter.
+        ("\\Device\\LanmanRedirector\\;\u212a:000000000001a2b3\\host\\share", "K:", True),
+    ],
+)
+def test_the_redirector_letter_is_compared_case_blind_and_ascii_only(
+    answer: str, letter: str, a_folder: bool
+) -> None:
+    """The drive asked about may be spelled in lower case (``z:\\secrets``); the redirector's own
+    letter is read as ``A`` to ``Z`` only."""
+    assert engine_secrets._drive_stands_for_a_folder(answer, letter) is a_folder
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="a stream part is a Windows path spelling")

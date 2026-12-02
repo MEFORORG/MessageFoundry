@@ -215,7 +215,9 @@ _DRIVE_LETTER = re.compile(r"(?:[\\/]{2}[?.][\\/])?([A-Za-z]:)")
 
 #: A mapped network drive's answer: its redirector, ``\;``, the drive letter it maps (captured, for
 #: the caller to compare), a hexadecimal logon id and ``\``. Applied with ``.match``, from the start.
-_REDIRECTOR = re.compile(r"\\Device\\[^\\]+\\;([A-Za-z]:)[0-9A-Fa-f]+\\", re.IGNORECASE)
+#: ``re.ASCII`` keeps the case-blind letter to ``A`` to ``Z``, as ``_DRIVE_LETTER`` reads it: a
+#: Kelvin sign or long s would otherwise match and casefold to ``k`` or ``s``.
+_REDIRECTOR = re.compile(r"\\Device\\[^\\]+\\;([A-Za-z]:)[0-9A-Fa-f]+\\", re.IGNORECASE | re.ASCII)
 
 #: The remedy a junction, link, mounted volume or ``subst`` drive on the directory's path ends with.
 _REAL_PATH: Final = (
