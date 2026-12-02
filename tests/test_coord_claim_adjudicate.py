@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1297,6 +1298,44 @@ def test_a_clone_of_this_repository_spelled_another_way_still_refuses(
     sign = "has the same origin" if spelling == "file-url" else "messagefoundry/__main__.py"
     assert sign in combined, combined
     assert '"claims"' not in proc.stdout, combined
+
+
+# Above the suite's 60 s per-test watchdog, so the 120 s bound below is the one that reports.
+@pytest.mark.timeout(180)
+def test_a_multi_megabyte_ledger_is_indexed_in_bounded_time(repo: Path, tmp_path: Path) -> None:
+    """The real ledger is tens of MB with thousands of headings. A per-heading Match on the whole
+    string cost about 0.73 s a call there, so the index would have taken hours; every other fixture
+    here is a few rows long and cannot see that. A few MB keeps this run short when the index is one
+    pass, and well past the bound when it is one Match per heading."""
+    filler = "body line of a long ledger row that pads it out\n" * 8
+    body = "".join(f"## {n}. Row {n}\n\n> {PRIORITIZED} open\n\n{filler}\n" for n in range(1, 8000))
+    body += f"## 8000. The last row\n\n> {SHIPPED} shipped\n\nbody\n"
+    assert len(body.encode("utf-8")) > 3_000_000
+    backlog(repo, body)
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "8000", tmp_path / "gone", "seat")
+    started = time.monotonic()
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(repo / "scripts" / "coord" / "claim-adjudicate.ps1"),
+            "-Json",
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    elapsed = time.monotonic() - started
+    assert proc.returncode == 0, proc.stderr
+    assert elapsed < 120, elapsed
+    claims = {c["key"]: c for c in json.loads(proc.stdout)["claims"]}
+    assert claims["8000"]["verdict"] == "SUPERSEDED"
+    assert claims["8000"]["banner"] == "CLOSED/shipped"
 
 
 def _write_fetch_head(vault: Path, url: str, age_hours: float = 0, sha: str = "") -> None:

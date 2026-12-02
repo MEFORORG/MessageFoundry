@@ -447,15 +447,13 @@ function Get-ItemIndex {
     if ($null -ne $script:itemIndex) { return $script:itemIndex }
     $index = @{}
     # [0-9], not \d: .NET's \d takes any script's digits, which ConvertTo-ItemNumber cannot fold.
-    $numberedHeading = [regex]'\G##\s+(?<n>[0-9]+)\.\s'
     foreach ($f in $corpusFiles) {
         $text = $corpus[$f]
         $heads = [regex]::Matches($text, '(?m)^##\s')
-        for ($i = 0; $i -lt $heads.Count; $i++) {
-            $m = $numberedHeading.Match($text, $heads[$i].Index)
-            if (-not $m.Success) { continue }
+        # Two whole-text passes, merged here: a per-heading Match on the 40 MB string costs seconds a call under pwsh.
+        $j = 0
+        foreach ($m in [regex]::Matches($text, '(?m)^##\s+(?<n>[0-9]+)\.\s')) {
             # The next heading after this one's own `## N. `, as the per-key search measured it.
-            $j = $i + 1
             while ($j -lt $heads.Count -and $heads[$j].Index -lt $m.Index + $m.Length) { $j++ }
             $end = if ($j -lt $heads.Count) { $heads[$j].Index } else { $text.Length }
             $n = ConvertTo-ItemNumber $m.Groups['n'].Value
