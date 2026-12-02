@@ -517,13 +517,13 @@ NOT_GUARDED = {
     "hooks/precompact-reprime.ps1": "reader, project hook",
     "hooks/worktree_gate.ps1": "reader; writes only its own log, outside mefor-coord",
     "worktree/prune-merged.ps1": "reader; decides about this clone's worktrees only",
-    # A project hook a cloud session loads. Of mefor-coord it reads only pr-state.json, and it
-    # records a stop only through decision.ps1, which carries the refusal; the hook skips that call
-    # under CLAUDE_CODE_REMOTE (pinned by test_afk_tripwire.py's
-    # test_a_cloud_session_is_told_but_writes_no_record). It breaks the readers' rule above on
-    # purpose: a refusal would switch off every stop it makes in a VM, those that never read
-    # mefor-coord included. The cost is a known fail-open: a VM has no cache, so the red-main stop
-    # never fires there, and absent means unknown, not main green.
+    # A project hook a cloud session loads. Today it reads pr-state.json from mefor-coord, and it
+    # writes its records of each hit only through decision.ps1, which carries the refusal and which
+    # the hook skips under CLAUDE_CODE_REMOTE (test_afk_tripwire.py pins the skip for a detection).
+    # A refusal of its own would switch off every stop it makes in a VM, those that never read
+    # mefor-coord included. Its red-main stop fails open on any clone whose cache is absent,
+    # unreadable or lacks mainRedSince, a VM included: absent means unknown, not main green. While
+    # nothing writes mainRedSince, as the hook's header says, that stop fires on no clone at all.
     "hooks/afk-tripwire.ps1": "reader of mefor-coord; a refusal would disable its other stops",
     # Reads only this machine's own OFF switch (ADR 0212), whose absence is the right answer in a VM
     # too, and judges worktrees of this clone. The New-Item line it names is header prose for a person.
