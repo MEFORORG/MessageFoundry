@@ -958,11 +958,12 @@ def _with_keyword_budget(source: str, budget: int, replacement: str) -> str:
     return changed
 
 
-# Three runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
-@pytest.mark.timeout(600)
+# Five runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
+@pytest.mark.timeout(960)
 @pytest.mark.parametrize("shape", sorted(_KEYWORD_GLUED_SHAPES))
 def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str) -> None:
-    """The keyword passes must stop within their budget on a 64K keyword-glued command.
+    """The keyword passes must stop within their budget on a 64K keyword-glued command, on the least
+    of up to three readings.
 
     The real budget's reading alone proves nothing on a runner fast enough to finish under it, so
     the control is scaled to the runner. A copy with no budget measures what the passes spend here;
@@ -975,9 +976,20 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str
     assert budget <= 2000, f"the keyword budget is {budget} ms, over the hold's ceiling"
     command = _keyword_glued_command(shape)
     assert 65_000 < len(command) <= 65_536
-    spent = _keyword_clock_ms(source, command)
-    assert spent < budget + _KEYWORD_OVERRUN_MS, (
-        f"the keyword passes ran {spent} ms, past {budget} ms and {_KEYWORD_OVERRUN_MS} ms of room"
+    # Judge the least of up to three readings. A stall on a shared runner after the budget expires
+    # only adds time, and a guard that ignored its budget would overrun every time: with no budget,
+    # the least of three read 3593 ms here and 9446 on the quoted shape (local, 2026-12-02). An
+    # overrun on only some runs can pass. Hosted windows-2025 runs read 2519 to 2636 ms on no-quote
+    # that day, on changes nowhere near the guard; that a stall caused them is inferred.
+    line = budget + _KEYWORD_OVERRUN_MS
+    readings: list[int] = []
+    for _ in range(3):
+        readings.append(_keyword_clock_ms(source, command))
+        if readings[-1] < line:
+            break
+    assert min(readings) < line, (
+        f"the keyword passes ran {readings} ms, each past {budget} ms and "
+        f"{_KEYWORD_OVERRUN_MS} ms of room"
     )
     control = _keyword_clock_ms(_with_keyword_budget(source, budget, "[long]::MaxValue"), command)
     assert control >= _KEYWORD_CONTROL_FLOOR_MS, (
