@@ -101,7 +101,8 @@ def _load_site_prefixes() -> tuple[str, ...]:
 
 
 #: Field-anchored site-code detector (``fullmatch`` on a whole component, so a coincidental site-code
-#: run inside a longer timestamp/order number is left alone, unlike the publish gate's broad catch-all).
+#: run inside a longer timestamp/order number is left alone where the part holds no escape
+#: character, unlike the publish gate's broad catch-all; see :func:`_reads_as_site_code`).
 #: Built from the externalized prefixes; ``_NEVER`` when none are configured. Recomputed by
 #: :func:`reload_site_prefixes`; read as a stable public contract by the leak-check bridge.
 _SITE_PREFIXES: tuple[str, ...] = ()
@@ -713,9 +714,9 @@ def _reads_as_site_code(part: str, seps: Seps, field_sep: str) -> bool:
     consumer can take (BACKLOG #5632): as written, trimmed, with its invisible characters dropped
     (:func:`dropped`), split at each invisible character, or any of :func:`decoded_readings`.
     Each reading must be a site code whole, by ``fullmatch``. A part with no escape character is
-    not split on whitespace, so a site-code run inside a longer value, such as ``Call 971234
-    today``, reads as no site code. A part that holds one is also read split on
-    whitespace and on escaped delimiters, so ``Call 971234 today\\.br\\`` reads as a site code,
+    not split on whitespace or punctuation, so a site-code run inside a longer value, such as
+    ``Call 971234 today``, reads as no site code. A part that holds one is also read split as
+    :func:`decoded_readings` splits it, so ``Call 971234 today\\.br\\`` reads as a site code,
     and :func:`scrub_site_codes` then replaces the whole part. A part that holds one is also read
     as written, split at the escape character, each piece trimmed and read whole, and each
     escape body further split at every character that is not a digit: a raw viewer, or a
@@ -783,9 +784,9 @@ def scrub_site_codes(value: str, keyer: Keyer, seps: Seps) -> str:
     """Field-anchored site-code safety pass (ADR 0030 §5): replace any **whole component or
     subcomponent** that is a site code with a fabricated non-site code of the same width, leaving a
     coincidental site-code run inside a longer value with no escape character (timestamps, order
-    numbers) untouched. In a part that holds an escape character, a site-code run that whitespace
-    or an escaped delimiter sets apart counts, and the whole part, free text included, becomes
-    digits (:func:`_reads_as_site_code`). Applied
+    numbers) untouched. In a part that holds an escape character, a site-code run that at least
+    whitespace or punctuation sets apart counts (:data:`_SPLIT_CLASS`), and the whole part, free
+    text included, becomes digits (:func:`_reads_as_site_code`). Applied
     to every field as a net under the rule map, since a site code can lurk in an unexpected field.
     A no-op when no site-code prefix is configured (a token-less build; the rule map remains the
     primary control).
@@ -828,7 +829,8 @@ def scrub_site_codes(value: str, keyer: Keyer, seps: Seps) -> str:
 
     def _component(comp: str) -> str:
         # The whole-component reading is decided on the component as received: replacing a
-        # subcomponent first can remove the escape that makes the component split on whitespace,
+        # subcomponent first can remove the escape that makes the component split on whitespace
+        # and punctuation,
         # which would leave a code in a sibling subcomponent, as in ``Call 971234&97\X31\234``.
         if seps.subcomponent in comp and _reads_as_site_code(comp, seps, field_sep):
             return _fake(comp)
@@ -1021,13 +1023,16 @@ def decoded_readings(
     as written themselves.
 
     With ``resplit`` each reading is also split again on the message's delimiters, its field
-    separator, its escape character, whitespace and every invisible character, and each piece is
-    a reading too: a consumer that unescapes the part sees an escaped delimiter as a real one,
-    stops at a control character such as ``\\X00\\``, and :func:`unescape` writes a break
-    command such as ``\\.br\\`` as a space where the engine writes a line break. The site-code
-    check takes it, since a site code is digits only, so a word split out of free text is no
-    false hit. The MRN-typed check does not: a split-out word ``MR`` or ``Mr`` in ordinary text,
-    such as ``PET\\T\\MR`` or ``MR BRAIN W\\T\\WO``, would refuse the message."""
+    separator, its escape character and every character of :data:`_SPLIT_CLASS`, whitespace and
+    punctuation among them, and each piece is a reading too: a consumer that unescapes the part sees an escaped delimiter as a real
+    one, stops at a control character such as ``\\X00\\``, and :func:`unescape` writes a break
+    command such as ``\\.br\\`` as a space where the engine writes a line break. A reader sees a
+    code set apart by punctuation as by a space, so ``Call 971234, today\\.br\\`` splits out
+    ``971234`` (BACKLOG #5654). The site-code check takes it, since a site code is digits only, so
+    a word split out of free text is no hit; a number that punctuation sets apart, such as the
+    tail of ``ORD-971234``, can be, and the scrub then replaces the whole part. The MRN-typed
+    check does not take it: a split-out word ``MR`` or ``Mr`` in ordinary text, such as
+    ``PET\\T\\MR`` or ``MR BRAIN W\\T\\WO``, would refuse the message."""
     escape = seps.escape
     if not escape or escape not in part:
         return []
@@ -1039,9 +1044,13 @@ def decoded_readings(
     ):
         candidates = [decoded, dropped(decoded, keep)]
         if resplit:
-            # An invisible character becomes a space first, so the one class splits on it too.
+            # Split twice: with each invisible character made a space, so the class splits on it,
+            # and with each one dropped, so a code an invisible character interleaves, such as
+            # ``97\XAD\1234, today``, is whole in one piece. ``breaks`` stays beside the class
+            # for a declared delimiter that is itself a letter or a digit (BACKLOG #5540).
             spaced = "".join(" " if _is_invisible(c) else c for c in decoded)
-            candidates += re.split(f"[{breaks}{_TRIM_CLASS}]", spaced)
+            for text in (spaced, dropped(decoded, keep)):
+                candidates += re.split(f"[{breaks}{_SPLIT_CLASS}]", text)
         forms.extend(trim(form) for form in candidates)
     return list(dict.fromkeys(forms))
 
@@ -1075,9 +1084,12 @@ _DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
-#: The split class besides the delimiters: whitespace, which :func:`decoded_readings` maps every
-#: invisible character to before it splits.
-_TRIM_CLASS = "\\s"
+#: The split class besides the delimiters: every character that is not a word character by
+#: Python's Unicode rule (``str.isalnum``), and the underscore. That takes whitespace, which
+#: :func:`decoded_readings` maps every invisible character to, ASCII and most other punctuation,
+#: symbols and combining marks; it does not take a modifier letter such as U+02BC or a numeric
+#: such as a superscript two, which ``isalnum`` counts (BACKLOG #5654).
+_SPLIT_CLASS = "\\W_"
 
 
 def _is_invisible(char: str) -> bool:
@@ -1234,7 +1246,9 @@ def message_has_site_code(text: str, rules: tuple[FieldRule, ...] = ()) -> bool:
     :func:`_reads_as_site_code` takes — the field-anchored leak-check that matches the scrub (ADR
     0030 §5). Using ``fullmatch`` per component (not a broad
     substring search) means a value that merely *contains* a site-code run — a timestamp, a fabricated
-    date, a long order number — is not falsely flagged, while a genuine scrub *miss* still is. Falls
+    date, a long order number — is not flagged, while a genuine scrub *miss* still is. In a part
+    that holds an escape character a run that punctuation sets apart does count, such as the tail
+    of ``ORD-971234``, and so does a decimal's integer part (:func:`_reads_as_site_code`). Falls
     back to a broad search only for unstructured (no-MSH) text. Always False when no site-code prefix
     is configured.
 
@@ -1273,7 +1287,8 @@ def scrub_message_site_codes(text: str, keyer: Keyer, rules: tuple[FieldRule, ..
     a site code on any reading :func:`scrub_site_codes` names, anywhere in the message — the net under the rule map for a site code lurking in an
     unexpected field. MSH-1 (field separator) and MSH-2 (encoding characters) are left untouched so
     the header stays parseable. The broad, unanchored catch-all stays in the publish leak-gate as
-    defense-in-depth; here we never over-redact a coincidental site-code run inside a longer value.
+    defense-in-depth; here we never over-redact a coincidental site-code run inside a longer value
+    in a part with no escape character.
 
     ``rules`` are the rules the adapter just applied. A field they filled with the ``DATE`` kind is
     left as it is; :func:`_date_output_test` says why, and what that lets through.
