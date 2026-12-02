@@ -447,7 +447,7 @@ the [ADR 0154 amendment of 2026-11-04](adr/0154-synchronous-captured-downstream-
 | `tls_cert_file` | both | — | **in:** the server-identity cert (required when `tls`). **out:** a client cert for mTLS (optional). PEM path. |
 | `tls_key_file` | both | — | private key for `tls_cert_file`. |
 | `tls_ca_file` | both | — | trust anchor — **in:** verify client certs (opt-in mTLS → require a client cert); **out:** verify the server cert. |
-| `tls_ca_pin` | both | - | the SHA-256 of `tls_ca_file`; the syntax is *Trust-anchor pin syntax* in [CONFIGURATION.md](CONFIGURATION.md#api). Pins the CA's integrity (BACKLOG #1142): a pin that does not match always refuses. Under `[security].enforcement = enforce` the engine also refuses a CA another account can replace, or one whose permissions or path it cannot read; a matching pin lets the second kind load, with a warning and an `auth.trust_anchor` row. Under `enforce`, some Windows spellings refuse even with a matching pin, at least a DOS device name such as `NUL` as a folder; the Windows anchor-check paragraph under [Accepted `odbc_params` keywords](#accepted-odbc_params-keywords) says which (vault BACKLOG #5197). Each check writes its rows under `inbound:<connection name>`. An outbound connection's CA takes the same checks at start and at every reload, under `outbound:<connection name>`, and there a matching pin is no escape: see [The engine checks the file at every start and reload](#the-engine-checks-the-file-at-every-start-and-reload-tls_ca_pin) (vault BACKLOG #2371). It pins `tls_ca_file` only. A `tls_crl_file` is read by path with no pin, and a certificate in it that `tls_ca_file` does not already hold refuses the build (BACKLOG #1890). Set without `tls` and `tls_ca_file`, it is refused, since nothing would check it. Set but empty or whitespace, it is refused too; leave it out for no pin. |
+| `tls_ca_pin` | both | - | the SHA-256 of `tls_ca_file`; the syntax is *Trust-anchor pin syntax* in [CONFIGURATION.md](CONFIGURATION.md#api). Pins the CA's integrity (BACKLOG #1142): a pin that does not match always refuses. Under `[security].enforcement = enforce` the engine also refuses a CA another account can replace, or one whose permissions or path it cannot read; a matching pin lets the second kind load, with a warning and an `auth.trust_anchor` row. On POSIX it does not clear at least a missing entry in a shared sticky folder, or a type or write-bit finding on a file the path continues past; [How the trust-anchor path check judges a POSIX path](#how-the-trust-anchor-path-check-judges-a-posix-path) says which, and the fixes (vault BACKLOG #6063). Under `enforce`, some Windows spellings refuse even with a matching pin, at least a DOS device name such as `NUL` as a folder; the Windows anchor-check paragraph under [Accepted `odbc_params` keywords](#accepted-odbc_params-keywords) says which (vault BACKLOG #5197). Each check writes its rows under `inbound:<connection name>`. An outbound connection's CA takes the same checks at start and at every reload, under `outbound:<connection name>`, and there a matching pin is no escape: see [The engine checks the file at every start and reload](#the-engine-checks-the-file-at-every-start-and-reload-tls_ca_pin) (vault BACKLOG #2371). It pins `tls_ca_file` only. A `tls_crl_file` is read by path with no pin, and a certificate in it that `tls_ca_file` does not already hold refuses the build (BACKLOG #1890). Set without `tls` and `tls_ca_file`, it is refused, since nothing would check it. Set but empty or whitespace, it is refused too; leave it out for no pin. |
 | `tls_crl_file` | in | - (off) | opt-in revocation checking for the client certificates `tls_ca_file` verifies (BACKLOG #1005): a PEM file of CRLs, read only with `tls_ca_file`. It applies to MLLP and to the `Http()` and `DICOM()` listeners. **It checks every certificate in the client's chain** (vault BACKLOG #5511), so a revoked intermediate CA refuses the clients under it. So the file needs a CRL from every CA in the chain: with a root and an intermediate, the root's CRL and the intermediate's. When a CA loaded from `tls_ca_file` has no CRL of its own in the file, a root that only signs intermediates included, that connection fails to start and the engine runs degraded without it ([ADR 0031](adr/0031-startup-connection-fault-isolation.md)); the running-hop reload refuses such a replacement and keeps the copy it holds. What counts as a CA's own CRL is `cas_without_own_crl` in [`pki.py`](../messagefoundry/pki.py). An intermediate only the client sends is not loaded, so its CRL cannot be checked at start: without it, every client under it is refused at the handshake. Where the root's CRL is scoped by an Issuing Distribution Point that does not cover the root itself, the whole-chain check refuses every client at the handshake; nothing checks that scope at start. The file has no pin and takes none of the permission and path checks `tls_ca_file` takes. |
 | `tls_client_subjects` | in | - (off) | the senders this listener expects (BACKLOG #4907): a table whose keys are issuing-CA DNs and whose values are lists of **qualified** names, `"SAN:DNS:feed.partner.example"` / `"CN:feed.partner.example"`. `tls_ca_file` alone admits any certificate its CAs ever signed; with this set, a verified certificate with no listed name under the loaded CA that signed it is refused. Needs `tls` and `tls_ca_file`. Unset, the listener behaves as it did without it. [Expected senders](#expected-senders-tls_client_subjects) below says which names count, how they match, and what a refused sender gets. |
 | `tls_verify` | out | `true` | verify the server's certificate. `false` is MITM-able and is **refused at construction**. `MEFOR_ALLOW_INSECURE_TLS` lifts that refusal only on an instance at `[security].enforcement = warn`, so **on a stock instance the refusal stands with the variable set**; [the escape hatch](DEPLOYMENT.md#the-mefor_allow_insecure_tls-escape-hatch) says what the escape means. Nothing else opens this hop: `cleartext_accepted` deliberately does **not** reach a verify-off hop (it has TLS — see [Declaring a cleartext hop](#declaring-a-cleartext-hop-cleartext_accepted)), and the MLLP verify-off refusal does not read [`tls_hop_attested`](#attesting-a-hop-secure-tls_hop_attested) either. If the partner's certificate has merely lapsed, `tls_allow_expired` below is the narrower lever — read that row before reaching for it. |
@@ -911,7 +911,7 @@ routes a `Message`; `json`/`xml`/`text`/`fhir` route a `RawMessage` the Handler 
 | `tls_cert_file` / `tls_key_file` | — | the server-identity cert + its private key (required when `tls`). A PEM **path** (a plain string — unlike `DICOM()`, these two are not typed for `env()`). |
 | `tls_key_password` | — | passphrase for an **encrypted** `tls_key_file` — a **secret**, supply via `env()`; it must meet the [wrap floor](#encrypted-private-keys-must-meet-the-wrap-floor). |
 | `tls_ca_file` | — | trust anchor — opt-in **mTLS** (require + verify a client certificate). |
-| `tls_ca_pin` | - | the SHA-256 of `tls_ca_file`. Pins the CA's integrity (BACKLOG #1142): a pin that does not match always refuses. Under `[security].enforcement = enforce` the engine also refuses a CA another account can replace, or one whose permissions or path it cannot read; a matching pin lets the second kind load, with a warning and an `auth.trust_anchor` row. Under `enforce`, some Windows spellings refuse even with a matching pin, at least a DOS device name such as `NUL` as a folder; the Windows anchor-check paragraph under [Accepted `odbc_params` keywords](#accepted-odbc_params-keywords) says which (vault BACKLOG #5197). Each check writes its rows under `inbound:<connection name>`. It pins `tls_ca_file` only. A `tls_crl_file` is read by path with no pin, and a certificate in it that `tls_ca_file` does not already hold refuses the build (BACKLOG #1890). Set without `tls` and `tls_ca_file`, it is refused, since nothing would check it. Set but empty or whitespace, it is refused too; leave it out for no pin. |
+| `tls_ca_pin` | - | the SHA-256 of `tls_ca_file`. Pins the CA's integrity (BACKLOG #1142): a pin that does not match always refuses. Under `[security].enforcement = enforce` the engine also refuses a CA another account can replace, or one whose permissions or path it cannot read; a matching pin lets the second kind load, with a warning and an `auth.trust_anchor` row. On POSIX it does not clear at least a missing entry in a shared sticky folder, or a type or write-bit finding on a file the path continues past; [How the trust-anchor path check judges a POSIX path](#how-the-trust-anchor-path-check-judges-a-posix-path) says which, and the fixes (vault BACKLOG #6063). Under `enforce`, some Windows spellings refuse even with a matching pin, at least a DOS device name such as `NUL` as a folder; the Windows anchor-check paragraph under [Accepted `odbc_params` keywords](#accepted-odbc_params-keywords) says which (vault BACKLOG #5197). Each check writes its rows under `inbound:<connection name>`. It pins `tls_ca_file` only. A `tls_crl_file` is read by path with no pin, and a certificate in it that `tls_ca_file` does not already hold refuses the build (BACKLOG #1890). Set without `tls` and `tls_ca_file`, it is refused, since nothing would check it. Set but empty or whitespace, it is refused too; leave it out for no pin. |
 | `tls_crl_file` | - (off) | opt-in revocation checking for the client certificates `tls_ca_file` verifies. The MLLP `tls_crl_file` row states what an inbound listener does with it. |
 | `intake_auth` | `"none"` | **peer credential required to submit a message** ([ADR 0154](adr/0154-synchronous-captured-downstream-reply-and-intake-authentication-for-the-inbound-http-listener-adr-0023-deferred-tail.md) D6): `none` \| `api_key` \| `bearer` \| `mtls_subject`. A sibling of `source_ip_allowlist` — it authorises *submitting*, never *reading*; it mints no identity and opens no session. A missing or wrong credential is refused `401`. A request that sends the credential header twice gets `400` instead, before any comparison; [SECURITY.md](SECURITY.md) Table B has the rule. Under `mtls_subject`, a verified certificate whose subject is not in `intake_client_subjects` is refused `403`, and so is one whose subject is listed only under a CA that did not sign it. Each refusal comes **before any request body byte is read**, so it costs an anonymous peer nothing to be turned away. |
 | `intake_api_key` | — | the credential for `api_key`/`bearer` — a **secret**, `env()` only (a literal, a `default=` or a `cast=` is refused at the factory). |
@@ -2412,7 +2412,9 @@ the file but cannot judge its path, it audits `path_indeterminate`. At `warn` it
 does not refuse. At `enforce` it refuses, unless a matching pin lets it through as above. A
 spelling the walk does not read is `path_insecure` instead, as above: it warns at `warn`, and at
 `enforce` it refuses whatever the pin. A file
-the check cannot read at all is refused in either mode, and so is a pin that does not match.
+the check cannot read at all is refused in either mode, and so is a pin that does not match. On
+POSIX, [How the trust-anchor path check judges a POSIX path](#how-the-trust-anchor-path-check-judges-a-posix-path)
+says what refuses whatever the pin there.
 
 An `SSLKEY` file, and an `SSLCERT` file when no `SSLKEY` is set, takes the key-wrap check
 (BACKLOG #1352, #3090) when the connection is built, with `sslpassword` as its passphrase. A key
@@ -3937,7 +3939,7 @@ MWL, Query/Retrieve (C-FIND/C-MOVE/C-GET), and pixel-data handling.
 | `tls_cert_file` / `tls_key_file` | — | the SCP's server-identity cert + private key (required when `tls=true`) |
 | `tls_key_password` | `None` → unencrypted key | passphrase for a PKCS#8-encrypted `tls_key_file` (`env()`-sourced, mirroring MLLP's `MEFOR_*_TLS_KEY_PASSWORD`). The key must meet the [wrap floor](#encrypted-private-keys-must-meet-the-wrap-floor). An encrypted key supplied with **no/wrong** passphrase **fails fast** at startup/`check` rather than hanging on an interactive TTY prompt (there is no TTY under an NSSM service account / in a container). |
 | `tls_ca_file` | — | opt-in **mTLS**: require + verify a calling peer's client certificate |
-| `tls_ca_pin` | - | the SHA-256 of `tls_ca_file`. Pins the CA's integrity (BACKLOG #1142): a pin that does not match always refuses. Under `[security].enforcement = enforce` the engine also refuses a CA another account can replace, or one whose permissions or path it cannot read; a matching pin lets the second kind load, with a warning and an `auth.trust_anchor` row. Under `enforce`, some Windows spellings refuse even with a matching pin, at least a DOS device name such as `NUL` as a folder; the Windows anchor-check paragraph under [Accepted `odbc_params` keywords](#accepted-odbc_params-keywords) says which (vault BACKLOG #5197). Each check writes its rows under `inbound:<connection name>`. An SCU's CA takes the same checks at start and at every reload, under `outbound:<connection name>`, and there a matching pin is no escape: see [The engine checks the file at every start and reload](#the-engine-checks-the-file-at-every-start-and-reload-tls_ca_pin) (vault BACKLOG #2371). It pins `tls_ca_file` only. A `tls_crl_file` is read by path with no pin, and a certificate in it that `tls_ca_file` does not already hold refuses the build (BACKLOG #1890). Set without `tls` and `tls_ca_file`, it is refused, since nothing would check it. Set but empty or whitespace, it is refused too; leave it out for no pin. |
+| `tls_ca_pin` | - | the SHA-256 of `tls_ca_file`. Pins the CA's integrity (BACKLOG #1142): a pin that does not match always refuses. Under `[security].enforcement = enforce` the engine also refuses a CA another account can replace, or one whose permissions or path it cannot read; a matching pin lets the second kind load, with a warning and an `auth.trust_anchor` row. On POSIX it does not clear at least a missing entry in a shared sticky folder, or a type or write-bit finding on a file the path continues past; [How the trust-anchor path check judges a POSIX path](#how-the-trust-anchor-path-check-judges-a-posix-path) says which, and the fixes (vault BACKLOG #6063). Under `enforce`, some Windows spellings refuse even with a matching pin, at least a DOS device name such as `NUL` as a folder; the Windows anchor-check paragraph under [Accepted `odbc_params` keywords](#accepted-odbc_params-keywords) says which (vault BACKLOG #5197). Each check writes its rows under `inbound:<connection name>`. An SCU's CA takes the same checks at start and at every reload, under `outbound:<connection name>`, and there a matching pin is no escape: see [The engine checks the file at every start and reload](#the-engine-checks-the-file-at-every-start-and-reload-tls_ca_pin) (vault BACKLOG #2371). It pins `tls_ca_file` only. A `tls_crl_file` is read by path with no pin, and a certificate in it that `tls_ca_file` does not already hold refuses the build (BACKLOG #1890). Set without `tls` and `tls_ca_file`, it is refused, since nothing would check it. Set but empty or whitespace, it is refused too; leave it out for no pin. |
 | `tls_crl_file` | - (off) | opt-in revocation checking for the client certificates `tls_ca_file` verifies. The MLLP `tls_crl_file` row states what an inbound listener does with it. |
 
 The **bind interface** is the service-level `[inbound].bind_host` (or a per-connection `bind_address`) and the **peer-IP gate** is the per-connection **`source_ip_allowlist`** — both are set on the `inbound(...)` call, not as `DICOM()` arguments. **NOTE: `source_ip_allowlist` is *not* a key of the `[inbound]` section in `messagefoundry.toml`.** That section carries only the keys its catalog in [CONFIGURATION.md](CONFIGURATION.md) lists, and an unrecognized key in a known section is **refused at load** — so writing `source_ip_allowlist` under `[inbound]` in the service TOML **fails the start** (`serve` exit 2), naming the section and the key. It used to be accepted silently and do nothing, which is the failure mode the refusal exists to remove. (Verified: `InboundSettings.model_fields` is exactly those four; `[inbound].source_ip_allowlist` raises `unrecognized config key(s)`, while a sibling `bind_host` loads.) `bind_address` is the same story — a per-connection keyword, not a `[inbound]` key. The reachable forms are `inbound("IB_…", DICOM(...), source_ip_allowlist=["10.20.0.0/16"])` and, for the transports available as data, the **top-level** `source_ip_allowlist` key in `connections.toml` (shown in the [`connections.toml` example](#connections-as-data--connectionstoml-adr-0007) above) — `DICOM()` is code-first only, so for a SCP it is the `inbound(...)` keyword. A non-loopback cleartext SCP is **refused at startup** unless `tls=true` (the generalized [cleartext] bind-guard — `check_dimse_tls_exposure`). `serve --allow-insecure-bind` downgrades that refusal to a warning, but the flag is **clamped** exactly as it is for the MLLP/HTTP/TCP listeners: on a PHI-classified instance under the default `[security].enforcement = enforce` the bind is refused *even with it*, so on a stock instance `tls=true` is the only way to bind off-loopback. (`host` / `called_ae_title` / `connect_timeout` on `DICOM()` are for the **Phase-2 outbound SCU** and are unused by the inbound SCP.)
@@ -4601,6 +4603,105 @@ outbound(
 against every CA the OS trusts. **Protect the file from writes.** It is not a secret, but whoever can
 replace it chooses which CA the hop trusts.
 
+### How the trust-anchor path check judges a POSIX path
+
+On Linux and other POSIX hosts, the check of who can replace a trust anchor walks the anchor's
+path from `/` down, each link and its target included. This holds for every anchor: a
+`tls_ca_file`, `[api].tls_client_ca_file`, `[auth].ad_tls_ca_cert_file`,
+`[auth].oidc_tls_ca_cert_file`, and the others the engine checks. This section is the one
+operator statement of the two POSIX cases vault BACKLOG #6063 added; other pages link here. The
+code states the rule once too, in `posix_path_verdict` in `messagefoundry/auth/anchor_path.py`.
+
+**The order of the checks.** The engine reads the file before it checks the path. A file it cannot
+read is refused first, in either mode, and gets no path audit row. That includes a missing file,
+and a path such as `/etc/ca.pem/` that the open itself refuses. A pin that does not match is
+refused in either mode too, and a file whose own permissions let another account write it is
+refused at `enforce`. **So the path cases below apply only to a file the engine did read**: for a
+missing entry, one that went missing between the read and the path check.
+
+**Two kinds of result.** A definite finding is audited as `path_insecure`. It is refused at
+`[security].enforcement = enforce` whatever the pin, and is only a WARNING at `warn`. A result the
+check could not settle is audited as `path_indeterminate`. It is a WARNING at `warn`. At `enforce`
+it is refused, unless a matching pin is set **and** the anchor's consumer loads the checked bytes,
+as at least the `[api]` and `[auth]` anchors and an inbound listener's CA do. A dialling
+connection's CA, and `[logging].forward_tls_ca_file`, are read again by path, so no pin helps them.
+
+**A missing entry in a shared sticky folder is a definite finding.** This applies when all of
+these hold:
+
+- a folder on the path is sticky and carries a group or other write bit, such as `/tmp`;
+- the check's own read finds the next name on the path missing;
+- a name other than `.` follows that name, or none does.
+
+The refusal says the check did not confirm that another account can add the name. The write bit
+stands in for that right, which also needs search, and at least a mode such as `1722` or a
+read-only mount can leave no account able to add one.
+
+- **The `.` exception.** Where only `/` or `/.` follows the missing name, as in `/tmp/ca.pem/`,
+  nothing created there opens as a file. That path is not settled instead, as any other read
+  that fails is, a failed re-read of a parent after `..` included.
+- **Only the check's own read counts.** An anchor removed after the check read its entry is not
+  refused by this rule.
+
+**The fix.** If an update may be replacing the file, such as a package or volume update, check
+again once it finishes; the engine does not retry by itself. If the entry is still missing:
+
+1. Fix first any other finding the refusal lists as making the path replaceable, on any part of
+   the path or link you will keep using.
+2. Restore a copy of the anchor that you have checked against its source: a CA against the CA
+   itself, a CRL against the CRL its CA publishes, and the SQL Server `[store].ssl_root_cert` pin
+   against the certificate installed on the server, obtained from its administrator rather than
+   from a connection to it.
+3. Point the setting, or the link on the path, at the restored copy. For a CRL, whatever
+   refreshes it must then write the restored copy.
+
+Do not change the shared folder's mode for it: no command for another finding fixes the missing
+entry. Where the copy can go depends on the mounts its whole path crosses, and it must still
+pass every other check, at least that the file and every folder on its path are owned by root or
+the engine's account. A trusted mount does not lift that owner check.
+
+| The mounts | Where a copy can pass |
+|---|---|
+| Every mount on the path is a type the check trusts: ext2, ext3, ext4, xfs, btrfs or tmpfs (`POSIX_TRUSTED_FS`) | A root-owned `755` folder such as `/etc/messagefoundry/`, with the file not group- or other-writable. |
+| A mount below `/` is a type the check cannot vouch for, such as NFS, CIFS, FUSE, 9p or overlay | A location whose whole path is on trusted mounts, outside that mount. A copy left under that mount clears the missing entry but not the mount finding, so its path is not settled: the pin rule under *Two kinds of result* then decides. |
+| `/` itself is a type the check cannot vouch for, such as overlay in most containers, or the mount table cannot be read | **No location passes.** Restoring the file in a safe folder clears the missing entry, but not the mount finding, so the path is not settled: the pin rule under *Two kinds of result* then decides, and an anchor read again by path cannot pass at `enforce`. For an overlay `/`, [docker/README.md](../docker/README.md#residuals--gotchas) says more. |
+
+**A path that continues past a file is not settled, and a type or write-bit finding on that file
+is definite.** Examples are `/etc/ca.pem/x`, `/etc/ca.pem/` and `/etc/ca.pem/.`. The read refuses
+such a path first, as *The order of the checks* says, whether the setting or a link target on the
+path spells it. So the path check sees one only where the path changed between the read and the
+path check: at least a link on it pointed elsewhere, or a file put where a folder was.
+
+- On its own, such a path is `path_indeterminate`.
+- A finding that the file is not a regular file, or that a group or other can write it, is
+  reported as unconfirmed, since the open does not reach that file as the anchor. It is audited as
+  `path_insecure`, with the past-a-file reason beside it, and no pin clears it.
+- A finding that another account owns the file is a confirmed one, as anywhere on a path.
+
+**The fix.** If the path may still be changing, such as during a package or volume update, check
+again once that is done, as *Checking again* below says. If the check then refuses the file as
+unreadable, or still reports this, fix it in this order, under any mount:
+
+1. Correct the path, or the link target, so it names the anchor's own file, the CA, CRL or pinned
+   server certificate, and nothing after it.
+2. Check again.
+3. Fix only the permissions it still reports. A permission change made first could change the
+   wrong file.
+
+The check cannot tell a trailing `/` from a trailing `/.`, or where on the path as it now resolves
+it is. Remove it from whichever link target holds it.
+
+**Checking again.** A restart checks every anchor, and is the action that always checks the
+corrected path. A changed path or pin in the service settings, such as an `[api]` or `[auth]`
+anchor, takes effect only at a restart. A reload checks a connection's `tls_ca_file` only for a
+lane it builds or keeps running; the table under
+[The engine checks the file at every start and reload](#the-engine-checks-the-file-at-every-start-and-reload-tls_ca_pin)
+says which, and a lane its CA refused is checked again only at a config change, an operator start
+or a restart.
+
+**Not measured.** This section is derived from the code and its unit tests, not measured on a
+running host or container.
+
 ### The engine checks the file at every start and reload (`tls_ca_pin`)
 
 The engine checks the `tls_ca_file` of each connection that dials out (vault BACKLOG #2371).
@@ -4627,7 +4728,8 @@ checks.
 |---|---|
 | `tls_ca_pin` is set and the file's SHA-256 does not match it | Refused, whatever `[security].enforcement` says. |
 | An account other than the owner can write the file, or replace it through a folder on its path | Refused under `[security].enforcement = enforce`. A WARNING under `warn`. |
-| The engine cannot read the file's permissions or its path | Refused under `enforce`, **even with a matching pin**. A WARNING under `warn`. Move the file into a folder whose permissions the engine can read. |
+| The engine cannot read the file's permissions or its path | Refused under `enforce`, **even with a matching pin**. A WARNING under `warn`. Move the file into a folder whose permissions the engine can read, except in the two POSIX cases in the next row, whose fixes come first. |
+| On POSIX, an entry missing from a shared sticky folder, or a path that continues past a file | Under `enforce`, refused; a WARNING under `warn`. Do not move the file first. For a missing entry, restore a checked copy and point the setting at it; for a path past a file, which changed while it was checked, check again, and if it is still refused, correct the path, check again, then fix only the permissions still reported. [How the trust-anchor path check judges a POSIX path](#how-the-trust-anchor-path-check-judges-a-posix-path) gives each fix and its limits. |
 | The file cannot be read at all | Refused, naming the connection and the path. |
 | The file names a PEM label ending in `PRIVATE KEY` anywhere after its first `-----BEGIN ` (BACKLOG #3745) | Refused, whatever `[security].enforcement` says, with a `pem_refused` audit row. A CA file is public trust material; keep the key in its own file. |
 | The file's SHA-256 differs from the one the last check saw | An `auth.trust_anchor` audit row with `event` set to `changed`. |
