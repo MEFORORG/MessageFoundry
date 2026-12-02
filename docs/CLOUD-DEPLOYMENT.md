@@ -250,11 +250,9 @@ The reference manifest ([`ha-postgres.yaml`](../docker/k8s/ha-postgres.yaml)) se
 ## 5. Hybrid edge-relay topology (the realistic on-prem-adopter cloud path)
 
 The strongest objection to cloud for HL7 is **connectivity**, not compliance: every MLLP message would
-cross a WAN to an on-prem EHR, and MLLP itself defines no encryption, so many senders speak it only in
-cleartext (MessageFoundry runs MLLP over TLS where both ends set it up). The industry answer — and MessageFoundry's
+cross a WAN to an on-prem EHR, and MLLP has no native TLS. The industry answer — and MessageFoundry's
 recommended cloud path — is **hybrid**: terminate MLLP **near the EHR** and forward it over a **private
-link** to the cloud engine. A private link is not by itself an encrypted one: section 5.1 says what
-each end of that hop needs.
+link** to the cloud engine.
 
 ### 5.1 The sender's MLLP ends at the edge relay, and the relay's store buffers the WAN
 
@@ -327,33 +325,14 @@ MLLP/TCP connectors** verbatim.
 
 **Why the staged store is the selling point.** The relay's **at-least-once staged store** ([ADR
 0001](adr/0001-staged-pipeline-architecture.md)) is the **WAN buffer**: a WAN blip queues outbound rows in
-the relay's durable store, and they drain on reconnect while each row still has retry attempts left.
-A row that uses them up during a long outage is dead-lettered, not dropped, and an operator can replay
-it, as the retry-budget paragraph above says, until `[retention].dead_letter_days` purges its body,
-or the outbound's own `dead_letter_days`, which overrides that key for the rows it dead-letters.
-Either way the count-and-log invariant holds end to end. The same property protects the cloud
-engine's inbound. The relay answers the real cloud objection (a WAN-crossing, TLS-less MLLP feed)
-**without changing the engine** only where its outbound hop is encrypted, as the second bullet
-says:
+the relay's durable store and **drains on reconnect** — a row that uses up its retries is dead-lettered, replayable (the count-and-log invariant
+holds end to end). The same property protects the cloud engine's inbound. This sidesteps the real cloud
+objection (a WAN-crossing, TLS-less MLLP feed) **without changing the engine**:
 
 - MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in cleartext.
-  The relay's inbound listener meets the bind guard:
-  [Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary) and
-  [Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested).
-- The relay→cloud hop rides a **private link** (VPN / Direct Connect / ExpressRoute). The engine
-  cannot see that link, so it judges the outbound hop on the outbound's own settings, by the rule
-  [`DEPLOYMENT.md`](DEPLOYMENT.md#channel--tls-posture-matrix) and
-  [`CONNECTIONS.md`](CONNECTIONS.md#declaring-a-cleartext-hop-cleartext_accepted) state. Direct
-  Connect and ExpressRoute do not encrypt by themselves, and a VPN leaves cleartext any leg outside
-  its tunnel, such as one between the relay and a separate VPN gateway. Run the hop as `MLLP()`
-  with `tls=True` on both ends: on the relay's outbound, and on the cloud engine's inbound listener,
-  with a certificate on the cloud listener. An outbound `MLLP()` with `tls=True` to an off-box host
-  must also pass the [revocation guard](DEPLOYMENT.md#revocation-guard-behavior). The cloud
-  engine's listener meets its own bind guard:
-  [Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary) and
-  [Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested). The cloud host
-  must also be on the [`[egress]`](CONFIGURATION.md#egress) allow-list.
-- A WAN outage is a **buffered queue**, not lost messages, within the bounds above.
+- The relay→cloud hop rides the **private link** (VPN / Direct Connect / ExpressRoute) — and you
+  can run the relay's outbound MLLP with `tls=True` (MLLP-over-TLS).
+- A WAN outage is a **buffered queue**, not lost messages.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA
 lives at the cloud engine), or itself an HA pair on-prem if the edge must survive a node loss. Its

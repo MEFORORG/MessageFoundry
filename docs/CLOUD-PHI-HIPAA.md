@@ -83,18 +83,13 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
   hop is **plaintext** and not encrypted by the engine; when `serve` accepts that is
   [SECURITY.md, Plaintext proxy hop](SECURITY.md#plaintext-proxy-hop).
 - **MLLP data plane:** **MLLP-over-TLS** (`tls=True` per connection). A non-loopback MLLP listener without
-  TLS is **refused at wiring time** (`check_mllp_tls_exposure`;
-  [`DEPLOYMENT.md`, Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary)). For partners that
-  cross a WAN, prefer the **edge-relay** topology ([`CLOUD-DEPLOYMENT.md`](CLOUD-DEPLOYMENT.md) §5), so
-  the sender's MLLP ends on the LAN, at the relay. Run the relay's hop to the cloud engine as `MLLP()`
-  with `tls=True` on both ends, with a certificate on the cloud listener; that section says why a
-  private link alone does not do.
+  TLS is **refused at wiring time** (`check_mllp_tls_exposure`). For partners that cross a WAN, prefer the
+  **edge-relay** topology ([`CLOUD-DEPLOYMENT.md`](CLOUD-DEPLOYMENT.md) §5) so MLLP stays on the LAN and
+  the WAN hop rides a private link.
 - **raw-TCP / X12:** **plaintext-only** (no TLS option), and **exposed-gated** since PR #558 —
   `check_tcp_tls_exposure` **refuses** a non-loopback raw-TCP/X12 bind at startup, parity with the
-  MLLP/DICOM/HTTP guards ([`DEPLOYMENT.md`, Bind-guard behavior](DEPLOYMENT.md#bind-guard-behavior-summary);
-  [Attesting a hop secure](CONNECTIONS.md#attesting-a-hop-secure-tls_hop_attested)). Keep them
-  loopback-bound, OS-firewalled/segmented, or behind a TLS-terminating TCP proxy. **Do not** publish
-  them publicly.
+  MLLP/DICOM/HTTP guards. Keep them loopback-bound, OS-firewalled/segmented, or behind a TLS-terminating
+  TCP proxy. **Do not** publish them publicly.
 - **Store DB connection:** `[store].encrypt = true` (default) + `[store].trust_server_certificate = false`
   (default) — TLS-verified to the managed Postgres. Give the DB a CA-trusted cert; **never** set
   `MEFOR_ALLOW_INSECURE_TLS` in production.
@@ -123,10 +118,8 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
 - **PrivateLink / private endpoints** for the managed-DB and secret-manager connections, so that traffic
   never traverses the public internet even within the provider.
 - **No public MLLP ingress.** MLLP is never exposed on a public load balancer. Partners reach it via:
-  - the **edge-relay** topology (MLLP terminated on-prem near the EHR, forwarded over a private link;
-    the *MLLP data plane* bullet in
-    [section 3](#3-encryption-in-transit--no-phi-on-the-wire-in-cleartext) says what that hop needs —
-    the recommended path), or
+  - the **edge-relay** topology (MLLP terminated on-prem near the EHR, forwarded over a private
+    link — the recommended path), or
   - an **internal** L4 NLB reachable only from your private network / VPN (`aws-load-balancer-scheme:
     internal`), never `internet-facing`.
 - **Segment the management plane** (console/IDE → API) from the data plane; keep the API off general-user
@@ -187,11 +180,9 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
 - [ ] Engine at-rest key: `MEFOR_STORE_ENCRYPTION_KEY` (or `[store].encryption_key_file`) supplied from
       the secret manager, **and** `MEFOR_STORE_REQUIRE_ENCRYPTION=true` so the audited opt-out cannot
       start the engine keyless ([PHI.md](PHI.md#3-encryption-at-rest) §3).
-- [ ] **TLS in transit** everywhere: API TLS, MLLP-over-TLS (an edge relay's WAN hop with `tls=True` on
-      both ends, [CLOUD-DEPLOYMENT.md](CLOUD-DEPLOYMENT.md) §5), DB `encrypt=true` /
+- [ ] **TLS in transit** everywhere: API TLS, MLLP-over-TLS, DB `encrypt=true` /
       `trust_server_certificate=false`; **`MEFOR_ALLOW_INSECURE_TLS` is NOT set**.
-- [ ] raw-TCP/X12 are loopback/segmented (the gate refuses a public bind;
-      [bind guard](DEPLOYMENT.md#bind-guard-behavior-summary)) — none published publicly.
+- [ ] raw-TCP/X12 are loopback/segmented (the gate refuses a public bind) — none published publicly.
 - [ ] **Private subnets + PrivateLink**; DB not publicly reachable; **no public MLLP ingress** (edge-relay
       or internal NLB only).
 - [ ] **Region-pinned**: DB, compute, KMS keys, backups, secrets all in the approved region.
