@@ -48,6 +48,7 @@ from messagefoundry.audit_write import write_audit_soft
 from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.privilege_check import (
     VAULT_OVER_GRANT_OPT_OUT,
+    VAULT_REFUSING_CLASS,
     HopPrivilege,
     HopState,
     VaultConsumer,
@@ -77,10 +78,21 @@ __all__ = [
 #: The audit action of the row each probed Vault hop writes at every start.
 VAULT_PRIVILEGE_AUDIT_ACTION = "vault_privilege_preflight"
 
-#: The longest hop detail an audit row keeps. The detail lists each path asked about with its
-#: capabilities, so a token with many policies makes a long one; the refusing reasons are kept
-#: whole in their own field.
+#: The longest hop detail an audit row or a log line keeps. The detail lists each path asked about
+#: with its capabilities, so a token with many policies makes a long one.
 _AUDIT_DETAIL_LIMIT = 2000
+
+#: The most refusing reasons an audit row lists, and the longest each one is kept (vault BACKLOG
+#: #4851). A reason names a server-chosen policy name or path, so neither is bounded by the server;
+#: the row's ``refusing_count`` keeps the true number.
+_AUDIT_REFUSING_LIMIT = 20
+_AUDIT_REASON_LIMIT = 300
+
+#: How long, in seconds, the preflight waits for each Vault probe (vault BACKLOG #4851). The probes
+#: run side by side, so this is about the longest a start waits on them all. Each probe sends two
+#: requests on a client with hvac's 30-second default; this bounds the rest too, such as a name
+#: that does not resolve.
+VAULT_PROBE_TIMEOUT_S = 75.0
 
 
 class VaultPrivilegeError(RuntimeError):
@@ -143,26 +155,47 @@ def _alert(sink: VaultPrivilegeAlertSink, hop: HopPrivilege, outcome: PreflightO
         log.exception("vault privilege preflight: the alert sink raised")
 
 
-def _probe_all(
-    consumers: list[VaultConsumer], probe: Callable[[VaultConsumer], VaultTokenReading]
-) -> list[VaultTokenReading]:
-    """Each consumer's reading. A probe that raises never aborts the start here: the probe reports
+def _probe_one(
+    consumer: VaultConsumer, probe: Callable[[VaultConsumer], VaultTokenReading]
+) -> VaultTokenReading:
+    """One consumer's reading. A probe that raises never aborts the start here: the probe reports
     its own failures, but a token re-read or an unrouted consumer kind can still raise, and under
     ``enforcement = warn`` nothing here may refuse. The raise becomes a reading with one problem.
     Unless :func:`~messagefoundry.privilege_probes.excused_failure` excuses it, the reading also
     names it in ``unexcused``, which refuses under ``enforce``: a code defect is never a pass. Only
     the exception's type is kept, so no library or server text reaches the log or the audit row."""
-    out: list[VaultTokenReading] = []
-    for consumer in consumers:
+    try:
+        return probe(consumer)
+    except Exception as exc:  # noqa: BLE001 - classified below, never a pass
+        problem = f"the probe raised {type(exc).__name__}"
+        log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
+        cause = unexcused_cause(exc)
+        unexcused = () if cause is None else (cause,)
+        return VaultTokenReading(problems=(problem,), unexcused=unexcused)
+
+
+async def _probe_all(
+    consumers: list[VaultConsumer],
+    probe: Callable[[VaultConsumer], VaultTokenReading],
+    timeout: float,
+) -> list[VaultTokenReading]:
+    """Every consumer's reading, the probes run side by side, each off the event loop and each
+    bounded by ``timeout`` seconds (vault BACKLOG #4851). A probe still running at the bound reads
+    as a timeout, which the owner ruling of 2026-10-04 lets only warn. Its thread cannot be
+    stopped and runs on until the client's own request timeouts end it; nothing waits on it, and
+    its reading is dropped."""
+
+    async def bounded(consumer: VaultConsumer) -> VaultTokenReading:
         try:
-            out.append(probe(consumer))
-        except Exception as exc:  # noqa: BLE001 - classified below, never a pass
-            problem = f"the probe raised {type(exc).__name__}"
+            return await asyncio.wait_for(
+                asyncio.to_thread(_probe_one, consumer, probe), timeout=timeout
+            )
+        except TimeoutError:
+            problem = f"the probe did not finish within {timeout:g}s (a timeout)"
             log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
-            cause = unexcused_cause(exc)
-            unexcused = () if cause is None else (cause,)
-            out.append(VaultTokenReading(problems=(problem,), unexcused=unexcused))
-    return out
+            return VaultTokenReading(problems=(problem,))
+
+    return list(await asyncio.gather(*(bounded(c) for c in consumers)))
 
 
 async def run_vault_privilege_preflight(
@@ -173,6 +206,7 @@ async def run_vault_privilege_preflight(
     over_grant_accepted: bool,
     probe: Callable[[VaultConsumer], VaultTokenReading],
     alert_sink: VaultPrivilegeAlertSink | None = None,
+    probe_timeout: float = VAULT_PROBE_TIMEOUT_S,
 ) -> list[HopPrivilege]:
     """Probe every Vault token ``settings`` puts to use, report each, and refuse where
     :func:`~messagefoundry.privilege_check.vault_preflight_outcome` says so.
@@ -191,7 +225,7 @@ async def run_vault_privilege_preflight(
     consumers = vault_consumers(settings)
     if not consumers:
         return []
-    readings = await asyncio.to_thread(_probe_all, consumers, probe)
+    readings = await _probe_all(consumers, probe, probe_timeout)
     hops = vault_hops(consumers, readings)
     outcomes = [
         vault_preflight_outcome(hop, enforcing=enforcing, over_grant_accepted=over_grant_accepted)
@@ -211,23 +245,24 @@ async def run_vault_privilege_preflight(
                 hop.hop,
                 hop.state.value,
                 enforcing,
-                scrub_log_argument(hop.detail),
+                scrub_log_argument(hop.detail[:_AUDIT_DETAIL_LIMIT]),
                 "; REFUSING to start" if refusing else "",
             )
         if accepted:
             log.warning(
                 "AUDIT: starting an enforcing instance on an over-granted Vault token (%s) because "
-                "%s=true -- the token holds the root policy or a grant on an administrative path "
-                "(Vault privilege opt-out override)",
+                "%s=true -- the token holds %s (Vault privilege opt-out override)",
                 hop.hop,
                 VAULT_OVER_GRANT_OPT_OUT,
+                VAULT_REFUSING_CLASS,
             )
         if alert_sink is not None:
             _alert(alert_sink, hop, outcome)
         detail = {
             "hop": hop.hop,
             "state": hop.state.value,
-            "refusing": list(hop.refusing),
+            "refusing": [r[:_AUDIT_REASON_LIMIT] for r in hop.refusing[:_AUDIT_REFUSING_LIMIT]],
+            "refusing_count": len(hop.refusing),
             "unexcused": list(hop.unexcused),
             "detail": hop.detail[:_AUDIT_DETAIL_LIMIT],
             "enforcing": enforcing,

@@ -234,6 +234,8 @@ from messagefoundry.api.models import (
     UploadedMessageSummary,
     UploadResendRequest,
     UploadResendResult,
+    VaultPrivilegeHopView,
+    VaultPrivilegeView,
 )
 from messagefoundry.api.multipart import (
     MultipartError,
@@ -6017,6 +6019,27 @@ def create_app(
                 detail=store_privilege.detail,
             )
         )
+        # Vault BACKLOG #4851: each Vault token as the startup preflight judged it; None means no
+        # preflight ran in this process, which reads as not_probed, never as clean.
+        vault_privilege = getattr(request.app.state, "vault_privilege", None)
+        vault_privilege_view = (
+            VaultPrivilegeView(status=STORE_PRIVILEGE_NOT_PROBED)
+            if vault_privilege is None
+            else VaultPrivilegeView(
+                status="probed",
+                hops=[
+                    VaultPrivilegeHopView(
+                        hop=h.hop,
+                        state=h.state.value,
+                        refusing=list(h.refusing),
+                        unexcused=list(h.unexcused),
+                        partial=h.partial,
+                        detail=h.detail,
+                    )
+                    for h in vault_privilege
+                ],
+            )
+        )
         # FIPS-provider attestation of the interpreter's ssl/_hashlib OpenSSL (report-only, #73 / ADR 0120):
         # metadata (a boolean + version string), never key material, never enforced.
         fips_mode, openssl_version = fips_attestation()
@@ -6064,6 +6087,7 @@ def create_app(
             loosenings=loosenings,
             loosenings_scope=loosenings_scope,
             store_privilege=store_privilege_view,
+            vault_privilege=vault_privilege_view,
             static_credential_hops=static_hops,
             static_credential_hops_scope=static_hops_scope,
             interpreter=interpreter_view,
@@ -13936,7 +13960,8 @@ def create_managed_app(
                 )
             ).posture()
             if static_credential_settings is not None:
-                await run_vault_privilege_preflight(
+                # Vault BACKLOG #4851: kept for GET /security/posture, as the store's is above.
+                app.state.vault_privilege = await run_vault_privilege_preflight(
                     static_credential_settings,
                     store,
                     enforcing=_enforcing,

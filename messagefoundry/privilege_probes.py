@@ -36,7 +36,7 @@ import functools
 import hashlib
 import logging
 import socket
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -285,6 +285,7 @@ def read_vault_token(
     address: Callable[[], str],
     build_client: Callable[[str, str], Any],
     required: Callable[[], Mapping[str, frozenset[str]]],
+    other_keys: Callable[[], Iterable[str]] | None = None,
 ) -> VaultTokenReading:
     """Read one token's own policies and capabilities through the engine's client for that hop.
 
@@ -295,6 +296,11 @@ def read_vault_token(
     the calls they describe (``store/keyprovider_vault.py``, ``store/crypto_transit.py``,
     ``config/secretprovider_vault.py``). The variables and the paths are all read before anything
     is returned, so one run names every one that is missing.
+
+    ``other_keys`` returns the Transit key paths another hop requires, so this token is asked
+    about their control and export paths too (vault BACKLOG #4851). A failure to name them is a
+    problem of that other hop, which reports it on its own reading; here it is logged and the
+    token is asked about its own keys alone.
 
     Every failure is recorded as a problem. One that :func:`excused_failure` does not excuse is
     also named in ``unexcused``, so a code defect swallowed here still refuses an enforcing start."""
@@ -374,7 +380,13 @@ def read_vault_token(
 
     from messagefoundry.store.keyprovider_vault import TRANSIT_MOUNT
 
-    admin = vault_admin_paths(needed, policies, transit_mount=TRANSIT_MOUNT)
+    foreign: tuple[str, ...] = ()
+    if other_keys is not None:
+        try:
+            foreign = tuple(other_keys())
+        except Exception as exc:  # noqa: BLE001 - the other hop's own reading reports it
+            logger.info("privilege probe: another hop's Transit keys not named: %s", _why(exc))
+    admin = vault_admin_paths(needed, policies, transit_mount=TRANSIT_MOUNT, other_keys=foreign)
     capabilities: dict[str, tuple[str, ...]] = {}
     paths = [*needed, *admin]
     try:
@@ -442,6 +454,7 @@ def probe_vault(
                 posture=posture,
             ),
             lambda: kv_required_capabilities(consumer.refs),
+            other_keys=functools.partial(_store_transit_keys, settings),
         )
     from messagefoundry.store.keyprovider_vault import (
         kek_required_capabilities,
@@ -471,6 +484,23 @@ def probe_vault(
         )
     # Unreachable while VaultKind has three members; a fourth must be routed here, not defaulted.
     raise ValueError(f"no Vault probe for consumer kind {kind!r}")
+
+
+def _store_transit_keys(settings: ServiceSettings) -> tuple[str, ...]:
+    """The Transit key paths the store hop requires, or none when the store uses no Vault key.
+    The connector-secret token is asked about these keys' control and export paths too, so a token
+    that never calls the store key still reads over-granted when it can export it (vault BACKLOG
+    #4851). Raises as the store's own required-path helper does, for an unset key name."""
+    store = settings.store
+    if store.cipher_provider == "vault_transit":
+        from messagefoundry.store.crypto_transit import transit_cipher_required_capabilities
+
+        return tuple(transit_cipher_required_capabilities())
+    if store.key_provider == "vault":
+        from messagefoundry.store.keyprovider_vault import kek_required_capabilities
+
+        return tuple(kek_required_capabilities())
+    return ()
 
 
 def read_ldap_bind(settings: ServiceSettings, posture: HopPosture | None) -> BindAccountReading:

@@ -68,6 +68,7 @@ __all__ = [
     "EXIT_UNOBSERVABLE",
     "VAULT_ADMIN_PATHS",
     "VAULT_OVER_GRANT_OPT_OUT",
+    "VAULT_REFUSING_CLASS",
     "HopPrivilege",
     "HopState",
     "VaultConsumer",
@@ -127,7 +128,10 @@ class HopPrivilege:
 
     ``unexcused`` names each probe failure on a Vault hop that is not a network failure, a timeout
     or a 403 (:func:`~messagefoundry.privilege_probes.excused_failure`). It left the token unjudged,
-    so it refuses a start under ``enforce`` (:func:`vault_preflight_outcome`)."""
+    so it refuses a start under ``enforce`` (:func:`vault_preflight_outcome`).
+
+    ``partial`` is true when part of a Vault token could not be read, whatever the hop's state, so
+    an over-grant seen on what WAS read is not taken for the whole token (vault BACKLOG #4851)."""
 
     hop: str
     state: HopState
@@ -136,6 +140,7 @@ class HopPrivilege:
     detail: str
     refusing: tuple[str, ...] = ()
     unexcused: tuple[str, ...] = ()
+    partial: bool = False
 
     def as_dict(self) -> dict[str, str | list[str]]:
         return {
@@ -210,10 +215,12 @@ def store_hop(report: StorePrivilegeReport, store: StoreSettings) -> HopPrivileg
 # --- Vault: one hop per token ------------------------------------------------------------------
 
 #: Paths the engine never calls, asked about in the same capabilities read as the paths it does.
-#: Any capability but ``deny`` on one means the token can widen its own reach: write a policy
-#: (``sys/policies/acl/`` and the older ``sys/policy/``), attach a policy through an identity group,
-#: mount a secrets or auth engine, or mint a token. The names after the last slash are placeholders
-#: no deployment uses; Vault answers with the policy that would apply to them.
+#: Any capability but ``deny`` on one means the token can widen its own reach or run Vault itself:
+#: write a policy (``sys/policies/acl/`` and the older ``sys/policy/``), attach a policy through an
+#: identity group, mount a secrets or auth engine, mint a token, turn an audit device off, seal
+#: Vault, read or write its storage raw, or start a root-token generation or a rekey (vault BACKLOG
+#: #4851). The names after the last slash are placeholders no deployment uses; Vault answers with
+#: the policy that would apply to them.
 VAULT_ADMIN_PATHS: tuple[str, ...] = (
     "sys/policies/acl/messagefoundry-check-privileges",
     "sys/policy/messagefoundry-check-privileges",
@@ -222,29 +229,60 @@ VAULT_ADMIN_PATHS: tuple[str, ...] = (
     "sys/mounts/messagefoundry-check-privileges",
     "sys/auth/messagefoundry-check-privileges",
     "auth/token/create",
+    "sys/audit/messagefoundry-check-privileges",
+    "sys/seal",
+    "sys/raw/messagefoundry-check-privileges",
+    "sys/generate-root/attempt",
+    "sys/rekey/init",
 )
 
-#: The Transit operations on a key the engine uses that would let a token change the key or take it
-#: out of Vault: its config (which can set ``exportable``), a rotation, an export and a backup.
+#: The Transit operations on a key the engine uses that would let a token change the key, replace
+#: it or take it out of Vault: its config (which can set ``exportable``), a rotation, a trim of its
+#: old versions, an import over it, an export of the latest or of one version (``latest`` stands
+#: for any version a ``*`` or ``+`` grant would match), a backup and a restore (vault BACKLOG #4851).
 _TRANSIT_KEY_ADMIN = (
     "{mount}/keys/{key}/config",
     "{mount}/keys/{key}/rotate",
+    "{mount}/keys/{key}/trim",
+    "{mount}/keys/{key}/import",
+    "{mount}/keys/{key}/import_version",
     "{mount}/export/encryption-key/{key}",
+    "{mount}/export/encryption-key/{key}/latest",
     "{mount}/export/hmac-key/{key}",
+    "{mount}/export/hmac-key/{key}/latest",
     "{mount}/backup/{key}",
+    "{mount}/restore/{key}",
+)
+
+#: The capabilities on a Transit key's own path (``<mount>/keys/<key>``) that create, rewrite or
+#: delete the key. The engine needs only ``read`` there, so any of these is in the refusing class
+#: (vault BACKLOG #4851); any other extra capability there only warns.
+_TRANSIT_KEY_CONTROL_CAPS = frozenset({"create", "update", "patch", "delete", "sudo", "root"})
+
+#: The refusing class, in the words every refusal and audit line uses, stated once here (ADR 0216).
+VAULT_REFUSING_CLASS = (
+    "the root policy, or a grant on an administrative path, on a Transit key's control, export, "
+    "backup or restore path, or one that creates, rewrites or deletes a Transit key"
 )
 
 
 def vault_admin_paths(
-    required: Mapping[str, frozenset[str]], policies: Iterable[str], *, transit_mount: str
+    required: Mapping[str, frozenset[str]],
+    policies: Iterable[str],
+    *,
+    transit_mount: str,
+    other_keys: Iterable[str] = (),
 ) -> tuple[str, ...]:
     """Every path to ask a token about that the engine never calls, in a fixed order.
 
     :data:`VAULT_ADMIN_PATHS`, then a write of each policy the token carries (``sys/policies/acl/``
     and ``sys/policy/``), which the placeholder names cannot catch when a policy grants writes only
-    on names like its own, then each Transit key's config, rotate, export and backup paths, which
-    would let the token make the store key exportable and read it out. At least these: grants on
-    other paths are not read."""
+    on names like its own, then each Transit key's control, export, backup and restore paths
+    (:data:`_TRANSIT_KEY_ADMIN`), which would let the token make the store key exportable and read
+    it out. The keys are the ones ``required`` names, and the ones ``other_keys`` names: the Transit
+    key paths ANOTHER hop requires, so a token that never calls the store key is still asked
+    whether it can export it (vault BACKLOG #4851). At least these: grants on other paths are not
+    read."""
     out = list(VAULT_ADMIN_PATHS)
     for policy in policies:
         if policy != "root":  # root is judged on its own, and has no path to write
@@ -252,7 +290,7 @@ def vault_admin_paths(
     # ``transit_mount`` is the caller's: the Transit mount the providers call, so this module stays
     # free of the Vault provider imports.
     prefix = f"{transit_mount}/keys/"
-    for path in required:
+    for path in [*required, *other_keys]:
         # Only the Transit mount's key metadata path, <mount>/keys/<key> with no further segment:
         # a KV path whose mount happens to contain "keys" is not a Transit key.
         key = path.removeprefix(prefix)
@@ -434,8 +472,17 @@ def vault_hop(
         got = set(reading.capabilities[path])
         excess = got - needed - {"deny"}  # needed never holds root, so a root grant is excess
         missing = set() if "root" in got else needed - got
-        if excess:
-            over.append(f"{path} also grants {_caps(excess)} (needs {_caps(needed)})")
+        # A Transit key's own path is one whose config path was asked about too, so no mount name
+        # is needed here to tell it from a KV path.
+        is_key = f"{path}/config" in reading.admin_paths
+        control = excess & _TRANSIT_KEY_CONTROL_CAPS if is_key else set()
+        if control:
+            grave.append(
+                f"{path} grants {_caps(control)}, which creates, rewrites or deletes the key "
+                f"(needs {_caps(needed)})"
+            )
+        if excess - control:
+            over.append(f"{path} also grants {_caps(excess - control)} (needs {_caps(needed)})")
         if missing:
             notes.append(f"{path} lacks {_caps(missing)}, so the engine's own call would fail")
     for path in reading.admin_paths:
@@ -450,6 +497,14 @@ def vault_hop(
                     f"the same token serves {other_hop}, so it also holds {_caps(extra)} on {path}"
                 )
 
+    unread = list(reading.problems)
+    if not reading.looked_up and reading.capabilities:
+        # The policy names come from lookup-self, so without it a write of the token's own
+        # policies was never asked about (vault BACKLOG #4851). Said, so a reading that is
+        # otherwise clean is not taken for one.
+        unread.append(
+            "the token's own policies are unknown, so whether it can rewrite them was not asked"
+        )
     seen: list[str] = []
     if reading.looked_up:
         if reading.ttl == 0:
@@ -468,7 +523,7 @@ def vault_hop(
         seen.append("; ".join(f"{p}: {_caps(reading.capabilities[p])}" for p in checked))
     if grave or over:
         state = HopState.OVER_GRANTED
-    elif reading.problems or reading.unexcused:
+    elif unread or reading.unexcused:
         state = HopState.UNOBSERVABLE
     else:
         state = HopState.CLEAN
@@ -478,7 +533,7 @@ def vault_hop(
         *seen,
         *notes,
     ]
-    parts += [f"could not observe: {p}" for p in reading.problems]
+    parts += [f"could not observe: {p}" for p in unread]
     if state is HopState.CLEAN:
         parts.append(
             "paths the engine does not call were read only for the administrative ones; "
@@ -496,6 +551,7 @@ def vault_hop(
         detail,
         refusing=tuple(grave),
         unexcused=reading.unexcused,
+        partial=bool(unread),
     )
 
 
@@ -557,8 +613,8 @@ def vault_refusal_reason(hops: Iterable[HopPrivilege], *, over_grant_accepted: b
     reasons: list[str] = []
     if granted:
         reasons.append(
-            f"a Vault token on {', '.join(granted)} holds the root policy or a grant on an "
-            "administrative path, under [security].enforcement = 'enforce'. Reduce the token's "
+            f"a Vault token on {', '.join(granted)} holds {VAULT_REFUSING_CLASS}, under "
+            "[security].enforcement = 'enforce'. Reduce the token's "
             f"policy to the grant docs/SECURITY.md prescribes, or set {VAULT_OVER_GRANT_OPT_OUT} "
             "= true to accept it (audited)"
         )
@@ -810,6 +866,7 @@ def serve_verdict(
     vault: dict[PreflightOutcome, list[str]] = {}
     refused_hops: list[HopPrivilege] = []
     unread: list[str] = []
+    partly: list[str] = []
     unjudged = [h for h in hops if h.hop.startswith("vault") and h.unexcused]
     for h in hops:
         if not h.hop.startswith("vault"):
@@ -822,6 +879,8 @@ def serve_verdict(
         # The grants seen are judged here; an unexcused failure is named in a note instead, since
         # this run's environment may meet one serve's does not, such as an unset key name.
         judged = replace(h, unexcused=())
+        if h.partial:
+            partly.append(h.hop)
         outcome = vault_preflight_outcome(
             judged, enforcing=enforcing, over_grant_accepted=accepting
         )
@@ -848,6 +907,13 @@ def serve_verdict(
         )
     if warned := vault.get(PreflightOutcome.WARN):
         notes.append(f"{', '.join(warned)} warns only; it does not refuse a start")
+    if partly:
+        # Judged on part of its token: what was not read may hold a grant that refuses (vault
+        # BACKLOG #4851), so the verdict covers only what was read.
+        notes.append(
+            f"part of the token on {', '.join(partly)} could not be read here, so the verdict on "
+            "it covers only what was read"
+        )
     if unread:
         notes.append(
             f"{', '.join(unread)} could not be read here, so this line cannot say what serve "
