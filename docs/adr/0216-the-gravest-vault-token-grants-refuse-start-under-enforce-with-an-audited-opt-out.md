@@ -208,15 +208,17 @@ this amendment records the decision.
   carries no token reference (`privilege_check.vault_hops`), at least when a token is unset, a
   client could not be built, or a probe raised or could not start its thread.
 - **Serve still waits for each probe to finish.** The probes now run side by side, each on a
-  thread of its own off the event loop, and a start cancelled while one runs does not wait on its
-  thread. A limit on the whole wait, after which a probe still running would read as a timeout and
+  thread of its own off the event loop. A start cancelled while one runs does not wait on its
+  thread, which runs on and may go on calling Vault with the token until the probe ends. A limit on the whole wait, after which a probe still running would read as a timeout and
   only warn, was considered and declined: decided by the Lander under the owner's delegation of
   2026-11-29, decision record d20261202T202356290-48e563, which supersedes the probe-wait half of
   d20261202T053010258-eb19bb. Such a limit would have turned a probe slow for a reason the Decision
   does not excuse, a code defect or a hung read of the token file among them, into a warning, and
   a slow probe on a token holding root into a pass under `enforce`. So, as before this amendment,
-  only the Vault client's own per-request timeouts limit a probe, as they limit the store open,
-  and elapsed time alone never turns a probe into a reading.
+  elapsed time alone never turns a probe into a reading. Only the Vault client's own per-request
+  timeouts end a request, as they do for the store open, and they do not end everything: at least
+  a name that does not resolve, a reply that trickles in, or a hung read of the token file holds
+  the start for as long as it lasts.
 
 The same PR also added to the refusing set this ADR's Decision lists, at least the grants that
 create, rewrite or delete the hop's own Transit key, more Transit key administration paths and more

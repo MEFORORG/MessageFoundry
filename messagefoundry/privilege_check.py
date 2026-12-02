@@ -462,8 +462,9 @@ def vault_hop(
     ``unmatched`` names each other hop whose reading, or this one, carries no token reference (at
     least: the token was unset, the client could not be built, or the probe raised past
     :func:`~messagefoundry.privilege_probes.read_vault_token` or found no thread), so whether it
-    holds this same token is unknown. Most failures inside the probe keep the reference. A grant on a path another hop calls, other than on a Transit key's own path, then
-    warns rather than refuses, says why, and marks the hop ``partial``: had the token been compared
+    holds this same token is unknown. Most failures inside the probe keep the reference. A grant
+    on a path another hop calls, other than on a Transit key's own path, then warns rather than
+    refuses, says why, and marks the hop ``partial``: had the token been compared
     and found shared, the grant would be that hop's own and warn, so a refusal would rest on a
     comparison never made (vault BACKLOG #4851). Not shared, the same grant refuses once both probes
     name their tokens, so whether it refuses still turns on whether the other hop's probe named its
@@ -670,9 +671,9 @@ def vault_hops(
 
     Two hops hold one token when both readings carry the same token reference (``same_token_as``),
     taken before lookup-self, so a probe whose lookup-self failed can match too. A reading that
-    could not name its token is judged alone, and it also leaves every other hop's sharing unknown, which
-    turns another hop's refusal for a grant on a path only the unnamed hop calls, other than a
-    Transit key's own path, into a warning (``unmatched`` in :func:`vault_hop`)."""
+    could not name its token is judged alone, and it also leaves every other hop's sharing
+    unknown, which turns another hop's refusal for a grant on a path only the unnamed hop calls,
+    other than a Transit key's own path, into a warning (``unmatched`` in :func:`vault_hop`)."""
     hops: list[HopPrivilege] = []
     for consumer, reading in zip(consumers, readings, strict=True):
         others = [

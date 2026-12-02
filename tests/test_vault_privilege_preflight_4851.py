@@ -205,7 +205,7 @@ def _unread_store_and_secrets(store_token: str | None) -> list[Any]:
     """The store's reading with ``store_token`` as its token reference, and a secrets reading on
     another token that can decrypt with the store key."""
     decrypt = f"transit/decrypt/{_KEK}"
-    store = VaultTokenReading(problems=("the probe did not finish",), token_ref=store_token)
+    store = VaultTokenReading(problems=("the token could not be read",), token_ref=store_token)
     vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]})
     secrets = _kv_reading(vault, other_required=lambda: [f"transit/keys/{_KEK}", decrypt])
     return vault_hops([_STORE, _KV], [store, secrets])
@@ -213,7 +213,7 @@ def _unread_store_and_secrets(store_token: str | None) -> list[Any]:
 
 def test_a_store_probe_with_no_token_leaves_the_decrypt_grant_warning() -> None:
     """Whether the two hops share a token is unknown, and shared it would only warn, so the
-    outcome must not turn on whether the store's probe finished."""
+    outcome must not turn on whether the store's probe named its token."""
     _, secrets = _unread_store_and_secrets(None)
     assert secrets.refusing == ()
     assert "whether vault.store holds this same token is unknown" in secrets.detail
@@ -230,7 +230,7 @@ def test_a_store_probe_with_no_token_leaves_the_decrypt_grant_warning() -> None:
 def test_a_store_probe_with_no_token_still_refuses_a_grant_on_its_key() -> None:
     """Control on the key itself refuses either way: shared, the store hop would refuse it."""
     key = f"transit/keys/{_KEK}"
-    store = VaultTokenReading(problems=("the probe did not finish",))
+    store = VaultTokenReading(problems=("the token could not be read",))
     vault = _FakeVault(caps={_KV_PATH: ["read"], key: ["delete"]})
     secrets = _kv_reading(vault, other_required=lambda: [key])
     _, hop = vault_hops([_STORE, _KV], [store, secrets])
@@ -296,16 +296,35 @@ def _two_hops(
 
 
 async def test_a_slow_store_probe_holding_root_refuses_under_enforce() -> None:
-    vault = _slow(_FakeVault(caps=_least_caps(), policies=("root",)), _released_soon())
+    """While the probe is held, the loop's clock is moved far ahead, so every timer is due: a
+    limit on the wait, of any length, would end it there and read it as a timeout, which warns."""
+    started, release = threading.Event(), threading.Event()
+    vault = _FakeVault(caps=_least_caps(), policies=("root",))
+
+    def probe(consumer: VaultConsumer) -> VaultTokenReading:
+        started.set()
+        assert release.wait(10)
+        return _reading(vault)
+
     store = _AuditStore()
-    with pytest.raises(VaultPrivilegeError, match="vault.store"):
-        await run_vault_privilege_preflight(
-            _VAULT_SETTINGS,
-            store,
-            enforcing=True,
-            over_grant_accepted=False,
-            probe=_probe(vault),
+    task = asyncio.create_task(
+        run_vault_privilege_preflight(
+            _VAULT_SETTINGS, store, enforcing=True, over_grant_accepted=False, probe=probe
         )
+    )
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        loop.time = lambda: real_time() + 10**9  # type: ignore[method-assign]
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        del loop.time
+        release.set()
+    with pytest.raises(VaultPrivilegeError, match="vault.store"):
+        await asyncio.wait_for(task, 10)
     [(_, row)] = store.audits
     assert row["state"] == "over_granted" and row["refused"] is True
 
@@ -629,8 +648,8 @@ async def test_a_probe_raising_a_base_exception_refuses() -> None:
 
 
 async def test_a_cancelled_start_does_not_wait_on_a_probe_thread() -> None:
-    """The probe thread cannot be stopped, so a cancelled start returns while it runs on; it is a
-    daemon thread, so neither the loop's shutdown nor the interpreter's exit waits on it."""
+    """The probe thread cannot be stopped, so a cancelled start returns while it runs on, and the
+    thread is a daemon of its own, so the interpreter's exit does not wait on it."""
     started = threading.Event()
     release = threading.Event()
 

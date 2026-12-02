@@ -202,9 +202,11 @@ async def _probe_all(
     BACKLOG #4851). The start waits for every probe to finish, as it did when they ran one after
     the other: no elapsed time alone turns a probe into a reading (decision
     d20261202T202356290-48e563). Nothing here ends a probe early: only the client's own
-    per-request timeouts limit it, as they limit the store open. Each probe runs on a daemon
-    thread of its own, not the loop's default executor, so a start cancelled while a probe runs
-    does not wait on it, nor does the interpreter's exit."""
+    per-request timeouts end a request, as they do for the store open, and a hang they do not end,
+    such as a name that does not resolve or a reply that trickles in, holds the start. Each probe
+    runs on a daemon thread of its own, not the loop's default executor, so a start cancelled
+    while a probe runs does not wait on it, nor does the interpreter's exit; the thread runs on,
+    and may go on calling Vault with the token, until the probe ends."""
     loop = asyncio.get_running_loop()
     # The probes import their providers lazily. Done here, once, before any probe thread starts,
     # so the probe threads do not import those modules side by side (vault BACKLOG #4851). This

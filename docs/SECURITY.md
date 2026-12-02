@@ -1196,8 +1196,9 @@ The administrative paths it is asked about are at least these:
   leave it unnamed: an unset token, a client that could not be built, and a probe that raised or
   could not start its thread; most other probe failures keep it. Then a refusing-class grant on a
   path the store hop calls, other than the key's own, only warns, and the hop says why and is
-  marked partial: shared, it would only warn. Under `enforce` the start is still refused when the store hop's own failure is not one the excused list below
-  names (a network failure, a timeout or a 403).
+  marked partial: shared, it would only warn. Under `enforce` the start is still refused when the
+  store hop's own failure is not one the excused list below names (a network failure, a timeout
+  or a 403).
 
 On a Transit key's own path a `create`, `update`, `patch`, `delete`, `sudo` or `root` grant creates,
 rewrites or deletes the key, and is in the refusing class. Any other grant there that the engine
@@ -1299,12 +1300,16 @@ token variable, another Vault error status, and an answer that names no capabili
 Under `enforce` such a failure **refuses to start**, the audit row names it under `unexcused`, and
 the opt-out does not lift it.
 
-The probes run side by side, and `serve` waits for each one to finish: how long a probe takes never
-decides its outcome. Only the Vault client's own per-request timeouts limit a probe, as they limit
-the store open; a limit on the whole wait was considered and declined (ADR 0216, Amendment B). A
+The probes run side by side, and `serve` waits for each one to finish; the preflight never turns a
+probe into a timeout by itself. A limit on the whole wait was considered and declined (ADR 0216,
+Amendment B). Only the Vault client's own per-request timeouts end a request, as they do for the
+store open, and they do not end everything: at least a name that does not resolve, a reply that
+trickles in, or a hung read of the token file holds the start, before any listener binds, for as
+long as it lasts. If a start is cancelled while a probe runs, the start does not wait for it, but
+the probe's thread runs on and may go on calling Vault with the token until the probe ends. A
 token whose `auth/token/lookup-self` is denied (a 403, so only a warning) cannot name its own
-policies, so whether it can rewrite them is not asked; its hop says so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`;
-a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit
+policies, so whether it can rewrite them is not asked; its hop says so. What the preflight read of
+each token is on `GET /security/posture`, under `vault_privilege`; a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit
 row, the refusing reasons and the detail are cut to a length cap, and `refusing_count` keeps the
 true count, but nothing marks a reason or detail that was cut. A probe that cannot start its
 thread reads as not observed: it warns under `warn` and, being no network failure, timeout or 403,
