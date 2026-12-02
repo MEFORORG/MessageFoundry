@@ -249,6 +249,7 @@ def test_a_jws_is_still_hidden_whole() -> None:
         out = apply(_GLUED_LABEL)
         printed = [part for part in segments if part[3:] in out]
         assert not printed, (surface, out)
+        assert "secret" in out, (surface, out)
     out = scrub_credentials(f"upstream rejected {_JWT}")
     assert out == f"upstream rejected {CREDENTIAL_PLACEHOLDER}", out
 
