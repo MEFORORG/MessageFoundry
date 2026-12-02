@@ -197,19 +197,19 @@ async def test_an_app_whose_anchor_stops_narrowing_lets_its_held_context_go(
     app = create_app(
         engine, ai_settings=ai, allow_no_auth=True, tls_settings=TlsSettings(crl_file=pki.crl_file)
     )
-    status, pool = await _chat_on_a_held_worker(app, monkeypatch)
+    status, first = await _chat_on_a_held_worker(app, monkeypatch)
     try:
         assert status == 200
         assert _still_held(seen[0])  # the control: held while the app's anchor narrows
+        app.state.tls_settings = TlsSettings()
+        status, second = await _chat_on_a_held_worker(app, monkeypatch)
+        try:
+            assert status == 200
+            assert not _still_held(seen[0])
+        finally:
+            await _shut_down(second)
     finally:
-        await _shut_down(pool)
-    app.state.tls_settings = TlsSettings()
-    status, pool = await _chat_on_a_held_worker(app, monkeypatch)
-    try:
-        assert status == 200
-        assert not _still_held(seen[0])
-    finally:
-        await _shut_down(pool)
+        await _shut_down(first)
 
 
 async def test_nothing_outside_the_app_holds_its_anchored_opener(
