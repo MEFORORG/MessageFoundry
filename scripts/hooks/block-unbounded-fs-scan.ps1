@@ -83,13 +83,12 @@ $KEYWORD_GLUED_ARITHMETIC = [regex]::new(
 # it, afk-tripwire among them, and a timeout lets the command run unrecorded; on a 64K command the
 # keyword passes took about 11 to 21 s more than main. Past the budget they give up as Get-SiteTexts
 # does past its step budget: they add nothing more, and the bounds they added but the loop has not
-# judged are dropped, so the verdict is the allow main's views reached and the guard spends at most
-# about this much over main. A wall clock, unlike the step budgets, gives a verdict that can differ
+# judged are dropped, so the verdict is the allow main's views reached. The guard then spends about
+# this much over main, plus the one mask, text or view a pass is reading when the budget runs out,
+# which is checked only between them. A wall clock, unlike the step budgets, gives a verdict that can differ
 # between runs; the header's list of misses names the walk that costs.
 $KEYWORD_BUDGET_MS = 2000
 $KeywordClock = [System.Diagnostics.Stopwatch]::new()
-# The index of the first keyword bound, set when the clock starts; the judging loop reads it.
-$KeywordFrom = [int]::MaxValue
 function Test-KeywordBudgetSpent { return $KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS }
 
 function Deny {
@@ -531,7 +530,7 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined, [swit
         # An unquoted `[` earlier on the line: bash reads a subscript such as `a[ x<<y ]=1` whole.
         $bracketOnLine = $false
         $steps = 0
-        $tick = 0
+        $clockTick = 0
         $budget = 8 * $Text.Length + 4096
         $delimRe = [regex]::new('\G-?[ \t]*(?:''([^''\n]+)''|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))')
         $newSave = {
@@ -551,7 +550,7 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined, [swit
         if ($Refined) {
             if (++$steps -gt $budget) { return $null }
             # Under -Keyword, the keyword passes' shared clock too ($KEYWORD_BUDGET_MS says why).
-            if ($Keyword -and (++$tick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
+            if ($Keyword -and (++$clockTick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
             if ($bodyQ.Count -gt 0) {
                 $end = $Text.IndexOf("`n", $n)
                 if ($end -lt 0) { $end = $Text.Length }
@@ -1101,7 +1100,7 @@ function Hide-PowerShellSpans([string]$Text) {
 function Get-SiteTexts([string]$Text, [int]$From = -1, [switch]$Keyword) {
     $len = $Text.Length
     $steps = 0
-    $tick = 0
+    $clockTick = 0
     $budget = 8 * $len + 4096
     $frames = [System.Collections.Generic.List[object]]::new()
     $frames.Add(@{ K = 'top'; U = $false; Site = $null; D = 0 })
@@ -1122,7 +1121,7 @@ function Get-SiteTexts([string]$Text, [int]$From = -1, [switch]$Keyword) {
     while ($n -lt $len) {
         if (++$steps -gt $budget) { return $null }
         # Under -Keyword, the keyword passes' shared clock too ($KEYWORD_BUDGET_MS says why).
-        if ($Keyword -and (++$tick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
+        if ($Keyword -and (++$clockTick -band 1023) -eq 0 -and (Test-KeywordBudgetSpent)) { return $null }
         $f = $frames[$frames.Count - 1]
         $k = $f.K
         $ch = $Text[$n]
@@ -1489,11 +1488,10 @@ try {
     # The keyword readings (#8251 item 50; $KEYWORD_BEFORE_ARITHMETIC says why they are added views).
     $keywordGlued = $tool -cne 'PowerShell' -and $KEYWORD_GLUED_ARITHMETIC.IsMatch($cmd)
     $keywordRefinedPending = @{ Value = $keywordGlued }
-    # Where the keyword passes' bounds start. Both passes run only once every bound main's views add
-    # has been judged, so each bound from here on is theirs, and the loop drops it once the budget
-    # is spent.
+    # Both keyword passes run only once every bound main's views add has been judged, so each bound
+    # added after the clock starts is theirs, and the loop drops it once the budget is spent.
     function Start-KeywordClock {
-        if (-not $KeywordClock.IsRunning) { $script:KeywordFrom = $bounds.Count; $KeywordClock.Start() }
+        if (-not $KeywordClock.IsRunning) { $KeywordClock.Start() }
         return -not (Test-KeywordBudgetSpent)
     }
     function Add-RefinedBounds {
@@ -1699,7 +1697,9 @@ try {
     $checked = [System.Collections.Generic.HashSet[string]]::new()
     for ($bi = 0; $bi -lt $bounds.Count -or (Add-PowerShellBounds) -or (Add-RefinedBounds) -or (Add-SiteBounds) -or (Add-HeredocBounds) -or (Add-BashHeredocBounds) -or
         (Add-KeywordRefinedBounds) -or (Add-KeywordSiteBounds); $bi++) {
-        if ($bi -ge $KeywordFrom -and $KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS) { break }
+        # Inline rather than Test-KeywordBudgetSpent, since it runs for main's bounds too. The clock
+        # reads 0 until a keyword pass starts it.
+        if ($KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS) { break }
         $b = $bounds[$bi]
         if ($b[2] -le 0) { continue }
         $seg = $b[0].Substring($b[1], $b[2])

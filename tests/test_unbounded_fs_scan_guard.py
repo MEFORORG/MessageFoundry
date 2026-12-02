@@ -899,12 +899,13 @@ _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 #: Room past the budget for the one text, or the one view's bounds, a pass is reading when it
 #: expires. Measured locally on 2026-12-02 at a 2000 ms budget, the clock read 2029 to 2060 ms on the
 #: quoted shape below and 2023 on the other; with no budget, 13361 to 13689 and 4291.
-_KEYWORD_OVERRUN_MS = 1000
+_KEYWORD_OVERRUN_MS = 500
 
 #: The two shapes, each the largest that fits in 65,536 characters, the most
 #: block-blanket-git-stage.ps1 lets through. Each holds `find` and no walk, so every pass runs and
 #: the guard allows it. With a quote, the keyword refined view spends the budget; with none, that
-#: view returns at once, and Get-SiteTexts, the site texts and the loop's drop spend it.
+#: view returns at once and Get-SiteTexts spends it. Neither shape leaves a keyword bound for the
+#: judging loop to drop, so neither tests that drop.
 _KEYWORD_GLUED_SHAPES = {
     "quoted": ('echo "find"; ', "if((x << y)); then :; fi; "),
     "no-quote": ("find_x=1; ", "while((0)); do((1)); done; "),
@@ -969,10 +970,10 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(shape: str
     )
 
 
-@pytest.mark.timeout(300)
 def test_a_walk_main_denies_after_a_64k_keyword_glued_command_stays_denied() -> None:
-    """The budget is the keyword passes' alone. Main's views take seconds on this command and judge
-    its walk last, so a budget that also cut their judging would allow it."""
+    """Main's views deny this walk before any keyword pass runs. A budget that also cut their
+    judging would allow it, but only on a machine where they take longer than the budget to reach
+    it, which they did here (about 3 s, measured 2026-12-02); nothing here checks that they do."""
     walk = "find /proc"
     assert_denied(run_guard(bash(_keyword_glued_command("quoted", 65_536 - len(walk)) + walk)))
 
