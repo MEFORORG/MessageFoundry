@@ -50,6 +50,14 @@ this line.**
   A path holding `..`, or a `.` segment, which the browser would remove before following the
   redirect, or one past the re-auth page's 512-character cap on `next`, continues to the account
   page instead. A seam change. (`BACKLOG #3771`)
+- **Disagreeing lines of `Sec-Fetch-Mode`, `Sec-Fetch-Dest`, `Sec-Fetch-User` and `Origin` are
+  refused.** The fetch-metadata middleware kept the last line of each, while the Kerberos and OIDC
+  sign-in routes and the origin check read the first, so two checks could rule on different values
+  of one request: `GET /ui/sso`, cross-site, with `Sec-Fetch-Mode: cors` then `navigate`, passed
+  the middleware and was refused by the route. Neither let through a request the other refused.
+  Each header now has one reader, and lines that carry different values are refused with a 403,
+  as `Sec-Fetch-Site` lines already were. Repeated lines with one value are that value. A seam
+  change. (`BACKLOG #3782`)
 
 ### Changed
 
