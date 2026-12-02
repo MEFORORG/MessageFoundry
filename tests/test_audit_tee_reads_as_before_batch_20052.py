@@ -35,6 +35,8 @@ _CASES: dict[str, dict[str, str]] = {
     "digest-control-last": {"actor": _ESCAPED + "\x01"},
     "digest-control-first": {"detail": "\x01" + _ESCAPED},
     "digest-text-after": {"actor": "\x01" + _ESCAPED + ", trailing Yp3Ds8"},
+    # Guards the switch on _tee_line: without it, this one alone ships the actor hidden whole.
+    "line-choice": {"actor": "session=\"token\"=b'v w'Server=h;\x00"},
 }
 
 #: ``(fault, case)`` to main's line. The fault names the tee global that raises: none, the field
@@ -59,6 +61,9 @@ _MAIN_LINES: dict[tuple[str, str], str] = {
     ('_shows_no_more', 'digest-control-last'): '{"event": "audit", "ts": 1.0, "action": "auth.login_failed", "actor": "pwd=\\"Ab3\\\\\\"Cd4\\";Authorization: Digest username=\\"u\\", response=\\"Rq7Kp2\\", nonce=\\"Nz8Wd3\\"\\u0001", "channel_id": null, "client": null, "row_id": 1, "seq": 1, "row_hash": "0000000000000000000000000000000000000000000000000000000000000000", "detail": "ok"}',
     ('_shows_no_more', 'digest-control-first'): '{"event": "audit", "ts": 1.0, "action": "auth.login_failed", "actor": "alice", "channel_id": null, "client": null, "row_id": 1, "seq": 1, "row_hash": "0000000000000000000000000000000000000000000000000000000000000000", "detail": "\\u0001pwd=\\"Ab3\\\\\\"Cd4\\";Authorization: Digest username=\\"u\\", response=\\"Rq7Kp2\\", nonce=\\"Nz8Wd3\\""}',
     ('_shows_no_more', 'digest-text-after'): '{"event": "audit", "ts": 1.0, "action": "auth.login_failed", "actor": "\\u0001pwd=\\"Ab3\\\\\\"Cd4\\";Authorization: Digest username=\\"u\\", response=\\"Rq7Kp2\\", nonce=\\"Nz8Wd3\\", trailing Yp3Ds8", "channel_id": null, "client": null, "row_id": 1, "seq": 1, "row_hash": "0000000000000000000000000000000000000000000000000000000000000000", "detail": "ok"}',
+    ('none', 'line-choice'): '{"event": "audit", "ts": 1.0, "action": "auth.login_failed", "actor": "session=<redacted>\\"=b\'v w\'Server=h;\\u0000", "channel_id": null, "client": null, "row_id": 1, "seq": 1, "row_hash": "0000000000000000000000000000000000000000000000000000000000000000", "detail": "ok"}',
+    ('scrub_log_text', 'line-choice'): '{"event": "audit", "ts": 1.0, "action": "auth.login_failed", "actor": "[redacted]", "channel_id": null, "client": null, "row_id": 1, "seq": 1, "row_hash": "0000000000000000000000000000000000000000000000000000000000000000", "detail": "ok"}',
+    ('_shows_no_more', 'line-choice'): '{"event": "audit", "ts": 1.0, "action": "auth.login_failed", "actor": "session=\\"token\\"=b\'v w\'Server=h;\\u0000", "channel_id": null, "client": null, "row_id": 1, "seq": 1, "row_hash": "0000000000000000000000000000000000000000000000000000000000000000", "detail": "ok"}',
 }
 # fmt: on
 

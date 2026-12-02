@@ -3374,10 +3374,14 @@ def without_escape_readings() -> Iterator[None]:
 
 @contextlib.contextmanager
 def readings_as_before_batch_20052() -> Iterator[None]:
-    """Within it, every scrub here reads as the code before batch 20052 did: without
-    :func:`_token_key_union` (BACKLOG #3038 step 5), so with none of its settle checks, without
-    hiding a bare token (:func:`without_bare_tokens`, BACKLOG #6131), and with each backslash escape
-    read as before (:func:`without_escape_readings`, BACKLOG #6297).
+    """Within it, a scrub here runs without :func:`_token_key_union` (BACKLOG #3038 step 5), so
+    with none of its settle checks, without hiding a bare token (:func:`without_bare_tokens`,
+    BACKLOG #6131), and with each backslash escape read as before (:func:`without_escape_readings`,
+    BACKLOG #6297). Its output matched the code before batch 20052 on the corpora measured; that is
+    not proven. The patterns are not all swapped back: :func:`_pre_escape` leaves the quoted token
+    key forms in five of them, and the output matches only because :func:`_reads_token_key`, run
+    on the text a scrub is given, sends every line those forms could read to the reading before
+    them. A later pass that writes such a form, or a change to that probe, breaks the match.
 
     For the audit tee's field scrub and line choice (``store/audit_tee.py``), which compare
     readings of a field and withhold it whole where they disagree. The new readings make some of

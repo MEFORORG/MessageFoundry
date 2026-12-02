@@ -341,7 +341,8 @@ def _scrub_field(value: str | None, *, detail: bool = False) -> str | None:
     :func:`_window` names, is returned unchanged. The passes read as they did before batch 20052
     (:func:`~messagefoundry.secretscrub.readings_as_before_batch_20052` says why), not as the
     installed handlers now read: at least a bare token and a quoted token key before "=" are not
-    hidden here, and the handlers then read them in the escaped line.
+    hidden here, and right after a control the handlers do not hide them either, since in the
+    escaped line they follow the escape's last letter or digit.
 
     Otherwise the windowed value is scrubbed as written, the plain result. Two readings, every
     control as a space and every control the patterns do not read as whitespace removed
@@ -605,10 +606,12 @@ def emit_audit_tee(
     leaves, at least:
 
     * Readings batch 20052 added do not run in the field scrub or in the sink model
-      :func:`_tee_line` checks against. A bare token right after a control can ship on every
-      sink, since the handlers read the control's escape as part of the word, and so can a Digest
-      ``response`` or ``nonce`` in a field holding a control. A line can parse on that model and
-      not on the installed handlers.
+      :func:`_tee_line` checks against. At least these can ship on every sink: a bare token or
+      a quoted token key's value right after a control, since the handlers read the control's
+      escape as part of the word; a Digest ``response`` or ``nonce`` in a field holding a
+      control; and the value of a double-quoted ``Authorization: Basic`` field holding one,
+      whose label the field scrub has already rewritten. A line can parse on that model and not
+      on the installed handlers.
 
     * A control only past the scanned window is not seen.
     * All controls in a value are read the same way, as a space or as nothing, so text that needs
