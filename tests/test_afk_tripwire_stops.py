@@ -599,7 +599,8 @@ def test_a_powershell_hash_after_a_close_is_read_on(sb: Sandbox, command: str) -
         pytest.param("<# x\ny #>\ngit commit -m x", id="multi-line-block-comment"),
         # A word inside the block comment is not a pathspec, so every tracked change is judged.
         pytest.param("git commit -m x <# a #>", id="block-comment-in-arguments"),
-        pytest.param("git status #> git commit -m x", id="close-without-open"),
+        # A close with no open is not here: PowerShell runs no command after it, so stopping one is
+        # a known over-stop (test_known_over_stop_11_...).
     ],
 )
 def test_a_block_comment_close_hides_nothing(sb: Sandbox, command: str) -> None:
@@ -714,6 +715,8 @@ def _plain(sb: Sandbox) -> Path:
         pytest.param("GIT_INDEX_FILE='.git/alt' git commit -m x", "Bash", id="quoted-prefix"),
         pytest.param("export GIT_DIR=.git; git commit -m x", "Bash", id="export"),
         pytest.param("declare -x GIT_WORK_TREE=.; git commit -m x", "Bash", id="declare-x"),
+        # These two are known over-stops: bash passes neither variable to git unless it was
+        # already exported (test_known_over_stop_13_...).
         pytest.param("GIT_COMMON_DIR=.git; git commit -m x", "Bash", id="bare-assignment"),
         pytest.param("read GIT_DIR < f; git commit -m x", "Bash", id="read-builtin"),
         pytest.param("git --git-dir=.git commit -m x", "Bash", id="git-dir"),
@@ -1746,6 +1749,277 @@ def test_a_merge_the_owner_approved_runs_and_a_marker_alone_does_not(
     assert not _denied(_run(sb, MERGE, transcript_path=str(t)))
     # Another pull request is another act.
     assert _denied(_run(sb, MERGE.replace(" 5 ", " 6 "), transcript_path=str(t)))
+
+
+# ------------------------------------------------------------------ the gaps the header numbers
+#
+# The hook's header lists, at least, KNOWN BYPASSES 1 to 10 and KNOWN OVER-STOPS 11 to 14, numbered
+# as BACKLOG #4408's third review round numbered them. Each test below pins the hook AS IT IS, so the
+# header's list stays true: a bypass test asserts the act is NOT stopped, and an over-stop test
+# asserts an act that records no Class C change IS stopped. A change that closes a gap fails its
+# test here; that change updates the test and the header's entry together.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("Write-Output 'done'# it's\ngit commit -m x\necho 'z'", id="after-a-quote"),
+        pytest.param("$a = @(1,2)[0]# it's\ngit commit -m x\necho 'z'", id="after-a-bracket"),
+        pytest.param("$a = 'x'.Length# it's\ngit commit -m x\necho 'z'", id="after-a-member"),
+        pytest.param("$a =# it's\ngit commit -m x\necho 'z'", id="after-an-equals"),
+    ],
+)
+def test_known_bypass_1_a_powershell_hash_after_a_quote_bracket_member_or_equals(
+    sb: Sandbox, command: str
+) -> None:
+    # PowerShell opens a comment at each `#`; no reading here does, so the apostrophe in the comment
+    # opens a quote that hides the commit on the next line.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        pytest.param("echo $(git commit -m x)", "Bash", id="bash-substitution"),
+        pytest.param('echo "$(git commit -m x)"', "Bash", id="bash-quoted-substitution"),
+        pytest.param("echo `git commit -m x`", "Bash", id="bash-backticks"),
+        pytest.param("Write-Output $(git commit -m x)", "PowerShell", id="pwsh-subexpression"),
+    ],
+)
+def test_known_bypass_2_a_command_substitution_in_an_argument(
+    sb: Sandbox, command: str, tool: str
+) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, tool=tool, cwd=repo)), command
+
+
+@pytest.mark.parametrize("command", ["echo {#x; git commit -m x", "echo a{#b; git commit -m x"])
+def test_known_bypass_3_a_bash_hash_after_a_brace_inside_a_word(sb: Sandbox, command: str) -> None:
+    # Bash reads `{#x` and `a{#b` as ordinary words and runs the commit after the `;`.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_known_bypass_4_a_hash_in_a_cmd_body(sb: Sandbox) -> None:
+    # cmd.exe has no `#` comment, so it runs the commit after the `&`.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    command = 'cmd /c "echo issue #5 & git commit -m x"'
+    assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("[string]$r = git commit -m x", id="typed"),
+        pytest.param("$a, $b = git commit -m x", id="multiple"),
+        pytest.param("$o.p = git commit -m x", id="member"),
+        pytest.param("$r ??= git commit -m x", id="null-coalescing"),
+    ],
+)
+def test_known_bypass_5_a_powershell_assignment_form_the_hook_does_not_skip(
+    sb: Sandbox, command: str
+) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+
+
+def test_known_bypass_6_a_moved_commit_s_approval_covers_other_content(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # The code of a commit in a moved repository is the command text alone, so the owner's approval
+    # of it also releases the same text after HEAD and the index have changed.
+    repo = _plain(sb)
+    command = "GIT_INDEX_FILE=.git/alt git commit -m x"
+    (code,) = _codes(_run(sb, command, cwd=repo))
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    _write(repo, "scripts/hooks/z.ps1", "z\n")
+    _git(repo, "add", "scripts/hooks/z.ps1")
+    _git(repo, "commit", "-q", "--no-verify", "-m", "moves HEAD")
+    assert not _denied(_run(sb, command, cwd=repo, transcript_path=str(t)))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git mv docs/new.ps1 scripts/hooks && git commit -m x", id="mv-into-a-dir"),
+        pytest.param("git stage scripts/hooks/new.ps1 && git commit -m x", id="git-stage"),
+    ],
+)
+def test_known_bypass_7_a_move_into_a_class_c_directory_or_a_git_stage(
+    sb: Sandbox, command: str
+) -> None:
+    # The literal-add rule judges a move by its source name, and does not read `git stage` at all.
+    repo = _seed(sb)
+    _write(repo, "docs/new.ps1", "x\n")
+    _git(repo, "add", "docs/new.ps1")
+    _git(repo, "commit", "-q", "--no-verify", "-m", "add")
+    (repo / "scripts" / "hooks").mkdir(parents=True, exist_ok=True)
+    _write(repo, "scripts/hooks/new.ps1", "new\n")
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("copy env:SAVED env:GIT_INDEX_FILE; git commit -m x", id="copy"),
+        pytest.param("cp env:SAVED env:GIT_INDEX_FILE; git commit -m x", id="cp"),
+        pytest.param("move env:SAVED env:GIT_INDEX_FILE; git commit -m x", id="move"),
+        pytest.param("mv env:SAVED env:GIT_INDEX_FILE; git commit -m x", id="mv"),
+        pytest.param("ren env:SAVED GIT_INDEX_FILE; git commit -m x", id="ren"),
+        pytest.param("$null = $env:GIT_INDEX_FILE = '.git/alt'; git commit -m x", id="chained"),
+        pytest.param("$env:GIT_INDEX_FILE = '$null'; git commit -m x", id="quoted-null"),
+    ],
+)
+def test_known_bypass_8_a_repository_move_the_hook_does_not_read(sb: Sandbox, command: str) -> None:
+    # Each moves the index, so the commit is judged against an index git does not use.
+    repo = _plain(sb)
+    assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+
+
+def test_known_bypass_9_a_repeated_shell_c_body_after_an_add(sb: Sandbox) -> None:
+    # The second, identical body is skipped, so its commit is not judged with the file added between.
+    repo = _seed(sb)
+    _write(repo, "scripts/hooks/new.ps1", "new\n")
+    command = (
+        "bash -c 'git commit -m wip'; git add scripts/hooks/new.ps1; bash -c 'git commit -m wip'"
+    )
+    assert not _denied(_run(sb, command, cwd=repo))
+
+
+def test_known_bypass_10_an_unborn_branch_s_approval_covers_another_work_tree(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # With no HEAD the work-tree read fails, the index read's stop is kept, and the code is issued
+    # from the index alone, so it covers whatever `-a` then commits from the work tree.
+    repo = sb.repo
+    _write(repo, ".github/workflows/x.yml", "new\n")
+    _git(repo, "add", ".github/workflows/x.yml")
+    command = "git commit -am x"
+    (code,) = _codes(_run(sb, command, cwd=repo))
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    _write(repo, ".github/workflows/x.yml", "other, never read\n")
+    assert not _denied(_run(sb, command, cwd=repo, transcript_path=str(t)))
+
+
+def test_an_unborn_branch_s_stopped_commit_gets_a_code_the_owner_can_approve(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # A failed HEAD read does not withhold the code, so an unborn branch's stop is not left with
+    # nothing that can release it.
+    repo = sb.repo
+    _write(repo, ".github/workflows/x.yml", "new\n")
+    _git(repo, "add", ".github/workflows/x.yml")
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # An inline block comment is white space inside one command: PowerShell runs Write-Output.
+        pytest.param("Write-Output a <# note #> git commit -m x", id="inline-block-comment"),
+        # A `#>` after a space opens a line comment: PowerShell runs only `git status`.
+        pytest.param("git status #> git commit -m x", id="close-without-open"),
+    ],
+)
+def test_known_over_stop_11_words_after_a_block_comment_close_read_as_a_command(
+    sb: Sandbox, command: str
+) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+
+
+@pytest.mark.parametrize("command", ["git commit -z -m x", "git commit --null -m x"])
+def test_known_over_stop_12_a_null_terminated_status_is_judged_as_a_commit(
+    sb: Sandbox, command: str
+) -> None:
+    # `-z` and `--null` imply --porcelain, a dry run that records nothing.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param('GIT_DIR=.git; ls "$GIT_DIR/hooks"; git commit -m x', id="bare"),
+        pytest.param("read GIT_DIR < f; git commit -m x", id="read"),
+        pytest.param("printf -v GIT_DIR '%s' .git; git commit -m x", id="printf-v"),
+        pytest.param("declare GIT_DIR=.git; git commit -m x", id="declare"),
+        pytest.param("readonly GIT_DIR=.git; git commit -m x", id="readonly"),
+    ],
+)
+def test_known_over_stop_13_a_bash_variable_never_exported_marks_the_commit_moved(
+    sb: Sandbox, command: str
+) -> None:
+    # Bash does not pass a variable that was never exported to git, which then commits in the
+    # directory's own repository; that commit holds no Class C change.
+    repo = _plain(sb)
+    out = _run(sb, command, cwd=repo)
+    assert _denied(out) and MOVED in _reason(out), command
+
+
+def test_known_over_stop_14_commit_all_reads_a_staged_change_the_work_tree_reverted(
+    sb: Sandbox,
+) -> None:
+    # `-a` re-stages every tracked file from the work tree, so the reverted workflow is not in the
+    # commit; the hook reads the index as well and stops it.
+    repo = _seed(sb)
+    _write(repo, ".github/workflows/ci.yml", "changed\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    _write(repo, ".github/workflows/ci.yml", "name: ci\n")
+    _write(repo, "docs/a.md", "b\n")
+    out = _run(sb, "git commit -am x", cwd=repo)
+    assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
+
+
+def test_an_approval_releases_the_same_act_again_until_the_owner_s_next_turn(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # The code names an act, not one run of it: the same act, run twice, is released twice.
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    for _ in range(2):
+        assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+def test_an_owner_turn_the_hook_cannot_parse_passes_the_approval_to_the_turn_before(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # Only a transcript that cannot be read at all approves nothing. A most recent owner turn that
+    # does not parse is passed over, so the owner turn before it is read as the most recent.
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    broken = _owner("stop, do not commit")[:-2]
+    t = _transcript(tmp_path, _owner(_approval(code)), broken)
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+def test_a_user_entry_with_no_origin_approves_as_an_owner_turn(sb: Sandbox, tmp_path: Path) -> None:
+    # The owner-turn test lets in an entry with no origin whose text opens with no tag, so an app
+    # notice of that shape that held a code would approve.
+    repo = _staged(sb)
+    code = _stopped_commit_code(sb, repo)
+    notice = _line({"type": "user", "message": {"role": "user", "content": _approval(code)}})
+    t = _transcript(tmp_path, notice)
+    assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(t)))
+
+
+def test_each_gap_the_header_numbers_has_its_pinning_test() -> None:
+    header = HOOK.read_text(encoding="utf-8").split("\n#>", 1)[0]
+    bypasses = header.split("KNOWN BYPASSES, AT LEAST", 1)[1].split("KNOWN OVER-STOPS", 1)
+    numbered = {
+        "bypass": [int(n) for n in re.findall(r"^\s+(\d+)\. ", bypasses[0], re.M)],
+        "over_stop": [int(n) for n in re.findall(r"^\s+(\d+)\. ", bypasses[1], re.M)],
+    }
+    assert numbered == {"bypass": list(range(1, 11)), "over_stop": list(range(11, 15))}
+    names = set(globals())
+    for kind, numbers in numbered.items():
+        for n in numbers:
+            prefix = f"test_known_{kind}_{n}_"
+            assert any(name.startswith(prefix) for name in names), prefix
 
 
 # ------------------------------------------------------------------ through the dispatcher
