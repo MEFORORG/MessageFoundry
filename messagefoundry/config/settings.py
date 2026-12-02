@@ -7882,23 +7882,34 @@ def _looks_like_url(value: str) -> bool:
     return _URL_SCHEME.match(value.strip().lower()) is not None
 
 
-#: The Win32 prefixes a local path may carry before its drive letter: extended-length ``\\?\`` and
-#: the device namespace ``\\.\``, in either slash spelling.
-_WIN32_PATH_PREFIXES = ("\\\\?\\", "//?/", "\\\\?/", "\\\\.\\", "//./", "\\\\./")
+#: The Win32 prefixes a local path may carry before its drive letter, extended-length ``\\?\`` and
+#: the device namespace ``\\.\``, each compared with its first four characters' slashes made
+#: backslashes, so every slash spelling matches.
+_WIN32_PATH_PREFIXES = ("\\\\?\\", "\\\\.\\")
 
-#: Characters Win32 refuses in a path component. A query (``?sig=``) is the one these settings met.
-_WIN32_INVALID_PATH_CHARS = frozenset('<>"|?*')
+#: Characters Win32 refuses in a path: ``< > " | ? *`` and the C0 controls, NUL included. A query
+#: (``?sig=``) is the one these settings met; a NUL would load and then fail the runner's mkdir
+#: with a ValueError its handler does not catch.
+_WIN32_INVALID_PATH_CHARS = frozenset('<>"|?*') | frozenset(map(chr, range(0x20)))
 
-#: A drive letter, two slashes, then a segment holding ``@``: a one-letter scheme with userinfo.
-_ONE_LETTER_SCHEME_USERINFO = re.compile(r"[a-z]:[\\/]{2}[^\\/]*@", re.IGNORECASE)
+#: A drive letter, two or more slashes, then a segment holding ``@``: a one-letter scheme with
+#: userinfo.
+_ONE_LETTER_SCHEME_USERINFO = re.compile(r"[a-z]:[\\/]{2,}[^\\/]*@", re.IGNORECASE)
+
+#: The refused shape, as each path refusal states it; one text, so a refusal reads the same
+#: whatever the value.
+_PATH_SHAPE_RULE = (
+    "a ':' only right after a leading drive letter, none of < > \" | ? * or a control character, "
+    "and no '@' right after a drive letter's '//'"
+)
 
 
 def _is_local_or_unc_path(value: str) -> bool:
     """Whether ``value``, stripped, has a local or UNC path's shape (vault BACKLOG #5110): not a
-    ``<scheme>://`` URL (:func:`_looks_like_url`, named first so the refusal reads the same for
-    one); a ``:`` only as a drive letter's, right after one ASCII letter at the start, after any
-    Win32 prefix in :data:`_WIN32_PATH_PREFIXES`; no character Win32 refuses in a path; and no
-    ``@`` in the segment after a drive letter's ``//``.
+    ``<scheme>://`` URL (:func:`_looks_like_url`); a ``:`` only as a drive letter's, right after
+    one ASCII letter at the start, after any Win32 prefix in :data:`_WIN32_PATH_PREFIXES`; none of
+    :data:`_WIN32_INVALID_PATH_CHARS`; and no ``@`` in the segment after a drive letter's ``//``.
+    The scheme test is redundant with the colon rule; it is kept as the detector the docs name.
 
     The positive half catches at least what the scheme test misses: a one-letter scheme with
     userinfo (``x://u:pw@h``, ``x://token@h``), a scheme holding a ``:`` (``KEY:pw://h``), a
@@ -7909,10 +7920,8 @@ def _is_local_or_unc_path(value: str) -> bool:
     if _looks_like_url(value):
         return False
     path = value.strip()
-    for prefix in _WIN32_PATH_PREFIXES:
-        if path.startswith(prefix):
-            path = path.removeprefix(prefix)
-            break
+    if path[:4].replace("/", "\\") in _WIN32_PATH_PREFIXES:
+        path = path[4:]
     if any(char in _WIN32_INVALID_PATH_CHARS for char in path):
         return False
     if _ONE_LETTER_SCHEME_USERINFO.match(path):
@@ -8011,8 +8020,8 @@ class BackupSettings(_Section):
         # check is positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
         if not _is_local_or_unc_path(value):
             raise ValueError(
-                "[backup].destination must be a LOCAL or UNC path, not a URL, with a ':' only "
-                "after a drive letter; MessageFoundry DR backups have no cloud target (ADR 0049 — "
+                "[backup].destination must be a LOCAL or UNC path, not a URL, with "
+                f"{_PATH_SHAPE_RULE}; MessageFoundry DR backups have no cloud target (ADR 0049 — "
                 "no new egress)"
             )
         return value
@@ -8178,8 +8187,8 @@ class DrSettings(_Section):
         # Positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
         if not _is_local_or_unc_path(value):
             raise ValueError(
-                f"[dr].{info.field_name} must be a LOCAL or UNC path, not a URL, with a ':' only "
-                "after a drive letter; the DR cold seed has no cloud source (ADR 0048 — no new "
+                f"[dr].{info.field_name} must be a LOCAL or UNC path, not a URL, with "
+                f"{_PATH_SHAPE_RULE}; the DR cold seed has no cloud source (ADR 0048 — no new "
                 "egress)"
             )
         return value
@@ -8206,9 +8215,9 @@ class DrSettings(_Section):
         # Positive, so a URL shape the scheme test misses is refused too (BACKLOG #5110).
         if not _is_local_or_unc_path(value):
             raise ValueError(
-                "[dr].restore_token must be a LOCAL or UNC path, not a URL, with a ':' only after "
-                "a drive letter; the DR restore-token is a local artifact on the DR box (ADR 0102 "
-                "— no new egress)"
+                "[dr].restore_token must be a LOCAL or UNC path, not a URL, with "
+                f"{_PATH_SHAPE_RULE}; the DR restore-token is a local artifact on the DR box (ADR "
+                "0102 — no new egress)"
             )
         return value
 

@@ -358,6 +358,8 @@ _CREDENTIAL_URLS = {
     "scheme-only": f"s3:bucket?sig={_CANARY}",
     "digit-first-scheme": f"1s://user:{_CANARY}@host/seed",
     "query-after-a-drive": f"C:/c?sig={_CANARY}",
+    "one-letter-scheme-three-slashes": f"x:///{_CANARY}@h/x",
+    "nul-in-a-drive-path": f"D:/b\x00{_CANARY}",
 }
 
 

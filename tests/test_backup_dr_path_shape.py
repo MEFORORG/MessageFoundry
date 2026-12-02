@@ -11,6 +11,7 @@ log lines, which logged the destination raw at INFO and at WARNING.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,9 @@ _PATHS = [
     r"\\?\D:\mefor-backups",
     "//?/D:/mefor-backups",
     r"\\?/D:/mefor-backups",
+    "//?\\D:\\mefor-backups",
     r"\\.\D:\mefor-backups",
+    "//.\\D:\\mefor-backups",
     r"\\?\UNC\nas\share\backups",
     "D:/backups/ops@site/x",
     "/var/lib/mefor/backups",
@@ -57,6 +60,14 @@ def test_a_local_or_unc_path_still_loads(section: str, field: str, value: str) -
     Mutation: refuse every ``:``. Red: the drive paths. Mutation: test the Win32 characters
     before the prefix is removed. Red: the ``\\\\?\\`` paths."""
     assert getattr(_build(section, field, value), field) == value
+
+
+@pytest.mark.parametrize("value", [path for path in _PATHS if os.path.isabs(path)])
+def test_an_absolute_local_or_unc_seed_dir_still_loads(value: str) -> None:
+    """``seed_dir`` takes the shape check and ``_seed_dir_absolute``; an absolute path passes both.
+
+    Mutation: refuse every ``:``. Red: the drive paths."""
+    assert DrSettings(seed_dir=value).seed_dir == value
 
 
 _NOT_PATHS = [f"x://u:{_CANARY}@h/x", f"KEY:{_CANARY}://host/x", f"s3:bucket?sig={_CANARY}"]
@@ -116,3 +127,24 @@ def test_the_runner_still_logs_a_path_destination(
         _runner(settings)._preflight_destination()
     assert destination in caplog.text
     assert "PermissionError: [Errno 13] Permission denied" in caplog.text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows builds an OSError with a winerror")
+def test_the_warning_keeps_a_windows_error_code(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreachable share fails with a WinError code an operator searches for; the rebuilt error
+    keeps it, without the filename.
+
+    Mutation: rebuild the error from errno and strerror alone. Red: this test."""
+    destination = str(tmp_path / "share")
+
+    def refuse(self: Path, *args: Any, **kwargs: Any) -> None:
+        raise OSError(None, "The network path was not found", str(self), 53)
+
+    monkeypatch.setattr(Path, "mkdir", refuse)
+    settings = BackupSettings(enabled=True, destination=destination)
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.dr_backup"):
+        _runner(settings)._preflight_destination()
+    assert "[WinError 53] The network path was not found" in caplog.text
+    assert caplog.text.count(destination) == 1
