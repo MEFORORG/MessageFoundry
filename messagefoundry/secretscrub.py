@@ -1425,7 +1425,10 @@ _KEY_BLOCK_HINT = ("private key-----",)
 # at goes with the token (:data:`_BARE_GLUE`), so the label starts at a word boundary. NOT AT
 # EVERY CHARACTER: a label glued to a lower-case letter or a digit with no separator, as in
 # ``hvs.<token>password=v``, is still taken into the token. A token cut below its minimum length by
-# such a stop is not read at all, and prints as it did before this pass.
+# such a stop is not read at all, and prints as it did before this pass. So does a token whose own
+# last characters spell a label word at a capital or after a separator, with a ":" or "=" after the
+# token: ``ghp_<33 characters>Pwd: bad`` prints whole. Falling back to the whole run there printed
+# a value on the third handler that ``origin/main`` hid (measured on the round-five gate).
 #
 # THE MINIMUM LENGTH IS A FIXED-WIDTH LOOKBEHIND after the run, over the token's own class, so it
 # counts what the run took and nothing the stop left out. Where the class holds the whole prefix,
@@ -1462,45 +1465,50 @@ _BARE_GLUED_LABEL = r"(?:" + _BARE_STOP_WORDS + r"|MEFOR_[A-Z0-9_]{0,64}+)\s*+\\
 _BARE_STOP_AHEAD = r"(?!" + _BARE_GLUED_LABEL + r")"
 #: The separator a run stopped at, taken with the token so the label after the placeholder starts at
 #: a word boundary: ``<placeholder>_secret`` holds no ``\b`` before ``secret``, so a later handler
-#: could not read the label there. :func:`_bare_token_repl` writes a "_" back where the label
-#: patterns could not read that label in the token either.
-_BARE_GLUE = r"(?P<glue>[_.\-](?=" + _BARE_GLUED_LABEL + r"))?+"
-#: One step of a token run whose class is letters, digits and the separators named.
-_BARE_STEP = r"(?:[a-z0-9]++|" + _BARE_STOP_AHEAD + r"[A-Z]"
-_BARE_STEP_SEP = r"|[_\-]" + _BARE_STOP_AHEAD + r")"
-_BARE_STEP_DOT = r"|[_.\-]" + _BARE_STOP_AHEAD + r")"
-_BARE_STEP_US = r"|_" + _BARE_STOP_AHEAD + r")"
-_BARE_STEP_HY = r"|-" + _BARE_STOP_AHEAD + r")"
+#: could not read the label there. The label may carry up to five prefix segments, as
+#: :data:`_LABEL_PREFIX` reads one, ``ghp_<token>_client_secret=``, which group ``glue_prefix``
+#: holds. :func:`_bare_token_repl` writes a "_" back where the label patterns could not read that
+#: label in the token either. Read at one place per match, so the bounded prefix adds a bounded cost.
+_BARE_GLUE = (
+    r"(?:(?P<glue>[_.\-])(?=(?P<glue_prefix>(?:[A-Za-z0-9]++[._\-]){0,5})"
+    + _BARE_GLUED_LABEL
+    + r"))?+"
+)
+#: The steps of a token run: a possessive run of lower-case letters and digits, a capital where no
+#: label starts, or a separator after which none does. One group per class of separators.
+_BARE_STEP_HEAD = r"[a-z0-9]++|" + _BARE_STOP_AHEAD + r"[A-Z]"
+_BARE_STEP = r"(?:" + _BARE_STEP_HEAD + r")"
+_BARE_STEP_SEP = r"(?:" + _BARE_STEP_HEAD + r"|[_\-]" + _BARE_STOP_AHEAD + r")"
+#: In a JWT's last segments a "." too, but only one a token character follows, so a full stop, an
+#: ellipsis or a "." at the end of the text stays out of the token.
+_BARE_STEP_DOT = (
+    r"(?:" + _BARE_STEP_HEAD + r"|(?:[_\-]|\.(?=[A-Za-z0-9_\-]))" + _BARE_STOP_AHEAD + r")"
+)
+_BARE_STEP_US = r"(?:" + _BARE_STEP_HEAD + r"|_" + _BARE_STOP_AHEAD + r")"
+_BARE_STEP_HY = r"(?:" + _BARE_STEP_HEAD + r"|-" + _BARE_STOP_AHEAD + r")"
 _BARE_TOKEN = re.compile(
     _BARE_RUN_ANCHOR
     + r"(?:eyJ"
-    + _BARE_STEP
     + _BARE_STEP_SEP
     + r"*+(?<=[A-Za-z0-9_\-]{11})\."
-    + _BARE_STEP
     + _BARE_STEP_SEP
     + r"++\.(?:"
     + _BARE_STOP_AHEAD
-    + _BARE_STEP
     + _BARE_STEP_DOT
     + r"*+)?+"
     + r"|hv[sbr]\."
-    + _BARE_STEP
     + _BARE_STEP_SEP
     + r"*+(?<=[A-Za-z0-9_\-]{24})"
     + r"|gh[pousr]_"
     + _BARE_STEP
-    + r")*+(?<=[A-Za-z0-9]{36})"
+    + r"*+(?<=[A-Za-z0-9]{36})"
     + r"|github_pat_"
-    + _BARE_STEP
     + _BARE_STEP_US
     + r"*+(?<=[A-Za-z0-9_]{61})"
     + r"|glpat-"
-    + _BARE_STEP
     + _BARE_STEP_SEP
     + r"*+(?<=[A-Za-z0-9_\-]{26})"
     + r"|xox[abposr]-"
-    + _BARE_STEP
     + _BARE_STEP_HY
     + r"*+(?<=[A-Za-z0-9\-]{15}))"
     + _BARE_GLUE
@@ -1517,13 +1525,19 @@ _BARE_SEPARATORS = re.compile(r"([._\-])")
 def _bare_label_read(m: re.Match[str]) -> bool:
     """Whether the label patterns read the label a :data:`_BARE_TOKEN` match stopped before, glued
     on by "_", in the text the match was taken from: a label starts at ``\\b`` and takes at most six
-    prefix segments (:data:`_LABEL_PREFIX`), so it is read when one of the last six segments of the
-    token is non-empty and starts after a "." or a "-", or at a token start no word character
-    precedes. In ``eyJ<h>.<p>._access_token=`` none does, so the line printed what followed as a
-    run-on value, and a placeholder that left ``token=`` readable printed it on a settled reading
-    the code before hid (code review, round five of this change)."""
+    prefix segments (:data:`_LABEL_PREFIX`), so it is read when one of the token's last segments,
+    six less those of the label's own prefix, is non-empty and starts after a "." or a "-", or at a
+    token start no word character precedes. In ``eyJ<h>.<p>._access_token=`` none does, so the line
+    printed what followed as a run-on value, and a placeholder that left ``token=`` readable printed
+    it on a settled reading the code before hid (code review, round five of this change). A
+    ``MEFOR_`` name glued on by "_" is never read: :data:`_MEFOR_SECRET` starts at ``\\b`` with no
+    prefix."""
+    prefix = m.group("glue_prefix")
+    if not prefix and m.string.startswith(_ENV_PREFIX, m.end()):
+        return False
+    budget = 6 - len(_BARE_SEPARATORS.findall(prefix))
     parts = _BARE_SEPARATORS.split(m.group(0)[:-1])
-    for at in range(len(parts) - 1, max(len(parts) - 12, -1), -2):
+    for at in range(len(parts) - 1, max(len(parts) - 1 - 2 * budget, -1), -2):
         if not parts[at].isascii() or not parts[at].isalnum():
             return False
         if at == 0:
@@ -3329,8 +3343,7 @@ def without_bare_tokens() -> Iterator[None]:
         _BARE_TOKENS_ON.reset(token)
 
 
-#: False inside :func:`without_escape_readings`, which :func:`_run` and :func:`_reads_token_key`
-#: read.
+#: False inside :func:`without_escape_readings`, which :func:`_run` reads.
 _ESCAPE_READINGS_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "messagefoundry_escape_readings_on", default=True
 )
@@ -3339,8 +3352,10 @@ _ESCAPE_READINGS_ON: contextvars.ContextVar[bool] = contextvars.ContextVar(
 @contextlib.contextmanager
 def without_escape_readings() -> Iterator[None]:
     """Within it, every scrub here reads a backslash escape as the code before BACKLOG #6297 did:
-    each pattern takes :func:`_pre_escape`'s form, and an escape alone no longer sends a line to
-    :func:`_token_key_union`. For the support bundle, whose own first layer and member mask read
+    each pattern :func:`_run` applies takes :func:`_pre_escape`'s form. A line holding an escape
+    still goes to :func:`_token_key_union`, whose shipped reading is then that form, so the line
+    reads as a union of it, the reading before BACKLOG #3038 step 5 and :func:`_pre_camel`'s,
+    as a token key before "=" does. For the support bundle, whose own first layer and member mask read
     the label the escape reading wrote and printed a run-on value the bundle hid before (code
     review, round four of this change); ``support/redact.py`` says what that leaves."""
     token = _ESCAPE_READINGS_ON.set(False)
@@ -3929,7 +3944,7 @@ def _reads_token_key(text: str) -> bool:
     too."""
     if "'" not in text and '"' not in text:
         return False
-    if "\\" in text and _ESCAPE_PROBE.search(text) is not None:
+    if could_read_an_escape(text):
         return True
     return _QUOTED_TOKEN_KEY_PROBE.search(text) is not None
 

@@ -133,10 +133,18 @@ _GLUED_LABELS = (
     'token="basic vq2 vq3"&' + _RUN_ON + _TOKENS["gitlab"] + "P1_secret': {}Ck2;session\" = {}vq6",
     "failed auth: digest vq2, nc=vq3+" + _RUN_ON + _TOKENS["gitlab"] + "P1_secret'={}Ck2",
     "upstream rejected " + _RUN_ON + _JWT + '-MEFOR_X:\\"Ck2\\" vq5 access_token: \\"vq6\\" vq7',
+    # A prefixed label after a GitHub token, whose class holds no "_": round five's first commit
+    # left ``_client_secret`` behind the placeholder, where no label pattern reads it.
+    _RUN_ON + _TOKENS["github-classic"] + "_client_secret={}Ck2",
+    _RUN_ON + _TOKENS["github-classic"] + "_db_password={}Ck2",
 )
 
 
-@pytest.mark.parametrize("line", _GLUED_LABELS, ids=("gitlab-underscore", "gitlab-eq", "jwt-mefor"))
+@pytest.mark.parametrize(
+    "line",
+    _GLUED_LABELS,
+    ids=("gitlab-underscore", "gitlab-eq", "jwt-mefor", "github-prefixed", "github-prefixed-2"),
+)
 def test_a_label_glued_on_by_a_separator_stays_a_label_on_later_handlers(line: str) -> None:
     readings = sink_readings(line)
     printed = [n for n, out in enumerate(readings[1:], start=2) if "Ck2" in out]
@@ -176,6 +184,42 @@ def test_an_underscore_label_the_label_patterns_never_read_stays_unread() -> Non
     assert out == "<p>_token=v", out
     glued = _TOKENS["gitlab"] + "_token=v"
     assert scrub_mod._BARE_TOKEN.sub(scrub_mod._bare_token_repl("<p>"), glued) == "<p>token=v"
+
+
+@pytest.mark.parametrize(
+    ("text", "out"),
+    (
+        (_TOKENS["github-classic"] + "_client_secret=v", "<p>client_secret=v"),
+        (_TOKENS["github-classic"] + "_MEFOR_X=v", "<p>_MEFOR_X=v"),
+        (f"token {_JWT}. Next", "token <p>. Next"),
+        (f"see {_JWT}...", "see <p>..."),
+    ),
+    ids=("prefixed-label", "mefor-unread", "full-stop", "ellipsis"),
+)
+def test_what_the_token_leaves_after_it(text: str, out: str) -> None:
+    """A prefixed label keeps its prefix and loses the "_" before it, so it reads; a ``MEFOR_``
+    name glued on by "_", which ``_MEFOR_SECRET`` never read, keeps the "_"; a "." no token
+    character follows stays out of a JWT (code review, round five of this change)."""
+    assert scrub_mod._BARE_TOKEN.sub(scrub_mod._bare_token_repl("<p>"), text) == out
+
+
+def test_the_escape_switch_keeps_what_the_passes_find_by_identity() -> None:
+    """``without_escape_readings`` applies ``_pre_escape``'s form of each pattern. The key-block
+    pass and the member masks are found by identity, so they must hold no escape fragment, and each
+    tailed pattern's form must still hold its tails, or a strip of them would change nothing
+    unseen."""
+    for pattern in (
+        scrub_mod._PRIVATE_KEY_BLOCK,
+        scrub_mod._CONNECTION_STRING_MEMBER,
+        scrub_mod._CONNECTION_STRING_FIRST_MEMBER,
+    ):
+        assert scrub_mod._pre_escape(pattern) is pattern
+    tailed = (scrub_mod._BEARER, scrub_mod._MEFOR_SECRET, scrub_mod._CREDENTIAL_KV)
+    for pattern in (*tailed, scrub_mod._KEY_MATERIAL):
+        swapped = scrub_mod._pre_escape(pattern)
+        for fragment in scrub_mod._SHIPPED_TAILS[id(pattern)]:
+            assert fragment in swapped.pattern, fragment[:40]
+    assert any(scrub_mod._pre_escape(p) is not p for p in tailed), "the switch changes nothing"
 
 
 def test_the_stop_words_are_the_label_families() -> None:

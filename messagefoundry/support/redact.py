@@ -50,6 +50,7 @@ underscore so it cannot be reached by that sweep.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 
 from messagefoundry.redaction import redact as _redact_phi
@@ -59,12 +60,15 @@ from messagefoundry.secretscrub import (
     _BYTES_PROBE,
     _CONNECTION_STRING_FIRST_MEMBER,
     _CONNECTION_STRING_MEMBER,
+    _CREDENTIAL_WORDS,
+    _KEY_LABEL_WORDS,
     _KEY_LINE,
     _KEY_SEPARATOR,
     _KV_TAILS,
     _MEFOR_GLUED_BRANCH,
     _MEFOR_TAILS,
     _SHIPPED_TAILS,
+    _TOKEN_WORDS,
     _bare_token_repl,
     _braced_tail,
     _dsn_password_repl,
@@ -722,7 +726,9 @@ def redact_log_line(line: str) -> str:
     line is also read without the tails, the key-block pattern's included, and that reading is kept
     unless the tailed one differs from it only by characters written as "x" (the comment on the
     comparison below says why). A final long-base64 sweep catches any residual key/token run, and
-    after it secretscrub's bare self-identifying token pattern (BACKLOG #6131).
+    after it secretscrub's bare self-identifying token pattern (BACKLOG #6131). A line holding a
+    backslash escape is read twice, with and without BACKLOG #6297's escape readings, and the
+    reading without them is kept where the other prints a value word it hid.
     The leading log timestamp is carved off first so the engine's date pass doesn't scrub it. This errs
     toward over-redaction (e.g. a capitalized two-word phrase in ordinary log text may be scrubbed) —
     the correct trade-off for a file that leaves the box."""
@@ -805,17 +811,48 @@ def redact_log_line(line: str) -> str:
         body = _LONG_B64.sub(REDACTION_PLACEHOLDER, body)
         return _BARE_TOKEN.sub(_BARE_REPL, body)
 
-    # BACKLOG #6297's escape readings, kept only where they print no word the reading without them
-    # hid. This module's first layer and member mask read the label an escape reading wrote, so
+    # BACKLOG #6297's escape readings, kept only where they print no value word the reading without
+    # them hid. This module's first layer and member mask read the label an escape reading wrote, so
     # ``password = {v}w_-token\" = \"u\"`` printed ``w``, which the code before masked (code review,
-    # round four of this change). secretscrub's ``without_escape_readings`` is that reading.
-    shipped = reading()
+    # round four of this change). secretscrub's ``without_escape_readings`` is that reading. The
+    # two take the token-key union together or not at all, as the masked tails' pair does.
     if not could_read_an_escape(original):
-        return prefix + shipped
-    with without_escape_readings():
-        plain = reading()
-    printed = _words(shipped, REDACTION_PLACEHOLDER) - _words(plain, REDACTION_PLACEHOLDER)
+        return prefix + reading()
+
+    def both() -> tuple[str, str]:
+        shipped = reading()
+        with without_escape_readings():
+            return shipped, reading()
+
+    shipped, plain = token_key_decided_once(both)
+    printed = _value_words(shipped) - _value_words(plain)
     return prefix + (plain if printed else shipped)
+
+
+#: The pieces of every label word, which :func:`_value_words` leaves out.
+_LABEL_PIECES = frozenset(
+    {"mefor"}
+    | {
+        piece
+        for word in (*_CREDENTIAL_WORDS, *_TOKEN_WORDS, *_KEY_LABEL_WORDS)
+        for piece in word.replace("-", "_").split("_")
+    }
+)
+
+
+def _value_words(text: str) -> Counter[str]:
+    """The words ``text`` prints, less label words and mask runs (letters written as "x", digits as
+    "0"). An escape reading writes ``token\\"`` as the label ``token`` where the reading without it
+    masked the word inside a run-on value, so a label word alone is no value the escape reading
+    printed; counted, it sent 249 of 3,000 escape-dense lines to the reading without the escapes,
+    and on 248 of them that printed a value the escape reading hid (code review, round five)."""
+    return Counter(
+        {
+            word: count
+            for word, count in _words(text, REDACTION_PLACEHOLDER).items()
+            if word.lower() not in _LABEL_PIECES and set(word) - set("xX0")
+        }
+    )
 
 
 def _swept_as(before: str, after: str) -> str:

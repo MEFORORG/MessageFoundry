@@ -113,6 +113,17 @@ def test_the_bundle_prints_no_word_its_reading_without_the_escapes_hid(at: int) 
     assert "Ck2" not in redact_log_line(line), (line, redact_log_line(line))
 
 
+def test_a_label_word_alone_does_not_send_the_bundle_to_the_reading_without_escapes() -> None:
+    """Failed on round five's first commit: the escape reading printed the label ``session``,
+    which the reading without it masked, so the bundle kept that reading and printed ``Ck2``, which
+    the escape reading and ``scrub_credentials`` hide (code review, round five)."""
+    from tests.test_secretscrub_bare_token import _TOKENS
+
+    line = "failed " + _TOKENS["github-classic"] + ';password=vq4,vq5 session\\" = \\"Ck2\\"'
+    assert "Ck2" not in scrub_credentials(line)
+    assert "Ck2" not in redact_log_line(line), redact_log_line(line)
+
+
 # --- The differential: no surface prints a value the reading before this change hid ------------
 
 _ESCAPED_LABELS = (
