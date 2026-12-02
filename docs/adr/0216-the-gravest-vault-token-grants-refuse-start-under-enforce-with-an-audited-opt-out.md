@@ -216,7 +216,8 @@ this amendment records the decision.
   does not excuse, a code defect or a hung read of the token file among them, into a warning, and
   a slow probe on a token holding root into a pass under `enforce`. So, as before this amendment,
   the preflight's own clock never turns a probe into a reading; a request the Vault client's
-  timeout ends still reads as a timeout, which only warns. Only the Vault client's own per-request
+  timeout ends still reads as a timeout, which only warns. So declining the limit does not stop a
+  token holding root from starting under `enforce` when the client's timeout ends its probe. Only the Vault client's own per-request
   timeouts end a request, as they do for the store open, and they do not end everything: at least
   a DNS server that never answers, a reply that trickles in, or a hung read of the token file holds
   the start for as long as it lasts.

@@ -186,7 +186,10 @@ def _probe_failed(consumer: VaultConsumer, exc: BaseException) -> VaultTokenRead
     the exception's type is kept, so no library or server text reaches the log or the audit row."""
     name = type(exc).__name__
     problem = f"the probe raised {name}"
-    cause = unexcused_cause(exc) if isinstance(exc, Exception) else name
+    try:
+        cause = unexcused_cause(exc) if isinstance(exc, Exception) else name
+    except Exception:  # noqa: BLE001 - a classifier that raises excuses nothing: fail closed
+        cause = name
     unexcused = () if cause is None else (cause,)
     log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
     return VaultTokenReading(problems=(problem,), unexcused=unexcused)
@@ -217,8 +220,16 @@ async def _probe_all(
         context = contextvars.copy_context()
 
         def deliver(outcome: VaultTokenReading | BaseException) -> None:
-            if not done.done():  # the start was cancelled, so nobody reads it
+            if not done.done():
                 done.set_result(outcome)
+            elif isinstance(outcome, BaseException):
+                # The start was cancelled, so nobody reads it; the raise is still logged.
+                log.warning(
+                    "vault privilege preflight: %s: the probe raised %s after its start stopped "
+                    "waiting",
+                    consumer.hop,
+                    type(outcome).__name__,
+                )
 
         def run() -> None:
             # The thread only runs the probe and hands back its reading or whatever it raised, a
@@ -238,6 +249,11 @@ async def _probe_all(
                 log.debug(
                     "vault privilege preflight: %s finished after its loop closed", consumer.hop
                 )
+            finally:
+                # A delivered raise's traceback holds this frame: dropping the frame's own
+                # reference to it leaves no cycle, so the probe's frames, the token and its client
+                # among them, are freed once the reading is built rather than at a GC pass.
+                del outcome
 
         try:
             threading.Thread(

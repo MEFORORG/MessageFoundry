@@ -654,9 +654,10 @@ async def test_a_probe_raising_a_base_exception_refuses() -> None:
 
 
 async def test_a_probe_thread_whose_logging_raises_still_refuses() -> None:
-    """Delivered whatever raises, logging included: every log call on a probe thread raises, the
-    probe's own included, and the start must still get a reading, which refuses under enforce
-    naming the logging failure, rather than being left waiting. Before the fix the thread's own
+    """Delivered whatever raises, logging included: every call on the preflight's logger from a
+    probe thread raises, one inside the probe included, and the start must still get a reading,
+    which refuses under enforce naming the logging failure, rather than being left waiting. Other
+    loggers, and log calls on the loop, are not made to raise here. Before the fix the thread's own
     warnings raised too and the thread died undelivered, which the ``wait_for`` turns into a
     failure instead of a hung test."""
     fired: list[str] = []
