@@ -23,7 +23,6 @@ own shape. ``--fuzz-driver`` takes ``mllp`` alone at the argument parser, too.
 from __future__ import annotations
 
 import abc
-import contextlib
 import socket
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -84,8 +83,10 @@ class WireMLLPDriver(MLLPDriver):
             return Exchange(REFUSED, detail=str(exc))
         with sock:
             sock.settimeout(self.timeout)
+            sent = False
             try:
                 sock.sendall(wire)
+                sent = True
                 sock.shutdown(socket.SHUT_WR)
             except TimeoutError:
                 # Not a reset: sendall's timeout bounds the whole send.
@@ -97,12 +98,16 @@ class WireMLLPDriver(MLLPDriver):
                 # then a close), so read what already arrived, bounded as any reply read is. Best
                 # effort: a reset can discard received bytes on some platforms. Still a reset, which
                 # judge fails whatever the replies; the drain only stops a reply that did arrive
-                # from going unread (BACKLOG #7333). Half-close first, so a peer still reading sees
-                # end-of-stream rather than holding the read open for the whole timeout.
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_WR)
-                drained = _read_replies(sock)
+                # from going unread (BACKLOG #7333).
                 detail = f"send failed: {exc}"
+                if not sent:
+                    # Half-close the side whose send failed, so a peer still reading sees
+                    # end-of-stream rather than holding the drain open for the whole timeout.
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError as closing:
+                        detail += f"; half-close failed: {closing}"
+                drained = _read_replies(sock)
                 if drained.outcome == RESET:
                     detail += "; then reset"
                 elif drained.outcome not in (REPLY, CLOSED):

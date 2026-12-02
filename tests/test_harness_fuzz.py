@@ -1288,7 +1288,7 @@ class _FailingSendSocket:
         self.fail_on = fail_on
         self.pending = [replies] if replies else []
         self.end_reset = end_reset
-        self.shutdowns = 0
+        self.calls: list[str] = []
 
     def __enter__(self) -> _FailingSendSocket:
         return self
@@ -1304,11 +1304,12 @@ class _FailingSendSocket:
             raise BrokenPipeError(32, "Broken pipe")
 
     def shutdown(self, how: int) -> None:
-        self.shutdowns += 1
+        self.calls.append("shutdown")
         if self.fail_on == "shutdown":
             raise ConnectionResetError(104, "Connection reset by peer")
 
     def recv(self, size: int) -> bytes:
+        self.calls.append("recv")
         if self.pending:
             return self.pending.pop(0)
         if self.end_reset:
@@ -1337,8 +1338,9 @@ def test_a_failed_send_still_reads_the_replies_already_sent(
     assert exchange.outcome == RESET, exchange
     assert exchange.replies == (nak,)
     assert exchange.detail.startswith("send failed:") and "; then" not in exchange.detail
-    # The write side is half-closed before the drain, so a peer still reading sees end-of-stream.
-    assert sock.shutdowns >= 1
+    # Exactly one half-close, before the drain: after a failed send, so a peer still reading sees
+    # end-of-stream; after a failed half-close, not again.
+    assert sock.calls[0] == "shutdown" and sock.calls.count("shutdown") == 1, sock.calls
     judgement = invariants.judge(exchange, expected=1)
     assert judgement.problem.startswith("reset: send failed")
     assert [ack.code for ack in judgement.acks] == ["AR"]
