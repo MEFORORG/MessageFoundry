@@ -437,10 +437,10 @@ def vault_hop(
     the engine's own call would fail. Unobservable: any part of the reading could not be made, and
     no over-grant was seen. Over-grant wins, as it does in the exit code.
 
-    **Two classes (ADR 0216, owner ruling 2026-10-04).** The root policy and any grant on an
-    administrative path -- :data:`VAULT_ADMIN_PATHS`, a write of the token's own policies, and a
-    Transit key's ``config``, ``rotate``, ``export`` and ``backup`` -- are the REFUSING class, kept
-    in :attr:`HopPrivilege.refusing`. Everything else is the WARNING class, at least: a token shared
+    **Two classes (ADR 0216, owner ruling 2026-10-04).** :data:`VAULT_REFUSING_CLASS` is the
+    REFUSING class, kept in :attr:`HopPrivilege.refusing`: the paths :func:`vault_admin_paths`
+    names, and :data:`_TRANSIT_KEY_CONTROL_CAPS` on a Transit key's own path. Everything else is the
+    WARNING class, at least: a token shared
     by two hops, an extra capability on a path the engine calls, and a policy name the probe cannot
     tell from root by reading it, which means it cannot judge rather than that it saw root."""
     grave: list[str] = []

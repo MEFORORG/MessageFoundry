@@ -1176,8 +1176,15 @@ The administrative paths it is asked about are at least these:
   itself;
 - two identity-group paths that can attach a policy, `identity/group` and `identity/group/name/`;
 - a secrets mount (`sys/mounts/`), an auth method (`sys/auth/`) and `auth/token/create`;
+- an audit device (`sys/audit/`), `sys/seal`, raw storage (`sys/raw/`), a root-token generation
+  (`sys/generate-root/attempt`) and a rekey (`sys/rekey/init`);
 - for each Transit key the engine uses, its `config` (which can make the key exportable), `rotate`,
-  `export` and `backup` paths.
+  `trim`, `import`, `import_version`, `export` (the latest and one version), `backup` and `restore`
+  paths. Every token is asked about these, the connector-secret token included, so a token that
+  never calls the store key still reads over-granted when it can export it.
+
+On a Transit key's own path, where the engine needs only `read`, a `create`, `update`, `patch`,
+`delete`, `sudo` or `root` grant creates, rewrites or deletes the key.
 
 Grants on other paths the engine does not call are not read, so a clean token still needs its policy
 read by hand.
@@ -1253,9 +1260,10 @@ uses with the probe `check-privileges` runs. It builds its client with the provi
 constructor and reads the token from the same variable or secrets-directory file the provider reads,
 at that moment. The over-grants above fall in two classes:
 
-- **The refusing class:** the `root` policy, and any grant on an administrative path the probe asks
-  about, which includes a write of the token's own policies and a Transit key's `config`, `rotate`,
-  `export` and `backup`. Under the shipped `enforcement = enforce` such a token **refuses to start**.
+- **The refusing class:** the `root` policy, any grant on an administrative path the probe asks
+  about (the list above, which includes a write of the token's own policies and each Transit key's
+  control, export, backup and restore paths), and a grant that creates, rewrites or deletes a
+  Transit key. Under the shipped `enforcement = enforce` such a token **refuses to start**.
   The audited opt-out is `[security].allow_over_granted_vault_token = true`: it logs an `AUDIT:`
   line, marks the `vault_privilege_preflight` audit row `over_grant_accepted`, and is named on
   `GET /security/posture`.
@@ -1270,6 +1278,11 @@ least a code defect such as a `TypeError` after an hvac change, an engine refusa
 token variable, another Vault error status, and an answer that names no capabilities for a path.
 Under `enforce` such a failure **refuses to start**, the audit row names it under `unexcused`, and
 the opt-out does not lift it.
+
+The probes run side by side, and a probe still running after 75 seconds is cut off and reads as a
+timeout, which only warns. A token whose `auth/token/lookup-self` is denied (a 403, so only a
+warning) cannot name its own policies, so whether it can rewrite them is not asked; its hop says
+so. What the preflight read of each token is on `GET /security/posture`, under `vault_privilege`.
 
 Under `enforcement = warn` nothing refuses. The probe's limits stay: it asks about exact paths only,
 so a wildcard grant such as `secret/data/*` would read clean, and a token made with `-no-default-policy` reads

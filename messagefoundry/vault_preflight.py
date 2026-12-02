@@ -7,13 +7,17 @@ ADR 0216, ASVS 13.2.2).
 preflight (:mod:`messagefoundry.store.privilege`, ADR 0199) and under the same teardown discipline.
 It probes each Vault consumer with the probe ``check-privileges`` runs
 (:func:`messagefoundry.privilege_probes.probe_vault`): a client built by the provider's own
-constructor, with the token read again from the source the provider reads it from, so a token
-replaced between the store open and this read is the one judged. It judges the readings with
-:func:`messagefoundry.privilege_check.vault_hops`.
+constructor, with the token read again from the source the provider reads it from, the process
+environment. The store provider read the same variable when the store opened, and nothing in the
+engine writes it in between, so the two read one token; a token replaced later is judged at the
+next start. It judges the readings with :func:`messagefoundry.privilege_check.vault_hops`. The
+probes run side by side, each bounded by :data:`VAULT_PROBE_TIMEOUT_S`, and the judged hops are
+kept for ``GET /security/posture``.
 
 **What it refuses is** :func:`~messagefoundry.privilege_check.vault_preflight_outcome` **and nothing
 else**, which ADR 0216 and ``docs/SECURITY.md`` (*What serve does with a Vault finding*) describe:
-under ``[security].enforcement = enforce``, a grant in the refusing class unless
+under ``[security].enforcement = enforce``, a grant in the refusing class
+(:data:`~messagefoundry.privilege_check.VAULT_REFUSING_CLASS`) unless
 ``[security].allow_over_granted_vault_token`` accepts it (audited), and a probe failure that is not
 a network failure, a timeout or a 403 (:func:`~messagefoundry.privilege_probes.excused_failure`),
 which the opt-out does not lift. Every other finding warns and writes an audit row. Under ``warn``

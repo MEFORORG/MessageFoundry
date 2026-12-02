@@ -2292,9 +2292,10 @@ count is above `0` (vault BACKLOG #2613).
 > **A switch.** `[security].allow_over_granted_vault_token`, default `false`.
 > [ADR 0216](../docs/adr/0216-the-gravest-vault-token-grants-refuse-start-under-enforce-with-an-audited-opt-out.md), ASVS 13.2.2.
 - **What you lose:** the refusal under `enforce` that a Vault token the engine uses earns when the
-  startup probe finds it holding the root policy, any grant on an administrative path (a policy
-  write, including one of its own policies, an identity group, a mount, an auth method or
-  `auth/token/create`), or a Transit key's `config`, `rotate`, `export` or `backup`. Any grant there
+  startup probe finds it holding a grant in the refusing class, which
+  [SECURITY.md](SECURITY.md#each-backend-hops-least-privilege-the-engine-probes-the-store-vault-and-ldap) lists: at least the root policy, any
+  grant on an administrative path, a Transit key's control, export, backup or restore path, or a
+  grant that creates, rewrites or deletes a Transit key. Any grant on such a path
   but `deny` counts, a read included. A write there lets the token widen its own reach, or take the
   store key out of Vault, and any code path that reaches the token inherits that.
 - **When acceptable:** on a lab box run with a Vault dev-server root token. Not as a steady state.
