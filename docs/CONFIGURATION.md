@@ -3043,8 +3043,8 @@ default; where to put it is the platform's choice (ADR 0214, slice C). Name it b
 a junction or link in any folder above it is refused, whoever can change it, such as the link
 `C:\Users\All Users` on Windows or `/var` on macOS, and so are a Windows folder another volume is
 mounted on, a Windows `subst` drive or other drive letter defined to stand for a folder, a
-`\\?\GLOBALROOT` or `\\?\Global` path, a `:` in a folder name, and a `..` in the path (BACKLOG
-#4708). A folder above it that is a reparse
+device path such as `\\?\GLOBALROOT` that is not a drive letter, share or volume path, a path
+part with a stream suffix such as `::$INDEX_ALLOCATION`, and a `..` in the path (BACKLOG #4708). A folder above it that is a reparse
 point of a kind the check cannot read, as a cloud-synced folder such as OneDrive's can be, is
 refused too: move the directory out of it.
 
