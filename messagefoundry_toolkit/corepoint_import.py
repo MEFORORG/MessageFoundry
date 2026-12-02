@@ -1009,7 +1009,7 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
             flat = strip_markup(data) if data else ""
             verb = _split_verb(flat)[0] if flat else ""
             if line and _statement_kind("line", verb) == "send":
-                # Only one the render delivers: with no destination it renders a TODO.
+                # Only one with a destination; one in a dead branch counts too.
                 flat_send = flat_send or bool(_send_args(_split_verb(flat)[1]))
             elif verb.lower() in _REPLACING_VERBS:
                 dst = _flat_copy_destination(flat)
@@ -1053,9 +1053,9 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     # Whether Corepoint folds case is unverified, so a handle overwritten under any spelling that
     # differs only in case counts as overwritten, the input and every clone alike.
     held = frozenset() if unnamed else _held_from(source, root_copies + created, str.casefold)
-    # A markup-free send is not gated by ``held``. So beside one that delivers, writes are mapped
-    # against the reading without the #313 overwrites, as main mapped them, and only the
-    # role-parsed sends are gated by them.
+    # A markup-free send is not gated by ``held``. So beside one with a destination, in a dead
+    # branch too, writes are mapped against the reading without the #313 overwrites, as main
+    # mapped them, and only the role-parsed sends are gated by them.
     mapped = _held_from(source, root_copies, str) if flat_send else held
     if not delivered:
         return mapped, held
