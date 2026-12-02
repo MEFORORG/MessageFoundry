@@ -25,6 +25,11 @@ All notable changes to MessageFoundry are documented here. The format follows
   while a TLS posture is declared, is refused without the address, which can keep a password. An
   `[auth]` OIDC endpoint whose host is not in `oidc_allowed_endpoints` is refused without the host
   or the allow-list. (`BACKLOG #5109`)
+- **`[backup].destination`, `[dr].seed_archive` and `[dr].restore_token` must have a local or UNC
+  path's shape.** Besides a `<scheme>://` URL, a value with a `:` anywhere but right after a
+  leading drive letter is now refused at load, which catches URL shapes the scheme test missed
+  and also refuses a POSIX path holding a `:`. The DR backup runner no longer logs a destination
+  that is not such a path. (`BACKLOG #5110`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
