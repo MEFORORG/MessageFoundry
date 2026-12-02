@@ -5037,44 +5037,15 @@ def _serve(args: argparse.Namespace) -> int:
             if security_channel_ready
             else "the [alerts] email transport cannot send; refusing to start"
         )
-        no_mail: list[str] = []
-        if security_channel_ready:
-            no_mail.append(
-                "turn [auth].notify_security_events off, with "
-                "[alerts].security_notifications_required=false to rely on the pull-only feed"
-            )
-        if alert_email_ready:
-            # A rule or tier still naming email once email_to is gone fails the notifier build (a
-            # lifespan traceback), so the rules come first. The webhook/no-transport split, the
-            # mute and tier semantics behind each remedy, are stated once in the smtp_allowed_hosts
-            # row of docs/CONFIGURATION.md; this text is its short form.
-            no_mail.append(
-                "for the alert email transport, first change every [[alerts.rules]] entry and "
-                "escalation tier that names email, since one still naming it once email_to is "
-                "gone fails the alert notifier's build. Where [alerts].webhook_url is configured, "
-                "replace email with webhook in each to reroute those events. To silence a rule "
-                "instead, set mute = true and remove its transports key, and leave each of its "
-                "tiers no transports key or transports = [], because a tier's transports list "
-                "overrides the mute once the tier is reached. Never leave a rule's transports = [] "
-                "meaning to reroute, because it mutes, and a tier's transports = [] silences that "
-                "tier rather than keeping the rule's routing. Silencing a rule that matches a "
-                "credential reminder silences that reminder. Deleting a rule also loses at least "
-                "its control_action, severity and cooldown_seconds. Where no transport remains, no "
-                "alert notifier is built, so no rule sends or runs its control_action, and no "
-                "escalation or alert instance is recorded; remove the transports key from each "
-                "rule and tier that names email, or delete them. Then clear "
-                "[alerts].email_to, in the file and in MEFOR_ALERTS_EMAIL_TO. "
-                "docs/CONFIGURATION.md, under smtp_allowed_hosts, gives the full remedy"
-            )
+        # What was refused, why, and where the remedy is. The remedy is stated once, in the
+        # smtp_allowed_hosts row of the [alerts] table in docs/CONFIGURATION.md, and never here,
+        # so the two cannot drift.
         print(
             f"error: {lead}. [alerts].email_smtp_host is not in [alerts].smtp_allowed_hosts, so "
             f"{' and '.join(users)} would refuse to build and every message to that relay would "
-            "be refused. List the relay in [alerts].smtp_allowed_hosts, or point "
-            "[alerts].email_smtp_host at a host it lists. [security].enforcement = warn and "
-            "[alerts].security_notifications_required=false do not admit it. To send no mail to "
-            f"that relay instead, {'; and '.join(no_mail)}. The later start checks still apply, "
-            "at least the security-notification channel check and the credential reminders' "
-            "recipient check.",
+            "be refused, at every [security].enforcement level and whatever "
+            "[alerts].security_notifications_required says. For the remedy, see the "
+            "smtp_allowed_hosts row of the [alerts] table in docs/CONFIGURATION.md.",
             file=sys.stderr,
         )
         return 2
