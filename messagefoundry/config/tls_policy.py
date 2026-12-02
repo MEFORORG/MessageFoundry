@@ -2729,7 +2729,9 @@ def log_attested_crossing(
 #: The instance posture in force during connector construction. Stamped by the construction gate
 #: (``build_check_registry`` via :func:`active_hop_posture`) so a cell built inside that scope reads the
 #: LOADED config's derived posture rather than guessing. ``None`` when unstamped (an embedding/test that
-#: constructs a connector outside the gate) — a cell then fail-closes (treats it as prod-PHI).
+#: constructs a connector outside the gate, or a runner given no posture, which stamps ``None``). What a
+#: cell then does is its own: the cleartext-hop guard judges the hop as enforcing (BACKLOG #4527), but
+#: not every cell fails closed; at least ``RevocationHopGuard`` does nothing with no posture.
 _ACTIVE_HOP_POSTURE: ContextVar[HopPosture | None] = ContextVar(
     "mf_active_hop_posture", default=None
 )
@@ -2753,8 +2755,8 @@ def current_hop_posture() -> HopPosture | None:
     """The posture stamped by the enclosing :func:`active_hop_posture`, or ``None`` when unstamped.
 
     A cell calls this at construction to key its :func:`insecure_hop_disposition` decision. ``None``
-    means the connector is being built outside the construction gate (an embedding/test) — the cell
-    fail-closes (treats the hop as prod-PHI) rather than crossing on an unknown posture."""
+    means no posture was stamped for this build (an embedding/test). What a cell then does is its own,
+    as :data:`_ACTIVE_HOP_POSTURE` says: not every cell fails closed."""
     return _ACTIVE_HOP_POSTURE.get()
 
 

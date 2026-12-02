@@ -2,13 +2,14 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """#200 (ADR 0092) apply-findings coverage: the LIVE serve/reload connector-build sites stamp the derived
 posture (so the raw/MLLP/HTTP hop guards actually decide against the real posture on ``serve`` — not the
-unstamped fail-closed/no-op default), and the strict verify-off cells (MLLP/anonymous FTPS
+unstamped fail-closed default; the raw/MLLP guards no-op'd there until BACKLOG #4527), and the strict verify-off cells (MLLP/anonymous FTPS
 ``tls_verify=false``, engine<->store TLS) CLAMP the ``MEFOR_ALLOW_INSECURE_TLS`` escape so it can never
 relax a production-PHI hop (decision 2). Credentialed plain-ftp was such a cell until vault BACKLOG
 #2636 made it absolute.
 
 These guard the exact regressions the review found: ``engine.start()`` never calls ``build_check``, so the
-guards no-op / fail-closed on the primary serve path unless the build sites stamp the posture themselves.
+guards fail closed on the primary serve path unless the build sites stamp the posture themselves (the
+raw/MLLP ones no-op'd there until BACKLOG #4527).
 """
 
 from __future__ import annotations

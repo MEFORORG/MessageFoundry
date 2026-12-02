@@ -2344,7 +2344,8 @@ class RegistryRunner:
         # #200 (ADR 0092): the instance's derived security posture, stamped as the active hop posture
         # around every connector this runner builds (build_check and the live builds), so each cell
         # keys its posture-keyed insecure-hop refusal on this config's posture. None (a test/embedding
-        # that derives none; serve always passes one, see create_managed_app) leaves it unstamped. The
+        # that derives none; serve always passes one, see create_managed_app) stamps None, which clears
+        # any posture an enclosing active_hop_posture set, so the build is unstamped. The
         # cleartext-hop guard (InsecureHopGuard) then judges the hop as enforcing (BACKLOG #4527), but
         # not every cell fails closed: at least RevocationHopGuard does nothing with no posture.
         self._hop_posture = hop_posture
@@ -16350,7 +16351,8 @@ def build_check_registry(
     as the active hop posture for the whole connector-construction block so each cell keys its
     posture-keyed insecure-hop refusal on the LOADED config's posture rather than guessing — the ENFORCED
     construction-time gate that fires at ``messagefoundry check`` and on a reload, dry run included. ``None`` (an
-    embedding/test that doesn't derive a posture) leaves the posture unstamped. The cleartext-hop guard
+    embedding/test that doesn't derive a posture) stamps ``None``, which clears any posture an enclosing
+    ``active_hop_posture`` set, so the build is unstamped. The cleartext-hop guard
     (``InsecureHopGuard``) then judges each hop as enforcing (BACKLOG #4527), but not every cell fails
     closed: at least ``RevocationHopGuard`` does nothing with no posture. Every ``serve``/``reload``
     caller passes the config's real posture.

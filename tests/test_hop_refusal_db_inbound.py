@@ -710,6 +710,15 @@ def test_generic_inbound_poll_refused_when_enforcing() -> None:
         DatabaseSource(_generic_source())
 
 
+def test_generic_inbound_poll_unstamped_fails_closed() -> None:
+    # The inbound cell shares InsecureHopGuard, so an unstamped build is judged as enforcing there
+    # too (BACKLOG #4527), naming the missing posture; a stamped non-enforcing one is the control.
+    with pytest.raises(InsecureHopRefused, match="no hop posture was stamped"):
+        DatabaseSource(_generic_source())
+    with active_hop_posture(STAGING_PHI):
+        assert DatabaseSource(_generic_source())
+
+
 def test_generic_refused_on_an_enforcing_synthetic_instance() -> None:
     # ADR 0153 removed is_phi from the authority, so the refusal keys on the enforcement dial alone --
     # an enforcing instance refuses this hop whether or not it declares itself PHI-carrying.

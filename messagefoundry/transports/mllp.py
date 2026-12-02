@@ -434,9 +434,10 @@ def _outgoing_control_id(payload: str) -> str | None:
 #: for the build (BACKLOG #4527). Only remedies every guarded cell offers are named: not every one has
 #: a TLS setting, and an inbound cannot declare ``cleartext_accepted``.
 _UNSTAMPED_HOP_REFUSAL = (
-    "no hop posture was stamped for this build (it ran outside the engine's connector-construction "
-    "gate), so the hop is judged as at [security].enforcement = enforce. Build it through the engine "
-    "or inside tls_policy.active_hop_posture with the instance's posture, or declare "
+    "no hop posture was stamped for this build, so the hop is judged as at "
+    "[security].enforcement = enforce. Pass the instance's posture to the engine (hop_posture= on "
+    "Engine or RegistryRunner, posture= on build_check_registry), or build the connector directly "
+    "inside tls_policy.active_hop_posture with it, or declare "
     f"{HOP_ATTESTATION_LEVER} on the connection"
 )
 

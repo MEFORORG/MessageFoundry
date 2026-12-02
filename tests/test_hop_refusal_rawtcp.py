@@ -260,7 +260,8 @@ def test_construction_unstamped_fails_closed(build_cfg, connector) -> None:
         connector(build_cfg(REMOTE))
     message = str(refused.value)
     assert "no hop posture was stamped" in message
-    assert "active_hop_posture" in message  # the remedy
+    assert "hop_posture=" in message  # the remedy for a build through the engine
+    assert "active_hop_posture" in message  # the remedy for a direct build
     assert HOP_ATTESTATION_LEVER in message
 
 
@@ -282,6 +283,43 @@ def test_control_unstamped_still_crosses_what_an_enforcing_instance_crosses(
     connector(build_cfg(LOOPBACK))
     connector(build_cfg(REMOTE, attested=True, reason="proxy-terminated trusted segment"))
     connector(build_cfg(REMOTE, accepted=True))
+
+
+def _unstamped_guard(*, attested: bool = False, accepted: bool = False) -> InsecureHopGuard:
+    return InsecureHopGuard(
+        host=REMOTE,
+        port=1,
+        cell="t",
+        description="d",
+        attested=attested,
+        attested_reason="proxy-terminated trusted segment" if attested else None,
+        posture=None,
+        cleartext_accepted=accepted,
+        cleartext_reason="isolated lab VLAN" if accepted else None,
+    )
+
+
+def test_unstamped_send_backstop_crosses_an_attested_or_accepted_hop() -> None:
+    """The send-time backstop judges an unstamped posture as enforcing, as construction does, so an
+    attested or accepted hop crosses at the byte crossing too (BACKLOG #4527)."""
+    _unstamped_guard(attested=True).assert_send()
+    _unstamped_guard(accepted=True).assert_send()
+    with pytest.raises(InsecureHopRefused, match="no hop posture was stamped"):
+        _unstamped_guard().assert_send()
+
+
+def test_unstamped_attested_build_is_recorded_as_an_enforcing_one_is(caplog) -> None:
+    """Judged as enforcing, an unstamped attested hop gets the attestation record an enforcing
+    instance writes, and an accepted one the acceptance WARNING (BACKLOG #4527)."""
+    with caplog.at_level("WARNING"):
+        _unstamped_guard(attested=True).enforce_construction()
+    assert any("operator attestation" in r.getMessage() for r in caplog.records)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _unstamped_guard(accepted=True).enforce_construction()
+    assert any("cleartext hop crossed" in r.getMessage() for r in caplog.records)
+    # The WARN arm is not a refusal, so it never claims a missing posture.
+    assert not any("no hop posture was stamped" in r.getMessage() for r in caplog.records)
 
 
 # --- TLS-on connectors carry no cleartext guard ------------------------------
