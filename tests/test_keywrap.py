@@ -331,6 +331,50 @@ def test_an_encrypted_key_with_no_passphrase_never_reaches_openssl(
     assert spy_load_cert_chain == []
 
 
+@pytest.mark.parametrize("empty", ["", b""])
+def test_an_empty_passphrase_counts_as_none_given(
+    tmp_path: Path, material: Material, empty: str | bytes, spy_load_cert_chain: list[object]
+) -> None:
+    # BACKLOG #6182: a Secret or env var set to "" means no passphrase. Before the fix "" counted
+    # as given, so an encrypted key went past the refusal into OpenSSL.
+    combined = _write(tmp_path, "both.pem", material.cert_pem + material.wraps["approved"])
+    with pytest.raises(KeyWrapRefused, match="no passphrase is configured"):
+        keywrap.load_checked_cert_chain(
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+            combined,
+            None,
+            empty,
+            cert_setting="cert",
+            key_setting="key",
+            unlock_setting="key password",
+        )
+    assert spy_load_cert_chain == []
+
+
+@pytest.mark.parametrize("site", sorted(_SSL_WITH_PASSPHRASE))
+def test_an_ssl_loader_refuses_an_encrypted_key_with_an_empty_passphrase(
+    tmp_path: Path, material: Material, site: str, spy_load_cert_chain: list[object]
+) -> None:
+    combined = _write(tmp_path, "both.pem", material.cert_pem + material.wraps["approved"])
+    with pytest.raises(KeyWrapRefused, match="no passphrase is configured"):
+        _SSL_WITH_PASSPHRASE[site](combined, None, "")
+    assert spy_load_cert_chain == []
+
+
+@pytest.mark.parametrize("site", sorted(_SSL_WITH_PASSPHRASE))
+def test_an_ssl_loader_still_loads_an_unencrypted_key_with_an_empty_passphrase(
+    tmp_path: Path, material: Material, site: str
+) -> None:
+    plain = material.key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    cert = _write(tmp_path, "cert.pem", material.cert_pem)
+    key = _write(tmp_path, "key.pem", plain)
+    assert _SSL_WITH_PASSPHRASE[site](cert, key, "") is not None
+
+
 @pytest.mark.parametrize("site", sorted(_SSL_WITHOUT_PASSPHRASE))
 def test_a_passphrase_less_loader_refuses_a_weak_wrap(
     tmp_path: Path, material: Material, site: str, spy_load_cert_chain: list[object]

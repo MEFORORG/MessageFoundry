@@ -1374,7 +1374,13 @@ def load_checked_cert_chain(
     The check and the load are one call, so a site cannot keep one and drop the other. OpenSSL
     reads the file a second time, and a file swapped between the two reads is not caught by the
     check; the empty-passphrase callback passed for ``password=None`` is what keeps a swapped-in
-    encrypted key off a terminal prompt then."""
+    encrypted key off a terminal prompt then.
+
+    An empty ``password`` counts as none given (BACKLOG #6182). A Kubernetes Secret or an env var
+    set to ``""`` means "no passphrase", and passing ``""`` on would let an encrypted key past the
+    refusal above to fail inside OpenSSL with a raw SSL error instead of the clean refusal."""
+    if not password:
+        password = None
     refuse_weak_cert_chain_key(
         certfile,
         keyfile,
