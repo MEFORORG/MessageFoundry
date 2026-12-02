@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -884,6 +885,82 @@ def test_a_walk_main_denies_beside_keyword_arithmetic_stays_denied(command: str)
 @pytest.mark.parametrize("command", KEYWORD_ARITHMETIC_CONTROL_ALLOW)
 def test_what_keyword_arithmetic_reads_as_data_is_allowed(command: str) -> None:
     assert_allowed(run_guard(bash(command)))
+
+
+# THE KEYWORD PASSES SHARE ONE WALL-CLOCK BUDGET (PR 3557's Lander hold). On a 64K keyword-glued
+# command they added about 11 to 21 s to main's time, against the 75 s timeout this guard shares in
+# shell-guard-dispatch.ps1 with afk-tripwire and the other guards after it. The test reads the
+# guard's own clock, which starts when the first keyword pass starts, so main's share of the run,
+# whose time varies by seconds between runs, does not enter the reading.
+_KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (\d+)$", re.MULTILINE)
+
+#: The guard's last allow. The instrumented copy prints the keyword clock just before it.
+_GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
+
+#: Room past the budget for the one text, or the one view's bounds, a pass is reading when it
+#: expires. Measured locally on 2026-12-02 on `_keyword_glued_command`, the clock read 2056 and
+#: 2060 ms at a 2000 ms budget, and 13689 ms with no budget.
+_KEYWORD_OVERRUN_MS = 2000
+
+
+def _keyword_glued_command(limit: int = 65_536) -> str:
+    """The largest `if((x << y))` command that fits in ``limit`` characters, the most
+    block-blanket-git-stage.ps1 lets through. It holds `find` and no walk, so every pass runs and
+    the guard allows it, on main and here alike."""
+    unit = "if((x << y)); then :; fi; "
+    lead = 'echo "find"; '
+    return lead + unit * ((limit - len(lead)) // len(unit))
+
+
+def _keyword_clock_ms(source: str, command: str) -> int:
+    """Run ``source``, a copy of the guard that prints its keyword clock before its last allow, on
+    ``command``, and return the milliseconds that clock read."""
+    assert source.count(_GUARD_ALLOW_EXIT) == 1, "the guard's last allow moved; re-anchor it"
+    printing = source.replace(
+        _GUARD_ALLOW_EXIT,
+        '\n    [Console]::Out.Write("keyword-ms=$($KeywordClock.ElapsedMilliseconds)")'
+        + _GUARD_ALLOW_EXIT,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "guard.ps1"
+        copy.write_text(printing, encoding="utf-8")
+        proc = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(copy)],
+            input=json.dumps(bash(command)),
+            capture_output=True,
+            text=True,
+            timeout=280,
+        )
+    assert proc.returncode == 0, proc.stderr
+    match = re.fullmatch(r"keyword-ms=(\d+)", proc.stdout.strip())
+    assert match, f"the copy did not reach its last allow: {proc.stdout[:300]!r}"
+    return int(match.group(1))
+
+
+@pytest.mark.timeout(300)
+def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command() -> None:
+    """The keyword passes must stop within their budget on a 64K keyword-glued command. The control
+    runs a copy with no budget on the same command, and must read past budget and room, or the
+    command never kept the passes busy that long and the first reading proves nothing."""
+    source = GUARD.read_text(encoding="utf-8")
+    budgets = _KEYWORD_BUDGET_LINE.findall(source)
+    assert len(budgets) == 1, "the keyword budget's line moved; re-anchor it"
+    budget = int(budgets[0])
+    assert budget <= 2000, f"the keyword budget is {budget} ms, over the 2 s the hold allows"
+    command = _keyword_glued_command()
+    assert 65_000 < len(command) <= 65_536
+    spent = _keyword_clock_ms(source, command)
+    assert spent < budget + _KEYWORD_OVERRUN_MS, (
+        f"the keyword passes ran {spent} ms, past {budget} ms and {_KEYWORD_OVERRUN_MS} ms of room"
+    )
+    unbudgeted = source.replace(
+        f"$KEYWORD_BUDGET_MS = {budget}\n", "$KEYWORD_BUDGET_MS = [long]::MaxValue\n"
+    )
+    assert unbudgeted != source
+    control = _keyword_clock_ms(unbudgeted, command)
+    assert control >= budget + _KEYWORD_OVERRUN_MS, (
+        f"with no budget the keyword passes ran only {control} ms, so the command does not test it"
+    )
 
 
 # EACH ROW IS DENIED ON origin/main BY THE VIEWS JUDGED BEFORE THE REFINED ONE, so they pin that
