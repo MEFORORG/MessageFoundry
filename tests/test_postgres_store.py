@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
@@ -3703,6 +3704,117 @@ async def test_replay_resend_not_deduped_pg(store) -> None:
     assert again is not None and again.id == item.id  # claimed normally, NOT deduped
     await store.mark_done(again.id, now=600.0)
     assert len(await _pg_ledger(store)) == 1
+
+
+class _RequeueInterleave:
+    """Runs ``action`` once, committed on its own pooled connections, just before the first
+    ``UPDATE queue SET status`` statement the store sends on the next connection it borrows: the
+    point where a replay's earlier reads have run and its re-pend has not (BACKLOG #5737).
+
+    Only that one borrow is wrapped, so ``action``'s own store calls borrow normally. ``fired``
+    holds the statement it ran before, the control that the window was reached at all."""
+
+    def __init__(self, store: Any, monkeypatch: pytest.MonkeyPatch, action: Any) -> None:
+        self.fired: list[str] = []
+        self._action = action
+        self._armed = True
+        real = store._timed_acquire
+
+        @contextlib.asynccontextmanager
+        async def acquire(*, record: bool = True) -> AsyncIterator[Any]:
+            wrap, self._armed = self._armed, False
+            async with real(record=record) as conn:
+                yield _Spied(conn, self) if wrap else conn
+
+        monkeypatch.setattr(store, "_timed_acquire", acquire)
+
+    async def before(self, sql: str) -> None:
+        if not self.fired and "UPDATE queue SET status" in sql:
+            self.fired.append(sql)
+            await self._action()
+
+
+class _Spied:
+    """A borrowed connection whose statements pass through :meth:`_RequeueInterleave.before`."""
+
+    def __init__(self, conn: Any, spy: _RequeueInterleave) -> None:
+        self._conn = conn
+        self._spy = spy
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    async def execute(self, sql: str, *args: Any, **kw: Any) -> Any:
+        await self._spy.before(sql)
+        return await self._conn.execute(sql, *args, **kw)
+
+    async def fetch(self, sql: str, *args: Any, **kw: Any) -> Any:
+        await self._spy.before(sql)
+        return await self._conn.fetch(sql, *args, **kw)
+
+    async def fetchrow(self, sql: str, *args: Any, **kw: Any) -> Any:
+        await self._spy.before(sql)
+        return await self._conn.fetchrow(sql, *args, **kw)
+
+    async def fetchval(self, sql: str, *args: Any, **kw: Any) -> Any:
+        await self._spy.before(sql)
+        return await self._conn.fetchval(sql, *args, **kw)
+
+
+async def test_replay_resend_drops_the_key_of_a_row_completed_mid_replay_pg(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5737: a re-send re-pends the message's DONE rows and drops their idempotency keys.
+    Here one row is still in flight when the replay starts (so the replay takes the re-send branch)
+    and its delivery completes, writing its key, just before the re-pend. Under READ COMMITTED the
+    re-pend sees that row DONE and re-pends it, so its key must go too, or the next claim
+    skip-completes it: the replay and its audit row would count a re-send that never goes out."""
+    mid = await store.enqueue_message(
+        channel_id="IB", raw=RAW, deliveries=[("OB1", "p1"), ("OB2", "p2")], now=100.0
+    )
+    done = await store.claim_next_fifo("OB1", now=200.0)
+    assert done is not None
+    await store.mark_done(done.id, now=210.0)
+    late = await store.claim_next_fifo("OB2", now=220.0)
+    assert late is not None  # INFLIGHT: neither DEAD nor PENDING, so the replay re-sends
+
+    async def deliver_late() -> None:
+        await store.mark_done(late.id, now=230.0)
+
+    spy = _RequeueInterleave(store, monkeypatch, deliver_late)
+    assert await store.replay(mid, now=300.0, audit=no_operator_audit) == 2
+    assert spy.fired, "the completion never ran inside the replay's window"
+    assert {o["status"] for o in await store.outbox_for(mid)} == {OutboxStatus.PENDING.value}
+    assert await _pg_ledger(store) == []  # both re-pended rows lost their keys
+    again = await store.claim_next_fifo("OB2", now=400.0)
+    assert again is not None and again.id == late.id  # re-sent, not skip-completed
+
+
+async def test_replay_dead_reverts_a_message_whose_row_died_mid_replay_pg(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5737: ``replay_dead`` reverts each message whose dead row it re-pends from ERROR to
+    ROUTED. Here a second message's row dies just before the re-pend. Under READ COMMITTED the
+    re-pend sees it DEAD and re-pends it, so its message must be reverted too, or it stays ERROR
+    with a pending row."""
+    first = await _dead(store, "IB", "OB1", now=100.0)
+    second = await store.enqueue_message(
+        channel_id="IB", raw=RAW, deliveries=[("OB2", "p")], now=100.0
+    )
+    late = (await store.claim_ready(now=110.0, destination_name="OB2"))[0]
+    seen: list[str] = []
+
+    async def kill_late() -> None:
+        await store.mark_failed(late.id, "boom", RetryPolicy(max_attempts=1), now=150.0)
+        seen.append((await store.get_message(second))["status"])
+
+    spy = _RequeueInterleave(store, monkeypatch, kill_late)
+    assert await store.replay_dead(now=200.0, audit=no_operator_audit) == 2
+    assert spy.fired, "the dead-lettering never ran inside the replay's window"
+    assert seen == [MessageStatus.ERROR.value]  # CONTROL: the late row's message did go ERROR
+    for mid in (first, second):
+        assert {o["status"] for o in await store.outbox_for(mid)} == {OutboxStatus.PENDING.value}
+        assert (await store.get_message(mid))["status"] == MessageStatus.ROUTED.value, mid
 
 
 # --- pass-through (PT) re-ingress parity (mirrors tests/test_passthrough.py, ADR 0013) ---
