@@ -1760,6 +1760,21 @@ def test_a_msgcreate_into_a_case_variant_of_the_input_holds_nothing() -> None:
     assert _scan(_create("%adt") + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
 
 
+def test_a_msgcreate_into_a_case_variant_of_a_clone_drops_the_clone() -> None:
+    """Item 1: the same unverified case folding, on a clone. ``%out`` may be ``%OUT``, so the
+    clone's send is refused rather than rendered as a send of msg."""
+    body = _CLONE_LINE + _create("%out") + _SEND_COPY
+    assert _scan(body) == (frozenset(), frozenset({"%ADT"}))
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
+def test_a_markup_free_copy_beside_role_lines_holds_nothing() -> None:
+    """Item 2: a markup-free copy names no tree the scan reads, so it may overwrite the input."""
+    body = '<Line Data="MsgTreeCopy %NEW/ to %ADT/"/>' + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
 def test_a_markup_free_msgcreate_beside_role_lines_holds_nothing() -> None:
     """Item 1: a markup-free MsgCreate names no tree the scan reads, so it may be the input."""
     create = '<Line Data="MsgCreate %ADT as &quot;ADT^A04&quot; version &quot;2.5&quot;"/>'

@@ -944,8 +944,8 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     that was copied. A handle that ALSO receives, in a copy the scan reads (a markup-free one holds
     nothing, below), a whole-tree copy of anything else (another tree, a ``$variable``, a partial path) is not
     held, since its content may be that other thing; when that handle is the input itself, nothing
-    is held, and so is nothing when the handle differs from the input only in case (whether
-    Corepoint folds case is unverified). A ``MsgCreate`` into a handle replaces it with a new
+    is held. Whether Corepoint folds case is unverified, so an overwrite of a spelling that differs
+    only in case counts as an overwrite of the handle, the input's included. A ``MsgCreate`` into a handle replaces it with a new
     message, so it counts as such a foreign copy, and a ``MsgCreate`` into the input holds nothing.
     A copy or a ``MsgCreate`` whose replaced tree the scan cannot name holds nothing either: a
     role-parsed copy without exactly two operands, a copy into a path in no handle, a ``MsgCreate``
@@ -954,7 +954,10 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     is not counted. Nor is a copy into a node INSIDE a handle (a partial path): it writes into that
     tree rather than replacing it, and the render leaves it a TODO, as it leaves any write it does
     not map, so it is hand-finished like one. A ``MsgTreeMerge`` and the other verbs that write into
-    a tree without replacing it are not counted, for the same reason.
+    a tree without replacing it are not counted, for the same reason. Holding nothing gates only
+    role-parsed statements: a markup-free send or write takes the flat reading and is not gated by
+    ``held`` (ADR 0086 §2(b″)), so a list that replaces its input and sends it markup-free still
+    renders a send of ``msg``. That gap stays with #313 step 2.
 
     ``subject`` is ``held`` when the scan reads no send (it skips a markup-free one), the handle the
     live sends it reads deliver when every one of them delivers that same handle and it is held, and
@@ -1026,11 +1029,16 @@ def _message_handles(action_list: Element) -> tuple[frozenset[str], frozenset[st
     while True:
         # A handle overwritten from outside the clone set may hold that other tree instead. Drop it,
         # and every copy into or out of it, until nothing more drops.
-        foreign = {dst for src, dst in root_copies if src not in same}
-        # Whether Corepoint folds case is unverified, so a case variant of the input is the input.
-        if source.casefold() in {dst.casefold() for dst in foreign}:
+        # Whether Corepoint folds case is unverified, so a handle overwritten under any spelling
+        # that differs only in case counts as overwritten, the input and every clone alike.
+        foreign = {dst.casefold() for src, dst in root_copies if src not in same}
+        if source.casefold() in foreign:
             return frozenset(), frozenset()
-        kept = [(s, d) for s, d in root_copies if s not in foreign and d not in foreign]
+        kept = [
+            (s, d)
+            for s, d in root_copies
+            if s.casefold() not in foreign and d.casefold() not in foreign
+        ]
         narrowed = _clones_of(source, kept)
         if narrowed == same:
             break
@@ -1079,7 +1087,8 @@ _REPLACING_VERBS = frozenset({"msgtreecopy", "msgcreate"})
 
 def _first_tree(operands: tuple[Operand, ...]) -> str:
     """The handle the FIRST operand names as a whole tree, or ``""``: the tree a send delivers and
-    a ``MsgCreate`` replaces, read one way by the scan and the render."""
+    a ``MsgCreate`` replaces, as :func:`_message_handles` and :func:`_send_refusal` read it. The
+    step 2 gate and :class:`_Binder` read a statement's handles on their own."""
     return _whole_tree(operands[0]) if operands else ""
 
 

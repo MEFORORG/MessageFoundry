@@ -58,8 +58,8 @@ amendment (BACKLOG #313 added items 1 and 2, ``_SCAN_313_AMENDMENTS``) loads las
 ``step1_labelled``: the handle scan counts a ``MsgCreate`` into a handle as a foreign overwrite,
 takes a case variant of the input for the input, and holds nothing where it cannot name the tree
 a copy or a ``MsgCreate`` replaces. ``test_the_scan_amendment_is_never_quieter`` holds it to the
-same never-quieter rule over the battery, on lists holding a copy or a ``MsgCreate`` only. No raw
-list reaches it, since every raw statement is markup-free and names no input.
+same never-quieter rule over the battery and the lists drawn with no grammar, on lists holding a
+copy or a ``MsgCreate`` only.
 
 **The invariant (the whole-list gate, ADR 0086).** For every shape, EITHER the head's generated
 module and summary counts are step 1's byte for byte (the gate is closed), OR the guard's own
@@ -708,7 +708,12 @@ _SCAN_COPY = (
     " foreign.\n"
     "                root_copies.append((src, dst))\n"
 )
-_SCAN_FOREIGN_INPUT = "        if source in foreign:\n"
+_SCAN_FOREIGN_INPUT = (
+    "        foreign = {dst for src, dst in root_copies if src not in same}\n"
+    "        if source in foreign:\n"
+    "            return frozenset(), frozenset()\n"
+    "        kept = [(s, d) for s, d in root_copies if s not in foreign and d not in foreign]\n"
+)
 _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
     # A markup-free copy or MsgCreate names no tree the scan knows.
     (
@@ -735,8 +740,18 @@ _SCAN_313_AMENDMENTS: tuple[tuple[str, str], ...] = (
         "                return frozenset(), frozenset()\n"
         '            root_copies.append(("", dst))\n',
     ),
-    # A case variant of the input is the input.
-    (_SCAN_FOREIGN_INPUT, "        if source.casefold() in {d.casefold() for d in foreign}:\n"),
+    # A handle overwritten under a spelling that differs only in case is overwritten.
+    (
+        _SCAN_FOREIGN_INPUT,
+        "        foreign = {dst.casefold() for src, dst in root_copies if src not in same}\n"
+        "        if source.casefold() in foreign:\n"
+        "            return frozenset(), frozenset()\n"
+        "        kept = [\n"
+        "            (s, d)\n"
+        "            for s, d in root_copies\n"
+        "            if s.casefold() not in foreign and d.casefold() not in foreign\n"
+        "        ]\n",
+    ),
 )
 #: The amendments the #313 scan amendment loads onto, in the order they load.
 _PRE_313_AMENDMENTS = (*_FAIL_CLOSED_AMENDMENTS, *_LABEL_AMENDMENTS)
@@ -3742,6 +3757,53 @@ def test_the_scan_amendment_reaches_each_case_it_was_written_for(statement: str)
         assert not _scan_313_breaches(xml, was, now), xml
         assert _generate(head, xml) == now, xml
         assert "raise NotImplementedError" in now[0] and 'Send("OB_IN"' not in now[0]
+
+
+def test_a_markup_free_copy_beside_role_lines_reaches_the_amendment() -> None:
+    """The markup-free arm's copy half: a plain MsgTreeCopy into the input beside role-marked lines
+    holds nothing once the amendment loads, within the bound, as the head does."""
+    xml = '<Line Data="MsgTreeCopy %NEW/ to %ADT/"/>' + _WRITE_ADT + _SEND_ADT
+    was, now = _generate(step1_labelled, xml), _generate(step1, xml)
+    assert was != now and not _scan_313_breaches(xml, was, now)
+    assert _generate(head, xml) == now
+    assert 'Send("OB_IN"' not in now[0]
+
+
+def test_the_scan_bound_sees_each_breach() -> None:
+    """The negative control for :func:`_scan_313_breaches`: each clause is red on an output made
+    to break it, and green on the amendment's own output for the same list."""
+    xml = _line(_kw("MsgCreate") + " " + _span("input-handle", "%ADT") + _VERSIONED)
+    xml += _WRITE_ADT + _SEND_ADT
+    was, now = _generate(step1_labelled, xml), _generate(step1, xml)
+    assert not _scan_313_breaches(xml, was, now)
+    send = '    sends.append(Send("OB_X", msg.copy()))  # Corepoint MsgSend\n'
+    louder = (now[0].replace("    return sends\n", send + "    return sends\n"), now[1])
+    assert any(b.startswith("(a) a live send") for b in _scan_313_breaches(xml, was, louder))
+    # The baseline's own refusal, swapped for a comment, is quieter than main's live send.
+    quiet = (re.sub(r"raise NotImplementedError\(.*\)", "pass", now[0]), now[1])
+    assert any(b.startswith("(b)") for b in _scan_313_breaches(xml, was, quiet))
+    # With the counts unchanged, a changed code line and changed counts are each red.
+    code = (was[0].replace('"X")', '"Y")'), was[1])
+    assert any(b.startswith("(code)") for b in _scan_313_breaches(xml, was, code))
+    counts = (was[0], ((was[1][0][0], was[1][0][1], was[1][0][2] + 1),))
+    assert any(b.startswith("(counts)") for b in _scan_313_breaches(xml, was, counts))
+    plain = _WRITE_ADT + _SEND_ADT
+    assert any(b.startswith("(rule)") for b in _scan_313_breaches(plain, was, now))
+
+
+def test_no_raw_list_breaks_the_scan_bound() -> None:
+    """The #313 scan amendment over the lists drawn with no grammar: within its bound, and the head
+    renders each one the gate declines as the baseline does."""
+    broken: list[str] = []
+    changed = 0
+    for name, xml in _RAW_LISTS:
+        was, now = _generate(step1_labelled, xml), _generate(step1, xml)
+        changed += was != now
+        broken.extend(f"{name}: {b}" for b in _scan_313_breaches(xml, was, now))
+        if not _fully_understood(xml) and _generate(head, xml) != now:
+            broken.append(f"{name}: the head differs from the baseline")
+    assert not broken, "\n".join(broken[:20]) + f"\n... {len(broken)} in all"
+    assert changed  # the raw lists reach the amendment
 
 
 def _skeleton(module: Any, xml: str) -> tuple[Any, ...] | None:
