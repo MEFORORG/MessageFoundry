@@ -918,9 +918,9 @@ def _ftps_ssl_context(
     # The connection's own tls_ciphers, else the approved AEAD default (BACKLOG #300), as the MLLP
     # and DICOM builders do (BACKLOG #6102). Narrow first and assert last, on the post-set_ciphers
     # context the hop will use, as tls_policy.apply_connection_tls_ciphers states. Here the pair also
-    # runs after the cert-chain load and the strict verify flags; only the expiry relaxation below,
-    # which ORs one verify flag and logs, comes after it. Do NOT fold the two calls into one; that
-    # docstring says why.
+    # runs after the cert-chain load and the strict verify flags. After it come only the loosening
+    # WARNINGs below, and the expiry relaxation, the one of them that also changes the context (it
+    # ORs one verify flag). Do NOT fold the two calls into one; that docstring says why.
     apply_connection_tls_ciphers(ctx, settings, connector=label)
     harden_cipher_suites(ctx, connector=label)  # assert forward secrecy (ASVS 12.1.2)
     # Every loosening WARNING this function logs comes after every refusal it raises, so a context

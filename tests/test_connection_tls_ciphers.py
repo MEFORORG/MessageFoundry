@@ -2,11 +2,12 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """ADR 0188 — the per-connection ``tls_ciphers`` opt-in on the MLLP, DICOM and FTPS seams.
 
-Five seams carry it: the MLLP listener, the MLLP destination, the DICOM SCP listener, the DICOM
-SCU destination, and since BACKLOG #6102 the remote-file FTPS context, which only a hand-built spec
-reaches (``Ftp()`` takes no such parameter). Every seam test below runs against all five, because a
-setting wired into four of five is the failure this shape invites and a spot check on one cannot
-see it.
+At least these seams carry it, and each is in ``SEAMS``: the MLLP listener, the MLLP destination,
+the DICOM SCP listener, the DICOM SCU destination, and since BACKLOG #6102 the remote-file FTPS
+context, which only a hand-built spec reaches (``Ftp()`` takes no such parameter). The inbound HTTP
+listener carries it too, through the MLLP listener's builder, and is not in ``SEAMS``. Every seam
+test below runs against every seam in ``SEAMS``, because a setting wired into all but one is the
+failure this shape invites and a spot check on one cannot see it.
 
 **The unset boundary is the point of this file, and BACKLOG #300 moved it.** Until then a connection
 that left ``tls_ciphers`` unset built the interpreter's inherited suite list, **six CBC-SHA2 suites
