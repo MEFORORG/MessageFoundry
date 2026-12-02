@@ -256,7 +256,7 @@ The reference manifest ([`ha-postgres.yaml`](../docker/k8s/ha-postgres.yaml)) se
 The strongest objection to cloud for HL7 is **connectivity**, not compliance: every MLLP message would
 cross a WAN to an on-prem EHR, and MLLP has no native TLS. The industry answer — and MessageFoundry's
 recommended cloud path — is **hybrid**: terminate MLLP **near the EHR** and forward it over a **private
-encrypted link** to the cloud engine.
+link** to the cloud engine.
 
 ### 5.1 The sender's MLLP ends at the edge relay, and the relay's store buffers the WAN
 
@@ -288,7 +288,7 @@ flowchart TB
     end
   end
 
-  WAN_LINK["Private encrypted link<br/>site-to-site VPN, AWS Direct Connect<br/>or Azure ExpressRoute"]:::ext
+  WAN_LINK["Private link<br/>site-to-site VPN, AWS Direct Connect<br/>or Azure ExpressRoute"]:::ext
 
   subgraph CLOUD["Your cloud VPC"]
     LB["L4 load balancer<br/>operator-built, section 3"]:::ext
@@ -329,13 +329,13 @@ MLLP/TCP connectors** verbatim.
 
 **Why the staged store is the selling point.** The relay's **at-least-once staged store** ([ADR
 0001](adr/0001-staged-pipeline-architecture.md)) is the **WAN buffer**: a WAN blip queues outbound rows in
-the relay's durable store and **drains on reconnect** — nothing is dropped (the count-and-log invariant
+the relay's durable store and **drains on reconnect** — a row that uses up its retries is dead-lettered, replayable (the count-and-log invariant
 holds end to end). The same property protects the cloud engine's inbound. This sidesteps the real cloud
 objection (a WAN-crossing, TLS-less MLLP feed) **without changing the engine**:
 
 - MLLP stays on the **LAN** (loopback-or-segment near the EHR), so it never crosses the WAN in cleartext.
-- The relay→cloud hop rides the **private encrypted link** (VPN / Direct Connect / ExpressRoute) — and you
-  can additionally run the relay's outbound MLLP with `tls=True` (MLLP-over-TLS) for defense in depth.
+- The relay→cloud hop rides the **private link** (VPN / Direct Connect / ExpressRoute) — and
+  run the relay's outbound MLLP with `tls=True` (MLLP-over-TLS).
 - A WAN outage is a **buffered queue**, not lost messages.
 
 The edge relay can be a **single node** (POC/edge SQLite is fine — its job is buffering, and DB-tier HA

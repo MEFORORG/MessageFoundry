@@ -2126,8 +2126,18 @@ SQLSTATE, such as an unsupported column type, and `07006`. On the walk to the ne
 alone reads only the first result set, so an error from a later statement in the batch is not
 read before the commit.
 
-**Security.** Values are bound as **parameters** (never string-interpolated into SQL); the connection
-string checks every value (no connection-string injection; the SQL Server preset braces each one, and the generic dialect braces the driver name, and the password for the drivers it lists, and sends the rest plain, see [*Values*](#values-on-the-generic-dialect)); TLS is **on by default** and a
+**Security.** Values are bound as **parameters** (never string-interpolated into SQL). Against
+connection-string injection, the SQL Server preset braces `odbc_driver`, `database` and `app_name`,
+and, under `auth = "sql"`, `username` and `password`. A braced value rests on the driver reading the
+ODBC `}}` escape; the password paragraph under [*Values*](#values-on-the-generic-dialect) says which
+drivers were measured to read it. The preset checks `odbc_driver` for a control character, by the
+driver rules under [*The port an `allowed_db` entry binds*](#the-port-an-allowed_db-entry-binds),
+and does not check `database`, `app_name`, `username` or `password` for one. The preset sends
+`server` unbraced, as `SERVER=<server>,<port>`, so that the driver reads the port the preset adds,
+and the build refuses a `server` that holds `;`, `{`, `}`, `=` or a character that is not printable;
+the same section gives the preset's other `server` refusals. The generic dialect braces the driver
+name, and the password for the drivers it lists, and sends the rest plain, see
+[*Values*](#values-on-the-generic-dialect). TLS is **on by default** and a
 weakened posture (`encrypt=false` / `trust_server_certificate=true`, `dialect="sqlserver"` only) is
 **refused at construction** at every posture, unless the connection declares `tls_hop_attested` with
 its reason; there is **no env-var route to a weakened DB hop** (owner ruling 2026-11-14, vault BACKLOG
@@ -3159,7 +3169,7 @@ kills the poller; it retries next interval.
 is **refused at construction** through the same cell as the `Database(...)` destination, at every
 posture unless the connection declares `tls_hop_attested` with its reason; `MEFOR_ALLOW_INSECURE_TLS`
 does not relax it (owner ruling 2026-11-14, vault BACKLOG #3533 item 2). The connection
-string checks every value, as for the destination; secrets go through `env()`. The polled `server` is gated by the same
+string is built as for the `Database(...)` connection; secrets go through `env()`. The polled `server` is gated by the same
 fail-closed `[egress].allowed_db` allowlist as the destination — although the source pulls data *in*, it
 still dials out to a host, so the allowlist guards against polling an arbitrary server.
 
