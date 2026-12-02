@@ -748,7 +748,9 @@ def _refuse_boolean(
 ) -> None:
     """A ValueError when ``value`` is a boolean (BACKLOG #2705, #5033). ``str()`` would send the text
     ``True`` or ``False``, which no driver is known to spell its own way (psqlODBC reads
-    ``SSLmode=True`` as disable). A TOML ``true`` arrives as this same ``bool``."""
+    ``SSLmode=True`` as disable). A TOML boolean on any of these settings, an ``odbc_params`` entry
+    included, is refused at load, so one reaches here only from code-first config or, on
+    ``server``, ``database`` and ``username``, an ``env()`` bool cast."""
     if isinstance(value, bool):
         raise ValueError(
             f"{hop_name_prefix(connection)}DATABASE {what} must not be a boolean; {remedy}"
