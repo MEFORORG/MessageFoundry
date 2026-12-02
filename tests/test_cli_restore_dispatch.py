@@ -141,7 +141,7 @@ def _refusal(capsys) -> str:
     return captured.err
 
 
-def _cleanup_report(capsys, dest: Path) -> str:
+def _cleanup_report(capsys, dest: Path | None = None) -> str:
     """The report of a restore that COMPLETED but whose staging teardown failed (BACKLOG #5097),
     returning its stderr half.
 
@@ -150,11 +150,14 @@ def _cleanup_report(capsys, dest: Path) -> str:
     and stderr carries the leftover under a header that does not say the restore failed."""
     captured = capsys.readouterr()
     _assert_phi_free(captured.out, captured.err)
-    assert f"OK: restored {dest}" in captured.out, captured.out
-    assert "newest audit row in it" in captured.out, captured.out
+    if dest is not None:
+        assert f"OK: restored {dest}" in captured.out, captured.out
+        assert "newest audit row in it" in captured.out, captured.out
+    else:  # the config-only route
+        assert "OK: restored the config bundle" in captured.out, captured.out
     assert RESTORE_ROLLBACK_NOTICE in captured.out, captured.out
     assert "restore failed" not in captured.err, captured.err
-    assert "restore completed, cleanup failed (cleanup): the restore completed" in captured.err
+    assert "restore cleanup failed (cleanup): the restore completed, but" in captured.err
     return captured.err
 
 
@@ -1042,8 +1045,8 @@ def test_restore_keeps_a_whole_restore_when_its_staging_teardown_fails(
         mp.setattr(dr_backup, "_empty_files_in_place", lambda staging: ["archive.tar"])
         mp.setattr(dr_backup, "_discard_partial_restore", spy)
         rc = main(_restore_argv(archive, toml, dest, config_dest))
-    # Reported, as a refusal line and not a traceback, under a kind that does not say the restore
-    # failed -- because it did not.
+    # Reported as what it restored, then the leftover under a header that does not say the
+    # restore failed -- because it did not (BACKLOG #5097).
     assert rc == 1
     err = _cleanup_report(capsys, dest)
     assert "staging directory" in err, err
@@ -3503,7 +3506,9 @@ def test_a_completed_restore_whose_cleanup_fails_reports_what_it_restored_in_jso
     assert rc == 1
     payload = _json_line(captured.out)
     assert payload["code"] == "cleanup"
-    assert payload["error"].startswith("restore completed, cleanup failed (cleanup): "), payload
+    assert payload["error"].startswith(
+        "restore cleanup failed (cleanup): the restore completed, but"
+    ), payload
     restored = payload["restored"]
     assert restored["store"] == str(dest)
     assert restored["rollback_notice"] == RESTORE_ROLLBACK_NOTICE
@@ -3517,8 +3522,9 @@ def test_a_completed_restore_whose_cleanup_fails_reports_what_it_restored_in_jso
 def test_an_os_error_the_primitive_does_not_translate_is_a_refusal_line(
     tmp_path, key_b64, capsys
 ) -> None:
-    # BACKLOG #5097: `_restore` had no OSError arm, so an unreadable archive or destination met
-    # before the staging starts reached the dispatch floor rather than a refusal line.
+    # BACKLOG #5097: `_restore` had no OSError arm, so an OSError met before the staging starts,
+    # such as a --config-to directory the restore may not list, reached the dispatch floor's
+    # uncaught-exception line rather than a refusal line naming the restore.
     archive, toml = _make_archive(tmp_path, key_b64, capsys)
     dest = tmp_path / "restored" / "msg.db"
 
@@ -3531,5 +3537,31 @@ def test_an_os_error_the_primitive_does_not_translate_is_a_refusal_line(
     err = _refusal(capsys)
     assert rc == 1
     assert "error: restore failed (os): PermissionError" in err, err
-    assert "Traceback" not in err, err
+    assert "uncaught exception" not in err, err
     assert not dest.exists()
+
+
+def test_a_completed_config_only_restore_whose_cleanup_fails_reports_the_bundle(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097, the config-only route: the bundle is in place, so the report names it and the
+    # re-apply notice before the leftover, as the store route does.
+    db = tmp_path / "msg.db"
+    asyncio.run(_seed_store(db, key_b64))
+    toml = _service_toml(tmp_path, key_b64=key_b64)
+    backup_argv = ["backup", "--config", _config_dir(tmp_path), "--service-config", toml]
+    backup_argv += ["--db", str(db), "--destination", str(tmp_path / "backups")]
+    assert main([*backup_argv, "--config-only", "--json"]) == 0
+    archive = _json_line(capsys.readouterr().out)["archive"]
+    config_dest = tmp_path / "bundle"
+    with pytest.MonkeyPatch.context() as mp:
+        _restore_staging_that_cannot_be_removed(mp)
+        mp.setattr(dr_backup, "_empty_files_in_place", lambda staging: ["archive.tar"])
+        argv = ["restore", archive, "--config-to", str(config_dest), "--service-config", toml]
+        rc = main(argv)
+    assert rc == 1
+    err = _cleanup_report(capsys)
+    assert f"the config bundle at {config_dest}" in err, err
+    assert (config_dest / "feed.py").is_file()
+    for leftover in tmp_path.glob("mefor-restore-*"):
+        shutil.rmtree(leftover)
