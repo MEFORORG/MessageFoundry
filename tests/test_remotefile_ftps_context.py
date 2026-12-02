@@ -37,9 +37,7 @@ from messagefoundry.transports.remotefile import (
     RemoteFileSource,
     _ftps_ssl_context,
 )
-
-#: Two approved suites, strictly narrower than the approved default (as tests/test_connection_tls_ciphers.py).
-NARROW = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
+from tests.test_connection_tls_ciphers import NARROW
 
 
 def _suites(ctx: ssl.SSLContext) -> set[str]:
@@ -170,24 +168,6 @@ def test_the_ftps_connector_build_fails_on_a_refused_tls_ciphers(direction: str)
     assert "FTPS_HOP" in str(info.value)
 
 
-def test_a_build_refused_for_its_cipher_string_logs_no_loosening(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The cipher string is checked before the hostname-off WARNING is logged, so a build it
-    refuses records no loosening that never took effect."""
-    settings = {"host": "ftps.example.invalid", "tls_check_hostname": False}
-    with (
-        caplog.at_level(logging.WARNING),
-        pytest.raises(ValueError, match="tls_ciphers rejected"),
-    ):
-        _ftps_ssl_context({**settings, "tls_ciphers": "AES256-SHA"}, name="OB_FTPS")
-    assert not caplog.records
-    # Control: the same settings with no cipher string do log the loosening.
-    with caplog.at_level(logging.WARNING):
-        _ftps_ssl_context(settings, name="OB_FTPS")
-    assert caplog.records
-
-
 def test_unset_tls_ciphers_still_narrows_to_the_approved_default() -> None:
     reference = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     narrow_to_approved_suites(reference)
@@ -239,6 +219,19 @@ def test_the_suite_assertion_runs_after_the_cert_chain_and_the_verify_flags(
     assert calls == expected
 
 
+#: Text that marks each loosening WARNING this builder can log: hostname off, verify off, expiry
+#: relaxed. Matched by text, so an unrelated WARNING in the same build cannot fail the test.
+_LOOSENINGS = ("hostname checking is OFF", "verification is DISABLED", "RELAXED")
+
+
+def _loosenings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if any(mark in r.getMessage() for mark in _LOOSENINGS)
+    ]
+
+
 @pytest.mark.parametrize(
     "settings",
     [
@@ -248,18 +241,20 @@ def test_the_suite_assertion_runs_after_the_cert_chain_and_the_verify_flags(
     ],
 )
 @pytest.mark.parametrize("refusal", ["cert-chain", "suites"])
+@pytest.mark.usefixtures("_verify_off_permitted")
 def test_no_loosening_warning_is_logged_before_a_refusal(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     settings: dict[str, Any],
     refusal: str,
 ) -> None:
-    """A refused build records no loosening that never took effect (BACKLOG #6102)."""
-    monkeypatch.setattr(remotefile, "weakened_tls_escape_permitted_here", lambda: True)
+    """A context build that is refused records no loosening that never took effect (BACKLOG
+    #6102). This is the context builder's order; a connector constructor may still refuse after
+    the context is built."""
     full = {"host": "ftps.example.invalid", **settings}
     with caplog.at_level(logging.WARNING):
         _ftps_ssl_context(full, name="OB_FTPS")
-    assert caplog.records, "control: these settings log a loosening when the build succeeds"
+    assert _loosenings(caplog), "control: these settings log a loosening when the build succeeds"
     caplog.clear()
 
     if refusal == "cert-chain":
@@ -275,4 +270,4 @@ def test_no_loosening_warning_is_logged_before_a_refusal(
         expected = "tls_ciphers rejected"
     with caplog.at_level(logging.WARNING), pytest.raises(ValueError, match=expected):
         _ftps_ssl_context(full, name="OB_FTPS")
-    assert not caplog.records
+    assert not _loosenings(caplog)
