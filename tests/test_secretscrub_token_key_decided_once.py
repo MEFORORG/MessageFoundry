@@ -146,17 +146,19 @@ _WORST_UNIT = (
 #: A bytes tail at the head of the line, so both readings of the masked tails' control run and
 #: :func:`token_key_decided_once` runs them again with the union off.
 _WORST_HEAD = "MEFOR_DB=b'vq1 vq2' "
-#: The redaction window the chain clamps a record to before any pass reads it.
-_CLAMP = _REDACT_WINDOW
+#: The longest line the settle checks read (Lander hold on PR 3543, item 3). A longer one, up to
+#: the redaction window the chain clamps a record to, reaches no settle.
+_CLAMP = scrub_mod._SETTLE_MAX_CHARS
 #: Generous on purpose: it is here to catch a pass that went quadratic, which on this line would
 #: take minutes, not to measure the cost (measured 2026-12-02 at about 0.9 seconds on a
-#: developer box).
+#: developer box for a 64 KB line, before the settle checks stopped at ``_SETTLE_MAX_CHARS``).
 _CEILING_SECONDS = 10.0
 
 
 def test_a_clamp_length_line_that_runs_every_settle_pass_stays_under_its_ceiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert _CLAMP < _REDACT_WINDOW
     line = (_WORST_HEAD + _WORST_UNIT * (_CLAMP // len(_WORST_UNIT) + 1))[:_CLAMP]
     passes: list[int] = []
     reran: list[bool] = []

@@ -107,6 +107,29 @@ def test_without_the_settle_check_a_later_handler_prints(monkeypatch: pytest.Mon
     assert printed, "with the settle check out no later handler printed, so this cannot see one"
 
 
+def test_the_settle_checks_skip_an_over_long_line_and_count_as_fired() -> None:
+    """Failed on 4b6657994f0 (Lander hold on PR 3543, item 3): the settle checks read a 64 KB line
+    up to ``_SETTLE_PASSES`` times in the logging filters, 0.33 s and 0.20 s a call on a dev box.
+    Past ``_SETTLE_MAX_CHARS`` neither reads it, and each falls back as when it fires: the union's
+    check answers True, and the bare-token pass leaves the line as it found it. The bound is loose,
+    about a fifth of that box's time for the three calls of each, so a slow runner does not flake."""
+    import time
+
+    unit = "'token'=Bearer {v0}v1,pass\"=\"v4' v5\";" + _VAULT + "pass = {v}w "
+    line = (unit * (65536 // len(unit) + 1))[:65536]
+    assert len(line) > scrub_mod._SETTLE_MAX_CHARS
+    placeholder = scrub_mod.CREDENTIAL_PLACEHOLDER
+    folded = scrub_mod._gate_fold(line)
+    start = time.perf_counter()
+    for _ in range(3):
+        assert scrub_mod._prints_a_word_settling_hides(
+            line, line, placeholder, None, None, new_dsn_readings=True
+        )
+        assert scrub_mod._hide_bare_tokens(line, placeholder, folded, tails=True) == line
+    took = time.perf_counter() - start
+    assert took < 0.3, f"the settle checks took {took:.2f}s on a 64 KB line"
+
+
 def test_the_settle_check_grows_linearly_in_line_length() -> None:
     """The check reads a line up to ``_SETTLE_PASSES`` more times, each pass linear; a line built of
     quoted token keys whose values run into one another takes it on every unit."""

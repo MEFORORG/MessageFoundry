@@ -3521,7 +3521,8 @@ def _hide_bare_tokens(
 ) -> str:
     """``out``, the reading the comparisons chose, with each bare self-identifying token replaced
     by ``placeholder`` (BACKLOG #6131), unless the reading before, settled over that, prints a word
-    it hides when settled over ``out`` (:func:`_settled_before`); then ``out``. A token takes a
+    it hides when settled over ``out`` (:func:`_settled_before`), or ``out`` is longer than
+    :data:`_SETTLE_MAX_CHARS`, where that check does not run; then ``out``. A token takes a
     label glued on with no separator, as in ``hvs.<token>pass = {v}w``, and a later handler then
     had no label to hide ``w`` by (code review of this change); :data:`_BARE_TOKEN` says which
     glued labels a token stops before. The replacement is :func:`_bare_token_repl`'s.
@@ -3533,7 +3534,7 @@ def _hide_bare_tokens(
     tails, which printed the other tails' values, and turned off :func:`_union`'s item-4 guard. So
     it runs once, over the reading the comparisons chose; a caller that compares readings itself
     reads them inside :func:`without_bare_tokens` and runs it over the one it keeps."""
-    if not _admits(folded, _BARE_TOKEN_HINT):
+    if not _admits(folded, _BARE_TOKEN_HINT) or len(out) > _SETTLE_MAX_CHARS:
         return out
     hidden = _BARE_TOKEN.sub(_bare_token_repl(placeholder), out)
     if hidden == out:
@@ -4293,6 +4294,14 @@ def _token_key_union(
 #: settled reading takes, its ``_SHIPPED_READING_MAX_PASSES``, which covers the three handlers the
 #: installed chain runs. That module imports this one, so the number is copied, not imported.
 _SETTLE_PASSES = 12
+#: The longest line the settle checks read (Lander hold on PR 3543, item 3). They run up to
+#: :data:`_SETTLE_PASSES` passes of the reading before, in the logging filters, on text a peer can
+#: influence: a 64 KB line cost 1.41 s per handler against 0.038 s on ``origin/main``. On a longer
+#: line no check runs and each counts as fired, so the line takes the reading the check falls back
+#: to: :func:`_reading_before_token_key` for the token-key union, the text with its bare tokens
+#: printed for :func:`_hide_bare_tokens`. That is what the check firing prints, never a word the
+#: check would have stopped.
+_SETTLE_MAX_CHARS = 8192
 #: A word, for :func:`_prints_a_word_settling_hides`: a run of ASCII letters and digits. ASCII
 #: only, so a non-ASCII letter beside a token does not stand as a word of its own once the token
 #: is hidden. A run of "x" is a mask, not a word, and "redacted" is a placeholder.
@@ -4358,7 +4367,8 @@ def _prints_a_word_settling_hides(
     new_dsn_readings: bool,
 ) -> bool:
     """Whether ``kept`` prints a word, counted, that the reading before prints on no pass after
-    enough passes over ``text``.
+    enough passes over ``text``. True, unread, where ``text`` is longer than
+    :data:`_SETTLE_MAX_CHARS`.
 
     THE UNION HOLDS FOR ONE PASS, AND A HANDLER RUNS THE CHAIN OVER THE RECORD ITS PREDECESSOR LEFT.
     The reading before is not idempotent: its second and third passes hide words its first printed,
@@ -4375,6 +4385,8 @@ def _prints_a_word_settling_hides(
     and the chain runs it before this module on every handler: a date or a name this module prints
     is not a word only the reading before hides. A caller with no PHI pass reads one pass, and the
     union already holds that pass to the reading before."""
+    if len(text) > _SETTLE_MAX_CHARS:
+        return True
     # Imported here: the PHI module is far larger than this one, and only this check needs it.
     from messagefoundry.redaction import redact_untrusted
 
