@@ -81,6 +81,9 @@ __all__ = [
     "must_enrol_first",
     "oidc_flow_cookie_name",
     "reauth_landing",
+    "ONE_LINE_HEADERS",
+    "conflicting_lines_refusal",
+    "request_header_line",
     "register_ui_action",
     "rekey_continuations",
     "rotation_comes_first",
@@ -768,12 +771,12 @@ def _origin_matches(app_state: object, origin: str, host: str | None) -> bool:
     return host is not None and urlsplit(origin).netloc.lower() == host.lower()
 
 
-#: The request headers a browser sends at most once that the console judges, by wire name (ASGI
-#: lower-case), each with the name its refusal gives. Each is read through
-#: :func:`request_header_line` on a route and walked whole by
-#: :class:`._security.UiFetchMetadataMiddleware` (``Origin`` excepted, which only
-#: :func:`assert_same_origin` reads), and lines that disagree are refused by both (vault BACKLOG
-#: #3316 item 2 for ``Sec-Fetch-Site``, #3782 for the rest).
+#: The request headers a browser sends at most once that :func:`request_header_line` reads, by
+#: wire name (ASGI lower-case), each with the name its refusal gives (vault BACKLOG #3316 item 2
+#: for ``Sec-Fetch-Site``, #3782 for the rest). :class:`._security.UiFetchMetadataMiddleware` walks
+#: the four ``Sec-Fetch-*`` headers whole and refuses disagreeing lines with the same text. It does
+#: not walk ``Origin``: :func:`assert_same_origin` reads it here, and the WebSocket gates
+#: (:func:`authorize_ui_ws`, the engine's own) read it by their own rule, which refuses any repeat.
 ONE_LINE_HEADERS: Mapping[str, str] = MappingProxyType(
     {
         "sec-fetch-site": "Sec-Fetch-Site",
@@ -797,9 +800,11 @@ def _header_lines_disagree(values: Sequence[str]) -> bool:
 
 
 def conflicting_lines_refusal(name: str) -> str:
-    """The 403 text for a request whose ``name`` lines disagree; ``name`` is a key of
-    :data:`ONE_LINE_HEADERS`. The route and the middleware give the same text."""
-    return f"conflicting {ONE_LINE_HEADERS[name]} lines rejected"
+    """The 403 text for a request whose ``name`` lines disagree; ``name`` is a header name, in
+    any case, normally a key of :data:`ONE_LINE_HEADERS`. The route and the middleware give the
+    same text. Another name is spelled as given, so a refusal never fails on its own text."""
+    key = name.lower()
+    return f"conflicting {ONE_LINE_HEADERS.get(key, key)} lines rejected"
 
 
 def request_header_line(request: Request, name: str) -> str | None:
@@ -810,7 +815,7 @@ def request_header_line(request: Request, name: str) -> str | None:
     rather than judged on one of them: ``headers.get`` reads the first line and the middleware
     walks them all, so judging one line let two checks rule on different values of one request
     (vault BACKLOG #3782, after #3316 item 2). The middleware refuses the same requests for its
-    four headers, so the two agree on every request either one sees.
+    four ``Sec-Fetch-*`` headers, so on those the two agree on every request either one sees.
     """
     values = request.headers.getlist(name)
     if _header_lines_disagree(values):

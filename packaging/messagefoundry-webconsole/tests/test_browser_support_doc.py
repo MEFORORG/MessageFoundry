@@ -113,7 +113,7 @@ def _canonical(name: str) -> str:
 
 _FETCH_KEY_RE = re.compile(r'b"(sec-fetch-[a-z]+)"')
 _HEADER_READ_RE = re.compile(
-    r"""(?:headers\.(?:get|getlist)\(|request_header_line\(\s*\w+,)\s*["']"""
+    r"""(?:headers\.(?:get|getlist)\(|request_header_line\([^,()]*,\s*(?:name\s*=\s*)?)\s*["']"""
     r"""((?i:sec-fetch-[a-z]+|origin))["']"""
 )
 

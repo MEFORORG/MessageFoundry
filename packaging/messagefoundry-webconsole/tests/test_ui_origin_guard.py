@@ -20,6 +20,7 @@ Two layers:
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -503,6 +504,11 @@ async def test_disagreeing_fetch_metadata_lines_get_one_ruling(name: str, method
             with pytest.raises(HTTPException) as refused:
                 webconsole_auth.request_header_line(request, name)
             assert (refused.value.status_code, refused.value.detail) == (403, refusal), lines
+    # Each value of the pair alone, on a same-origin request, passes: neither value is refused.
+    for value in _OTHER_FETCH_PAIRS[name]:
+        alone = [("sec-fetch-site", "same-origin"), (name, value)]
+        assert await fetch_metadata_answer(method, alone) == (200, b"inner"), value
+        assert await fetch_metadata_answer(method, [*alone, (name, value)]) == (200, b"inner")
     if method == "GET":
         one = [("sec-fetch-site", "cross-site"), *navigation.items()]
         assert await fetch_metadata_answer("GET", one, path="/ui/sso") == (200, b"inner")
@@ -536,15 +542,27 @@ def test_disagreeing_origin_lines_are_refused_where_origin_decides(method: str) 
     assert refused.value.detail == _CROSS_ORIGIN
 
 
-def test_the_sign_in_routes_read_sec_fetch_mode_through_the_one_reader() -> None:
-    """RED when: a sign-in route reads ``Sec-Fetch-Mode`` with ``headers.get`` again, which reads
-    the first of two lines. Static, because the middleware answers such a request first over
-    HTTP, so no request can reach the route's own read to show it."""
-    routes = Path(messagefoundry_webconsole.__file__).parent / "routes"
+#: A first-line read of a ``Sec-Fetch-Mode``, ``-Dest`` or ``-User`` header, in any case or quote.
+_FIRST_LINE_READ_RE = re.compile(r"""headers\.get\(\s*["'](?i:sec-fetch-(?:mode|dest|user))["']""")
+
+
+def test_no_console_module_reads_a_fetch_metadata_header_by_its_first_line() -> None:
+    """RED when: a console module reads ``Sec-Fetch-Mode``, ``-Dest`` or ``-User`` with
+    ``headers.get`` again, which reads the first of two lines. Static, because the middleware
+    answers such a request first over HTTP, so no request can reach a route's own read to show it.
+
+    Positive control: the sign-in routes' three ``Sec-Fetch-Mode`` reads go through the one reader,
+    and the pattern finds the old spelling in a sample of it."""
+    assert _FIRST_LINE_READ_RE.search('request.headers.get("Sec-Fetch-Mode")')
+    assert _FIRST_LINE_READ_RE.search("request.headers.get('sec-fetch-user')")
+    package = Path(messagefoundry_webconsole.__file__).parent
+    for module in sorted(package.rglob("*.py")):
+        text = module.read_text(encoding="utf-8")
+        assert not _FIRST_LINE_READ_RE.search(text), module
+    routes = package / "routes"
     for module, reads in (("sso.py", 1), ("oidc.py", 2)):
         text = (routes / module).read_text(encoding="utf-8")
         assert text.count('request_header_line(request, "sec-fetch-mode")') == reads, module
-        assert 'Sec-Fetch-Mode")' not in text, module
 
 
 async def test_login_with_neither_header_fails_closed_without_setting_a_cookie(

@@ -433,14 +433,19 @@ class UiFetchMetadataMiddleware:
         # header names on the wire are lower-cased bytes by ASGI contract.
         lines: dict[bytes, list[str]] = {name: [] for name in self._FETCH_METADATA}
         for key, value in scope.get("headers") or ():
-            if key in lines:
-                lines[key].append(value.decode("latin-1"))
+            name = bytes(key)
+            if name in lines:
+                lines[name].append(bytes(value).decode("latin-1"))
         for name, values in lines.items():
             if _header_lines_disagree(values):
                 refusal = conflicting_lines_refusal(name.decode("latin-1"))
                 await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
                 return
-        site, mode, dest, user = (values[0] if values else None for values in lines.values())
+        # By name, never by position, so reordering the walk cannot hand one header's value to
+        # another's check.
+        one = {name: values[0] if values else None for name, values in lines.items()}
+        site, mode = one[b"sec-fetch-site"], one[b"sec-fetch-mode"]
+        dest, user = one[b"sec-fetch-dest"], one[b"sec-fetch-user"]
         if site is None or site not in _CROSS_ORIGIN_FETCH:
             await self.app(scope, receive, send)
             return
