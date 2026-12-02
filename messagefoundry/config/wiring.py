@@ -4147,7 +4147,9 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
     ``File(credential_password=...)`` (ADR 0132): a fallback credential is a silent credential.
     """
     mode = settings["intake_auth"]
-    if mode not in INTAKE_AUTH_MODES:
+    # A plain str only: a str subclass, such as a (str, Enum) member equal to "api_key", passes
+    # membership yet renders as another string where the listener reads it (BACKLOG #6979).
+    if type(mode) is not str or mode not in INTAKE_AUTH_MODES:
         raise WiringError(
             f"Http intake_auth must be one of {'/'.join(INTAKE_AUTH_MODES)} (value withheld)"
         )

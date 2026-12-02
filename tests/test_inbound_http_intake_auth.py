@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import enum
 import inspect
 import json
 from typing import Any
@@ -188,6 +189,70 @@ def test_the_listener_builds_every_intake_auth_mode_it_knows(mode: str) -> None:
         settings["intake_api_key"] = KEY
     source = HttpSource(Source(type=ConnectorType.HTTP, name="IB_MODE", settings=settings))
     assert source.intake_auth == ("none" if mode == "absent" else mode)
+
+
+class _Mode(str, enum.Enum):  # noqa: UP042 -- the (str, Enum) shape is the case under test
+    API_KEY = "api_key"
+
+
+class _StrMode(enum.StrEnum):
+    API_KEY = "api_key"
+
+
+class _StrSubclass(str):
+    pass
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        _Mode.API_KEY,
+        _StrMode.API_KEY,
+        _StrSubclass("api_key"),
+    ],
+    ids=["str-enum-member", "StrEnum-member", "str-subclass"],
+)
+def test_an_intake_auth_mode_that_is_not_a_plain_str_is_refused(mode: str) -> None:
+    """A ``(str, Enum)`` member equal to ``"api_key"`` passed the membership check, but the listener
+    stored ``str(mode)``, which is ``"_Mode.API_KEY"``, a mode no check below knows, so the source
+    served unauthenticated (BACKLOG #6979). Both the listener and the factory now refuse anything
+    but a plain ``str``, so the value checked is the value stored and enforced."""
+    with pytest.raises(ValueError) as refused:
+        HttpSource(
+            Source(
+                type=ConnectorType.HTTP,
+                name="IB_MODE",
+                settings={
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "intake_auth": mode,
+                    "intake_api_key": KEY,
+                },
+            )
+        )
+    assert str(refused.value) == (
+        "HTTP source IB_MODE: intake_auth must be one of "
+        "none/api_key/bearer/mtls_subject (value withheld)"
+    )
+    with pytest.raises(WiringError) as factory_refused:
+        Http(port=8080, intake_auth=mode, intake_api_key=env("acme_intake_key"))  # type: ignore[arg-type]
+    assert str(factory_refused.value) == (
+        "Http intake_auth must be one of none/api_key/bearer/mtls_subject (value withheld)"
+    )
+
+
+@pytest.mark.parametrize("mode", ["none", "api_key", "bearer"])
+def test_a_plain_str_intake_auth_mode_still_builds_and_is_stored_as_given(mode: str) -> None:
+    settings: dict[str, Any] = {"host": "127.0.0.1", "port": 0, "intake_auth": mode}
+    if mode != "none":
+        settings["intake_api_key"] = KEY
+    source = HttpSource(Source(type=ConnectorType.HTTP, name="IB_MODE", settings=settings))
+    assert type(source.intake_auth) is str
+    assert source.intake_auth == mode
+    if mode == "none":
+        Http(port=8080, intake_auth=mode)  # type: ignore[arg-type]
+    else:
+        Http(port=8080, intake_auth=mode, intake_api_key=env("acme_intake_key"))  # type: ignore[arg-type]
 
 
 def test_the_listener_accepts_exactly_the_modes_the_factory_accepts() -> None:
