@@ -95,6 +95,19 @@ def _server(paramiko: Any, host_key: Any) -> tuple[int, list[str], threading.Thr
     return port, attempts, thread
 
 
+def _ed25519(paramiko: Any) -> Any:
+    """A fresh Ed25519 host key. paramiko cannot generate one, so cryptography does."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    pem = Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption(),
+    )
+    return paramiko.Ed25519Key.from_private_key(io.StringIO(pem.decode("ascii")))
+
+
 def _known_hosts(tmp_path: Path, port: int, *host_keys: Any) -> Path:
     """A known_hosts file naming each of ``host_keys`` for the server, one line each, in order."""
     tmp_path.mkdir(parents=True, exist_ok=True)
@@ -189,6 +202,10 @@ def test_an_rsa_1024_host_key_is_refused_before_login(
         pytest.param(lambda p: p.RSAKey.generate(bits=2048), id="rsa-2048"),
         pytest.param(lambda p: p.ECDSAKey.generate(), id="ecdsa-p256"),
         pytest.param(lambda p: p.ECDSAKey.generate(bits=384), id="ecdsa-p384"),
+        pytest.param(lambda p: p.ECDSAKey.generate(bits=521), id="ecdsa-p521"),
+        # The first remedy every refusal names, so its pass is checked on a real handshake, not on
+        # a stand-in that reports whatever bits the table wants.
+        pytest.param(_ed25519, id="ed25519"),
     ],
 )
 def test_an_approved_host_key_still_logs_in(
@@ -297,11 +314,11 @@ def test_the_floor_runs_without_paramiko(kind: str, bits: int, refused: bool) ->
     """The floor itself, on a stand-in key, so it is checked where the [sftp] extra is absent."""
     if refused:
         with pytest.raises(_RemoteError) as caught:
-            _refuse_weak_host_key(_key(kind, bits), connection="OB_SFTP")
+            _refuse_weak_host_key(_key(kind, bits), connection="OB_SFTP", check="known")
         assert caught.value.permanent and caught.value.config_fault
         assert "OB_SFTP" in str(caught.value)
     else:
-        _refuse_weak_host_key(_key(kind, bits), connection="OB_SFTP")
+        _refuse_weak_host_key(_key(kind, bits), connection="OB_SFTP", check="known")
 
 
 def test_the_transport_factory_checks_the_key_when_start_client_returns() -> None:
@@ -445,11 +462,12 @@ def _connect_as(
         pem = io.StringIO()
         paramiko.RSAKey.generate(bits=2048).write_private_key(pem)
         settings["private_key"] = pem.getvalue()
-    if known_hosts_keys:
-        settings["known_hosts"] = str(_known_hosts(tmp_path, port, *known_hosts_keys))
-    client = _SftpClient(settings, name="OB_SFTP")
     error: _RemoteError | None = None
     try:
+        # Inside the try, so a refused build still joins the server thread.
+        if known_hosts_keys:
+            settings["known_hosts"] = str(_known_hosts(tmp_path, port, *known_hosts_keys))
+        client = _SftpClient(settings, name="OB_SFTP")
         try:
             client._connect().close()
         except _RemoteError as exc:
@@ -546,7 +564,8 @@ def test_a_weak_known_hosts_line_above_a_strong_one_is_refused_with_the_line_to_
     assert error is not None, "the weak key the first known_hosts line names was accepted"
     message = str(error)
     assert "RSA-1024" in message
-    assert "Delete or replace the weak line" in message and "system known_hosts" in message
+    assert "Delete or replace the weak line" in message and "~/.ssh/known_hosts" in message
+    assert "not OpenSSH's system-wide ssh_known_hosts" in message
     assert "stronger key" in message
     assert error.config_fault
     assert attempts == []

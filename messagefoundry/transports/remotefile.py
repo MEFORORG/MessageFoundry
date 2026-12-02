@@ -1931,7 +1931,16 @@ _HostKeyCheck = Literal["known", "unknown", "after_login"]
 _STRONGER_HOST_KEY = f"Ed25519, ECDSA, or RSA of at least {_SFTP_MIN_RSA_BITS} bits"
 
 
-def _refuse_weak_host_key(key: Any, *, connection: str, check: _HostKeyCheck = "known") -> None:
+#: The known_hosts files paramiko reads, named so an operator edits the right one: the
+#: ``known_hosts`` setting's file, and what paramiko calls the system host keys, which is the
+#: service account's own ``~/.ssh/known_hosts``, not OpenSSH's system-wide ``ssh_known_hosts``.
+_KNOWN_HOSTS_FILES = (
+    "the file the known_hosts setting names, or the engine service account's own "
+    "~/.ssh/known_hosts (not OpenSSH's system-wide ssh_known_hosts, which paramiko does not read)"
+)
+
+
+def _refuse_weak_host_key(key: Any, *, connection: str, check: _HostKeyCheck) -> None:
     """Raise a permanent :class:`_RemoteError` if the server's host ``key`` is under
     :data:`_SFTP_HOST_KEY_MIN_BITS` for its type, or of a type that table does not name
     (BACKLOG #4648). The text names the cause and the fix for where it ran (``check``, see
@@ -1955,17 +1964,22 @@ def _refuse_weak_host_key(key: Any, *, connection: str, check: _HostKeyCheck = "
     # "weak" for a key under its floor; a type the table does not name is not weak, only refused.
     line = "weak line" if floor is not None else "line naming this key"
     lines = (
-        f"Delete or replace the {line} for this server in the file the known_hosts setting "
-        "names or in the system known_hosts (paramiko asks first for the type of the first line "
-        "it holds for a server, so a weak line above a strong one picks the weak key), or have "
-        f"the server present a stronger key: {_STRONGER_HOST_KEY}."
+        f"Delete or replace the {line} for this server in {_KNOWN_HOSTS_FILES} (paramiko asks "
+        "first for the type of the first line it holds for a server, so a weak line above a "
+        "strong one picks the weak key), or have the server present a stronger key: "
+        f"{_STRONGER_HOST_KEY}."
     )
     if check == "after_login":
         when = (
             "refused only after login, so a password, if the connection uses one, WAS sent to "
             "this server; rotate it (a key login sent only a signature)"
         )
-        fix = lines
+        # The backstop runs only where no earlier check matched the key, so it may be on no
+        # known_hosts line at all; the text does not assume one.
+        fix = (
+            f"Have the server present a stronger key: {_STRONGER_HOST_KEY}. If a line in "
+            f"{_KNOWN_HOSTS_FILES} names this key, delete or replace it too."
+        )
     elif check == "unknown":
         when = (
             "refused after the key exchange and before login, so no credential was sent, and the "
@@ -2383,8 +2397,12 @@ class _SftpClient(_RemoteClient):
             transport = paramiko.Transport(sock, **kwargs)
             start_client = transport.start_client
 
-            def start_client_with_floor(event: Any = None, timeout: Any = None) -> None:
-                start_client(event=event, timeout=timeout)
+            def start_client_with_floor(
+                event: Any = None, timeout: Any = None, **kwargs: Any
+            ) -> None:
+                # **kwargs passes through any keyword a later paramiko adds, rather than
+                # turning every connect into a TypeError.
+                start_client(event=event, timeout=timeout, **kwargs)
                 if event is None:
                     key = transport.get_remote_server_key()
                     known = known_keys()
