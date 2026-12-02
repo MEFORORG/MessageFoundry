@@ -6626,8 +6626,9 @@ without its row and the row is written on its own. A row refused that second tim
 pass that completes pages `audit_write_failed` keyed `directory-reconciler:<action>`, once per
 action. A pass that raises part-way, as it does when a write raises again without its row, raises
 no such page, and its refused rows have only their ERROR lines. At least one lost row is never
-counted for that page, the `auth.no_enabled_administrator` row a demotion writes after its
-`no_enabled_administrator` alert has gone: its loss is logged at ERROR and never ends the pass. An error in the role write or the revoke, or
+counted for that page: the `auth.no_enabled_administrator` row, written only when a demotion leaves
+no enabled Administrator. It is tried after the `no_enabled_administrator` alert, even if that alert
+failed; its loss is logged at ERROR and never ends the pass. An error in the role write or the revoke, or
 in either's row, that is not a store refusal still ends the pass,
 and that account gets no `ad_session_revoked` alert; a role change's `no_enabled_administrator`
 and `administrator_granted` alerts are raised before it. The error is raised only after that
@@ -8367,8 +8368,11 @@ are never logged** (only ids/counts land in `detail`).
 store refusal of the row fails the request and leaves that write undone. A save that re-enables an
 account commits its `user.updated` row with the profile edit and the re-enable after it, in a
 transaction of its own, so the row can stand for a re-enable that then failed. A save that disables an account edits its profile first, in a
-transaction of its own with no row, so any failure after that commit, a refused `user.updated` row
-or a crash among them, leaves the profile edit in place with no row. Not every local account write
+transaction of its own with no row, so a failure before the disable commits, a refused
+`user.updated` row or a crash among them, can leave the profile edit in place with no row. The row
+does not prove the sessions ended: the revoke runs after it, and one given up on fails the request
+with the row in place. A disable refused because a racing removal left this the last enabled
+Administrator writes its row, with `disable_refused`, after the profile edit has committed. Not every local account write
 works this way: at least an administrator's password reset and MFA reset write `auth.password_reset`
 and `auth.mfa_reset` after the change has committed, so a refused row there leaves the change with
 no row.
