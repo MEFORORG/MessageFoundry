@@ -265,7 +265,7 @@ The section 3 qualifier on new product scope rests on these five records. Words 
   d20261130T205934217-adcecf. A Manager made this change as part of the move; the owner did not
   approve it.
 
-**What is live:** only the section 3 qualifier, whose wording and limits are the drafting seat's reading of record 3, with the additions of records 4 and 5, not the owner's words. It rests on the owner's R5 exemption for the minimal T4 empower widening, read by the drafting seat as covering the narrowing clauses that bound it (record 1; R5 is ledger ruling R5). That coverage of the narrowing clauses is the drafting seat's reading, not the owner's words. T1, T2 and T3 are not live, except as far as that qualifier carries T3's pick-and-split clause.
+**What is live:** the Class C row's listing of `docs/roles/GOVERNANCE.md`, from engine PR 3505 above, applies. Of the T items, only the section 3 qualifier is live, whose wording and limits are the drafting seat's reading of record 3, with the additions of records 4 and 5, not the owner's words. It rests on the owner's R5 exemption for the minimal T4 empower widening, read by the drafting seat as covering the narrowing clauses that bound it (record 1; R5 is ledger ruling R5). That coverage of the narrowing clauses is the drafting seat's reading, not the owner's words. T1, T2 and T3 are not live, except as far as that qualifier carries T3's pick-and-split clause.
 
 ## Appendix: review record
 

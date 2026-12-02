@@ -128,6 +128,12 @@ METHOD_TEXT = (
     "Where a block disagrees with the current rules in `CLAUDE.md` or `docs/roles/GOVERNANCE.md`, "
     "the current rules win.",
 )
+#: The push warning and disarm step every session must still load, so they stay in CLAUDE.md,
+#: outside both stubs, as well as in the moved text.
+ALWAYS_LOADED = (
+    "**A write-access push leaves auto-merge armed**",
+    "disarm first with `gh pr merge <N> --disable-auto` and read the state back",
+)
 CARD_POINTER = "Before a stub-listed act, read `docs/roles/GOVERNANCE.md`."
 ARRIVAL_STEP = {
     "lander": "2. Read `docs/roles/GOVERNANCE.md` at the start of each session; it holds the conflict, "
@@ -135,7 +141,14 @@ ARRIVAL_STEP = {
     "watchdog": "2. Read `docs/roles/GOVERNANCE.md` on arrival; it holds the conflict, auto-merge and "
     "held-PR repair rules moved out of CLAUDE.md section 5.",
 }
-LANDER_REREAD = "Read GOVERNANCE.md again after a compaction and before any stub-listed act."
+#: The manager card's one arrival line, scoped to the Repair Manager. Any other arrival step there
+#: is refused.
+REPAIR_MANAGER_ARRIVAL = "4. A Repair Manager reads `docs/roles/GOVERNANCE.md` on arrival."
+#: Any arrival step naming the file, matched case-insensitively once the one allowed line is removed.
+_ARRIVAL_STEP = re.compile(r"governance\.md`? on arrival", re.IGNORECASE)
+LANDER_REREAD = (
+    "Read `docs/roles/GOVERNANCE.md` again after a compaction and before any stub-listed act."
+)
 LANDER_SAFEGUARDS = (
     "every required context with a completed green result on the re-read head",
     "`--match-head-commit` on it",
@@ -351,6 +364,17 @@ def stub_telling_problems(texts: list[str]) -> list[str]:
     return problems
 
 
+def always_loaded_problems(claude: str) -> list[str]:
+    """The push warning and disarm step, each once in CLAUDE.md and in neither stub."""
+    folded = _fold(claude)
+    texts = stub_texts(claude)
+    return [
+        f"CLAUDE.md lacks, outside the stubs: {a[:60]}"
+        for a in ALWAYS_LOADED
+        if folded.count(a) != 1 or any(a in t for t in texts)
+    ]
+
+
 def header_telling_problems(governance: str) -> list[str]:
     header = governance_header(governance)
     return [f"{_GOV} header lacks: {h[:60]}" for h in HEADER_TEXT if _fold(h) not in header]
@@ -370,7 +394,10 @@ def card_problems(cards: dict[str, str]) -> list[str]:
     for name, step in ARRIVAL_STEP.items():
         if _fold(step) not in folded[name]:
             problems.append(f"{name} card lacks the arrival step")
-    if "Read `docs/roles/GOVERNANCE.md` on arrival" in folded["manager"]:
+    manager = folded["manager"]
+    if manager.count(REPAIR_MANAGER_ARRIVAL) != 1:
+        problems.append("manager card lacks the one Repair Manager arrival line")
+    if _ARRIVAL_STEP.search(manager.replace(REPAIR_MANAGER_ARRIVAL, "", 1)):
         problems.append("manager card has an arrival step")
     if LANDER_REREAD not in folded["lander"]:
         problems.append("lander card lacks the reread line")
@@ -494,6 +521,21 @@ def test_each_telling_fails_when_removed() -> None:
         assert method_telling_problems(_fold(method).replace(_fold(m), "")), m
 
 
+def test_the_push_warning_stays_in_always_loaded_text() -> None:
+    assert always_loaded_problems(_read(CLAUDE_MD)) == []
+
+
+def test_the_push_warning_check_fails_when_removed_or_moved_into_a_stub() -> None:
+    claude = _read(CLAUDE_MD)
+    folded = _fold(claude)
+    for a in ALWAYS_LOADED:
+        assert folded.count(a) == 1, a
+        assert always_loaded_problems(folded.replace(a, "")), f"removed: {a[:40]}"
+        into_stub = folded.replace(a, "").replace(FIRST_STUB_AFTER, f"{FIRST_STUB_AFTER} {a}", 1)
+        assert into_stub != folded.replace(a, ""), a
+        assert always_loaded_problems(into_stub), f"moved into a stub: {a[:40]}"
+
+
 def test_every_card_carries_its_pointer_and_the_lander_its_safeguards() -> None:
     assert card_problems(_cards()) == []
 
@@ -507,6 +549,7 @@ def test_each_card_check_fails_when_its_text_is_removed() -> None:
         ("lander", _fold(ARRIVAL_STEP["lander"])),
         ("watchdog", _fold(ARRIVAL_STEP["watchdog"])),
         ("lander", LANDER_REREAD),
+        ("manager", REPAIR_MANAGER_ARRIVAL),
         *(("lander", s) for s in LANDER_SAFEGUARDS),
     ]
     for name, text in removals:
@@ -517,6 +560,20 @@ def test_each_card_check_fails_when_its_text_is_removed() -> None:
         cards, manager=cards["manager"] + " Read `docs/roles/GOVERNANCE.md` on arrival."
     )
     assert "manager card has an arrival step" in card_problems(with_step)
+    # The allowance is the one scoped line, not the words around it: a lower-case generic step, a
+    # second copy of the line, and the line with its scope dropped all fail.
+    for extra in (
+        " read `docs/roles/GOVERNANCE.md` on arrival.",
+        " " + REPAIR_MANAGER_ARRIVAL,
+        " 5. Every Manager reads `docs/roles/GOVERNANCE.md` on arrival.",
+    ):
+        broken = dict(cards, manager=cards["manager"] + extra)
+        assert card_problems(broken), extra
+    unscoped = cards["manager"].replace("A Repair Manager reads", "Read", 1)
+    assert "manager card has an arrival step" in card_problems(dict(cards, manager=unscoped))
+    # The bare file name the root GOVERNANCE.md shares fails the lander's reread check.
+    bare = cards["lander"].replace(LANDER_REREAD, LANDER_REREAD.replace("docs/roles/", "", 1))
+    assert "lander card lacks the reread line" in card_problems(dict(cards, lander=bare))
 
 
 # ---- banned phrases in the header and stubs

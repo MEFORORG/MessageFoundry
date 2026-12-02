@@ -26,8 +26,8 @@ rulings 2026-09-21 and 2026-09-23). The row-status flip stays yours. History: `d
   every required context with a completed green result on the re-read head, `--match-head-commit`
   on it, its SHA posted on the PR, a `merged`/`mergeQueueEntry`/`autoMergeRequest` readback,
   and a `headRefOid` check after the merge. A write-access push keeps it armed. Steps:
-  `docs/roles/GOVERNANCE.md`; korus `4c` still binds. Read GOVERNANCE.md again after a compaction
-  and before any stub-listed act.
+  `docs/roles/GOVERNANCE.md`; korus `4c` still binds. Read `docs/roles/GOVERNANCE.md` again after a
+  compaction and before any stub-listed act.
 - **Decide which of two deliberate changes to an item survives.** That belongs to the authors, and
   korus `4c-quinquies` says the same, so both documents agree here.
 

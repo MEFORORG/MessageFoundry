@@ -533,8 +533,9 @@ for the current one.
 Read each block as `CLAUDE.md` at `ddf350e1d0`. There, *above*, *below*, *this file*, *this
 section*, *this notice* and a bare section number all mean `CLAUDE.md` and its sections, not this
 page. The ordinals *eighth* and *ninth* follow that file's count, not the count earlier on this
-page. Where a block and `CLAUDE.md` now disagree, `CLAUDE.md` wins. The section *Why four of these
-rules changed* above holds older history of the same kind.
+page. Where a block disagrees with the current rules in `CLAUDE.md` or `docs/roles/GOVERNANCE.md`,
+the current rules win. The section *Why four of these rules changed* above holds older history of
+the same kind.
 
 ### The Console and the Regulator, retired 2026-09-10 and 2026-09-19
 
@@ -818,7 +819,8 @@ still states, and points here. Link targets were changed so they resolve from `d
 
 Read each block as `CLAUDE.md` at `d62308d8be`. There, *above*, *below*, *this file*, *this
 section* and a bare section number mean `CLAUDE.md` and its sections, not this page. Where a block
-and `CLAUDE.md` now disagree, `CLAUDE.md` wins.
+disagrees with the current rules in `CLAUDE.md` or `docs/roles/GOVERNANCE.md`, the current rules
+win.
 
 ### The Manager's dispatch rules, from section 5
 
@@ -1051,8 +1053,8 @@ two sections above give. `CLAUDE.md` keeps a short form of each rule and points 
 target was changed so it resolves from `docs/`.
 
 Read each block as `CLAUDE.md` at `436cf5c657`. There, *above*, *below*, *this bullet* and a bare
-section number mean `CLAUDE.md` and its sections, not this page. Where a block and `CLAUDE.md` now
-disagree, `CLAUDE.md` wins.
+section number mean `CLAUDE.md` and its sections, not this page. Where a block disagrees with the
+current rules in `CLAUDE.md` or `docs/roles/GOVERNANCE.md`, the current rules win.
 
 ### Three Lander bullets, from section 5
 
