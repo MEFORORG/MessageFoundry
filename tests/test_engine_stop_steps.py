@@ -16,8 +16,14 @@ from typing import Any
 import pytest
 
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.wiring import Registry
 from messagefoundry.pipeline import engine as engine_module
+from messagefoundry.pipeline import wiring_runner
 from messagefoundry.pipeline.engine import Engine
+from messagefoundry.pipeline.wiring_runner import RegistryRunner
+
+#: Bounds every wait in the tests below, so a stop that hangs fails its test, not the run.
+_HANG_SECONDS = 2.0
 
 
 class _Step:
@@ -301,5 +307,203 @@ async def test_a_stop_coroutine_closed_mid_step_runs_no_further_step(
         assert ran == ["backup", "update check"]
         assert closed == []
         assert any("held fault" in r.getMessage() for r in caplog.records)
+    finally:
+        await _close_if_left_open(eng, closed)
+
+
+class _WedgedInbound:
+    """An inbound whose stop never finishes on its own; only a cancel ends it."""
+
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
+
+    async def stop(self) -> None:
+        self._events.append("inbound stop")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self._events.append("inbound stop cut")
+            raise
+
+
+def _graph(events: list[str], *, live: bool) -> RegistryRunner:
+    """A real registry runner, with one wedged inbound when ``live``."""
+    runner = RegistryRunner(Registry(), store=None, egress=EgressSettings(deny_by_default=False))  # type: ignore[arg-type]
+    if live:
+        runner._sources["IB_WEDGED"] = _WedgedInbound(events)  # type: ignore[assignment]
+    return runner
+
+
+async def test_a_cancel_held_from_an_early_step_is_passed_on_to_a_wedged_graph_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """origin/main left at once on a cancel in an early step. Held instead, it must not leave the
+    graph stop to wait out an inbound stop that never ends: the cancel is passed on to the graph
+    stop, which cuts the inbound after its grace and raises, and the barrier ends the stop there,
+    before the close, since the drain side may still be live."""
+    monkeypatch.setattr(wiring_runner, "_CANCELLED_STOP_GRACE_SECONDS", 0.05)
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    entered = asyncio.Event()
+    _wire(eng, _Hangs(ran, "backup", entered), ran)
+    eng._registry_runner = _graph(ran, live=True)
+    stopping = asyncio.ensure_future(eng.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), _HANG_SECONDS)
+        stopping.cancel("the caller's own cancel")
+        with pytest.raises(asyncio.CancelledError, match="the caller's own cancel"):
+            await asyncio.wait_for(stopping, _HANG_SECONDS)
+        assert ran == ["backup", "update check", "inbound stop", "inbound stop cut"]
+        assert closed == []
+        assert not eng._store_close_reached
+    finally:
+        await _close_if_left_open(eng, closed)
+
+
+async def test_a_cancel_held_from_an_early_step_still_closes_the_store_with_no_live_inbound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no inbound left to stop, the graph stop runs as an uncancelled one does, and the
+    store still closes before the held cancel is raised."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    entered = asyncio.Event()
+    _wire(eng, _Hangs(ran, "backup", entered), ran)
+    eng._registry_runner = _graph(ran, live=False)
+    stopping = asyncio.ensure_future(eng.stop())
+    try:
+        await asyncio.wait_for(entered.wait(), _HANG_SECONDS)
+        stopping.cancel("the caller's own cancel")
+        with pytest.raises(asyncio.CancelledError, match="the caller's own cancel"):
+            await asyncio.wait_for(stopping, _HANG_SECONDS)
+        assert ran == ["backup", "update check", "intake monitor"]
+        assert closed == [True]
+    finally:
+        await _close_if_left_open(eng, closed)
+
+
+class _Suspends(_Step):
+    """A stop that suspends once, and either lets a CancelledError delivered there out or
+    swallows it, as a step that catches CancelledError without uncancel() does."""
+
+    def __init__(self, ran: list[str], name: str, *, swallows: bool) -> None:
+        super().__init__(ran, name)
+        self._swallows = swallows
+
+    async def stop(self, **_kwargs: Any) -> None:
+        self._ran.append(self._name)
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            if not self._swallows:
+                raise
+
+
+class _CancelsTheStop(_Step):
+    """A stop that cancels the stopping task and returns without suspending, so the cancel is
+    requested during the stop and delivered in a later step."""
+
+    async def stop(self, **_kwargs: Any) -> None:
+        self._ran.append(self._name)
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel("requested during the stop")
+
+
+@pytest.mark.parametrize("swallows", [False, True], ids=["lets_it_out", "swallows_it"])
+async def test_a_cancel_requested_before_the_stop_is_raised_by_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swallows: bool
+) -> None:
+    """A cancel requested before stop() and delivered inside a step is still a cancel of the stop:
+    not a step failure, and not lost when the step swallows it. The store closes first."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    _wire(eng, _Suspends(ran, "backup", swallows=swallows), ran)
+
+    async def _caller() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel("requested before the stop")
+        await eng.stop()
+
+    caller = asyncio.ensure_future(_caller())
+    try:
+        with pytest.raises(asyncio.CancelledError, match="requested before the stop"):
+            await asyncio.wait_for(caller, _HANG_SECONDS)
+        assert ran == ["backup", "update check", "intake monitor"]
+        assert closed == [True]
+    finally:
+        await _close_if_left_open(eng, closed)
+
+
+@pytest.mark.parametrize("swallows", [False, True], ids=["lets_it_out", "swallows_it"])
+async def test_a_cancel_requested_during_the_stop_and_delivered_in_a_later_step_is_raised(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    swallows: bool,
+) -> None:
+    """The step that took delivery is not the step during which the cancel was requested, and the
+    cancel is still the stop's: not a step failure, and not lost. The store closes first."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    ran: list[str] = []
+    _wire(eng, _CancelsTheStop(ran, "backup"), ran)
+    eng._update_check_runner = _Suspends(ran, "update check", swallows=swallows)  # type: ignore[assignment]
+    stopping = asyncio.ensure_future(eng.stop())
+    try:
+        with (
+            caplog.at_level(logging.ERROR, logger=engine_module.__name__),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await asyncio.wait_for(stopping, _HANG_SECONDS)
+        assert ran == ["backup", "update check", "intake monitor"]
+        assert closed == [True]
+        assert not caplog.records, "the cancel was not taken for a failed step"
+    finally:
+        await _close_if_left_open(eng, closed)
+
+
+async def test_an_alert_sink_whose_drain_lookup_raises_does_not_skip_the_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Looking the alert-state drain up runs a sink's own code, so it is a step like the drain."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+
+    class _Sink:
+        @property
+        def drain_state(self) -> Any:
+            raise RuntimeError("synthetic drain lookup fault")
+
+    eng._alert_sink = _Sink()  # type: ignore[assignment]
+    try:
+        with pytest.raises(RuntimeError, match="synthetic drain lookup fault"):
+            await eng.stop()
+        assert closed == [True]
+    finally:
+        await _close_if_left_open(eng, closed)
+
+
+async def test_a_coordinator_whose_demote_hook_check_raises_does_not_skip_the_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The isinstance check against the demote-hook Protocol reads the coordinator's own
+    attributes, so it is a step like the hook's removal; the coordinator still stops."""
+    eng, closed = await _engine(tmp_path, monkeypatch)
+    stopped: list[bool] = []
+
+    class _Coordinator:
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:
+            raise RuntimeError("synthetic demote hook check fault")
+
+        async def stop(self) -> None:
+            stopped.append(True)
+
+    eng._coordinator = _Coordinator()  # type: ignore[assignment]
+    try:
+        with pytest.raises(RuntimeError, match="synthetic demote hook check fault"):
+            await eng.stop()
+        assert stopped == [True]
+        assert closed == [True]
     finally:
         await _close_if_left_open(eng, closed)

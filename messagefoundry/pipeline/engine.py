@@ -250,18 +250,23 @@ class _StopSteps:
     A step that raises or is cancelled does not skip the steps after it, the store's close above
     all, so the guard is per step, as the managed lifespan's teardown is. A cancel of the stop is
     told apart from a CancelledError a step leaked from a task of its own by the stopping task's
-    cancel count: only a count that rose during the step is a cancel of the stop. That cancel is
-    held, and raised by :meth:`finish` in place of any error, which is then logged. A leaked
-    CancelledError is a step failure like any other. The first failure is held and raised by
-    :meth:`finish`; each later one is logged when it happens. A SystemExit or KeyboardInterrupt
-    replaces a held ordinary error, and is never replaced by a cancel.
+    cancel count: a CancelledError while the count is above its value at the stop's entry is a
+    cancel of the stop, whichever step took delivery of it. A cancel requested before the stop and
+    not yet delivered is delivered, and held, by :meth:`take_a_pending_cancel` before the first
+    step. A cancel of the stop is held, and raised by :meth:`finish` in place of any ordinary
+    error, which is then logged; one a step swallowed is raised too, since the count still shows
+    it. A leaked CancelledError is a step failure like any other. The first failure is held and
+    raised by :meth:`finish`; each later one is logged when it happens. A SystemExit or
+    KeyboardInterrupt replaces a held ordinary error, is never replaced, and is raised in place
+    of a cancel.
 
     A ``barrier`` step is one whose failure or cancel leaves the graph possibly still live: the
     registry runner's stop raises before it cancels the drain side's workers (ADR 0157 Amendment
-    B). The stop then raises at once, the barrier's own failure in place of an earlier one, so the
-    coordinator is not deregistered and the store is not closed under a live graph. GeneratorExit
-    is not caught either, so a stop coroutine that is being closed runs no further step; what was
-    held is logged then."""
+    B). The stop then raises at once, as :meth:`finish` orders it, so the coordinator is not
+    deregistered and the store is not closed under a live graph: a held SystemExit or
+    KeyboardInterrupt first, then a cancel of the stop, then the barrier's own failure in place
+    of an earlier ordinary one. GeneratorExit is not caught either, so a stop coroutine that is
+    being closed runs no further step; what was held is logged then."""
 
     def __init__(self) -> None:
         self._task = asyncio.current_task()
@@ -275,9 +280,30 @@ class _StopSteps:
     def _cancels(self) -> int:
         return 0 if self._task is None else self._task.cancelling()
 
+    @property
+    def cancelled(self) -> bool:
+        """Whether the stop holds a cancel, delivered or swallowed by a step."""
+        return self._cancel is not None or self._cancels() > self._baseline
+
+    async def take_a_pending_cancel(self) -> None:
+        """Deliver and hold a cancel requested before the stop and not yet delivered, so the step
+        it would otherwise reach does not take it for a leak, or swallow it. With the cancel count
+        at zero none can be pending, and this does not suspend."""
+        if self._baseline == 0:
+            return
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as exc:
+            self._cancel = exc
+
+    def pass_cancel_on(self) -> None:
+        """Cancel the stopping task again, so the next step's first suspension raises the held
+        cancel there, as a cancel of the stop."""
+        if self._task is not None:
+            self._task.cancel()
+
     @contextlib.contextmanager
     def step(self, label: str, *, barrier: bool = False) -> Iterator[None]:
-        before = self._cancels()
         try:
             yield
         except GeneratorExit:
@@ -291,7 +317,7 @@ class _StopSteps:
                 )
             raise
         except asyncio.CancelledError as exc:
-            if self._cancels() > before:
+            if self._cancels() > self._baseline:
                 self._cancel = self._cancel or exc
             else:
                 leaked = RuntimeError(
@@ -307,9 +333,11 @@ class _StopSteps:
                 self.finish()
 
     def _hold(self, label: str, exc: BaseException, *, replaces: bool) -> None:
-        """Hold ``exc`` as the failure to raise, unless one is already held and ``replaces`` is
-        false; the failure not raised is logged. A held SystemExit or KeyboardInterrupt is never
-        replaced: the only step after one that can raise again is the barrier, which then raises."""
+        """Hold ``exc`` as the failure to raise. One already held is kept, and ``exc`` logged in
+        its place, unless ``replaces`` is true and the held one is an ordinary Exception; then
+        ``exc`` is held and the one it replaces is logged. So a held SystemExit or
+        KeyboardInterrupt is never replaced: a later step's failure, the barrier's included, is
+        logged, and :meth:`finish` raises the held one."""
         held, held_label = self._failure, self._failure_label
         if held is None or (replaces and isinstance(held, Exception)):
             self._failure, self._failure_label = exc, label
@@ -4679,11 +4707,15 @@ class Engine:
         they wait for (the owner ruled on 2026-11-22 that the budget wins).
         docs/SERVICE.md, *Start / stop / status*, says what each cut loses.
 
-        Each step runs under :class:`_StopSteps`, so a step that raises or is cancelled does not
-        skip the steps after it or the store's close; what the steps raised is raised once the
-        close has run. The exceptions include at least the registry runner's stop: one that fails
-        or is cancelled may leave the graph live, so the stop raises at once, before any later step
-        or the close.
+        Each step runs under :class:`_StopSteps`, the checks that decide whether it has work
+        included, so a step that raises or is cancelled does not skip the steps after it or the
+        store's close; what the steps raised is raised once the close has run. The exceptions
+        include at least the registry runner's stop: one that fails or is cancelled may leave the
+        graph live, so the stop raises at once, before any later step or the close. A cancel of
+        this stop that an earlier step took is passed on to the registry runner's stop wherever
+        that stop may wait on an inbound, so it ends this stop there too, once that stop's own
+        bounded grace for the inbound stops has run. A cancel requested before this stop is called
+        is a cancel of it, as one requested during it is.
 
         Last, once the store's close has run or raised, this engine's lease on the Transit pools
         is released, once (BACKLOG #3929). A stop that ends before it reaches the close, at that
@@ -4741,9 +4773,12 @@ class Engine:
         # is held, the steps after it still run, and the store still closes. What the steps raised
         # is raised once the store has closed (_StopSteps.finish). The exceptions include at least
         # the registry runner's barrier, below, and a stop coroutine closed mid-step. A cancel held
-        # from an early step is not passed on to the registry runner's stop, so that stop runs as
-        # an uncancelled one does and the store can still close after it.
+        # from an early step is passed on to the registry runner's stop where that stop may wait on
+        # an inbound, so a wedged inbound stop cannot hold the cancelled stop; that stop then
+        # raises at the barrier, before the store's close. With no inbound to wait on, the
+        # registry runner's stop runs as an uncancelled one does and the store still closes.
         steps = _StopSteps()
+        await steps.take_a_pending_cancel()
         # Quiesce the active-passive graph supervisor FIRST (Workstream A1) so it can't reconcile (and
         # re-start the graph) while we tear down. A no-op single-node (never spawned). Cooperative: set
         # the stop event and let any in-flight reconcile finish under the lock (so we never abandon a
@@ -4817,8 +4852,13 @@ class Engine:
             # cancelled, so its listener may still be live. Nothing below may run then: not the
             # gate's release, the GCM settle or the coordinator's deregistration, and not the
             # store's close (ADR 0157 Amendment B).
+            runner = self._registry_runner
             with steps.step("registry runner", barrier=True):
-                await self._registry_runner.stop()
+                if steps.cancelled and runner.stop_may_wait_on_an_inbound:
+                    # Its source phase gives a cancelled stop a bounded grace, then cuts the
+                    # inbound stops still running (ADR 0157 Amendment B).
+                    steps.pass_cancel_on()
+                await runner.stop()
         # After the graph, so the listeners are already closed when the monitor opens the gate on its
         # way out; stopping it first would let a paused listener read again during shutdown. The
         # monitor passes a cancel of this stop on once its gate is open (BACKLOG #3269).
@@ -4859,8 +4899,8 @@ class Engine:
         # start() raised (then there's just nothing to cancel). NullCoordinator is a no-op.
         # ADR 0157 Inc 5: drop the edge-trigger BEFORE stopping the coordinator, so a clean
         # step-down cannot fire a wake into a supervisor that is already gone.
-        if isinstance(self._coordinator, _SupportsDemoteHook):
-            with steps.step("coordinator demote hook"):
+        with steps.step("coordinator demote hook"):
+            if isinstance(self._coordinator, _SupportsDemoteHook):
                 self._coordinator.set_on_demote(None)
         with steps.step("coordinator"):
             await self._coordinator.stop()
@@ -4885,9 +4925,9 @@ class Engine:
         # Clears raised on the way out are background writes: an unpinned cluster node's intake
         # alerts (BACKLOG #2272) and the coordinator's leadership release. Give them a bounded chance
         # to land before the store closes. Last, so it covers every stop step above.
-        drain = getattr(self._alert_sink, "drain_state", None)
-        if drain is not None:
-            with steps.step("alert-state drain"):
+        with steps.step("alert-state drain"):
+            drain = getattr(self._alert_sink, "drain_state", None)
+            if drain is not None:
                 await drain(budget.wait(_ALERT_STATE_DRAIN_SECONDS, kept=alert_kept))
         self._store_close_reached = True  # stop() releases the Transit pool lease from here on
         with steps.step("store close"):

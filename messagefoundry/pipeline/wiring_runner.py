@@ -3965,6 +3965,13 @@ class RegistryRunner:
     def inbound_running(self, name: str) -> bool:
         return name in self._sources
 
+    @property
+    def stop_may_wait_on_an_inbound(self) -> bool:
+        """Whether :meth:`stop` may wait on an inbound's stop: an inbound is still registered, or
+        the reload lock is held, so a reload or a per-connection call may be starting or stopping
+        one. False means that stop's source phase has nothing to join (BACKLOG #8190)."""
+        return bool(self._sources) or self._reload_lock.locked()
+
     # --- outbound operator pause: read accessors (connection controls) -------
 
     def _validate_outbound(self, name: str) -> None:
