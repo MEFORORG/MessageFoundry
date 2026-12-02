@@ -739,6 +739,9 @@ Document which pattern you chose; the §6 runbook's sender-repoint step executes
    at start; a
    `MEFOR_CLUSTER_ACQUIRE_DELAY_SECONDS` in the service's environment wins over the file, so change
    or remove it there if one is set.
+   Edit the service's environment with the read, edit and write-back steps in
+   [SERVICE.md](SERVICE.md#start--stop--status), because `nssm set AppEnvironmentExtra` replaces the whole list.
+   A service reads its environment only when it starts, so if it is running, restart it after you change it.
    The claim holds only for a promotable
    node: a DR engine set `[cluster].promotable = false` (§5.1) never acquires or renews the lease,
    so this start leaves it a non-leader and, with the hospital engines down, the cluster with no
