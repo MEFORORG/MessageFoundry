@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import traceback
 from typing import Any
 
@@ -422,3 +423,95 @@ async def test_a_body_read_cancelled_by_the_receive_timeout_leaves_no_bytes_behi
         await asyncio.wait_for(read(), 0.1)
     assert len(caught) == 1
     assert _resident(_read_exactly_locals(caught[0])) == 0
+
+
+async def test_a_failed_body_read_leaves_no_bytes_behind() -> None:
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"a" * 300)
+
+    async def reset() -> None:
+        await asyncio.sleep(0.05)
+        reader.set_exception(ConnectionResetError("synthetic reset"))
+
+    resetter = asyncio.create_task(reset())
+    with pytest.raises(ConnectionResetError) as caught:
+        await http_listener._read_exactly(reader, 1000)
+    await resetter
+    assert _resident(_read_exactly_locals(caught.value)) == 0
+
+
+async def test_a_failed_body_read_gives_its_share_back_before_its_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read that fails with an ``OSError`` leaves ``_serve_one`` for ``_on_client``, which writes
+    its ``peer_reset`` event before its own give-back; the share is given back first."""
+
+    async def failing_read(reader: asyncio.StreamReader, n: int, *, charge: Any = None) -> bytes:
+        charge(300)
+        raise ConnectionResetError("synthetic reset")
+
+    monkeypatch.setattr(http_listener, "_read_exactly", failing_read)
+    started = await _start(max_body_bytes=1000, max_inflight_body_bytes=1000)
+    source = started.source
+    held: list[int] = []
+    sink = source.on_connection_event
+
+    async def recording_sink(kind: str, peer_host: str | None, reason: str | None) -> None:
+        if kind == "peer_reset":
+            held.append(source._inflight_body_bytes)
+        assert sink is not None
+        await sink(kind, peer_host, reason)
+
+    source.on_connection_event = recording_sink
+    try:
+        await _send_and_read(source.sockport, _head(1000) + b"a" * 1000)
+        await _until(lambda: bool(held))
+        assert held == [0]
+    finally:
+        await source.stop()
+
+
+def _resident_on_the_exception_being_handled() -> int:
+    """Payload bytes held by every frame on the exception now being handled, and on its causes."""
+    total = 0
+    exc: BaseException | None = sys.exc_info()[1]
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        for frame, _ in traceback.walk_tb(exc.__traceback__):
+            total += _resident(dict(frame.f_locals))
+        exc = exc.__cause__ or exc.__context__
+    return total
+
+
+async def test_a_handler_fault_holds_no_body_through_its_event() -> None:
+    """The handler-fault arm gives the share back before its event and answer writes, so nothing
+    reachable from the exception may still hold the body while they run."""
+    source = HttpSource(
+        Source(
+            type=ConnectorType.HTTP,
+            settings={
+                "host": "127.0.0.1",
+                "port": 0,
+                "max_body_bytes": 1000,
+                "max_inflight_body_bytes": 1000,
+            },
+        )
+    )
+    seen: list[tuple[int, int]] = []
+
+    async def handler(raw: bytes) -> IngressReceipt:
+        raise RuntimeError("synthetic handler fault")
+
+    async def sink(kind: str, peer_host: str | None, reason: str | None) -> None:
+        if kind == "handler_error":
+            seen.append((source._inflight_body_bytes, _resident_on_the_exception_being_handled()))
+
+    source.on_connection_event = sink
+    await source.start(receipt_handler(handler))
+    try:
+        answer = await _send_and_read(source.sockport, _head(1000) + b"a" * 1000)
+        assert _status(answer) == 500
+        assert seen == [(0, 0)]
+    finally:
+        await source.stop()

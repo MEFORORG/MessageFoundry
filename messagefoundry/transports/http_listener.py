@@ -773,15 +773,16 @@ async def _read_exactly(
     peer that declares a large body and sends none of it holds nothing. One buffer rather than a
     list of chunks, so a peer sending tiny segments costs no per-segment object the charge misses.
 
-    On any exception, a refusal, a cancellation by ``receive_timeout`` or a failed read, the bytes
-    read so far are released before it propagates. The caller gives the request's share back as
-    soon as it catches the exception, and the exception's traceback keeps this frame alive through
-    the refusal's event and audit writes; a buffer still held there would be resident payload the
-    budget no longer counts."""
+    However the read ends, a refusal, a cancellation by ``receive_timeout``, a failed read or the
+    return, this frame lets go of the bytes it read before it is left. ``HttpSource._serve_one``
+    gives the request's share back as soon as the read raises, and the exception's traceback keeps
+    this frame alive through the refusal's event and response writes; a buffer still held there
+    would be resident payload the budget no longer counts. Bytes the stream has buffered but this
+    function has not yet read are outside the budget, bounded per connection by the stream's own
+    buffer limit."""
     if n == 0:
         return b""
     body = bytearray()
-    chunk = b""
     try:
         while len(body) < n:
             chunk = await reader.read(min(n - len(body), _BODY_CHUNK_BYTES))
@@ -790,11 +791,11 @@ async def _read_exactly(
             if charge is not None:
                 charge(len(chunk))
             body += chunk
-    except BaseException:
+        return bytes(body)
+    finally:
+        # The return value is built before this runs, so a completed read loses nothing.
         body.clear()
         chunk = b""
-        raise
-    return bytes(body)
 
 
 def _header_cap(value: Any) -> int:
@@ -2201,6 +2202,12 @@ class HttpSource(SourceConnector):
                 ),
             )
             return True
+        except BaseException:
+            # Any other way out of the read, at least a failed read (OSError) and a cancellation,
+            # goes on to `_on_client`, which writes its event before its own give-back. The bytes
+            # are already released by _read_exactly, so the share is given back here, first (#6978).
+            self._give_body_share(writer)
+            raise
         # A stop() that ran while the last bytes sat in the reader's buffer closed this writer as
         # still reading, so no answer could reach the peer: hand nothing on, and the sender resends
         # a body that was never recorded or answered, as it would after a close one read earlier.
@@ -2238,6 +2245,7 @@ class HttpSource(SourceConnector):
         # (it becomes the message's ERROR/dead-letter + AlertSink). count-and-log holds: the body is
         # persisted before the response is written — as a RECEIVED ingress row, or as an ERROR row when
         # the handler refuses it.
+        fault: tuple[str, bool] | None = None
         try:
             try:
                 receipt = await self._handler(request.body)
@@ -2248,6 +2256,11 @@ class HttpSource(SourceConnector):
                 request.body = b""
                 self._give_body_share(writer)
         except Exception as exc:
+            # Only what the answer needs is kept. The exception's traceback holds the handler's
+            # frames, and with them the body, so the writes below run after this block has let go
+            # of it: the share is already given back (BACKLOG #6978).
+            fault = (safe_exc(exc), isinstance(exc, OSError))
+        if fault is not None:
             # BACKLOG #5680, the HTTP twin of the MLLP listener's #1619 arm: a fault inside the
             # inbound handler, such as a failed ingress commit, is an engine-side failure. Left to
             # `_on_client`, an OSError (TimeoutError included) read as `peer_reset` with no log line
@@ -2257,9 +2270,9 @@ class HttpSource(SourceConnector):
             # allows. Charged to the pacer like any body read, so a sender that re-sends at once is
             # still paced. Returns True: the failure emitted its own kind, so the outer `closed` is
             # suppressed.
+            reason, temporary = fault
             if self._pacer is not None:
                 self._pacer.charge(1, now=time.monotonic())
-            reason = safe_exc(exc)
             logger.error(
                 "HTTP source %s: a request failed in the inbound handler: %s (peer=%s)",
                 self._log_name,
@@ -2267,7 +2280,7 @@ class HttpSource(SourceConnector):
                 peer_host or "unknown",
             )
             await self._emit_event("handler_error", peer_host=peer_host, reason=reason)
-            if isinstance(exc, OSError):
+            if temporary:
                 status, headers = _refusal_status(RefusalKind.TEMPORARY)
                 answer = build_response(
                     status, '{"error":"temporarily unavailable"}', extra_headers=headers
