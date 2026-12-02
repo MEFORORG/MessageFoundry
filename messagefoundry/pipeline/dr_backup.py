@@ -6356,8 +6356,9 @@ def _restore_blocking(
             if leftover is None:
                 pass
             elif not completed or result is None:
-                # Logged as well as noted: no CLI arm prints a note.
-                log.error("the failed restore left its staging directory: %s", leftover)
+                # Not logged again here: the staging teardown already logged this leftover at
+                # ERROR, as it does every one it returns. Noted on the failure for a caller that
+                # reads notes; no CLI arm prints one.
                 in_flight = sys.exception()
                 if in_flight is not None:
                     _note_leftover(in_flight, leftover)

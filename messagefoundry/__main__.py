@@ -14961,15 +14961,43 @@ def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) 
             message, as_json=True, code="cleanup", extra={"restored": _restore_payload(exc.result)}
         )
     # The leftover line names a directory that can hold decrypted data, so no stdout failure (a
-    # closed pipe, a full volume, no stdout at all) may keep it from stderr.
+    # closed pipe, a full volume, a closed stream, a path the stream cannot encode) may keep it
+    # from stderr.
     try:
         _print_restore_summary(exc.result, lead="RESTORED, CLEANUP FAILED")
         # Flushed first, so a redirect of both streams to one file reads summary, then leftover.
         if sys.stdout is not None:
             sys.stdout.flush()
-    except OSError:
-        pass
+    except (OSError, ValueError) as write_exc:
+        from messagefoundry.redaction import safe_exc
+
+        logging.getLogger(__name__).warning(
+            "restore: the summary and the re-apply notice did not reach stdout: %s",
+            safe_exc(write_exc),
+        )
+        _discard_unwritable_stdout()
     return _emit_error(message, as_json=False)
+
+
+def _discard_unwritable_stdout() -> None:
+    """Point stdout's descriptor at the null device after a write to it failed, so the bytes still
+    buffered do not fail again at the interpreter's exit flush, which would turn the command's
+    exit status into 120 (the remedy the Python docs give for a broken pipe). A stream with no
+    descriptor, or one already closed, has nothing to point."""
+    import os
+
+    stream = sys.stdout
+    if stream is None:
+        return
+    try:
+        fd = stream.fileno()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, fd)
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).debug("restore: stdout left as it is: %s", type(exc).__name__)
 
 
 def _restore_payload(result: RestoreResult) -> dict[str, object]:

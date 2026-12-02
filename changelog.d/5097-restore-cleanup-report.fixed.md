@@ -1,6 +1,6 @@
 - **`restore` no longer reports a completed restore as failed when only its staging cleanup
   failed.** Where the restore placed the store or bundle and then could not remove its staging
-  directory, it printed `restore failed (cleanup)` and none of a whole restore's summary. It now
+  directory, and left a file in it that it could neither remove nor empty, it printed `restore failed (cleanup)` and none of a whole restore's summary. It now
   prints that summary, led by `RESTORED, CLEANUP FAILED` where a whole restore says `OK`, with the changes to re-apply by hand and, on the store route, the newest
   audit time and the session count, then reports the leftover on stderr under `restore cleanup
   failed (cleanup)`, naming what is left where. It still exits 1, because the leftover needs the

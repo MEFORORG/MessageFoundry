@@ -3573,7 +3573,8 @@ def test_a_restore_whose_rollback_handler_raises_never_reports_a_completed_resto
     # BACKLOG #5097: where the failure handler raised before its own staging release, the
     # `finally`'s release was the first, and its leftover was reported as "the restore completed
     # ... Intact: the restored store", while the outer `finally` rolled that store back. The
-    # leftover is now logged and noted on the real failure, and no completed restore is claimed.
+    # leftover is now noted on the real failure, the teardown's own ERROR line names it, and no
+    # completed restore is claimed.
     archive, toml = _make_archive(tmp_path, key_b64, capsys)
     dest = tmp_path / "restored" / "msg.db"
     real_spare_of = dr_backup._spare_of
@@ -3597,6 +3598,34 @@ def test_a_restore_whose_rollback_handler_raises_never_reports_a_completed_resto
     assert "the restore completed" not in captured.out + captured.err, captured.err
     assert "cleanup" not in captured.err, captured.err
     assert not dest.exists(), "the placed store was not rolled back"
-    assert any("left its staging directory" in m for m in errors.messages), errors.messages
+    (leftover,) = dest.parent.glob("mefor-restore-*")
+    # One ERROR line for the one leftover: the teardown's, naming the directory.
+    named = [m for m in errors.messages if leftover.name in m and "could not be removed" in m]
+    assert len(named) == 1, errors.messages
+    shutil.rmtree(leftover)
+
+
+def test_a_cleanup_report_whose_stdout_fails_still_names_the_leftover_on_stderr(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097 review: the stdout guard caught only OSError, so a closed stream's ValueError
+    # skipped the stderr line naming the staging directory, and the failure was dropped unlogged.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    closed = io.StringIO()
+    closed.close()
+    warnings = _ErrorRecords()
+    warnings.setLevel(logging.WARNING)
+    cli_log = logging.getLogger("messagefoundry.__main__")
+    with pytest.MonkeyPatch.context() as mp, warnings.on(cli_log):
+        _restore_staging_that_cannot_be_removed(mp)
+        _hold(mp, _is_staged_store)
+        mp.setattr(sys, "stdout", closed)
+        rc = main(["restore", archive, "--to", str(dest), "--service-config", toml])
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "error: restore cleanup failed (cleanup): the restore completed, but" in err, err
+    assert "uncaught exception" not in err, err
+    assert any("did not reach stdout" in m for m in warnings.messages), warnings.messages
     (leftover,) = dest.parent.glob("mefor-restore-*")
     shutil.rmtree(leftover)
