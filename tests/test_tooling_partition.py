@@ -759,6 +759,25 @@ def test_marker_is_registered() -> None:
     )
 
 
+#: How the `tooling` job uses the matrix. Pinned here because the tests that read these steps run
+#: inside the tier, and a leg that ran the wrong test shard could drop them.
+_TOOLING_JOB_WIRING = [
+    ("TOOLING_SHARD: ${{ matrix.shard }}", "each leg must run its own test shard"),
+    (
+        '--suite tooling --shard "$TOOLING_SHARD"',
+        "the selector must be given the leg's own test shard",
+    ),
+    (
+        "matrix: ${{ fromJSON(needs.changes.outputs.tooling_matrix) }}",
+        "the job must take its legs from the `changes` job",
+    ),
+]
+
+
+def _assert_wired(ci_text: str, needle: str, why: str) -> None:
+    assert needle in ci_text, f"{needle!r} missing from ci.yml: {why}"
+
+
 @pytest.mark.parametrize(
     ("needle", "why"),
     [
@@ -773,11 +792,20 @@ def test_marker_is_registered() -> None:
             "-m tooling",
             "the tooling job must SELECT it -- without it the tier stops running anywhere",
         ),
+        *_TOOLING_JOB_WIRING,
     ],
 )
 def test_ci_wires_both_halves(needle: str, why: str) -> None:
-    """Both spellings must appear. Either one alone is a silent half-failure."""
-    assert needle in _CI.read_text(encoding="utf-8"), f"{needle!r} missing from ci.yml: {why}"
+    """Every spelling must appear. One missing is a silent half-failure."""
+    _assert_wired(_CI.read_text(encoding="utf-8"), needle, why)
+
+
+@pytest.mark.parametrize(("needle", "why"), _TOOLING_JOB_WIRING)
+def test_removed_tooling_job_wiring_is_seen(needle: str, why: str) -> None:
+    """The control: cut the text once from an in-memory ci.yml, and the check above must red."""
+    text = _CI.read_text(encoding="utf-8").replace(needle, "", 1)
+    with pytest.raises(AssertionError, match="missing from ci.yml"):
+        _assert_wired(text, needle, why)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -847,8 +875,8 @@ def _tooling_legs(
         cwd=str(cwd),
         env=env,
         capture_output=True,
-        # Under the lowest per-test cap a leg sets (60 seconds), which also covers fixture setup.
-        timeout=30,
+        # A hang backstop. A leg whose per-test cap is lower (60 seconds on ubuntu) ends first.
+        timeout=120,
         check=False,
     )
     assert proc.returncode == 0, (
