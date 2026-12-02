@@ -3622,9 +3622,9 @@ def test_a_cleanup_report_whose_stdout_fails_still_names_the_leftover_on_stderr(
     with pytest.MonkeyPatch.context() as mp, warnings.on(cli_log):
         _restore_staging_that_cannot_be_removed(mp)
         _hold(mp, _is_staged_store)
-        # On 3.14, argparse's colour check (_colorize.can_colorize) probes sys.stdout's tty while the
-        # parser is built, and a closed stream raises there before the command runs: on Linux under
-        # pytest's capture, on Windows with capture off. NO_COLOR returns first, even under -E/-I.
+        # Since 3.14, argparse's colour check (_colorize.can_colorize) may probe sys.stdout's tty
+        # while the parser is built, and a closed stream raises there before the command runs, at
+        # least off Windows. NO_COLOR makes it return before that probe, even under -E or -I.
         mp.setenv("NO_COLOR", "1")
         mp.setattr(sys, "stdout", closed)
         argv = ["restore", archive, "--to", str(dest), "--service-config", toml]
