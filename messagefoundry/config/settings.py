@@ -53,7 +53,7 @@ from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 from pathlib import Path
-from typing import Any, Final, Literal, Self
+from typing import Any, Final, Literal, Self, cast
 from urllib.parse import SplitResult, urlsplit
 
 from pydantic import (
@@ -3620,6 +3620,8 @@ _OIDC_ISSUER_MAX = 256
 def _normalise_claim_value_list(v: object) -> object:
     """An OIDC list setting, stripped with blanks dropped (BACKLOG #2325). Every OIDC list reads its
     env string through it; only the lists compared with a token claim read a TOML list through it.
+    ``oidc_allowed_username_domains`` splits its env string itself, keeping the blanks, and runs
+    its coerced list through this, so it can refuse a blanks-only value (BACKLOG #5131).
 
     An env string is comma-split first. A list or tuple keeps its order. A non-string item is left
     as it is, for the field's own type check to refuse, and anything else passes through."""
@@ -4066,7 +4068,8 @@ class AuthSettings(_Section):
     # refused. This no longer decides which on-prem account a login reaches: since ADR 0184 the bound
     # (issuer, sub) pair selects it, and the claim is only a hint in the not-bound refusal. It was that
     # control before, because `preferred_username` is neither unique nor stable (OIDC Core §5.7) and is
-    # self-editable on many IdPs. Empty = fall back to [auth].ad_domain; if neither is set while
+    # self-editable on many IdPs. Unset or [] = fall back to [auth].ad_domain (a blanks-only value is
+    # refused while the list is read, BACKLOG #5131); if neither is set while
     # strip_domain is on, oidc_enabled is refused at load rather than stripping unchecked. List the alternate UPN suffixes
     # of a multi-domain forest here. An ASCII suffix matches without regard to case; one holding a
     # non-ASCII character matches only as written (upn_suffix_key in domainshape.py).
@@ -4403,16 +4406,21 @@ class AuthSettings(_Section):
         # accepts arrives here as a list. BACKLOG #5131: a value that names something but holds
         # only blanks used to disable the [auth].ad_domain fallback as a TOML list, and to fall
         # back to it as the env string, so a blank variable over a real TOML list moved the check
-        # to a suffix the value never named. With OIDC on it now refuses in every form. With OIDC
-        # off nothing reads the setting, so it loads as empty, as the sibling lists do. Only an
-        # unset setting or an explicit empty list falls back. The value is not quoted.
-        out = [item.strip() for item in v if item.strip()]
-        if v and not out and info.data.get("oidc_enabled", False):
+        # to a suffix the value never named. It now refuses in every form while the list is read:
+        # OIDC on and the suffix stripped (the claim check reads it only then). Otherwise it loads
+        # as empty, as the sibling lists do. Only an unset setting or an explicit empty list falls
+        # back. The value is not quoted. Both switches are declared above this field, so info.data
+        # holds them; tests/test_auth_oidc.py pins that order, since a reorder would fail open.
+        out = cast(list[str], _normalise_claim_value_list(v))
+        read = info.data.get("oidc_enabled", False) and info.data.get(
+            "oidc_username_strip_domain", True
+        )
+        if v and not out and read:
             raise ValueError(
                 "[auth].oidc_allowed_username_domains holds only blank entries, so it names no UPN "
-                "suffix. A blank MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS replaces the TOML list. "
-                "List at least one suffix, or remove the blank value; to fall back to "
-                "[auth].ad_domain, leave the setting unset in both places"
+                "suffix. Where MEFOR_AUTH_OIDC_ALLOWED_USERNAME_DOMAINS is set, it replaces the "
+                "TOML list. List at least one suffix; to fall back to [auth].ad_domain, leave the "
+                "setting unset or empty in the file and unset in the environment"
             )
         return out
 
@@ -5059,8 +5067,9 @@ class AuthSettings(_Section):
         # name the engine resolves, and a UPN suffix may be non-ASCII or hold an underscore,
         # both of which the shared rule refuses. upn_suffix_key is the form the claim is compared
         # in, so a change to one side of this compare cannot stop or start a match on its own.
-        # A list of only blanks, in either form, is refused at its field (BACKLOG #5131), so a
-        # non-empty list here names a suffix. The blank filter stays for a model built past that.
+        # A list of only blanks is refused at its field while the list is read, and loads as empty
+        # otherwise (BACKLOG #5131), so a non-empty list here names a suffix. The blank filter
+        # stays for a model built past that.
         if self.oidc_allowed_username_domains:
             return tuple(
                 upn_suffix_key(d.strip()) for d in self.oidc_allowed_username_domains if d.strip()

@@ -416,15 +416,40 @@ def test_a_blank_env_value_over_a_real_toml_list_refuses_at_load(tmp_path: Path)
 
 
 @pytest.mark.parametrize("value", [["   "], ""], ids=["toml-blank", "env-empty"])
-def test_with_oidc_off_a_blank_value_loads_as_empty(value: object) -> None:
-    """Nothing reads the setting with OIDC off, so a blank template variable does not stop the
-    engine, as an empty ``MEFOR_AUTH_OIDC_SCOPES`` does not.
+@pytest.mark.parametrize(
+    "switches",
+    [{}, {"oidc_enabled": True, "oidc_username_strip_domain": False}],
+    ids=["oidc-off", "strip-off"],
+)
+def test_where_the_list_is_not_read_a_blank_value_loads_as_empty(
+    value: object, switches: dict[str, bool]
+) -> None:
+    """The claim check reads the list only with OIDC on and the suffix stripped, so a blank
+    template variable elsewhere does not stop the engine, as an empty ``MEFOR_AUTH_OIDC_SCOPES``
+    does not.
 
-    Mutation: refuse whatever ``oidc_enabled`` holds. Red: both ids."""
-    settings = AuthSettings.model_validate(
-        {"ad_domain": "corp.example", "oidc_allowed_username_domains": value}
-    )
-    assert settings.oidc_allowed_username_domains == []
+    Mutation: refuse whatever ``oidc_enabled`` holds. Red: oidc-off. Mutation: drop the strip
+    test. Red: strip-off."""
+    fields = {"ad_domain": "corp.example", "oidc_allowed_username_domains": value, **switches}
+    try:
+        settings = AuthSettings.model_validate(fields)
+    except ValidationError as exc:
+        # With OIDC on, this bare section fails the whole-model OIDC checks; the field must not.
+        assert "holds only blank" not in str(exc)
+    else:
+        assert settings.oidc_allowed_username_domains == []
+
+
+def test_the_switches_the_refusal_reads_are_declared_above_the_list() -> None:
+    """The refusal reads ``oidc_enabled`` and ``oidc_username_strip_domain`` from ``info.data``,
+    which holds only fields declared above the one being validated. A reorder would make it read
+    the defaults and never fire, so the order is pinned here.
+
+    Mutation: move ``oidc_enabled`` below the list. Red: this test."""
+    order = list(AuthSettings.model_fields)
+    target = order.index("oidc_allowed_username_domains")
+    assert order.index("oidc_enabled") < target
+    assert order.index("oidc_username_strip_domain") < target
 
 
 def test_an_unset_or_empty_list_still_falls_back_and_blanks_beside_a_suffix_drop() -> None:
