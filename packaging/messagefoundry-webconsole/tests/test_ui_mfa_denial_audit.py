@@ -354,35 +354,69 @@ async def test_a_step_up_route_refusal_writes_an_mfa_denial_row(
     assert path in str(rows[0]["detail"]), f"the row must name the refused path: {rows[0]!r}"
 
 
+#: A connection name that puts its path past GET /ui/reauth's cap on ``next``.
+_LONG_NAME = "N" * 600
+
+
 @pytest.mark.parametrize(
-    ("path", "next_"),
+    ("method", "path", "next_"),
     [
         # The control: a plain id comes back to its own action.
-        pytest.param("/ui/dead-letters/AB/replay", "/ui/dead-letters/AB/replay", id="plain"),
-        # An encoded "?" stays in its id. Also green before the fix on Starlette 1.10, whose
-        # request.url re-encodes a decoded "?"; kept so a change of reader cannot cut the path there.
         pytest.param(
-            "/ui/dead-letters/A%3FB/replay", "/ui/dead-letters/A%3FB/replay", id="encoded-question"
+            "POST", "/ui/dead-letters/AB/replay", "/ui/dead-letters/AB/replay", id="plain"
         ),
-        # An encoded "/" goes to the landing. Decoded it names another registered action, the
-        # replay of connection A's destination B, which the operator never clicked.
+        # The defect. The id is "A%2FB", sent as "A%252FB". request.url.path kept the decoded "%",
+        # so the re-auth sent the browser to "A%2FB", which the server decoded again, into the
+        # replay of connection A's destination B.
         pytest.param(
-            "/ui/dead-letters/A%2FB/replay", ui_auth.ACCOUNT_REAUTH_LANDING, id="encoded-slash"
+            "POST",
+            "/ui/dead-letters/A%252FB/replay",
+            "/ui/dead-letters/A%252FB/replay",
+            id="encoded-percent",
+        ),
+        # An encoded "?" stays in its id. Also green before the fix: Starlette 1.10's request.url
+        # re-encodes a decoded "?". Kept so a change of reader cannot cut the path there.
+        pytest.param(
+            "POST",
+            "/ui/dead-letters/A%3FB/replay",
+            "/ui/dead-letters/A%3FB/replay",
+            id="encoded-question",
+        ),
+        # An encoded "/" is a separator once decoded, and the route matched on the decoded path,
+        # so the continuation names the action that actually ran: destination B of connection A.
+        pytest.param(
+            "POST",
+            "/ui/dead-letters/A%2FB/replay",
+            "/ui/dead-letters/A/B/replay",
+            id="encoded-slash",
+        ),
+        # An encoded letter names the page it was routed to. The path as sent, "/ui/users/%6eew",
+        # would match the user-settings entry, which binds a grant, rather than the create form.
+        pytest.param("GET", "/ui/users/%6eew", "/ui/users/new", id="encoded-letter"),
+        # A ".." segment, which the browser would remove before following the 303, and a path past
+        # the cap on next, which GET /ui/reauth would answer with a 422: both land on the account page.
+        pytest.param(
+            "POST", "/ui/dead-letters/%2e%2e/replay", ui_auth.ACCOUNT_REAUTH_LANDING, id="dot-dot"
+        ),
+        pytest.param(
+            "POST",
+            f"/ui/dead-letters/{_LONG_NAME}/replay",
+            ui_auth.ACCOUNT_REAUTH_LANDING,
+            id="over-the-cap",
         ),
     ],
 )
-async def test_a_step_up_default_continuation_is_the_path_the_browser_sent(
-    engine: Engine, path: str, next_: str
+async def test_a_step_up_default_continuation_names_the_routed_path(
+    engine: Engine, method: str, path: str, next_: str
 ) -> None:
-    """RED when: a step-up factory with no ``reauth_next`` builds its continuation from the decoded
-    path (vault BACKLOG #3771). The new-address continuation already reads the encoded path
-    (#3052 item 8); this is the same rule on the factories' default."""
+    """RED when: a step-up factory with no ``reauth_next`` builds its continuation so that it
+    decodes to another path than the one the request was routed on (vault BACKLOG #3771)."""
     service = await _service(engine, require_mfa=True)
-    await _add(service, "op", Role.OPERATOR)
+    await _add(service, "op", Role.ADMINISTRATOR)
 
     async with _client(engine, service) as c:
         assert (await _login(c)).status_code == 303
-        r = await c.post(path, headers=_SAME_ORIGIN)
+        r = await c.request(method, path, headers=_SAME_ORIGIN)
         assert r.status_code == 303, f"expected the reauth redirect, got {r.status_code}"
         assert r.headers["location"] == "/ui/reauth?next=" + quote(next_, safe="/")
 

@@ -1067,29 +1067,6 @@ register_ui_action(
 _REAUTH_NEXT_MAX = 512
 
 
-def _sent_path(request: Request) -> str | None:
-    """The path the browser sent, still percent-encoded (vault BACKLOG #3052 item 8), or ``None``
-    when the browser would rewrite it before it follows a 303.
-
-    Built from the decoded path, an encoded ``?`` inside a segment became a query on the way back,
-    and an encoded ``/`` a separator. A path the browser would rewrite reads as
-    ``None``, so it cannot pass the registry as one page and arrive at another: an encoded ``/``,
-    ``.`` or ``\\``, a literal ``\\``, a ``.`` or ``..`` segment once decoded, or a byte outside
-    ASCII, which :func:`_reauth_redirect` would quote as UTF-8 into different bytes."""
-    decoded: str = request.scope["path"]
-    raw = request.scope.get("raw_path")
-    # No raw path from the server: re-encode the decoded one, so a decoded "?" stays in its
-    # segment rather than cutting the path where request.url would.
-    path = raw.decode("latin-1") if isinstance(raw, bytes) else quote(decoded, safe="/")
-    if (
-        not path.isascii()
-        or any(token in path.lower() for token in ("%2f", "%2e", "%5c", "\\"))
-        or any(segment in (".", "..") for segment in decoded.split("/"))
-    ):
-        return None
-    return path
-
-
 def _new_address_continuation(request: Request, *, landing: str) -> str:
     """The ``next`` for a request refused for a new address (vault BACKLOG #2620).
 
@@ -1098,18 +1075,59 @@ def _new_address_continuation(request: Request, *, landing: str) -> str:
     would not take (not a registered unlock page, or past :data:`_REAUTH_NEXT_MAX`), goes to
     ``landing``. A query is never dropped to make a target fit.
 
-    The path is :func:`_sent_path`'s, and a path it refuses goes to ``landing``. A query with a byte
-    outside ASCII goes to ``landing`` too: :func:`_reauth_redirect` quotes the target as UTF-8, so a
-    raw byte would come back as different bytes."""
+    The path is the one the browser sent, still percent-encoded (vault BACKLOG #3052 item 8). Built
+    from the decoded path, an encoded ``?`` inside a segment became a query on the way back. A
+    path the browser would rewrite before it follows the 303 goes to ``landing`` instead, so it
+    cannot pass the registry as one page and arrive at another: an encoded ``/``, ``.`` or ``\\``,
+    a literal ``\\``, a ``.`` or ``..`` segment once decoded, or a byte outside ASCII. A query with
+    a byte outside ASCII goes to ``landing`` too: :func:`_reauth_redirect` quotes the target as
+    UTF-8, so a raw byte would come back as different bytes."""
     if request.method == "GET":
-        path = _sent_path(request)
+        decoded: str = request.scope["path"]
+        raw = request.scope.get("raw_path")
+        # No raw path from the server: re-encode the decoded one, so a decoded "?" stays in its
+        # segment rather than cutting the path where request.url would.
+        path = raw.decode("latin-1") if isinstance(raw, bytes) else quote(decoded, safe="/")
         query = request.scope.get("query_string", b"").decode("latin-1")
-        if path is None or not query.isascii():
+        if (
+            not path.isascii()
+            or not query.isascii()
+            or any(token in path.lower() for token in ("%2f", "%2e", "%5c", "\\"))
+            or any(segment in (".", "..") for segment in decoded.split("/"))
+        ):
             return landing
         target = path + (f"?{query}" if query else "")
         if len(target) <= _REAUTH_NEXT_MAX and is_unlock_action(target):
             return target
     return landing
+
+
+#: The characters :func:`_routed_path` leaves unencoded beside ``quote``'s own unreserved set: the
+#: separator, and RFC 3986's ``pchar`` sub-delimiters, ``:`` and ``@``. ``%`` is not among them.
+_PATH_SEGMENT_SAFE = "/!$&'()*+,;=:@"
+
+
+def _routed_path(request: Request) -> str | None:
+    """This request's own path, as a continuation (vault BACKLOG #3771): the decoded path the
+    route was matched on, percent-encoded once, or ``None`` when no continuation can name it.
+
+    Built so the path ``/ui/reauth`` looks up in the registry, and later sends the browser back to,
+    decodes to exactly the path this request was routed on. ``request.url.path`` does not: it
+    re-encodes a decoded ``?``, ``#`` and ``\\`` but leaves a decoded ``%``, so an id sent as
+    ``a%252Fb`` came back as ``a%2Fb`` and was decoded a second time, into ``a/b``. Nor does the
+    path the browser sent: an encoded letter, such as ``/ui/users/%6eew``, matches another
+    registry entry than the ``/ui/users/new`` it was routed to. ``None`` for a ``.`` or ``..``
+    segment, which the browser would remove before it follows the 303, and for a path past
+    :data:`_REAUTH_NEXT_MAX`, which ``GET /ui/reauth`` would answer with a 422.
+
+    Encoded as little as that takes: what RFC 3986 lets a path segment carry as itself, the
+    sub-delimiters, ``:`` and ``@`` included, stays as it is, as ``request.url.path`` left it, so a
+    role id such as ``custom:x`` keeps the continuation it had."""
+    decoded: str = request.scope["path"]
+    if any(segment in (".", "..") for segment in decoded.split("/")):
+        return None
+    path = quote(decoded, safe=_PATH_SEGMENT_SAFE)
+    return path if len(path) <= _REAUTH_NEXT_MAX else None
 
 
 def is_safe_ui_action(next_path: str | None) -> bool:
@@ -1601,19 +1619,16 @@ def _reauth_redirect(request: Request, next_path: str | None = None) -> HTTPExce
     auto-submits, or mints an unlock page's grant, only for a recorded one. The ``next`` in the URL
     stays what it was, so the record, not the URL, is what authorises it.
 
-    The default is the path the browser sent, still percent-encoded (:func:`_sent_path`; vault
-    BACKLOG #3771), as the new-address continuation builds it. ``request.url.path`` is decoded, so
-    an encoded ``/`` became a separator and a step-up could continue to another record's action:
-    ``/ui/dead-letters/A%2FB/replay`` came back as the replay of connection ``A``'s destination
-    ``B``. A path
-    :func:`_sent_path` refuses continues to :data:`ACCOUNT_REAUTH_LANDING`, which every signed-in
-    session may load: this function does not know the identity :func:`reauth_landing` reads.
+    The default is :func:`_routed_path` (vault BACKLOG #3771): the path this request was routed on,
+    encoded once, so the continuation names that route and no other. Where it is ``None`` the
+    re-auth continues to :data:`ACCOUNT_REAUTH_LANDING`, which every signed-in session may load:
+    this function does not know the identity :func:`reauth_landing` reads.
     """
     if next_path is not None:
         target = next_path
     else:
-        sent = _sent_path(request)
-        target = sent if sent is not None else ACCOUNT_REAUTH_LANDING
+        routed = _routed_path(request)
+        target = routed if routed is not None else ACCOUNT_REAUTH_LANDING
     _issue_continuation(request, target)
     nxt = quote(target, safe="/")
     return HTTPException(status.HTTP_303_SEE_OTHER, headers={"Location": f"/ui/reauth?next={nxt}"})
