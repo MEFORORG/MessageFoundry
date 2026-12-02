@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""A RETIRED wiring row is stripped on every install and never added back (BACKLOG #1215).
+"""A RETIRED wiring row is stripped by a run that selects it and never added back (BACKLOG #1215).
 
-The urgent mail tier (``scripts/hooks/mail-watch.ps1``) is retired from installation: the 2026-08-06
-"NOT WIRED" decision recorded in ADR 0161 stands. Its row is kept in ``$WIRING`` and marked
+The urgent mail tier's old Stop arming (``scripts/hooks/mail-watch.ps1``) was retired from
+installation on 2026-10-01, upholding the 2026-08-06 "NOT WIRED" decision recorded in ADR 0161; the
+revival below reversed that decision for the tier, and this old row stays retired. Its row is kept in ``$WIRING`` and marked
 ``Retired = $true`` rather than deleted, because the installer strips installed hooks only by walking
 ``$WIRING`` and matching each row's marker. Deleting the row would leave every copy already installed
 in a config root in place, and invisible to ``-Status``, which also walks only ``$WIRING``.
