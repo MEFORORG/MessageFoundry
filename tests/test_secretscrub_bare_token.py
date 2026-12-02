@@ -275,8 +275,14 @@ def test_a_jws_with_a_long_header_is_hidden_whole_on_the_support_bundle(line: st
     more characters alone, and the pass no longer read what was left as a token: the payload and
     signature printed. Every segment must be gone."""
     segments = _LONG_HEADER_JWT.split(".")
+    # The floor: three segments to look for, so an empty walk cannot pass.
+    assert len(segments) >= 3, segments
     assert len(segments[0]) == 36 and all(len(part) < 24 for part in segments[1:]), segments
-    out = redact_log_line(line.format(_LONG_HEADER_JWT))
+    # The positive control: every segment is in the line before redaction, so the check below
+    # finds a segment the redaction leaves.
+    raw = line.format(_LONG_HEADER_JWT)
+    assert all(part in raw for part in segments), raw
+    out = redact_log_line(raw)
     printed = [part for part in segments if part in out]
     assert not printed, out
     # The floor: the line is still there, with the token's placeholder in it.
