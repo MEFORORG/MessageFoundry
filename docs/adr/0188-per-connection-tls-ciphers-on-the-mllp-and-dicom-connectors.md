@@ -505,12 +505,16 @@ setting said.
   approved default as before. A refused string fails the build and names the connection.
 - `tests/test_connection_tls_ciphers.py` runs its seam tests on the FTPS context too.
 - The assertion runs after the client certificate load and the verify flags, so it reads the
-  context as the connector will use it, and the loosening WARNINGs are logged only after it, so a
-  refused build logs none. `tests/test_remotefile_ftps_context.py` pins both orders.
+  context as the connector will use it. The context builder logs its loosening WARNINGs only after
+  every refusal of its own, so a context build it refuses logs none.
+  `tests/test_remotefile_ftps_context.py` pins both orders. That is the context build only: a
+  remote-file connector constructor can still refuse after the context is built, and so after its
+  WARNINGs.
 
 ### What it does not change
 
-- **`Ftp()` takes no `tls_ciphers` parameter**, so neither code-first config nor `connections.toml`
-  can set it; only a hand-built `ConnectionSpec` reaches it, as with `tls_check_hostname`.
-- The other hops this paragraph names stay out of scope. A `tls_ciphers` on a plain-FTP or SFTP
-  spec is still not read.
+- **`Ftp()` takes no `tls_ciphers` parameter**, and `connections.toml` has no such key. A config
+  module reaches it only by building or changing the spec's settings in Python, as with
+  `tls_check_hostname`.
+- The other hops the *Out of scope* paragraph names stay out of scope. A `tls_ciphers` on a
+  plain-FTP or SFTP spec is still not read, and nothing refuses it.
