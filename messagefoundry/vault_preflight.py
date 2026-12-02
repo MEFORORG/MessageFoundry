@@ -66,6 +66,7 @@ from messagefoundry.privilege_check import (
     vault_refusal_reason,
 )
 from messagefoundry.privilege_probes import (
+    VAULT_TOKEN_REF_SINK,
     VaultTokenReading,
     preload_vault_probe_imports,
     unexcused_cause,
@@ -210,9 +211,10 @@ async def _probe_all(
 ) -> list[VaultTokenReading]:
     """Every consumer's reading, the probes run side by side, each off the event loop and each
     bounded by ``timeout`` seconds (vault BACKLOG #4851). A probe still running at the bound reads
-    as a timeout, which the owner ruling of 2026-10-04 lets only warn. Its thread cannot be
-    stopped and runs on until the client's own request timeouts end it, and its reading is
-    dropped. It is a daemon thread of its own, not the loop's default executor, so neither the
+    as a timeout, which the owner ruling of 2026-10-04 lets only warn; it keeps the token reference
+    the probe named before the bound, so another hop's grant is still judged against it. Its thread
+    cannot be stopped and runs on until the client's own request timeouts end it, and its reading
+    is dropped. It is a daemon thread of its own, not the loop's default executor, so neither the
     loop's shutdown nor the interpreter's exit waits on it."""
     loop = asyncio.get_running_loop()
     # The probes import their providers lazily. Done here, once, before any probe thread starts,
@@ -224,6 +226,8 @@ async def _probe_all(
     async def bounded(consumer: VaultConsumer) -> VaultTokenReading:
         done: asyncio.Future[VaultTokenReading] = loop.create_future()
         context = contextvars.copy_context()
+        named: list[str] = []
+        context.run(VAULT_TOKEN_REF_SINK.set, named.append)
 
         def deliver(reading: VaultTokenReading) -> None:
             if not done.done():  # cancelled by the bound, so nobody reads it
@@ -266,7 +270,7 @@ async def _probe_all(
         except TimeoutError:
             problem = f"the probe did not finish within {timeout:g}s (a timeout)"
             log.warning("vault privilege preflight: %s: %s", consumer.hop, problem)
-            return VaultTokenReading(problems=(problem,))
+            return VaultTokenReading(problems=(problem,), token_ref=named[0] if named else None)
 
     return list(await asyncio.gather(*(bounded(c) for c in consumers)))
 

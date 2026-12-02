@@ -460,16 +460,16 @@ def vault_hop(
     """Judge one token's self-reading against what the engine calls with it.
 
     ``unmatched`` names each other hop whose reading, or this one, carries no token reference (at
-    least: the token was unset, the client could not be built, the probe hit the bound, raised
-    past :func:`~messagefoundry.privilege_probes.read_vault_token` or found no thread), so whether
-    it holds this same token is unknown. Most failures inside the probe keep the reference. A grant
-    on a path another hop calls, other than on a Transit key's own path, then warns rather than
-    refuses, says why, and marks the hop ``partial``: had the token been compared and found shared,
-    the grant would be that hop's own and warn, so a refusal would rest on a comparison never made
-    (vault BACKLOG #4851). Not shared, the same grant refuses once both probes name their tokens,
-    so whether it refuses still turns on whether the other hop's probe finished. The probe does not
-    record which hop calls which path, so with more than two hops any unmatched hop downgrades
-    every such path.
+    least: the token was unset, the client could not be built, the probe hit the bound before it
+    named its token, raised past :func:`~messagefoundry.privilege_probes.read_vault_token` or found
+    no thread), so whether it holds this same token is unknown. Most failures inside the probe keep
+    the reference. A grant on a path another hop calls, other than on a Transit key's own path, then
+    warns rather than refuses, says why, and marks the hop ``partial``: had the token been compared
+    and found shared, the grant would be that hop's own and warn, so a refusal would rest on a
+    comparison never made (vault BACKLOG #4851). Not shared, the same grant refuses once both probes
+    name their tokens, so whether it refuses still turns on whether the other hop's probe named its
+    token. The probe does not record which hop calls which path, so with more than two hops any
+    unmatched hop downgrades every such path.
 
     Over-granted: a ``root`` policy; any capability beyond the one a configured path needs; any
     capability but ``deny`` on an administrative path the engine never calls; or, when ``shared``

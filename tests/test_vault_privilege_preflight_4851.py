@@ -268,6 +268,48 @@ async def test_a_timed_out_store_probe_does_not_refuse_the_secrets_decrypt_grant
     assert "is unknown" in secrets.detail
 
 
+async def test_a_store_probe_ended_by_the_bound_keeps_its_token_and_the_refusal_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``read_vault_token`` names its token before any network call, so a store probe the bound
+    ends there still names it, and a secrets token that differs refuses the decrypt grant."""
+    monkeypatch.setattr(vault_preflight, "vault_consumers", lambda settings: [_STORE, _KV])
+    decrypt = f"transit/decrypt/{_KEK}"
+    release = threading.Event()
+    hung = SimpleNamespace(
+        auth=SimpleNamespace(token=SimpleNamespace(lookup_self=lambda: release.wait(10) and {}))
+    )
+
+    def probe(consumer: VaultConsumer) -> VaultTokenReading:
+        if consumer.hop == "vault.store":
+            return read_vault_token(
+                lambda: "synthetic-store-token",
+                lambda: _VAULT_ADDR,
+                lambda a, t: hung,
+                lambda: {decrypt: frozenset({"update"})},
+            )
+        vault = _FakeVault(caps={_KV_PATH: ["read"], decrypt: ["update"]})
+        return _kv_reading(vault, other_required=lambda: [f"transit/keys/{_KEK}", decrypt])
+
+    store = _AuditStore()
+    try:
+        with pytest.raises(VaultPrivilegeError, match="vault.secrets"):
+            await run_vault_privilege_preflight(
+                _VAULT_SETTINGS,
+                store,
+                enforcing=True,
+                over_grant_accepted=False,
+                probe=probe,
+                probe_timeout=0.2,
+            )
+    finally:
+        release.set()
+    rows = {detail["hop"]: detail for _, detail in store.audits}
+    assert "did not finish within 0.2s" in rows["vault.store"]["detail"]
+    assert rows["vault.store"]["refused"] is False
+    assert any(r.startswith(f"{decrypt} grants update") for r in rows["vault.secrets"]["refusing"])
+
+
 def test_a_shared_token_whose_store_read_failed_reports_the_skipped_grant() -> None:
     """Report only: the grant is named as a warning, never a refusal."""
     decrypt = f"transit/decrypt/{_KEK}"

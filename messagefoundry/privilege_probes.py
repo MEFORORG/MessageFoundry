@@ -38,6 +38,7 @@ import importlib
 import logging
 import socket
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     from messagefoundry.privilege_check import VaultConsumer
 
 __all__ = [
+    "VAULT_TOKEN_REF_SINK",
     "VaultTokenReading",
     "excused_failure",
     "preload_vault_probe_imports",
@@ -109,6 +111,15 @@ class VaultTokenReading:
         """Whether both readings were taken with the same token. ``False`` when either has no
         token to compare, because its token variable was unset."""
         return self.token_ref is not None and self.token_ref == other.token_ref
+
+
+#: Where :func:`read_vault_token` hands a token's reference as soon as it has one, before any
+#: network call (vault BACKLOG #4851). The startup preflight sets it for each probe it bounds, so a
+#: probe the bound ends still names its token, and another hop's grant is judged against it rather
+#: than as a sharing nobody could tell.
+VAULT_TOKEN_REF_SINK: ContextVar[Callable[[str], None] | None] = ContextVar(
+    "vault_token_ref_sink", default=None
+)
 
 
 def _problem(text: str) -> str:
@@ -350,6 +361,8 @@ def read_vault_token(
     for p in problems:
         _problem(p)
     token_ref = hashlib.sha256(named.encode("utf-8")).hexdigest()
+    if (sink := VAULT_TOKEN_REF_SINK.get()) is not None:
+        sink(token_ref)
 
     from messagefoundry.config.tls_policy import InsecureHopRefused
 
