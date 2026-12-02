@@ -459,13 +459,17 @@ def vault_hop(
 ) -> HopPrivilege:
     """Judge one token's self-reading against what the engine calls with it.
 
-    ``unmatched`` names each other hop whose reading, or this one, carries no token to compare
-    (its probe failed, timed out or found the token unset), so whether it holds this same token is
-    unknown. A grant on a path only such a hop calls, other than on a Transit key's own path, then
-    warns rather than refuses, and says why: had the token been compared and found shared, the
-    grant would be that hop's own and warn, so a refusal would rest on a comparison never made
+    ``unmatched`` names each other hop whose reading, or this one, carries no token reference (at
+    least: the token was unset, the client could not be built, the probe hit the bound, raised
+    past :func:`~messagefoundry.privilege_probes.read_vault_token` or found no thread), so whether
+    it holds this same token is unknown. Most failures inside the probe keep the reference. A grant
+    on a path another hop calls, other than on a Transit key's own path, then warns rather than
+    refuses, says why, and marks the hop ``partial``: had the token been compared and found shared,
+    the grant would be that hop's own and warn, so a refusal would rest on a comparison never made
     (vault BACKLOG #4851). Not shared, the same grant refuses once both probes name their tokens,
-    so whether it refuses still turns on whether the other hop's probe finished.
+    so whether it refuses still turns on whether the other hop's probe finished. The probe does not
+    record which hop calls which path, so with more than two hops any unmatched hop downgrades
+    every such path.
 
     Over-granted: a ``root`` policy; any capability beyond the one a configured path needs; any
     capability but ``deny`` on an administrative path the engine never calls; or, when ``shared``
@@ -526,6 +530,7 @@ def vault_hop(
     # A path a hop holding this same token calls is that hop's grant: the shared-token loop below
     # reports it, in the warning class the owner ruling puts a shared token in.
     shared_paths = {p for other in (shared or {}).values() for p in other.required}
+    downgraded = False
     for path in reading.admin_paths:
         extra = set(reading.capabilities.get(path, ())) - {"deny"}
         if path in shared_paths or not extra:
@@ -544,6 +549,7 @@ def vault_hop(
                 what = "; that path uses another hop's key, and"
             if control and unmatched and not is_key:
                 # Shared or not is unknown: shared, this grant would be that hop's own and warn.
+                downgraded = True
                 over.append(
                     f"{path} grants {_caps(control)} on a path that uses another hop's key; it "
                     f"warns rather than refuses because whether {', '.join(unmatched)} holds this "
@@ -591,6 +597,13 @@ def vault_hop(
                 )
 
     unread = [*reading.problems, *unjudged]
+    if downgraded:
+        # Said as a part not read too, so the hop is partial and a verdict says it covers only
+        # what was read: the warning above may be a refusal once the other token is named.
+        unread.append(
+            f"whether {', '.join(unmatched)} holds this same token is unknown, so a grant on a "
+            "path another hop calls was judged as a warning only"
+        )
     if not reading.looked_up and reading.capabilities:
         # The policy names come from lookup-self, so without it a write of the token's own
         # policies was never asked about (vault BACKLOG #4851). Said, so a reading that is

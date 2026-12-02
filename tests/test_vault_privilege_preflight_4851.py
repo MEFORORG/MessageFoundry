@@ -19,6 +19,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -187,7 +188,7 @@ def test_read_or_list_on_another_hops_non_key_path_only_warns(cap: str) -> None:
     )
 
 
-@pytest.mark.parametrize("cap", ["subscribe", "Update", "update​"])
+@pytest.mark.parametrize("cap", ["subscribe", "Update", "update" + chr(0x200B)])
 def test_a_capability_nobody_recognises_on_another_hops_path_refuses(cap: str) -> None:
     """Fail closed: a string that is not read or list may call the path that uses the key."""
     decrypt = f"transit/decrypt/{_KEK}"
@@ -216,6 +217,8 @@ def test_a_store_probe_with_no_token_leaves_the_decrypt_grant_warning() -> None:
     _, secrets = _unread_store_and_secrets(None)
     assert secrets.refusing == ()
     assert "whether vault.store holds this same token is unknown" in secrets.detail
+    # Partial, so a verdict on it says it covers only what was read.
+    assert secrets.partial
     assert vault_preflight_outcome(secrets, enforcing=True, over_grant_accepted=False) is (
         PreflightOutcome.WARN
     )
@@ -519,7 +522,8 @@ class _NoThread(threading.Thread):
 async def test_a_probe_thread_that_cannot_start_only_warns_under_warn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(threading, "Thread", _NoThread)
+    # Only the module under test loses its threads; asyncio and the rest keep theirs.
+    monkeypatch.setattr(vault_preflight, "threading", SimpleNamespace(Thread=_NoThread))
     store = _AuditStore()
     [hop] = await run_vault_privilege_preflight(
         _VAULT_SETTINGS,
@@ -538,7 +542,8 @@ async def test_a_probe_thread_that_cannot_start_refuses_under_enforce(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A token nobody read is never a pass; the refusal is the preflight's own, not a raise."""
-    monkeypatch.setattr(threading, "Thread", _NoThread)
+    # Only the module under test loses its threads; asyncio and the rest keep theirs.
+    monkeypatch.setattr(vault_preflight, "threading", SimpleNamespace(Thread=_NoThread))
     with pytest.raises(VaultPrivilegeError, match="RuntimeError"):
         await run_vault_privilege_preflight(
             _VAULT_SETTINGS,
