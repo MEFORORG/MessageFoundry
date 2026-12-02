@@ -657,9 +657,10 @@ def require_ui(
                 # Audited like the gate above, before the raise and with the same client.
                 await auth.audit_mfa_denied(identity, request.url.path, client=client_ip(request))
                 refuse_flagged_lines(request)
-            refuse_deferred_origin_conflict(request)
-            if refused is not None:
+                refuse_deferred_origin_conflict(request)
                 raise refused
+            # A request the hook did not refuse keeps any deferred refusal for the write check
+            # below, which raises it after the new-address row main wrote (PR 3569 review).
         # BACKLOG #1139 (ASVS 6.3.7), the cookie mirror of the JSON gate: below the factor gate, so a
         # password-only cookie proves its factor before it chooses where notices go, and above the
         # permission loop for the same oracle reason.
@@ -1136,8 +1137,8 @@ def origin_conflict_refused_after(
     """Wrap a leg that calls ``assert_same_origin(request, after_audit=True)``: the leg runs as it
     did before vault BACKLOG #3782, writing whatever audit row it wrote then, and a deferred
     disagreeing-lines refusal (``Origin``, or the fetch-metadata lines the middleware flagged)
-    then replaces whatever it answered. A refusal the leg
-    raises itself propagates as it is. Apply it below ``public_route``; every caller that passes
+    then replaces whatever it answered. A refusal the leg raises itself propagates as it is; for
+    flagged fetch-metadata lines the middleware then replaces any but a 403 with its own. Apply it below ``public_route``; every caller that passes
     ``after_audit`` outside ``require_ui`` carries it, so an exit that forgets to raise the
     deferred refusal still ends in it.
 

@@ -514,8 +514,9 @@ async def _serve_flagged(
     """Run a flagged request's route, answering with the flag's 403 wherever the route did not
     refuse it (Lander hold on PR 3569). A route's own 403 goes out as it is: it refused, and it
     may carry headers of its own, such as a cleared session cookie. Any other answer, its headers
-    included, is dropped, so a flagged request is never served; so is a fault the route raises
-    before it answered, which is logged here and refused rather than turned into a 500."""
+    included, is dropped, so a flagged request is never served; that includes a route's own other
+    refusals, such as a 429 and its ``Retry-After``. So is a fault the route raises before it
+    answered, which is logged here by type only and refused rather than turned into a 500."""
     started = replaced = False
 
     async def wrapped(message: Message) -> None:
@@ -532,10 +533,15 @@ async def _serve_flagged(
 
     try:
         await app(scope, receive, wrapped)
-    except Exception:
+    except Exception as exc:
         if started:
             raise
-        _log.exception("a /ui route faulted on a request refused for disagreeing header lines")
+        # The type only, as the engine's own catch-all logs a fault: an exception's text may quote
+        # message content, and this log is not the secured store.
+        _log.error(
+            "a /ui route faulted (%s) on a request refused for disagreeing header lines",
+            type(exc).__name__,
+        )
         await PlainTextResponse(refusal, status_code=403)(scope, receive, send)
 
 

@@ -465,6 +465,36 @@ async def test_a_write_from_a_new_address_with_disagreeing_origin_lines_is_audit
     assert await _actions(engine, "auth.new_address_reverify_required") == 1
 
 
+@pytest.mark.parametrize("lines", ["origin", "mode"])
+async def test_a_pending_check_routes_write_from_a_new_address_keeps_its_row(
+    engine: Engine, lines: str
+) -> None:
+    """RED when: a route with its own pending check refuses a signed-in session's write with
+    disagreeing ``Origin`` or ``Sec-Fetch-Mode`` lines at that check, though the session is not
+    pending, so the ``auth.new_address_reverify_required`` row main wrote is lost; or the request
+    is let through."""
+    service = await _service(engine)
+    await provision(service, "op", [Role.OPERATOR.value])
+    app = create_app(engine, auth=service, serve_ui=True, webauthn_rp_from_request=True)
+
+    def browser(ip: str) -> httpx.AsyncClient:
+        transport = httpx.ASGITransport(app=app, client=(ip, 51000))
+        return httpx.AsyncClient(transport=transport, base_url="http://t")
+
+    async with browser(_SIGN_IN_IP) as home:
+        r = await home.post("/ui/login", data={"username": "op", "password": PW})
+        assert r.status_code == 303, r.text
+        token = home.cookies.get("mf_session")
+    assert token is not None
+    headers = _origins(True) if lines == "origin" else _MODES
+    async with browser(_ELSEWHERE_IP) as away:
+        away.cookies.set("mf_session", token)
+        r = await away.post(_REVOKE_OTHERS, headers=headers)
+    refusal = _REFUSAL if lines == "origin" else _MODE_REFUSAL
+    assert r.status_code == 403 and refusal in r.text, (r.status_code, r.text)
+    assert await _actions(engine, "auth.new_address_reverify_required") == 1
+
+
 async def test_a_right_password_with_two_session_cookies_is_refused_before_the_sign_in(
     engine: Engine,
 ) -> None:
