@@ -39,6 +39,7 @@ from messagefoundry.store.row_seal import (
     TRANSIT_OUTAGE_SUBJECT,
     UNVERIFIABLE_SUBJECT_PREFIX,
     USER_KIND,
+    RowSealUnverifiableError,
     TransitSealUnavailableError,
     TransitSealUnverifiableError,
 )
@@ -236,6 +237,92 @@ async def test_an_account_the_check_cannot_read_is_not_audited_as_a_wrong_passwo
     monkeypatch.setattr(service, "_load_user", gone)
     await service.verify_current_password(out.identity, _PASSWORD, token=out.token)
     assert await _failed_reasons(sealed) == ['{"reason": "account_unavailable"}']
+
+
+@pytest.mark.parametrize(
+    ("refusal", "raised"),
+    [
+        (TransitSealUnverifiableError(USER_KIND, 1, 2), UserSealRefused),
+        (TransitSealUnavailableError(), TransitSealUnavailableError),
+    ],
+)
+async def test_a_refusal_at_the_re_proof_s_own_read_is_answered(
+    sealed: MessageStore,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: Exception,
+    raised: type[Exception],
+) -> None:
+    """The first read passes; Vault transit refuses the re-proof's own read of the record. It is
+    answered as the first read's refusal is: reported and refused, or paged, never a raw error."""
+    service = await _account(sealed)
+    out = await service.login("bob", _PASSWORD)
+    assert out.ok and out.identity is not None and out.token is not None
+    fault = _SealFault(monkeypatch)
+    pages = _pages(sealed)
+    real_checked = service.checked_user
+
+    async def checked(user_id: str) -> Any:
+        found = await real_checked(user_id)
+        fault.armed = refusal
+        return found
+
+    monkeypatch.setattr(service, "checked_user", checked)
+    with pytest.raises(raised):
+        await service.verify_current_password(out.identity, _PASSWORD, token=out.token)
+    if raised is UserSealRefused:
+        assert len(await sealed.list_audit(action=AUTHORITY_SEAL_UNVERIFIABLE_ACTION)) == 1
+    else:
+        assert pages == [TRANSIT_OUTAGE_SUBJECT]
+    assert await _failed_reasons(sealed) == []
+
+
+async def test_a_right_password_on_an_account_gone_after_the_verify_is_not_a_wrong_one(
+    sealed: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = await _account(sealed)
+    out = await service.login("bob", _PASSWORD)
+    assert out.ok and out.identity is not None and out.token is not None
+    real_load = service._load_user
+    reads: list[str] = []
+
+    async def gone_after_the_verify(user_id: str) -> Any:
+        reads.append(user_id)
+        if len(reads) == 2:  # the re-proof's read after the verify
+            await sealed.delete_user(user_id)
+        return await real_load(user_id)
+
+    monkeypatch.setattr(service, "_load_user", gone_after_the_verify)
+    await service.verify_current_password(out.identity, _PASSWORD, token=out.token)
+    assert len(reads) == 2
+    assert await _failed_reasons(sealed) == ['{"reason": "account_unavailable"}']
+
+
+@pytest.mark.parametrize(
+    ("refusal", "status"),
+    [(RowSealUnverifiableError(USER_KIND, "u1"), 423), (TransitSealUnavailableError(), 503)],
+)
+async def test_a_refusal_at_the_change_s_write_is_answered_on_the_route(
+    engine: Engine,
+    sealed: MessageStore,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: Exception,
+    status: int,
+) -> None:
+    """Past both checks, the change's own store write is refused: the route answers it too."""
+    service = await _account(sealed)
+    pages = _pages(sealed)
+
+    async def refused(_uid: str, **_kwargs: Any) -> bool:
+        raise refusal
+
+    monkeypatch.setattr(sealed, "set_password", refused)
+    r = await _post_change(engine, service)
+    assert r.status_code == status, r.text
+    if status == 423:
+        assert r.json()["detail"] == USER_SEAL_REFUSED
+    else:
+        assert "Retry-After" in r.headers and pages == [TRANSIT_OUTAGE_SUBJECT]
+    assert await _changed_rows(sealed) == []
 
 
 async def test_an_outage_at_the_change_s_passkey_read_is_paged(

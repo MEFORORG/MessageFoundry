@@ -14433,15 +14433,18 @@ class AuthService:
             )
 
     @asynccontextmanager
-    async def _password_change_seal_answers(self, user_id: str) -> AsyncIterator[None]:
-        """Answer a Vault transit refusal of the caller's own record met inside a step of the
+    async def _password_change_seal_answers(
+        self, user_id: str, step: str = "password change"
+    ) -> AsyncIterator[None]:
+        """Answer a Vault transit refusal of the caller's own record met inside ``step`` of the
         password change, its two checks before it included (BACKLOG #5902, #8262), as
         :meth:`checked_user` answers one. A record Transit cannot verify, at a read or at the store
         write, is reported by :meth:`_user_seal_unverifiable` and raised as
         :class:`UserSealRefused`, which ``POST /me/password`` answers 423. An Outage is paged by
-        :meth:`_user_seal_outage` and raised unchanged, which the route answers 503. Wrap only
-        reads that do not page an Outage themselves, so none is paged twice: :meth:`checked_user`
-        already pages its own. An unverifiable row of another kind is raised unchanged."""
+        :meth:`_user_seal_outage`, naming ``step`` as the operation refused, and raised unchanged,
+        which the route answers 503. Wrap only reads that do not page an Outage themselves, so
+        none is paged twice: :meth:`checked_user` already pages its own. An unverifiable row of
+        another kind is raised unchanged."""
         try:
             yield
         except (TransitSealUnverifiableError, RowSealUnverifiableError) as exc:
@@ -14450,7 +14453,7 @@ class AuthService:
             await self._user_seal_unverifiable(user_id, exc)
             raise UserSealRefused(USER_SEAL_REFUSED) from exc
         except TransitSealUnavailableError:
-            self._user_seal_outage("password change")
+            self._user_seal_outage(step)
             raise
 
     async def identity_for_checked_user(self, user: VerifiedUser) -> Identity:
@@ -16123,7 +16126,8 @@ class AuthService:
         :class:`~messagefoundry.store.row_seal.TransitSealUnavailableError`, paged. The later reads
         of the check answer Transit's refusals the same way (:meth:`_password_change_seal_answers`).
         A record that starts to fail, or an account deleted, after that first read is audited
-        ``reason=account_unavailable`` and answered ``WRONG``."""
+        ``reason=account_unavailable`` and answered ``WRONG``, unless the password was checked and
+        found wrong first, which stays ``bad_password``."""
         if token is None:
             # No session to charge a failure to, so no budget: refuse without verifying. Held apart
             # from a revocation in the audit row, because nothing was revoked.
@@ -16136,7 +16140,7 @@ class AuthService:
             return CurrentPasswordCheck.SESSION_ENDED
         # Raises UserSealRefused for a record that fails, reported, and pages an Outage itself.
         await self.checked_user(identity.user_id)
-        async with self._password_change_seal_answers(identity.user_id):
+        async with self._password_change_seal_answers(identity.user_id, "current-password check"):
             if await self._temporary_credential_lapsed(
                 identity, token=token, client=client, password_checked=False
             ):
@@ -18113,7 +18117,7 @@ class AuthService:
             log=_log,
             message="the auth.password_changed row of a committed password change of account %s"
             " could not be written",
-            args=(identity.user_id,),
+            args=(scrub_log_argument(identity.user_id),),
             errors=audit_write_errors(),
             defects=AUDIT_WRITE_DEFECTS,
         )
@@ -18129,12 +18133,15 @@ class AuthService:
         check and at its re-judge after a write that matched no row. A row deleted meanwhile takes
         its factors with it, so it reads as one with no way past; it raises ``ValueError("no such
         user")``, as gone, not :class:`FactorEnrolmentRequired` (BACKLOG #5902)."""
+        gone = False
         try:
             await self._refuse_rotation_without_way_past(user)
         except FactorEnrolmentRequired:
             if await self.checked_user(user_id) is not None:
                 raise
-            raise ValueError("no such user") from None
+            gone = True
+        if gone:
+            raise ValueError("no such user")
 
     async def _refuse_rotation_without_way_past(self, user: VerifiedUser) -> None:
         """The rotation's early refusal, before the argon2 hash: raise
@@ -18309,7 +18316,9 @@ class AuthService:
         (:meth:`_password_change_seal_answers`, BACKLOG #8262); ``POST /me/password`` answers them
         423 and 503. A record that fails its seal reads as no account here, so the answer is
         ``False`` and the current-password check refuses it."""
-        async with self._password_change_seal_answers(identity.user_id):
+        async with self._password_change_seal_answers(
+            identity.user_id, "password-change enrolment check"
+        ):
             user = await self._load_user(identity.user_id)
             return (
                 user is not None
