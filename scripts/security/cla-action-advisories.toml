@@ -275,15 +275,19 @@ package = "browserslist"
 id = "GHSA-3xgq-45jj-v275"
 package = "cross-spawn"
 
-# TRIAGED 2026-12-01 by Claude, Lander seat, by the 2026-11-05 paragraph in the header:
+# TRIAGED 2026-12-02 by Claude, Lander seat, by the 2026-11-05 paragraph in the header:
 # GHSA-ghv9-86vm-4v8m (cross-spawn, Windows-only command injection when spawning batch files).
-# NOT DEV-ONLY; ABSENT FROM THE BUNDLE, on the cross-spawn 6.0.5/7.0.3 nodes and probes of the
-# GHSA-3xgq-45jj-v275 triage above, re-run on dist/index.js at engine commit 3b5058df47c:
-# child_process, spawn(, hookChildProcess, verifyENOENT, joinCmd, windowsRelease, osName each 0;
-# control 2. cla.yml runs on ubuntu-latest only, so it is also not reachable by OS. No fix applied:
-# the bundle cannot be rebuilt here. ACCEPTED 2026-12-01 (decision d20261202T020647615-e94aba),
-# decided by the Lander under the owner's delegation of 2026-12-01, and by the ruling of 2026-11-05
-# (d20261105T044506837-0038dd).
+# GitHub rates it critical; patched in cross-spawn 6.0.7 and 7.1.0. NOT DEV-ONLY; ABSENT FROM THE
+# BUNDLE, on the cross-spawn 6.0.5/7.0.3 nodes and the chain the GHSA-3xgq-45jj-v275 triage above
+# traces. Counted in dist/index.js at engine commit 3b5058df47c, each 0. Re-run in the gate test:
+# hookChildProcess, verifyENOENT, joinCmd, windowsRelease, osName and child_process. Counted once
+# by hand and NOT re-run by the gate test: spawn(, parseNonShell, resolveCommand, escapeArgument,
+# handleArgs and npmRunPath. The @actions/core control returned 2. cla.yml runs on ubuntu-latest
+# only, so it is also not reachable by OS. No fix applied: the bundle cannot be rebuilt here.
+# ACCEPTED 2026-12-02 by the Lander under the owner's delegation of 2026-12-02 (asked "Reply A, B
+# or /driver on the vendored CLA action's cross-spawn advisory", the owner answered "/driver"),
+# decision d20261202T020647615-e94aba, after a fresh-context adversarial review. The entry meets
+# the same absent-from-the-bundle test the 2026-11-05 paragraph describes.
 
 [[advisory]]
 id = "GHSA-ghv9-86vm-4v8m"
