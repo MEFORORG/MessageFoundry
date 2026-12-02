@@ -1729,7 +1729,10 @@ poll/write shape against a remote server, selected by an internal `protocol` set
   server reads as an unknown host, not as a weak key; under the dev escape, which accepts an
   unknown key, the floor runs before the key is accepted, so a weak key is never pinned. If a
   paramiko release ever skipped these checks, a backstop refuses the session after login, and its
-  text says the credential was sent. The refusal is `SFTP server presented an RSA-1024 host key,
+  text says what the login sent: that the password was sent and should be rotated where only a
+  password is configured, that it may have been sent where a key and a password both are, and
+  that no password was sent for a key-only login, which sends the server only the public key and
+  a signature bound to that session. The refusal is `SFTP server presented an RSA-1024 host key,
   below the 2048-bit floor for a server host key`, with the fix. **Line order in `known_hosts`
   matters:** paramiko asks the server for the key type of the first line it finds for the host, so
   a weak line above a strong one makes the server present the weak key, and the connection is
