@@ -1021,13 +1021,13 @@ which a probe fails to read an entry. Nothing resolves it automatically. Resolve
 WARNING lines that name each faulting account stop.
 
 A configuration refusal opens its own `ad_reconcile_aborted` instance as well, with reason
-`directory_misconfigured` and source `directory-reconciler-misconfigured` (BACKLOG #3010). The
-reconciler raises it on every pass in which the directory refuses a search with noSuchObject,
-invalidDNSyntax or insufficientAccessRights, as a deleted or moved search base does, or refuses the
-service-account bind with one of those codes or invalidCredentials, as a wrong or expired service
-password or a locked `[auth].ad_bind_dn` account does. A refused service-account bind raises
-under its own source, `directory-reconciler-service-bind`, with the same reason, so suspending
-one source's instance does not mute the other. Before #3010 such a base read as
+`directory_misconfigured` (BACKLOG #3010). The reconciler raises it on every pass in which the
+directory refuses a search with noSuchObject, invalidDNSyntax or insufficientAccessRights, as a
+deleted or moved search base does, under the source `directory-reconciler-misconfigured`. It
+raises it under the source `directory-reconciler-service-bind` on every pass in which the
+directory refuses the service-account bind with one of those codes or invalidCredentials, as a
+wrong or expired service password or a locked `[auth].ad_bind_dn` account does, and under both
+sources on a pass that saw both. Before #3010 such a base read as
 "not found" for every account. Nothing resolves it automatically either. A search base changes only
 on a restart, and so does the service password: the engine reads `[auth].ad_bind_password` or
 `[auth].ad_bind_password_secret` once, at start. Resolve the alert by hand once the base or the

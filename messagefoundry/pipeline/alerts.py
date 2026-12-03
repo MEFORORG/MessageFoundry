@@ -834,7 +834,8 @@ class AlertSink(Protocol):
 
         ``name`` labels the source: ``"directory-reconciler"`` for the breaker,
         ``"directory-reconciler-referral"`` for a referral, ``"directory-reconciler-probe-fault"``
-        for a probe fault, ``"directory-reconciler-misconfigured"`` for a configuration refusal,
+        for a probe fault, ``"directory-reconciler-misconfigured"`` for a configuration refusal of
+        a search, ``"directory-reconciler-service-bind"`` for one of the service-account bind,
         ``"directory-reconciler-paging:<username>"`` for a paging refusal,
         ``"directory-reconciler-outage"`` for a lasting outage, and
         ``"directory-reconciler-unreached:<username>"`` for an unreached account, or

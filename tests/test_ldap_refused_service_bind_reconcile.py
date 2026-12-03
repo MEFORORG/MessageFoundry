@@ -47,6 +47,7 @@ from messagefoundry.auth.reconcile import (
 )
 from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
 from tests.test_ad_user_account_control import (
+    _AUTH,
     _alive,
     _audited,
     _pass,
@@ -218,21 +219,19 @@ async def test_a_refused_service_bind_still_pages_while_the_search_refusal_is_su
         )
         plan = await _pass(service, sink)
         assert plan.aborted == MISCONFIGURED_ABORT
+        # THE CONTROL: the suspend mutes what it names, a search refusal's page.
+        sink.ad_reconcile_aborted(
+            "directory-reconciler-misconfigured",
+            reason=MISCONFIGURED_ABORT,
+            probed=1,
+            detail="search refused",
+        )
         await _drain(sink)
         assert [
             (e["connection"], e["reason"])
             for e in transport.events
             if e["type"] == "ad_reconcile_aborted"
         ] == [("directory-reconciler-service-bind", MISCONFIGURED_ABORT)]
-
-
-class _Auth:
-    """The latched messages :func:`_alert_reconcile_plan` reads, none latched."""
-
-    directory_reconcile_alert = None
-    directory_reconcile_referral = None
-    directory_reconcile_misconfigured = None
-    directory_reconcile_fault = None
 
 
 @pytest.mark.parametrize(
@@ -274,5 +273,5 @@ def test_each_refusal_raises_under_its_own_source(
     assert (plan.refused_bind, plan.refused_search) == (bind, search)
     assert (plan.aborted == MISCONFIGURED_ABORT) is not answered
     sink = _Sink()
-    _alert_reconcile_plan(plan, _Auth(), sink)  # type: ignore[arg-type]
+    _alert_reconcile_plan(plan, _AUTH, sink)  # type: ignore[arg-type]
     assert [e[1] for e in sink.events if e[0] == "ad_reconcile_aborted"] == sources
