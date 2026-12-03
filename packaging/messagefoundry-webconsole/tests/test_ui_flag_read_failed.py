@@ -133,16 +133,19 @@ console.log(JSON.stringify({
 """
 
 
+def _argv(
+    flagged_only: bool,
+    values: tuple[str, ...] = ("1", "0", "unknown"),
+    steps: tuple[str | dict[str, str], ...] = ("click",),
+) -> tuple[str, str, str]:
+    return json.dumps(values), json.dumps(flagged_only), json.dumps(steps)
+
+
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Write the harness once and pay the first-launch cost on it, outside the run bound."""
-    return write_and_warm(
-        tmp_path_factory.mktemp("flag_read_failed"),
-        _HARNESS,
-        json.dumps(["1", "0", "unknown"]),
-        "true",
-        json.dumps(["click"]),
-    )
+    """The harness, written once and warmed by ``write_and_warm``."""
+    path = tmp_path_factory.mktemp("flag_read_failed")
+    return write_and_warm(path, _HARNESS, *_argv(flagged_only=True))
 
 
 def _run_app_js(
@@ -155,9 +158,7 @@ def _run_app_js(
 ) -> dict[str, Any]:
     if query:
         steps = ({"query": query}, *steps)
-    result: dict[str, Any] = json.loads(
-        run_harness(harness, json.dumps(values), json.dumps(flagged_only), json.dumps(steps))
-    )
+    result: dict[str, Any] = json.loads(run_harness(harness, *_argv(flagged_only, values, steps)))
     return result
 
 

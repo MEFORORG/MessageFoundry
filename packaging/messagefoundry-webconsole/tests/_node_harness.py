@@ -68,16 +68,32 @@ def needs_node[F: Callable[..., object]](test: F) -> F:
     return test
 
 
-def run_harness(harness: Path, *args: str) -> str:
-    """Run ``harness`` over the real app.js with ``args`` and return its last stdout line."""
+def _launch(
+    harness: Path, args: tuple[str, ...], timeout: float
+) -> subprocess.CompletedProcess[str]:
+    # One launch shape for the warm-up and the runs, so the warm-up pays the cost the runs would.
     assert NODE is not None
-    proc = subprocess.run(
+    return subprocess.run(
         [NODE, str(harness), str(APP_JS), *args],
         capture_output=True,
         text=True,
-        timeout=RUN_TIMEOUT_S,
+        timeout=timeout,
         check=False,
     )
+
+
+def run_harness(harness: Path, *args: str) -> str:
+    """Run ``harness`` over the real app.js with ``args`` and return its last stdout line.
+
+    A run that passes but takes longer than COLD_START_WARN_S warns with its time, so a stall that
+    lands after the warm-up -- the case the first-launch inference above cannot cover -- leaves a
+    measurement even when it stays inside the bound.
+    """
+    started = time.monotonic()
+    proc = _launch(harness, args, RUN_TIMEOUT_S)
+    elapsed = time.monotonic() - started
+    if elapsed > COLD_START_WARN_S:
+        warnings.warn(f"node harness run took {elapsed:.1f} s", stacklevel=2)
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip().splitlines()[-1]
 
@@ -92,16 +108,9 @@ def write_and_warm(directory: Path, source: str, *args: str) -> Path:
     """
     path = directory / "harness.js"
     path.write_text(source, encoding="utf-8")
-    assert NODE is not None
     started = time.monotonic()
     try:
-        proc = subprocess.run(
-            [NODE, str(path), str(APP_JS), *args],
-            capture_output=True,
-            text=True,
-            timeout=COLD_START_TIMEOUT_S,
-            check=False,
-        )
+        proc = _launch(path, args, COLD_START_TIMEOUT_S)
         outcome = "ok" if proc.returncode == 0 else f"exit {proc.returncode}"
     except subprocess.TimeoutExpired:
         outcome = "still running at the bound, killed; the real cost is longer"

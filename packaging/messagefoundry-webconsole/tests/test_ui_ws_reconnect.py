@@ -93,8 +93,7 @@ def _run(scenario: list[str], harness: Path) -> list[int]:
 
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Write the harness once and pay the first-launch cost on it, outside the run bound. An empty
-    scenario still loads app.js, so a fault at load fails every test under its own bound instead."""
+    """The harness, written once and warmed by ``write_and_warm`` on an empty scenario."""
     return write_and_warm(tmp_path_factory.mktemp("ws_reconnect"), _HARNESS, "[]")
 
 
