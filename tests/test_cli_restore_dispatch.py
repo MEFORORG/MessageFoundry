@@ -141,6 +141,26 @@ def _refusal(capsys) -> str:
     return captured.err
 
 
+def _cleanup_report(capsys, dest: Path | None = None) -> str:
+    """The report of a restore that COMPLETED but whose staging teardown failed (BACKLOG #5097),
+    returning its stderr half.
+
+    Not a refusal, so not :func:`_refusal`: the restore is in place, so stdout carries the same
+    summary a whole restore prints, the restored path, the session count and the re-apply notice,
+    and stderr carries the leftover under a header that does not say the restore failed."""
+    captured = capsys.readouterr()
+    _assert_phi_free(captured.out, captured.err)
+    if dest is not None:
+        assert f"RESTORED, CLEANUP FAILED: restored {dest}" in captured.out, captured.out
+        assert "newest audit row in it" in captured.out, captured.out
+    else:  # the config-only route
+        assert "RESTORED, CLEANUP FAILED: restored the config bundle" in captured.out
+    assert RESTORE_ROLLBACK_NOTICE in captured.out, captured.out
+    assert "restore failed" not in captured.err, captured.err
+    assert "restore cleanup failed (cleanup): the restore completed, but" in captured.err
+    return captured.err
+
+
 def _assert_phi_free(out: str, err: str) -> None:
     """Neither stream carries PHI.
 
@@ -1025,11 +1045,11 @@ def test_restore_keeps_a_whole_restore_when_its_staging_teardown_fails(
         mp.setattr(dr_backup, "_empty_files_in_place", lambda staging: ["archive.tar"])
         mp.setattr(dr_backup, "_discard_partial_restore", spy)
         rc = main(_restore_argv(archive, toml, dest, config_dest))
-    # Reported, as a refusal line and not a traceback, under a kind that does not say the restore
-    # failed -- because it did not.
+    # Reported as what it restored, then the leftover under a header that does not say the
+    # restore failed -- because it did not (BACKLOG #5097).
     assert rc == 1
-    err = _refusal(capsys)
-    assert "restore failed (cleanup)" in err and "staging directory" in err, err
+    err = _cleanup_report(capsys, dest)
+    assert "staging directory" in err, err
     # The restore is whole, and no rollback ran. Two detectors on one event: the spy records a
     # rollback whether or not it deleted anything, and the file check catches one the spy missed.
     assert dest.is_file() and (config_dest / "feed.py").is_file()
@@ -2136,8 +2156,8 @@ def test_a_whole_restore_whose_staged_name_survives_is_never_truncated(
         _hold(mp, _is_staged_store)
         mp.setattr(dr_backup, "_truncate_unfollowed", _truncate_ignoring_links)
         rc = main(["restore", archive, "--to", str(dest), "--service-config", toml])
-    err = _refusal(capsys)
-    assert rc == 1 and "restore failed (cleanup)" in err, err
+    err = _cleanup_report(capsys, dest)
+    assert rc == 1, err
     assert "extracted_store.db (the restored store, not truncated)" in err, err
     assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
     (leftover,) = dest.parent.glob("mefor-restore-*")
@@ -2185,7 +2205,7 @@ def test_a_later_sweep_never_touches_a_staged_store_an_earlier_restore_spared(
         _restore_staging_that_cannot_be_removed(mp)
         _hold(mp, _is_staged_store)
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) == 1
-    assert "restore failed (cleanup)" in _refusal(capsys)
+    _cleanup_report(capsys, dest)
     (leftover,) = dest.parent.glob("mefor-restore-*")
     staged = leftover / "extracted_store.db"
     size = staged.stat().st_size
@@ -2990,7 +3010,7 @@ def test_a_release_whose_spare_check_raises_still_unlocks_and_tears_down(
         mp.setattr(dr_backup, "_spare_records", fails)
         mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", ())
         assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) == 1
-    assert "restore failed (cleanup)" in _refusal(capsys)
+    _cleanup_report(capsys, dest)
     assert any("could not check its spares" in m for m in errors.messages), errors.messages
     (leftover,) = dest.parent.glob("mefor-restore-*")
     # The teardown ran: the archive was emptied and the directory re-marked for the next sweep.
@@ -3466,3 +3486,154 @@ def test_restore_refuses_a_snapshot_with_no_table(tmp_path: Path) -> None:
     # Against nonzero counts the same file is data loss, and the reason must still say so.
     with pytest.raises(dr_backup.BackupError, match=_MISMATCH):
         dr_backup._verify_extracted_store(snap, {"row_counts": {"messages": 5, "queue": 0}})
+
+
+def test_a_completed_restore_whose_cleanup_fails_reports_what_it_restored_in_json(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097: a cleanup failure after a whole placement used to read "restore failed
+    # (cleanup)", with no audit time, session count or re-apply notice, so a scripted caller had
+    # nothing telling it the restored store's rolled-back accounts needed review. The error object
+    # now carries the whole restore's own summary beside the leftover.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    with pytest.MonkeyPatch.context() as mp:
+        _restore_staging_that_cannot_be_removed(mp)
+        _hold(mp, _is_staged_store)
+        rc = main(["restore", archive, "--to", str(dest), "--service-config", toml, "--json"])
+    captured = capsys.readouterr()
+    _assert_phi_free(captured.out, captured.err)
+    assert rc == 1
+    payload = _json_line(captured.out)
+    assert payload["code"] == "cleanup"
+    assert payload["error"].startswith(
+        "restore cleanup failed (cleanup): the restore completed, but"
+    ), payload
+    restored = payload["restored"]
+    assert restored["store"] == str(dest)
+    assert restored["rollback_notice"] == RESTORE_ROLLBACK_NOTICE
+    assert restored["sessions_revoked"] == 0
+    assert "last_audit_at" in restored and "archive_created_at" in restored
+    assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
+    (leftover,) = dest.parent.glob("mefor-restore-*")
+    shutil.rmtree(leftover)
+
+
+def test_an_os_error_the_primitive_does_not_translate_is_a_refusal_line(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097: `_restore` had no OSError arm, so an OSError met before the staging starts,
+    # such as a --config-to directory the restore may not list, reached the dispatch floor's
+    # uncaught-exception line rather than a refusal line naming the restore.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError(13, "Access is denied", str(dest))
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(dr_backup, "_refuse_existing_destination", unreadable)
+        rc = main(["restore", archive, "--to", str(dest), "--service-config", toml])
+    err = _refusal(capsys)
+    assert rc == 1
+    assert "error: restore failed (os): PermissionError" in err, err
+    assert "uncaught exception" not in err, err
+    assert not dest.exists()
+
+
+def test_a_completed_config_only_restore_whose_cleanup_fails_reports_the_bundle(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097, the config-only route: the bundle is in place, so the report names it and the
+    # re-apply notice before the leftover, as the store route does.
+    db = tmp_path / "msg.db"
+    asyncio.run(_seed_store(db, key_b64))
+    toml = _service_toml(tmp_path, key_b64=key_b64)
+    backup_argv = ["backup", "--config", _config_dir(tmp_path), "--service-config", toml]
+    backup_argv += ["--db", str(db), "--destination", str(tmp_path / "backups")]
+    assert main([*backup_argv, "--config-only", "--json"]) == 0
+    archive = _json_line(capsys.readouterr().out)["archive"]
+    config_dest = tmp_path / "bundle"
+    with pytest.MonkeyPatch.context() as mp:
+        _restore_staging_that_cannot_be_removed(mp)
+        mp.setattr(dr_backup, "_empty_files_in_place", lambda staging: ["archive.tar"])
+        argv = ["restore", archive, "--config-to", str(config_dest), "--service-config", toml]
+        rc = main(argv)
+    assert rc == 1
+    err = _cleanup_report(capsys)
+    assert f"the config bundle at {config_dest}" in err, err
+    assert (config_dest / "feed.py").is_file()
+    (leftover,) = tmp_path.glob("mefor-restore-*")
+    shutil.rmtree(leftover)
+
+
+def test_a_restore_whose_rollback_handler_raises_never_reports_a_completed_restore(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #5097: where the failure handler raised before its own staging release, the
+    # `finally`'s release was the first, and its leftover was reported as "the restore completed
+    # ... Intact: the restored store", while the outer `finally` rolled that store back. The
+    # leftover is now noted on the real failure, the teardown's own ERROR line names it, and no
+    # completed restore is claimed.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    real_spare_of = dr_backup._spare_of
+    calls: list[int] = []
+
+    def spare_of_fails_once(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("synthetic failure in the rollback handler")
+        return real_spare_of(*args, **kwargs)  # type: ignore[arg-type]
+
+    errors = _ErrorRecords()
+    with pytest.MonkeyPatch.context() as mp, errors.on(dr_backup.log):
+        _restore_staging_that_cannot_be_removed(mp)
+        mp.setattr(dr_backup, "_empty_files_in_place", lambda staging: ["archive.tar"])
+        mp.setattr(dr_backup, "_MAX_CONFIG_MEMBERS", 1)
+        mp.setattr(dr_backup, "_spare_of", spare_of_fails_once)
+        rc = main(_restore_argv(archive, toml, dest, tmp_path / "bundle"))
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "the restore completed" not in captured.out + captured.err, captured.err
+    assert "cleanup" not in captured.err, captured.err
+    assert not dest.exists(), "the placed store was not rolled back"
+    (leftover,) = dest.parent.glob("mefor-restore-*")
+    # One ERROR line for the one leftover: the teardown's, naming the directory.
+    named = [m for m in errors.messages if leftover.name in m and "could not be removed" in m]
+    assert len(named) == 1, errors.messages
+    shutil.rmtree(leftover)
+
+
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_a_cleanup_report_whose_stdout_fails_still_names_the_leftover_on_stderr(
+    tmp_path, key_b64, capsys, as_json
+) -> None:
+    # BACKLOG #5097 review: the stdout guard caught only OSError, so a closed stream's ValueError
+    # skipped the stderr line naming the staging directory, and the failure was dropped unlogged.
+    # Under --json there was no guard at all. The re-apply notice now reaches stderr too.
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    closed = io.StringIO()
+    closed.close()
+    warnings = _ErrorRecords()
+    warnings.setLevel(logging.WARNING)
+    cli_log = logging.getLogger("messagefoundry.__main__")
+    with pytest.MonkeyPatch.context() as mp, warnings.on(cli_log):
+        _restore_staging_that_cannot_be_removed(mp)
+        _hold(mp, _is_staged_store)
+        # Since 3.14, argparse's colour check (_colorize.can_colorize) may probe sys.stdout's tty
+        # while the parser is built, and a closed stream raises there before the command runs, at
+        # least off Windows. NO_COLOR makes it return before that probe, even under -E or -I.
+        mp.setenv("NO_COLOR", "1")
+        mp.setattr(sys, "stdout", closed)
+        argv = ["restore", archive, "--to", str(dest), "--service-config", toml]
+        rc = main([*argv, "--json"] if as_json else argv)
+    err = capsys.readouterr().err
+    assert rc == 1
+    assert "error: restore cleanup failed (cleanup): the restore completed, but" in err, err
+    assert RESTORE_ROLLBACK_NOTICE in err, err
+    assert "uncaught exception" not in err, err
+    assert any("did not reach stdout" in m for m in warnings.messages), warnings.messages
+    (leftover,) = dest.parent.glob("mefor-restore-*")
+    shutil.rmtree(leftover)
