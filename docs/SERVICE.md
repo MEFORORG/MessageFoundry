@@ -550,9 +550,14 @@ can be lost:
   would write for the phases it finished can be lost. The stop that ran out logs an ERROR saying
   so; a second stop call that joined it and ran out of its own time, cancelled or not, logs a
   WARNING. A cancel of the engine's stop during this wait is held and raised once the store has
-  closed, except at least when a stop step that runs before the store's guarded teardown fails
-  first: the stop then ends on that failure without closing the store, as it does when no cancel
-  came.
+  closed, and the message graph's stop still runs first. The engine's other stop steps are
+  guarded the same way. With a message graph, at least these leave the store open: a cancel,
+  `KeyboardInterrupt` or `SystemExit` that leaves a step before the graph's stop, except a cancel
+  during this wait; a cancel requested before the stop, unless this wait is the first step; a
+  failed or cancelled graph stop, when a listener may still be live. The first two never begin the
+  graph's stop, but the remaining earlier steps run and can hold the stop. After a swallowed cancel
+  the graph's stop and the close run, unless a later step also ends cancelled. An inbound that will
+  not stop holds the graph's stop.
 - **A CRL reload pass in flight** gets at most about 1.8 s at the 3 s minimum, or about 0.8 s
   while a config write is still running, and less when an earlier stop step was slow, down to the
   same 0.1 s. When the budget cuts the pass, it is abandoned with a WARNING; a cancel of the stop

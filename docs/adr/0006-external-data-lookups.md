@@ -296,6 +296,13 @@ first-ever reference-row key-rotation tests on all three backends.
   Server `write_reference_snapshot` now refuses such a snapshot before its transaction with
   `ReferenceKeyCollision`, naming the two keys by ordinal only. The sync still fails and alerts
   every interval, and the last-good snapshot stays active, as it did when the INSERT failed.
+  **AMENDED 2026-12-01 (BACKLOG #6613):** the refusal moved to
+  `store/reference_keys.py`, which SQLite and Postgres call too, so a set breaking that rule
+  fails the same way on every backend; the column widths above stay SQL Server's own. It also
+  refuses a key holding U+0000, which Postgres text cannot store, or a surrogate code point, which
+  no backend stores, as a `ReferenceSnapshotRefused`, the collision's base class. A set name that
+  ends in a space or holds either is refused at load. A SQL Server open warns, repairing nothing,
+  when the `reference` or `reference_version` key columns are not binary.
 - **Encryption at rest.** Values are `cipher.encrypt(json.dumps(v))` (`mfenc`), covered by **both**
   `reencrypt_to_active` (key rotation) **and** `_encrypt_existing_rows` (the no-key→key migration
   pass). The migration pass is required because "born encrypted" is false: under a no-key deployment

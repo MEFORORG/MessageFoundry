@@ -582,9 +582,12 @@ INVENTORY: dict[str, frozenset[str]] = {
     "messagefoundry/store/sealed_cache.py": frozenset({"messagefoundry.store.crypto"}),
     # BACKLOG #2592: row integrity seals. hmac = HMAC-SHA256 over a typed row encoding under a key
     # derived (HKDF, through the store.crypto seam) from the store key's authorization root; hashlib =
-    # the SHA-256 the HMAC runs over; compare_digest for the constant-time verify.
+    # the SHA-256 the HMAC runs over; compare_digest for the constant-time verify. Vault BACKLOG
+    # #8202: to tell a Transit seal Outage that met a gateway or server timeout reply (HTTP 408 or
+    # 504) from one Vault answered, it reads the error with keyprovider_vault's timeout-reply test;
+    # it makes no Vault call through that module.
     "messagefoundry/store/row_seal.py": frozenset(
-        {"hashlib", "hmac", "messagefoundry.store.crypto"}
+        {"hashlib", "hmac", "messagefoundry.store.crypto", "messagefoundry.store.keyprovider_vault"}
     ),
     # BACKLOG #2593: builds the AES-GCM associated data a queue payload cell is sealed under (the
     # row's routing fields) and opens the cell through the store cipher seam. No key of its own.
@@ -834,10 +837,11 @@ INVENTORY: dict[str, frozenset[str]] = {
             "messagefoundry.store.keyprovider",
         }
     ),
-    # BACKLOG #305 (ASVS 13.2.2): check-privileges reads each Vault token's own policies and
-    # capabilities through the providers' own client builders (store_vault_client, the Transit
-    # cipher's and the KEK's required-path helpers), so it carries their TLS narrowing, anchor and
-    # cleartext refusal and builds no client of its own. tls_policy and keyprovider are imported only
+    # BACKLOG #305 (ASVS 13.2.2): check-privileges, and serve's startup preflight (vault BACKLOG
+    # #2903), read each Vault token's own policies and capabilities through a client each builds
+    # with the providers' own constructors (store_vault_client, the Transit cipher's and the KEK's
+    # required-path helpers), so it carries their TLS narrowing, anchor and cleartext refusal; it is
+    # a second client, not the provider's. tls_policy and keyprovider are imported only
     # to recognise the engine's fixed-text refusals (InsecureHopRefused, KeyProviderError). hashlib:
     # a SHA-256 digest of each Vault token, held in memory only to tell whether two hops hold the
     # same token, and never printed. No encrypt, decrypt, MAC or key load.
@@ -1750,7 +1754,8 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "hash:via messagefoundry.store.crypto",
         }
     ),
-    # BACKLOG #305: check-privileges digests each Vault token with SHA-256 to tell whether two hops
+    # BACKLOG #305: the privilege probe (check-privileges and serve's startup preflight) digests
+    # each Vault token with SHA-256 to tell whether two hops
     # hold the same token. An identity comparison held in memory, never printed or stored.
     "messagefoundry/privilege_probes.py": frozenset({"hash:hashlib.sha256"}),
     # BACKLOG #300: `_build_client` takes the Vault hop's narrowed context from
@@ -1826,14 +1831,13 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "sign_verify:.verify()",
         }
     ),
-    # Vault BACKLOG #2484: the broker dials through rest.py's shared verifying opener, which it now
-    # obtains by calling rest._shared_no_redirect_opener() rather than reading a module constant, so
-    # the operation arm sees the hop. Before this it was IMPORT_ONLY. BACKLOG #5527: where the [tls]
-    # anchor narrows, the broker dials an anchored opener from rest._no_redirect_opener, whose
-    # context loads [tls].internal_ca_file under augment or pinned, and [tls].crl_file in any mode
-    # where it is set.
-    # Either way the context is built in rest.py through tls_policy, so the arms below are
-    # unchanged.
+    # Vault BACKLOG #2484: the broker dials through rest.py's shared verifying opener, which it
+    # obtains by a call rather than by reading a module constant, so the operation arm sees the
+    # hop. Before this it was IMPORT_ONLY. BACKLOG #5527: where the [tls] anchor narrows, the
+    # broker dials an anchored opener instead, whose context loads [tls].internal_ca_file under
+    # augment or pinned, and [tls].crl_file in any mode where it is set. BACKLOG #8413 item 8:
+    # rest._verifying_opener makes that choice. Either way the context is built in rest.py through
+    # tls_policy, so the arms below are unchanged.
     "messagefoundry/transports/ai_broker.py": frozenset(
         {
             "key_cert:via messagefoundry.transports.rest",
@@ -3365,6 +3369,18 @@ POWERSHELL_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # the digest's reader only; the decision record itself names the recommendation, and any
     # session can read the record.
     "scripts/coord/digest.ps1": frozenset({"csprng:RandomNumberGenerator", "hash:SHA256"}),
+    # --- The AFK tripwire (ADR 0211): names a stopped act. The hashed text can hold a secret. ---
+    # The AFK tripwire hook's stop pass (BACKLOG #4408). SHA-256 names a stopped act: at least, the
+    # act's approval code is the first ten hex digits (40 bits) of an unkeyed SHA-256 of a
+    # description of the act, and that description can itself hold SHA-256 digests of files the
+    # command staged. What the description holds for each kind of act, and who and what can approve
+    # one, is the header paragraph "THE OWNER APPROVES A STOPPED COMMIT OR MERGE" and the bypass
+    # lists after it; this row does not restate them. The code is not a secret, since the deny
+    # reason prints it and the decision log records it, and it is not a MAC: nothing here makes it
+    # hard for a session to find a second act with the same code, or to write an approval the hook
+    # would read. The described act can hold the command text, which can carry a secret, so the
+    # printed code is a short unsalted digest of that text.
+    "scripts/hooks/afk-tripwire-stops.ps1": frozenset({"hash:SHA256"}),
     # --- Lab research, run by hand against a throwaway lab VM. Not a security control. ---
     # The DPAPI reboot spike (BACKLOG #3411). Its one PowerShell hash is a SHA-256 of the throwaway
     # service executable its install step has just compiled, emitted beside the path so the step's

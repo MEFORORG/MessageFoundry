@@ -251,8 +251,13 @@ class LdapUnansweredError(LdapError):
     the engine's for the case, never text the directory sent. ``operation`` is the engine's own
     name for what was refused, such as ``service-account bind`` or ``user search``, or empty when
     the raiser named none, so a refused bind DN and a refused search base read apart.
-    All three default, so the exception survives a copy or a pickle, which rebuild it from its
-    message and then restore them from its ``__dict__``.
+    ``refused_bind`` is true when the raiser passed ``bind=True`` to :func:`_unanswered` and the
+    code is in :data:`_REFUSING_BIND_CODES`. Only the service-account bind passes it; a user bind
+    must not, since a user's wrong password is no fault of the service account. It changes
+    nothing about how the refusal is read (:attr:`configuration`): the session reconciler pages a
+    refused service bind under its own source in addition (BACKLOG #8161). All four default, so the
+    exception survives a copy or a pickle, which rebuild it from its message and then restore them
+    from its ``__dict__``.
     """
 
     def __init__(
@@ -262,11 +267,13 @@ class LdapUnansweredError(LdapError):
         code: int | None = None,
         code_name: str = "no code",
         operation: str = "",
+        refused_bind: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.code_name = code_name
         self.operation = operation
+        self.refused_bind = refused_bind
 
     @property
     def configuration(self) -> bool:
@@ -1031,8 +1038,10 @@ def _refuse_unanswered(
 
     **What each caller makes of it.** The session reconciler reads one of the configuration codes
     (:attr:`LdapUnansweredError.configuration`) as misconfigured and any other as unavailable.
-    Neither strikes. A sign-in writes ``auth.login_error``; the nested group search raising means
-    no caller sees a shorter group list.
+    Neither strikes. It also pages a service-account bind the directory refused
+    (:attr:`LdapUnansweredError.refused_bind`) on every pass, whichever reading it took. A sign-in
+    writes ``auth.login_error``; the nested group search raising means no caller sees a shorter
+    group list.
 
     **The cost, named.** Neither reading revokes, so a code that recurs on every pass, such as a
     deleted search base, stops offboarding and the role re-diff for as long as it lasts. A
@@ -1047,9 +1056,10 @@ def _refuse_unanswered(
     without one. Only a test double can.
 
     ``answers`` is a parameter so an operation whose answers differ, such as a bind, can reuse this
-    with its own set; ``bind`` names the operation a bind, for the refusal's wording
-    (:func:`_unanswered`). A referral is refused first, as a referral, whatever ``answers`` holds, so
-    the reconciler still reads it as referred (BACKLOG #2538).
+    with its own set; ``bind`` names the operation the service-account bind, for the refusal's
+    wording and :attr:`LdapUnansweredError.refused_bind` (:func:`_unanswered`). A referral is
+    refused first, as a referral, whatever ``answers`` holds, so the reconciler still reads it as
+    referred (BACKLOG #2538).
     """
     from ldap3.core.results import RESULT_SUCCESS  # lazy, like every ldap3 import here
 
@@ -1073,8 +1083,10 @@ _REFUSING_BIND_CODES = frozenset({49}) | _CONFIGURATION_CODES
 
 def _unanswered(operation: str, code: int | None, *, bind: bool = False) -> LdapUnansweredError:
     """The refusal for ``operation`` ending with ``code``, warned once per operation and code name.
-    ``bind`` says the operation was a bind, whose refusing codes (:data:`_REFUSING_BIND_CODES`)
-    are named as a refusal rather than as no answer.
+    ``bind`` says the operation was the service-account bind, whose refusing codes
+    (:data:`_REFUSING_BIND_CODES`) are named as a refusal rather than as no answer and set
+    :attr:`LdapUnansweredError.refused_bind`, which the session reconciler pages. Never pass it for
+    a user bind: a user's wrong password would then page as a refused service bind.
 
     The text carries the code, ldap3's name for it and the operation, never directory text.
     """
@@ -1101,7 +1113,9 @@ def _unanswered(operation: str, code: int | None, *, bind: bool = False) -> Ldap
     # Keyed on ldap3's name, not the raw code: a directory chooses the code, and ldap3's table is
     # finite, so the set of warnings stays bounded.
     _warn_once(f"unanswered: {operation}: {name}", "%s Reported once per code.", message)
-    return LdapUnansweredError(message, code=code, code_name=name, operation=operation)
+    return LdapUnansweredError(
+        message, code=code, code_name=name, operation=operation, refused_bind=refused
+    )
 
 
 #: The result codes that end a user bind without judging its password (BACKLOG #3169): busy (51),
@@ -1704,7 +1718,10 @@ def _refuse_service_bind(conn: Any) -> NoReturn:
     :func:`_refuse_unanswered`, as a search's does: a referral is refused by name, so the
     reconciler reads it as referred and alerts (BACKLOG #2538), and any other code is named with
     ldap3's name for it and the hint for it, never the directory's diagnostic message, so an
-    operator still sees ``invalidCredentials`` for a wrong service password. A bind response
+    operator still sees ``invalidCredentials`` for a wrong service password. A code in
+    :data:`_REFUSING_BIND_CODES` sets :attr:`LdapUnansweredError.refused_bind`, which the
+    reconciler pages on every pass, beside reading it as an outage, or as misconfigured for a
+    configuration code, as it reads any other refusal. A bind response
     carrying the referral's hosts never reaches here: ldap3 cannot decode one, and
     :func:`_ldap3_call` refuses it first. A result that is not a dict, or one that reads success
     although the bind did not bind, still refuses, naming no code.

@@ -14871,13 +14871,15 @@ def _restore(args: argparse.Namespace) -> int:
     archive carries no store, so ``--to`` refuses one, and ``--config-to`` alone writes its config
     bundle instead. **Never overwrites:** an existing destination is refused rather than clobbered.
     It also refuses, before the store or bundle is placed, an archive older than
-    ``--max-age-days`` and one whose age is unknown or in the future, unless
+    ``--max-age-days`` and one whose age is unknown or that says it was taken more than an hour
+    after this host's clock (``_ARCHIVE_CLOCK_SKEW_SECONDS``), unless
     ``--allow-old-archive`` is given (BACKLOG #2614).
     PHI-safe output (paths, counts, fingerprints — never a body or key bytes).
 
     Exit 0 on a whole restore. A restore that completed but whose staging teardown left a file it
     could neither remove nor empty still prints what it restored and the re-apply notice, then the
-    leftover, and exits 1 (BACKLOG #5097).
+    leftover, and exits 1, or 120 where the interpreter's exit flush of stdout fails
+    (BACKLOG #5097).
     A refusal, a failure and an OS error exit 1; a store key or cipher that cannot be resolved
     exits 2."""
     from messagefoundry.last_resort import run_guarded
@@ -14921,7 +14923,8 @@ def _restore(args: argparse.Namespace) -> int:
         )
     except RestoreCleanupError as exc:
         # BACKLOG #5097: the restore is in place, so this is not "restore failed". What it restored
-        # and what to re-apply print as on success; the leftover follows, and the exit stays 1.
+        # and what to re-apply print as on success; the leftover follows, and the command exits 1,
+        # or 120 where the interpreter's exit flush of stdout fails.
         return _report_restore_cleanup_failure(exc, as_json=args.json)
     except BackupError as exc:
         # BACKLOG #2614: the primitive states the age; the override is this command's to name.
@@ -14954,11 +14957,15 @@ def _restore(args: argparse.Namespace) -> int:
 def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) -> int:
     """Report a restore that completed but whose staging teardown failed (BACKLOG #5097): what was
     restored and what to re-apply, as on success, then the leftover as an error. Exit 1, because
-    the leftover needs the operator, and never as "restore failed", because the restore did not."""
+    the leftover needs the operator, or 120 where the interpreter's exit flush of stdout
+    fails; and never as "restore failed", because the restore did not."""
     message = f"restore cleanup failed (cleanup): {exc}"
     # The leftover names a directory that can hold decrypted data, and the notice names what to
-    # re-apply, so a stdout that fails (a closed pipe, a full volume, a closed stream) must keep
-    # neither from stderr. Under --json the error object, leftover included, is stdout's too.
+    # re-apply, so when a write to stdout, or the text arm's flush, fails here (a closed pipe, a full
+    # volume, a closed stream) the notice and the leftover still go to stderr. The --json arm does
+    # not flush: its error object, leftover included, is stdout's, and where only the interpreter's
+    # exit flush fails, this report puts neither on stderr. Bytes still buffered for stdout are left
+    # to that flush.
     try:
         if as_json:
             return _emit_error(
@@ -14979,34 +14986,9 @@ def _report_restore_cleanup_failure(exc: RestoreCleanupError, *, as_json: bool) 
             "restore: the summary and the re-apply notice did not reach stdout: %s",
             safe_exc(write_exc),
         )
-        # Only a failed write leaves bytes the exit flush would retry; a ValueError is a closed
-        # stream or one value it could not encode, and the stream itself is left alone.
-        if isinstance(write_exc, OSError):
-            _discard_unwritable_stdout()
         if sys.stderr is not None:
             print(RESTORE_ROLLBACK_NOTICE, file=sys.stderr)
     return _emit_error(message, as_json=False)
-
-
-def _discard_unwritable_stdout() -> None:
-    """Point stdout's descriptor at the null device after a write to it failed, so the bytes still
-    buffered do not fail again at the interpreter's exit flush, which would turn the command's
-    exit status into 120 (the remedy the Python docs give for a broken pipe). A stream with no
-    descriptor, or one already closed, has nothing to point."""
-    import os
-
-    stream = sys.stdout
-    if stream is None:
-        return
-    try:
-        fd = stream.fileno()
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, fd)
-        finally:
-            os.close(devnull)
-    except (OSError, ValueError) as exc:
-        logging.getLogger(__name__).debug("restore: stdout left as it is: %s", type(exc).__name__)
 
 
 def _restore_payload(result: RestoreResult) -> dict[str, object]:
@@ -15082,13 +15064,16 @@ def _ai_policy(args: argparse.Namespace) -> int:
     WHAT IT GUARANTEES, stated as what it is rather than as what it is not. This docstring said
     "Prints config only -- never message data (PHI-safe)" and nothing else. That sentence is TRUE --
     no HL7 reaches this function -- and it is what let a disclosure through review, because the value
-    that leaked was CONFIG, which the sentence says nothing about. So: NO MESSAGE DATA AND NO
-    CONFIGURED VALUE. On the success path that is the [ai] fields named in ``payload`` below; on the
-    failure path it is a field path and a message from
-    :func:`~messagefoundry.config.settings.settings_error_detail`, whose docstring carries the
-    argument for why ``str(exc)`` is not safe here. Measured at ``19c98e023``: this subcommand, on a
-    ``[store]`` missing ``server`` with ``MEFOR_STORE_PASSWORD`` set as it is on any server-DB node,
-    printed that password to the stdout the IDE's ``runJson`` bridge reads.
+    that leaked was CONFIG, which the sentence says nothing about. So: ON STDOUT, NO MESSAGE DATA,
+    and config only as follows. On the success path that is the [ai] fields named in ``payload``
+    below; on the failure path it is the text
+    :func:`~messagefoundry.config.settings.settings_error_detail` returns, which drops pydantic's
+    ``input`` but not a value an error's own message quotes. That function's docstring names at
+    least some messages that quote one, and carries the argument for not printing ``str(exc)``.
+    Stderr is not covered: the load's warnings go there, and some quote a configured value. Measured
+    at ``19c98e023``: this subcommand, on a ``[store]`` missing ``server`` with
+    ``MEFOR_STORE_PASSWORD`` set as it is on any server-DB node, printed that password to the stdout
+    the IDE's ``runJson`` bridge reads.
     ``tests/test_cli_ai_policy.py`` pins the absence with a planted secret and a control.
 
     ``OSError`` is in the catch for the reason ``_cluster_vip`` states at length: a
@@ -15149,7 +15134,8 @@ def _cluster_vip(args: argparse.Namespace) -> int:
     installer reads them, so ``test_cli_cluster_vip`` asserts them rather than leaving two fields in
     a machine contract with no reader at all.
 
-    Prints config only -- never message data (PHI-safe). Exit 2 and a ``{"error": ...}`` line on a
+    What it prints, and what that does not cover, is what :func:`_ai_policy` states for itself, with
+    ``payload`` below as the success path's fields. Exit 2 and a ``{"error": ...}`` line on a
     config that will not load, mirroring ``ai-policy``, so a caller parsing stdout as JSON sees the
     reason rather than an empty read. ``OSError`` is in the catch, and ``OSError`` is what the catch
     has to name: a ``--service-config`` that names a DIRECTORY passes ``Path.exists()`` and then
@@ -15159,14 +15145,16 @@ def _cluster_vip(args: argparse.Namespace) -> int:
     is an easy typo for the file inside the directory, and a traceback there would leave stdout empty
     and the caller reporting "printed nothing" instead of the reason.
 
-    THE ERROR IS RENDERED, NEVER STRINGIFIED. ``str(ValidationError)`` carries ``input_value=`` for
-    each failing field, and an ``after``-mode section validator's input is the whole section mapping
-    -- so a ``[store]`` missing ``server`` renders the env-supplied ``MEFOR_STORE_PASSWORD`` into
-    this line. The installer then puts that line in a ``throw`` (``Get-VipSettings``: "Could not read
-    [cluster.vip]: ..."), which lands in the operator's transcript and in whatever captured the
-    install. :func:`~messagefoundry.config.settings.settings_error_detail` gives the field path and
-    the message and no configured value; ``tests/test_cli_cluster_vip.py`` pins it with a planted
-    secret."""
+    A VALIDATION ERROR IS RENDERED, NEVER STRINGIFIED. ``str(ValidationError)`` carries
+    ``input_value=`` for each failing field, and an ``after``-mode section validator's input is the
+    whole section mapping -- so a ``[store]`` missing ``server`` renders the env-supplied
+    ``MEFOR_STORE_PASSWORD`` into this line. The installer then puts that line in a ``throw``
+    (``Get-VipSettings``: "Could not read [cluster.vip]: ..."), which lands in the operator's
+    transcript and in whatever captured the install.
+    :func:`~messagefoundry.config.settings.settings_error_detail` drops pydantic's ``input`` but not
+    a value an error's own message quotes, and its docstring names at least some messages that quote
+    one. ``tests/test_cli_settings_error_render.py`` pins the renderer on this
+    arm; ``tests/test_cli_cluster_vip.py`` pins the absence of a planted env secret."""
     from pydantic import ValidationError
 
     from messagefoundry.config.settings import load_settings, settings_error_detail

@@ -59,7 +59,7 @@ from messagefoundry.pipeline.cluster import ClusterCoordinator, NullCoordinator
 from messagefoundry.store import Store
 from messagefoundry.store.base import (
     DEFAULT_STORE_ACQUIRE_TIMEOUT,
-    ReferenceKeyCollision,
+    ReferenceSnapshotRefused,
     acquire_pooled,
 )
 from messagefoundry.transports.base import NegativeAckError, count_setting, float_setting
@@ -121,14 +121,14 @@ class ReferenceColumnMismatch(ReferenceSyncError):
     column name twice.
 
     The message holds the set's name and which check failed, never a column's name, so
-    ``_sync_one`` logs it whole, as it does ``ReferenceKeyCollision``."""
+    ``_sync_one`` logs it whole, as it does ``ReferenceSnapshotRefused``."""
 
 
 class ReferenceKeyRefused(ReferenceSyncError):
     """A ``DatabaseRef`` statement returned a NULL key, or two rows with one key.
 
     The message holds the set's name and row ordinals, never a key, so ``_sync_one`` logs it
-    whole, as it does ``ReferenceKeyCollision``."""
+    whole, as it does ``ReferenceSnapshotRefused``."""
 
 
 #: The SQLSTATE a statement that ran past its ODBC query timeout fails with.
@@ -904,7 +904,7 @@ class ReferenceSyncRunner:
                     abandoned=self._abandoned_calls,
                 )
             except (ReferenceColumnMismatch, ReferenceKeyRefused) as exc:
-                # Logged whole, as ReferenceKeyCollision is below: the text holds the set's name and,
+                # Logged whole, as ReferenceSnapshotRefused is below: the text holds the set's name and,
                 # by refusal, the column setting, or the row ordinals, never a column name or a key.
                 log.error("%s (not synced)", exc)
                 raise
@@ -930,10 +930,11 @@ class ReferenceSyncRunner:
                 await self._store.write_reference_snapshot(
                     name=spec.name, version=version, rows=rows
                 )
-            except ReferenceKeyCollision as exc:
-                # BACKLOG #4917: sync_all logs only the class. This text holds the set's name and
-                # two ordinals, never a key, so it is logged whole: the ordinals find the rows in
-                # the source.
+            except ReferenceSnapshotRefused as exc:
+                # BACKLOG #4917, #6613: sync_all logs only the class. This text holds the set's
+                # name, the rule and key ordinals, never a key, so it is logged whole. An ordinal
+                # is the key's 0-based position among the keys the source yielded, in its order,
+                # not a file line number.
                 log.error("%s (not synced)", exc)
                 raise
             # Only after the store returned, so a refused write claims nothing.

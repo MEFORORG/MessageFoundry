@@ -218,7 +218,10 @@ def test_a_root_capability_on_a_path_is_an_over_grant() -> None:
     caps = _least_caps() | {f"transit/keys/{_KEK}": ["root"]}
     hop = vault_hop(_STORE, _reading(_FakeVault(caps=caps)))
     assert hop.state is HopState.OVER_GRANTED
-    assert f"transit/keys/{_KEK} also grants root" in hop.detail
+    # On a Transit key's own path a root grant controls the key, so it is in the refusing class
+    # since vault BACKLOG #4851, worded as one.
+    assert f"transit/keys/{_KEK} grants root, which creates, rewrites or deletes" in hop.detail
+    assert hop.refusing
 
 
 def test_any_grant_on_an_administrative_path_is_an_over_grant() -> None:

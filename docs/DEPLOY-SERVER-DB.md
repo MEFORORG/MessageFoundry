@@ -194,8 +194,10 @@ It also probes each Vault token the engine uses and the AD bind account, when th
 configured. A Vault token that holds more than the engine needs, or an AD bind account in an
 administrative group, makes it exit 3. A Vault or AD probe that cannot run makes it exit 4. An AD
 finding is reported only and never stops a start. `serve` probes each Vault token too, at every
-start: under `enforcement = enforce` a token holding the root policy or a grant on an administrative
-path refuses the start, and every other Vault finding only warns
+start: under `enforcement = enforce` a token holding a grant in the refusing class
+([SECURITY.md](SECURITY.md#each-backend-hops-least-privilege-the-engine-probes-the-store-vault-and-ldap)
+lists it) refuses the start, and at least the warning-class grants and a probe stopped by a network
+failure, a timeout or a 403 only warn
 ([ADR 0216](adr/0216-the-gravest-vault-token-grants-refuse-start-under-enforce-with-an-audited-opt-out.md)).
 The `serve:` line says which applies.
 

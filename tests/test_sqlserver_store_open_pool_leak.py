@@ -224,7 +224,7 @@ def _keyed_open_steps(monkeypatch: pytest.MonkeyPatch, settles: list[bool]) -> N
         settles.append(settle)
 
     monkeypatch.setattr(SqlServerStore, "_ensure_schema", _noop)
-    monkeypatch.setattr(SqlServerStore, "_report_state_key_collation", _noop)
+    monkeypatch.setattr(SqlServerStore, "_report_key_collations", _noop)
     monkeypatch.setattr(sqlserver_module, "check_open_store_pin", _noop)
     monkeypatch.setattr(sqlserver_module, "bind_store_salt", _noop)
     monkeypatch.setattr(SqlServerStore, "checkpoint_cipher_invocations", _checkpoint)
