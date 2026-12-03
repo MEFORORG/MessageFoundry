@@ -208,7 +208,108 @@ _HAS_ENTRY = r"""
   $entry = { param($p, $sid) @((Get-Acl -LiteralPath $p).Access | Where-Object {
     -not $_.IsInherited -and $(try { $_.IdentityReference.Translate(
       [Security.Principal.SecurityIdentifier]).Value -eq $sid } catch { $false }) }) }
+  $anyEntry = { param($p, $sid) @((Get-Acl -LiteralPath $p).Access | Where-Object {
+    $(try { $_.IdentityReference.Translate(
+      [Security.Principal.SecurityIdentifier]).Value -eq $sid } catch { $false }) }) }
 """
+
+
+@_windows_only
+def test_the_account_grant_is_per_item_and_only_where_a_broad_entry_goes(tmp_path: Path) -> None:
+    """The account's grant is made only on an item whose broad entry is removed, with no inherit
+    flags, so it never spreads to a child. A file in that folder, hard-linked to a name outside
+    the log directory, gains no entry for the account. A folder with entries of its own but no
+    broad entry gets no grant. The skip text for the linked file does not claim that entries it
+    inherits were left unchanged. The control read is taken before."""
+    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
+    shut = logs / "archive"
+    plain = logs / "kept"
+    shut.mkdir(parents=True)
+    plain.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+    linked = shut / "x.log"
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/H", str(linked), str(outside)], capture_output=True, text=True
+    )
+    assert made.returncode == 0, made.stderr
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+{_HAS_ENTRY}
+  $shut = {_psq(str(shut))}
+  $plain = {_psq(str(plain))}
+  $outside = {_psq(str(outside))}
+  try {{
+    & icacls $shut /inheritance:r /grant "${{me}}:(OI)(CI)F" '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    & icacls $plain /inheritance:r /grant "${{me}}:(OI)(CI)F" | Out-Null
+    $before = [ordered]@{{
+      shutUsers = [bool]@(& $entry $shut 'S-1-5-32-545').Count
+      outside = [bool]@(& $anyEntry $outside 'S-1-5-20').Count
+    }}
+    $problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account 'NT AUTHORITY\NETWORK SERVICE')
+    $own = @(& $entry $shut 'S-1-5-20')
+    [pscustomobject]@{{
+      before = $before
+      shutUsers = [bool]@(& $entry $shut 'S-1-5-32-545').Count
+      shutGrant = $own.Count
+      shutFlags = @($own | ForEach-Object {{ "$($_.InheritanceFlags)" }})
+      outside = [bool]@(& $anyEntry $outside 'S-1-5-20').Count
+      plain = [bool]@(& $anyEntry $plain 'S-1-5-20').Count
+      problems = @($problems)
+    }} | ConvertTo-Json -Compress -Depth 4
+  }} finally {{
+    & icacls $shut /inheritance:e /grant "${{me}}:(OI)(CI)F" | Out-Null
+    & icacls $plain /inheritance:e | Out-Null
+  }}
+"""
+    got = _json(_DATA_ACL_FNS, body, tmp_path)
+    assert got["before"]["shutUsers"] is True and got["before"]["outside"] is False, (
+        f"CONTROL FAILED: {got}"
+    )
+    assert got["shutUsers"] is False, f"the broad entry was not removed: {got}"
+    assert got["shutGrant"] >= 1 and got["shutFlags"] == ["None"] * got["shutGrant"], (
+        f"the account's grant on the folder is missing or inherits: {got}"
+    )
+    assert got["outside"] is False, f"the grant reached a hard-linked file outside: {got}"
+    assert got["plain"] is False, f"a folder with no broad entry was granted: {got}"
+    problems = " ".join(got["problems"] or [])
+    assert str(linked) in problems, problems
+    assert "which every name of it shares, were not changed" not in problems, problems
+
+
+@_windows_only
+@pytest.mark.parametrize("failure", ["throws", "exits"])
+def test_a_failed_link_count_skips_the_file_and_never_throws(tmp_path: Path, failure: str) -> None:
+    """When fsutil cannot be run (blocked or missing, which throws) or fails (a non-zero exit),
+    the walk cannot tell how many names a log file has. It skips the file with a problem naming
+    it, keeps its broad entry, and does not throw. The control read is taken before."""
+    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
+    logs.mkdir()
+    log = logs / "service.out.log"
+    log.write_text("x", encoding="utf-8")
+    stub = {
+        "throws": "function fsutil { throw 'fsutil is blocked by policy' }",
+        "exits": "function fsutil { 'Error 50: The request is not supported.'; $global:LASTEXITCODE = 1 }",
+    }[failure]
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+{_HAS_ENTRY}
+  {stub}
+  $log = {_psq(str(log))}
+  & icacls $log /grant '*S-1-5-32-545:RX' | Out-Null
+  $before = [bool]@(& $entry $log 'S-1-5-32-545').Count
+  $res = [ordered]@{{ before = $before; error = '' }}
+  try {{ $res.problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account $me) }}
+  catch {{ $res.error = $_.Exception.Message }}
+  $res.after = [bool]@(& $entry $log 'S-1-5-32-545').Count
+  [pscustomobject]$res | ConvertTo-Json -Compress -Depth 4
+"""
+    got = _json(_DATA_ACL_FNS, body, tmp_path)
+    assert got["before"] is True, f"CONTROL FAILED: {got}"
+    assert got["error"] == "", f"the walk threw: {got}"
+    assert got["after"] is True, f"a file whose names could not be counted was changed: {got}"
+    problems = " ".join(got.get("problems") or [])
+    assert str(log) in problems, problems
 
 
 @_windows_only

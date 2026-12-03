@@ -839,11 +839,12 @@ function Set-DataDirTreeAcl {
       when every item is clean. A problem is at least: an item still granting access beyond SYSTEM,
       Administrators and $Account, an access list that could not be read or changed, a folder that
       could not be listed, a junction, link, mounted folder or other reparse point, or a hard-linked
-      file (LinkType says so, or fsutil lists other than one name for it), each named and neither
-      changed nor entered. An entry an item only inherits is judged where it comes from. On an item
-      with entries of its own, $Account (SYSTEM when empty) is first granted Modify, so removing a
-      broad entry never takes its only write; if that grant fails the item is named and left as it
-      was. Nothing else changes. Never throws.
+      file (LinkType says so, fsutil lists other than one name for it, or fsutil cannot be run),
+      each named, with the entries it carries itself left as they were and nothing entered. An
+      entry an item only inherits is judged, and changed, where it comes from. On an item carrying a
+      broad entry of its own, $Account (SYSTEM when empty) is first granted Modify on that item
+      only, with no inherit flags, so removing the entry never takes its only write; if that grant
+      fails the item is named and left as it was. Nothing else changes. Never throws.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account)
     $broad = Get-WellKnownBroadSids
@@ -866,9 +867,19 @@ function Set-DataDirTreeAcl {
         $linkType = $null
         try { $linkType = "$($Entry.LinkType)" } catch { $linkType = "unread" }
         if (-not $Entry.PSIsContainer) {
-            $names = @(& fsutil hardlink list $item 2>$null | Where-Object { "$_".Trim() })
-            if ($linkType -in @("HardLink", "unread") -or $LASTEXITCODE -ne 0 -or $names.Count -ne 1) {
-                return "'$item' has, or may have, a hard link, so its entries, which every name of it shares, were not changed"
+            # A run of fsutil that fails, is blocked or is missing cannot tell, so the file is
+            # skipped as one that may have a link. Never thrown: Set-SecureDataDirAcl runs after the
+            # service is registered.
+            $names = $null
+            try {
+                $names = @(& fsutil hardlink list $item 2>$null | Where-Object { "$_".Trim() })
+                if ($LASTEXITCODE -ne 0) { $names = $null }
+            } catch { $names = $null }
+            if ($null -eq $names) {
+                return "the hard links of '$item' could not be counted, so it may have one, and the entries it carries itself were left as they were"
+            }
+            if ($linkType -in @("HardLink", "unread") -or $names.Count -ne 1) {
+                return "'$item' has, or may have, a hard link, so the entries it carries itself, which all its names share, were left as they were; an entry it inherits follows its folder"
             }
         }
         $acl = $null
@@ -876,18 +887,28 @@ function Set-DataDirTreeAcl {
         if ($null -eq $acl) { return "the permissions of '$item' could not be read" }
         $explicit = @($acl.Access | Where-Object { -not $_.IsInherited })
         if (-not $explicit) { return }
-        # The service account's own write first: an item whose inheritance is off may give it write
-        # only through a broad entry removed below, and the engine's log capture would then fail. If
-        # that grant fails, nothing on the item is removed.
-        $grant = if ($Entry.PSIsContainer) { "${writer}:(OI)(CI)M" } else { "${writer}:M" }
-        & icacls $item /L /grant $grant | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            return "the service account's own write on '$item' could not be granted (icacls exit $LASTEXITCODE), so its broad entries were not removed"
-        }
-        # /L so a link that reached here despite the checks above is changed itself, never followed.
-        & icacls $item /L /remove:g @broad | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
+        $broadSids = @($broad | ForEach-Object { $_.TrimStart('*') })
+        $removable = @(foreach ($rule in $explicit) {
+                if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
+                $sid = try { $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }
+                       catch { "$($rule.IdentityReference)" }
+                if ($broadSids -contains $sid) { $rule }
+            })
+        if ($removable) {
+            # The service account's own write first: an item whose inheritance is off may give it
+            # write only through a broad entry removed below, and the engine's log capture would
+            # then fail. Granted on this item only, with no inherit flags, so it never reaches a
+            # child, such as a hard-linked file the walk skips. If that grant fails, nothing on the
+            # item is removed.
+            & icacls $item /L /grant "${writer}:M" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                return "the service account's own write on '$item' could not be granted (icacls exit $LASTEXITCODE), so its broad entries were not removed"
+            }
+            # /L so a link that reached here despite the checks above is changed itself, never followed.
+            & icacls $item /L /remove:g @broad | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                "the broad entries on '$item' could not be removed (icacls exit $LASTEXITCODE)"
+            }
         }
         try {
             # Read again, not passed -Acl: the removal above changed the list.

@@ -213,10 +213,11 @@ anything, a `-DataDir` that is a junction, a link or a mounted volume, or sits b
 holds `-NssmDir` or `-Config`. The lockdown reads the path again before it grants anything, and
 grants nothing, with a warning, when it has become a junction since. Point it at another folder, such as the default. The lockdown also removes the
 broad principals from the entries the `logs` folder and each file and folder already in it carry
-themselves, and names in a warning anything else it leaves there. On each such item it first grants
-the service account (SYSTEM under `-AllowLocalSystem`) Modify, so a removal never takes the
-account's only write; an item where that grant fails is named and left as it was. It skips and names
-a link, and a file with more than one name or whose names `fsutil hardlink list` cannot list, so a
+themselves, and names in a warning anything else it leaves there. On each item that carries a broad
+entry itself it first grants the service account (SYSTEM under `-AllowLocalSystem`) Modify on that
+item only, not inherited by what it holds, so a removal never takes the account's only write; an
+item where that grant fails is named and left as it was. It skips and names a link, and a file with
+more than one name or whose names `fsutil hardlink list` cannot list or cannot be run to list, so a
 log directory on a volume `fsutil` cannot read is named file by file and left as it was. It changes
 nothing else already in the data directory: the engine sets some of
 those entries itself, such as a read for Users on its generated certificate. **`-ServiceName` takes at most 255 characters**, the longest registry key
