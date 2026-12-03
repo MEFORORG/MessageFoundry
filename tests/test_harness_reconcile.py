@@ -1197,7 +1197,7 @@ def test_load_reconcile_a_reset_hidden_by_regrowth_is_still_caught() -> None:
 
 def test_load_reconcile_a_restart_with_rising_counters_is_caught_by_uptime() -> None:
     # The counters regrew past the previous sample between two polls, and these samples carry no
-    # pid, so only the uptime fallback shows the restart: 0.5 s of uptime one second (harness
+    # pid, so only the uptime check shows the restart: 0.5 s of uptime one second (harness
     # monotonic time) after the previous sample.
     base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0)
     final = _staged(read=90, written=90, uptime_s=0.5, elapsed_s=11.0)
@@ -1239,35 +1239,25 @@ def test_load_reconcile_a_late_reply_from_a_fresh_engine_is_not_a_restart() -> N
     assert result.ok, result.detail
 
 
-def test_an_unchanged_pid_is_not_a_restart_whatever_the_timing() -> None:
-    # The verdict reads the pid, not a clock: with no start stamp the timing alone is the CI
-    # signature (the control below), and the same pid on both samples still clears it.
-    late = replace(_LATE_REPLY, started_s=None)
-    result = _reconcile_pair(_FRESH_BASE, late)
-    assert result.ok, result.detail
-
-
-def test_the_late_reply_reads_as_a_restart_with_neither_pid_nor_sample_start() -> None:
-    # The control: the same two samples with no pid and no start stamp fall back to the end-to-end
-    # gap and print the CI signature, so the two cases above pass because of the pid alone.
-    base = replace(_FRESH_BASE, pids=())
-    late = replace(_LATE_REPLY, started_s=None, pids=())
+@pytest.mark.parametrize("pids", [(4100,), ()], ids=["same-pid", "no-pid"])
+def test_the_late_reply_reads_as_a_restart_without_the_sample_start(
+    pids: tuple[int | None, ...],
+) -> None:
+    # The control: the same two samples with no start stamp measure the gap end to end and print
+    # the CI signature, an unchanged pid or none, so the late-reply case above passes because of
+    # the stamp. The uptime check runs on every step, the pid's included, to see a reused pid.
+    base = replace(_FRESH_BASE, pids=pids)
+    late = replace(_LATE_REPLY, started_s=None, pids=pids)
     result = _reconcile_pair(base, late)
     assert not result.ok and result.inconclusive, result.detail
     assert "uptime 1.8s is shorter than the 2.7s since the previous sample" in result.detail
 
 
-def test_without_a_pid_the_bracketed_uptime_clears_the_late_reply() -> None:
-    # The fallback: no pid, but the start stamp keeps the reply's latency out of the gap.
-    result = _reconcile_pair(replace(_FRESH_BASE, pids=()), replace(_LATE_REPLY, pids=()))
-    assert result.ok, result.detail
-
-
-def test_a_restart_the_uptime_fallback_cannot_see_is_caught_by_the_pid() -> None:
-    # A fresh engine's baseline reads 0, so no counter can step back at its first step. The new
+def test_a_restart_the_uptime_check_cannot_see_is_caught_by_the_pid() -> None:
+    # The baseline's counters read 0, so no counter can step back at this first step. The new
     # process started at 10.1 s, after the baseline ended at 10.0 s, and read 0.6 s of uptime at
     # 10.7 s: longer than the 0.05 s from the baseline's end to this sample's start, so the uptime
-    # fallback misses it (the control). The pid changed, and that alone names it.
+    # check misses it (the control). The pid changed, and that alone names it.
     base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0, pids=(4100,))
     final = _staged(
         read=90, written=90, uptime_s=0.6, elapsed_s=10.8, started_s=10.05, pids=(5200,)
@@ -1276,7 +1266,7 @@ def test_a_restart_the_uptime_fallback_cannot_see_is_caught_by_the_pid() -> None
     assert not result.ok and result.inconclusive, result.detail
     assert "the engine restarted mid-run (process id 4100 -> 5200)" in result.detail
     blind = _reconcile_pair(replace(base, pids=()), replace(final, pids=()))
-    assert blind.ok, "control: the uptime fallback alone was meant to miss this restart"
+    assert blind.ok, "control: the uptime check alone was meant to miss this restart"
 
 
 def test_a_restart_of_one_engine_shard_among_two_is_caught_by_the_pid() -> None:
@@ -1291,17 +1281,42 @@ def test_a_restart_of_one_engine_shard_among_two_is_caught_by_the_pid() -> None:
     assert "(engine shard 2 of 2, process id 4200 -> 5300)" in result.detail
 
 
-@pytest.mark.parametrize("pids", [(), (4100, None)], ids=["no-pid", "one-engine-shard-no-pid"])
+@pytest.mark.parametrize(
+    "pids",
+    [(), (4100, None), (4100,), (4100, 4200)],
+    ids=["no-pid", "one-engine-shard-no-pid", "pid-reused", "pids-reused-two-engine-shards"],
+)
 def test_load_reconcile_a_restart_between_bracketed_samples_is_still_caught(
     pids: tuple[int | None, ...],
 ) -> None:
-    # A pid is missing, so the uptime fallback: the engine started 0.5 s before this sample's
-    # uptime read, which began a second after the previous sample ended, so after that sample.
+    # No pid changed, whether one is missing or the restarted engine got its predecessor's pid
+    # back, as a container's often does, so only the uptime check sees it: the engine started
+    # 0.5 s before this sample's uptime read, which began a second after the previous sample
+    # ended, so after that sample.
     base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0, pids=pids)
     final = _staged(read=90, written=90, uptime_s=0.5, elapsed_s=13.0, started_s=11.0, pids=pids)
     result = _reconcile_pair(base, final)
     assert not result.ok and result.inconclusive, result.detail
-    assert "uptime 0.5s is shorter than the 1.0s since the previous sample" in result.detail
+    assert (
+        "the engine restarted mid-run (uptime 0.5s is shorter than the 1.0s since the previous "
+        "sample)" in result.detail
+    )
+
+
+def test_a_counter_step_back_with_a_changed_pid_names_the_restart() -> None:
+    # The counters went backwards AND the pid changed: the verdict names the restart rather than
+    # "an engine restart, a stats reset or a purge", and still prints the counters.
+    base = _staged(read=100, written=100, uptime_s=500.0, pids=(4100,))
+    final = _staged(read=30, written=30, uptime_s=20.0, pids=(5200,))
+    result = _reconcile_pair(base, final)
+    assert not result.ok and result.inconclusive, result.detail
+    assert (
+        "the engine restarted mid-run (process id 4100 -> 5200), and its counters went backwards "
+        "(read 100 -> 30, written 100 -> 30)" in result.detail
+    )
+    assert "a stats reset or a purge" not in result.detail
+    same = _reconcile_pair(base, replace(final, pids=(4100,)))
+    assert "an engine restart, a stats reset or a purge" in same.detail, "control: pid unchanged"
 
 
 def test_load_reconcile_a_dead_ack_path_stays_loss_across_a_counter_reset() -> None:

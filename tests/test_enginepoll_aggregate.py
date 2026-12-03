@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -297,6 +298,24 @@ def test_sample_shard_reads_the_pid_off_the_status_body() -> None:
     assert sample.pids == (4242,)
 
 
+class _NoPidStatusClient(_StatsClient):
+    """A ``/status`` whose engine block has no ``pid``, as a renamed ``EngineInfo.pid`` would."""
+
+    def status(self) -> Any:
+        real = _status()
+        engine = SimpleNamespace(uptime_seconds=real.engine.uptime_seconds)
+        return SimpleNamespace(db=real.db, engine=engine, pool=None)
+
+
+def test_a_status_without_a_pid_fails_loudly_rather_than_reading_none() -> None:
+    # BACKLOG #4773: the restart verdict rests on the pid, so a renamed field must raise here, not
+    # read as None and leave the pid check comparing nothing.
+    poller = EnginePoller(["http://shard-a"], None, origin=time.perf_counter())
+    client = _NoPidStatusClient(_stats(claim_lock_timeouts=0, in_pipeline=0, committed_txns=0))
+    with pytest.raises(AttributeError, match="pid"):
+        poller._sample_shard(0, client)  # type: ignore[arg-type]
+
+
 def test_sample_carries_each_engine_shards_pid_in_poll_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -314,7 +333,7 @@ def test_sample_carries_each_engine_shards_pid_in_poll_order(
 def test_the_sample_start_is_stamped_before_its_first_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """BACKLOG #4773: the uptime fallback measures its gap to ``started_s``. A stamp taken too late
+    """BACKLOG #4773: the uptime check measures its gap to ``started_s``. A stamp taken too late
     widens that gap and can fake a restart; one taken too early, or left over from an earlier
     sample, narrows it and can hide one. So it is bounded on both sides: no earlier than this call,
     no later than the first engine shard's read, on the same origin as ``elapsed_s``."""

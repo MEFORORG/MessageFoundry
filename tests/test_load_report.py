@@ -363,7 +363,7 @@ def test_engine_poller_parses_sample_from_client() -> None:
             ],
             status=lambda: SimpleNamespace(
                 db=SimpleNamespace(size_bytes=4096, journal_mode="wal", synchronous="normal"),
-                engine=SimpleNamespace(uptime_seconds=12.0),
+                engine=SimpleNamespace(uptime_seconds=12.0, pid=1),
             ),
         )
     ]
@@ -491,7 +491,7 @@ class _CommittingClient:
         self._answer()
         return SimpleNamespace(
             db=SimpleNamespace(size_bytes=0, journal_mode="wal", synchronous="normal"),
-            engine=SimpleNamespace(uptime_seconds=1.0),
+            engine=SimpleNamespace(uptime_seconds=1.0, pid=1),
         )
 
 

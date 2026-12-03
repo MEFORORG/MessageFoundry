@@ -221,7 +221,8 @@ class EngineSample:
     started_s: float | None = None
     #: Each engine shard's process id, as its ``/status`` reported it (``EngineInfo.pid``), in poll
     #: order (BACKLOG #4773). A change between two samples is a new engine process: a restart.
-    #: Empty, or ``None`` for one shard, on a sample built without it, a test fake for instance.
+    #: What an unchanged pid does not prove is in ``report._restart``. Empty, or ``None`` for
+    #: one engine shard, on a sample built without it, a test fake for instance.
     pids: tuple[int | None, ...] = ()
 
     @property
@@ -1214,8 +1215,8 @@ class EnginePoller:
             pool_acquire_wait_mean_ms=float(_pool_wait_attr(status, "mean_ms") or 0.0),
             poller_requests=requests_at_stats,
             in_errored=in_errored,
-            # BACKLOG #4773. getattr, like the B11 reads above, so a stand-in status without one
-            # reads None and the restart check falls back to uptime; the real model always has it,
-            # and test_sample_shard_reads_the_pid_off_the_status_body pins the name.
-            pid=getattr(status.engine, "pid", None),
+            # BACKLOG #4773. A plain read, not the B11 getattr-with-default: the restart verdict
+            # rests on it, so a renamed EngineInfo.pid must fail here rather than read as a pid
+            # nobody reported. test_sample_shard_reads_the_pid_off_the_status_body pins the name.
+            pid=status.engine.pid,
         )

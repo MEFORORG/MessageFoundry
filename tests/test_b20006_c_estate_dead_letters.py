@@ -251,7 +251,7 @@ class _Client:
     def status(self) -> Any:
         return _Obj(
             db=_Obj(size_bytes=0, journal_mode="wal", synchronous="normal"),
-            engine=_Obj(uptime_seconds=5.0),
+            engine=_Obj(uptime_seconds=5.0, pid=1),
         )
 
 
