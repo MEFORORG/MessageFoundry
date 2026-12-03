@@ -2,11 +2,11 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """BACKLOG #8190: every Engine.stop step runs under its own guard.
 
-A step that raises an ordinary error, or swallows a cancel of the stop, must not skip the steps
-after it or the store's close. With a graph, a cancel an early step lets out, and a SystemExit or
-KeyboardInterrupt from an early step, end the stop where the graph stop would begin, leaving the
-store open. A CancelledError a step leaked from a task of its own must not read as a cancel of the
-stop.
+An ordinary error from a step other than the graph stop, or a cancel a step swallows, must not by
+itself skip the later steps or the store's close. A failed or cancelled graph stop skips both. With
+a graph, a cancel an early step lets out, and a SystemExit or KeyboardInterrupt from an early step,
+end the stop where the graph stop would begin, leaving the store open. A CancelledError a step
+leaked from a task of its own must not read as a cancel of the stop.
 """
 
 from __future__ import annotations

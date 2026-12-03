@@ -247,19 +247,18 @@ class _StopBudget:
 class _StopSteps:
     """The guard :meth:`Engine.stop` runs each of its steps under (BACKLOG #8190).
 
-    The guard is per step, as the managed lifespan's teardown is, so a step that raises or is
-    cancelled does not skip the next step. It can still skip the graph stop and the store's
-    close, in at least the cases the two paragraphs below name. A cancel of the stop is
-    told apart from a CancelledError a step leaked from a task of its own by the stopping task's
-    cancel count: a CancelledError is a cancel of the stop when the count is above both its value
-    at the stop's entry and its value when the stop last took a cancel, whichever step took
-    delivery of it. A cancel requested before the stop and not yet delivered is delivered and
-    held by :meth:`take_a_pending_cancel`, before the first step, and counts as taken in the
-    first step that runs, where it would otherwise have been delivered, or as one in the graph
-    stop when no step runs before it. Delivered early, it does not cut that first step's own
-    wait, as one delivered in it would. A cancel of the stop is
-    held, and raised by :meth:`finish` in place of any ordinary error, which is then logged; one
-    that a step swallowed is raised too, since the count still shows it. A leaked CancelledError
+    Each step has its own guard. A failed or cancelled step does not by itself skip the rest,
+    except in at least the cases below. A failed or cancelled barrier skips every later step and
+    the close. A cancel of the stop is told apart from a CancelledError a step leaked from a task
+    of its own by the stopping task's cancel count: a CancelledError is a cancel of the stop when
+    the count is above both its value at the stop's entry and its value when the stop last took a
+    cancel, whichever step took delivery of it. A cancel requested before the stop and not yet
+    delivered is delivered and held by :meth:`take_a_pending_cancel`, before the first step, and
+    counts as taken in the first step that runs, where it would otherwise have been delivered,
+    or as one in the graph stop when no step runs before it. Delivered early, it does not cut that
+    first step's own wait, as one delivered in it would. A cancel of the stop is held, and
+    raised by :meth:`finish` in place of any ordinary error, which is then logged; one that a step
+    swallowed is raised too, since the count still shows it. A leaked CancelledError
     is a step failure like any other, except at least where a cancel of the stop that a step
     swallowed came before it: the count then cannot tell them apart, and the leak is read as the
     stop's cancel. The first failure is held and raised by :meth:`finish`, and logged when it
