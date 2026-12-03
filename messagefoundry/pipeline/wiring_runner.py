@@ -11559,7 +11559,7 @@ class RegistryRunner:
         own = FailureRun()
         failures = 0
         message = (
-            "%s worker %r: reschedule_claimed failed for %d claimed row(s); holding the lane "
+            "%s worker %r: the re-pend failed for %d claimed row(s); holding the lane "
             "and retrying, so no later row overtakes them"
         )
         count = len(rows) + len(held_refs)
@@ -11616,7 +11616,7 @@ class RegistryRunner:
                 abandon=abandon,
                 not_leader=functools.partial(
                     log.warning,
-                    "%s worker %r: reschedule_claimed failed %d time(s) for %d claimed row(s) "
+                    "%s worker %r: the re-pend failed %d time(s) for %d claimed row(s) "
                     "and this node is not the leader, so no retry is sent; the lane stays held "
                     "with the rows in flight, and the retry resumes only if this node leads "
                     "again before it stops",

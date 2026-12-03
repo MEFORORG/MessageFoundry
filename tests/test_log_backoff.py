@@ -510,7 +510,7 @@ async def test_a_failing_re_pend_in_the_same_arm_backs_off_too(
     repends = [
         r
         for r in _faults(caplog, _RUNNER_LOGGER, logging.WARNING)
-        if "reschedule_claimed failed" in r.getMessage()
+        if "the re-pend failed" in r.getMessage()
     ]
     n = store.reschedules
     assert [_count(r) for r in repends] == [k for k in (1, 2, 4, 8, 16, 32, 64) if k <= n]
@@ -662,7 +662,7 @@ async def test_a_failed_batch_pass_records_its_re_pend_once(
     repends = [
         r
         for r in _faults(caplog, _RUNNER_LOGGER, logging.WARNING)
-        if "reschedule_claimed failed" in r.getMessage()
+        if "the re-pend failed" in r.getMessage()
     ]
     n = len(store.reschedules)
     assert [_count(r) for r in repends] == [k for k in (1, 2, 4, 8, 16, 32, 64) if k <= n]
