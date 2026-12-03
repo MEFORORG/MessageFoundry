@@ -134,7 +134,6 @@ console.log(JSON.stringify({
 
 
 _VALUES: tuple[str, ...] = ("1", "0", "unknown")
-_STEPS: tuple[str | dict[str, str], ...] = ("click",)
 
 
 def _argv(
@@ -145,9 +144,11 @@ def _argv(
 
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The harness, written once and warmed by ``write_and_warm`` on the default run."""
+    """The harness, written once and warmed by ``write_and_warm`` on a run with no steps: it loads
+    app.js as every test does, and a hang in a handler then costs each test its own bound rather
+    than the cold-start bound too."""
     path = tmp_path_factory.mktemp("flag_read_failed")
-    return write_and_warm(path, _HARNESS, *_argv(True, _VALUES, _STEPS))
+    return write_and_warm(path, _HARNESS, *_argv(True, _VALUES, ()))
 
 
 def _run_app_js(
@@ -155,7 +156,7 @@ def _run_app_js(
     *,
     flagged_only: bool,
     values: tuple[str, ...] = _VALUES,
-    steps: tuple[str | dict[str, str], ...] = _STEPS,
+    steps: tuple[str | dict[str, str], ...] = ("click",),
     query: str = "",
 ) -> dict[str, Any]:
     if query:

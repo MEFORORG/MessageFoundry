@@ -38,7 +38,8 @@ NODE = shutil.which("node")
 #: processes took median 0.51 s, p99 2.3 s, max 2.4 s. The bound is 25 times that worst case.
 RUN_TIMEOUT_S = 60
 
-#: A run that takes longer than this warns with its time, pass or fail, so a stall that lands after
+#: A run that ends after longer than this warns with its time, pass or fail (one killed at
+#: RUN_TIMEOUT_S fails with TimeoutExpired instead), so a stall that lands after
 #: the warm-up -- the case the first-launch inference below cannot cover -- leaves a measurement
 #: even when it stays inside RUN_TIMEOUT_S. About four times the loaded worst case measured above.
 RUN_WARN_S = 10
@@ -112,7 +113,10 @@ def run_harness(harness: Path, *args: str) -> str:
         )
     if proc.returncode != 0:
         pytest.fail(f"node exited {proc.returncode}: {proc.stderr}")
-    return proc.stdout.strip().splitlines()[-1]
+    lines = proc.stdout.strip().splitlines()
+    if not lines:
+        pytest.fail(f"node exited 0 with no output: {proc.stderr}")
+    return lines[-1]
 
 
 def write_and_warm(directory: Path, source: str, *args: str) -> Path:
@@ -128,7 +132,7 @@ def write_and_warm(directory: Path, source: str, *args: str) -> Path:
     started = time.monotonic()
     try:
         proc = _launch(path, args, COLD_START_TIMEOUT_S)
-        outcome = "ok" if proc.returncode == 0 else f"exit {proc.returncode}"
+        outcome = "ok" if proc.returncode == 0 else f"exit {proc.returncode}: {proc.stderr[-500:]}"
     except subprocess.TimeoutExpired:
         outcome = "still running at the bound, killed; the real cost is longer"
     except (subprocess.SubprocessError, OSError) as exc:
