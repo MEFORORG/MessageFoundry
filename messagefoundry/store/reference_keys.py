@@ -28,10 +28,10 @@ class ReferenceSnapshotRefused(ValueError):
     """A reference snapshot refused before its transaction, because some store backend could not
     hold one of its keys exactly (BACKLOG #6613). The last-good snapshot stays active.
 
-    The message holds the set name, the rule and key ordinals, never a key or a hash of one, so
-    ``reference_sync`` logs it whole where it logs any other source error by class name only. An
-    ordinal is the key's 0-based position in the snapshot as the source yielded it, not a file line
-    number."""
+    The message holds the set name, the rule, key ordinals and a fixed remedy, never a key or a hash
+    of one, so ``reference_sync`` logs it whole where it logs any other source error by class name
+    only. An ordinal is the key's 0-based position in the snapshot as the source yielded it, not a
+    file line number."""
 
 
 class ReferenceKeyCollision(ReferenceSnapshotRefused):
@@ -52,14 +52,17 @@ def refuse_unstorable_reference_keys(name: str, rows: Mapping[str, Any]) -> None
         if "\x00" in key:
             raise ReferenceSnapshotRefused(
                 f"reference set {name!r}: key #{ordinal} contains U+0000 (NUL), which Postgres"
-                " text cannot store; refusing the snapshot; strip it or remove that key at the"
-                " source (key value withheld: reference keys may be PHI)"
+                " text cannot store; refusing the snapshot; at the source, strip the NUL from that"
+                " key or remove the key, and keep only one of any two keys left equal (key value"
+                " withheld: reference keys may be PHI)"
             )
         if not key.isascii() and has_lone_surrogate(key):
             raise ReferenceSnapshotRefused(
                 f"reference set {name!r}: key #{ordinal} contains a surrogate code point"
-                " (U+D800..U+DFFF), which no backend stores; refusing the snapshot; strip it or"
-                " remove that key at the source (key value withheld: reference keys may be PHI)"
+                " (U+D800..U+DFFF), which no backend stores; refusing the snapshot; at the"
+                " source, write a surrogate pair as its one character, strip a lone surrogate from"
+                " that key or remove the key, and keep only one of any two keys left equal (key"
+                " value withheld: reference keys may be PHI)"
             )
         if not key.endswith(" "):
             continue
@@ -72,8 +75,8 @@ def refuse_unstorable_reference_keys(name: str, rows: Mapping[str, Any]) -> None
             # No digest: an MRN-shaped key is guessable from a short unsalted hash.
             raise ReferenceKeyCollision(
                 f"reference set {name!r}: keys #{first} and #{later} differ only by trailing"
-                " spaces, which SQL Server compares as equal; refusing the snapshot; remove one of"
-                " the two at the source, since stripping the spaces alone leaves a duplicate key"
-                " (key values withheld: reference keys may be PHI)"
+                " spaces, which SQL Server compares as equal; refusing the snapshot; at the source,"
+                " remove one of the two and strip the trailing spaces from the one kept (key values"
+                " withheld: reference keys may be PHI)"
             )
         padded[stripped] = ordinal

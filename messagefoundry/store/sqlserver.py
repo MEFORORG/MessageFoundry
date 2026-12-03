@@ -10584,7 +10584,7 @@ class SqlServerStore(ServerCipherWalk):
     async def _load_state_cache(self, *, folded_collation: str | None = None) -> None:
         """Warm the transform-state read-through cache from the ``state`` table at open (ADR 0005).
 
-        A row merged across a case or accent variant fails to decrypt here, since its value was
+        A row merged across a case or accent variant may fail to decrypt here, where its value was
         sealed to the other spelling. When :meth:`_report_key_collations` found a folding
         ``folded_collation``, any ``CipherError`` carries a note naming it as a possible cause
         (BACKLOG #4917). The class does not tell a merge apart: the Transit cipher raises a plain
