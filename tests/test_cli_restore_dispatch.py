@@ -3761,3 +3761,190 @@ def test_the_rollback_retries_the_placed_store_before_the_staging_teardown(
     assert refusals == [dest]
     assert at_release and at_release[0] is False, at_release
     assert not dest.exists()
+
+
+def _zero_identity(st: os.stat_result, *, keep_dev: bool = False) -> os.stat_result:
+    """``st`` as a volume without stable inode numbers reports it: inode 0, and device 0 too
+    unless ``keep_dev``."""
+    fields = list(st[:10])
+    fields[1] = 0  # st_ino
+    if not keep_dev:
+        fields[2] = 0  # st_dev
+    return os.stat_result(fields)
+
+
+class _PlacedRemovalProbe:
+    """Count the reads and unlinks of ``--to`` that the rollback's retry loop for the placed store
+    makes, answering each of its reads with ``answer(n, read, dest)`` (``n`` counts from 1,
+    ``read`` is the real ``lstat``). ``refuse(n)`` decides each unlink of ``--to``, through
+    :func:`_hold`: ``n`` is the loop's own count, or ``None`` for an unlink outside that loop,
+    such as the later rollback's."""
+
+    def __init__(
+        self,
+        mp: pytest.MonkeyPatch,
+        dest: Path,
+        answer: Callable[[int, Callable[[], os.stat_result], Path], os.stat_result],
+        refuse: Callable[[int | None], bool],
+    ) -> None:
+        self.reads = 0
+        self.unlinks = 0
+        self.inside = False
+        real_lstat = os.lstat
+        real_remove = dr_backup._remove_placed_store
+
+        def lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if self.inside and Path(os.fspath(path)) == dest:
+                self.reads += 1
+                return answer(self.reads, lambda: real_lstat(path, *args, **kwargs), dest)
+            return real_lstat(path, *args, **kwargs)
+
+        def held(path: Path) -> bool:
+            if path != dest:
+                return False
+            if self.inside:
+                self.unlinks += 1
+            return refuse(self.unlinks if self.inside else None)
+
+        def remove(path: Path) -> object:
+            self.inside = True
+            try:
+                return real_remove(path)
+            finally:
+                self.inside = False
+
+        mp.setattr(os, "lstat", lstat)
+        _hold(mp, held)
+        mp.setattr(dr_backup, "_remove_placed_store", remove)
+
+
+def _swap_in_another_store(dest: Path) -> bytes:
+    """Put another file at ``dest``, as another restore that won the exclusive create would."""
+    body = b"another restore's store"
+    stranger = dest.with_name("stranger.db")
+    stranger.write_bytes(body)
+    os.replace(stranger, dest)
+    return body
+
+
+def _rollback_failure(
+    tmp_path: Path,
+    key_b64: str,
+    capsys,
+    answer: Callable[[int, Callable[[], os.stat_result], Path], os.stat_result],
+    refuse: Callable[[int | None], bool],
+):
+    """Run a restore that fails after placing its store, under a :class:`_PlacedRemovalProbe`
+    built from ``answer`` and ``refuse``, and return ``(probe, dest, stderr,
+    warnings_and_errors, errors)``."""
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    errors = _ErrorRecords()
+    warned = _ErrorRecords()
+    warned.setLevel(logging.WARNING)
+    with (
+        pytest.MonkeyPatch.context() as mp,
+        errors.on(dr_backup.log),
+        warned.on(dr_backup.log),
+    ):
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", (0.0,))
+        mp.setattr(dr_backup, "_MAX_CONFIG_MEMBERS", 1)
+        probe = _PlacedRemovalProbe(mp, dest, answer, refuse)
+        assert main(_restore_argv(archive, toml, dest, tmp_path / "bundle")) == 1
+    return probe, dest, _refusal(capsys), warned.messages, errors.messages
+
+
+def test_a_one_sided_inode_zero_read_never_counts_the_placed_store_removed(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, the Lander's hold on the retry. The first read after the refused unlink gave
+    # the store's identity and the retry's read gave inode 0 and device 0, as a volume without
+    # stable inode numbers can. The loop took the differing pair for proof the store was gone, so
+    # a store still at --to went unreported. Inode 0 is now an unknown identity.
+    removal, dest, err, _, errors = _rollback_failure(
+        tmp_path,
+        key_b64,
+        capsys,
+        lambda n, read, dest: read() if n == 1 else _zero_identity(read()),
+        lambda n: True,
+    )
+    assert removal.reads == 2, removal.reads  # positive control: the retry's read ran
+    assert dest.exists()
+    assert any("left a store behind" in m and str(dest) in m for m in errors), errors
+    assert dr_backup._kept_at_dest(dest) in err, err
+
+
+def test_an_inode_zero_identity_is_never_retried_on(tmp_path, key_b64, capsys) -> None:
+    # BACKLOG #8251, the Lander's hold. On a volume reporting inode 0 for every file, every read
+    # matched the first, so the retry unlinked whatever --to named by then, another restore's
+    # store included. An identity of inode 0 is unknown, so nothing is retried on it.
+    swapped: list[bytes] = []
+
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        st = _zero_identity(read(), keep_dev=True)
+        if n == 1:
+            swapped.append(_swap_in_another_store(dest))
+        return st
+
+    # The loop's first unlink and every later one outside it are refused; a retry is not.
+    removal, dest, _, _, _ = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, lambda n: n is None or n == 1
+    )
+    assert removal.reads >= 1 and swapped, removal.reads  # positive control: the swap ran
+    assert removal.unlinks == 1, removal.unlinks
+    assert dest.read_bytes() == swapped[0]
+
+
+def test_a_swapped_destination_is_reported_and_never_called_removed(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, the Lander's hold. A read that found another file at --to returned "removed"
+    # and logged nothing, so neither the log nor the refusal named what was there. It is now
+    # logged at ERROR and named in the refusal, in words that ask the operator to check what the
+    # file is rather than to delete it, since it may be another restore's store.
+    swapped: list[bytes] = []
+
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        st = read()
+        if n == 1:
+            swapped.append(_swap_in_another_store(dest))
+        return st
+
+    removal, dest, err, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, lambda n: True
+    )
+    assert removal.reads == 2 and swapped, removal.reads  # positive control: the swap ran
+    assert removal.unlinks == 1, removal.unlinks
+    assert dest.read_bytes() == swapped[0]
+    named = [m for m in errors if str(dest) in m and "another restore" in m]
+    assert named, errors
+    assert str(dest) in err and "before deleting anything there" in err, err
+    assert dr_backup._kept_at_dest(dest) not in err, err
+    assert not any("delete both by hand" in m or "delete it by hand" in m for m in named), named
+
+
+@pytest.mark.parametrize("read_fails", ["vanished", "unreadable"])
+def test_a_failed_first_read_after_a_refusal_logs_that_refusal(
+    tmp_path, key_b64, capsys, read_fails
+) -> None:
+    # BACKLOG #8251, the Lander's hold. Where --to was gone by the read after the refused unlink,
+    # the loop returned "removed" and the refusal was never logged; every return after a refused
+    # unlink now logs it. Where that read itself fails, the store is not retried by this loop and
+    # stays reported, as before.
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        if read_fails == "vanished":
+            os.unlink(dest)
+            return read()
+        raise PermissionError(13, "access denied", str(dest))
+
+    removal, dest, err, warned, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, lambda n: True
+    )
+    assert removal.reads == 1 and removal.unlinks == 1, (removal.reads, removal.unlinks)
+    assert any(str(dest) in m and "PermissionError" in m for m in warned), warned
+    if read_fails == "vanished":
+        assert not dest.exists()
+        assert not any("left a store behind" in m for m in errors), errors
+    else:
+        assert dest.exists()
+        assert dr_backup._kept_at_dest(dest) in err, err
