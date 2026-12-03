@@ -2345,6 +2345,12 @@ def test_strict_verdicts_confirm_only_what_both_scans_confirm() -> None:
             got = js_lexer.strict_verdicts(a, b)
             for accept in ((js_lexer.CODE,), (js_lexer.CODE, js_lexer.LITERAL)):
                 assert (got in accept) == (a in accept and b in accept), (a, b, got)
+            # The same verdict at every offset: the two strings are compared a slice at a time.
+            for at in (0, 255, 256, 257, 600):
+                first, second = "c" * at + a + "l" * 300, "c" * at + b + "l" * 300
+                assert js_lexer.strict_verdicts(first, second) == "c" * at + got + "l" * 300
+    with pytest.raises(ValueError, match="zip"):
+        js_lexer.strict_verdicts("c" * 256, "c" * 257)
 
 
 def test_blank_js_comments_keeps_its_text() -> None:
@@ -2553,7 +2559,7 @@ def test_one_walk_keeps_what_ast_walk_gives_and_drops_only_bare_markers() -> Non
     ]
     for text in texts:
         tree = ast.parse(text)
-        nodes, owners = ops._read_nodes(tree)
+        nodes, owners = ops.read_nodes(tree)
         everything = list(ast.walk(tree))
         assert nodes == [n for n in everything if type(n) in ops._READ_NODES]
         assert owners == {
@@ -2568,7 +2574,7 @@ def test_one_walk_keeps_what_ast_walk_gives_and_drops_only_bare_markers() -> Non
             assert [c for c in kept if c._fields] == [
                 c for c in ast.iter_child_nodes(node) if c._fields
             ], ast.dump(node)[:200]
-    assert len(ops._read_nodes(ast.parse(_EVERY_SCOPE))[1]) > 20  # the fixture exercises the owners
+    assert len(ops.read_nodes(ast.parse(_EVERY_SCOPE))[1]) > 20  # the fixture exercises the owners
 
 
 def test_a_reading_walks_no_whole_module_or_function(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2576,7 +2582,6 @@ def test_a_reading_walks_no_whole_module_or_function(monkeypatch: pytest.MonkeyP
     # to walk every module-level function again to learn which one holds a call.
     gate = _gate()
     ops = gate.crypto_operations
-    modules = ops.parse_sources({"messagefoundry/x.py": _EVERY_SCOPE})
     whole: list[str] = []
 
     def counted(real: Any) -> Any:
@@ -2590,6 +2595,9 @@ def test_a_reading_walks_no_whole_module_or_function(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(ast, "walk", counted(ast.walk))
     monkeypatch.setattr(ast, "iter_child_nodes", counted(ast.iter_child_nodes))
     monkeypatch.setattr(ops, "_child_nodes", counted(getattr(ops, "_child_nodes", None)), False)
+    modules = ops.parse_sources({"messagefoundry/x.py": _EVERY_SCOPE})
+    assert "Module" in whole or "FunctionDef" in whole  # the control: the counters see a walk
+    whole.clear()
     found = ops.discover_operations_in_modules(modules)
     gate.judge_operations(modules, found)
     assert found and whole == []

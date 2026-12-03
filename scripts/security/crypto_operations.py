@@ -485,7 +485,7 @@ def _child_nodes(node: ast.AST) -> list[ast.AST | None]:
     return out
 
 
-def _read_nodes(tree: ast.Module) -> tuple[list[ast.AST], dict[int, str]]:
+def read_nodes(tree: ast.Module) -> tuple[list[ast.AST], dict[int, str]]:
     """One walk of a module, ``(nodes, owners)``: every :data:`_READ_NODES` node in the order
     :func:`ast.walk` gives them (breadth first), and ``id(node) -> top-level function name`` for
     those inside a module-level function, its decorators and defaults included."""
@@ -898,7 +898,7 @@ class ParsedModule:
     path: str
     mod: str
     tree: ast.Module  # also what keeps every node alive, and so each ``id(node)`` below its own
-    nodes: list[ast.AST]  # what :func:`_read_nodes` keeps, reused by every pass over the module
+    nodes: list[ast.AST]  # what :func:`read_nodes` keeps, reused by every pass over the module
     aliases: dict[str, list[str]]
     local_defs: set[str]
     functions: set[str]
@@ -907,7 +907,7 @@ class ParsedModule:
     scope_names: dict[int, list[str]] = field(default_factory=dict)
     module_reach: set[int] = field(default_factory=set)
     module_aliases: dict[str, list[str]] = field(default_factory=dict)
-    #: ``id(node) -> top-level function name`` for the ``nodes`` inside one (:func:`_read_nodes`).
+    #: ``id(node) -> top-level function name`` for the ``nodes`` inside one (:func:`read_nodes`).
     owners: dict[int, str] = field(default_factory=dict)
     #: When set, :meth:`resolve` reads a name through its scope, not through every import.
     scope_aware: bool = False
@@ -934,7 +934,7 @@ class ParsedModule:
 
 def _parse(relpath: str, source: str) -> ParsedModule:
     tree = ast.parse(source)
-    nodes, owners = _read_nodes(tree)
+    nodes, owners = read_nodes(tree)
     mod = module_name(relpath)
     is_init = relpath.endswith("__init__.py")
     functions = {
@@ -1096,34 +1096,39 @@ _AUG_OPERATORS: dict[type[ast.operator], str] = {
 }
 
 
+def _posture_pairs(target: ast.expr, value: ast.expr | None) -> list[tuple[str, ast.expr | None]]:
+    """``(attribute, assigned value)`` for every TLS posture attribute in one assignment target. Not
+    nested in its caller: a nested function that calls itself is a reference cycle, and one would be
+    left behind for every assignment in the tree."""
+    if isinstance(target, (ast.Tuple, ast.List)):
+        values = (
+            value.elts
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
+            else [None] * len(target.elts)
+        )
+        return [
+            pair
+            for sub, sub_value in zip(target.elts, values, strict=True)
+            for pair in _posture_pairs(sub, sub_value)
+        ]
+    if isinstance(target, ast.Attribute) and target.attr in TLS_POSTURE_ATTRIBUTES:
+        return [(target.attr, value)]
+    return []
+
+
 def _posture_targets(node: ast.AST) -> list[tuple[str, ast.expr | None]]:
     """``(attribute, assigned value)`` for every TLS posture attribute an assignment sets."""
-    out: list[tuple[str, ast.expr | None]] = []
-
-    def visit(target: ast.expr, value: ast.expr | None) -> None:
-        if isinstance(target, (ast.Tuple, ast.List)):
-            values = (
-                value.elts
-                if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
-                else [None] * len(target.elts)
-            )
-            for sub, sub_value in zip(target.elts, values, strict=True):
-                visit(sub, sub_value)
-        elif isinstance(target, ast.Attribute) and target.attr in TLS_POSTURE_ATTRIBUTES:
-            out.append((target.attr, value))
-
     if isinstance(node, ast.Assign):
-        for target in node.targets:
-            visit(target, node.value)
-    elif isinstance(node, ast.AnnAssign):
-        visit(node.target, node.value)
-    elif (
+        return [pair for target in node.targets for pair in _posture_pairs(target, node.value)]
+    if isinstance(node, ast.AnnAssign):
+        return _posture_pairs(node.target, node.value)
+    if (
         isinstance(node, ast.AugAssign)
         and isinstance(node.target, ast.Attribute)
         and node.target.attr in TLS_POSTURE_ATTRIBUTES | TLS_AUGMENTED_ATTRIBUTES
     ):
-        out.append((node.target.attr, node.value))
-    return out
+        return [(node.target.attr, node.value)]
+    return []
 
 
 def _direct_operations(

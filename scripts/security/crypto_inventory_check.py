@@ -2264,7 +2264,7 @@ def crypto_imports_in(source: str) -> set[str]:
     fully-qualified first-party seam path (:data:`CRYPTO_SEAM_MODULES`). Only top-level (``level ==
     0``) ``from`` imports are resolved — the seams have no in-package relative importers today, and
     the six-module scan has always been ``level``-0 only."""
-    return crypto_imports_in_nodes(ast.walk(ast.parse(source)))
+    return crypto_imports_in_nodes(crypto_operations.read_nodes(ast.parse(source))[0])
 
 
 def crypto_imports_in_nodes(nodes: Iterable[ast.AST]) -> set[str]:
