@@ -19,7 +19,9 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Callable
+import sys
+import tomllib
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,17 +40,23 @@ _SENTINEL = ".github/workflows/branch-leak-scan.yml"
 _ZERO = "0" * 40
 _MARKER = "SYNTHETIC-LEAK-MARKER"
 
-#: A backstop for a hung helper process, never this module's assertion, so it sits above the per-test
-#: pytest-timeout (the tooling tier's 120 s, addopts' 60 s locally) and that watchdog governs; it
-#: dumps every thread's stack, so a real hang is still named. MEASURED on windows-2025 (run
-#: 47163013618, job 144456176384): a stall of about 112 s held a git call on each of the three xdist
-#: workers at once. test_coord_seat_record_facts.py and test_worktree_remove.py, whose fixtures'
-#: git calls carry no timeout or 120 s, waited it out and passed; this module's 60 s guard on
-#: ``git init`` fired and failed the leg. The guard did not even bound the wait: the row took
-#: 111.94 s, because after the kill ``subprocess.run`` waits, with no timeout, for the pipes that Git
-#: for Windows' launcher's child still holds. A stall that leaves a row less than its own work inside
-#: the watchdog still fails it, as it would any test.
-_HANG_BACKSTOP = 300
+#: Every helper process's timeout, a hang guard and never this module's assertion. MEASURED on
+#: windows-2025 (run 47163013618, job 144456176384): a stall of about 112 s held a git call on each
+#: of the three xdist workers at once. test_coord_seat_record_facts.py and test_worktree_remove.py,
+#: whose fixtures' git calls carry no timeout or 120 s, waited it out and passed; this module's 60 s
+#: guard on ``git init`` fired and failed the leg. On Windows that guard did not bound the wait
+#: either: the row took 111.94 s, because after the kill ``subprocess.run`` waits, with no timeout,
+#: for the pipes that Git for Windows' launcher's child still holds.
+#:
+#: So the guard splits by platform. On Windows, where it cannot end a wait, it sits above the per-test
+#: pytest-timeout and lets a stall shorter than that watchdog pass. A real hang there reaches the
+#: watchdog, whose thread method ends the xdist worker; whether its stack dump then reaches the
+#: controller log is NOT established (ci.yml's note on the tooling step's ``faulthandler_timeout``).
+#: Elsewhere the kill does end the wait, so the guard sits under every per-test timeout the module
+#: runs under, and a hang fails its own row by name with ``TimeoutExpired``;
+#: ``test_the_posix_hang_guard_fires_before_the_watchdog`` pins that order.
+_POSIX_HANG_GUARD = 45
+_HANG_BACKSTOP = 300 if sys.platform == "win32" else _POSIX_HANG_GUARD
 
 #: Reports each scanned file holding the marker, by its path relative to the scan root it came from,
 #: and exits 1 on any hit. Every call's arguments are logged so a row can tell the tip scan from the
@@ -141,30 +149,36 @@ class _Repo:
     main: str
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_git_config(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """No global or system git config reaches any git call here, the step bodies' included: no
+    signing, hooks, templates, fsmonitor or autocrlf from the machine the suite runs on."""
+    empty = tmp_path_factory.mktemp("git-config") / "global"
+    empty.write_text("", encoding="utf-8")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("GIT_CONFIG_GLOBAL", str(empty))
+        mp.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        yield
+
+
 @pytest.fixture(scope="module")
-def _template(tmp_path_factory: pytest.TempPathFactory) -> _Repo:
+def _template(tmp_path_factory: pytest.TempPathFactory, _isolated_git_config: None) -> _Repo:
     """Built with git once per module on each xdist worker, and only ever copied (``repo``); no row
     writes here.
 
     Building per row ran about ten git processes before the row's own work, each one more place for
     a runner stall to land (see ``_HANG_BACKSTOP``); a copy runs none."""
-    root = tmp_path_factory.mktemp("base-repo")
-    path = root / "repo"
+    path = tmp_path_factory.mktemp("base-repo") / "repo"
     path.mkdir()
-    no_hooks = root / "no-hooks"
-    no_hooks.mkdir()
-    # No template: no hook samples to copy into every row, and no global init.templateDir hooks.
+    # No template, so no hook samples to copy into every row.
     _git(path, "init", "-q", "--template=", "-b", "main")
     _git(path, "config", "user.email", "test@example.invalid")
     _git(path, "config", "user.name", "test")
-    _git(path, "config", "core.autocrlf", "false")
-    # Nothing may stay behind writing to the template while a row copies it: no detached background
-    # maintenance (measured in tests/test_coord_cloud_refusal.py's same shape), no fsmonitor daemon,
-    # and no hook from a global core.hooksPath.
+    # Nothing may stay behind writing to the template while a row copies it, at least no detached
+    # background maintenance (measured in tests/test_coord_cloud_refusal.py's same shape), which is
+    # on by default whatever ``_isolated_git_config`` leaves out.
     _git(path, "config", "maintenance.auto", "false")
     _git(path, "config", "gc.auto", "0")
-    _git(path, "config", "core.fsmonitor", "false")
-    _git(path, "config", "core.hooksPath", no_hooks.as_posix())
     # A copy keeps mtimes and sizes but not inodes or ctimes; compare only what it keeps, so on Linux
     # and macOS a copy's index reads as clean as a fresh build's without a git call per row.
     _git(path, "config", "core.checkStat", "minimal")
@@ -488,6 +502,20 @@ def test_a_committed_real_token_list_is_a_hit(bash: str, repo: _Repo, tmp_path: 
     after = _commit(repo.path, "undo", {"scripts/security/scan-tokens.local.txt": None})
     rc, out, _ = _run(bash, repo.path, tmp_path, repo.main, after)
     assert rc == 1 and "scan-tokens.local.txt" in out, f"rc={rc}\n{out}"
+
+
+def test_the_posix_hang_guard_fires_before_the_watchdog() -> None:
+    """Off Windows the helper guard must fire first, so a hang fails its row by name instead of the
+    watchdog ending the xdist worker. Both per-test timeouts this module runs under are read from
+    where they are set: the tooling tier's pytest line in ci.yml, and addopts for a local run."""
+    ci = (_REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    tier = [line for line in ci.splitlines() if " -m tooling " in line and "pytest " in line]
+    assert len(tier) == 1, f"expected one tooling-tier pytest line, found {tier}"
+    pyproject = tomllib.loads((_REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    addopts = pyproject["tool"]["pytest"]["ini_options"]["addopts"]
+    limits = [int(m) for text in (tier[0], addopts) for m in re.findall(r"--timeout=(\d+)", text)]
+    assert len(limits) == 2, f"expected one --timeout in each source, found {limits}"
+    assert min(limits) > _POSIX_HANG_GUARD, (_POSIX_HANG_GUARD, limits)
 
 
 def test_checkout_fetches_full_history() -> None:
