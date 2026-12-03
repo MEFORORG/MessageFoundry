@@ -130,7 +130,7 @@ acts this section's table lists as *Hook, not blocked* are still not blocked. Mo
 denied by anything else either: the deny rules in `.claude/settings.json` match a few command
 prefixes only, and the hook's header names forms they miss. The context reaches the session
 with the call, so by the time it reads "stop" the act has run. What the hook gives is the record
-and the reminder. Making it block is the change that would meet section 4.4; it is not built.
+and the reminder. Making it block these acts is the change that would meet section 4.4 for them; it is not built.
 
 On a hit it spools a `tripwire` record through `decision.ps1 -NoPost` and returns
 `additionalContext` telling the session the act is Class C. It makes no network call. A record

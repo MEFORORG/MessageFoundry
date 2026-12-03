@@ -41,6 +41,8 @@ HOOK = ROOT / "scripts" / "hooks" / "afk-tripwire.ps1"
 STOPS = ROOT / "scripts" / "hooks" / "afk-tripwire-stops.ps1"
 DISPATCHER = ROOT / "scripts" / "hooks" / "shell-guard-dispatch.ps1"
 MARKER = "# MEFOR-CLASS-C-OWNER-OK"
+# What the session is told when the judge did not finish.
+UNFINISHED = "FAILED OR RAN OUT OF TIME"
 ENGINE = "https://github.com/MEFORORG/MessageFoundry.git"
 KORUS = "https://github.com/MEFORORG/korus.git"
 VAULT = "https://github.com/MEFORORG/MessageFoundry-vault.git"
@@ -141,6 +143,14 @@ def _run(
 ) -> dict[str, Any] | None:
     env = {"CLAUDE_CODE_REMOTE": "true"} if cloud else {}
     proc = sb.run(HOOK, stdin=_payload(command, tool, cwd, **extra), **env)
+    # A starved box can use up the pass's fixed time, and then it judged nothing: neither a stop nor
+    # a pass would say anything. A cloud run writes no record, so it can be repeated, and one that
+    # never finishes fails the test.
+    for _ in range(2):
+        if not cloud or UNFINISHED not in proc.stdout:
+            break
+        proc = sb.run(HOOK, stdin=_payload(command, tool, cwd, **extra), **env)
+    assert not cloud or UNFINISHED not in proc.stdout, proc.stderr
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     if not proc.stdout.strip():
         return None
@@ -2168,6 +2178,66 @@ def test_each_gap_the_header_numbers_has_its_pinning_test() -> None:
         for n in numbers:
             prefix = f"test_known_{kind}_{n}_"
             assert any(name.startswith(prefix) for name in names), prefix
+
+
+# ------------------------------------------------------------------ found by the stop pass's review
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Words of a message this reading splits are no pathspecs, so they narrow nothing.
+        pytest.param('git commit -m "$(printf "fix: a b")"', id="nested-quotes"),
+        pytest.param('git commit -m "$(cat "my notes.txt")"', id="nested-file"),
+        # A quoted assignment behind a prefix still leaves the commit a command.
+        pytest.param("env GIT_EDITOR='true' git commit --amend", id="env-quoted"),
+        pytest.param('if A="b c" git commit -m x; then :; fi', id="if-quoted"),
+        # Escapes and quotes inside the program word.
+        pytest.param("g\\it commit -m x", id="escaped-program"),
+        pytest.param("g'i't commit -m x", id="quoted-program"),
+    ],
+)
+def test_a_split_or_quoted_word_hides_no_commit(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_an_engine_claude_md_git_calls_binary_is_still_stopped(sb: Sandbox) -> None:
+    repo = _seed(sb, ENGINE)
+    edited = CLAUDE_MD.replace("five body", "five body, edited")
+    _write(repo, ".git/info/attributes", "CLAUDE.md -diff\n")
+    _write(repo, "CLAUDE.md", edited)
+    _git(repo, "add", "CLAUDE.md")
+    out = _run(sb, "git commit -m x", cwd=repo)
+    assert _denied(out) and "CLAUDE.md section 5" in _reason(out)
+    (repo / "CLAUDE.md").write_text(edited, encoding="utf-16")
+    _git(repo, "add", "CLAUDE.md")
+    out = _run(sb, "git commit -m x", cwd=repo)
+    assert _denied(out) and "not readable as text" in _reason(out)
+
+
+def test_a_file_added_through_a_link_to_the_repository_is_judged(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    repo = _seed(sb)
+    _write(repo, "scripts/hooks/new.ps1", "new\n")
+    link = tmp_path / "link"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(repo), str(link))
+    else:
+        link.symlink_to(repo)
+    command = "git add scripts/hooks/new.ps1 && git commit -m x"
+    assert _denied(_run(sb, command, cwd=link))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Git Bash's /c/x spelling")
+def test_a_git_bash_absolute_pathspec_is_judged(sb: Sandbox) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    full = (repo / "scripts/hooks/g.ps1").as_posix()
+    posix = f"/{full[0].lower()}{full[2:]}"
+    assert _denied(_run(sb, f"git commit -m x -- {posix}", cwd=repo))
 
 
 # ------------------------------------------------------------------ the stop pass only adds

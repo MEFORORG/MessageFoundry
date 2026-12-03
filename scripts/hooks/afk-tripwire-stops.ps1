@@ -21,9 +21,9 @@
     seconds in .claude/settings.json, hold unless the detector alone used them up, and then this
     pass is skipped. What bounds the scans: a command over 65,536 characters (the cap
     block-blanket-git-stage.ps1 denies past) is not judged, the transcript is read from its last 4
-    MiB, git calls share the child's time, and a file over 16 MiB gets no approval code. For a
-    command that is neither, opening the transcript and reading its tail happens in this process and
-    has no deadline of its own.
+    MiB, git calls share the child's time, and a file over 16 MiB gets no approval code. For any
+    other command the transcript is opened and its tail read in this process, on a pool thread it
+    waits on for at most 3 seconds.
     A judge that fails or runs out of time keeps each stop it had already found, stops nothing more,
     and the session is told so in the answer.
 
@@ -254,6 +254,12 @@
         and, if it held an approval code, would approve (the owner-turn test above).
       * A record of an approved run says it RAN before the permission rules decide; they may still
         refuse it (review finding 8, as #3998 item 5).
+      * Found by the review of the stop pass and left open, at least: commit arguments after a `(`, a
+        `<(` or a `2>&1` are not read, so a later `-a` is missed and a later path is lost; a commit
+        in a one-line bash `case` branch (`x) git commit ...`) is not found; a `<<WORD` inside quotes
+        or a comment is taken for a heredoc, which hides the lines after it. NOT MEASURED: whether an
+        owner message queued while a turn runs is a user entry when the next call is judged; one that
+        is not neither approves nor withdraws an approval.
       * Every non-shell tool. Covering another tool needs a wider matcher in .claude/settings.json,
         which is the owner's.
 
@@ -662,7 +668,8 @@ function Get-TripwireSegmentStarts($Seg) {
         $t = $Seg[$m]
         $assignment = $t.T -match '^[A-Za-z_][A-Za-z0-9_]*\+?='
         if (($head -and $assignment -and $t.Q) -or (-not $t.Q -and $t.T.EndsWith('#>'))) { $parts.Add(@($Seg[($m + 1)..($Seg.Count - 1)])) }
-        $head = $head -and $assignment
+        # A prefix (`env`, `if`, `!`) leaves the next word at a command's head.
+        $head = $head -and ($assignment -or (-not $t.Q -and $script:CommandPrefixes -contains $t.T))
     }
     return , $parts.ToArray()
 }
@@ -1045,9 +1052,11 @@ function Test-ClassCPath([string]$Path, [string]$Slug, [switch]$FoldCase) {
 
 function Get-ClaudeMdSections([string]$Dir, [string[]]$Rev) {
     # The numbered sections of the root CLAUDE.md a diff changes, read from a whole-file diff: a
-    # line added counts under the section it lands in, a line removed under the one it left.
-    $r = Invoke-TripwireGit $Dir (@('diff') + $Rev + @('--no-color', '--no-ext-diff', '--no-renames', '--no-relative', '-U100000', '--', ':(top)CLAUDE.md'))
+    # line added counts under the section it lands in, a line removed under the one it left. A file
+    # holding a NUL (UTF-16 text, or a binary) has no headings this can read: 'unreadable'.
+    $r = Invoke-TripwireGit $Dir (@('diff') + $Rev + @('--text', '--no-textconv', '--no-color', '--no-ext-diff', '--no-renames', '--no-relative', '-U100000', '--', ':(top)CLAUDE.md'))
     if (-not $r -or $r.Code -ne 0) { return $null }
+    if (([string]$r.Out).Contains([char]0)) { return , @('unreadable') }
     $changed = [System.Collections.Generic.HashSet[string]]::new()
     $new = 'none'; $old = 'none'; $body = $false
     foreach ($line in ([string]$r.Out).Split("`n")) {
@@ -1080,8 +1089,17 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
         $specs.Add([pscustomobject]@{ Rev = $cached; Paths = @() })
         $specs.Add([pscustomobject]@{ Rev = @($Base); Paths = @() })
     } elseif ($Mode.Paths.Count) {
+        # A path as the shell hands it to git: Git Bash's /d/x is D:/x.
+        $named = @($Mode.Paths | ForEach-Object { ConvertFrom-ShellPath $_ })
+        # A word that names nothing on disk and is no pattern may be no path at all, but the rest of
+        # a message this reading split (`-m "$(printf "a b")"`), so the index is read too.
+        $odd = @($named | Where-Object {
+                $full = if ($_ -notmatch '[*?\[]' -and -not $_.StartsWith(':')) { Resolve-TripwirePath $Dir $_ } else { '' }
+                $null -eq $full -or ($full -and -not [System.IO.File]::Exists($full) -and -not [System.IO.Directory]::Exists($full))
+            })
+        if ($odd.Count) { $Mode.Include = $true }
         if ($Mode.Include) { $specs.Add([pscustomobject]@{ Rev = $cached; Paths = @() }) }
-        $specs.Add([pscustomobject]@{ Rev = @($Base); Paths = @($Mode.Paths) })
+        $specs.Add([pscustomobject]@{ Rev = @($Base); Paths = $named })
     } else { $specs.Add([pscustomobject]@{ Rev = $cached; Paths = @() }) }
     $items = [System.Collections.Generic.HashSet[string]]::new()
     $touched = [System.Collections.Generic.List[object]]::new()
@@ -1101,6 +1119,7 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
             $hit = $false
             foreach ($s in $sections) {
                 if ($s -in $script:ClassCClaudeMdSections) { $null = $items.Add("CLAUDE.md section $s"); $hit = $true }
+                elseif ($s -eq 'unreadable') { $null = $items.Add('CLAUDE.md (not readable as text)'); $hit = $true }
             }
             return $hit
         }
@@ -1153,13 +1172,17 @@ function Get-StagedChanges([string]$Dir, $Mode, $Staged) {
     # write it before the add runs, which the hook cannot see. None is returned when the repository
     # root cannot be read.
     if (-not @($Staged).Count) { return @() }
-    $top = Invoke-TripwireGit $Dir @('rev-parse', '--show-toplevel')
+    $top = Invoke-TripwireGit $Dir @('rev-parse', '--show-toplevel', '--show-cdup')
     if (-not $top -or $top.Code -ne 0) {
         [Console]::Error.WriteLine('afk-tripwire: the Class C path tripwire could not read the repository root, so it did not judge the files added earlier in the command')
         return @()
     }
     $sep = [System.IO.Path]::DirectorySeparatorChar
-    $root = [System.IO.Path]::GetFullPath(([string]$top.Out).Trim()).TrimEnd('\', '/') + $sep
+    # The root as git resolves it, and as this directory spells it: through a junction or symlink the
+    # two differ, and a file's path here has the spelling the command used.
+    $lines = @(([string]$top.Out) -split "\r?\n")
+    $roots = @($lines[0], [System.IO.Path]::Combine($Dir, $(if ($lines.Count -gt 1) { $lines[1] } else { '' })) |
+            ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\', '/') + $sep } | Select-Object -Unique)
     $cmp = if ($sep -eq '\') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
     # A commit that names paths, without --include, records only those.
     $limits = if ($Mode.Paths.Count -and -not $Mode.Include -and -not $Mode.All) {
@@ -1168,7 +1191,8 @@ function Get-StagedChanges([string]$Dir, $Mode, $Staged) {
     $kept = [System.Collections.Generic.List[object]]::new()
     $seen = [System.Collections.Generic.HashSet[string]]::new()
     foreach ($s in @($Staged)) {
-        if (-not $s.Full.StartsWith($root, $cmp) -or -not $seen.Add("$($s.Full)|$($s.Gone)")) { continue }
+        $root = @($roots | Where-Object { $s.Full.StartsWith($_, $cmp) })[0]
+        if (-not $root -or -not $seen.Add("$($s.Full)|$($s.Gone)")) { continue }
         if ($limits -and -not @($limits | Where-Object { $_ -eq '*' -or ($_ -and ($s.Full.Equals($_, $cmp) -or $s.Full.StartsWith($_.TrimEnd('\', '/') + $sep, $cmp))) }).Count) { continue }
         $kept.Add([pscustomobject]@{ Full = $s.Full; Rel = $s.Full.Substring($root.Length).Replace('\', '/'); Gone = [bool]$s.Gone })
     }
@@ -1189,7 +1213,7 @@ function Get-ClassCFingerprint([string]$Dir, [string]$GitDir, $Touched, $Files) 
     $null = $sb.Append($GitDir).Append("`n").Append(([string]$head.Out).Trim()).Append("`n")
     foreach ($t in $Touched) {
         $specs = @($t.Paths | ForEach-Object { ":(top,literal)$_" })
-        $d = Invoke-TripwireGit $Dir (@('diff') + @($t.Rev) + @('--binary', '--full-index', '--no-color', '--no-ext-diff',
+        $d = Invoke-TripwireGit $Dir (@('diff') + @($t.Rev) + @('--binary', '--full-index', '--no-textconv', '--no-color', '--no-ext-diff',
                 '--no-renames', '--no-relative', '--') + $specs)
         if (-not $d -or $d.Code -ne 0) { return $null }
         $null = $sb.Append((@($t.Rev) -join ' ')).Append([char]0).Append([string]$d.Out).Append([char]0)
@@ -1368,27 +1392,52 @@ function Test-OwnerTurnLine([string]$Line) {
     return ((Test-UserEntryShape $Line) -and $null -ne (Get-OwnerTurnText $Line))
 }
 
-function Read-TranscriptTail($Payload) {
+function Start-TranscriptOpen([string]$Path) {
+    # Opens a file on a pool thread, as a Task the caller can wait on with a limit: an open has no
+    # time limit of its own, and a script block cannot run on that thread, so the call is compiled.
+    $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $x = [System.Linq.Expressions.Expression]
+    $types = [type[]]@([string], [System.IO.FileMode], [System.IO.FileAccess], [System.IO.FileShare])
+    $values = [System.Linq.Expressions.Expression[]]@($x::Constant($Path), $x::Constant([System.IO.FileMode]::Open),
+        $x::Constant([System.IO.FileAccess]::Read), $x::Constant($share))
+    $open = $x::Call([System.IO.File].GetMethod('Open', $types), $values)
+    $call = $x::Lambda([Func[System.IO.FileStream]], $open, [System.Linq.Expressions.ParameterExpression[]]@()).Compile($true)
+    return [System.Threading.Tasks.Task[System.IO.FileStream]]::Factory.StartNew($call)
+}
+
+function Read-TranscriptTail($Payload, [datetime]$Ends) {
     # The last 4 MiB of the calling session's transcript, as whole lines (a tail that starts mid-line
     # drops that line), with its text; $null when the payload names no transcript that exists. An
-    # I/O failure throws.
-    $path = Get-TripwireTranscript $Payload
-    if (-not $path -or -not [System.IO.File]::Exists($path)) { return $null }
-    $fs = [System.IO.FileStream]::new($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
-        [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
-    try {
-        $start = [Math]::Max([long]0, $fs.Length - $script:TranscriptTailBytes)
-        $null = $fs.Seek($start, [System.IO.SeekOrigin]::Begin)
-        $buf = [byte[]]::new($fs.Length - $start)
-        $read = 0
-        while ($read -lt $buf.Length) {
-            $got = $fs.Read($buf, $read, $buf.Length - $read)
-            if ($got -le 0) { break }
-            $read += $got
+    # I/O failure throws, and so does a read still running when its deadline passes.
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    if ($Ends -lt $deadline) { $deadline = $Ends }
+    $left = { [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds) }
+    $fs = $null
+    foreach ($path in (Get-TripwireTranscripts $Payload)) {
+        $opening = Start-TranscriptOpen $path
+        try { $opened = $opening.Wait((& $left)) } catch {
+            $why = $_.Exception.GetBaseException()
+            if ($why -is [System.IO.FileNotFoundException] -or $why -is [System.IO.DirectoryNotFoundException] -or
+                $why -is [System.IO.DriveNotFoundException]) { continue }
+            throw $why
         }
-    } finally {
-        $fs.Dispose()
+        if (-not $opened) { throw 'opening it ran out of time' }
+        $fs = $opening.Result
+        break
     }
+    if (-not $fs) { return $null }
+    $start = [Math]::Max([long]0, $fs.Length - $script:TranscriptTailBytes)
+    $null = $fs.Seek($start, [System.IO.SeekOrigin]::Begin)
+    $buf = [byte[]]::new($fs.Length - $start)
+    $read = 0
+    while ($read -lt $buf.Length) {
+        $reading = $fs.ReadAsync($buf, $read, $buf.Length - $read)
+        # Not disposed here: closing a file whose read is stuck could wait on that read.
+        if (-not $reading.Wait((& $left))) { throw 'reading it ran out of time' }
+        if ($reading.Result -le 0) { break }
+        $read += $reading.Result
+    }
+    $fs.Dispose()
     # Split into lines only by a reader that needs them; First skips a partial first line.
     return [pscustomobject]@{ Text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $read); First = [int]($start -gt 0) }
 }
@@ -1430,8 +1479,9 @@ function Test-SubagentPayload($Payload) {
     return [bool]([string](Get-TripwireProp $Payload 'agent_id') -or [string](Get-TripwireProp $Payload 'agent_transcript_path'))
 }
 
-function Get-TripwireTranscript($Payload) {
-    # The transcript the same-denial count reads: the session's making the call. A subagent's entries
+function Get-TripwireTranscripts($Payload) {
+    # The transcript the same-denial count reads, as the paths to try in turn until one exists: the
+    # session's making the call. A subagent's entries
     # are in their own file, <session dir>/subagents/agent-<id>.jsonl beside the session's; which of
     # these a PreToolUse payload carries for a subagent is NOT MEASURED here, so each is tried in
     # turn. The approvals never read this for a subagent (Test-SubagentPayload): falling back to the
@@ -1441,12 +1491,10 @@ function Get-TripwireTranscript($Payload) {
     if ($session -and $agent -match '^[\w-]+$') {
         $dir = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($session),
             [System.IO.Path]::GetFileNameWithoutExtension($session), 'subagents')
-        $own = [System.IO.Path]::Combine($dir, "agent-$agent.jsonl")
-        if ([System.IO.File]::Exists($own)) { return $own }
+        [System.IO.Path]::Combine($dir, "agent-$agent.jsonl")
     }
     $named = [string](Get-TripwireProp $Payload 'agent_transcript_path')
-    if ($named) { return $named }
-    return $session
+    if ($named) { $named } elseif ($session) { $session }
 }
 
 function Test-DeniedCommandInTail($Tail, [string]$Command) {
@@ -1517,11 +1565,11 @@ function Add-StopContext([string]$Detected, [string]$Context) {
 }
 
 function Test-MayCommitOrMerge([string]$Command) {
-    # The cheap look: an act is a `git` with `commit`, or a `gh` with `merge`, once quotes, escape
-    # characters and line ends are dropped, which is all Split-TripwireSegments drops inside a word.
-    # Most shell calls stop here.
-    $bare = $Command -replace '[\\`''"\r\n]', ''
-    return (($Command -match '\bgit\b' -and $bare -match 'commit') -or ($Command -match '\bgh\b' -and $bare -match 'merge'))
+    # The cheap look: an act is a `git` with `commit`, or a `gh` with the word `merge`, read as typed
+    # or once continued lines, quotes and escape characters are dropped, which is all
+    # Split-TripwireSegments drops inside a word. Most shell calls stop here.
+    $both = $Command + "`n" + ($Command -replace '[\\`]\r?\n|[\\`''"]', '')
+    return (($both -match '\bgit\b' -and $both -match 'commit') -or ($both -match '\bgh\b' -and $both -match '\bmerge\b'))
 }
 
 function Remove-TrailingOwnerMarker([string]$Command) {
@@ -1567,7 +1615,7 @@ function Invoke-StopJudge {
     # The transcript, read once: the same-denial tripwire and the owner's approvals both need it.
     $tail = $null
     $tailError = ''
-    try { $tail = Read-TranscriptTail $j } catch { $tailError = $_.Exception.Message }
+    try { $tail = Read-TranscriptTail $j $script:GitBudgetEnds } catch { $tailError = $_.Exception.Message }
 
     # The same denial twice: any command can be denied.
     try {
@@ -1715,17 +1763,17 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
         [Console]::Error.WriteLine("afk-tripwire: the stop pass does not judge a command over $($script:MaxCommandLength) characters, so it stopped nothing")
         return
     }
+    $born = [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
+    $judgeEnds = @($Started.AddSeconds(10.5), $born.AddSeconds(68)) | Sort-Object | Select-Object -First 1
     if (-not (Test-MayCommitOrMerge $command)) {
         # The judge reads the tail itself, and reports one it cannot read, when it runs.
-        try { if (-not (Test-DeniedCommandInTail (Read-TranscriptTail $j) $command)) { return } } catch {
+        try { if (-not (Test-DeniedCommandInTail (Read-TranscriptTail $j $judgeEnds) $command)) { return } } catch {
             [Console]::Error.WriteLine("afk-tripwire: the same-denial tripwire could not read the transcript, so it stopped nothing: $($_.Exception.Message)")
             return
         }
     }
 
-    $born = [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
-    $now = [DateTime]::UtcNow
-    $judgeEnds = @($now.AddSeconds(8), $Started.AddSeconds(10.5), $born.AddSeconds(68)) | Sort-Object | Select-Object -First 1
+    $judgeEnds = @([DateTime]::UtcNow.AddSeconds(8), $judgeEnds) | Sort-Object | Select-Object -First 1
     $recordEnds = @($Started.AddSeconds(14.5), $born.AddSeconds(72)) | Sort-Object | Select-Object -First 1
     $run = Invoke-TripwireProcess ([Environment]::ProcessPath) @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
         '-Judge', '-JudgeEnds', [string]$judgeEnds.Ticks) $judgeEnds $Raw -Partial
@@ -1756,7 +1804,7 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
     if ($open.Count) {
         # What the detector told the session is kept, because a deny carries no context of its own.
         $also = Get-DetectorContext $Detected
-        if ($also) { $also = " The detector's own message for this call: $also" }
+        if ($also) { $also = " THIS CALL DID NOT RUN. The detector, which only records, also wrote this about it, and nothing in it releases the stop: $also" }
         if ($unfinished) { $also = " $unfinished$also" }
         $each = @($open | ForEach-Object {
                 if ($_.Code) { "$($_.Text) (approval code $($_.Code))" }
