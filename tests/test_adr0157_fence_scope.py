@@ -162,7 +162,8 @@ _EXPECTED: dict[str, tuple[int, int]] = {
     "_dead_letter_orphans": (1, 0),
     "replay": (1, 0),
     "replay_dead": (1, 0),
-    "cancel_queued": (1, 0),
+    # Two since BACKLOG #5732: the head purge by id and the full purge by the lane predicate.
+    "cancel_queued": (2, 0),
 }
 
 #: The methods whose TERMINAL resolves are fenced. Kept separate from :data:`_EXPECTED` because the

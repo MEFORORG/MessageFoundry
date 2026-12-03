@@ -14100,15 +14100,32 @@ class SqlServerStore(ServerCipherWalk):
         idempotency entry of a row the UPDATE skipped. Mirrors :meth:`MessageStore.replay`, whose
         docstring carries the reasoning — including why the ``stuck`` count deliberately does not.
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
-        ``audit``'s row commits with the replay (BACKLOG #2624)."""
+        ``audit``'s row commits with the replay (BACKLOG #2624).
+
+        BACKLOG #5730: the ``stuck`` count includes ``inflight``, for the reason
+        :meth:`MessageStore.replay` gives. The count needs no row lock of its own: a row it saw
+        stuck that settles before the UPDATE is skipped by the UPDATE's own status predicate, and a
+        message it saw settled gains no stuck row except through another operator write, while a
+        re-send touches only ``done`` rows. The status write runs under the message's finalize
+        applock, taken after the UPDATE's row locks as ``mark_done`` takes it after its own, so a
+        finalizer that read the rows before this re-pend cannot write its status over this one.
+        Taking the applock first instead would invert that order against ``resend_to``, which
+        inserts its row before it takes the applock. The count comes from the UPDATE's ``OUTPUT``
+        rowset, never ``cursor.rowcount``, which a session-wide ``SET NOCOUNT ON`` reports as
+        ``-1``."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with AuditedWrite(now) as written, self._acquire() as conn:
             try:
                 async with self._cursor(conn) as cur:
                     await cur.execute(
-                        "SELECT COUNT(*) FROM queue WHERE message_id=? AND status IN (?, ?)",
-                        (message_id, OutboxStatus.DEAD.value, OutboxStatus.PENDING.value),
+                        "SELECT COUNT(*) FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
+                        (
+                            message_id,
+                            OutboxStatus.DEAD.value,
+                            OutboxStatus.PENDING.value,
+                            OutboxStatus.INFLIGHT.value,
+                        ),
                     )
                     row = await cur.fetchone()
                     stuck = int(row[0]) if row and row[0] is not None else 0
@@ -14130,15 +14147,16 @@ class SqlServerStore(ServerCipherWalk):
                     placeholders = ",".join("?" * len(replay_from))
                     await cur.execute(
                         "UPDATE queue SET status=?, attempts=0, worker_deaths=0, next_attempt_at=?,"
-                        " last_error=NULL, updated_at=? WHERE message_id=?"
+                        " last_error=NULL, updated_at=? OUTPUT inserted.id WHERE message_id=?"
                         f" AND status IN ({placeholders})"
                         f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}",
                         (OutboxStatus.PENDING.value, now, now, message_id, *replay_from),
                     )
-                    count = cur.rowcount
+                    count = len(await cur.fetchall())
                     if (
                         count
                     ):  # no rows => errored/filtered/unrouted: don't falsify it or strand it (M-2)
+                        await self._lock_finalize_batch(cur, (message_id,))
                         # RECEIVED only for a pending INGRESS row; a re-pended routed row is ROUTED, or the
                         # finalizer could never settle it (vault BACKLOG #2723; MessageStore.replay says why).
                         await cur.execute(
@@ -14658,12 +14676,17 @@ class SqlServerStore(ServerCipherWalk):
         """Re-queue dead-lettered outbound deliveries (optionally scoped), reverting each affected
         message from ``error`` to ``routed``. Mirrors :meth:`MessageStore.replay_dead`.
 
-        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560).
-        The predicate lives in the shared ``clause`` so it reaches BOTH the ``SELECT DISTINCT`` that
-        computes the affected message set and the UPDATE: guarding only the write would revert a purged
-        message from ``ERROR`` to ``ROUTED`` with nothing re-queued. It binds no parameter, so it does
-        not disturb the positional ``?`` order ``params`` depends on. The pass-through marker exclusion
-        (:data:`_NOT_PT_MARKER`, BACKLOG #1580) rides the same ``clause`` for the same reason."""
+        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560),
+        and so are pass-through completion markers (:data:`_NOT_PT_MARKER`, BACKLOG #1580); both
+        ride the UPDATE's ``clause``. They bind no parameter, so they do not disturb the positional
+        ``?`` order ``params`` depends on.
+
+        BACKLOG #5731: the affected message set is the UPDATE's own ``OUTPUT inserted.message_id``,
+        not a separate unlocked read before it, so it is exactly the messages whose rows were
+        re-pended, and the count is that rowset's length, never ``cursor.rowcount``, which a
+        session-wide ``SET NOCOUNT ON`` reports as ``-1``. Each status revert then runs under the
+        message's finalize applock, taken after the UPDATE's row locks in canonical order, as
+        :meth:`cancel_queued` does."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", f"({_REPLAYABLE_BODY})", f"({_NOT_PT_MARKER})"]
@@ -14680,19 +14703,15 @@ class SqlServerStore(ServerCipherWalk):
             try:
                 async with self._cursor(conn) as cur:
                     await cur.execute(
-                        f"SELECT DISTINCT message_id FROM queue WHERE {clause}", tuple(params)
-                    )
-                    message_ids = [r[0] for r in await cur.fetchall()]
-                    if not message_ids:
-                        await self._append_operator_audit(cur, written, audit, 0)
-                        await self._commit(conn)
-                        return 0
-                    await cur.execute(
                         "UPDATE queue SET status=?, attempts=0, worker_deaths=0, next_attempt_at=?,"
-                        f" last_error=NULL, updated_at=? WHERE {clause}",
+                        " last_error=NULL, updated_at=? OUTPUT inserted.message_id"
+                        f" WHERE {clause}",
                         (OutboxStatus.PENDING.value, now, now, *params),
                     )
-                    count = cur.rowcount
+                    requeued = await cur.fetchall()
+                    count = len(requeued)
+                    message_ids = sorted({r[0] for r in requeued})
+                    await self._lock_finalize_batch(cur, message_ids)
                     for message_id in message_ids:
                         await cur.execute(
                             "UPDATE messages SET status=?, error=NULL WHERE id=? AND status=?",
@@ -14719,6 +14738,14 @@ class SqlServerStore(ServerCipherWalk):
         now: float | None = None,
         audit: OperatorAudit[int],
     ) -> int:
+        """Soft-cancel **pending** deliveries for a destination; mirrors
+        :meth:`MessageStore.cancel_queued`. Returns the number cancelled.
+
+        BACKLOG #5732: one UPDATE both picks and cancels the rows, its predicate re-checking
+        ``pending`` as it writes, so a row a worker claimed, delivered or dead-lettered first is not
+        overwritten. The rows come back through ``OUTPUT``, which a session-wide ``SET NOCOUNT ON``
+        cannot hide, and drive the events, the finalize and the count. It binds no id list, so a
+        lane deeper than SQL Server's 2,100-parameter limit (error 8003) is still purged."""
         audit = require_mutation_audit(audit, "store.cancel_queued")  # BACKLOG #5069
         now = time.time() if now is None else now
         where = ["stage=?", "destination_name=?", "status=?"]
@@ -14726,7 +14753,7 @@ class SqlServerStore(ServerCipherWalk):
         if channel_id is not None:
             where.insert(1, "channel_id=?")
             params.insert(1, channel_id)
-        top = "TOP (1) " if top_only else ""
+        clause = " AND ".join(where)
         # BACKLOG #2624: ``audit``'s row commits with the cancel, zero included.
         async with AuditedWrite(now) as written, self._acquire() as conn:
             try:
@@ -14735,23 +14762,28 @@ class SqlServerStore(ServerCipherWalk):
                     # (ADR 0059), even while that head is backing off. Not next_attempt_at first: mark_failed
                     # pushes a failed head's next_attempt_at past the younger rows behind it, so that key
                     # would pick a healthy younger row and leave the head blocking the lane (vault BACKLOG
-                    # #2754).
-                    await cur.execute(
-                        f"SELECT {top}id, message_id FROM queue WHERE {' AND '.join(where)}"
-                        " ORDER BY seq",
-                        tuple(params),
-                    )
-                    rows = [(r[0], r[1]) for r in await cur.fetchall()]
+                    # #2754). The CTE's params lead, since its text comes first.
+                    if top_only:
+                        await cur.execute(
+                            "WITH head AS (SELECT TOP (1) id, message_id, seq, status, updated_at"
+                            f" FROM queue WITH (UPDLOCK, ROWLOCK) WHERE {clause} ORDER BY seq)"
+                            " UPDATE head SET status=?, updated_at=?"
+                            " OUTPUT inserted.id, inserted.message_id, inserted.seq",
+                            (*params, OutboxStatus.CANCELLED.value, now),
+                        )
+                    else:
+                        await cur.execute(
+                            "UPDATE queue SET status=?, updated_at=?"
+                            " OUTPUT inserted.id, inserted.message_id, inserted.seq"
+                            f" WHERE {clause}",
+                            (OutboxStatus.CANCELLED.value, now, *params),
+                        )
+                    rows = [(r[0], r[1]) for r in sorted(await cur.fetchall(), key=lambda r: r[2])]
                     if not rows:
                         await self._append_operator_audit(cur, written, audit, 0)
                         await self._commit(conn)
                         return 0
                     ids = [r[0] for r in rows]
-                    placeholders = ",".join("?" * len(ids))
-                    await cur.execute(
-                        f"UPDATE queue SET status=?, updated_at=? WHERE id IN ({placeholders})",
-                        (OutboxStatus.CANCELLED.value, now, *ids),
-                    )
                     for _id, message_id in rows:
                         await self._event(
                             cur, message_id, "cancelled", destination_name, "manual purge", now

@@ -32,10 +32,13 @@ fencing yet — but per-message finalize, the audit chain, and schema init are s
   has one outbound row per destination, each destination lane batches independently, so two concurrent
   batches can hold overlapping id sets and take the same two locks in opposite orders. **Adding a new
   multi-message finalizer? Sort, or use :meth:`_lock_finalize_batch`.** The
-  per-message lock only mutually-excludes finalize-vs-finalize; the direct ``messages.status`` writers
-  (``handoff``/``route_handoff``/``replay``/``replay_dead``) are pipeline-ordered to never overlap a
+  per-message lock only mutually-excludes finalize-vs-finalize; the pipeline's direct
+  ``messages.status`` writers (``handoff``/``route_handoff``) are pipeline-ordered to never overlap a
   finalize for the same id (the router produces the routed rows a later transform consumes+finalizes),
-  so they don't take it — narrower than SQLite's global single-writer lock, but safe by ordering.
+  so they don't take it — narrower than SQLite's global single-writer lock, but safe by ordering. The
+  operator's ``replay`` and ``replay_dead`` are not ordered that way, since a sibling leg's delivery
+  can finalize the same message at the same moment, so they take it before their status write
+  (BACKLOG #5730, #5731).
 * **M-6** — every multi-statement write runs inside ``async with conn.transaction():`` (asyncpg
   auto-rolls-back on exception), so a failed statement can't strand a half-open txn on a pooled
   connection.
@@ -9006,7 +9009,16 @@ class PostgresStore(ServerCipherWalk):
         docstring carries the reasoning — including why the ``stuck`` count deliberately does not
         carry :data:`_REPLAYABLE_BODY` or :data:`_NOT_PT_MARKER`. A pass-through completion
         marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
-        ``audit``'s row commits with the replay (BACKLOG #2624)."""
+        ``audit``'s row commits with the replay (BACKLOG #2624).
+
+        BACKLOG #5730: the ``stuck`` count includes ``inflight``, for the reason
+        :meth:`MessageStore.replay` gives. The count needs no row lock of its own. A row it saw
+        stuck that settles before the UPDATE is skipped by the UPDATE's own status predicate, which
+        Postgres re-checks on the row's latest version under the row lock it takes. A message it
+        saw settled gains no stuck row except through another operator write, and a re-send
+        touches only ``done`` rows. The status write then runs under the message's finalize lock,
+        taken after the UPDATE's row locks as ``mark_done`` takes it after its own, so a finalizer
+        that read the rows before this re-pend cannot write its status over this one."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with (
@@ -9017,7 +9029,7 @@ class PostgresStore(ServerCipherWalk):
             stuck_row = await conn.fetchrow(
                 "SELECT COUNT(*) AS n FROM queue WHERE message_id=$1 AND status = ANY($2::text[])",
                 message_id,
-                [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value],
+                [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
             )
             stuck = int(stuck_row["n"]) if stuck_row else 0
             replay_from = (
@@ -9049,6 +9061,7 @@ class PostgresStore(ServerCipherWalk):
                     [r["id"] for r in requeued],
                 )
             if count:
+                await self._lock_finalize_batch(conn, (message_id,))
                 # RECEIVED only for a pending INGRESS row; a re-pended routed row is ROUTED, or the
                 # finalizer could never settle it (vault BACKLOG #2723; MessageStore.replay says why).
                 pre = await conn.fetchrow(
@@ -9459,9 +9472,9 @@ class PostgresStore(ServerCipherWalk):
 
         Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560),
         and so are pass-through completion markers (:data:`_NOT_PT_MARKER`, BACKLOG #1580);
-        ``tests/test_replay_erased_body_scope.py`` pins both on the UPDATE. Unlike the SQLite and SQL
-        Server backends, the affected message set is the UPDATE's own ``RETURNING message_id``
-        rather than a separate read, so it is exactly the messages whose rows were re-pended, at
+        ``tests/test_replay_erased_body_scope.py`` pins both on the UPDATE. As on SQL Server (whose
+        UPDATE reports through ``OUTPUT``) and unlike SQLite, the affected message set is the
+        UPDATE's own ``RETURNING message_id`` rather than a separate read, so it is exactly the messages whose rows were re-pended, at
         any isolation level. ``audit``'s row commits with the replay, zero included (BACKLOG
         #2624)."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
@@ -9488,7 +9501,12 @@ class PostgresStore(ServerCipherWalk):
                 destination_name,
             )
             count = len(requeued)
-            for message_id in sorted({r["message_id"] for r in requeued}):
+            message_ids = sorted({r["message_id"] for r in requeued})
+            # BACKLOG #5731: the status revert runs under each message's finalize lock, taken after
+            # the UPDATE's row locks in the canonical order cancel_queued uses, so a finalizer
+            # cannot write a status it computed from the rows before this re-pend over the revert.
+            await self._lock_finalize_batch(conn, message_ids)
+            for message_id in message_ids:
                 await conn.execute(
                     "UPDATE messages SET status=$1, error=NULL WHERE id=$2 AND status=$3",
                     MessageStatus.ROUTED.value,
@@ -9521,37 +9539,51 @@ class PostgresStore(ServerCipherWalk):
         # 0059). Not next_attempt_at first: mark_failed pushes a failed head's next_attempt_at past the
         # younger rows behind it, so that key would pick a healthy younger row and leave the
         # backing-off head blocking the lane (vault BACKLOG #2754).
-        query = (
-            "SELECT id, message_id FROM queue"
-            " WHERE stage=$4 AND destination_name=$1 AND status=$2"
-            " AND ($3::text IS NULL OR channel_id=$3)"
-            " ORDER BY seq"
-        )
-        if top_only:
-            query += " LIMIT 1"
         # BACKLOG #2624: ``audit``'s row commits with the cancel, zero included.
         async with (
             AuditedWrite(now) as written,
             self._timed_acquire() as conn,
             conn.transaction(isolation=_FINALIZE_ISOLATION),
         ):
-            rows = await conn.fetch(
-                query,
-                destination_name,
-                OutboxStatus.PENDING.value,
-                channel_id,
-                Stage.OUTBOUND.value,
-            )
+            # BACKLOG #5732: each cancel re-checks `pending` as it writes, which Postgres evaluates
+            # on the row's latest version under its row lock, and reports the rows it changed
+            # through RETURNING. A row a worker claimed, delivered or dead-lettered first is
+            # skipped: no event, no finalize, not counted. The head purge reads the head with no
+            # lock first, so a head claimed in between makes it cancel nothing and return 0.
+            if top_only:
+                head = await conn.fetchval(
+                    "SELECT id FROM queue WHERE stage=$4 AND destination_name=$1 AND status=$2"
+                    " AND ($3::text IS NULL OR channel_id=$3) ORDER BY seq LIMIT 1",
+                    destination_name,
+                    OutboxStatus.PENDING.value,
+                    channel_id,
+                    Stage.OUTBOUND.value,
+                )
+                cancelled = await conn.fetch(
+                    "UPDATE queue SET status=$1, updated_at=$2 WHERE id=$3 AND status=$4"
+                    " RETURNING id, message_id, seq",
+                    OutboxStatus.CANCELLED.value,
+                    now,
+                    head,
+                    OutboxStatus.PENDING.value,
+                )
+            else:
+                cancelled = await conn.fetch(
+                    "UPDATE queue SET status=$1, updated_at=$2 WHERE stage=$3 AND destination_name=$4"
+                    " AND status=$5 AND ($6::text IS NULL OR channel_id=$6)"
+                    " RETURNING id, message_id, seq",
+                    OutboxStatus.CANCELLED.value,
+                    now,
+                    Stage.OUTBOUND.value,
+                    destination_name,
+                    OutboxStatus.PENDING.value,
+                    channel_id,
+                )
+            rows = sorted(cancelled, key=lambda r: r["seq"])
+            ids = [r["id"] for r in rows]
             if not rows:
                 await self._append_operator_audit(conn, written, audit, 0)
                 return 0
-            ids = [r["id"] for r in rows]
-            await conn.execute(
-                "UPDATE queue SET status=$1, updated_at=$2 WHERE id = ANY($3::text[])",
-                OutboxStatus.CANCELLED.value,
-                now,
-                ids,
-            )
             for r in rows:
                 await self._event(
                     conn,

@@ -509,8 +509,9 @@ async def _writer_txn(
     takes it at the first write, and a writer in another process that committed after the block's
     read then fails that write with ``SQLITE_BUSY_SNAPSHOT`` rather than wait (BACKLOG #3078 F5).
     The ``asyncio`` lock already serializes this process, so only a block that must decide on a
-    read across processes needs it: at least the first-administrator grant, and ``purge_state``,
-    whose read names the keys it evicts (BACKLOG #5734).
+    read across processes needs it: at least the first-administrator grant, ``purge_state``,
+    whose read names the keys it evicts (BACKLOG #5734), and ``replay``, ``replay_dead`` and
+    ``cancel_queued``, whose reads pick the rows they write (BACKLOG #5730 to #5732).
 
     **Every writer that opens an EXPLICIT transaction goes through here** — ``execute("BEGIN")``
     appears nowhere else on ``self._db``, and ``tests/test_writer_txn_is_the_only_begin.py`` keeps it
@@ -18484,14 +18485,28 @@ class MessageStore:
         leaves this predicate out for the same reason as the erased-body one: a depth-capped DEAD
         marker is a real failure, so the parent stays in RECOVER mode and keeps its ``ERROR``.
 
+        **An ``inflight`` row counts as stuck too** (BACKLOG #5730). A worker owns it and it is still
+        moving, so the message is not settled. Left out, a message with one DELIVERED leg and one
+        claimed leg read as "nothing stuck" and fell through to RE-SEND, re-delivering the delivered
+        leg while its sibling was still being sent. Counted, the message stays in RECOVER mode, which
+        never re-pends an in-flight row, so a replay of it with nothing dead or pending changes nothing.
+
+        The count and the write share one ``BEGIN IMMEDIATE`` transaction, so an engine shard in
+        another process cannot commit between the read that picks the mode and the write.
+
         ``audit`` builds the operator's audit row from the count, and the row commits with the
         replay (BACKLOG #2624, :data:`OperatorAudit`)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             cur = await self._db.execute(
-                "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?)",
-                (message_id, OutboxStatus.DEAD.value, OutboxStatus.PENDING.value),
+                "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
+                (
+                    message_id,
+                    OutboxStatus.DEAD.value,
+                    OutboxStatus.PENDING.value,
+                    OutboxStatus.INFLIGHT.value,
+                ),
             )
             row = await cur.fetchone()
             stuck = int(row["n"]) if row else 0
@@ -19008,7 +19023,11 @@ class MessageStore:
 
         **A depth-capped pass-through marker is excluded the same way** (:data:`_NOT_PT_MARKER`,
         BACKLOG #1580), through the same shared ``clause``: no worker drains its inbound-only lane, and
-        its parent must keep the ``ERROR`` the breach earned rather than revert to ``ROUTED``."""
+        its parent must keep the ``ERROR`` the breach earned rather than revert to ``ROUTED``.
+
+        The ``SELECT DISTINCT`` and the ``UPDATE`` share one ``BEGIN IMMEDIATE`` transaction (BACKLOG
+        #5731), so a writer in another process cannot change a row between them: the message set
+        reverted is exactly the set whose rows were re-pended."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", f"({_REPLAYABLE_BODY})", f"({_NOT_PT_MARKER})"]
@@ -19020,7 +19039,7 @@ class MessageStore:
             where.append("destination_name=?")
             params.append(destination_name)
         clause = " AND ".join(where)
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             cur = await self._db.execute(
                 f"SELECT DISTINCT message_id FROM queue WHERE {clause}", tuple(params)
             )
@@ -19067,10 +19086,16 @@ class MessageStore:
         (dead uses :meth:`replay`). Returns the number cancelled.
 
         ``audit`` builds the operator's audit row from the count, zero included, and the row commits
-        with the cancel (BACKLOG #2624, :data:`OperatorAudit`)."""
+        with the cancel (BACKLOG #2624, :data:`OperatorAudit`).
+
+        BACKLOG #5732: the read that picks the rows and the cancel share one ``BEGIN IMMEDIATE``
+        transaction, so no writer in this process or another can claim, deliver or dead-letter a
+        picked row between them, and the cancel still re-checks ``pending`` itself. It binds no id
+        list: a full purge repeats the read's own predicate and the head purge names one id, so a
+        lane deeper than the library's bound-variable limit is still purged in one statement."""
         audit = require_mutation_audit(audit, "store.cancel_queued")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             # The claim's own lane predicate (stage, destination_name, status), so the head query seeks
             # ix_queue_fifo_out_seq in rowid order; only outbound rows carry a destination_name anyway.
             where = ["stage=?", "destination_name=?", "status=?"]
@@ -19082,11 +19107,12 @@ class MessageStore:
             if channel_id is not None:
                 where.insert(1, "channel_id=?")
                 params.insert(1, channel_id)
+            clause = " AND ".join(where)
             # `top_only` cancels the true FIFO head, so it orders by the claim's seq-only key alone
             # (rowid = SQLite seq; ADR 0059). Not next_attempt_at first: mark_failed pushes a failed
             # head's next_attempt_at past the younger rows behind it, so that key would pick a healthy
             # younger row and leave the backing-off head blocking the lane (vault BACKLOG #2754).
-            query = f"SELECT id, message_id FROM queue WHERE {' AND '.join(where)} ORDER BY rowid"
+            query = f"SELECT id, message_id FROM queue WHERE {clause} ORDER BY rowid"
             if top_only:
                 query += " LIMIT 1"
             cur = await self._db.execute(query, tuple(params))
@@ -19095,11 +19121,18 @@ class MessageStore:
                 await self._commit_operator_noop(written, audit, 0)
                 return 0
             ids = [r["id"] for r in rows]
-            placeholders = ",".join("?" * len(ids))
-            await self._db.execute(
-                f"UPDATE queue SET status=?, updated_at=? WHERE id IN ({placeholders})",
-                (OutboxStatus.CANCELLED.value, now, *ids),
-            )
+            # The read's own predicate, `status=?` pending included, under the same write lock, so
+            # it cancels exactly the rows read; the head purge narrows it to the one id (#5732).
+            if top_only:
+                await self._db.execute(
+                    f"UPDATE queue SET status=?, updated_at=? WHERE {clause} AND id=?",
+                    (OutboxStatus.CANCELLED.value, now, *params, ids[0]),
+                )
+            else:
+                await self._db.execute(
+                    f"UPDATE queue SET status=?, updated_at=? WHERE {clause}",
+                    (OutboxStatus.CANCELLED.value, now, *params),
+                )
             for r in rows:
                 await self._event(
                     r["message_id"], "cancelled", destination_name, "manual purge", now

@@ -64,6 +64,12 @@ from tests._keyless_blank_contract import keyed_cipher
 from tests._passthrough_marker_scope_contract import CASES as PT_MARKER_SCOPE_CASES
 from tests._queue_tag_contract import RawFetch, RawSql
 from tests._reingress_refused_body_contract import CASES as REINGRESS_REFUSED_BODY_CASES
+from tests._replay_cancel_race_contract import (
+    assert_cancel_skips_a_claimed_row_and_cancels_the_rest,
+    assert_deep_purge_cancels_every_pending_row,
+    assert_replay_leaves_an_inflight_sibling_alone,
+    assert_replay_still_resends_a_settled_message,
+)
 from tests._replay_settle_contract import CASES as REPLAY_SETTLE_CASES
 from tests._replay_settle_contract import (
     assert_replayed_ingress_row_is_received,
@@ -2168,6 +2174,26 @@ async def test_replayed_routed_row_that_sends_nothing_settles(store, declined, e
 async def test_replayed_ingress_row_is_received(store) -> None:
     """Vault BACKLOG #2723 on Postgres: the RECEIVED arm of replay's status pick."""
     await assert_replayed_ingress_row_is_received(store)
+
+
+async def test_replay_leaves_an_inflight_sibling_alone(store) -> None:
+    """BACKLOG #5730 on Postgres; ``tests/_replay_cancel_race_contract`` carries the property."""
+    await assert_replay_leaves_an_inflight_sibling_alone(store)
+
+
+async def test_replay_still_resends_a_settled_message(store) -> None:
+    """BACKLOG #5730 on Postgres: the control for the in-flight case."""
+    await assert_replay_still_resends_a_settled_message(store)
+
+
+async def test_cancel_skips_a_claimed_row_and_cancels_the_rest(store) -> None:
+    """BACKLOG #5732 on Postgres."""
+    await assert_cancel_skips_a_claimed_row_and_cancels_the_rest(store)
+
+
+async def test_deep_purge_cancels_every_pending_row(store) -> None:
+    """BACKLOG #5732 on Postgres."""
+    await assert_deep_purge_cancels_every_pending_row(store, 25)
 
 
 async def test_declined_sibling_still_processed_event_retained(store) -> None:
