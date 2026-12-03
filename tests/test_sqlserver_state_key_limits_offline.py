@@ -19,7 +19,7 @@ import pytest
 from messagefoundry.config.wiring import STATE_KEY_MAX_PAIR_UNITS, STATE_KEY_MAX_UNITS
 from messagefoundry.store import sqlserver as ss
 from messagefoundry.store.base import ReferenceKeyCollision
-from messagefoundry.store.crypto import CipherError
+from messagefoundry.store.crypto import CipherError, UnauthenticatedCipherError
 from messagefoundry.store.sqlserver import SqlServerStore
 
 
@@ -52,23 +52,37 @@ def test_the_state_ddl_matches_the_setstate_bounds_and_the_collation() -> None:
     assert 2 * STATE_KEY_MAX_PAIR_UNITS <= 900 < 2 * (STATE_KEY_MAX_PAIR_UNITS + 1)
 
 
-async def test_a_bin2_state_table_reports_nothing(caplog: pytest.LogCaptureFixture) -> None:
-    store, seen = _bare_store(
-        [
-            {"name": "namespace", "collation_name": "Latin1_General_100_BIN2"},
-            {"name": "key", "collation_name": "Latin1_General_100_BIN2"},
-        ]
-    )
+def _key_columns(state: str, reference: str = "Latin1_General_100_BIN2") -> list[dict[str, Any]]:
+    """``sys.columns`` rows for the key columns of all three tables: ``state``'s under ``state``,
+    ``reference``'s and ``reference_version``'s under ``reference`` (BACKLOG #6613)."""
+    return [
+        {"table_name": "state", "name": "namespace", "collation_name": state},
+        {"table_name": "state", "name": "key", "collation_name": state},
+        *(
+            {"table_name": table, "name": column, "collation_name": reference}
+            for table, columns in (
+                ("reference", ("name", "version", "key")),
+                ("reference_version", ("name", "version")),
+            )
+            for column in columns
+        ),
+    ]
+
+
+async def test_bin2_key_tables_report_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    store, seen = _bare_store(_key_columns("Latin1_General_100_BIN2"))
     with caplog.at_level(logging.WARNING, logger=ss.__name__):
-        assert await store._report_state_key_collation() is None
+        assert await store._report_key_collations() is None
     assert caplog.records == []
-    assert len(seen) == 1 and "sys.columns" in seen[0] and "OBJECT_ID('state')" in seen[0]
+    assert len(seen) == 1 and "sys.columns" in seen[0]
+    for table in ("state", "reference", "reference_version"):
+        assert f"OBJECT_ID('{table}')" in seen[0]
 
 
-async def test_an_absent_state_table_reports_nothing(caplog: pytest.LogCaptureFixture) -> None:
+async def test_absent_key_tables_report_nothing(caplog: pytest.LogCaptureFixture) -> None:
     store, _ = _bare_store([])
     with caplog.at_level(logging.WARNING, logger=ss.__name__):
-        assert await store._report_state_key_collation() is None
+        assert await store._report_key_collations() is None
     assert caplog.records == []
 
 
@@ -77,21 +91,34 @@ async def test_an_older_state_table_is_reported_and_not_repaired(
 ) -> None:
     """A table made before BACKLOG #1588 took the database default. The report names it at
     WARNING, says nothing is repaired, and issues only the one metadata read: no ALTER, no UPDATE."""
-    store, seen = _bare_store(
-        [
-            {"name": "namespace", "collation_name": "SQL_Latin1_General_CP1_CI_AS"},
-            {"name": "key", "collation_name": "SQL_Latin1_General_CP1_CI_AS"},
-        ]
-    )
+    store, seen = _bare_store(_key_columns("SQL_Latin1_General_CP1_CI_AS"))
     with caplog.at_level(logging.WARNING, logger=ss.__name__):
-        found = await store._report_state_key_collation()
+        found = await store._report_key_collations()
     assert found == "SQL_Latin1_General_CP1_CI_AS"
     (record,) = caplog.records
     assert record.levelno == logging.WARNING
     text = record.getMessage()
     assert "SQL_Latin1_General_CP1_CI_AS" in text and ss._STATE_KEY_COLLATION in text
-    assert "does not repair" in text
+    assert "state table" in text and "does not repair" in text
     assert len(seen) == 1 and seen[0].lstrip().upper().startswith("SELECT")
+
+
+async def test_a_folding_reference_table_is_reported_on_its_own(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """BACKLOG #6613: the ``reference`` and ``reference_version`` key columns are reported too, in
+    one WARNING naming those tables and their own remedy. Only ``state``'s collation is returned,
+    since only it feeds the state-cache note; here that is ``None``."""
+    store, _ = _bare_store(
+        _key_columns("Latin1_General_100_BIN2", reference="Latin1_General_CI_AS")
+    )
+    with caplog.at_level(logging.WARNING, logger=ss.__name__):
+        assert await store._report_key_collations() is None
+    (record,) = caplog.records
+    text = record.getMessage()
+    assert "reference.key" in text and "reference_version.name" in text
+    assert "reference_version.key" not in text and "Latin1_General_CI_AS" in text
+    assert "does not repair" in text and "materializes each set from its source" in text
 
 
 @pytest.mark.parametrize(
@@ -105,66 +132,71 @@ async def test_an_older_state_table_is_reported_and_not_repaired(
 )
 async def test_any_binary_collation_reports_nothing(collation: str) -> None:
     """A binary collation compares code points, so it cannot merge case variants."""
-    rows = [{"name": n, "collation_name": collation} for n in ("namespace", "key")]
-    store, _ = _bare_store(rows)
-    assert await store._report_state_key_collation() is None
+    store, _ = _bare_store(_key_columns(collation, reference=collation))
+    assert await store._report_key_collations() is None
 
 
 async def test_one_drifted_column_is_enough_to_report() -> None:
-    store, _ = _bare_store(
-        [
-            {"name": "namespace", "collation_name": "Latin1_General_100_BIN2"},
-            {"name": "key", "collation_name": "Latin1_General_CI_AS"},
-        ]
-    )
-    assert await store._report_state_key_collation() == "Latin1_General_CI_AS"
+    rows = _key_columns("Latin1_General_100_BIN2")
+    rows[1]["collation_name"] = "Latin1_General_CI_AS"  # state.key alone
+    store, _ = _bare_store(rows)
+    assert await store._report_key_collations() == "Latin1_General_CI_AS"
 
 
+@pytest.mark.parametrize("folded", ["SQL_Latin1_General_CP1_CI_AS", None])
+@pytest.mark.parametrize("error", [UnauthenticatedCipherError, CipherError])
 async def test_an_undecryptable_row_names_the_drifted_collation(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, folded: str | None, error: type[CipherError]
 ) -> None:
-    """The keyed symptom of a merged row is a CipherError at the cache warm-up. It still fails
-    closed, and when the report found a folding collation the error carries a note naming it. The
-    control: with no drift found, the same error carries no such note."""
+    """The keyed symptom of a merged row is a ``CipherError`` at the cache warm-up: usually
+    ``UnauthenticatedCipherError``, but a plain one where the Transit cipher cannot read Vault's
+    reason as a failed tag. Either still fails closed, and when the report found a folding
+    collation it carries a note naming that as a possible cause (BACKLOG #4917, #6613). The
+    control: with no drift found there is no note."""
 
     def _refuse(*args: Any, **kwargs: Any) -> Any:
-        raise CipherError("could not decrypt a state row")
+        raise error("could not decrypt a state row")
 
     monkeypatch.setattr(ss, "decrypt_json_cell", _refuse)
-    row = {"namespace": "ns", "key": "k", "value": "mfenc:x"}
-
-    store, _ = _bare_store([row])
+    store, _ = _bare_store([{"namespace": "ns", "key": "k", "value": "mfenc:x"}])
     store._cipher = object()  # type: ignore[assignment]
-    with pytest.raises(CipherError) as drifted:
-        await store._load_state_cache_noting("SQL_Latin1_General_CP1_CI_AS")
-    notes = getattr(drifted.value, "__notes__", [])
-    assert any("SQL_Latin1_General_CP1_CI_AS" in n and "may have been" in n for n in notes)
-
-    store2, _ = _bare_store([row])
-    store2._cipher = object()  # type: ignore[assignment]
-    with pytest.raises(CipherError) as plain:
-        await store2._load_state_cache_noting(None)
-    assert getattr(plain.value, "__notes__", []) == []
+    with pytest.raises(error) as raised:
+        await store._load_state_cache(folded_collation=folded)
+    assert type(raised.value) is error
+    notes = getattr(raised.value, "__notes__", [])
+    if folded is not None:
+        assert any(folded in n and "may have been" in n for n in notes)
+    else:
+        assert notes == []
 
 
-def test_reference_keys_differing_only_by_trailing_spaces_are_refused() -> None:
+async def test_reference_keys_differing_only_by_trailing_spaces_are_refused() -> None:
     """``pk_reference`` pads trailing spaces, so these would raise a PK duplicate mid-transaction.
-    The guard refuses first, naming both keys by ordinal only: no value, and no hash of one."""
+    The write refuses first, through the guard every backend shares (BACKLOG #6613), naming both
+    keys by ordinal only: no value, and no hash of one. The rule's own cases and controls are in
+    ``tests/test_reference_key_guard.py``; this shows the SQL Server write reaches it."""
     store = object.__new__(SqlServerStore)
-    for rows, first, later in (
-        ({"MRN-1": 1, "MRN-1 ": 2}, 0, 1),
-        ({"MRN-1  ": 1, "other": 2, "MRN-1 ": 3}, 0, 2),  # two padded keys, no bare one
-        ({"MRN-1 ": 1, "other": 2, "MRN-1": 3}, 0, 2),  # the bare key comes later
-    ):
-        with pytest.raises(ReferenceKeyCollision, match="only by trailing spaces") as exc:
-            store._guard_reference_widths("set", rows)
-        text = str(exc.value)
-        assert f"keys #{first} and #{later} differ" in text
-        assert "MRN" not in text and "sha256" not in text  # nothing of the key (PHI)
+    with pytest.raises(ReferenceKeyCollision, match="only by trailing spaces") as exc:
+        await store.write_reference_snapshot(
+            name="set", version="v1", rows={"MRN-1": 1, "MRN-1 ": 2}
+        )
+    text = str(exc.value)
+    assert "keys #0 and #1 differ" in text
+    assert "MRN" not in text and "sha256" not in text  # nothing of the key (PHI)
 
 
-def test_reference_keys_that_do_not_collide_pass_the_guard() -> None:
-    """The controls: a lone trailing space, a leading space, a trailing tab, and a case variant are
-    each distinct under BIN2 and pass."""
+def test_the_width_guard_counts_utf16_units_against_the_column_widths() -> None:
+    """The name is ``NVARCHAR(256)`` and the key ``NVARCHAR(450)``, counted in UTF-16 code units:
+    each is accepted at its width and refused one unit over, an astral character counting two. The
+    guard's constants are pinned to the shipped DDL, so a widened column fails here."""
+    (ddl,) = [stmt for stmt in ss._SCHEMA if "CREATE TABLE reference (" in stmt]
+    assert f"name NVARCHAR({ss._REFERENCE_NAME_MAX_UNITS}) COLLATE" in ddl
+    assert f"[key] NVARCHAR({ss._REFERENCE_KEY_MAX_UNITS}) COLLATE" in ddl
+    assert (ss._REFERENCE_NAME_MAX_UNITS, ss._REFERENCE_KEY_MAX_UNITS) == (256, 450)
     store = object.__new__(SqlServerStore)
-    store._guard_reference_widths("set", {"a ": 1, " a": 2, "a\t": 3, "A": 4, "b": 5})
+    astral = "\U0001f600"
+    store._guard_reference_widths("n" * 256, {"k" * 450: 1, astral * 225: 2})
+    with pytest.raises(ValueError, match=r"NVARCHAR\(256\) \(257 UTF-16 code units\)"):
+        store._guard_reference_widths("n" * 255 + astral, {})
+    with pytest.raises(ValueError, match=r"key #1 exceeds NVARCHAR\(450\) \(452 UTF-16"):
+        store._guard_reference_widths("set", {"a": 1, astral * 226: 2})

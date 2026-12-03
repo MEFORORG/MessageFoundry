@@ -30,6 +30,7 @@ from messagefoundry.config.wiring import (
     ReferenceSpec,
     Registry,
     Send,
+    WiringError,
     env,
 )
 from messagefoundry.parsing.message import Message
@@ -653,6 +654,76 @@ def test_reference_declaration_registers() -> None:
     assert reg.references["provider_npi"].refresh_seconds == 600
 
 
+@pytest.mark.parametrize(
+    ("name", "rule"),
+    [
+        ("npi ", "must not end with a space"),
+        ("np\x00i", r"must not contain U\+0000"),
+        ("np\ud800i", "must not contain a surrogate code point"),
+    ],
+)
+def test_a_reference_set_name_some_backend_cannot_hold_is_refused(name: str, rule: str) -> None:
+    """BACKLOG #6613: SQL Server pads a trailing space when it compares ``reference_version.name``,
+    so ``npi`` and ``npi `` would be one set there, the later sync overwriting the earlier; Postgres
+    text cannot hold U+0000. Refused at declaration on every backend, as ``SetState`` refuses such a
+    key. The control: a name with an inner space and one with a leading space still register."""
+    reg = Registry()
+    with pytest.raises(WiringError, match=rule):
+        reg.add_reference(ReferenceSpec(name=name, source=FileRef(path="x.csv")))
+    assert reg.references == {}
+    for ok in ("provider npi", " npi"):
+        reg.add_reference(ReferenceSpec(name=ok, source=FileRef(path="x.csv")))
+    assert set(reg.references) == {"provider npi", " npi"}
+
+
+def test_a_non_string_reference_set_name_still_reaches_the_registry() -> None:
+    """The name rule reads only a string, so a mistyped name keeps the path it had: it registers,
+    and ``graph_problems`` judges it, rather than an ``AttributeError`` naming no rule."""
+    reg = Registry()
+    reg.add_reference(ReferenceSpec(name=42, source=FileRef(path="x.csv")))  # type: ignore[arg-type]
+    names: list[object] = list(reg.references)
+    assert names == [42]
+
+
+def test_a_rename_to_a_padded_reference_set_name_is_refused_at_plan_time(tmp_path: Path) -> None:
+    """BACKLOG #6613: a renamed set must still load, so the plan refuses the name the registry
+    would refuse, before any file is rewritten. The control: an inner space is a valid set name."""
+    from messagefoundry.config.impact import _validate_new_name
+
+    with pytest.raises(WiringError, match="must not end with a space"):
+        _validate_new_name(tmp_path, "reference", "npi ")
+    _validate_new_name(tmp_path, "reference", "provider npi")
+    _validate_new_name(tmp_path, "router", "route ")  # the rule is the reference set's only
+
+
+def test_dryrun_omits_a_reference_set_every_backend_refuses(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #6613: a file-backed set holding two keys that differ only by trailing spaces is
+    refused by every store backend's write, so the live sync never commits it. The preview omits
+    it too, with a warning naming the set and the ordinals and no key, so ``check`` cannot pass a
+    Handler against a set the next sync refuses. The warning is logged once per set per process,
+    since a caller that passes no view rebuilds it for every message. The control: a clean set is
+    previewed."""
+    from messagefoundry.pipeline import dryrun
+    from messagefoundry.pipeline.dryrun import dry_run_reference_view
+
+    monkeypatch.setattr(dryrun, "_refused_reference_sets_logged", set())
+
+    padded = _csv(tmp_path / "padded.csv", "key,value\nMRN-1,9991\nMRN-1 ,9992\n")
+    clean = _csv(tmp_path / "clean.csv", "key,value\nMRN-1,9991\n")
+    reg = Registry()
+    reg.add_reference(ReferenceSpec(name="padded", source=FileRef(path=str(padded))))
+    reg.add_reference(ReferenceSpec(name="clean", source=FileRef(path=str(clean))))
+    with caplog.at_level("WARNING"):
+        view = dry_run_reference_view(reg)
+        assert set(dry_run_reference_view(reg)) == {"clean"}  # a second build, as per message
+    assert set(view) == {"clean"}
+    needle = "reference set 'padded': keys #0 and #1 differ only by trailing spaces"
+    assert caplog.text.count(needle) == 1
+    assert "MRN" not in caplog.text
+
+
 def test_dryrun_resolves_file_reference(tmp_path: Path) -> None:
     # A handler that enriches via reference(...) resolves in a dry-run from the file-backed declaration.
     csv = _csv(tmp_path / "npi.csv", "key,value\nMED1,9991\n")
@@ -1039,6 +1110,41 @@ async def test_a_trailing_space_collision_is_logged_with_its_ordinals(
         assert result.failed == 1 and result.synced == 0
         assert f"{text} (not synced)" in caplog.text  # the ordinals reach the log
         assert "keeping last-good): ReferenceKeyCollision" in caplog.text  # still transient
+    finally:
+        await store.close()
+
+
+async def test_a_nul_key_refusal_is_logged_whole(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #6613: every backend refuses a key holding U+0000 before the transaction. The
+    refusal's text holds the set's name and the key's ordinal, never the key, so it is logged
+    whole like the collision, and stays a transient failure: last-good kept, retried."""
+    from messagefoundry.store.base import ReferenceSnapshotRefused
+
+    csv = _csv(tmp_path / "npi.csv", "key,value\nMED1,9991\n")
+    # Not "nul.db": Windows Server 2022 (the windows-2022 CI runner) opens NUL.<ext> as the
+    # device, so SQLite cannot open it there, though Windows 11 makes it a regular file.
+    store = await MessageStore.open(tmp_path / "nul_key.db")
+    text = "reference set 'provider_npi': key #4 contains U+0000 (NUL)"
+
+    async def refused_write(*, name: str, version: str, rows: Any) -> None:
+        raise ReferenceSnapshotRefused(text)
+
+    store.write_reference_snapshot = refused_write  # type: ignore[method-assign]
+    runner = ReferenceSyncRunner(
+        store,
+        lambda: [_spec("provider_npi", csv)],
+        REF,
+        alert_sink=_CapturingAlerts(),
+        egress=EgressSettings(deny_by_default=False),
+    )
+    try:
+        with caplog.at_level("WARNING"):
+            result = await runner.sync_all()
+        assert result.failed == 1 and result.synced == 0
+        assert f"{text} (not synced)" in caplog.text
+        assert "keeping last-good): ReferenceSnapshotRefused" in caplog.text
     finally:
         await store.close()
 

@@ -1829,14 +1829,13 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "sign_verify:.verify()",
         }
     ),
-    # Vault BACKLOG #2484: the broker dials through rest.py's shared verifying opener, which it now
-    # obtains by calling rest._shared_no_redirect_opener() rather than reading a module constant, so
-    # the operation arm sees the hop. Before this it was IMPORT_ONLY. BACKLOG #5527: where the [tls]
-    # anchor narrows, the broker dials an anchored opener from rest._no_redirect_opener, whose
-    # context loads [tls].internal_ca_file under augment or pinned, and [tls].crl_file in any mode
-    # where it is set.
-    # Either way the context is built in rest.py through tls_policy, so the arms below are
-    # unchanged.
+    # Vault BACKLOG #2484: the broker dials through rest.py's shared verifying opener, which it
+    # obtains by a call rather than by reading a module constant, so the operation arm sees the
+    # hop. Before this it was IMPORT_ONLY. BACKLOG #5527: where the [tls] anchor narrows, the
+    # broker dials an anchored opener instead, whose context loads [tls].internal_ca_file under
+    # augment or pinned, and [tls].crl_file in any mode where it is set. BACKLOG #8413 item 8:
+    # rest._verifying_opener makes that choice. Either way the context is built in rest.py through
+    # tls_policy, so the arms below are unchanged.
     "messagefoundry/transports/ai_broker.py": frozenset(
         {
             "key_cert:via messagefoundry.transports.rest",
