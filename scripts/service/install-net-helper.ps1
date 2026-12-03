@@ -91,9 +91,10 @@ param(
     # Install the files and the registration but leave the service stopped.
     [switch]$NoStart,
     # Install even though the folder check came back with something: a principal outside SYSTEM,
-    # Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write to -InstallDir, it
-    # is OWNED by one, or its permissions could not be read at all. Whoever can write there can
-    # replace a binary that runs as SYSTEM, so all three are refused by default.
+    # Administrators, TrustedInstaller, CREATOR OWNER and OWNER RIGHTS can write to -InstallDir, to a
+    # folder above it or to a file already in it, or OWNS one of them; or their permissions, or the
+    # folder's contents, could not be read at all. Whoever can write there can replace a binary that
+    # runs as SYSTEM, so each of these is refused by default, and this switch overrides them all.
     [switch]$AllowBroadAcl
 )
 
@@ -220,8 +221,10 @@ function Get-BroadWriteHolders {
     # folder. A string compare answers the only question being asked and cannot overflow.
     #
     # ONLY INSIDE A MACHINE OR DOMAIN SID (BACKLOG #6184): S-1-5-21, exactly three sub-authorities,
-    # then the RID, as wiring.py's _is_well_known_admin_sid takes it, with the limit that function's
-    # docstring records: any machine's authority passes, not only this one's or a trusted domain's.
+    # then the RID, the shape wiring.py's _is_well_known_admin_sid takes, and stricter than it: the
+    # sub-authorities must be digits and the RID exactly 500, 512, 518 or 519, so '-0500' is not
+    # one. It keeps that function's recorded limit: any machine's authority passes, not only this
+    # one's or a trusted domain's.
     # A match on the last group alone also took
     # an AppContainer or cloud SID that happens to end in 500, and, when GetOwner threw, the owner's
     # untranslated NAME, such as 'CONTOSO\svc-500'. [0-9], not \d, which matches other scripts'
@@ -502,9 +505,11 @@ function Resolve-AbsolutePath {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
-# EVERY PATH CMDLET BELOW TAKES -LiteralPath (BACKLOG #6308). In -Path, '[' and ']' are wildcards, so
-# a folder with a bracket in its name named a different file or none, and the check that read it
-# answered about the wrong file. New-Item has no -LiteralPath, so the folder is made through .NET.
+# EVERY CMDLET HERE THAT READS OR WRITES A PATH TAKES -LiteralPath (BACKLOG #6308). In -Path, '[' and
+# ']' are wildcards, so a folder with a bracket in its name named a different file or none, and the
+# check that read it answered about the wrong file. Join-Path and Split-Path only compute a string
+# and touch no file, so they are left as they are. New-Item has no -LiteralPath, so the folder is
+# made through .NET.
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\..")).Path
 $HelperSource = Resolve-AbsolutePath $HelperSource
 $InstallDir = Resolve-AbsolutePath $InstallDir
@@ -586,21 +591,32 @@ function Get-InstallWriteHolders {
       DACL, so a binary or .conf from an earlier install that others can write stays writable after
       a reinstall, under a folder that is administrator-only. Every existing item counts, not only
       the three this install writes: a DLL left beside the helper loads before the system's copy.
-      A file not there yet is created with the folder's inherited ACL, which the folder's own
-      reading covers. A folder whose contents cannot be listed is a finding, never a pass.
+      A file not there yet is NOT read: nothing here reads what the install creates after the copy.
+      A folder whose contents cannot be listed is a finding, never a pass, and the rest is still
+      read, so every finding is reported at once.
+
+      A DRIVE ROOT IS READ HERE, because Get-NssmHomeProblem's walk stops below one: a root as
+      -InstallDir is the folder the binaries sit in, not merely an ancestor.
     #>
     param([Parameter(Mandatory)][string]$Folder, [Parameter(Mandatory)][string[]]$Files)
+    $findings = @()
+    $present = @()
     try {
         $present = @(Get-ChildItem -LiteralPath $Folder -Recurse -Force -ErrorAction Stop |
             ForEach-Object { $_.FullName })
     } catch {
-        return ("the contents of '$Folder' could not be listed ($($_.Exception.Message)), so " +
-            "nothing established who can write them")
+        $findings += ("the contents of '$Folder' could not be listed ($($_.Exception.Message)), " +
+            "so nothing established who can write them")
+    }
+    if (-not (Split-Path -Parent $Folder)) {
+        $findings += @(Get-BroadWriteHolders -Path $Folder | ForEach-Object { "$_ on '$Folder'" })
     }
     # Case-insensitive keys, as Windows paths are, so a target already in the folder is read once.
     $all = @{}
     foreach ($one in @($Files) + $present) { $all[$one] = $true }
-    return (Get-NssmHomeProblem -File @($all.Keys))
+    $homeProblem = Get-NssmHomeProblem -File @($all.Keys)
+    if ($homeProblem) { $findings += $homeProblem }
+    return ($findings -join "; ")
 }
 
 function Get-VipSettings {

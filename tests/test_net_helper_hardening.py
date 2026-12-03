@@ -79,7 +79,8 @@ _OWNER_CASES: tuple[tuple[str, str | None, str, bool], ...] = (
 # The files the install overwrites, in the order the file cases below index them.
 _TARGETS = ("mefor-net-helper.exe", "nssm.exe", "mefor-net-helper.conf")
 
-# Cmdlets that take a path and have a -LiteralPath form. Every call of one in the installer must use it.
+# Cmdlets that read or write a path and have a -LiteralPath form. Every call of one in the installer
+# must use it. Join-Path and Split-Path are left out: they only compute a string and touch no file.
 _PATH_CMDLETS = (
     "Test-Path",
     "Copy-Item",
@@ -223,8 +224,29 @@ def report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         "  Invoke-FileCase 'absent' @{ $absent = @('Everyone (Write)') }",
         "  Invoke-FileCase 'dll' @{ $dll = @('BUILTIN\\Users (Modify)') }",
         "  Invoke-FileCase 'parent' @{ $parent = @('BUILTIN\\Users (DeleteSubdirectoriesAndFiles)') }",
-        # --- the top level, read from the AST.
-        "  $commands = @($tree.FindAll({",
+        # A folder whose contents cannot be listed: the listing is stubbed to fail, and the folder's
+        # own finding must still be reported beside it.
+        "  $listMode = 'real'",
+        "  function Get-ChildItem {",
+        "    param($LiteralPath, [switch]$Recurse, [switch]$Force, $ErrorAction)",
+        "    if ($listMode -eq 'throw') { throw 'listing denied' }",
+        "    if ($listMode -eq 'empty') { return }",
+        "    Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath $LiteralPath "
+        "-Recurse:$Recurse -Force:$Force -ErrorAction Stop",
+        "  }",
+        "  $listMode = 'throw'",
+        "  Invoke-FileCase 'unlisted' @{ $folder = @('BUILTIN\\Users (Write)') }",
+        # A drive root as the install folder: its own ACL is read, though the walk stops below it.
+        "  $listMode = 'empty'",
+        "  $root = [IO.Path]::GetPathRoot($folder)",
+        "  $res['root'] = $root",
+        "  $broadFor = @{ $root = @('NT AUTHORITY\\Authenticated Users (AppendData)') }",
+        "  $res['files']['root'] = try {",
+        "    Get-InstallWriteHolders -Folder $root -Files @((Join-Path $root 'nssm.exe'))",
+        "  } catch { 'THREW: ' + $_.Exception.Message }",
+        "  $listMode = 'real'",
+        # --- the top level, read from the AST; the same reading of a snippet is the control.
+        "  $readCommands = { param($t) @($t.FindAll({",
         "      $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true) |",
         "    Where-Object { $_.CommandElements.Count -gt 0 } |",
         "    ForEach-Object {",
@@ -232,7 +254,12 @@ def report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         "        $_ -is [System.Management.Automation.Language.CommandParameterAst] } |",
         "        ForEach-Object { $_.ParameterName })",
         "      @{ name = $_.GetCommandName(); text = $_.Extent.Text; offset = $_.Extent.StartOffset;",
-        "         params = $params; line = $_.Extent.StartLineNumber } })",
+        "         params = $params; line = $_.Extent.StartLineNumber } }) }",
+        "  $commands = & $readCommands $tree",
+        "  $snippet = [System.Management.Automation.Language.Parser]::ParseInput(",
+        "    'Test-Path $a; Copy-Item $a $b; Get-Item -Path $a; Test-Path -LiteralPath $a',",
+        "    [ref]$null, [ref]$null)",
+        "  $res['control'] = & $readCommands $snippet",
         "  $functions = @($tree.FindAll({",
         "      $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |",
         "    ForEach-Object { @{ start = $_.Extent.StartOffset; end = $_.Extent.EndOffset } })",
@@ -296,7 +323,8 @@ def test_a_file_the_install_overwrites_is_checked_as_the_folder_is(
         got = str(files[key])
         assert who in got, f"{key}: a file others can write was not reported: {got!r}"
         assert report["_files"][index] in got, f"{key}: the report does not name the file: {got}"
-    # A file that is not there yet is created under the folder's ACL, so it is not read.
+    # A file that is not there yet is not read before the copy. What the copy creates is not read
+    # after it either; that is an open limit of this check, not a property it pins.
     assert files["absent"] == "", f"a file that does not exist was reported: {files['absent']}"
     # Every existing item counts, not only the three this install writes.
     assert "BUILTIN\\Users (Modify)" in str(files["dll"]), files["dll"]
@@ -304,6 +332,23 @@ def test_a_file_the_install_overwrites_is_checked_as_the_folder_is(
     # And every folder above: whoever can rename one can swap the install folder whole.
     assert "DeleteSubdirectoriesAndFiles" in str(files["parent"]), files["parent"]
     assert report["_parent"] in str(files["parent"]), files["parent"]
+
+
+def test_a_folder_that_cannot_be_listed_is_a_finding_and_the_rest_is_still_read(
+    report: dict[str, Any],
+) -> None:
+    got = str(report["files"]["unlisted"])
+    assert "could not be listed" in got, f"a listing failure passed as a clean folder: {got!r}"
+    assert "BUILTIN\\Users (Write)" in got, (
+        f"the listing failure hid the folder's own finding: {got!r}"
+    )
+
+
+def test_a_drive_root_install_folder_is_read_itself(report: dict[str, Any]) -> None:
+    """Get-NssmHomeProblem's walk stops below a drive root, so the root is read on its own."""
+    got = str(report["files"]["root"])
+    assert "Authenticated Users (AppendData)" in got, f"the drive root was not read: {got!r}"
+    assert str(report["root"]) in got, got
 
 
 def _top(report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -337,6 +382,15 @@ def test_the_file_check_runs_before_anything_is_stopped(report: dict[str, Any]) 
 
 def test_every_path_cmdlet_takes_a_literal_path(report: dict[str, Any]) -> None:
     cmdlets = set(report["path_cmdlets"])
+    # THE CONTROL FIRST: the same reading of a snippet must flag a positional path and a -Path,
+    # and pass a -LiteralPath, or a clean result below proves nothing.
+    control = [(c["name"], "LiteralPath" in c["params"]) for c in report["control"]]
+    assert control == [
+        ("Test-Path", False),
+        ("Copy-Item", False),
+        ("Get-Item", False),
+        ("Test-Path", True),
+    ], f"CONTROL FAILED: the parameter reading cannot tell the forms apart: {control}"
     calls = [c for c in report["commands"] if c.get("name") in cmdlets]
     assert calls, "CONTROL FAILED: no path cmdlet found in install-net-helper.ps1"
     loose = [f"line {c['line']}: {c['text']}" for c in calls if "LiteralPath" not in c["params"]]

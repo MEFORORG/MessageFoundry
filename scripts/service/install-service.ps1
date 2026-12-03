@@ -280,8 +280,10 @@ function Get-BroadWriteHolders {
     # folder. A string compare answers the only question being asked and cannot overflow.
     #
     # ONLY INSIDE A MACHINE OR DOMAIN SID (BACKLOG #6184): S-1-5-21, exactly three sub-authorities,
-    # then the RID, as wiring.py's _is_well_known_admin_sid takes it, with the limit that function's
-    # docstring records: any machine's authority passes, not only this one's or a trusted domain's.
+    # then the RID, the shape wiring.py's _is_well_known_admin_sid takes, and stricter than it: the
+    # sub-authorities must be digits and the RID exactly 500, 512, 518 or 519, so '-0500' is not
+    # one. It keeps that function's recorded limit: any machine's authority passes, not only this
+    # one's or a trusted domain's.
     # A match on the last group alone also took
     # an AppContainer or cloud SID that happens to end in 500, and, when GetOwner threw, the owner's
     # untranslated NAME, such as 'CONTOSO\svc-500'. [0-9], not \d, which matches other scripts'
