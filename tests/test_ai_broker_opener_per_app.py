@@ -32,12 +32,14 @@ import pytest
 from messagefoundry.api import create_app
 from messagefoundry.config import loaded_crls
 from messagefoundry.config.settings import TlsSettings
-from messagefoundry.config.tls_policy import TrustAnchorPolicy
+from messagefoundry.config.tls_policy import TrustAnchor, TrustAnchorPolicy
 from messagefoundry.pipeline import Engine
 from messagefoundry.transports import ai_broker as ai_broker_mod
-from messagefoundry.transports.ai_broker import AiBroker
+from messagefoundry.transports import rest
+from messagefoundry.transports.ai_broker import AiBroker, AiOpenerSlot
 from tests.test_ai_broker_revocation_guard import (  # noqa: F401  # fixtures, used by name
     _ENFORCING,
+    _WARN,
     _broker,
     _client,
     _context,
@@ -217,11 +219,11 @@ async def test_nothing_outside_the_app_holds_its_anchored_opener(
     monkeypatch: pytest.MonkeyPatch,
     pki: _Pki,  # noqa: F811 - the imported fixture
 ) -> None:
-    """Items 5 and 31: no process-wide holder keeps the opener the route built; once its request
-    is done, the app's own state holds it alone. Dropping what the app holds there, as dropping the
-    app does, lets the context and its CRL record go. (The app itself is not dropped here: its
-    routes' closures keep it in cycles this test does not control.) Red before the fix: a
-    module-global slot kept the opener for the rest of the process, whatever the app held."""
+    """Items 5 and 31: once the request that built the opener is done, dropping what the app's own
+    state holds, as dropping the app does, lets the context and its CRL record go. (The app itself
+    is not dropped here: its routes' closures keep it in cycles this test does not control.) Red
+    before the fix: a module-global slot kept the opener for the rest of the process, whatever the
+    app held."""
     seen = _record_contexts(monkeypatch)
     app = create_app(
         engine,
@@ -293,6 +295,137 @@ def test_a_broker_built_with_no_app_slot_holds_no_opener(
     assert all(_still_held(ref) for ref in refs)  # the control: recorded while the brokers live
     del first, second
     assert not any(_still_held(ref) for ref in refs)
+
+
+class _RecordingLock:
+    """Stands in for a slot's lock: counts each time it is taken, and can run ``on_enter`` then, as
+    though a build that held it finished while the caller waited."""
+
+    def __init__(self, *, on_enter: Callable[[], None] | None = None) -> None:
+        self.taken = 0
+        self._held = False
+        self._on_enter = on_enter
+
+    def locked(self) -> bool:
+        return self._held or (self._on_enter is not None and self.taken == 0)
+
+    def __enter__(self) -> None:
+        self.taken += 1
+        self._held = True
+        if self._on_enter is not None:
+            self._on_enter()
+
+    def __exit__(self, *exc: object) -> None:
+        self._held = False
+
+
+def test_a_call_whose_anchor_narrows_nothing_takes_no_lock_on_an_empty_slot() -> None:
+    """BACKLOG #8413 item 6: with nothing held and no build running there is nothing to empty, so
+    an app whose ``[tls]`` policy narrows nothing takes no slot lock on any assist call. Red before
+    the fix: each such call took it."""
+    slot = AiOpenerSlot()
+    lock = _RecordingLock()
+    slot._lock = lock  # type: ignore[assignment]
+    for policy in (None, TrustAnchorPolicy()):
+        broker = _broker(posture=_WARN, policy=policy, slot=slot)
+        assert broker._opener is rest._shared_no_redirect_opener()
+    assert lock.taken == 0
+
+
+def test_the_shared_opener_is_built_outside_the_slot_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    pki: _Pki,  # noqa: F811 - the imported fixture
+) -> None:
+    """BACKLOG #8413 item 6: a call that does empty the slot lets its lock go before the shared
+    opener, which reads the OS trust store, is built. Red before the fix: it was built under it."""
+    slot = AiOpenerSlot()
+    _broker(posture=_ENFORCING, policy=TrustAnchorPolicy(crl_file=pki.crl_file), slot=slot)
+    assert slot._held is not None  # the control: there is an opener to empty
+    locked_at_build: list[bool] = []
+    real_build = rest._no_redirect_opener
+
+    def recording() -> urllib.request.OpenerDirector:
+        locked_at_build.append(slot._lock.locked())
+        return real_build()
+
+    monkeypatch.setattr(rest, "_shared_opener", None)
+    monkeypatch.setattr(rest, "_no_redirect_opener", recording)
+    _broker(posture=_WARN, policy=TrustAnchorPolicy(), slot=slot)
+    assert slot._held is None
+    assert locked_at_build == [False]
+
+
+def test_a_call_whose_anchor_narrows_nothing_empties_a_build_it_met_running(
+    pki: _Pki,  # noqa: F811 - the imported fixture
+) -> None:
+    """BACKLOG #8413 item 6, the guarantee the lock-free read keeps: the slot is empty, but another
+    call's build holds its lock. The call waits for that build and empties what it stored, rather
+    than leave an opener held for an anchor the app no longer resolves. Green before the fix too,
+    when every such call took the lock."""
+    other = AiOpenerSlot()
+    _broker(posture=_ENFORCING, policy=TrustAnchorPolicy(crl_file=pki.crl_file), slot=other)
+    built = other._held
+    assert built is not None
+    slot = AiOpenerSlot()
+
+    def the_build_finishes() -> None:
+        slot._held = built
+
+    lock = _RecordingLock(on_enter=the_build_finishes)
+    slot._lock = lock  # type: ignore[assignment]
+    _broker(posture=_WARN, policy=TrustAnchorPolicy(), slot=slot)
+    assert lock.taken == 1
+    assert slot._held is None
+
+
+def test_a_broker_with_no_slot_makes_none(
+    monkeypatch: pytest.MonkeyPatch,
+    pki: _Pki,  # noqa: F811 - the imported fixture
+) -> None:
+    """BACKLOG #8413 item 9: a broker built with no slot builds no throwaway slot and lock. Red
+    before the fix: it made one for each such build."""
+    made: list[AiOpenerSlot] = []
+
+    def recording() -> AiOpenerSlot:
+        made.append(AiOpenerSlot())
+        return made[-1]
+
+    monkeypatch.setattr(ai_broker_mod, "AiOpenerSlot", recording)
+    _broker(posture=_ENFORCING, policy=TrustAnchorPolicy(crl_file=pki.crl_file))
+    _broker(posture=_WARN, policy=None)
+    assert made == []
+
+
+def test_the_ai_hop_takes_the_shared_or_own_choice_from_rest(
+    monkeypatch: pytest.MonkeyPatch,
+    pki: _Pki,  # noqa: F811 - the imported fixture
+) -> None:
+    """BACKLOG #8413 item 8: the AI hop asks rest.py's ``_verifying_opener`` for the shared opener
+    or one of its own, as the other hops that call it do, and hands it the hop's own label. Red
+    before the fix: the broker made that choice itself."""
+    asked: list[tuple[bool, str]] = []
+    real = rest._verifying_opener
+
+    def recording(*, trust_anchor: TrustAnchor, connector: str) -> urllib.request.OpenerDirector:
+        asked.append((trust_anchor.narrows, connector))
+        return real(trust_anchor=trust_anchor)
+
+    monkeypatch.setattr(ai_broker_mod, "_verifying_opener", recording, raising=False)
+    crl = TrustAnchorPolicy(crl_file=pki.crl_file)
+    for slot in (None, AiOpenerSlot()):
+        _broker(posture=_ENFORCING, policy=crl, slot=slot)
+        _broker(posture=_WARN, policy=None, slot=slot)
+    assert asked == [(True, "AI endpoint"), (False, "AI endpoint")] * 2
+
+
+def test_the_attestation_remedy_tail_is_written_once() -> None:
+    """BACKLOG #8413 item 7: both remedies end with one shared text, so an edit reaches both. Each
+    still opens with its own literal words, which the next test pins. Red before the fix: the tail
+    was written out twice and only a test kept the copies equal."""
+    phrase = "Such an endpoint is verified against the OS trust store alone"
+    assert phrase in ai_broker_mod._AI_ATTESTATION_LEVER
+    assert phrase in ai_broker_mod._AI_CRL_LEVER
+    assert inspect.getsource(ai_broker_mod).count(phrase) == 1
 
 
 def test_each_attestation_remedy_is_written_as_it_is_logged() -> None:
