@@ -96,7 +96,9 @@ def _room_beside_the_wait() -> int:
 
 @pytest.mark.timeout(720)  # five runs of up to HUNG_GH_S each, and the sandbox setup
 def test_a_hung_read_reads_on_before_the_hook_would_be_killed(sb: Sandbox) -> None:
-    """A cold process, launch to exit, fits the room its hook leaves; past it no banner prints.
+    """A cold -Status run asked to wait 1 s ends within 1 s plus the room the -Banner hook has.
+
+    -Banner and the default wait are not run here against a hung gh.
 
     An intermittent overrun can still pass, because a run over the limit is tried again.
     """
@@ -120,10 +122,11 @@ def test_a_hung_read_reads_on_before_the_hook_would_be_killed(sb: Sandbox) -> No
 @pytest.mark.timeout(HUNG_TEST_TIMEOUT_S)
 def test_a_hung_read_waits_about_as_long_as_it_was_asked_to(sb: Sandbox) -> None:
     # Timed inside one pwsh, so its launch, the largest cost on a loaded machine, is not counted.
-    # Load only adds time, so the script is called until one call is quick enough, up to 5 times. A
-    # script that waits too long in every call has no quick one. One that does so in some calls can
-    # pass here, even if its first call in every process is slow; only the cold runs above catch
-    # that, and only where no cold run is under their limit.
+    # Load only adds time, so the script is called until one call is quick enough, up to 5 times.
+    # A script whose every call takes 4 s or more fails. A doubled or tripled wait passes both tests,
+    # though the hook's 10 s wait would then reach its 20 s timeout and print no banner. A wait too
+    # long in only some calls can pass, even if the first call in every process is slow; only the
+    # cold runs above catch that, and only where no cold run is under their limit.
     sb.set_state(hang=HUNG_GH_S, variables={"MEFOR_AFK_KILL": "off"})
     script = str(sb.repo / KILL.relative_to(ROOT)).replace("'", "''")
     command = (
