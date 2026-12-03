@@ -74,11 +74,13 @@ class SecretProviderBuildError(SecretProviderError):
     text, which can quote a proxy's userinfo. ``detail`` is the failure as
     :func:`~messagefoundry.redaction.safe_exc` renders it, redacted and bounded, for a caller that
     names the cause to the operator: ``provision-admin`` printed that rendering before the failure
-    was converted."""
+    was converted. ``missing_file`` says the failure was a ``FileNotFoundError``, for which
+    ``provision-admin`` keeps its fixed text, which prints no path."""
 
-    def __init__(self, message: str, *, detail: str) -> None:
+    def __init__(self, message: str, *, detail: str, missing_file: bool = False) -> None:
         super().__init__(message)
         self.detail = detail
+        self.missing_file = missing_file
 
 
 class _UnnamedReferenceError(SecretProviderError):

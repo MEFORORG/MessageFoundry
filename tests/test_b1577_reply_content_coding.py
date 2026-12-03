@@ -336,6 +336,44 @@ def test_the_tray_log_names_a_coded_reply_and_its_remedy_once_per_spell(
     assert len(_lines()) == 2
 
 
+def test_the_foreign_tooltip_and_menu_label_name_a_compressing_proxy() -> None:
+    """Second hold item 2: FOREIGN is also what a coded /health reply reads as, so the tooltip
+    and the menu's status row name that cause and point at tray.log, not only another program.
+
+    Mutation: restore the other-program-only texts. Red: no proxy is named."""
+    from messagefoundry.tray.menu import status_line
+    from messagefoundry.tray.state import StatusSnapshot, TrayState, tooltip
+
+    snap = StatusSnapshot(
+        state=TrayState.FOREIGN,
+        service_name="MessageFoundry",
+        engine_url=_BASE,
+        console_enabled=False,
+        monitor_only=False,
+    )
+    for text in (tooltip(TrayState.FOREIGN), status_line(snap)):
+        assert "proxy" in text, text
+        assert "tray.log" in text, text
+
+
+def test_the_ui_warning_does_not_speak_for_health(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Second hold item 2: a coded /ui reply changes no verdict, so its line does not say that
+    /health reads as another program.
+
+    Mutation: one text for both paths. Red: the /ui line names /health."""
+    monkeypatch.setattr(probe_mod, "_coded_paths", set())
+    caplog.set_level("WARNING", logger="messagefoundry.tray.probe")
+    with _probe_client(_Transport(_CountingStream(b""), 303, {"content-encoding": "gzip"})) as c:
+        assert probe_ui(c) is UiProbe.ENABLED
+    lines = [r.getMessage() for r in caplog.records if r.name == "messagefoundry.tray.probe"]
+    assert len(lines) == 1
+    assert "GET /ui" in lines[0]
+    assert "/health" not in lines[0], lines[0]
+    assert "proxy" in lines[0]
+
+
 def test_probe_health_still_reads_an_identity_reply() -> None:
     """NEGATIVE CONTROL: a reply that names ``identity`` still classifies OK."""
     stream = _CountingStream(json.dumps(_STOCK_HEALTH_BODY).encode())

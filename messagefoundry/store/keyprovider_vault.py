@@ -40,6 +40,7 @@ from messagefoundry.config.tls_policy import (
     VAULT_CLIENT_BUILD_ERRORS,
     InsecureHopRefused,
     assert_hvac_tls_suites,
+    vault_client_build_name,
     vault_client_build_text,
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
@@ -313,7 +314,11 @@ class KeyProviderValueError(KeyProviderError, ValueError):
 
 
 def build_client_or_refuse[T](
-    build: Callable[[], T], cell: str, *, keep_value_class: bool = False
+    build: Callable[[], T],
+    cell: str,
+    *,
+    keep_value_class: bool = False,
+    name_only: bool = False,
 ) -> T:
     """``build()``, a store Vault client, with any of ``VAULT_CLIENT_BUILD_ERRORS`` from it raised
     as :class:`KeyProviderError` headed by ``cell``, the setting that selected the build (BACKLOG
@@ -330,7 +335,11 @@ def build_client_or_refuse[T](
     ``ValueError`` is then raised as :class:`KeyProviderValueError`, still a ``ValueError``, and an
     ``InsecureHopRefused`` is not converted at all, since that seam names a hop refusal by its own
     class. Without it, as :meth:`VaultKeyProvider.active_key` calls it, every one is a plain
-    :class:`KeyProviderError`, as BACKLOG #3471 made it."""
+    :class:`KeyProviderError`, as BACKLOG #3471 made it.
+
+    ``name_only`` words the failure with ``vault_client_build_name`` instead, which keeps no
+    library's text, for a build whose refusal ``check-privileges`` prints whole (the Transit
+    cipher's)."""
     try:
         return build()
     except KeyProviderError:
@@ -343,7 +352,8 @@ def build_client_or_refuse[T](
             if keep_value_class and isinstance(exc, ValueError)
             else KeyProviderError
         )
-        text = vault_client_build_text(exc, _VAULT_TRANSIT_CONNECTOR)
+        word = vault_client_build_name if name_only else vault_client_build_text
+        text = word(exc, _VAULT_TRANSIT_CONNECTOR)
     # Raised outside the handler, so a codec error's bytes do not ride along as context.
     raise made(f"{cell}: the Vault client could not be built: {text}")
 

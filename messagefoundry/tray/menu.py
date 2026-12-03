@@ -57,7 +57,7 @@ _STATUS_LABEL = {
     TrayState.RUNNING_UNMANAGED: "Running (dev, not the service)",
     TrayState.STOPPING: "Stopping…",
     TrayState.WEDGED: "Unreachable (API not responding)",
-    TrayState.FOREIGN: "Port in use by another program",
+    TrayState.FOREIGN: "Port in use by another program, or a compressing proxy (see tray.log)",
     TrayState.UNKNOWN: "Status unknown",
 }
 

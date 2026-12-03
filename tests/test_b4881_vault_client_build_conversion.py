@@ -346,3 +346,89 @@ def test_a_secret_provider_error_from_the_kv_build_passes_through(
     with pytest.raises(SecretProviderError) as caught:
         secretprovider_vault.VaultSecretProvider(SecretsSettings()).resolve("mefor/ad")
     assert caught.value is own
+
+
+# --- the second Lander hold: Transit text, engine text, FileNotFoundError -----------------------
+
+_ENGINE_LABEL = "synthetic engine label"
+
+
+def _raising_in_the_engine(*args: object, **kwargs: object) -> Any:
+    """A build that fails with a ValueError the engine itself raises and words, as the TLS suite
+    and CRL checks do, so its innermost frame is the engine's."""
+    from messagefoundry.config.tls_policy import _refuse_crl_count
+
+    _refuse_crl_count(1, [], label=_ENGINE_LABEL)
+    raise AssertionError("the engine check did not refuse")
+
+
+def test_a_transit_build_library_value_error_keeps_no_raw_text(
+    transit_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold item 1: the Transit conversion's text is printed whole by check-privileges, so a
+    library ValueError, which can quote a proxy URL's userinfo, is named by its type alone.
+
+    Mutation: word it from the library's text again. Red: the userinfo is in it."""
+    from messagefoundry.privilege_probes import _why
+    from messagefoundry.store import crypto_transit
+
+    error = ValueError(f"bad proxy http://{_PROXY_USERINFO}:3128")
+    monkeypatch.setattr(crypto_transit, "_build_client", _raising(error))
+    with pytest.raises(KeyProviderError) as caught:
+        crypto_transit.build_transit_cipher(StoreSettings())
+    assert "ValueError" in str(caught.value)
+    for text in (str(caught.value), _why(caught.value)):
+        assert "synthetic-pass" not in text, text
+
+
+def test_an_engine_value_error_keeps_its_text_on_both_hops(
+    transit_env: None, secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold item 4: a ValueError the engine raised and worded keeps its text, as main printed it,
+    on the Transit and the KV build alike, and through check-privileges.
+
+    Mutation: name every build ValueError by its type alone. Red: the engine's text is gone."""
+    from messagefoundry.config import secretprovider_vault
+    from messagefoundry.privilege_probes import _why
+    from messagefoundry.store import crypto_transit
+
+    monkeypatch.setattr(crypto_transit, "_build_client", _raising_in_the_engine)
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising_in_the_engine)
+    with pytest.raises(KeyProviderError) as transit:
+        crypto_transit.build_transit_cipher(StoreSettings())
+    with pytest.raises(SecretProviderError) as kv:
+        secretprovider_vault.VaultSecretProvider(SecretsSettings()).resolve("mefor/ad")
+    for caught in (transit.value, kv.value):
+        assert _ENGINE_LABEL in str(caught), str(caught)
+        assert _ENGINE_LABEL in _why(caught), _why(caught)
+
+
+def test_provision_admin_keeps_the_fixed_file_text_for_a_missing_file(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold item 3: a FileNotFoundError from the KV build prints main's fixed "file" text, so no
+    path is printed, --json included.
+
+    Mutation: give it the build error's detail. Red: the path is printed."""
+    import messagefoundry.__main__ as cli
+    import messagefoundry.auth.service as service
+    from messagefoundry.config import secretprovider_vault
+    from messagefoundry.config.settings import ServiceSettings
+    from messagefoundry.config.tls_policy import HopPosture
+
+    path = "C:/synthetic-dir/synthetic-ca.pem"
+    error = FileNotFoundError(2, "No such file or directory", path)
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
+
+    def _resolving(*args: object, **kwargs: object) -> None:
+        secretprovider_vault.VaultSecretProvider(SecretsSettings()).resolve("mefor/ad")
+
+    monkeypatch.setattr(service, "AuthService", _resolving)
+    with pytest.raises(cli._ProvisionAuthRefused) as caught:
+        cli._build_provision_auth_service(
+            ServiceSettings(),
+            object(),  # type: ignore[arg-type]
+            posture=HopPosture(enforcing=True),
+        )
+    assert str(caught.value) == cli._PROVISION_AUTH_REFUSALS["file"]
+    assert "synthetic-ca" not in str(caught.value)

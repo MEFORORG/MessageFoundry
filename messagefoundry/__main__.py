@@ -10803,6 +10803,10 @@ def _build_provision_auth_service(
                 f"the [secrets] Vault hop was refused ({type(cause).__name__}); its text is not "
                 "shown, because it is not the Vault hop's own fixed refusal"
             )
+        elif isinstance(exc, SecretProviderBuildError) and exc.missing_file:
+            # Before the conversion a FileNotFoundError reached the arm below, whose fixed text
+            # prints no path, --json included.
+            refusal = _PROVISION_AUTH_REFUSALS["file"]
         elif isinstance(exc, SecretProviderBuildError):
             # BACKLOG #4881: before the build failure was converted it reached the dispatch floor,
             # which printed it as `safe_exc` renders it. `detail` is that rendering.

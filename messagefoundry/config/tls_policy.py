@@ -2473,6 +2473,32 @@ def vault_client_build_text(exc: BaseException, connector: str) -> str:
     return safe_exc(exc)
 
 
+def vault_client_build_name(exc: BaseException, connector: str) -> str:
+    """How the Transit cipher's and the connector-secret provider's Vault client builds name a
+    failure from :data:`VAULT_CLIENT_BUILD_ERRORS` (BACKLOG #4881). ``check-privileges`` prints
+    the converted refusal whole, so this keeps no library's text: a library ``ValueError`` can
+    quote a proxy URL's userinfo, and before the conversion that printed as its type alone.
+
+    A hop refusal is worded as :func:`vault_hop_refusal_text` words it. Exactly ``ValueError``,
+    raised in the engine's own code (the TLS suite assertion, the outbound length bound), keeps
+    its text, control characters stripped, as ``check-privileges`` printed it before. That text
+    is read without running the error's code, and a codec error held in it gives none. Anything
+    else is its type name alone. :func:`vault_client_build_text` stays the KEK provider's, whose
+    ``rotate-key`` prints a ``ValueError`` whole (vault BACKLOG #3247)."""
+    from messagefoundry.controlchars import strip_control_chars
+    from messagefoundry.exception_origin import raised_by_the_engine
+    from messagefoundry.redaction import own_message
+
+    if isinstance(exc, InsecureHopRefused):
+        return vault_hop_refusal_text(exc, connector)
+    name = type(exc).__name__
+    if type(exc) is ValueError and raised_by_the_engine(exc):
+        text = own_message(exc)
+        if text is not None:
+            return f"{name}: {strip_control_chars(text)}"
+    return name
+
+
 @dataclass(frozen=True, slots=True)
 class HopPosture:
     """The instance security posture an insecure-hop decision is keyed on (#200).

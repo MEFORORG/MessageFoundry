@@ -112,13 +112,18 @@ def _is_content_coded(response: httpx.Response) -> bool:
 
 
 #: The tray log's line for a content-coded reply, naming the cause and the remedy (BACKLOG #1577).
-#: Fixed text: the header's value is the answering server's to choose, so it is not quoted.
+#: Fixed text: the header's value is the answering server's to choose, so it is not quoted. The
+#: middle clause is the path's own: a coded /health reads FOREIGN, and a coded /ui is still
+#: decided by its status alone.
 CODED_REPLY_WARNING = (
     "the reply to GET %s came in a content coding this tray did not ask for, so it was not read; "
-    "/health then reads as another program on the port. A proxy between the tray and the engine "
-    "is compressing replies: have it pass Accept-Encoding: identity through, or re-encode its "
-    "replies as identity"
+    "%s. A proxy between the tray and the engine is compressing replies: have it pass "
+    "Accept-Encoding: identity through, or re-encode its replies as identity"
 )
+_CODED_REPLY_EFFECT = {
+    "/health": "the icon then shows another program on the port",
+    "/ui": "the console link is still decided by the reply's status alone",
+}
 
 # The paths the line above was logged for since their last reply that was not coded, so a poll
 # every few seconds logs it once per spell rather than once per poll.
@@ -131,7 +136,9 @@ def _note_coding(path: str, coded: bool) -> None:
         _coded_paths.discard(path)
     elif path not in _coded_paths:
         _coded_paths.add(path)
-        log.warning(CODED_REPLY_WARNING, path)
+        log.warning(
+            CODED_REPLY_WARNING, path, _CODED_REPLY_EFFECT.get(path, "its body is not used")
+        )
 
 
 #: Every key the engine's tokenless ``GET /health`` carries (BACKLOG #1715).

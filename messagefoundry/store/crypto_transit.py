@@ -1647,7 +1647,9 @@ def build_transit_cipher(
     # is read under the same conversion as the first client below (BACKLOG #4881), because the
     # KEK provider reads it inside its build and converts what it raises.
     cell = f"[store].cipher_provider={PROVIDER_NAME!r}"
-    ca_kwargs = build_client_or_refuse(lambda: _vault_ca_kwargs(addr), cell, keep_value_class=True)
+    ca_kwargs = build_client_or_refuse(
+        lambda: _vault_ca_kwargs(addr), cell, keep_value_class=True, name_only=True
+    )
 
     def build_client() -> Any:
         # One construction for the first client and for each thread's own (BACKLOG #5963), so every
@@ -1673,8 +1675,9 @@ def build_transit_cipher(
     # provider's own build is (BACKLOG #4881): without that, each left this function raw. A
     # ValueError keeps that class too, so `base.build_store_cipher`, this function's one caller,
     # judges each as it did before; `build_client_or_refuse` says how. A later thread's build
-    # through `client_factory` meets the cipher's own build-failure handling instead.
-    client = build_client_or_refuse(build_client, cell, keep_value_class=True)
+    # through `client_factory` meets the cipher's own build-failure handling instead. Worded with
+    # no library text (`name_only`), because check-privileges prints the refusal whole.
+    client = build_client_or_refuse(build_client, cell, keep_value_class=True, name_only=True)
     try:
         # Startup connectivity + key-existence + key-TYPE check: read the key metadata (no crypto, no
         # secrets). This turns a mis-provisioned Vault into a refuse-to-start rather than a first-write
