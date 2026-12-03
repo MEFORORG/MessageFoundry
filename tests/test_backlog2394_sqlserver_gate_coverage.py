@@ -86,7 +86,12 @@ class _Rig:
     started: threading.Event = field(default_factory=threading.Event)
 
     def raw(self, name: str = "", **kw: Any) -> RawConn:
-        return RawConn(self.log, self.release, self.started, name=name, **kw)
+        # A held call returns only when the test sets ``release``. With the shared fakes' bounded
+        # wait, a runner slower than that bound between the cancel and the vacuity check let the
+        # statement return first, and the arm failed as vacuous (the 3.14.10 and 3.15 canaries).
+        # Nothing here can park the loop on a held call: the fixture sets ``release`` before it
+        # shuts the executor down, and pytest-timeout bounds a wedged arm.
+        return RawConn(self.log, self.release, self.started, name=name, hold_timeout=None, **kw)
 
 
 @pytest.fixture

@@ -125,7 +125,8 @@ class RawConn:
     cursor close wait too, a place for a cancellation to land during cleanup, and
     ``block_conn_close`` does the same for the first connection close. ``block_cursor`` makes the
     first ``cursor()`` call wait, a place for a cancellation to land while a cursor is made.
-    ``honours_cancel`` and ``cancel_lingers`` shape a cursor's ``cancel`` (:meth:`RawCursor.cancel`)."""
+    ``honours_cancel`` and ``cancel_lingers`` shape a cursor's ``cancel`` (:meth:`RawCursor.cancel`).
+    ``hold_timeout`` bounds each wait for ``release``; ``None`` waits until the test sets it."""
 
     def __init__(
         self,
@@ -143,6 +144,7 @@ class RawConn:
         block_cursor: bool = False,
         honours_cancel: bool = True,
         cancel_lingers: float = 0.0,
+        hold_timeout: float | None = WAIT,
     ) -> None:
         self.log = log
         self.release = release
@@ -156,6 +158,7 @@ class RawConn:
         self.block_cursor = block_cursor
         self.honours_cancel = honours_cancel
         self.cancel_lingers = cancel_lingers
+        self.hold_timeout = hold_timeout
         self._prefix = f"{name}:" if name else ""
         self.cursors: list[RawCursor] = []
         self.closed = False
@@ -168,7 +171,7 @@ class RawConn:
     def hold(self) -> None:
         """Say the blocking call has started, then wait for the test to release it."""
         self.started.set()
-        self.release.wait(WAIT)
+        self.release.wait(self.hold_timeout)
 
     def cursor(self) -> RawCursor:
         if self.block_cursor:

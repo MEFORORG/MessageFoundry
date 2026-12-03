@@ -173,17 +173,24 @@ def test_setstate_bounds_each_field_and_the_pair_in_utf16_units() -> None:
         SetState("ns", "\u00e9" * 300, 1)
 
 
-def test_setstate_converts_a_too_deep_value_to_a_wiring_error() -> None:
+def test_setstate_converts_a_too_deep_value_to_a_wiring_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """BACKLOG #4917: ``json.dumps`` raises ``RecursionError`` on a value nested past the
-    interpreter's depth. The Handler sees the documented ``WiringError``, with nothing chained."""
-    deep: list[object] = []
-    node = deep
-    for _ in range(100_000):
-        child: list[object] = []
-        node.append(child)
-        node = child
-    with pytest.raises(WiringError, match="JSON-serializable") as exc:
-        SetState("ns", "k", deep)
+    interpreter's depth. The Handler sees the documented ``WiringError``, with nothing chained.
+
+    The serializer raises it directly. Which depth trips it is the interpreter's, not this
+    contract's: a 100,000-deep list did on 3.14 and did not on 3.15.2, so a real deep value would
+    pass vacuously, or fail, on the next interpreter whichever way the C limit moves."""
+    refusal = RecursionError("maximum recursion depth exceeded while encoding a JSON object")
+    refusal.add_note("when serializing list item 0")  # as 3.14's json annotates the real one
+
+    def _too_deep(value: object, *args: object, **kwargs: object) -> str:
+        raise refusal
+
+    monkeypatch.setattr(json, "dumps", _too_deep)
+    with pytest.raises(WiringError, match="JSON-serializable .* maximum recursion depth") as exc:
+        SetState("ns", "k", [[[]]])
     assert not isinstance(exc.value, StateKeyError)  # a value fault, not a key fault
     assert exc.value.__cause__ is None and exc.value.__context__ is None
 
