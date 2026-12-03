@@ -37,6 +37,8 @@ NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
 SINCE = "2026-11-26T12:00:00Z"
 _TEST = "tests/test_a.py::test_x"
 _CHANGE = frozenset({("tests/test_a.py", "", "modified", "b" * 40)})
+#: A time in the window after every other event of the scenario.
+_LATE = "2026-12-02T20:00:00Z"
 
 
 def _run(
@@ -97,12 +99,14 @@ class FakeSource:
         self.window: list[dict[str, object]] = []
         self.total: int | None = None
         self.jobs_by_run: dict[int, list[dict[str, object]] | Exception] = {}
-        self.logs: dict[int, str | None] = {}
+        self.logs: dict[int, str | None | Exception] = {}
         self.timelines: dict[int, list[dict[str, object]] | Exception] = {}
         self.at_sha: dict[str, list[dict[str, object]] | Exception] = {}
-        self.changes: dict[str, frozenset[tuple[str, str, str, str]] | None] = {}
+        self.changes: dict[str, frozenset[tuple[str, str, str, str]] | None | Exception] = {}
         self.open: dict[int, frozenset[str] | None] | Exception = {}
         self.runs_error: Exception | None = None
+        #: Every commit a runs or change lookup was made at.
+        self.looked_up: list[str] = []
 
     def runs(self, event: str, since: str) -> tuple[list[dict[str, object]], int]:
         if self.runs_error:
@@ -113,16 +117,18 @@ class FakeSource:
         return _or_raise(self.jobs_by_run.get(run_id, []))
 
     def log(self, job_id: int) -> str | None:
-        return self.logs.get(job_id)
+        return _or_raise(self.logs.get(job_id))
 
     def timeline(self, pr: int) -> Any:
         return mod.parse_timeline(pr, _or_raise(self.timelines.get(pr, [])))
 
     def runs_at(self, sha: str) -> list[dict[str, object]]:
+        self.looked_up.append(sha)
         return _or_raise(self.at_sha.get(sha, []))
 
     def change(self, sha: str) -> frozenset[tuple[str, str, str, str]] | None:
-        return self.changes.get(sha)
+        self.looked_up.append(sha)
+        return _or_raise(self.changes.get(sha))
 
     def open_pr_files(self) -> dict[int, frozenset[str] | None]:
         return _or_raise(self.open)
@@ -169,6 +175,13 @@ def _scenario() -> FakeSource:
     return src
 
 
+def _events(src: FakeSource, pr: int) -> list[dict[str, object]]:
+    """PR ``pr``'s timeline nodes, to edit in place."""
+    nodes = src.timelines[pr]
+    assert isinstance(nodes, list)
+    return nodes
+
+
 def _report(src: FakeSource, open_prs: bool = False) -> Any:
     return mod.run_report(src, SINCE, "2026-12-03T12:00:00Z", open_prs)
 
@@ -189,23 +202,28 @@ def test_counts_rates_and_removals_by_reason() -> None:
     # PR 13's enqueue is before the window, so it is not a queue entry of this window.
     assert data["queue_entries"] == 4
     assert data["removals_by_reason"] == {"failed_checks": 2, "manual": 1, "merged": 2}
-    assert data["evictions"] == 3
-    assert data["eviction_rate"] == pytest.approx(3 / 4)
-    assert data["eviction_rate_by_reason"] == {"failed_checks": 0.5, "manual": 0.25}
+    # Only failed_checks removals are evictions; the manual one is set aside.
+    assert data["evictions"] == 2
+    assert data["evictions_in_rate"] == 2
+    assert data["eviction_rate"] == pytest.approx(2 / 4)
+    assert data["set_aside"] == {"manual": 1, "merge_conflict": 0}
+    assert [e["pr"] for e in data["set_aside_list"]] == [12]
+    assert data["suspect"] == ""
     assert data["incomplete"] is False
 
 
 def test_the_cause_rule_states_its_evidence_or_reads_unknown() -> None:
-    by_pr = {e.pr: e for e in _report(_scenario()).evictions}
+    report = _report(_scenario())
+    by_pr = {e.pr: e for e in report.evictions}
+    assert set(by_pr) == {10, 11}
     assert by_pr[10].cause == mod.NOT_OWN
     assert "the same change merged at m1" in by_pr[10].evidence
     assert "https://example.invalid/runs/2" in by_pr[10].evidence
     assert by_pr[11].cause == mod.UNKNOWN
     assert "has not left the queue as merged" in by_pr[11].evidence
-    assert by_pr[12].cause == mod.UNKNOWN
-    assert by_pr[12].runs == []
-    assert "no failed ci.yml merge_group run" in by_pr[12].unjoined
-    assert "cancelled" in by_pr[12].unjoined
+    (manual,) = report.set_aside
+    assert (manual.pr, manual.cause, manual.runs) == (12, mod.UNKNOWN, [])
+    assert "not an ejection" in manual.evidence
 
 
 def test_a_changed_change_or_an_unpassed_merge_reads_unknown() -> None:
@@ -271,6 +289,197 @@ def test_a_summary_the_parser_cannot_read_is_named_as_unread() -> None:
         "https://example.invalid/runs/3 job test (windows)"
     ]
     assert report.incomplete
+
+
+def test_only_a_joined_ejection_can_read_not_own_change() -> None:
+    """Finding 1: a manual or merge_conflict removal, and a failed_checks one joined to no failed
+    run, read unknown even where the same change later merged green."""
+    src = _scenario()
+    # PR 12's manual removal sits on a commit with a FAILED run, and PR 12 later merges the same
+    # change through a green run: still not an ejection, so never classified.
+    src.window[3] = _run(4, 12, "g3")
+    src.jobs_by_run[4] = [_job(401)]
+    src.logs[401] = _log(f"FAILED {_TEST} - boom")
+    _events(src, 12).extend([_added("2026-12-01T09:40:00Z"), _removed(_LATE, "merged", "m1")])
+    src.changes["g3"] = _CHANGE
+    # PR 17's ejection is at a commit whose only run was cancelled; it later merges the same way.
+    src.window.append(_run(18, 17, "g7", "cancelled"))
+    src.timelines[17] = [
+        _added("2026-12-01T09:00:00Z"),
+        _removed("2026-12-01T10:00:00Z", "failed_checks", "g7"),
+        _added("2026-12-01T10:10:00Z"),
+        _removed(_LATE, "merged", "m1"),
+    ]
+    src.changes["g7"] = _CHANGE
+    report = _report(src)
+    by_pr = {e.pr: e for e in report.evictions + report.set_aside}
+    assert by_pr[12].cause == mod.UNKNOWN
+    assert by_pr[17].cause == mod.UNKNOWN
+    assert by_pr[17].runs == []
+    assert "no failed ci.yml merge_group run" in by_pr[17].unjoined
+    assert "not classified" in by_pr[17].evidence
+    # Only PR 10's run is an eviction run; PR 12's failed run is a failed run, not an eviction.
+    row = next(r for r in report.rows if r.key == _TEST)
+    assert sorted(row.eviction_runs) == [1, 3]
+    assert 4 in row.runs
+
+
+def test_the_eviction_rate_draws_both_sides_from_one_population() -> None:
+    """Finding 2: an eviction of an entry made before the window is outside the rate, so the rate
+    never passes 100 percent, and a zero denominator reads n/a only with no eviction at all."""
+    src = FakeSource()
+    src.window = [_run(1, 30, "a"), _run(2, 31, "b"), _run(3, 32, "c", "success")]
+    src.jobs_by_run = {1: [_job(11)], 2: [_job(21)]}
+    src.timelines = {
+        30: [
+            _added("2026-11-20T00:00:00Z"),
+            _removed("2026-12-01T00:00:00Z", "failed_checks", "a"),
+        ],
+        31: [
+            _added("2026-11-20T00:00:00Z"),
+            _removed("2026-12-01T00:00:00Z", "failed_checks", "b"),
+        ],
+        32: [_added("2026-12-01T00:00:00Z"), _removed("2026-12-01T01:00:00Z", "merged", "c")],
+    }
+    data = _report(src).as_json()
+    assert (data["queue_entries"], data["evictions"]) == (1, 2)
+    assert (data["evictions_in_rate"], data["evictions_outside_rate"]) == (0, 2)
+    assert data["eviction_rate"] == 0.0
+    assert [e["entered_at"] for e in data["eviction_list"]] == ["2026-11-20T00:00:00Z"] * 2
+
+    # No entry in the window, yet evictions: the rate is not "n/a (denominator 0)".
+    src.timelines[32] = [_added("2026-11-20T00:00:00Z"), _removed(_LATE, "merged", "c")]
+    report = _report(src)
+    assert report.summary()["eviction_rate"] is None
+    text = mod.render(report, 40)
+    assert "not computable: no queue entry in the window, yet 2 read" in text
+    assert "n/a (denominator 0)" not in text.split("eviction rate", 1)[1].splitlines()[0]
+
+    # Nothing evicted and nothing entered: n/a.
+    del src.timelines[30], src.timelines[31]
+    assert "= n/a (denominator 0)" in mod.render(_report(src), 40)
+
+
+def test_a_reason_outside_the_known_set_is_unread_and_no_merge_is_suspect() -> None:
+    """Finding 3: an unknown, missing or differently cased reason is UNREAD (exit 3); a window
+    with removals and none merged is SUSPECT."""
+    src = _scenario()
+    _events(src, 11).extend(
+        [
+            _added("2026-12-02T12:00:00Z"),
+            _removed("2026-12-02T13:00:00Z", "MERGED", "x1"),
+            _added("2026-12-02T14:00:00Z"),
+            _removed("2026-12-02T15:00:00Z", "dequeued", "x2"),
+            _added("2026-12-02T16:00:00Z"),
+            {"__typename": "RemovedFromMergeQueueEvent", "createdAt": "2026-12-02T17:00:00Z"},
+        ]
+    )
+    report = _report(src)
+    unread = report.as_json()["unread"]["removal_reasons_unread"]
+    assert len(unread) == 3
+    assert any("'MERGED'" in u for u in unread) and any("'(no reason)'" in u for u in unread)
+    assert [e.pr for e in report.evictions] == [10, 11]
+    assert report.incomplete
+    assert mod.main(["--since", "7d"], source=src, now=NOW) == 3
+
+    src = _scenario()
+    for pr in (10, 13):
+        src.timelines[pr] = [n for n in _events(src, pr) if n.get("reason") != "merged"]
+    report = _report(src)
+    assert report.suspect == "3 removal(s) read and none with reason merged"
+    assert report.incomplete
+    assert "SUSPECT: 3 removal(s)" in mod.render(report, 40)
+
+
+def test_no_lookup_is_made_at_an_empty_group_commit() -> None:
+    """Finding 4: an empty group sha is never looked up, and the evidence says so."""
+    src = _scenario()
+    # A window run with no head_sha, which an "" key would have matched.
+    src.window.append({**_run(19, 19, "", "success"), "head_sha": None})
+    src.changes[""] = _CHANGE
+    _events(src, 10)[-1] = _removed("2026-12-01T13:00:00Z", "merged", "")
+    src.timelines[19] = [
+        _added("2026-12-01T09:00:00Z"),
+        {**_removed("2026-12-01T10:00:00Z", "failed_checks", ""), "beforeCommit": None},
+    ]
+    by_pr = {e.pr: e for e in _report(src).evictions}
+    assert by_pr[10].cause == mod.UNKNOWN
+    assert "no group commit" in by_pr[10].evidence
+    assert "no group commit" in by_pr[19].evidence
+    assert "" not in src.looked_up
+    gh = FakeGh([])
+    with pytest.raises(RuntimeError):
+        gh.runs_at("")
+    assert gh.change("") is None
+    assert gh.calls == []
+
+
+def test_a_failed_run_with_no_blamed_job_is_unread() -> None:
+    """Finding 5: no jobs, or no failed or cancelled job, leaves nothing read: UNREAD."""
+    src = _scenario()
+    src.jobs_by_run[3] = []
+    src.jobs_by_run[1] = [_job(101, conclusion="success")]
+    report = _report(src)
+    assert report.as_json()["unread"]["runs_no_blamed_job"] == [
+        "https://example.invalid/runs/1",
+        "https://example.invalid/runs/3",
+    ]
+    assert report.incomplete
+    assert "no failed or cancelled job to read" in mod.render(report, 40)
+
+
+def test_pytest_unreported_is_named_and_only_pytest_steps_are_judged() -> None:
+    """Finding 6: a failed pytest step with no summary is named as such; a non-pytest step whose
+    log holds a summary-shaped line is not called format drift."""
+    src = _scenario()
+    build = {**_job(301), "steps": [{"name": "Build the IDE", "conclusion": "failure"}]}
+    src.jobs_by_run[3] = [build, _job(302)]
+    src.logs[301] = _log("FAILED something the parser cannot place")
+    src.logs[302] = "pytest was killed before it printed anything"
+    report = _report(src)
+    data = report.as_json()
+    assert data["unread"]["pytest_unparsed"] == []
+    assert data["pytest_unreported"] == ["https://example.invalid/runs/3 job test (ubuntu)"]
+    assert not report.incomplete
+    text = mod.render(report, 40)
+    assert "NOTE failed pytest steps whose log held no summary (test unknown): 1" in text
+    assert "(pytest ended without a summary)" in text
+
+
+def test_a_failed_run_with_no_int_id_is_unread_in_the_window_and_the_join() -> None:
+    """Finding 7: a failed run whose id is not an int is UNREAD, never dropped."""
+    src = _scenario()
+    src.window.append({**_run(0, 20, "w"), "id": "x"})
+    src.timelines[16] = [
+        _added("2026-12-01T07:00:00Z"),
+        _removed("2026-12-01T08:00:00Z", "failed_checks", "old"),
+    ]
+    src.window.append(_run(8, 16, "s", "success"))
+    src.at_sha["old"] = [{**_run(0, 16, "old"), "id": None, "html_url": None}]
+    report = _report(src)
+    assert report.as_json()["unread"]["failed_runs_no_id"] == [
+        "https://example.invalid/runs/0",
+        "run id None",
+    ]
+    eviction = next(e for e in report.evictions if e.pr == 16)
+    assert "have no usable id" in eviction.unjoined
+    assert report.incomplete
+
+
+def test_a_read_error_on_one_item_is_one_unread_entry_not_the_end(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Finding 8: a log or change read that raises (gh gone mid-run) is UNREAD; exit 3, not 2."""
+    src = _scenario()
+    src.logs[301] = FileNotFoundError("gh")
+    src.changes["m1"] = OSError("gh gone")
+    report = _report(src)
+    unread = report.as_json()["unread"]
+    assert unread["logs_unread"] == ["https://example.invalid/runs/3 job test (windows)"]
+    assert unread["change_reads_unread"] == ["g1 or m1"]
+    assert report.evictions[0].cause == mod.UNKNOWN
+    assert mod.main(["--since", "7d"], source=src, now=NOW) == 3
+    assert "no report" not in capsys.readouterr().err
 
 
 def test_an_eviction_whose_run_predates_the_window_is_looked_up_and_read() -> None:
@@ -427,6 +636,16 @@ def test_timeline_pages_through_graphql() -> None:
     assert first[0] == "graphql"
     assert "owner={owner}" in first[1] and "name={repo}" in first[1] and "number=7" in first[1]
     assert "cursor=c1" in second[1]
+
+
+def test_a_literal_owner_and_name_go_as_plain_strings() -> None:
+    """Finding 10: -F would read "@x" as a file and "true" as a boolean; a literal goes as -f."""
+    gh = FakeGh([_page([], None)], repo="o/true")
+    gh.timeline(7)
+    args = list(gh.calls[0][1])
+    assert args[args.index("owner=o") - 1] == "-f"
+    assert args[args.index("name=true") - 1] == "-f"
+    assert args[args.index("number=7") - 1] == "-F"
 
 
 def test_timeline_refuses_a_malformed_reply() -> None:

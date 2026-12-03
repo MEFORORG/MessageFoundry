@@ -803,6 +803,45 @@ def test_parse_log_records_each_ids_first_signature() -> None:
     assert parsed.ids == (f"{_FLAKY}[a]", "tests/t.py::u", "tests/c.py::k")
 
 
+def test_parse_log_keeps_a_parameter_id_that_holds_a_dash_separator() -> None:
+    """A parameter id may hold `` - ``; the node id keeps all of it and the message is the rest."""
+    parsed = mod.parse_log(
+        _log(
+            "FAILED tests/t.py::test_x[a - b] - AssertionError: [1] - [2]",
+            "FAILED tests/t.py::TestK::test_y[x - y]",
+            "FAILED tests/t.py::test_z - boom - again",
+            "ERROR tests/c.py - ImportError: no",
+            "FAILED tests/t.py::test w - a name with a space falls back",
+        )
+    )
+    assert parsed.ids == (
+        "tests/t.py::test_x[a - b]",
+        "tests/t.py::TestK::test_y[x - y]",
+        "tests/t.py::test_z",
+        "tests/c.py",
+        "tests/t.py::test w",
+    )
+    assert dict(parsed.signatures) == {
+        "tests/t.py::test_x[a - b]": "AssertionError: [1] - [2]",
+        "tests/t.py::test_z": "boom - again",
+        "tests/c.py": "ImportError: no",
+        "tests/t.py::test w": "a name with a space falls back",
+    }
+
+
+def test_a_step_with_no_conclusion_names_a_stopped_job() -> None:
+    """A job timeout leaves the steps from the one running onward with no conclusion."""
+    job = _job(1, "test (ubuntu)")
+    job["steps"] = [
+        {"name": "Set up", "conclusion": "success"},
+        {"name": "Tests (pytest)", "conclusion": None},
+        {"name": "Post", "conclusion": None},
+    ]
+    assert mod.first_failed_step(job) == "job timed out or was cancelled before Tests (pytest)"
+    job["steps"] = [{"name": "Set up", "conclusion": "success"}]
+    assert mod.first_failed_step(job) == "(no failed step recorded)"
+
+
 def _completed(code: int, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(["gh"], code, out, err)
 

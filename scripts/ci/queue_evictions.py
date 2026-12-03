@@ -19,35 +19,48 @@ WHAT IT READS, for a window from ``--since`` to the moment it runs:
     by flake_census's rules: the failing job, its first failed step, and the node ids in pytest's
     short test summary or xdist's crash line, with the summary's message as the signature.
 
-AN EVICTION is a removal whose reason is not ``merged``, created in the window. Its group commit is
-the removal's ``beforeCommit``, which is the ``head_sha`` of the queue run for that entry, so an
-eviction is JOINED to the failed ``ci.yml`` ``merge_group`` run(s) at that commit. A run created
-before the window is looked up by its commit. An eviction with no failed ``ci.yml`` run at its commit
-(another workflow's check, a manual removal, a conflict) is counted and named as unjoined.
+AN EVICTION (the queue's ejection) is a removal with reason ``failed_checks``, created in the window.
+Its group commit is the removal's ``beforeCommit``, which is the ``head_sha`` of the queue run for
+that entry, so an eviction is JOINED to the failed ``ci.yml`` ``merge_group`` run(s) at that commit.
+A run created before the window is looked up by its commit. An eviction with no failed ``ci.yml``
+run at its commit (another workflow's check), or with no group commit, is counted and named as
+unjoined. A removal with reason ``manual`` or ``merge_conflict`` is not an eviction: it is listed and
+counted apart, and never joined, classified or ranked.
+
+THE REASONS are read as a fixed set, :data:`KNOWN_REASONS`. A removal whose reason is outside it
+(a new one, a missing one, or one in another case) is UNREAD, so it can never be counted as one of
+these silently. A window whose removals hold none with reason ``merged`` is SUSPECT: the queue
+merged nothing, or the reasons are not what this tool expects.
 
 THE CAUSE RULE. A red is told apart from the pull request's own change only by evidence stated with
-it; every other eviction reads ``unknown``. The evidence is ``not_own_change``: the pull request
-later left the queue with reason ``merged``; a ``ci.yml`` ``merge_group`` run at the merged commit
-concluded ``success``; and the files its change touched, with their resulting blob ids and status,
-are identical in the evicted group commit and in the merged commit (each read from the commits API
-against the commit's first parent). So the same change passed, and the red came from a flake or from
-what lay under it (the base, or a pull request queued ahead), never from the change alone. Any step
-that cannot be read, or a file list that is empty or at the API's 300-file page, reads ``unknown``
-with the reason.
+it, and only for an eviction joined to at least one failed run; every other eviction reads
+``unknown``. The evidence is ``not_own_change``: the pull request later left the queue with reason
+``merged``; a ``ci.yml`` ``merge_group`` run at the merged commit concluded ``success``; and the
+files its change touched, with their resulting blob ids and status, are identical in the evicted
+group commit and in the merged commit (each read from the commits API against the commit's first
+parent). So the same change passed, and the red came from a flake or from what lay under it (the
+base, or a pull request queued ahead), never from the change alone. Any step that cannot be read, or
+a file list that is empty or at the API's 300-file page, reads ``unknown`` with the reason.
 
 THE RANKING lists each test (node id without its parameter suffix) by joined evictions, then by
 failed runs in the window; each run counts at most once per test. A failed job whose log named no
 test is kept as flake_census's ``[no test id] <step>`` row, never dropped.
 
 RATES. Each names its denominator: failed runs over succeeded plus failed runs (flake_census's
-``Counts.rate``; cancelled and other conclusions counted and printed, not in it); evictions over
-queue entries (``AddedToMergeQueueEvent`` items created in the window on the pull requests read).
+``Counts.rate``; cancelled and other conclusions counted and printed, not in it); and the eviction
+rate, over ONE population: queue entries (``AddedToMergeQueueEvent`` items created in the window on
+the pull requests read), and of those the entries that ended in an eviction. An entry is paired
+with the next removal on its pull request, so the rate cannot pass 100 percent. An eviction of an
+entry made before the window is listed and counted apart, outside the rate. With no entry in the
+window the rate reads ``n/a`` only when no eviction was read either.
 
 WHAT IT COULD NOT READ is counted and named, never dropped: a runs query cut short (TRUNCATED), a
-queue ref that does not parse, a jobs list, a job log or a timeline that could not be read, a log
-where pytest reported failures but the parser named no test, a commit lookup for a join that
-failed, and, with ``--open-prs``, an open pull request list or file list. Any of those sets
-INCOMPLETE (exit 3).
+queue ref that does not parse, a removal reason outside the known set, a failed run with no usable
+id or no blamed job, a jobs list, a job log or a timeline that could not be read, a log where a
+failed pytest step reported failures but the parser named no test, a commit lookup or change read
+that failed, and, with ``--open-prs``, an open pull request list or file list. Any of those, and a
+SUSPECT window, sets INCOMPLETE (exit 3). A failed pytest step whose log has no summary at all is
+named in a NOTE (flake_census's ``pytest_unreported``): the log was read, but the test is unknown.
 
 KNOWN LIMITS. At least these:
 
@@ -71,7 +84,8 @@ USAGE
 EXIT
     0  the report was produced and nothing it tried to read failed
     3  the report was produced but INCOMPLETE: something it tried to read is named as unread
-    2  no report: the runs query failed, or an option is not valid
+    2  no report: the window's runs query failed, or an option is not valid. Any other read that
+       fails is one UNREAD entry, never the end of the report.
 """
 
 from __future__ import annotations
@@ -113,6 +127,12 @@ WORKFLOW: str = _FC.WORKFLOW
 PAGE: int = _FC.PAGE
 EVENT = "merge_group"
 MERGED = "merged"
+#: The removal reason of an eviction: the queue ejected the entry because a required check failed.
+EJECTED = "failed_checks"
+#: Removals that are not evictions, listed and counted apart.
+SET_ASIDE: tuple[str, ...] = ("manual", "merge_conflict")
+#: Every reason this tool reads. Any other, a missing one, or one in another case is UNREAD.
+KNOWN_REASONS: frozenset[str] = frozenset({MERGED, EJECTED, *SET_ASIDE})
 NOT_OWN = "not_own_change"
 UNKNOWN = "unknown"
 #: Characters of untrusted text (a signature, a step or job name, a reason) printed per field.
@@ -134,9 +154,10 @@ _TIMELINE_QUERY = (
 )
 
 CAUSE_RULE = (
-    "not_own_change = the PR later merged through the queue, a ci.yml merge_group run at the "
-    "merged commit succeeded, and its change's files, blob ids and status are identical in the "
-    "evicted group commit and the merged commit; every other eviction is unknown"
+    "not_own_change = a failed_checks eviction joined to a failed ci.yml merge_group run, whose PR "
+    "later merged through the queue, a ci.yml merge_group run at the merged commit succeeded, and "
+    "its change's files, blob ids and status are identical in the evicted group commit and the "
+    "merged commit; every other eviction is unknown"
 )
 NOTICE = (
     "Counts are of what was read; anything not read is named below. A failed run is not an "
@@ -166,6 +187,23 @@ class Timeline:
     pr: int
     enqueued: tuple[str, ...]
     removals: tuple[Removal, ...]
+
+    def paired(self) -> list[tuple[str, Removal]]:
+        """Each removal, oldest first, with when the queue entry it ended was created: the latest
+        enqueue at or before it that no earlier removal ended, else "". So each entry ends at most
+        once."""
+        events: list[tuple[str, int, Removal | None]] = [(at, 0, None) for at in self.enqueued]
+        events += [(r.created_at, 1, r) for r in self.removals]
+        events.sort(key=lambda e: (e[0], e[1]))
+        found: list[tuple[str, Removal]] = []
+        entry = ""
+        for at, _, removal in events:
+            if removal is None:
+                entry = at
+            else:
+                found.append((entry, removal))
+                entry = ""
+        return found
 
 
 def parse_timeline(pr: int, nodes: Iterable[object]) -> Timeline:
@@ -236,14 +274,18 @@ class QueueGh(_FC.Gh):  # type: ignore[misc]  # loaded by path: Gh is Any to myp
         super().__init__(repo, sleep)
         owner, _, name = (repo or "").partition("/")
         # gh fills the {owner} and {repo} placeholders of a -F field from the current repository.
-        self._owner, self._name = (owner, name) if repo else ("{owner}", "{repo}")
+        # A literal goes as -f, a plain string: -F would read "@x" as a file and "true" as a bool.
+        self._repo_args = (
+            ["-f", f"owner={owner}", "-f", f"name={name}"]
+            if repo
+            else ["-F", "owner={owner}", "-F", "name={repo}"]
+        )
 
     def timeline(self, pr: int) -> Timeline:
         nodes: list[object] = []
         cursor = ""
         for _ in range(MAX_PAGES):
-            args = ["-f", f"query={_TIMELINE_QUERY}", "-F", f"owner={self._owner}"]
-            args += ["-F", f"name={self._name}", "-F", f"number={pr}"]
+            args = ["-f", f"query={_TIMELINE_QUERY}", *self._repo_args, "-F", f"number={pr}"]
             if cursor:
                 args += ["-f", f"cursor={cursor}"]
             payload = self._call("graphql", args=args)
@@ -261,6 +303,9 @@ class QueueGh(_FC.Gh):  # type: ignore[misc]  # loaded by path: Gh is Any to myp
         raise RuntimeError(f"PR {pr}: timeline longer than {MAX_PAGES} pages")
 
     def runs_at(self, sha: str) -> list[dict[str, object]]:
+        if not sha:
+            # An empty head_sha would drop the filter and list every queue run.
+            raise RuntimeError("no group commit to look runs up at")
         path = (
             f"repos/{self.slug}/actions/workflows/{WORKFLOW}/runs?event={EVENT}"
             f"&head_sha={sha}&per_page={PAGE}"
@@ -272,6 +317,9 @@ class QueueGh(_FC.Gh):  # type: ignore[misc]  # loaded by path: Gh is Any to myp
         return runs
 
     def change(self, sha: str) -> ChangeSet | None:
+        if not sha:
+            # ``commits/`` with no sha lists commits, not one commit's files.
+            return None
         return change_set(self.file_entries(f"repos/{self.slug}/commits/{sha}"))
 
     def _paged_list(self, path: str) -> list[dict[str, object]]:
@@ -323,8 +371,18 @@ class JobRead:
     no_id_key: str
     ids: tuple[str, ...] | None  # None: the log could not be read, or was empty
     signatures: Mapping[str, str]
-    #: pytest reported failures in the log, yet the parser named no test (the format moved).
-    unparsed: bool = False
+    #: flake_census's ``pytest_verdict`` on a read log that named no test: ``unparsed`` (the
+    #: summary reported failures the parser could not read: format drift), ``unreported`` (no
+    #: summary at all: a kill, a hang, a crash or an early stop; the test is unknown), or None.
+    pytest: str | None = None
+
+    @property
+    def unparsed(self) -> bool:
+        return self.pytest == _FC.UNPARSED
+
+    @property
+    def unreported(self) -> bool:
+        return self.pytest == _FC.UNREPORTED
 
 
 @dataclass
@@ -353,14 +411,31 @@ class FailedRun:
 
 @dataclass
 class Eviction:
+    """A removal other than ``merged``: an eviction (``failed_checks``), or a set-aside one."""
+
     pr: int
     created_at: str
     reason: str
     group_sha: str
+    #: When the queue entry this removal ended was created, or "" where none was read.
+    entered_at: str = ""
     runs: list[FailedRun] = field(default_factory=list)
     unjoined: str = ""
     cause: str = UNKNOWN
     evidence: str = ""
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "pr": self.pr,
+            "created_at": self.created_at,
+            "reason": self.reason,
+            "group_sha": self.group_sha,
+            "entered_at": self.entered_at,
+            "run_urls": [r.url for r in self.runs],
+            "unjoined": self.unjoined,
+            "cause": self.cause,
+            "evidence": self.evidence,
+        }
 
 
 @dataclass
@@ -410,20 +485,29 @@ class Report:
     pending: int = 0
     enqueues: int = 0
     removals: Counter[str] = field(default_factory=Counter)
+    #: ``failed_checks`` removals in the window: the queue's ejections.
     evictions: list[Eviction] = field(default_factory=list)
+    #: ``manual`` and ``merge_conflict`` removals in the window: listed, never joined or ranked.
+    set_aside: list[Eviction] = field(default_factory=list)
     failed: list[FailedRun] = field(default_factory=list)
     rows: list[Row] = field(default_factory=list)
     truncated: tuple[int, int] | None = None
     unparsed_refs: list[str] = field(default_factory=list)
+    reasons_unread: list[str] = field(default_factory=list)
+    runs_no_id: list[str] = field(default_factory=list)
     timelines_unread: list[int] = field(default_factory=list)
     lookups_unread: list[str] = field(default_factory=list)
+    changes_unread: list[str] = field(default_factory=list)
     open_prs_unread: list[int] = field(default_factory=list)
     open_prs_error: str = ""
+
+    def _jobs(self) -> list[tuple[FailedRun, JobRead]]:
+        return [(run, job) for run in self.failed for job in run.jobs or []]
 
     def unread(self) -> list[tuple[str, str, list[str]]]:
         """``(JSON key, printed label, items)`` for each kind of read that failed: the one list
         the JSON, the UNREAD lines and :attr:`incomplete` all read."""
-        jobs = [(run, job) for run in self.failed for job in run.jobs or []]
+        jobs = self._jobs()
         return [
             (
                 "truncated",
@@ -432,9 +516,20 @@ class Report:
             ),
             ("queue_refs_unparsed", "queue refs not parsed", self.unparsed_refs),
             (
+                "removal_reasons_unread",
+                f"removals with a reason outside {sorted(KNOWN_REASONS)}",
+                self.reasons_unread,
+            ),
+            ("failed_runs_no_id", "failed runs with no usable id", self.runs_no_id),
+            (
                 "jobs_unread",
                 "jobs lists unread",
                 [r.url for r in self.failed if r.jobs is None],
+            ),
+            (
+                "runs_no_blamed_job",
+                "failed runs with no failed or cancelled job to read",
+                [r.url for r in self.failed if r.jobs == []],
             ),
             (
                 "logs_unread",
@@ -443,11 +538,12 @@ class Report:
             ),
             (
                 "pytest_unparsed",
-                "logs where pytest reported failures but no test was parsed",
+                "failed pytest steps that reported failures but no test was parsed",
                 [f"{r.url} job {esc(j.name)}" for r, j in jobs if j.unparsed],
             ),
             ("timelines_unread", "timelines unread (PR)", [str(p) for p in self.timelines_unread]),
             ("commit_lookups_unread", "commit run lookups unread", self.lookups_unread),
+            ("change_reads_unread", "commit change reads that failed", self.changes_unread),
             (
                 "open_pr_files_unread",
                 "open PR file lists unread",
@@ -460,14 +556,32 @@ class Report:
             ),
         ]
 
+    def pytest_unreported(self) -> list[str]:
+        """Failed pytest steps whose read log held no summary: named, not UNREAD."""
+        return [f"{r.url} job {esc(j.name)}" for r, j in self._jobs() if j.unreported]
+
+    @property
+    def suspect(self) -> str:
+        """Why the window is SUSPECT, or "": removals were read and none was ``merged``."""
+        read = sum(self.removals.values())
+        if read and not self.removals.get(MERGED):
+            return f"{read} removal(s) read and none with reason {MERGED}"
+        return ""
+
     @property
     def incomplete(self) -> bool:
-        return any(items for _, _, items in self.unread())
+        return bool(self.suspect) or any(items for _, _, items in self.unread())
+
+    def in_rate(self) -> list[Eviction]:
+        """The evictions that ended a queue entry made in the window: the rate's numerator, drawn
+        from the same entries as its denominator."""
+        return [e for e in self.evictions if e.entered_at and _in_window(e.entered_at, self.since)]
 
     def summary(self) -> dict[str, Any]:
         """The counts and rates, computed once for both the JSON and the text report."""
         c = self.counts
         evictions = len(self.evictions)
+        in_rate = len(self.in_rate())
         return {
             "runs": {
                 "total": c.total.get(EVENT, 0),
@@ -482,11 +596,14 @@ class Report:
             "queue_entries": self.enqueues,
             "removals_by_reason": dict(sorted(self.removals.items())),
             "evictions": evictions,
-            "eviction_rate": _rate(evictions, self.enqueues),
+            "evictions_in_rate": in_rate,
+            "evictions_outside_rate": evictions - in_rate,
+            "eviction_rate": _rate(in_rate, self.enqueues),
+            "eviction_rate_numerator": f"{EJECTED} removals ending a queue entry made in the window",
             "eviction_rate_denominator": "AddedToMergeQueueEvent items in the window",
-            "eviction_rate_by_reason": {
-                k: _rate(v, self.enqueues) for k, v in sorted(self.removals.items()) if k != MERGED
-            },
+            "set_aside": {k: self.removals[k] for k in SET_ASIDE},
+            "suspect": self.suspect,
+            "pytest_unreported": self.pytest_unreported(),
             "evictions_joined": sum(1 for e in self.evictions if e.runs),
             "evictions_by_cause": {
                 NOT_OWN: sum(1 for e in self.evictions if e.cause == NOT_OWN),
@@ -503,19 +620,8 @@ class Report:
             "notice": NOTICE,
             "cause_rule": CAUSE_RULE,
             **self.summary(),
-            "eviction_list": [
-                {
-                    "pr": e.pr,
-                    "created_at": e.created_at,
-                    "reason": e.reason,
-                    "group_sha": e.group_sha,
-                    "run_urls": [r.url for r in e.runs],
-                    "unjoined": e.unjoined,
-                    "cause": e.cause,
-                    "evidence": e.evidence,
-                }
-                for e in self.evictions
-            ],
+            "eviction_list": [e.as_json() for e in self.evictions],
+            "set_aside_list": [e.as_json() for e in self.set_aside],
             "failed_run_list": [
                 {
                     "url": r.url,
@@ -529,6 +635,8 @@ class Report:
                             "step": j.step,
                             "ids": j.ids,
                             "signatures": dict(j.signatures),
+                            "pytest_unparsed": j.unparsed,
+                            "pytest_unreported": j.unreported,
                         }
                         for j in r.jobs
                     ],
@@ -543,7 +651,7 @@ class Report:
 
 def read_failed_run(source: Source, run: Mapping[str, object], run_id: int) -> FailedRun:
     """The blamed jobs of one failed run, each with its first failed step and the ids its log
-    named. A jobs list that cannot be read is recorded, never raised."""
+    named. A jobs list or a log that cannot be read is recorded, never raised."""
     ref = _FC._queue_ref(run)
     failed = FailedRun(
         run_id,
@@ -561,7 +669,12 @@ def read_failed_run(source: Source, run: Mapping[str, object], run_id: int) -> F
     read: list[JobRead] = []
     for job in _FC.blamed_jobs(jobs):
         job_id = job.get("id")
-        log = source.log(job_id) if isinstance(job_id, int) else None
+        log: str | None = None
+        if isinstance(job_id, int):
+            try:
+                log = source.log(job_id)
+            except _READ_ERRORS as exc:
+                print(f"queue evictions: log of job {job_id} unreadable ({exc})", file=sys.stderr)
         parsed = _FC.parse_log(log) if log else None
         ids = None if parsed is None else tuple(parsed.ids)
         read.append(
@@ -571,7 +684,7 @@ def read_failed_run(source: Source, run: Mapping[str, object], run_id: int) -> F
                 _FC.no_test_id_key(job, ids),
                 ids,
                 {} if parsed is None else dict(parsed.signatures),
-                parsed is not None and parsed.reported and not parsed.ids,
+                None if parsed is None else _FC.pytest_verdict(job, parsed),
             )
         )
     failed.jobs = read
@@ -586,8 +699,12 @@ class _Census:
         self.report = report
         self.by_sha: dict[str, list[dict[str, object]]] = {}
         for run in window_runs:
-            self.by_sha.setdefault(str(run.get("head_sha") or ""), []).append(run)
+            # A run with no head_sha can be joined to nothing: keyed by "", it would match a
+            # removal with no group commit.
+            if sha := str(run.get("head_sha") or ""):
+                self.by_sha.setdefault(sha, []).append(run)
         self.failed: dict[int, FailedRun] = {}
+        self.no_id: dict[str, None] = {}
 
     def runs_at(self, sha: str) -> list[dict[str, object]] | None:
         if sha in self.by_sha:
@@ -601,42 +718,67 @@ class _Census:
         self.by_sha[sha] = runs
         return runs
 
-    def failed_run(self, run: Mapping[str, object], run_id: int) -> FailedRun:
+    def failed_run(self, run: Mapping[str, object]) -> FailedRun | None:
+        """The read of a failed run, once per run id; None (and UNREAD) for a run with no int id."""
+        run_id = run.get("id")
+        if not isinstance(run_id, int) or isinstance(run_id, bool):
+            self.no_id.setdefault(str(run.get("html_url") or f"run id {run_id!r}"), None)
+            return None
         if run_id not in self.failed:
             self.failed[run_id] = read_failed_run(self.source, run, run_id)
         return self.failed[run_id]
 
     def join(self, eviction: Eviction) -> None:
         if not eviction.group_sha:
-            eviction.unjoined = "the removal names no group commit"
+            eviction.unjoined = "no group commit: the removal names none"
             return
         runs = self.runs_at(eviction.group_sha)
         if runs is None:
             eviction.unjoined = "the runs at its group commit could not be read"
             return
+        unread = 0
         for run in runs:
-            run_id = run.get("id")
-            if _conclusion(run) == _FC._RED and isinstance(run_id, int):
-                eviction.runs.append(self.failed_run(run, run_id))
+            if _conclusion(run) == _FC._RED:
+                read = self.failed_run(run)
+                if read is None:
+                    unread += 1
+                else:
+                    eviction.runs.append(read)
         if not eviction.runs:
             seen = sorted({_conclusion(r) or str(r.get("status") or "") for r in runs})
             eviction.unjoined = (
-                f"no failed {WORKFLOW} {EVENT} run at its group commit (runs there: "
+                f"{unread} failed run(s) at its group commit have no usable id"
+                if unread
+                else f"no failed {WORKFLOW} {EVENT} run at its group commit (runs there: "
                 f"{', '.join(seen) or 'none'})"
             )
 
     def classify(self, eviction: Eviction, later: Removal | None) -> None:
+        """Set ``not_own_change`` where the rule's evidence holds; else name what was missing.
+        Only a ``failed_checks`` eviction joined to a failed run can reach ``not_own_change``."""
+        if eviction.reason != EJECTED or not eviction.runs:
+            eviction.evidence = f"not classified: {eviction.unjoined or 'not an ejection'}"
+            return
         if later is None:
             eviction.evidence = "the PR has not left the queue as merged since this eviction"
             return
         merged = later.group_sha
+        if not merged:
+            eviction.evidence = "no group commit: the later merged removal names none"
+            return
         # The run check first: it is usually a window cache hit, and the change reads are not.
         passed = next((r for r in self.runs_at(merged) or [] if _conclusion(r) == "success"), None)
         if passed is None:
             eviction.evidence = f"no successful {WORKFLOW} {EVENT} run was read at {merged[:10]}"
             return
-        evicted_change = self.source.change(eviction.group_sha)
-        merged_change = self.source.change(merged) if evicted_change is not None else None
+        try:
+            evicted_change = self.source.change(eviction.group_sha)
+            merged_change = self.source.change(merged) if evicted_change is not None else None
+        except _READ_ERRORS as exc:
+            print(f"queue evictions: a change read failed ({exc})", file=sys.stderr)
+            self.report.changes_unread.append(f"{eviction.group_sha} or {merged}")
+            eviction.evidence = "a change read failed"
+            return
         if evicted_change is None or merged_change is None:
             eviction.evidence = (
                 "a change could not be compared (unreadable, empty, malformed or at the page cap)"
@@ -675,9 +817,8 @@ def run_report(source: Source, since: str, as_of: str, open_prs: bool = False) -
             report.pending += 1
             continue
         report.counts.add(run)
-        run_id = run.get("id")
-        if _conclusion(run) == _FC._RED and isinstance(run_id, int):
-            census.failed_run(run, run_id)
+        if _conclusion(run) == _FC._RED:
+            census.failed_run(run)
     for pr in sorted(prs):
         try:
             timeline = source.timeline(pr)
@@ -686,18 +827,28 @@ def run_report(source: Source, since: str, as_of: str, open_prs: bool = False) -
             report.timelines_unread.append(pr)
             continue
         report.enqueues += sum(1 for at in timeline.enqueued if _in_window(at, since))
-        ordered = sorted(timeline.removals, key=lambda r: r.created_at)
-        for i, removal in enumerate(ordered):
+        paired = timeline.paired()
+        for i, (entered, removal) in enumerate(paired):
             if not _in_window(removal.created_at, since):
                 continue
             report.removals[removal.reason] += 1
+            if removal.reason not in KNOWN_REASONS:
+                report.reasons_unread.append(
+                    f"PR {pr} {removal.created_at} reason {esc(removal.reason)!r}"
+                )
+                continue
             if removal.reason == MERGED:
                 continue
-            eviction = Eviction(pr, removal.created_at, removal.reason, removal.group_sha)
+            eviction = Eviction(pr, removal.created_at, removal.reason, removal.group_sha, entered)
+            if removal.reason != EJECTED:
+                eviction.evidence = f"a {removal.reason} removal is not an ejection; not joined"
+                report.set_aside.append(eviction)
+                continue
             census.join(eviction)
-            later = next((r for r in ordered[i + 1 :] if r.reason == MERGED), None)
+            later = next((r for _, r in paired[i + 1 :] if r.reason == MERGED), None)
             census.classify(eviction, later)
             report.evictions.append(eviction)
+    report.runs_no_id = list(census.no_id)
     report.failed = sorted(census.failed.values(), key=lambda r: r.created_at)
     report.rows = rank(report.failed, report.evictions)
     if open_prs:
@@ -741,8 +892,12 @@ def _mark_open_prs(source: Source, report: Report) -> None:
 
 def render(report: Report, limit: int) -> str:
     s = report.summary()
-    runs, by_reason, causes = s["runs"], s["eviction_rate_by_reason"], s["evictions_by_cause"]
+    runs, causes = s["runs"], s["evictions_by_cause"]
     decided = runs["failed"] + runs["succeeded"]
+    if s["eviction_rate"] is None and s["evictions"]:
+        rate = f"not computable: no queue entry in the window, yet {s['evictions']} read"
+    else:
+        rate = _pct(s["eviction_rate"])
     lines = [
         f"queue evictions: {WORKFLOW} {EVENT} runs created {report.since} to {report.as_of}",
         f"NOTICE: {NOTICE}",
@@ -755,42 +910,50 @@ def render(report: Report, limit: int) -> str:
         f"queue entries (AddedToMergeQueueEvent in the window, PRs read): {report.enqueues}",
         "removals by reason: "
         + (", ".join(f"{esc(k)} {v}" for k, v in sorted(report.removals.items())) or "none"),
-        f"eviction rate: {s['evictions']} evictions (removals not merged) of "
-        f"{report.enqueues} queue entries = {_pct(s['eviction_rate'])}; "
-        "by reason, same denominator: "
-        + (
-            ", ".join(
-                f"{esc(k)} {report.removals[k]} = {_pct(rate)}" for k, rate in by_reason.items()
-            )
-            or "none"
-        ),
+        f"eviction rate ({EJECTED} only): {s['evictions_in_rate']} of {report.enqueues} queue "
+        f"entries made in the window ended in an eviction = {rate}; "
+        f"{s['evictions_outside_rate']} more eviction(s) ended an entry made before the window "
+        "or not read (listed, not in the rate)",
+        "set aside, not evictions: " + ", ".join(f"{k} {v}" for k, v in s["set_aside"].items()),
         f"evictions joined to a failed {WORKFLOW} run: {s['evictions_joined']} of "
         f"{s['evictions']}; cause: {NOT_OWN} {causes[NOT_OWN]}, {UNKNOWN} {causes[UNKNOWN]} "
         f"(of {s['evictions']} evictions)",
     ]
+    if s["suspect"]:
+        lines.append(f"SUSPECT: {s['suspect']}")
     for _, label, items in report.unread():
         if items:
             lines.append(f"UNREAD {label}: {len(items)}: {', '.join(items)}")
+    if s["pytest_unreported"]:
+        lines.append(
+            f"NOTE failed pytest steps whose log held no summary (test unknown): "
+            f"{len(s['pytest_unreported'])}: {', '.join(s['pytest_unreported'])}"
+        )
     if report.incomplete:
         lines.append("INCOMPLETE: the counts above cover only what was read")
-    lines += ["", "evictions:"]
-    for e in report.evictions:
-        where = ", ".join(r.url for r in e.runs) or f"unjoined: {e.unjoined}"
-        lines.append(
-            f"  PR {e.pr} {e.created_at} {esc(e.reason)} {e.group_sha[:10]} {e.cause}: "
-            f"{esc(e.evidence, 300)}; {where}"
-        )
+    for title, removals in (("evictions:", report.evictions), ("set aside:", report.set_aside)):
+        lines += ["", title]
+        for e in removals:
+            where = ", ".join(r.url for r in e.runs) or f"unjoined: {e.unjoined or '-'}"
+            lines.append(
+                f"  PR {e.pr} {e.created_at} {esc(e.reason)} {e.group_sha[:10] or '-'} "
+                f"{e.cause}: {esc(e.evidence, 300)}; {where}"
+            )
     lines += ["", "failed runs:"]
     for run in report.failed:
         lines.append(f"  {run.created_at} {run.pr} {run.url}")
         if run.jobs is None:
             lines.append("    jobs unreadable")
+        elif not run.jobs:
+            lines.append("    no failed or cancelled job to read")
         for job in run.jobs or []:
             ids = (
                 "log unreadable"
                 if job.ids is None
                 else (", ".join(esc(i) for i in job.ids) or "no test id")
             )
+            if job.unreported:
+                ids += " (pytest ended without a summary)"
             lines.append(f"    {esc(job.name)} / {esc(job.step)}: {ids}")
     lines += [
         "",

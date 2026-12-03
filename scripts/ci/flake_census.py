@@ -246,8 +246,17 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TIMESTAMP = re.compile(r"\A\d{4}-\d\d-\d\dT[0-9:.]+Z ")
 _SUMMARY_START = "short test summary info"
 #: A summary line. The node id is ``<file>.py::<test>``, or the bare ``<file>.py`` pytest prints for
-#: a collection error (``ERROR tests/test_x.py - ImportError: ...``).
-_SUMMARY_LINE = re.compile(r"\A(?:FAILED|ERROR) (?P<node>\S+\.py(?:::.+?)?)(?: - (?P<msg>.*))?\Z")
+#: a collection error (``ERROR tests/test_x.py - ImportError: ...``). A parameter id may itself hold
+#: `` - `` (``test_x[a - b]``), so the node is read first as a name with no space or ``[`` and an
+#: optional ``[...]`` that ends right before `` - `` or the line's end; only a line that shape does
+#: not fit (a cut-off id, a name with a space) falls back to stopping at the first `` - ``.
+_SUMMARY_LINE = re.compile(
+    r"\A(?:FAILED|ERROR) (?P<node>\S+\.py(?:::[^\s\[]+(?:\[.*?\](?= - |\Z))?)?)"
+    r"(?: - (?P<msg>.*))?\Z"
+)
+_SUMMARY_LINE_LOOSE = re.compile(
+    r"\A(?:FAILED|ERROR) (?P<node>\S+\.py(?:::.+?)?)(?: - (?P<msg>.*))?\Z"
+)
 #: The signature recorded for a node id read from xdist's crash line, which carries no message.
 CRASH_SIGNATURE = "xdist worker crashed while running it"
 #: A summary-block line SHAPED like a failure entry: the parser's positive floor (see
@@ -313,7 +322,9 @@ def parse_log(log: str) -> ParsedLog:
             in_summary = False
         if in_summary and _SUMMARY_SHAPED.match(line):
             reported = True
-        summary = _SUMMARY_LINE.match(line) if in_summary else None
+        summary = (
+            (_SUMMARY_LINE.match(line) or _SUMMARY_LINE_LOOSE.match(line)) if in_summary else None
+        )
         found = summary or _CRASHED.match(line)
         if found:
             node = normalise_node(found.group("node").strip())
@@ -427,13 +438,21 @@ def change_of(run: Mapping[str, object]) -> str:
 
 
 def first_failed_step(job: Mapping[str, object]) -> str:
-    steps = job.get("steps")
-    for step in steps if isinstance(steps, list) else []:
-        if isinstance(step, dict) and str(step.get("conclusion") or "").lower() in (
-            _RED,
-            _CANCELLED,
-        ):
-            return str(step.get("name") or "") or "(unnamed step)"
+    """The name of the job's first failed or cancelled step. Where no step says so but a step has
+    no conclusion at all, the job stopped before that step finished (a job timeout or a cancel
+    reads this way), and the step is named as that."""
+    raw = job.get("steps")
+    steps = [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+
+    def name(step: Mapping[str, object]) -> str:
+        return str(step.get("name") or "") or "(unnamed step)"
+
+    for step in steps:
+        if str(step.get("conclusion") or "").lower() in (_RED, _CANCELLED):
+            return name(step)
+    for step in steps:
+        if not step.get("conclusion"):
+            return f"job timed out or was cancelled before {name(step)}"
     return "(no failed step recorded)"
 
 
@@ -446,6 +465,24 @@ def no_test_id_key(job: Mapping[str, object], ids: Sequence[str] | None) -> str:
     elif ids is None:
         step += " (log unreadable)"
     return f"[no test id] {step}"
+
+
+#: :func:`pytest_verdict`'s two answers.
+UNPARSED = "unparsed"
+UNREPORTED = "unreported"
+
+
+def pytest_verdict(job: Mapping[str, object], parsed: ParsedLog) -> str | None:
+    """For a read log that named no test, from a job whose first failed step runs pytest:
+    :data:`UNPARSED` when its summary reported failures the parser could not read (format drift),
+    :data:`UNREPORTED` when it held no summary at all; else None.
+
+    Only a failed pytest step is judged: another step's failure has no summary to read, and an
+    earlier passing step's summary says nothing about it.
+    """
+    if parsed.ids or not first_failed_step(job).endswith(_PYTEST_STEP_SUFFIX):
+        return None
+    return UNPARSED if parsed.reported else UNREPORTED
 
 
 def failures_for_run(
@@ -884,13 +921,11 @@ def run_census(source: Source, since: str, quarantined: frozenset[str]) -> Censu
                     continue
                 parsed = parse_log(log)
                 ids_by_job[job_id] = list(parsed.ids)
-                # Only a failed pytest step is judged: another step's failure has no summary to
-                # read, and an earlier passing step's summary says nothing about it.
-                if not parsed.ids and first_failed_step(job).endswith(_PYTEST_STEP_SUFFIX):
-                    if parsed.reported:
-                        counts.pytest_unparsed += 1
-                    else:
-                        counts.pytest_unreported += 1
+                verdict = pytest_verdict(job, parsed)
+                if verdict == UNPARSED:
+                    counts.pytest_unparsed += 1
+                elif verdict == UNREPORTED:
+                    counts.pytest_unreported += 1
             # Counted when a blamed failed job had no usable id, or its log could not be read or
             # was empty, or when no entry in ``ids_by_job`` came from a log that was read. Having
             # no entries also counts.
