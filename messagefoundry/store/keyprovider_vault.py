@@ -312,9 +312,9 @@ class KeyProviderValueError(KeyProviderError, ValueError):
     with an arm for this module's type now catches it."""
 
 
-def build_client_or_refuse(
-    build: Callable[[], Any], cell: str, *, keep_value_class: bool = False
-) -> Any:
+def build_client_or_refuse[T](
+    build: Callable[[], T], cell: str, *, keep_value_class: bool = False
+) -> T:
     """``build()``, a store Vault client, with any of ``VAULT_CLIENT_BUILD_ERRORS`` from it raised
     as :class:`KeyProviderError` headed by ``cell``, the setting that selected the build (BACKLOG
     #3471, #4881).
@@ -333,6 +333,8 @@ def build_client_or_refuse(
     :class:`KeyProviderError`, as BACKLOG #3471 made it."""
     try:
         return build()
+    except KeyProviderError:
+        raise  # this module's own refusal, KeyProviderValueError included, is not wrapped again
     except VAULT_CLIENT_BUILD_ERRORS as exc:
         if keep_value_class and isinstance(exc, InsecureHopRefused):
             raise

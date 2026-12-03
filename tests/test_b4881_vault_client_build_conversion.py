@@ -163,6 +163,20 @@ def test_a_transit_ca_anchor_refusal_is_converted_too(
     assert "the Vault client could not be built" in str(caught.value)
 
 
+def test_the_build_wrapper_does_not_wrap_its_own_value_refusal_again() -> None:
+    """``KeyProviderValueError`` is a ValueError, and the wrapper catches ValueError, so it passes
+    its own type through first."""
+    from messagefoundry.store.keyprovider_vault import (
+        KeyProviderValueError,
+        build_client_or_refuse,
+    )
+
+    own = KeyProviderValueError("synthetic: an inner refusal")
+    with pytest.raises(KeyProviderValueError) as caught:
+        build_client_or_refuse(_raising(own), "[store].synthetic", keep_value_class=True)
+    assert caught.value is own
+
+
 def test_a_transit_build_library_error_keeps_no_raw_text(
     transit_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

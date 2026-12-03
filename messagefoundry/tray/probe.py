@@ -99,11 +99,9 @@ _ACCEPT_ENCODING = "identity"
 
 def _is_content_coded(response: httpx.Response) -> bool:
     """Whether ``response`` names any content coding but ``identity``, across every field. Never
-    for a reply with no body (a ``1xx``, ``204`` or ``304``, or ``Content-Length: 0``), which has no
-    coded bytes to inflate; the ``apiclient``'s copy says why."""
+    for a ``1xx``, ``204`` or ``304``, which has no body to inflate, and keyed on the status alone;
+    the ``apiclient``'s copy says why."""
     if response.status_code < 200 or response.status_code in (204, 304):
-        return False
-    if response.headers.get_list("content-length") == ["0"]:
         return False
     codings = {
         coding.strip(" \t").lower()

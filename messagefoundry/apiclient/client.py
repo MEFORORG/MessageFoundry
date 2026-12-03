@@ -136,9 +136,9 @@ MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 # Reply headers that describe the ON-THE-WIRE framing of a body we have already read. They must not
 # ride onto the in-memory replacement response, which carries the body as read: it may not
 # advertise a length or a transfer coding that is no longer the body's (Content-Length,
-# Transfer-Encoding). Content-Encoding is dropped too, though only `identity` can reach that point
-# now (_buffer_bounded refuses every other coding), so a copy never claims a coding its body does
-# not have. Every other header carries through -- Content-Type, and the
+# Transfer-Encoding). Content-Encoding is dropped too: _buffer_bounded refuses a body in any coding
+# but `identity`, and a 1xx, 204 or 304 it lets through may still name one over its empty body, so
+# a copy must never claim a coding. Every other header carries through -- Content-Type, and the
 # X-MFA-Required / X-Step-Up-Required / X-Step-Up-Action / X-Step-Up-Via headers _request reads.
 _FRAMING_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 
@@ -147,9 +147,10 @@ _FRAMING_HEADERS = frozenset({"content-encoding", "content-length", "transfer-en
 # under that default a single small compressed chunk could inflate past MAX_RESPONSE_BYTES in one
 # allocation before the bound counted a byte of it. The engine compresses nothing on its API, so
 # asking for identity costs nothing, and a reply coded anyway is refused unread (_buffer_bounded).
-# The engine applies the same rule, bodyless replies exempt, to its own Vault and egress hops
-# (transports/strict_requests.py, transports/bounded_read.py); duplicated rather than imported for
-# the ADR 0088 reason above. The tray probe keeps a copy of its own (tray/probe.py).
+# The engine refuses content codings on its own Vault and egress hops too, each with its own
+# exemptions and framing checks (transports/strict_requests.py, transports/bounded_read.py); this
+# is not a copy of either, and it is written here rather than imported for the ADR 0088 reason
+# above. The tray probe keeps a copy of this one (tray/probe.py).
 _ACCEPT_ENCODING = "identity"
 
 
@@ -157,12 +158,12 @@ def _content_codings(response: httpx.Response) -> set[str]:
     """Every content coding ``response`` names, across every ``Content-Encoding`` field, folded
     to lower case, ``identity`` and empty members left out. Empty means the body is as sent.
 
-    Also empty for a reply with no body: a ``1xx``, ``204`` or ``304``, or ``Content-Length: 0``.
-    A ``304`` routinely carries its representation's coding, and there are no coded bytes to
-    inflate, so the engine's own rule exempts them too. This client sends no ``HEAD``."""
+    Also empty for a ``1xx``, ``204`` or ``304``, which h11 frames as having no body whatever its
+    headers say, so there are no coded bytes to inflate; a ``304`` routinely carries its
+    representation's coding. Keyed on the status alone, never on a ``Content-Length: 0`` header: h11
+    frames a reply that also says ``Transfer-Encoding: chunked`` by the chunks, so that header would
+    let a coded body through. This client sends no ``HEAD``."""
     if response.status_code < 200 or response.status_code in (204, 304):
-        return set()
-    if response.headers.get_list("content-length") == ["0"]:
         return set()
     return {
         coding.strip(" \t").lower()

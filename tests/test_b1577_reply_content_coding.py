@@ -227,22 +227,34 @@ def test_the_tray_copy_of_the_coding_check_agrees_with_the_apiclient(
     assert probe_mod._is_content_coded(response) is bool(_content_codings(response))
 
 
-@pytest.mark.parametrize(
-    ("status", "length"), [(204, None), (304, None), (200, "0")], ids=["204", "304", "empty"]
-)
-def test_a_bodyless_reply_that_names_a_coding_is_not_refused(
-    status: int, length: str | None
-) -> None:
-    """A reply with no body has no coded bytes to inflate, and a 304 routinely carries its
-    representation's coding, so neither client refuses one (the engine's own rule exempts them)."""
+@pytest.mark.parametrize("status", [101, 204, 304])
+def test_a_bodyless_status_that_names_a_coding_is_not_refused(status: int) -> None:
+    """A 1xx, 204 or 304 has no body to inflate, and a 304 routinely carries its representation's
+    coding, so neither client refuses one."""
     from messagefoundry.apiclient.client import _content_codings
 
-    headers = {"content-encoding": "gzip"}
-    if length is not None:
-        headers["content-length"] = length
-    response = httpx.Response(status, headers=headers)
+    response = httpx.Response(status, headers={"content-encoding": "gzip"})
     assert _content_codings(response) == set()
     assert probe_mod._is_content_coded(response) is False
+
+
+def test_a_zero_length_header_does_not_exempt_a_coded_chunked_reply() -> None:
+    """``Content-Length: 0`` beside ``Transfer-Encoding: chunked`` is framed by the chunks, so a
+    header-keyed exemption would let a coded body through; both clients refuse it unread.
+
+    Mutation: exempt a reply whose ``Content-Length`` is ``0``. Red: the bomb is inflated."""
+    from messagefoundry.apiclient.client import _content_codings
+
+    headers = {
+        "content-encoding": "gzip",
+        "content-length": "0",
+        "transfer-encoding": "chunked",
+    }
+    assert _content_codings(httpx.Response(200, headers=headers)) == {"gzip"}
+    stream = _CountingStream(_BOMB)
+    with _probe_client(_Transport(stream, 200, headers)) as client:
+        assert probe_health(client) is HealthProbe.FOREIGN
+    assert stream.yielded == 0
 
 
 def test_probe_health_still_reads_an_identity_reply() -> None:
