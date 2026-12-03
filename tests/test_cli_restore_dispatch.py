@@ -3987,16 +3987,28 @@ def test_a_staged_copy_spared_beside_a_swapped_destination_is_emptied(
     shutil.rmtree(staging)
 
 
-def _logged_refused_before_gone(warned: list[str], dest: Path) -> bool:
-    """Whether ``_log_refused_before_gone`` logged the loop's refused unlink of ``dest``. Its
-    phrase "after an earlier removal was refused" is in no other line, so another line naming the
-    same refusal, such as a removal by path refused the same way, cannot meet this."""
-    return any(
-        str(dest) in m
+#: The phrase only the vanished form of ``_log_refused_before_gone`` carries, and the one only its
+#: removed form carries, so a control can tell the two apart.
+_VANISHED_PHRASE = "read as gone, which does not prove it removed"
+_REMOVED_PHRASE = "is gone, after an earlier removal was refused"
+
+
+def _logged_refused_before_gone(warned: list[str], dest: Path, *, vanished: bool) -> bool:
+    """Whether ``_log_refused_before_gone`` logged the loop's refused unlink of ``dest`` in its
+    vanished form, or where not ``vanished`` its removed form, and not in the other. Its phrase
+    "after an earlier removal was refused" is in no other line, so another line naming the same
+    refusal, such as a removal by path refused the same way, cannot meet this."""
+    own, other = (
+        (_VANISHED_PHRASE, _REMOVED_PHRASE) if vanished else (_REMOVED_PHRASE, _VANISHED_PHRASE)
+    )
+    lines = [
+        m
+        for m in warned
+        if str(dest) in m
         and "after an earlier removal was refused" in m
         and "held open by a scanner" in m
-        for m in warned
-    )
+    ]
+    return any(own in m for m in lines) and not any(other in m for m in lines)
 
 
 def test_an_inode_zero_name_that_goes_later_is_not_reported_left(tmp_path, key_b64, capsys) -> None:
@@ -4025,7 +4037,28 @@ def test_an_inode_zero_name_that_goes_later_is_not_reported_left(tmp_path, key_b
     assert not outside, "a vanished read is never followed by an unlink of --to by path"
     assert not any("left a store behind" in m for m in errors), errors
     assert dr_backup._kept_at_dest(dest) not in err, err
-    assert _logged_refused_before_gone(warned, dest), warned
+    assert _logged_refused_before_gone(warned, dest, vanished=True), warned
+
+
+@pytest.mark.parametrize("outcome", ["vanished", "removed"])
+def test_the_refused_before_gone_line_tells_a_vanished_read_from_a_removal(
+    tmp_path, key_b64, capsys, outcome
+) -> None:
+    # BACKLOG #8251, the Lander's fifth hold, item 4. Both forms of the line shared one phrase, so
+    # a control that met it proved the line ran but not which form: each form now has a phrase of
+    # its own, present on its path and absent on the other.
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        if outcome == "vanished":
+            os.unlink(dest)
+        return read()
+
+    removal, _, _, warned, _ = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, lambda n: outcome == "vanished" or n == 1
+    )
+    assert removal.unlinks == (1 if outcome == "vanished" else 2), removal.unlinks
+    dest = tmp_path / "restored" / "msg.db"
+    assert _logged_refused_before_gone(warned, dest, vanished=outcome == "vanished"), warned
+    assert not _logged_refused_before_gone(warned, dest, vanished=outcome != "vanished"), warned
 
 
 @pytest.mark.parametrize("read_fails", ["vanished", "unreadable"])
@@ -4048,7 +4081,7 @@ def test_a_failed_first_read_after_a_refusal_logs_that_refusal(
     assert removal.reads == 1 and removal.unlinks == 1, (removal.reads, removal.unlinks)
     # The unlink's own refusal, not the read's error, is what the line names.
     if read_fails == "vanished":
-        assert _logged_refused_before_gone(warned, dest), warned
+        assert _logged_refused_before_gone(warned, dest, vanished=True), warned
     else:
         assert any(str(dest) in m and "held open by a scanner" in m for m in warned), warned
     if read_fails == "vanished":
@@ -4143,32 +4176,131 @@ def test_a_vanished_unlink_of_a_store_still_there_is_reported_and_never_unlinked
     _assert_reported_unremoved(dest, err, errors, outside)
 
 
-def test_a_staged_copy_stays_spared_and_named_after_a_vanished_read(
+def test_a_staged_copy_beside_a_vanished_store_is_unspared_and_never_marked_rollback_failed(
     tmp_path, key_b64, capsys
 ) -> None:
-    # BACKLOG #8251, the Lander's hold. A vanished read unspared the staged copy at once, so where
-    # the store was in fact still at --to the line naming it left out the staged copy, a second
-    # name for that store. The copy now stays spared until --to reads gone, and is named.
+    # BACKLOG #8251, the Lander's fifth hold, items 1 and 3. A vanished read kept the staged copy
+    # spared under its `restored-store` marker, while docs/PHI.md says a rollback that leaves a
+    # store at --to marks the copy `rollback-failed`. A vanished read now tries to drop the staged
+    # name before the teardown, and where that is refused unspares the copy, so no marker is left
+    # to say it is a name for a store; the store still at --to is reported and never touched.
     outside: list[None] = []
 
     def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
         raise FileNotFoundError(2, "the share blinked", str(dest))
 
     def extra(mp: pytest.MonkeyPatch) -> None:
-        _hold(mp, _is_staged_store)  # the placement's own unlink of the staged name is refused
+        _restore_staging_that_cannot_be_removed(mp)
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", (0.0,))
+        _hold(mp, _is_staged_store)  # every unlink of the staged name is refused
 
     _, dest, err, _, errors = _rollback_failure(
         tmp_path, key_b64, capsys, answer, _never_by_path(outside), extra
     )
     _assert_reported_unremoved(dest, err, errors, outside)
+    assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
     (staging,) = dest.parent.glob("mefor-restore-*")
-    staged = staging / "extracted_store.db"
-    assert staged.stat().st_size > 0, staged
+    assert (staging / "extracted_store.db").exists()  # positive control: the name was kept
+    marker = staging / "extracted_store.db.mefor-spared"
+    assert not marker.exists() or marker.read_bytes() == b"released", marker.read_bytes()
+    assert not any("rollback-failed" in m for m in errors), errors
     (line,) = [m for m in errors if "left a store behind" in m]
-    assert f"the staged copy {staged}" in line, line
     assert f"check what is at {dest} before deleting anything there" in line, line
     assert "delete both by hand" not in line, line
     shutil.rmtree(staging)
+
+
+def test_a_staged_name_is_dropped_before_the_teardown_after_a_vanished_read(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, the Lander's fifth hold, item 1. Where the placement could not remove the
+    # staged name, a vanished read kept it spared through the teardown. The rollback now drops
+    # that name before the teardown; dropping a name never empties the store it shares, so the
+    # store still at --to is untouched, reported, and never unlinked by path.
+    outside: list[None] = []
+    staged_refusals: list[Path] = []
+
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        raise FileNotFoundError(2, "the share blinked", str(dest))
+
+    def refused_at_placement(path: Path) -> bool:
+        if _is_staged_store(path) and not staged_refusals:
+            staged_refusals.append(path)
+            return True
+        return False
+
+    def extra(mp: pytest.MonkeyPatch) -> None:
+        _hold(mp, refused_at_placement)
+
+    _, dest, err, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, _never_by_path(outside), extra
+    )
+    assert staged_refusals  # positive control: the placement left the staged name spared
+    _assert_reported_unremoved(dest, err, errors, outside)
+    assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
+    assert not list(dest.parent.glob("mefor-restore-*"))
+
+
+def test_a_staged_copy_is_emptied_where_a_vanished_name_is_gone(tmp_path, key_b64, capsys) -> None:
+    # BACKLOG #8251, the Lander's fifth hold, item 1. Where the name truly went and the staged
+    # name stayed held, a vanished read kept the copy spared, unemptied, and marked it
+    # `rolled-back`. The rollback now unspares it once its drop is refused, so the teardown
+    # empties it as it does any other only copy.
+    outside: list[None] = []
+
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        os.unlink(dest)  # the name really went
+        return read()
+
+    def extra(mp: pytest.MonkeyPatch) -> None:
+        _restore_staging_that_cannot_be_removed(mp)
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", (0.0,))
+        _hold(mp, _is_staged_store)  # every unlink of the staged name is refused
+
+    _, dest, err, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, _never_by_path(outside), extra
+    )
+    assert not outside and not dest.exists()
+    (staging,) = dest.parent.glob("mefor-restore-*")
+    staged = staging / "extracted_store.db"
+    assert staged.stat().st_size == 0, staged.stat().st_size  # the name was kept, and emptied
+    for marker in staging.glob("*.mefor-spared"):
+        assert marker.read_bytes() not in (b"rolled-back", b"rollback-failed"), marker
+    assert not any("only decrypted copy" in m for m in errors), errors
+    shutil.rmtree(staging)
+
+
+def test_a_refusal_never_names_a_staged_copy_its_own_rollback_then_removes(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, the Lander's fifth hold, item 2. The staged copy spared at the teardown was
+    # removed later by the same rollback, which logged that neither was left, while the refusal,
+    # worded from the teardown's leftover before that, still asked for its staging directory to be
+    # deleted. The refusal now states what the rollback left.
+    released: list[None] = []
+    real_release = dr_backup._Staging.release
+
+    def release(self: object, *args: object, **kwargs: object) -> object:
+        try:
+            return real_release(self, *args, **kwargs)  # type: ignore[arg-type]
+        finally:
+            released.append(None)
+
+    def extra(mp: pytest.MonkeyPatch) -> None:
+        mp.setattr(dr_backup._Staging, "release", release)
+        # The staged name is held until the teardown has run, so the teardown spares it.
+        _hold(mp, lambda p: _is_staged_store(p) and not released)
+
+    # Every unlink of --to inside the retry loop is refused; the rollback's later one is not.
+    removal, dest, err, warned, _ = _rollback_failure(
+        tmp_path, key_b64, capsys, lambda n, read, dest: read(), lambda n: n is not None, extra
+    )
+    assert removal.unlinks == 2 and not dest.exists(), removal.unlinks
+    # Positive control: the rollback removed the staged copy after the teardown spared it.
+    assert any("neither is left to delete by hand" in m for m in warned), warned
+    (refusal,) = [line for line in err.splitlines() if line.startswith("error: restore failed")]
+    assert "member-count cap" in refusal and "mefor-restore-" not in refusal, refusal
+    assert not list(dest.parent.glob("mefor-restore-*"))
 
 
 def _identity_read(

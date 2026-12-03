@@ -6597,10 +6597,6 @@ def _restore_blocking(
                 store_replaced = removal == "replaced"
             if spared_item is None or not spared_reason:
                 pass  # nothing spared, or already unspared above
-            elif store_vanished:
-                # Kept spared until the rest of the rollback reads --to: a second name for a store
-                # still there, or else the only copy, which that rollback then removes.
-                pass
             elif store_removed or store_replaced:
                 # Once the placed store is gone the staged copy is the only one, so it is unspared,
                 # on disk too, and the teardown removes or empties it on its own retry schedule. A
@@ -6612,6 +6608,13 @@ def _restore_blocking(
                 spared_item, spared_reason = _unspare(spared_item)
             elif _drop_staged_name(spared_item):
                 spared_item = None
+            elif store_vanished:
+                # The name read as gone and the staged name would not go (dropping a name never
+                # empties a store still at --to), so the copy is unspared as for a removed store
+                # and the teardown removes or empties it where it can: if the name went it is
+                # this restore's only copy, and if this restore's store is still there the copy
+                # is a second name for it, a store the rollback meant to remove anyway.
+                spared_item, spared_reason = _unspare(spared_item)
             elif not published:
                 # The placement raised before its link or copy landed, and whether the staged name
                 # is a name for the file at --to, which is not this restore's, could not be told:
@@ -6662,6 +6665,17 @@ def _restore_blocking(
                     unknown=store_unknown,
                     vanished=store_vanished,
                 )
+                if (
+                    leftover is not None
+                    and spared_item is not None
+                    and spared_reason
+                    and not _still_there(spared_item)
+                ):
+                    # The rollback removed the staged copy the teardown spared, so that teardown's
+                    # leftover names a file now gone and a directory it could not remove while the
+                    # copy was there. The directory is torn down again, and the refusal states
+                    # what that leaves.
+                    leftover = _teardown_staging(work.path)
             # A file the retry read as another one is named even where it has gone since.
             if left_at_dest or store_replaced:
                 kept = _kept_at_dest(dest_store_path, replaced=store_replaced)
@@ -7104,8 +7118,9 @@ def _log_refused_before_gone(
         pass
     elif vanished:
         log.warning(
-            "the partially restored store at %s read as gone, after an earlier removal was "
-            "refused, so the rollback checks it again after the staging teardown: %s",
+            "the partially restored store at %s read as gone, which does not prove it removed, "
+            "after an earlier removal was refused, so the rollback checks it again after the "
+            "staging teardown: %s",
             dest_store_path,
             safe_exc(refused),
         )
