@@ -13048,10 +13048,17 @@ _PROBE_FAULT_ALERT_SOURCE = "directory-reconciler-probe-fault"
 #: The source label of the configuration refusal's own ``ad_reconcile_aborted`` instance (BACKLOG
 #: #3010), apart from the others for the same reasons.
 _MISCONFIGURED_ALERT_SOURCE = "directory-reconciler-misconfigured"
-#: The source label of a refused service-account bind's own ``ad_reconcile_aborted`` instance,
-#: with the same reason as the search refusal's: a suspend of a deleted search base's page must
-#: not mute a service password that later expires, and the reverse.
+#: The source label of a refused service-account bind's own ``ad_reconcile_aborted`` instance
+#: (BACKLOG #8161), apart from the others for the same reasons, the outage's and the search
+#: refusal's included: it is raised in addition to theirs, never in place of them.
 _SERVICE_BIND_ALERT_SOURCE = "directory-reconciler-service-bind"
+#: What the refused service bind tells the operator. The settings first, for the store's
+#: 200-character reason. The service password is read once, at start.
+_SERVICE_BIND_ALERT_TEXT: Final[str] = (
+    "LDAP service-account bind refused: check [auth].ad_bind_dn, its password, and whether the "
+    "account is locked or its password expired. A corrected password takes effect after a "
+    "restart. No refused account is revoked."
+)
 #: The source label prefix of a paging refusal's ``ad_reconcile_aborted`` instance (vault BACKLOG
 #: #3696). The account name follows it, so each account is its own instance and throttle, as
 #: ``ad_session_revoked`` is keyed on the account: a second account entering inside the first's
@@ -13148,17 +13155,17 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
 
     A search the directory refused for its configuration (BACKLOG #3010) is not an outage either: a
     search base that was deleted or moved, or that the service account may not read, ends every
-    search with noSuchObject, invalidDNSyntax or insufficientAccessRights on every pass, and a
-    service-account bind the directory refuses, as for a wrong password, refuses every probe.
-    Any pass with such a refusal is ``auth.ad_reconcile_misconfigured`` and becomes one
+    search with noSuchObject, invalidDNSyntax or insufficientAccessRights on every pass. Any pass
+    with such a refusal is ``auth.ad_reconcile_misconfigured`` and becomes one
     ``ad_reconcile_aborted`` alert with reason ``directory_misconfigured``, under its own source
-    label: a refused search under :data:`_MISCONFIGURED_ALERT_SOURCE`, a refused service-account
-    bind under :data:`_SERVICE_BIND_ALERT_SOURCE`, and one under each when the pass saw both. Like
-    the fault's, the refused search's has no inverse. The refused bind's has one, below, because a
-    bind can recover without a restart, as when a lockout ends: left open, a suspend of it would
-    mute the next refusal. Before #3010
+    label (:data:`_MISCONFIGURED_ALERT_SOURCE`). Like the fault's, it has no inverse. Before #3010
     such a base read as "not found" for every account, so it tripped the breaker on an estate
     large enough; read as an outage, it would page only once the outage lasted (BACKLOG #3709).
+
+    A service-account bind the directory refused (BACKLOG #8161) also pages on every pass that
+    met one, under :data:`_SERVICE_BIND_ALERT_SOURCE`, in addition to what its code already
+    raises: :func:`_alert_refused_service_bind` says how. It has an inverse, below, because a
+    bind can recover without a restart, as when a lockout ends.
 
     A paging refusal (vault BACKLOG #3696) pages once per account as it enters that state, after
     the revocations and on an outage-shaped pass too, matching its ``auth.ad_reconcile_paging_refused`` row;
@@ -13181,9 +13188,9 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     account has neither its row nor its alert. ``AuthService._audit_reconciler_row`` says which
     errors are soft.
 
-    Each standing alert but at least the probe fault's, the refused search's, a paging refusal's
-    and an unreached account's (BACKLOG #3100) also gets its inverse, which pages nobody and
-    resolves the open instance (BACKLOG #2136): ``ad_reconcile_breaker_cleared`` and
+    Each standing alert but at least the probe fault's, the configuration refusal's, a paging
+    refusal's and an unreached account's (BACKLOG #3100) also gets its inverse, which pages nobody
+    and resolves the open instance (BACKLOG #2136): ``ad_reconcile_breaker_cleared`` and
     ``ad_reconcile_hold_released``, and ``ad_reconcile_breaker_cleared`` under the referral's source
     for the referral's instance, under the outage's source for the outage's (BACKLOG #3709), and
     under the refused bind's source for the refused bind's. The auth service decides when a pass is
@@ -13217,6 +13224,9 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
                 probed=plan.asked,
                 detail=_OUTAGE_ALERT_TEXT.format(passes=plan.outage_passes),
             )
+        # BACKLOG #8161. After the outage's page, which main raised alone, so a sink that raises
+        # here cannot cost it.
+        _alert_refused_service_bind(plan, sink)
         return
     if plan.aborted is not None and not plan.judged_nothing:
         # A breaker trip. A pass that judged nothing is not one: its alerts are the referral's, the
@@ -13244,25 +13254,13 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
             detail=auth.directory_reconcile_referral or REFERRAL_ABORT,
         )
     if plan.misconfigured:
-        # BACKLOG #3010. Beside the referral's, in the same order the service records them. A
-        # refused service bind and a refused search each raise under their own source, both when
-        # both happened, so a suspend of one cannot mute the other. A plan naming refusals with
-        # neither flag set raises under the search's source rather than nothing.
-        detail = auth.directory_reconcile_misconfigured or MISCONFIGURED_ABORT
-        if plan.refused_bind:
-            sink.ad_reconcile_aborted(
-                _SERVICE_BIND_ALERT_SOURCE,
-                reason=MISCONFIGURED_ABORT,
-                probed=plan.asked,
-                detail=detail,
-            )
-        if plan.refused_search or not plan.refused_bind:
-            sink.ad_reconcile_aborted(
-                _MISCONFIGURED_ALERT_SOURCE,
-                reason=MISCONFIGURED_ABORT,
-                probed=plan.asked,
-                detail=detail,
-            )
+        # BACKLOG #3010. Beside the referral's, in the same order the service records them.
+        sink.ad_reconcile_aborted(
+            _MISCONFIGURED_ALERT_SOURCE,
+            reason=MISCONFIGURED_ABORT,
+            probed=plan.asked,
+            detail=auth.directory_reconcile_misconfigured or MISCONFIGURED_ABORT,
+        )
     if plan.faulted:
         # BACKLOG #3100.
         sink.ad_reconcile_aborted(
@@ -13280,6 +13278,8 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
             undetermined=plan.undetermined,
             detail=auth.directory_reconcile_hold or HOLD_REASON,
         )
+    # BACKLOG #8161. After every page main raised, so a sink that raises here cannot cost one.
+    _alert_refused_service_bind(plan, sink)
     # The inverses LAST: they page nobody, so a sink raising on one cannot cost a page above.
     if plan.breaker_clear:
         sink.ad_reconcile_breaker_cleared("directory-reconciler")
@@ -13311,6 +13311,24 @@ def _alert_refused_reconciler_rows(plan: ReconcilePlan, sink: AlertSink) -> None
             _log.exception(
                 "directory reconcile: the audit_write_failed alert for %s failed to emit", action
             )
+
+
+def _alert_refused_service_bind(plan: ReconcilePlan, sink: AlertSink) -> None:
+    """Page a refused service-account bind on every pass that met one (BACKLOG #8161), under
+    :data:`_SERVICE_BIND_ALERT_SOURCE`, on every shape of pass, an outage-shaped one included.
+
+    In addition to whatever else the pass raises, never in place of it: a bind refused with
+    invalidCredentials is still an outage probe, so it still counts toward the lasting outage's
+    page and an account's unreached window, and a bind refused with a configuration code still
+    pages as misconfigured. Two pages for one fault is the accepted cost. Its inverse is
+    ``plan.service_bind_clear`` (``AuthService._note_service_bind``)."""
+    if plan.refused_bind:
+        sink.ad_reconcile_aborted(
+            _SERVICE_BIND_ALERT_SOURCE,
+            reason=MISCONFIGURED_ABORT,
+            probed=plan.asked,
+            detail=_SERVICE_BIND_ALERT_TEXT,
+        )
 
 
 def _alert_paging_refusals(plan: ReconcilePlan, sink: AlertSink) -> None:

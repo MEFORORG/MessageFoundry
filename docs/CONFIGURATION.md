@@ -1025,25 +1025,34 @@ WARNING lines that name each faulting account stop.
 A configuration refusal opens its own `ad_reconcile_aborted` instance as well, with reason
 `directory_misconfigured` (BACKLOG #3010). The reconciler raises it on every pass in which the
 directory refuses a search with noSuchObject, invalidDNSyntax or insufficientAccessRights, as a
-deleted or moved search base does, under the source `directory-reconciler-misconfigured`. It
-raises it under the source `directory-reconciler-service-bind` on every pass in which the
-directory refuses the service-account bind with one of those codes or invalidCredentials, as a
-wrong or expired service password or a locked `[auth].ad_bind_dn` account does, and under both
-sources on a pass that saw both. Before #3010 such a base read as
-"not found" for every account. Nothing resolves the `directory-reconciler-misconfigured` instance
-automatically. Resolve it by hand once the base is fixed, the engine restarted where its settings
-changed, and the ERROR line naming the code stops.
+deleted or moved search base does, or the service-account bind with one of those codes, as a
+malformed `[auth].ad_bind_dn` does, under the source `directory-reconciler-misconfigured`. Before
+#3010 such a base read as "not found" for every account. Nothing resolves it automatically.
+Resolve it by hand once the base is fixed, the engine restarted where its settings changed, and
+the ERROR line naming the code stops.
 
-The `directory-reconciler-service-bind` instance resolves on a pass with no refused service bind
-that judged at least one account from the directory's answer, if a pass of this engine process
-paged it, because a service bind can recover without a restart, as when a lockout ends. Unlike the
-breaker's, the hold's and the referral's, it does not need an answer for every signed-in account.
-A pass whose every probe was referred, refused for its search, past the group-search bound,
-faulted or unanswered judges no account and resolves nothing. The service password still changes
-only on a restart: the engine reads `[auth].ad_bind_password` or `[auth].ad_bind_password_secret`
-once, at start. Like the breaker's and the outage's, it is not resolved where the alert was
-already open when the process started, or where another reconciler may share the store; resolve
-those by hand once the service account is fixed and the ERROR line naming the code stops.
+A refused service-account bind opens one more `ad_reconcile_aborted` instance, with reason
+`directory_misconfigured` and source `directory-reconciler-service-bind` (BACKLOG #8161). The
+reconciler raises it on every pass in which the directory refuses that bind with invalidCredentials,
+as a wrong or expired service password or a locked `[auth].ad_bind_dn` account does, or with one
+of the codes above. It is raised in addition to the other pages that refusal raises, never in place
+of them: a bind refused with invalidCredentials still reads as the directory not being reached, so
+it still counts toward the lasting outage's instance and each account's unreached instance below,
+and a bind refused with one of the codes above still raises the `directory-reconciler-misconfigured`
+instance. So one fault can page twice.
+
+The `directory-reconciler-service-bind` instance resolves on a pass that met no refused service bind
+and reached the directory, by the outage's test below, if a pass of this engine process paged it,
+because a service bind can recover without a restart, as when a lockout ends. A pass of referrals
+or configuration refusals reached it. A pass whose every probe failed or faulted did not, and
+neither did a pass that asked nothing, so none of those resolves it. Unlike the breaker's, the
+hold's and the referral's, it does not need an answer for every signed-in account. A corrected
+service password takes effect only after a restart: the engine reads `[auth].ad_bind_password` or
+`[auth].ad_bind_password_secret` once, when it builds the directory client. Like the others, it is
+not resolved where the alert was already open when the process started, or on a `[cluster]` node
+or in an engine that runs more than one engine shard; resolve those by hand once the service
+account is fixed. Two engine processes that share a store with neither of those settings can each
+resolve it on their own evidence, as the last paragraph of this section says.
 
 A paging refusal opens one `ad_reconcile_aborted` instance per account, under the source
 `directory-reconciler-paging:<username>` (vault BACKLOG #3696). Nothing resolves it automatically.
@@ -1110,7 +1119,8 @@ or a probe that gets no answer, ends nothing. The give-up itself logs its own wa
 pass where the give-up happens that warning is the only line: a condition of the same kind that
 opens on that pass, after every account behind the last one has left, is not warned of again. The
 give-up warning already says the engine will not resolve that alert. The probe fault's instance, the
-configuration refusal's, the outage's and the per-account ones log no such warning.
+configuration refusal's, the refused service bind's, the outage's and the per-account ones log no
+such warning.
 
 **None of the reconciler's alerts resolves itself on a `[cluster]` node or in an engine that runs
 more than one engine shard.** Another engine's reconciler may still hold the condition there, so an

@@ -10224,13 +10224,11 @@ class AuthService:
         except LdapError as exc:
             if isinstance(exc, LdapUnansweredError) and exc.configuration:
                 # BACKLOG #3010. A deleted or moved search base, or one the service account may not
-                # read, refuses every probe on every pass, and so does a service-account bind the
-                # directory refused, such as for a wrong service password. Read as UNAVAILABLE it
-                # would stop revocation without a page; MISCONFIGURED alerts instead, and never
-                # strikes or revokes this account. DEBUG here, as for a referral: the reconciler
-                # logs one ERROR per pass carrying the first refusal's text. That text is the
-                # engine's own, naming the operation and the code, never the directory's
-                # diagnostic message.
+                # read, refuses every probe on every pass. Read as UNAVAILABLE it would stop
+                # revocation without a page; MISCONFIGURED alerts instead, and never strikes or
+                # revokes this account. DEBUG here, as for a referral: the reconciler logs one
+                # ERROR per pass carrying the first refusal's text. That text is the engine's own,
+                # naming the operation and the code, never the directory's diagnostic message.
                 _log.debug("directory probe of %s was refused: %s", user.username, exc)
                 return reconcile.Probe(
                     user.id,
@@ -10259,8 +10257,15 @@ class AuthService:
                 if isinstance(exc, LdapUnansweredError)
                 else None
             )
+            # BACKLOG #8161. A service bind refused with invalidCredentials stays UNAVAILABLE, so
+            # it counts toward the outage run and the unreached window as any outage does, and
+            # the pass pages the refused bind on top of that.
             return reconcile.Probe(
-                user.id, user.username, reconcile.ProbeOutcome.UNAVAILABLE, detail=cause
+                user.id,
+                user.username,
+                reconcile.ProbeOutcome.UNAVAILABLE,
+                detail=cause,
+                refused_bind=isinstance(exc, LdapUnansweredError) and exc.refused_bind,
             )
         except Exception as exc:
             if _unreached_directory(exc):
@@ -10586,17 +10591,17 @@ class AuthService:
         built as :meth:`_note_directory_outage` builds ``outage_clear``.
 
         Set once a pass here has paged a refused bind (:meth:`_latch_service_bind_page`), on a
-        pass with no refused bind and at least one judged probe: a probe the directory answered
-        for an account went through the service bind, so the bind was accepted. An id-less row is
-        not asked, so it does not count, and neither does an unjudged probe, which may not have
-        reached the bind. Raised on every such pass, as the other clears are, so a resolve that
-        failed is retried. The lifespan task's inherited-instance and sole-reconciler gates drop
-        it as they drop every other clear (``_mark_reconcile_clears`` states that rule)."""
+        pass with no refused bind that reached the directory (``plan.reached_directory``), the
+        test the outage's clear reads: every probe sends its own service bind, so a pass that
+        reached the directory and met no refused bind had its binds answered with something other
+        than a refusal. A pass of referrals or search refusals only counts, as it does for the
+        outage. An outage pass, a pass of faults and failures only, and one that asked nothing
+        do not. Raised on every such pass, as the other clears are, so a resolve that failed is
+        retried. The lifespan task's inherited-instance and sole-reconciler gates drop it as they
+        drop every other clear (``_mark_reconcile_clears`` states that rule)."""
         if not self._reconcile_service_bind_paged or plan.refused_bind:
             return plan
-        unkeyed = reconcile.ProbeOutcome.UNKEYED
-        judged = any(outcome is not unkeyed for outcome in plan.outcomes.values())
-        return replace(plan, service_bind_clear=judged)
+        return replace(plan, service_bind_clear=plan.reached_directory)
 
     def _latch_service_bind_page(self, plan: reconcile.ReconcilePlan) -> None:
         """Record that this pass paged a refused service-account bind, last in the pass, as the
@@ -12261,10 +12266,7 @@ class AuthService:
         BACKLOG #3010. A search that ends with noSuchObject, invalidDNSyntax or
         insufficientAccessRights says the configured base, or the service account's right to read
         it, is wrong, not that the account is gone (:attr:`~reconcile.ProbeOutcome.MISCONFIGURED`).
-        So does a service-account bind the directory refused, such as with invalidCredentials for a
-        wrong or expired service password or a locked service account, which is why the message
-        names ``[auth].ad_bind_dn`` and its password first. It leaves that account unjudged: no
-        strike and no revocation. A deleted or moved search base, or a refused service bind,
+        It leaves that account unjudged: no strike and no revocation. A deleted or moved search base
         refuses every account on every pass, so while it lasts nothing is revoked and the sessions
         run to the absolute cap. Before #3010 such a search read as "not found", which tripped the
         mass-revoke breaker on a large enough estate, and a plain outage would page nobody until
@@ -12273,8 +12275,9 @@ class AuthService:
         refusal's text, and writes an ``auth.ad_reconcile_misconfigured`` row, and the lifespan
         task raises it as ``ad_reconcile_aborted`` with reason ``directory_misconfigured`` under its
         own source label, for the reasons :meth:`_record_reconcile_fault` gives. Like the fault's,
-        **nothing resolves a refused search's instance automatically**; a refused service bind's
-        has an inverse (:meth:`_note_service_bind`). The latched message follows the fault's rule.
+        **nothing resolves that instance automatically**, and the latched message follows the
+        fault's rule. A service-account bind refused with one of those codes is recorded here too;
+        the lifespan task also pages it under the refused bind's own source (BACKLOG #8161).
 
         Called on every pass but an outage. The message, the row and the alert count over the
         probes ASKED (BACKLOG #3170). They carry counts and no username; the refusal's text names
@@ -12294,9 +12297,9 @@ class AuthService:
         # The settings to change come first: the store keeps only the first 200 characters of an
         # alert instance's reason, as `_record_reconcile_referral` says.
         self._reconcile_misconfigured_alert = (
-            "LDAP configuration refused: check [auth].ad_bind_dn, its password and rights, "
-            "[auth].ad_user_search_base and [auth].ad_group_search_base. A refused account is "
-            "never revoked while the refusal lasts. "
+            "LDAP configuration refused: check [auth].ad_user_search_base, "
+            "[auth].ad_group_search_base and the read rights of [auth].ad_bind_dn. A refused "
+            "account is never revoked while the refusal lasts. "
             f"{len(plan.misconfigured)} of {plan.asked} signed-in directory account(s) asked were "
             f"refused for the configuration and left unjudged. {others} So a refused account's "
             "sessions run to [auth].session_absolute_hours. The ERROR log line for each such pass "
