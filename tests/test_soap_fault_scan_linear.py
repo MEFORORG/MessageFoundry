@@ -46,8 +46,7 @@ from messagefoundry.config.wiring import Soap
 from messagefoundry.transports import build_destination, soap
 from messagefoundry.transports.base import DeliveryError, NegativeAckError
 from messagefoundry.transports.soap import SoapDestination, _classify_soap, _fault_code
-from tests._cpu_clock import interleaved_thread_cpu
-from tests._growth import _growth_between
+from tests._cpu_clock import lockstep_thread_cpu
 
 # The patterns as they stood at engine origin/main 7051dbc552, before BACKLOG #2827.
 _OLD_FAULTCODE_RE = re.compile(
@@ -1159,9 +1158,10 @@ def test_random_replies_yield_the_reference_reading() -> None:
 
 # --- linear growth, with a positive control -----------------------------------------------------
 
-#: The time ratio between an input four times as long and the base one. A linear scan gives about
-#: 4 and a quadratic one about 16, so 8 splits them with room for runner noise either way. The same
-#: line and attempt rule as tests/test_ad_group_dn_only.py.
+#: The CPU-time ratio between an input four times as long and the base one. A linear scan gives
+#: about 4 and a quadratic one about 16, so 8 splits them with room for noise either way. The same
+#: line and attempt rule as tests/test_ad_group_dn_only.py, but read on the thread CPU clock where
+#: that module still reads the wall clock; :func:`_attempt_ratio` says why.
 _MAX_LINEAR_RATIO = 8.0
 
 #: Replies shaped to make the old tails rescan: many start tags, none of them closed. ``long-prefixes``,
@@ -1238,16 +1238,34 @@ def _collector_off() -> Iterator[None]:
 
 
 def _attempt_ratio(scan: Callable[[str], object], small: str, large: str) -> float:
+    """One reading: CPU seconds per call on ``large`` over those on ``small``, on the calling
+    thread's clock, with the collector off.
+
+    **The thread CPU clock, not the wall clock (BACKLOG #4773).** The wall-clock minimum this
+    replaced read the old patterns under the line on loaded hosted runners while the thread clock,
+    recorded beside it, read them far over it: 7.93x beside 13.846 (windows-2022, run 45705936073)
+    and 17.10x, 7.62x beside 18.476 (windows-2025, run 46206999416). A host that takes the core
+    away charges this clock nothing, so that kind of load does not bias the ratio. On Windows it
+    still widens the spread, because the clock there charges whole ticks to whichever thread holds
+    the core; the control's docstring gives the readings.
+
+    Sampled by :func:`lockstep_thread_cpu`, whose docstring gives its limits; the small arm runs
+    the length ratio's worth of calls a pass, as :func:`_growth_between` in tests/_growth.py does."""
     with _collector_off():
-        return _growth_between(scan, small, large, rounds=3)
+        per_call = lockstep_thread_cpu(
+            {"small": lambda: scan(small), "large": lambda: scan(large)},
+            spans={"small": round(len(large) / len(small))},
+            min_passes=3,
+        )
+    return per_call["large"] / per_call["small"]
 
 
 def _scaling_ratios(
     scan: Callable[[str], object], make: Callable[[int], str], k: int
 ) -> list[float]:
-    """Time on a ``4 * k`` reply over time on a ``k`` one, re-measured up to three times while a
-    reading is at or over the line, so one preemption cannot fake a curve. The lowest is the
-    verdict for both the linear checks and the control."""
+    """:func:`_attempt_ratio` for a ``4 * k`` reply over a ``k`` one, re-measured up to three times
+    while a reading is at or over the line, so one noisy reading cannot fake a curve. The lowest is
+    the verdict for both the linear checks and the control."""
     small, large = make(k), make(4 * k)
     readings: list[float] = []
     for _ in range(3):
@@ -1255,18 +1273,6 @@ def _scaling_ratios(
         if readings[-1] < _MAX_LINEAR_RATIO:
             break
     return readings
-
-
-def _cpu_ratio(scan: Callable[[str], object], small: str, large: str) -> float:
-    """The control's two inputs timed again on the calling thread's CPU clock, for the record
-    only; tests/test_ad_group_dn_only.py's ``_cpu_ratio`` says what the reading tells apart
-    (BACKLOG #3452). Each arm takes at least three calls, so one load-skewed call of the large
-    input, about 0.15 s of CPU at the largest ``k``, does not set it alone."""
-    with _collector_off():
-        per_call = interleaved_thread_cpu(
-            {"small": lambda: scan(small), "large": lambda: scan(large)}, min_calls=3
-        )
-    return per_call["large"] / per_call["small"]
 
 
 def _attempts(readings: list[float]) -> str:
@@ -1288,7 +1294,7 @@ def test_a_pathological_reply_is_classified_in_linear_time(make: Callable[[int],
     readings = _scaling_ratios(_classify_2xx, make, 100_000)
     ratio = min(readings)
     assert ratio < _MAX_LINEAR_RATIO, (
-        f"4x the reply took {ratio:.2f}x the time ({_attempts(readings)})"
+        f"4x the reply took {ratio:.2f}x the CPU time ({_attempts(readings)})"
     )
 
 
@@ -1296,7 +1302,7 @@ def test_a_pathological_reply_is_classified_in_linear_time(make: Callable[[int],
 # default family. pytest writes them there all the same, which is where the readings are wanted.
 @pytest.mark.filterwarnings("ignore:record_property is incompatible:pytest.PytestWarning")
 @pytest.mark.parametrize(
-    ("shape", "k"), [("faultcode-start-tags", 2_000), ("unterminated-value-tags", 16_000)]
+    ("shape", "k"), [("faultcode-start-tags", 4_000), ("unterminated-value-tags", 16_000)]
 )
 def test_the_linear_check_fails_the_old_patterns(
     shape: str,
@@ -1306,43 +1312,34 @@ def test_the_linear_check_fails_the_old_patterns(
 ) -> None:
     """Positive control: the check above must fail the patterns #2827 replaced, or its pass proves
     nothing. It times the same subject, the 2xx classification, with the old extraction patched
-    in, and asserts exactly the negation of that pass condition, once per old pattern and once per
-    tail (``(.*?)</`` and ``[^>]*>``).
+    in, through the same :func:`_scaling_ratios`, and asserts exactly the negation of that pass
+    condition: every attempt at or over the line. Once per old pattern and once per tail
+    (``(.*?)</`` and ``[^>]*>``).
 
     The old patterns took about 0.4 s at 44,000 characters, so this runs far below the linear
-    check's sizes. The ``(.*?)</`` tail is the costlier one, so its ``k`` is smaller; at 4,000 it
-    read once at 9.6x and took 1.6 s a run.
+    check's sizes. The ``(.*?)</`` tail is the costlier one, so its ``k`` is smaller.
 
-    ``unterminated-value-tags`` ran at 8,000 until hosted ubuntu merge-group runs read it under
-    the line on 2026-11-24, at 7.98x (one attempt) and at 14.12x, 14.36x, 7.61x. As in
-    tests/test_ad_group_dn_only.py (BACKLOG #3452), the size went up and the rule did not: a low
-    attempt means the linear check would have passed the old patterns on that run. At 16,000 one
-    Windows workstation read 13.7x to 15.3x in 12 attempts, about 1.0 s each (2026-11-24); at
-    8,000 it read 13.4x to 14.7x there. Its CPU readings moved by up to 40% between runs, so none
-    is quoted here. That the low hosted readings are the
-    runner's, and that a longer sample rides them out, is inferred from those local readings, not
-    measured on a hosted runner; the CPU reading below is how a hosted run measures it.
-    ``faultcode-start-tags`` read low in neither hosted run, so it stays at 2,000; on the same
-    workstation it read 14.4x to 15.6x in 12 attempts. Two hosted runs are a small sample, so a
-    low hosted reading of it is the next cue to raise its ``k`` too.
+    BACKLOG #4773: on the wall clock this evicted six merge-queue entries in 14 days, each a PR
+    that later merged unchanged, the last two with the thread clock read far over the line beside
+    the low wall reading (:func:`_attempt_ratio` quotes them). On the thread clock one Windows
+    workstation (2026-12-03) passed this test 20 times in 20 quiet, its 60 readings 13.1x to 17.7x,
+    and 20 in 20 with it and 12 spinning processes pinned to the same four cores, its 60 readings
+    8.9x to 25.4x, medians 15.2x and 16.4x. The medians held; what that load added was spread, from
+    the Windows clock's whole-tick charging. The linear patterns at the same sizes read 2.5x to
+    8.0x. ``faultcode-start-tags`` moved from 2,000 to 4,000 because its lowest readings in a
+    sampler-only run were 13.4x quiet and 13.1x beside 48 spinners there, against 12.0x and 10.0x
+    at 2,000, for the same sampling time. No hosted reading of this form exists yet.
 
-    The wall readings and :func:`_cpu_ratio`'s reading go into the failure message and, as
-    ``wall_ratios`` and ``cpu_ratio``, into this test's junit properties, on a pass too, because a
-    sample taken only on a red is selected on the outcome. ci.yml's engine ``test`` job writes and
-    uploads that file; its ``Upload engine suite junit`` steps say when and for how long."""
+    The readings go into the failure message and, as ``cpu_ratios``, into this test's junit
+    properties, on a pass too, because a sample taken only on a red is selected on the outcome.
+    ci.yml's engine ``test`` job writes and uploads that file; its ``Upload engine suite junit``
+    steps say when and for how long."""
     monkeypatch.setattr(soap, "_fault_code", _old_fault_code)
-    make = _PATHOLOGICAL_REPLIES[shape]
-    readings = _scaling_ratios(_classify_2xx, make, k)
-    record_property("wall_ratios", ",".join(f"{reading:.3f}" for reading in readings))
-    try:
-        cpu = f"{_cpu_ratio(_classify_2xx, make(k), make(4 * k)):.3f}"
-    except RuntimeError as broken:  # interleaved_thread_cpu's spin guard; a reading, not a verdict
-        cpu = f"error: {broken}"
-    record_property("cpu_ratio", cpu)
+    readings = _scaling_ratios(_classify_2xx, _PATHOLOGICAL_REPLIES[shape], k)
+    record_property("cpu_ratios", ",".join(f"{reading:.3f}" for reading in readings))
     ratio = min(readings)
     assert ratio >= _MAX_LINEAR_RATIO, (
-        f"the old patterns scaled by only {ratio:.2f}x ({_attempts(readings)}; "
-        f"thread CPU clock {cpu})"
+        f"the old patterns scaled by only {ratio:.2f}x ({_attempts(readings)})"
     )
 
 
