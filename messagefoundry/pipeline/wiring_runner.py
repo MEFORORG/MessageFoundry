@@ -250,6 +250,7 @@ from messagefoundry.pipeline.stage_dispatcher import (
     LaneItemResult,
     LaneResultKind,
     RependFence,
+    RependSuperseded,
     RependWithoutFault,
     StageDispatcher,
     _capped_backoff,
@@ -12555,7 +12556,7 @@ class RegistryRunner:
         window_refs: list[ClaimRef] = []
         try:
             return await self._deliver_coalesced_batch(name, cfg, members, window_refs=window_refs)
-        except Exception:
+        except Exception as exc:
             # EXCEPT, never FINALLY. Every normal return below has already resolved all N (done /
             # dead-lettered / re-pended failed) or handed them back (leadership lost, a pause, the
             # #122 halt), so a `finally`
@@ -12570,7 +12571,9 @@ class RegistryRunner:
             # land leaves them INFLIGHT. That is the stop path too, not only the landed one: the head
             # is the pooled dispatcher's, whose T17 arm sends its one permitted first write and then
             # reads the same stop, so re-raising ends the pass at once. Returning a result here
-            # instead would tell the dispatcher the head resolved. This hold is the pooled
+            # instead would tell the dispatcher the head resolved. A SUPERSEDED end is the one
+            # exception: it raises RependSuperseded, and the T17 arm then sends no write at all,
+            # not even that first one (BACKLOG #5723). This hold is the pooled
             # dispatcher's, so it ends as that dispatcher's own holds do: on a pause of the lane,
             # and under infra_fault_policy = stop at infra_fault_stop_after failures, after which
             # the head's hold counts its own failures toward the lane's STOP.
@@ -12595,6 +12598,12 @@ class RegistryRunner:
                         len(extras) + len(window_refs),  # extras that landed are dropped
                         held.name.lower(),
                     )
+                if held is HoldResult.SUPERSEDED:
+                    # BACKLOG #5723 round-5 finding 1: the lease guard refused this claim's write,
+                    # so the dispatcher's T17 arm must not send the head's first write either.
+                    raise RependSuperseded(
+                        "the lease guard refused the batch's re-pend; no write for this claim"
+                    ) from exc
             raise
         except BaseException as exc:
             if extras_out is None:

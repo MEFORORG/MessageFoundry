@@ -30,6 +30,8 @@ from messagefoundry.config.wiring import (
     OutboundConnection,
     Registry,
 )
+from messagefoundry.pipeline import stage_dispatcher
+from messagefoundry.pipeline.alerts import LoggingAlertSink
 from messagefoundry.pipeline.stage_dispatcher import HoldResult
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore, Stage
@@ -190,6 +192,67 @@ async def test_a_fenced_ref_ends_the_hold_superseded_with_no_retry(
     assert calls == {"reschedule_claimed": 1, "repend_held": 1, "sleep": 0}
     assert ids == []  # landed, so a respawn's recovery would not re-send it
     assert await _statuses(store, Stage.INGRESS) == ["inflight", "pending"]  # a held, b put back
+
+
+async def test_a_superseded_pooled_batch_guard_sends_no_head_write(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-5 finding 1: on the pooled path the batch guard re-pends an escaped window claim's
+    refs itself. A ``fenced`` ref ends that hold ``SUPERSEDED``: another lease leads, so nothing
+    may write for this claim any more. The guard still re-raises, and the dispatcher's T17 arm
+    must then send neither the head's ``reschedule_claimed`` nor a tail release. The head stays in
+    flight for the leader's recovery."""
+    _fast_backoffs(monkeypatch)
+    await store.enqueue_message(channel_id="IB", raw=RAW, deliveries=[("OB", "MSH|one")])
+    head = await store.claim_next_fifo("OB")
+    assert head is not None
+    writes: list[str] = []
+
+    async def reschedule(*args: Any, **kwargs: Any) -> None:
+        writes.append("reschedule_claimed")
+
+    async def release(*args: Any, **kwargs: Any) -> None:
+        writes.append("release_claimed")
+
+    async def repend_held(refs: Any, **kwargs: Any) -> RependReport:
+        writes.append("repend_held")
+        return RependReport(fenced=frozenset(r[0] for r in refs))
+
+    monkeypatch.setattr(store, "reschedule_claimed", reschedule)
+    monkeypatch.setattr(store, "release_claimed", release)
+    monkeypatch.setattr(store, "repend_held", repend_held)
+    runner = RegistryRunner(
+        _registry(tmp_path), store, egress=EgressSettings(deny_by_default=False)
+    )
+
+    async def escaping(
+        name: str, cfg: Any, items: list[Any], *, window_refs: list[Any] | None = None
+    ) -> Any:
+        assert window_refs is not None
+        window_refs.append(("f" * 32, "a-stamp"))  # an extra claim committed, then escaped
+        raise OSError("simulated failed set-aside write")
+
+    monkeypatch.setattr(runner, "_deliver_coalesced_batch", escaping)
+
+    async def body(lane: str, item: Any) -> Any:
+        return await runner._process_delivery_batch(lane, item, None)  # type: ignore[arg-type]
+
+    d = stage_dispatcher.StageDispatcher(
+        Stage.OUTBOUND,
+        store,
+        process_item=body,
+        lane_provider=lambda: {"OB"},
+        per_lane_limit=1,
+        alert_sink=LoggingAlertSink(),
+        infra_fault_policy="stop",
+        infra_fault_stop_after=3,
+        call_later=asyncio.get_running_loop().call_later,
+        is_leader=lambda: True,
+        current_epoch=lambda: 7,
+    )
+    await asyncio.wait_for(d._run_lane("OB", [head]), timeout=5.0)
+    assert writes == ["repend_held"]  # the guard's one write, and nothing after SUPERSEDED
+    assert await _statuses(store, Stage.OUTBOUND) == ["inflight"]
 
 
 def _paging_registry(tmp_path: Path, *, unordered: bool) -> Registry:
