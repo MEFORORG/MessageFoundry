@@ -76,6 +76,17 @@ All notable changes to MessageFoundry are documented here. The format follows
   change under their existing names rather than as a `_v3`, on purpose: the result set is
   unchanged, a `{CALL}` that binds only nine parameters still runs, and nothing is deployed that an
   in-place change could break. The `_v1` bodies keep the bytes they shipped with. (`BACKLOG #5723`)
+- **A claim's open step settles an error by one rule on all three backends.** A `CipherError`
+  that is a verdict on the row, `AADComponentError` included, still dead-letters it. Any other
+  error from the open step, which says nothing about the message, now takes the engine route: the
+  row is set aside per lane with a backoff, logged at ERROR by the error's type name only, and
+  paged, and is never dead-lettered. On SQLite such an error used to dead-letter a healthy message
+  to `ERROR`; it is now held and paged. On Postgres and SQL Server it used to escape the claim and
+  strand the claimed rows in flight until the next start or a lease reclaim; that is replaced by
+  the same set-aside. The per-lane router, transform and delivery workers now run a rate-limited
+  build-up check on an empty claim, after a landed re-pend and, for delivery, every pass, so a
+  lane whose claims keep setting a row aside pages `queue_buildup`. No retry cap applies.
+  (`BACKLOG #5723`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
