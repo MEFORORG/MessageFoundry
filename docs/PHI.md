@@ -1220,12 +1220,23 @@ per tier which of those its code provides, and an operator carries the rest
   **A damaged attachment is refused, never served short (SQL Server, BACKLOG #5728).** Where an
   attachment's chunks skip a `seq` or do not add up to its header's `total_bytes`, the SQL Server
   store's read raises an error naming the attachment id, rather than return a truncated document. The
-  download route then answers 404, and a delivery that needs the document re-pends and retries until
-  its attempt cap dead-letters it. A retry cannot mend the stored copy. The remedy: delete that
-  attachment id's `attachment` and `attachment_chunk` rows, then have the sender re-send the source
-  message, which stores a fresh copy, and cancel the dead-lettered rows that held the damaged one.
-  Delete the rows first, because a re-send of the same content dedups onto the stored copy while its
-  header exists. The SQLite and Postgres stores do not run this check yet.
+  download route then answers 404, and a delivery that needs the document re-pends and retries. On
+  an outbound with an attempt cap it dead-letters at the cap; under `max_attempts = None` it retries
+  until it is cancelled. A retry cannot mend the stored copy. The remedy, in this order:
+  1. Cancel the pending queue rows of the messages that hold the damaged attachment, and replay
+     none of their dead-lettered rows, so none of them delivers the document after the re-send.
+     Once step 2 removes its link, an old message no longer holds that attachment, so a row
+     missed here, or a later replay, is refused permanently rather than sending the fresh copy.
+  2. In one transaction, delete every row for that attachment id: its `message_attachment` links,
+     its `attachment_chunk` rows and its `attachment` header.
+  3. Have the sender re-send the source message, which stores a fresh copy.
+
+  Step 2 must come before the re-send, and must take the links as well as the content. A re-send of
+  the same content dedups onto the stored copy while its header exists. An old message's link left
+  in place is released by a later retention purge, which decrefs the fresh copy, since it has the
+  same content address, and can collect it while the re-sent message still needs it. No operator
+  action releases a message's links on demand; only the retention purges do, so delete them. The
+  SQLite and Postgres stores do not run this check yet.
 - **Confidentiality / access.** `messages.raw` is read through the audited
   `GET /messages/{id}/raw` path under `messages:view_raw` + `require_phi_read` (the PHI-read hop guard +
   per-actor pacing) + per-channel scope. That route writes a `record_view` and a `message_body_view`

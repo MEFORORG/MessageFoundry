@@ -184,8 +184,12 @@ async def test_a_read_missing_a_chunk_raises(missing: int) -> None:
     db = _Db(cipher, _CHUNKS)
     del db.chunks[missing]
     store = _store(_Cursor(db), cipher)
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError) as refused:
         await _read(store, db.ref)
+    # The refusal names its remedy, links included, so an operator can act on it.
+    remedy = sqlserver_mod._ATTACHMENT_DAMAGED_REMEDY
+    assert remedy in str(refused.value)
+    assert "message_attachment" in remedy and "re-send the source message" in remedy
 
 
 async def test_the_read_decrypts_off_the_event_loop() -> None:

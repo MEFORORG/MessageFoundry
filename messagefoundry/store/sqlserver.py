@@ -1143,10 +1143,14 @@ _SQL_INCREF_ATTACHMENT: Final[str] = (
 # bounds only that buffer: a caller that joins the chunks still holds the whole plaintext.
 _ATTACHMENT_READ_PAGE: Final[int] = _ATTACHMENT_CHUNK_BATCH
 # The remedy a damaged attachment's refusal names (BACKLOG #5728). A re-put of the same content
-# dedups onto the damaged copy, so the rows must go before a re-send can store a fresh one.
+# dedups onto the damaged copy, so the rows must go before a re-send can store a fresh one. The
+# old messages' message_attachment links go too: retention would otherwise release them later and
+# decref the fresh copy, which shares the content address, until it is collected. Nothing an
+# operator runs releases a message's links on demand; only the retention purges do.
 _ATTACHMENT_DAMAGED_REMEDY: Final[str] = (
-    "the stored copy is damaged and retrying cannot read it; delete this attachment's"
-    " attachment and attachment_chunk rows, then re-send the source message"
+    "the stored copy is damaged and retrying cannot read it; cancel the pending rows of the"
+    " messages that hold it and replay none of their dead rows, delete its message_attachment,"
+    " attachment_chunk and attachment rows, then re-send the source message"
     " (docs/PHI.md, section 3, Integrity)"
 )
 # The idempotency claim resend_to and reingress take under their per-key applock; read it with
