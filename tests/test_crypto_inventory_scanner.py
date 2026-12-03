@@ -2499,3 +2499,150 @@ def test_a_weak_call_marked_not_code_names_both_remedies(tmp_path: Path) -> None
     weak = [v for v in gate.check_non_python_randomness(repo)[0] if "WEAK randomness" in v]
     assert len(weak) == 1 and "Math.random (not code)" in weak[0], weak
     assert "THE RESIDUAL" in weak[0] and "only if it is prose, reword" in weak[0], weak
+
+
+# --- The cost of a run, pinned by counting rather than by a clock ------------------------------------
+
+
+def test_a_run_reads_and_parses_each_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate()
+    sources = {
+        f"once/{name}.py": f"import hashlib\n\n{name} = hashlib.sha256(b'')\n" for name in "ab"
+    }
+    _write_repo(tmp_path, sources)
+    parsed: list[str] = []
+    read: list[str] = []
+    real_parse, real_read = ast.parse, Path.read_text
+
+    def counted_parse(source: Any, *args: Any, **kwargs: Any) -> ast.AST:
+        parsed.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    def counted_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        read.append(path.name)
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counted_parse)
+    monkeypatch.setattr(Path, "read_text", counted_read)
+    gate.main(["--package", str(tmp_path / "once")])
+    assert sorted(s for s in parsed if s in sources.values()) == sorted(sources.values())
+    assert sorted(read) == ["a.py", "b.py"]
+
+
+_EVERY_SCOPE = (
+    "from __future__ import annotations\nimport hashlib, hmac as h\nfrom . import seam\n\n\n"
+    "@h.new(b'', b'')\ndef top[T: h.a(1)](x: int = h.b(2), *a: h.c(3), k=h.d(4)) -> h.e(5):\n"
+    "    ctx.verify_mode, y = h.f(6), {**h.g(7), 'a': [h.i(i) for i in h.j(8) if h.k(9)]}\n"
+    "    ctx.options |= ~h.l(10)\n    z: int = (lambda q=h.m(11): h.n(q))()\n"
+    "    match h.o(12):\n        case {'a': 1, **rest} if h.p(13):\n            f'{h.q(14):{h.r(15)}}'\n"
+    "    class Inner(h.s(16), metaclass=h.t(17)):\n        import ssl\n        v = ssl.u(18)\n"
+    "    def inner():\n        from hashlib import md5\n        return (w := md5(b''))\n\n\n"
+    "class C:\n    async def m(self):\n        async with h.v(19) as s:\n            await h.w(20)\n\n\n"
+    "try:\n    h.x(21)\nexcept* h.y(22) as e:\n    raise h.z(23) from e\n"
+)
+
+
+def test_one_walk_keeps_what_ast_walk_gives_and_drops_only_bare_markers() -> None:
+    # The gate reads only what this walk keeps, so a child it missed would be a hidden call.
+    ops = _gate().crypto_operations
+    texts = [_EVERY_SCOPE, Path(__file__).read_text(encoding="utf-8")]
+    texts += [
+        p.read_text(encoding="utf-8") for p in sorted((_ROOT / "scripts/security").glob("*.py"))
+    ]
+    for text in texts:
+        tree = ast.parse(text)
+        nodes, owners = ops._read_nodes(tree)
+        everything = list(ast.walk(tree))
+        assert nodes == [n for n in everything if type(n) in ops._READ_NODES]
+        assert owners == {
+            id(n): top.name
+            for top in tree.body
+            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for n in ast.walk(top)
+            if type(n) in ops._READ_NODES
+        }
+        for node in everything:
+            kept = [child for child in ops._child_nodes(node) if child is not None]
+            assert [c for c in kept if c._fields] == [
+                c for c in ast.iter_child_nodes(node) if c._fields
+            ], ast.dump(node)[:200]
+    assert len(ops._read_nodes(ast.parse(_EVERY_SCOPE))[1]) > 20  # the fixture exercises the owners
+
+
+def test_a_reading_walks_no_whole_module_or_function(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A module is walked when it is parsed, and both readings use what that kept. Each reading used
+    # to walk every module-level function again to learn which one holds a call.
+    gate = _gate()
+    ops = gate.crypto_operations
+    modules = ops.parse_sources({"messagefoundry/x.py": _EVERY_SCOPE})
+    whole: list[str] = []
+
+    def counted(real: Any) -> Any:
+        def walker(node: ast.AST) -> Any:
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                whole.append(type(node).__name__)
+            return real(node)
+
+        return walker
+
+    monkeypatch.setattr(ast, "walk", counted(ast.walk))
+    monkeypatch.setattr(ast, "iter_child_nodes", counted(ast.iter_child_nodes))
+    monkeypatch.setattr(ops, "_child_nodes", counted(getattr(ops, "_child_nodes", None)), False)
+    found = ops.discover_operations_in_modules(modules)
+    gate.judge_operations(modules, found)
+    assert found and whole == []
+
+
+@pytest.mark.parametrize(
+    ("text", "first", "second"),
+    [
+        pytest.param(
+            "a.in / 2 + b / 'x' / 3",
+            "ccccccccccccccclllcccc",
+            "ccccccccccccccclllcccc",
+            id="a-property-named-like-a-keyword-divides",
+        ),
+        pytest.param(
+            "return /x'/ + b", "cccccccllllcccc", "cccccccllllcccc", id="a-keyword-opens-a-regex"
+        ),
+        pytest.param(
+            "`a${ {b: '}'} }c`/2",
+            "lllllllllllllllllcc",
+            "llllccccclllcclllcc",
+            id="a-brace-in-a-string-closes-no-hole",
+        ),
+        pytest.param(
+            "`${`\n${1}`}`//x", "llll\ncccclll###", "llll\nttctttt###", id="a-template-in-a-hole"
+        ),
+        pytest.param("'ab\\", "llll", "llll", id="a-quote-ends-on-a-backslash"),
+        pytest.param("`a\\", "lll", "lll", id="a-template-ends-on-a-backslash"),
+        pytest.param("/a\\", "lll", "lll", id="a-regex-ends-on-a-backslash"),
+        pytest.param(
+            "x = 'a\\\n' + 'b\nc'",
+            "cccclll\ntcccll\ncl",
+            "cccclll\ntcccll\ncl",
+            id="a-continued-and-an-unclosed-string",
+        ),
+        pytest.param(
+            "\u00e9 / 'a' / 2;\u0301/'/",
+            "cccclllcccccccll",
+            "cccclllcccccccll",
+            id="a-letter-is-a-word-and-a-combining-mark-is-not",
+        ),
+        pytest.param("`a$\\${b}`", "lllllllll", "lllllllll", id="an-escaped-hole"),
+        pytest.param("`a$b$`", "llllll", "llllll", id="a-dollar-with-no-brace"),
+    ],
+)
+def test_the_js_scan_gives_the_verdicts_the_per_character_scan_gave(
+    text: str, first: str, second: str
+) -> None:
+    # Each expected string is the output of the scanner that read one character at a time.
+    from scripts.security import js_lexer
+
+    assert js_lexer.classify_js(text)[1] == first
+    assert js_lexer.template_verdicts(text) == second
+    assert js_lexer.classify_strict(text)[1] == js_lexer.strict_verdicts(first, second)
+    if "`" not in text:  # what classify_strict relies on when it skips the second scan
+        assert first == second

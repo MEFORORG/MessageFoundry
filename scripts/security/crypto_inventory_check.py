@@ -2619,8 +2619,7 @@ def _js_views(text: str) -> tuple[list[str], list[tuple[str, str]]]:
     folded = text.removeprefix("\ufeff")
     for terminator in ("\r\n", "\r", "\u2028", "\u2029"):
         folded = folded.replace(terminator, "\n")
-    blanked, verdicts = js_lexer.classify_js(folded)
-    verdicts = js_lexer.strict_verdicts(verdicts, js_lexer.template_verdicts(folded))
+    blanked, verdicts = js_lexer.classify_strict(folded)
     lexed = list(zip(blanked.split("\n"), verdicts.split("\n"), strict=True))
     per_line = [
         line for line in text.splitlines() if not line.lstrip().startswith(("//", "*", "/*"))
@@ -2649,7 +2648,8 @@ def _matches(
     ]
 
 
-#: One line's ``(found, confirmed)`` tokens, given the lexer's verdicts for it or ``None``.
+#: One line's ``(found, confirmed)`` tokens, given the lexer's verdicts for it or ``None``. The
+#: verdicts decide only ``confirmed``, never ``found``: :func:`_js_token_views` relies on it.
 _LineTokens = Callable[[str, str | None], tuple[set[str], set[str]]]
 
 
@@ -2658,11 +2658,14 @@ def _js_token_views(text: str, line_tokens: _LineTokens) -> tuple[set[str], set[
     per-line view plus the lexer matches :func:`_matches` confirms. :func:`judge_tokens` reads the
     pair."""
     per_line, lexed = _js_views(text)
+    per_line_texts = set(per_line)
     main_view: set[str] = set()
-    for line in per_line:
+    for line in per_line_texts:
         main_view |= line_tokens(line, None)[0]
     found, verified = set(main_view), set(main_view)
     for line, verdicts in lexed:
+        if line in per_line_texts:
+            continue  # its matches are the per-line view's, all found and confirmed above
         line_found, line_confirmed = line_tokens(line, verdicts)
         found |= line_found
         verified |= line_confirmed
@@ -3422,7 +3425,7 @@ def powershell_operation_tokens_in(text: str) -> set[str]:
     blocks, which is where ``import-db-ca.ps1`` names ``Import-Certificate`` in an example, so
     comments are removed first (:func:`_powershell_code`)."""
     found: set[str] = set()
-    for line in _powershell_code(text):
+    for line in set(_powershell_code(text)):
         found |= _pattern_tokens(line, POWERSHELL_OPERATION_PATTERNS, fold_case=True)[0]
     return found
 
@@ -3588,13 +3591,6 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         for root in roots:
             files += python_sources(root)
-        # One parse for both Python arms: the import arm reads the same walked nodes the operation
-        # arm does, rather than parsing all ~460 files a second time on every commit.
-        modules = crypto_operations.parse_files(files, repo)
-        for module in modules:
-            tokens = crypto_imports_in_nodes(module.nodes)
-            if tokens:
-                actual[module.path] = frozenset(tokens)
         ide_violations = _assert_ide_is_typescript(repo)
         randomness_violations, randomness_scanned = check_non_python_randomness(repo)
     else:
@@ -3602,11 +3598,17 @@ def main(argv: list[str] | None = None) -> int:
         if not package.is_dir():
             print(f"crypto-inventory: package not found: {package}", file=sys.stderr)
             return 2
-        actual = discover(package)
         files = python_sources(package)
         repo = package.parent
         roots = [package]
-        modules = crypto_operations.parse_files(files, repo)
+
+    # One parse for both Python arms: the import arm reads the nodes the operation arm's walk kept,
+    # rather than parsing every file a second time.
+    modules = crypto_operations.parse_files(files, repo)
+    for module in modules:
+        tokens = crypto_imports_in_nodes(module.nodes)
+        if tokens:
+            actual[module.path] = frozenset(tokens)
 
     undocumented, stale = find_violations(actual, INVENTORY, check_stale=scanning_default)
     operation_violations, operations, judged = check_operations(
@@ -3663,4 +3665,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    import gc
+
+    # The run holds every parsed tree until it exits and makes almost no cyclic garbage, so the
+    # collector's passes over those trees would cost seconds and free almost nothing.
+    gc.disable()
     raise SystemExit(main())

@@ -17,6 +17,8 @@ verdict :func:`strict_verdicts` gives to judge each token only this view finds.
 
 from __future__ import annotations
 
+import re
+
 #: Characters after which a ``/`` opens a regex literal rather than dividing.
 _REGEX_OPENERS = frozenset("(,=:[!&|?{};+-*%<>~^")
 #: Keywords after which a ``/`` opens a regex literal too (``return /x/.test(s)``).
@@ -86,10 +88,31 @@ def strict_verdicts(first: str, second: str) -> str:
     if first == second:
         return first
     both = (CODE, LITERAL)
-    return "".join(
-        a if a == b else LITERAL if a in both and b in both else CONTINUED
-        for a, b in zip(first, second, strict=True)
-    )
+
+    def combined(a: str, b: str) -> str:
+        return "".join(
+            x if x == y else LITERAL if x in both and y in both else CONTINUED
+            for x, y in zip(a, b, strict=True)
+        )
+
+    # The two agree on most of a source, so compare a slice at a time and character by character
+    # only where a slice differs. Slices, not lines, so a minified file gains too.
+    out: list[str] = []
+    for i in range(0, max(len(first), len(second)), 256):
+        a, b = first[i : i + 256], second[i : i + 256]
+        out.append(a if a == b else combined(a, b))
+    return "".join(out)
+
+
+def classify_strict(source: str) -> tuple[str, str]:
+    """``(blanked, verdicts)`` as :func:`classify_js` gives them, the verdicts combined with
+    :func:`template_verdicts`'s by :func:`strict_verdicts`. Both differences between the two scans
+    need a backtick in the source, so without one the second scan is skipped; a third difference
+    that does not need one must drop that test."""
+    blanked, verdicts = classify_js(source)
+    if "`" in source:
+        verdicts = strict_verdicts(verdicts, template_verdicts(source))
+    return blanked, verdicts
 
 
 def _raw_backtick(source: str, start: int, end: int) -> bool:
@@ -103,6 +126,41 @@ def _raw_backtick(source: str, start: int, end: int) -> bool:
             return True
         i += 1
     return False
+
+
+#: A run of plain code: no character in it opens or closes a literal, a comment or a ``${}`` hole.
+#: A brace matters only inside a hole, which its depth closes.
+_RUN = re.compile(r"[^'\"`/]*+")
+_HOLE_RUN = re.compile(r"[^'\"`/{}]*+")
+#: The text a quote opens, up to its closing quote, or for ``'`` and ``"`` up to the newline that
+#: ends it unclosed. A backslash takes the next character with it, a newline included.
+_QUOTED_TEXT = {
+    "'": re.compile(r"[^'\\\n]*+(?:\\[\s\S]?+[^'\\\n]*+)*+"),
+    '"': re.compile(r'[^"\\\n]*+(?:\\[\s\S]?+[^"\\\n]*+)*+'),
+    "`": re.compile(r"[^`\\]*+(?:\\[\s\S]?+[^`\\]*+)*+"),
+}
+#: Template text up to its closing backtick or the ``${`` that opens a hole.
+_TEMPLATE_TEXT = re.compile(r"[^`\\$]*+(?:(?:\\[\s\S]?+|\$(?!\{))[^`\\$]*+)*+")
+
+
+def _past(pattern: re.Pattern[str], source: str, start: int) -> int:
+    """Where ``pattern``, which can match nothing, stops when it starts at ``start``."""
+    match = pattern.match(source, start)
+    return match.end() if match else start
+
+
+def _last_token(source: str, start: int, end: int) -> str:
+    """What a ``/`` after the code run ``source[start:end]`` follows: the run's last word, or the
+    character it ends on, ignoring trailing space. ``""`` when the run is all space."""
+    while end > start and source[end - 1].isspace():
+        end -= 1
+    first = end
+    while first > start and (source[first - 1].isalnum() or source[first - 1] in "_$"):
+        first -= 1
+    if first == end:
+        return source[end - 1] if end > start else ""
+    # A property named like a keyword (``obj.in``) is an operand, so a / after it divides.
+    return "x" if first and source[first - 1] == "." else source[first:end]
 
 
 def _scan(source: str, *, with_verdicts: bool, holes: bool) -> tuple[str, str]:
@@ -133,19 +191,19 @@ def _scan(source: str, *, with_verdicts: bool, holes: bool) -> tuple[str, str]:
     def template_text(start: int) -> tuple[int, bool]:
         """Template text from ``start``: ``(end, opens_hole)``, ``end`` just past the closing
         backtick or the ``${`` that opens a hole, or the end of the source."""
-        j = start
-        while j < n:
-            if source[j] == "\\":
-                j += 2
-            elif source[j] == "`":
-                return j + 1, False
-            elif source[j] == "$" and source[j + 1 : j + 2] == "{":
-                return j + 2, True
-            else:
-                j += 1
-        return n, False
+        j = _past(_TEMPLATE_TEXT, source, start)
+        if source[j : j + 1] == "`":
+            return j + 1, False
+        return (j + 2, True) if j < n else (n, False)
 
     while i < n:
+        # Everything up to the next character that can open or close something is one run of code.
+        end = _past(_HOLE_RUN if open_holes else _RUN, source, i)
+        if end > i:
+            emit(source[i:end], CODE)
+            prev = _last_token(source, i, end) or prev
+            i = end
+            continue
         char, nxt = source[i], source[i + 1 : i + 2]
         end = i + 1
         kind = CODE
@@ -167,17 +225,7 @@ def _scan(source: str, *, with_verdicts: bool, holes: bool) -> tuple[str, str]:
             open_holes[-1][0] += 1 if char == "{" else -1
         if char in "'\"`":
             kind = LITERAL
-            while end < n and source[end] != char and (char == "`" or source[end] != "\n"):
-                end += 2 if source[end] == "\\" else 1
-            end += 1
-        elif char.isalnum() or char in "_$":
-            while end < n and (source[end].isalnum() or source[end] in "_$"):
-                end += 1
-            emit(source[i:end], CODE)
-            # A property named like a keyword (``obj.in``) is an operand, so a / after it divides.
-            prev = "x" if i and source[i - 1] == "." else source[i:end]
-            i = end
-            continue
+            end = _past(_QUOTED_TEXT[char], source, end) + 1
         elif char == "/" and nxt in ("/", "*"):
             close = source.find("\n" if nxt == "/" else "*/", i + 2)
             end = n if close == -1 else close + (0 if nxt == "/" else 2)
@@ -204,7 +252,6 @@ def _scan(source: str, *, with_verdicts: bool, holes: bool) -> tuple[str, str]:
                 kind, end = CODE, i
             end += 1
         emit(source[i:end], kind)
-        if not char.isspace():
-            prev = char
+        prev = char
         i = end
     return "".join(out), "".join(verdicts)

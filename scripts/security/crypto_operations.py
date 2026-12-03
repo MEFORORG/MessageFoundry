@@ -105,8 +105,11 @@ Stdlib only, like the gate that imports it.
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
+from typing import get_args
 
 #: The operation taxonomy, in the ASVS 11.1.3 verb's own vocabulary plus the two classes a real
 #: inventory of this tree needs that the verb does not spell out (constant-time comparison, and
@@ -439,6 +442,76 @@ def _bind(table: dict[str, list[str]], local: str, target: str) -> None:
         targets.append(target)
 
 
+#: The node kinds with no field of their own (``Load``, ``And``, ``Add``, ``Not``, ``Eq``).
+_MARKERS = (ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop)
+
+
+def _holds_nodes(hint: object) -> bool:
+    """Whether a field of this declared type can hold a node other than a :data:`_MARKERS` one.
+    ``False`` for a plain value (``str``, ``int``, ``object``); a type this cannot read is
+    ``True``, so a value the walks cannot handle there fails loudly rather than going unread."""
+    return any(
+        not isinstance(part, type) or (issubclass(part, ast.AST) and not issubclass(part, _MARKERS))
+        for part in get_args(hint) or (hint,)
+    )
+
+
+#: Node type -> the fields that can hold its children, in field order. The two walks below read
+#: these alone, and queue no node that has none unless they read its type.
+_CHILD_FIELDS: dict[type[ast.AST], tuple[str, ...]] = {
+    cls: tuple(f for f in cls._fields if _holds_nodes(cls._field_types.get(f)))
+    for cls in vars(ast).values()
+    if isinstance(cls, type) and issubclass(cls, ast.AST)
+}
+
+#: The node types the passes over :attr:`ParsedModule.nodes` read: :func:`import_aliases`,
+#: :func:`_direct_operations`, the provider pass, and the gate's ``crypto_imports_in_nodes``. A pass
+#: that reads another type must add it here, or it never sees one. No ``ast`` type subclasses any.
+_READ_NODES = frozenset(
+    {ast.Import, ast.ImportFrom, ast.Call, ast.Assign, ast.AugAssign, ast.AnnAssign}
+)
+
+
+def _child_nodes(node: ast.AST) -> list[ast.AST | None]:
+    """A node's children, as :func:`ast.iter_child_nodes` orders them, less the bare markers. The
+    ``None`` entries a field can hold are kept (``{**d}`` has no key for ``d``)."""
+    out: list[ast.AST | None] = []
+    for name in _CHILD_FIELDS[type(node)]:
+        value = getattr(node, name)
+        if isinstance(value, list):
+            out += value
+        else:
+            out.append(value)
+    return out
+
+
+def _read_nodes(tree: ast.Module) -> tuple[list[ast.AST], dict[int, str]]:
+    """One walk of a module, ``(nodes, owners)``: every :data:`_READ_NODES` node in the order
+    :func:`ast.walk` gives them (breadth first), and ``id(node) -> top-level function name`` for
+    those inside a module-level function, its decorators and defaults included."""
+    levels: list[list[ast.AST]] = []
+    owners: dict[int, str] = {}
+    for top in tree.body:
+        owner = top.name if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) else None
+        level: list[ast.AST] = [top]
+        depth = 0
+        while level:
+            if depth == len(levels):
+                levels.append([])
+            read = [node for node in level if type(node) in _READ_NODES]
+            levels[depth] += read
+            if owner is not None:
+                owners.update((id(node), owner) for node in read)
+            level = [
+                child
+                for node in level
+                for child in _child_nodes(node)
+                if child is not None and (_CHILD_FIELDS[type(child)] or type(child) in _READ_NODES)
+            ]
+            depth += 1
+    return [node for level in levels for node in level], owners
+
+
 def import_aliases(nodes: list[ast.AST], mod: str, is_init: bool) -> dict[str, list[str]]:
     """Local name -> EVERY fully qualified target an import anywhere in the module binds it to.
 
@@ -475,6 +548,24 @@ class _Scope:
 
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
+#: The node types :func:`scoped_bindings` does more with than queue their children. A branch added
+#: there for another type is never reached until the type is added here. No ``ast`` type subclasses
+#: any of them.
+_SCOPE_NODES = frozenset(
+    {
+        *_COMPREHENSIONS,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.Lambda,
+        ast.ClassDef,
+        ast.Global,
+        ast.Nonlocal,
+        ast.ExceptHandler,
+        ast.Import,
+        ast.ImportFrom,
+    }
+)
+
 
 def scoped_bindings(
     tree: ast.Module, mod: str, is_init: bool
@@ -500,14 +591,30 @@ def scoped_bindings(
     ``+`` chain) cannot exhaust the interpreter's recursion limit and crash the gate."""
     module = _Scope("module", None)
     pending: list[tuple[_Scope, str, str]] = []
-    names: list[tuple[ast.Name, _Scope]] = []
-    stack: list[tuple[ast.AST, _Scope]] = [(top, module) for top in reversed(tree.body)]
+    #: ``(scope, name)`` -> the id of every ``Name`` node in that scope that spells it.
+    uses: dict[tuple[_Scope, str], list[int]] = {}
+    stack: list[tuple[ast.AST, _Scope]] = []
 
-    def push(nodes: list[ast.AST], scope: _Scope) -> None:
-        stack.extend((child, scope) for child in reversed(nodes))
+    def push(nodes: Iterable[ast.AST | None], scope: _Scope) -> None:
+        """Queue ``nodes`` in order. A ``Name`` is recorded on the spot, and any other node this
+        walk has nothing to do with (a constant, a ``pass``) is not queued."""
+        queued: list[tuple[ast.AST, _Scope]] = []
+        for child in nodes:
+            if isinstance(child, ast.Name):
+                uses.setdefault((scope, child.id), []).append(id(child))
+                if not isinstance(child.ctx, ast.Load):
+                    scope.binds.add(child.id)
+            elif child is not None and (_CHILD_FIELDS[type(child)] or type(child) in _SCOPE_NODES):
+                queued.append((child, scope))
+        queued.reverse()
+        stack.extend(queued)
 
+    push(tree.body, module)
     while stack:
         node, scope = stack.pop()
+        if type(node) not in _SCOPE_NODES:
+            push(_child_nodes(node), scope)
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             # Defaults, decorators and annotations run in the enclosing scope; the body in its own.
             args = node.args
@@ -529,7 +636,7 @@ def scoped_bindings(
         if isinstance(node, ast.ClassDef):
             scope.binds.add(node.name)
             push([*node.decorator_list, *node.bases, *node.keywords], scope)
-            push([*node.body], _Scope("class", scope))
+            push(node.body, _Scope("class", scope))
             continue
         if isinstance(node, _COMPREHENSIONS):
             # The first iterable runs in the enclosing scope; everything else in the comprehension.
@@ -546,16 +653,12 @@ def scoped_bindings(
             scope.globals.update(node.names)
         elif isinstance(node, ast.Nonlocal):
             scope.nonlocals.update(node.names)
-        elif isinstance(node, ast.Name):
-            names.append((node, scope))
-            if not isinstance(node.ctx, ast.Load):
-                scope.binds.add(node.id)
         elif isinstance(node, ast.ExceptHandler) and node.name:
             scope.binds.add(node.name)
         for local, target in _import_bindings(node, mod, is_init):
             scope.binds.add(local)
             pending.append((scope, local, target))
-        push(list(ast.iter_child_nodes(node)), scope)
+        push(_child_nodes(node), scope)
 
     def nonlocal_scope(scope: _Scope, name: str) -> _Scope:
         """The nearest enclosing function that binds ``name`` and does not pass it further up."""
@@ -577,22 +680,24 @@ def scoped_bindings(
 
     resolved: dict[int, list[str]] = {}
     module_reach: set[int] = set()
-    for node, start in names:
+    # Every use of one name in one scope has one lookup, so it is worked out once for all of them.
+    for (start, name), ids in uses.items():
         at: _Scope | None = start
         while at is not None:
             if at is not start and at.kind == "class":
                 at = at.parent  # a class body does not enclose what is nested in it
                 continue
-            if at.kind != "module" and node.id in at.globals:
+            if at.kind != "module" and name in at.globals:
                 at = module
-            elif at.kind != "module" and node.id in at.nonlocals:
-                at = nonlocal_scope(at, node.id)
+            elif at.kind != "module" and name in at.nonlocals:
+                at = nonlocal_scope(at, name)
                 continue
-            hit = at.imports.get(node.id)
+            hit = at.imports.get(name)
             if hit:
-                resolved[id(node)] = list(hit)
+                # A list per use: :func:`_resolve_siblings` rewrites each in place.
+                resolved.update((use, list(hit)) for use in ids)
             if at is module:
-                module_reach.add(id(node))
+                module_reach.update(ids)
             if hit or at is module:
                 break
             at = at.parent
@@ -748,20 +853,31 @@ def _hook_exports(tree: ast.Module, mod: str, is_init: bool) -> dict[str, list[s
     return out
 
 
+def _attribute_chain(expr: ast.expr) -> tuple[ast.Name | None, str]:
+    """``(the Name root, ".a.b")`` for ``root.a.b``, and ``(None, "")`` when the root is not a bare
+    name."""
+    attributes: list[str] = []
+    while isinstance(expr, ast.Attribute):
+        attributes.append(expr.attr)
+        expr = expr.value
+    if not isinstance(expr, ast.Name):
+        return None, ""
+    return expr, "".join(f".{name}" for name in reversed(attributes))
+
+
 def dotted(
     expr: ast.expr, aliases: dict[str, list[str]], mod: str, local_defs: set[str]
 ) -> list[str]:
     """Every qualified name an expression can refer to; empty when it cannot be resolved. A name
     both imported and defined in the module keeps both readings, for the reason
     :func:`import_aliases` gives."""
-    if isinstance(expr, ast.Name):
-        out = list(aliases.get(expr.id, ()))
-        if expr.id in local_defs and f"{mod}.{expr.id}" not in out:
-            out.append(f"{mod}.{expr.id}")
-        return out
-    if isinstance(expr, ast.Attribute):
-        return [f"{base}.{expr.attr}" for base in dotted(expr.value, aliases, mod, local_defs)]
-    return []
+    root, attributes = _attribute_chain(expr)
+    if root is None:
+        return []
+    out = list(aliases.get(root.id, ()))
+    if root.id in local_defs and f"{mod}.{root.id}" not in out:
+        out.append(f"{mod}.{root.id}")
+    return [base + attributes for base in out]
 
 
 def classify_qualified(name: str) -> str | None:
@@ -781,8 +897,8 @@ def classify_qualified(name: str) -> str | None:
 class ParsedModule:
     path: str
     mod: str
-    tree: ast.Module
-    nodes: list[ast.AST]  # one walk, reused by every pass over the module
+    tree: ast.Module  # also what keeps every node alive, and so each ``id(node)`` below its own
+    nodes: list[ast.AST]  # what :func:`_read_nodes` keeps, reused by every pass over the module
     aliases: dict[str, list[str]]
     local_defs: set[str]
     functions: set[str]
@@ -791,21 +907,22 @@ class ParsedModule:
     scope_names: dict[int, list[str]] = field(default_factory=dict)
     module_reach: set[int] = field(default_factory=set)
     module_aliases: dict[str, list[str]] = field(default_factory=dict)
+    #: ``id(node) -> top-level function name`` for the ``nodes`` inside one (:func:`_read_nodes`).
+    owners: dict[int, str] = field(default_factory=dict)
     #: When set, :meth:`resolve` reads a name through its scope, not through every import.
     scope_aware: bool = False
 
     def resolve(self, expr: ast.expr) -> list[str]:
         if not self.scope_aware:
             return dotted(expr, self.aliases, self.mod, self.local_defs)
-        if isinstance(expr, ast.Name):
-            out = list(self.scope_names.get(id(expr), ()))
-            local = f"{self.mod}.{expr.id}"
-            if id(expr) in self.module_reach and expr.id in self.local_defs and local not in out:
-                out.append(local)
-            return out
-        if isinstance(expr, ast.Attribute):
-            return [f"{base}.{expr.attr}" for base in self.resolve(expr.value)]
-        return []
+        root, attributes = _attribute_chain(expr)
+        if root is None:
+            return []
+        out = list(self.scope_names.get(id(root), ()))
+        local = f"{self.mod}.{root.id}"
+        if id(root) in self.module_reach and root.id in self.local_defs and local not in out:
+            out.append(local)
+        return [base + attributes for base in out]
 
     @property
     def exports(self) -> dict[str, list[str]]:
@@ -817,7 +934,7 @@ class ParsedModule:
 
 def _parse(relpath: str, source: str) -> ParsedModule:
     tree = ast.parse(source)
-    nodes = list(ast.walk(tree))
+    nodes, owners = _read_nodes(tree)
     mod = module_name(relpath)
     is_init = relpath.endswith("__init__.py")
     functions = {
@@ -839,6 +956,7 @@ def _parse(relpath: str, source: str) -> ParsedModule:
         scope_names=scope_names,
         module_reach=module_reach,
         module_aliases=module_aliases,
+        owners=owners,
     )
 
 
@@ -861,16 +979,6 @@ def _resolve_siblings(modules: list[ParsedModule]) -> None:
                     targets[i] = f"{package}.{target}"
             # Two imports can rewrite to one target; keep the list unique, as ``_bind`` does.
             targets[:] = dict.fromkeys(targets)
-
-
-def _enclosing_functions(tree: ast.Module) -> dict[int, str]:
-    """``id(node) -> top-level function name`` for every node inside a module-level function."""
-    owner: dict[int, str] = {}
-    for top in tree.body:
-        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for node in ast.walk(top):
-                owner[id(node)] = top.name
-    return owner
 
 
 def _resolve_reexport(name: str, reexports: dict[str, list[str]]) -> set[str]:
@@ -1019,9 +1127,14 @@ def _posture_targets(node: ast.AST) -> list[tuple[str, ast.expr | None]]:
 
 
 def _direct_operations(
-    m: ParsedModule, known_functions: set[str], reexports: dict[str, list[str]]
+    m: ParsedModule,
+    callees: dict[ast.Call, list[str]],
+    classify: Callable[[str], str | None],
+    known_functions: set[str],
+    reexports: dict[str, list[str]],
 ) -> list[tuple[ast.AST, int, str, str]]:
-    """``(node, line, class, callee)`` for every direct operation in one module."""
+    """``(node, line, class, callee)`` for every direct operation in one module. ``callees`` is each
+    call's resolved callee, and ``classify`` answers as :func:`classify_qualified`."""
     found: list[tuple[ast.AST, int, str, str]] = []
     for node in m.nodes:
         if isinstance(node, ast.Call):
@@ -1038,8 +1151,7 @@ def _direct_operations(
                         (node, node.lineno, "tls_context", f".{node.args[1].value} ={label}")
                     )
                 continue
-            candidates = m.resolve(node.func)
-            classified = [(q, classify_qualified(q)) for q in candidates]
+            classified = [(q, classify(q)) for q in callees[node]]
             hits = [(q, op) for q, op in classified if op is not None]
             if hits:
                 algorithms = _algorithms_in(node, m)
@@ -1124,39 +1236,35 @@ def discover_operations_in_modules(
     # Every first-party module-level function: the only things that can become providers.
     known_functions = {f"{m.mod}.{name}" for m in modules for name in m.functions}
 
+    # Many calls share a callee, so each name is looked up once. Both caches live for this run only,
+    # so neither outlives a change to a rule table.
+    classify = cache(classify_qualified)
+
+    @cache
+    def landed(qualified: str) -> frozenset[str]:
+        """The first-party module-level functions a resolved callee can land on: every name the
+        chain REACHES, not only its ends. A def its module also binds by an import (function-local,
+        earlier, or the same name re-imported) may still be what the call reaches at runtime, and
+        binding order and scope are not modelled. Counting it can over-report a provider; dropping
+        it would hide the call."""
+        return frozenset(_resolve_reexport(qualified, reexports) & known_functions)
+
     direct: dict[str, list[tuple[ast.AST, int, str, str]]] = {}
-    owners: dict[str, dict[int, str]] = {}
+    # Calls that land on a first-party module-level function: (module, node, enclosing fn, target).
+    first_party_calls: list[tuple[ParsedModule, ast.Call, str | None, str]] = []
     # provider qualified name -> the operation classes it performs, directly or transitively.
     providers: dict[str, set[str]] = {}
     for m in modules:
-        ops = _direct_operations(m, known_functions, reexports)
+        callees = {node: m.resolve(node.func) for node in m.nodes if isinstance(node, ast.Call)}
+        ops = _direct_operations(m, callees, classify, known_functions, reexports)
         direct[m.path] = ops
-        owner = _enclosing_functions(m.tree)
-        owners[m.path] = owner
         for node, _line, op, _callee in ops:
-            fn = owner.get(id(node))
+            fn = m.owners.get(id(node))
             if fn is not None:
                 providers.setdefault(f"{m.mod}.{fn}", set()).add(op)
-
-    # Calls that land on a first-party module-level function: (module, node, enclosing fn, target).
-    first_party_calls: list[tuple[ParsedModule, ast.Call, str | None, str]] = []
-    for m in modules:
-        owner = owners[m.path]
-        for node in m.nodes:
-            if not isinstance(node, ast.Call):
-                continue
-            # Every name the chain REACHES, not only its ends: a def its module also binds by an
-            # import (function-local, earlier, or the same name re-imported) may still be what the
-            # call reaches at runtime, and binding order and scope are not modelled. Counting it
-            # can over-report a provider; dropping it would hide the call.
-            landed = {
-                target
-                for qualified in m.resolve(node.func)
-                for target in _resolve_reexport(qualified, reexports)
-                if target in known_functions
-            }
-            for target in sorted(landed):
-                first_party_calls.append((m, node, owner.get(id(node)), target))
+        for call, names in callees.items():
+            for target in sorted({target for name in names for target in landed(name)}):
+                first_party_calls.append((m, call, m.owners.get(id(call)), target))
 
     # Fixed point. Who BECOMES a provider is the noise budget, so it is rationed:
     #
