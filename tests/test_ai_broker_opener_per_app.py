@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """The AI broker's anchored opener is held per app, not in one slot for the process (BACKLOG #5527
-items 3 to 5), its refusal remedies are written as they are logged (item 13), and each caller of
-the opener chooser is a revocation-census site (item 22).
+items 3 to 5), its refusal remedies open with the words they are logged with (item 13), and each
+caller of the opener chooser is a revocation-census site (item 22). BACKLOG #8413 items 6 to 9 are
+pinned here too.
 
 Before this, ``transports/ai_broker.py`` held one module-global slot keyed on the resolved
 anchor: two apps with different ``[tls]`` policies evicted each other's opener on alternate
 requests, an app whose anchor stopped narrowing left the old opener held, and the opener outlived
 the app that built it. The route tests drive ``POST /ai/chat`` and read which opener each request
 dialled, or whether a context the route held is still alive; the others build a broker directly
-or read the source and the census. Each failed on its assertion against the code before the fix,
-run with this file's helper modules at their versions before it too. All certificates, CRLs,
-endpoints and keys are synthetic.
+or read the source and the census. Each test whose docstring says "Red before the fix" failed on
+its assertion against the code before that fix. All certificates, CRLs, endpoints and keys are
+synthetic.
 """
 
 from __future__ import annotations
@@ -298,25 +299,29 @@ def test_a_broker_built_with_no_app_slot_holds_no_opener(
 
 
 class _RecordingLock:
-    """Stands in for a slot's lock: counts each time it is taken, and can run ``on_enter`` then, as
-    though a build that held it finished while the caller waited."""
+    """Stands in for a slot's lock and counts each time it is taken. ``build_finishes`` stores
+    another call's build: where ``busy``, as the caller takes the lock, as though it had waited;
+    otherwise as the caller asks whether the lock is held, just before it reads as free."""
 
-    def __init__(self, *, on_enter: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self, *, busy: bool = False, build_finishes: Callable[[], None] = lambda: None
+    ) -> None:
         self.taken = 0
-        self._held = False
-        self._on_enter = on_enter
+        self._busy = busy
+        self._build_finishes = build_finishes
 
     def locked(self) -> bool:
-        return self._held or (self._on_enter is not None and self.taken == 0)
+        if not self._busy:
+            self._build_finishes()
+        return self._busy
 
     def __enter__(self) -> None:
         self.taken += 1
-        self._held = True
-        if self._on_enter is not None:
-            self._on_enter()
+        if self._busy:
+            self._build_finishes()
 
     def __exit__(self, *exc: object) -> None:
-        self._held = False
+        pass
 
 
 def test_a_call_whose_anchor_narrows_nothing_takes_no_lock_on_an_empty_slot() -> None:
@@ -355,13 +360,17 @@ def test_the_shared_opener_is_built_outside_the_slot_lock(
     assert locked_at_build == [False]
 
 
+@pytest.mark.parametrize("busy", [True, False], ids=["still-running", "just-finished"])
 def test_a_call_whose_anchor_narrows_nothing_empties_a_build_it_met_running(
     pki: _Pki,  # noqa: F811 - the imported fixture
+    busy: bool,
 ) -> None:
-    """BACKLOG #8413 item 6, the guarantee the lock-free read keeps: the slot is empty, but another
-    call's build holds its lock. The call waits for that build and empties what it stored, rather
-    than leave an opener held for an anchor the app no longer resolves. Green before the fix too,
-    when every such call took the lock."""
+    """BACKLOG #8413 item 6, the guarantee the lock-free read keeps: the slot is empty when the
+    call starts, and another call's build is running. The call empties what that build stores,
+    rather than leave an opener held for an anchor the app no longer resolves. ``still-running``
+    waits for the build; in ``just-finished`` it ends as the lock is read, which a read of
+    ``_held`` before the lock would miss. ``still-running`` was green before the fix too, when
+    every such call took the lock."""
     other = AiOpenerSlot()
     _broker(posture=_ENFORCING, policy=TrustAnchorPolicy(crl_file=pki.crl_file), slot=other)
     built = other._held
@@ -371,7 +380,7 @@ def test_a_call_whose_anchor_narrows_nothing_empties_a_build_it_met_running(
     def the_build_finishes() -> None:
         slot._held = built
 
-    lock = _RecordingLock(on_enter=the_build_finishes)
+    lock = _RecordingLock(busy=busy, build_finishes=the_build_finishes)
     slot._lock = lock  # type: ignore[assignment]
     _broker(posture=_WARN, policy=TrustAnchorPolicy(), slot=slot)
     assert lock.taken == 1
@@ -408,7 +417,7 @@ def test_the_ai_hop_takes_the_shared_or_own_choice_from_rest(
 
     def recording(*, trust_anchor: TrustAnchor, connector: str) -> urllib.request.OpenerDirector:
         asked.append((trust_anchor.narrows, connector))
-        return real(trust_anchor=trust_anchor)
+        return real(trust_anchor=trust_anchor, connector=connector)
 
     monkeypatch.setattr(ai_broker_mod, "_verifying_opener", recording, raising=False)
     crl = TrustAnchorPolicy(crl_file=pki.crl_file)
@@ -429,9 +438,9 @@ def test_the_attestation_remedy_tail_is_written_once() -> None:
 
 
 def test_each_attestation_remedy_is_written_as_it_is_logged() -> None:
-    """Item 13 (and 26, 43): each remedy is written out in the source, so a grep for the logged
-    opening words of either finds it, and no text is made by upper-casing another. Red before the
-    fix: the text began "set [ai]..." and the code upper-cased it."""
+    """Item 13 (and 26, 43): each remedy's opening words are written in the source as logged, so a
+    grep for them finds it, and no text is made by upper-casing another. Red before the fix: the
+    text began "set [ai]..." and the code upper-cased it."""
     opening = "Set [ai].endpoint_revocation_attested = true with an "
     assert ai_broker_mod._AI_ATTESTATION_LEVER.startswith(opening)
     # The CRL remedy ends with the same attestation remedy, so the two cannot drift apart.

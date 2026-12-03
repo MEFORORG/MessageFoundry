@@ -206,9 +206,9 @@ def endpoint_host_allowed(url: str, allowed: list[str]) -> bool:
 class AiOpenerSlot:
     """Where one app holds the AI endpoint's anchored opener, with the anchor it was built for
     (BACKLOG #5527 items 3 to 5). ``create_app`` puts one on ``app.state.ai_opener_slot`` and the
-    ``POST /ai/chat`` route hands it to the broker, so two apps in one process each hold their
-    own. Only :func:`_ai_endpoint_opener` fills and empties it, and its docstring says when, and
-    what else can hold the opener."""
+    ``POST /ai/chat`` route hands it to the broker, so two apps in one process with different
+    ``[tls]`` policies do not evict each other's opener. Only :func:`_ai_endpoint_opener` fills and
+    empties it, and its docstring says when, and what else can hold the opener."""
 
     __slots__ = ("_held", "_lock")
 
@@ -242,14 +242,14 @@ def _ai_endpoint_opener(
     empties the slot first, then builds and holds the new one if its anchor narrows; so a build
     that raises leaves the slot empty, and a call whose anchor narrows nothing leaves it empty.
     An assist call refused before it reaches this function leaves the slot as it was. Beyond the
-    slot, at least the broker of an assist call in flight holds the opener. Held, its context is a live hop as every connection's is, so ``loaded_crls`` records
-    the CRL it holds, the expiry monitor judges that copy, and ``crl_reload`` brings it current
-    when the file is replaced. An opener that is no longer held keeps its ``loaded_crls`` record
-    until it is garbage-collected. An opener and its handlers form a reference cycle, so only the
-    cyclic collector frees it. The engine's expiry monitor, and ``crl_reload`` on a newly changed
-    file, run a full collection before they read ``loaded_crls``, so neither judges a dropped
-    opener's copy; a ``crl_reload`` pass whose changes are all retries reads without collecting
-    and can still see it.
+    slot, at least the broker of an assist call in flight holds the opener. Held, its context is a
+    live hop as every connection's is, so ``loaded_crls`` records the CRL it holds, the expiry
+    monitor judges that copy, and ``crl_reload`` brings it current when the file is replaced. An
+    opener that is no longer held keeps its ``loaded_crls`` record until it is garbage-collected.
+    An opener and its handlers form a reference cycle, so only the cyclic collector frees it. The
+    engine's expiry monitor, and ``crl_reload`` on a newly changed file, run a full collection
+    before they read ``loaded_crls``, so neither judges a dropped opener's copy; a ``crl_reload``
+    pass whose changes are all retries reads without collecting and can still see it.
 
     With no slot, as for a broker built directly, a call whose anchor narrows nothing returns the
     shared opener and builds no opener of its own. A call whose anchor narrows builds an opener of
