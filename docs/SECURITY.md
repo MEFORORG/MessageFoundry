@@ -1147,9 +1147,9 @@ backend hops that present a static credential or none (the *Delegated identity* 
 | Store, SQL Server | the `[store]` login: the service account under `auth = "integrated"`, else `[store].username` | `db_datareader` + `db_datawriter`, plus `db_ddladmin` only under `schema_management = "auto"`; under `key_provider = "host"`, the login that runs `provision-admin` needs more, at least what [DEPLOY-SERVER-DB.md §1.1](DEPLOY-SERVER-DB.md#11-integrated-gmsa-authentication--sql-server-worked-example-99) names; `UPDATE` and `DELETE` denied on `audit_log`; no server role | **Yes**, at every start and by `check-privileges`; an over-grant refuses start under `enforce` |
 | Store, PostgreSQL | `[store].username` | a `LOGIN` role with no attributes: `CONNECT`, `USAGE` on the store schema and row grants, only `INSERT` and `SELECT` on `audit_log`; it owns that schema only under `auto` | **Yes**, at every start and by `check-privileges`; an over-grant refuses start under `enforce` |
 | Store, SQLite | the service account | only that account may read and write the `.db` file and its `-wal`/`-shm` sidecars | No: reported **not applicable**; the filesystem ACL governs it |
-| Vault, store key provider | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on `transit/keys/<KEK>` and `update` on `transit/decrypt/<KEK>`; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
-| Vault, Transit cipher | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on the data and audit keys under `transit/keys/`; `update` on `transit/encrypt/` and `transit/decrypt/` for the data key and `transit/hmac/` and `transit/verify/` for the audit key (the verify grant is for the row seals of ADR 0217); plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
-| Vault, connector secrets | the token in `MEFOR_SECRETS_VAULT_TOKEN` | `read` on the KV v2 data path of each `*_secret` reference, and nothing else; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.secrets`); the root policy or an administrative grant refuses start under `enforce`, anything else warns |
+| Vault, store key provider | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on `transit/keys/<KEK>` and `update` on `transit/decrypt/<KEK>`; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
+| Vault, Transit cipher | the token in `MEFOR_STORE_VAULT_TOKEN` | `read` on the data and audit keys under `transit/keys/`; `update` on `transit/encrypt/` and `transit/decrypt/` for the data key and `transit/hmac/` and `transit/verify/` for the audit key (the verify grant is for the row seals of ADR 0217); plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.store`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
+| Vault, connector secrets | the token in `MEFOR_SECRETS_VAULT_TOKEN` | `read` on the KV v2 data path of each `*_secret` reference, and nothing else; plus `read` on `auth/token/lookup-self` and `update` on `sys/capabilities-self` for the privilege probe `serve` and `check-privileges` run | **Yes**, at every start and by `check-privileges` (hop `vault.secrets`); a refusing-class grant (listed below) refuses start under `enforce`, a warning-class one warns |
 | LDAP (AD) | `[auth].ad_bind_dn` | read and search on the user and group search bases; no write and no administrative group | **Partly**, by `check-privileges`: identity and administrative groups; delegated ACLs not read; never gates a start |
 | SMTP (alerts) | `[alerts].email_username`, or no AUTH account | send as `[alerts].email_from` only | No: printed, not probed |
 | IdP (OIDC) | `[auth].oidc_client_id` at `[auth].oidc_issuer` | a confidential client allowed the configured `oidc_scopes` only; no directory or admin API permission | No: printed, not probed |
@@ -1174,10 +1174,35 @@ The administrative paths it is asked about are at least these:
 - two policy writes under a placeholder name, `sys/policies/acl/` and the older `sys/policy/`;
 - the same two writes for each policy the token carries, which catches a policy that may rewrite
   itself;
-- two identity-group paths that can attach a policy, `identity/group` and `identity/group/name/`;
-- a secrets mount (`sys/mounts/`), an auth method (`sys/auth/`) and `auth/token/create`;
+- two identity-group paths that can attach a policy, `identity/group` and `identity/group/name/`,
+  and three identity-entity paths that can too, `identity/entity`, `identity/entity/name/` and
+  `identity/entity-alias`;
+- a secrets mount (`sys/mounts/`), an auth method (`sys/auth/`), `auth/token/create`, a token role
+  (`auth/token/roles/`) and a plugin registration (`sys/plugins/catalog/`);
+- an audit device (`sys/audit/`), `sys/seal`, raw storage (`sys/raw/`), and the root-token
+  generation and rekey endpoints (`sys/generate-root/attempt`, `sys/rekey/init`). Vault serves
+  those two without a token (`disable_unauthed_rekey_endpoints` closes only the rekey one to
+  unauthenticated callers), so a token clean there does not mean nobody can start one;
 - for each Transit key the engine uses, its `config` (which can make the key exportable), `rotate`,
-  `export` and `backup` paths.
+  `trim`, `import`, `import_version`, `export` (every version, and one version), BYOK export,
+  `backup`, and `restore` with and without the key's name;
+- when the connector-secret token talks to the same Vault address as the store (read as written,
+  so two spellings of one server read as two), every path the store hop calls, and its keys' paths
+  above. The store key's own path is judged by the Transit-key rule in the next paragraph. On any
+  other path the store hop calls, which uses the key (such as `update` on
+  `transit/decrypt/<KEK>`), every grant but `read` and `list` is in the refusing class, and those
+  two warn. A token shared by both hops is judged as the shared-token rule above says instead.
+  When either hop's reading names no token, whether the two share one is unknown. At least these
+  leave it unnamed: an unset token, a client that could not be built, and a probe that raised or
+  could not start its thread; most other probe failures keep it. Then a refusing-class grant on a
+  path the store hop calls, other than the key's own, only warns, and the hop says why and is
+  marked partial: shared, it would only warn. Under `enforce` the start is still refused when the
+  store hop's own failure is not one the excused list below names (a network failure, a timeout
+  or a 403).
+
+On a Transit key's own path a `create`, `update`, `patch`, `delete`, `sudo` or `root` grant creates,
+rewrites or deletes the key, and is in the refusing class. Any other grant there that the engine
+does not need, such as `list`, only warns.
 
 Grants on other paths the engine does not call are not read, so a clean token still needs its policy
 read by hand.
@@ -1253,9 +1278,13 @@ uses with the probe `check-privileges` runs. It builds its client with the provi
 constructor and reads the token from the same variable or secrets-directory file the provider reads,
 at that moment. The over-grants above fall in two classes:
 
-- **The refusing class:** the `root` policy, and any grant on an administrative path the probe asks
-  about, which includes a write of the token's own policies and a Transit key's `config`, `rotate`,
-  `export` and `backup`. Under the shipped `enforcement = enforce` such a token **refuses to start**.
+- **The refusing class:** the `root` policy, any grant on an administrative path the probe asks
+  about (the list above, which includes a write of the token's own policies and each Transit key's
+  control, export, backup and restore paths; on a path the store hop calls, only the grants that
+  list names), a grant that creates, rewrites or deletes a Transit key, and any grant but `read` or
+  `list` on a path that uses the store hop's key. That last grant only warns when either hop's
+  reading names no token, as the list above says. Under the shipped
+  `enforcement = enforce` such a token **refuses to start**.
   The audited opt-out is `[security].allow_over_granted_vault_token = true`: it logs an `AUDIT:`
   line, marks the `vault_privilege_preflight` audit row `over_grant_accepted`, and is named on
   `GET /security/posture`.
@@ -1270,6 +1299,21 @@ least a code defect such as a `TypeError` after an hvac change, an engine refusa
 token variable, another Vault error status, and an answer that names no capabilities for a path.
 Under `enforce` such a failure **refuses to start**, the audit row names it under `unexcused`, and
 the opt-out does not lift it.
+
+The probes run side by side, and `serve` waits for each one to finish; the preflight never turns a
+probe into a timeout by itself. A limit on the whole wait was considered and declined (ADR 0216,
+Amendment B). Only the Vault client's own per-request timeouts end a request, as they do for the
+store open, and they do not end everything: at least a reply that trickles in, or a hung read of
+the token file holds the start, before any listener binds, for as long as it lasts. A name lookup
+the resolver gives up on is a network failure, which only warns. If a start is cancelled while a probe runs, the start does not wait for it, but
+the probe's thread runs on and may go on calling Vault with the token until the probe ends. A
+token whose `auth/token/lookup-self` is denied (a 403, so only a warning) cannot name its own
+policies, so whether it can rewrite them is not asked; its hop says so. What the preflight read of
+each token is on `GET /security/posture`, under `vault_privilege`; a channel-scoped reader is shown each hop's state and counts, not its text. There, as in the audit
+row, the refusing reasons and the detail are cut to a length cap, and `refusing_count` keeps the
+true count, but nothing marks a reason or detail that was cut. A probe that cannot start its
+thread reads as not observed: it warns under `warn` and, being no network failure, timeout or 403,
+refuses under `enforce`.
 
 Under `enforcement = warn` nothing refuses. The probe's limits stay: it asks about exact paths only,
 so a wildcard grant such as `secret/data/*` would read clean, and a token made with `-no-default-policy` reads

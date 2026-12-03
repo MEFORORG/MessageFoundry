@@ -235,6 +235,8 @@ from messagefoundry.api.models import (
     UploadedMessageSummary,
     UploadResendRequest,
     UploadResendResult,
+    VaultPrivilegeHopView,
+    VaultPrivilegeView,
 )
 from messagefoundry.api.multipart import (
     MultipartError,
@@ -618,7 +620,11 @@ from messagefoundry.uploads import (
     browse_messages,
     split_uploaded,
 )
-from messagefoundry.vault_preflight import run_vault_privilege_preflight
+from messagefoundry.vault_preflight import (
+    capped_detail,
+    capped_refusing,
+    run_vault_privilege_preflight,
+)
 
 __all__ = ["create_app", "create_managed_app"]
 
@@ -6028,6 +6034,32 @@ def create_app(
                 detail=store_privilege.detail,
             )
         )
+        # Vault BACKLOG #4851: each Vault token as the startup preflight judged it; None means no
+        # preflight ran in this process, which reads as not_probed, never as clean.
+        # A hop's detail and reasons name KV paths, which can name a connection, so a channel-scoped
+        # reader (BACKLOG #3189) is shown each hop's state and counts, never its text. The text is
+        # capped as the audit row caps it, since a server names the policies and paths in it.
+        vault_privilege = getattr(request.app.state, "vault_privilege", None)
+        vault_privilege_view = (
+            VaultPrivilegeView(status=STORE_PRIVILEGE_NOT_PROBED)
+            if vault_privilege is None
+            else VaultPrivilegeView(
+                status="probed",
+                scope=None if visible is None else POSTURE_NARROWED_TO_SCOPE,
+                hops=[
+                    VaultPrivilegeHopView(
+                        hop=h.hop,
+                        state=h.state.value,
+                        refusing=capped_refusing(h) if visible is None else [],
+                        refusing_count=len(h.refusing),
+                        unexcused=list(h.unexcused),
+                        partial=h.partial,
+                        detail=capped_detail(h) if visible is None else "",
+                    )
+                    for h in vault_privilege
+                ],
+            )
+        )
         # FIPS-provider attestation of the interpreter's ssl/_hashlib OpenSSL (report-only, #73 / ADR 0120):
         # metadata (a boolean + version string), never key material, never enforced.
         fips_mode, openssl_version = fips_attestation()
@@ -6075,6 +6107,7 @@ def create_app(
             loosenings=loosenings,
             loosenings_scope=loosenings_scope,
             store_privilege=store_privilege_view,
+            vault_privilege=vault_privilege_view,
             static_credential_hops=static_hops,
             static_credential_hops_scope=static_hops_scope,
             interpreter=interpreter_view,
@@ -14073,8 +14106,8 @@ def create_managed_app(
             # server principal), so the default single-node path is a log line and nothing else.
             # BACKLOG #2903 (ADR 0216, ASVS 13.2.2): then probe each Vault token the engine uses, with the
             # probe check-privileges runs and a client from the provider's own constructor, in the same
-            # try and so under the same teardown. Under [security].enforcement=enforce the root policy or any grant
-            # on an administrative path refuses unless [security].allow_over_granted_vault_token accepts
+            # try and so under the same teardown. Under [security].enforcement=enforce a grant in the refusing
+            # class (privilege_check.VAULT_REFUSING_CLASS) refuses unless [security].allow_over_granted_vault_token accepts
             # it (audited), and so does a probe failure that is not a network failure, a timeout or a
             # 403, which the opt-out does not lift; every other finding warns and audits
             # (vault_preflight_outcome). Every finding raises vault_privilege_warning, and a clean read
@@ -14098,7 +14131,8 @@ def create_managed_app(
                 )
             ).posture()
             if static_credential_settings is not None:
-                await run_vault_privilege_preflight(
+                # Vault BACKLOG #4851: kept for GET /security/posture, as the store's is above.
+                app.state.vault_privilege = await run_vault_privilege_preflight(
                     static_credential_settings,
                     store,
                     enforcing=_enforcing,

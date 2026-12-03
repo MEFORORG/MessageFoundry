@@ -837,10 +837,11 @@ INVENTORY: dict[str, frozenset[str]] = {
             "messagefoundry.store.keyprovider",
         }
     ),
-    # BACKLOG #305 (ASVS 13.2.2): check-privileges reads each Vault token's own policies and
-    # capabilities through the providers' own client builders (store_vault_client, the Transit
-    # cipher's and the KEK's required-path helpers), so it carries their TLS narrowing, anchor and
-    # cleartext refusal and builds no client of its own. tls_policy and keyprovider are imported only
+    # BACKLOG #305 (ASVS 13.2.2): check-privileges, and serve's startup preflight (vault BACKLOG
+    # #2903), read each Vault token's own policies and capabilities through a client each builds
+    # with the providers' own constructors (store_vault_client, the Transit cipher's and the KEK's
+    # required-path helpers), so it carries their TLS narrowing, anchor and cleartext refusal; it is
+    # a second client, not the provider's. tls_policy and keyprovider are imported only
     # to recognise the engine's fixed-text refusals (InsecureHopRefused, KeyProviderError). hashlib:
     # a SHA-256 digest of each Vault token, held in memory only to tell whether two hops hold the
     # same token, and never printed. No encrypt, decrypt, MAC or key load.
@@ -1753,7 +1754,8 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "hash:via messagefoundry.store.crypto",
         }
     ),
-    # BACKLOG #305: check-privileges digests each Vault token with SHA-256 to tell whether two hops
+    # BACKLOG #305: the privilege probe (check-privileges and serve's startup preflight) digests
+    # each Vault token with SHA-256 to tell whether two hops
     # hold the same token. An identity comparison held in memory, never printed or stored.
     "messagefoundry/privilege_probes.py": frozenset({"hash:hashlib.sha256"}),
     # BACKLOG #300: `_build_client` takes the Vault hop's narrowed context from
