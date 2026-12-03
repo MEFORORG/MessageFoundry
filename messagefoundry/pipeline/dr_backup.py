@@ -6925,7 +6925,8 @@ def _unspare_before_copy(item: Path) -> None:
 
 
 #: What :func:`_remove_placed_store` found: the placed store unlinked or gone, every attempt
-#: refused, or ``--to`` read as another file than the one the first refused attempt found there.
+#: refused, or ``--to`` read with an identity that did not match the one the first refused
+#: attempt found there, or that could not be compared with it.
 _PlacedRemoval = Literal["removed", "kept", "replaced"]
 
 
@@ -6936,9 +6937,13 @@ def _remove_placed_store(dest_store_path: Path) -> _PlacedRemoval:
     before that is logged. ``"kept"``, logged, where every attempt was refused, or the name is
     still there after the loop stopped unlinking it: its identity could not be read, or read inode
     0, as some volumes report for every file and Windows reports for a delete-pending one, so it
-    is unknown and never retried on, only read again in case the name goes. ``"replaced"``, logged
-    at ERROR, where ``--to`` read as another file than the one the first refused attempt found
-    there, or as any file after an inode-0 read: it may be another restore's store, which won the
+    is unknown and never retried on, only read again in case the name goes. After an inode-0
+    read, a later read that gives back the identity the first refused attempt found is only read
+    again too, and ends as ``"kept"`` where the name stays; the rollback then unlinks ``--to`` by
+    path after the staging teardown.
+    ``"replaced"``, logged at ERROR, where ``--to`` read with a known identity other than the one
+    the first refused attempt found there, or, where that first read was inode 0, with any known
+    identity, which then could not be compared: it may be another restore's store, which won the
     exclusive create, or this one's read under another identity, as a volume whose client mints
     inode numbers can answer, so it is neither unlinked again nor called removed.
 
@@ -6975,15 +6980,17 @@ def _remove_placed_store(dest_store_path: Path) -> _PlacedRemoval:
                     _log_unknown_identity(dest_store_path)
                 continue
             # After an unknown read, the same identity as the one refused still names no file
-            # this loop can be sure of, so it is only read again; any other is another file.
+            # this loop can be sure of, so it is only read again; any other known identity did
+            # not match the one refused, or, where none was known, could not be compared.
             if unknown and identity == placed:
                 continue
             if identity != placed:
                 log.error(
                     "the removal of the partially restored store at %s was refused (%s), and %s "
-                    "then read as another file than the one refused: it may be another restore's "
-                    "store, or this one's read under another identity, so the rollback does not "
-                    "remove it; check what is at %s before deleting anything there",
+                    "then read with an identity that did not match the one refused, or that could "
+                    "not be compared with it: it may be another restore's store, or this one's "
+                    "read under another identity, so the rollback does not remove it; check what "
+                    "is at %s before deleting anything there",
                     dest_store_path,
                     safe_exc(cast(OSError, refused)),  # `placed` is set only after a refusal
                     dest_store_path,
@@ -7053,18 +7060,21 @@ def _log_refused_before_gone(dest_store_path: Path, refused: OSError | None) -> 
 
 
 def _kept_at_dest(dest_store_path: Path | None, *, replaced: bool = False) -> str:
-    """The sentence naming a placed store a failed restore's rollback could not remove, or, where
-    ``replaced``, the file its retry read as another one (:func:`_remove_placed_store`)."""
+    """The sentence naming a placed store a failed restore's rollback could not remove, or could
+    not tell from the file at ``--to``, or, where ``replaced``, the file its retry read with an
+    identity that did not match, or could not be compared (:func:`_remove_placed_store`)."""
     if replaced:
         return (
-            f"the file at {dest_store_path} read as another file than the partially restored "
-            "store when the rollback retried its removal, so the rollback did not remove it: it "
-            f"may be another restore's store, so check what is at {dest_store_path} before "
-            "deleting anything there"
+            f"when the rollback retried its removal, the file at {dest_store_path} read with an "
+            "identity that did not match the partially restored store's, or that could not be "
+            "compared with it, so the rollback did not remove it: it may be another restore's "
+            f"store, so check what is at {dest_store_path} before deleting anything there"
         )
     return (
-        f"the partially restored store at {dest_store_path} could not be removed: "
-        "delete it by hand, or a retry refuses to overwrite it"
+        f"the partially restored store at {dest_store_path} could not be removed, or the "
+        "rollback could not tell whether the file there is that store: check what is at "
+        f"{dest_store_path} before deleting anything there; while a file is there a retry "
+        "refuses to overwrite it"
     )
 
 
