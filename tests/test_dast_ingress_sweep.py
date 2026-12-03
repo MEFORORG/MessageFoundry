@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,8 @@ from messagefoundry.mllpcodec import frame
 from messagefoundry.pipeline import Engine
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT, MLLPSource
+from scripts.security import dast_ingress_sweep as ingress_sweep
+from scripts.security.dast_auth_sweep import unwritten_verdict
 from scripts.security.dast_ingress_sweep import (
     _ISA_LEN,
     HEADER_ONLY_CASES,
@@ -61,6 +64,7 @@ from scripts.security.dast_ingress_target import (
     PLANES,
     ingress_target,
 )
+from tests.test_dast_policy_shape_5443 import _STDERR_ERRORS, _RaisingStream
 
 _REPO = Path(__file__).resolve().parents[1]
 _POLICY_PATH = _REPO / "scripts" / "security" / "dast-ingress-policy.json"
@@ -271,6 +275,140 @@ def test_a_blind_log_watch_exits_2(clean_run: tuple[int, dict[str, Any]]) -> Non
 
 def test_a_missing_policy_fails_closed(tmp_path: Path) -> None:
     assert main(["--policy", str(tmp_path / "absent.json")]) == 2
+
+
+def _stub_clean_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No live engine: the sweep hands back a receipt that judges clean, so only the reporting
+    order under test can change what is printed."""
+
+    def run(coro: Any) -> dict[str, Any]:
+        coro.close()  # never started: nothing is measured
+        return {"findings": [], "canary": None}
+
+    monkeypatch.setattr(ingress_sweep, "_run", run)
+    monkeypatch.setattr(ingress_sweep, "evaluate", lambda receipt, policy: (0, []))
+    monkeypatch.setattr(
+        ingress_sweep, "receipt_lines", lambda receipt, verdict: [f"## DAST ingress: {verdict}"]
+    )
+
+
+def test_no_verdict_is_reported_before_the_receipt_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BACKLOG #8278: a clean run whose receipt cannot be written printed and summarised PASS,
+    then exited 2. The receipt is written first now, so a failed write reports the measured lines
+    under a verdict that says the receipt is missing, never a bare PASS."""
+    _stub_clean_sweep(monkeypatch)
+    summary = tmp_path / "summary.md"
+    unwritable = tmp_path / "a-directory"
+    unwritable.mkdir()
+    argv = ["--policy", str(_POLICY_PATH), "--receipt", str(unwritable), "--summary", str(summary)]
+    assert main(argv) == 2
+    captured = capsys.readouterr()
+    assert "could not write" in captured.err
+    shown = f"## DAST ingress: {unwritten_verdict('PASS')}"
+    assert captured.out.splitlines() == [shown]
+    assert summary.read_text(encoding="utf-8").splitlines() == [shown]
+
+
+def test_a_reporting_crash_after_the_ingress_receipt_is_could_not_measure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A raise while reporting, after the receipt is on disk, exits 2 rather than 1 (which the
+    canary loop reads as a detection), and the receipt is rewritten to agree."""
+    _stub_clean_sweep(monkeypatch)
+
+    def broken(*, canary: str | None, code: int) -> str:
+        raise RuntimeError("synthetic\nsecond line")
+
+    monkeypatch.setattr(ingress_sweep, "annotation_level", broken)
+    out = tmp_path / "receipt.json"
+    assert main(["--policy", str(_POLICY_PATH), "--receipt", str(out)]) == 2
+    assert "synthetic%0Asecond line" in capsys.readouterr().err
+    assert json.loads(out.read_text(encoding="utf-8"))["verdict"] == (
+        "COULD NOT MEASURE (fail closed)"
+    )
+
+
+def test_any_raise_while_judging_the_ingress_run_is_could_not_measure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only KeyError, TypeError and ValueError were caught, so an AttributeError (a null policy
+    section whose ``.items()`` is read) crashed to exit 1, the FINDINGS code. It is 2 now."""
+    _stub_clean_sweep(monkeypatch)
+
+    def broken(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
+        raise AttributeError("synthetic")
+
+    monkeypatch.setattr(ingress_sweep, "evaluate", broken)
+    out = tmp_path / "receipt.json"
+    assert main(["--policy", str(_POLICY_PATH), "--receipt", str(out)]) == 2
+    assert not out.exists()
+
+
+def test_control_a_written_ingress_receipt_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Control: with the receipt written, the same stubbed run reports PASS and exits 0."""
+    _stub_clean_sweep(monkeypatch)
+    out = tmp_path / "receipt.json"
+    assert main(["--policy", str(_POLICY_PATH), "--receipt", str(out)]) == 0
+    assert "PASS" in capsys.readouterr().out
+    assert json.loads(out.read_text(encoding="utf-8"))["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize(("code", "verdict"), [(0, "PASS"), (1, "FINDINGS")])
+def test_an_ingress_receipt_holding_a_lone_surrogate_keeps_its_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, verdict: str
+) -> None:
+    """BACKLOG #8278: the ingress receipt is written as ASCII JSON, so a lone surrogate in it is
+    escaped rather than failing the write: the run keeps its verdict and exit code instead of
+    exiting 2 beside an empty receipt."""
+    _stub_clean_sweep(monkeypatch)
+
+    def run(coro: Any) -> dict[str, Any]:
+        coro.close()
+        return {"findings": [], "canary": None, "echo": "\ud800"}
+
+    monkeypatch.setattr(ingress_sweep, "_run", run)
+    monkeypatch.setattr(ingress_sweep, "evaluate", lambda receipt, policy: (code, []))
+    out = tmp_path / "receipt.json"
+    assert main(["--policy", str(_POLICY_PATH), "--receipt", str(out)]) == code
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["verdict"] == verdict
+    assert written["echo"] == "\ud800"
+
+
+@_STDERR_ERRORS
+@pytest.mark.parametrize("fired", [0, 3], ids=["blind", "detecting"])
+def test_a_raising_stderr_with_an_ingress_canary_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fired: int, error: type[Exception]
+) -> None:
+    """BACKLOG #8278: a stderr that raises while the run reports must not turn the canary's exit
+    into CPython's 1 beside a receipt, which the canary loop accepts as a detection. The run exits
+    2 and leaves a COULD NOT MEASURE receipt or none; a detecting canary's FINDINGS receipt is
+    rewritten."""
+    finding = {"detector": "reply", "plane": "mllp", "case": "synthetic", "detail": "no reply"}
+
+    def run(coro: Any) -> dict[str, Any]:
+        coro.close()  # never started: the stub's findings are all the canary's detector saw
+        return {
+            "findings": [dict(finding, case=f"c{i}") for i in range(fired)],
+            "canary": "no-reply",
+        }
+
+    monkeypatch.setattr(ingress_sweep, "_run", run)
+    monkeypatch.setattr(
+        ingress_sweep, "receipt_lines", lambda receipt, verdict: [f"## DAST ingress: {verdict}"]
+    )
+    monkeypatch.setattr(sys, "stderr", _RaisingStream(error))
+    out = tmp_path / "receipt.json"
+    argv = ["--policy", str(_POLICY_PATH), "--canary", "no-reply", "--receipt", str(out)]
+    assert main(argv) == 2
+    if fired or out.exists():
+        assert json.loads(out.read_text(encoding="utf-8"))["verdict"] == (
+            "COULD NOT MEASURE (fail closed)"
+        )
 
 
 @_LIVE
