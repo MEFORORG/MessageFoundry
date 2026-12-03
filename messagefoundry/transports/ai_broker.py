@@ -241,9 +241,8 @@ def _ai_endpoint_opener(
     slot holds one, keyed on the resolved anchor. A call whose anchor differs from the one held
     empties the slot first, then builds and holds the new one if its anchor narrows; so a build
     that raises leaves the slot empty, and a call whose anchor narrows nothing leaves it empty.
-    The slot is otherwise left as it was, at least by an assist call refused before it reaches
-    this function. Beyond the slot, at least the broker of an assist call in flight holds the
-    opener. Held, its context is a live hop as every connection's is, so ``loaded_crls`` records
+    An assist call refused before it reaches this function leaves the slot as it was. Beyond the
+    slot, at least the broker of an assist call in flight holds the opener. Held, its context is a live hop as every connection's is, so ``loaded_crls`` records
     the CRL it holds, the expiry monitor judges that copy, and ``crl_reload`` brings it current
     when the file is replaced. An opener that is no longer held keeps its ``loaded_crls`` record
     until it is garbage-collected. An opener and its handlers form a reference cycle, so only the
