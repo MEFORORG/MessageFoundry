@@ -6550,8 +6550,8 @@ jobs:
           # mount. Then a start with the CA copied onto the overlay, which must be refused, naming that
           # mount. It has no store volume or rig mount, so a refusal that names anything else may be
           # its empty store. The start after it, with the CA on its mount, is the pass.
-          engine run --rm --entrypoint sh messagefoundry:smoke -c \
-            "stat -f -c '%n %T 0x%t' / /syslog-ca; grep -E ' (/|/syslog-ca) r[ow],' /proc/self/mountinfo"
+          docker run --rm -v "$RUNNER_TEMP/syslog-ca:/syslog-ca:ro" --entrypoint sh messagefoundry:smoke -c \
+            "stat -f -c '%n %T 0x%t' / /syslog-ca; grep -E ' (/|/syslog-ca) r[ow],' /proc/self/mountinfo || true"
           engine create --name mefor-refused -e MEFOR_LOGGING_FORWARD_TLS_CA_FILE=/overlay-ca.pem \
             messagefoundry:smoke \
             serve --config /config --env dev --host 127.0.0.1 --port 8765

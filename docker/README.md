@@ -94,7 +94,9 @@ reads it off a running container and tries the write. What each entry means is i
 The engine **executes your config `*.py` as its service account**, so `_assert_safe_config_source`
 refuses a config dir or module that is **group/world-writable** *or* **owned by any uid other than
 root or the engine's own** (uid 10001). **Root-owned is the safer of the two owners**: the engine's own
-account then cannot rewrite the code it executes. Two ways to satisfy it:
+account then cannot rewrite the code it executes. Two ways to satisfy it. Neither covers trust
+anchors: a CA baked into the image is refused at `enforce`, so mount those
+([the overlay note under Residuals / gotchas](#residuals--gotchas)).
 
 **1. Bake config into a derived image (recommended; immutable, matches ADR 0017).**
 ```dockerfile

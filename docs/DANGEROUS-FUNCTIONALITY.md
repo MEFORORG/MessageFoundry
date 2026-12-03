@@ -626,7 +626,7 @@ into the process to call at least `mlock` and `munlock`, and `auth/anchor_path.p
 `linux_fstatfs_magic` reaches the same library on Linux to call `fstatfs64` or `fstatfs`.
 `restricted_file.linux_file_system_type` reads a key file's type through it, and the trust-anchor
 path check reads an anchor's through it where `/` is an overlay mount (vault BACKLOG #8509). Both
-reach it with `CDLL(None)`, which opens the process's own symbols and
+modules reach it with `CDLL(None)`, which opens the process's own symbols and
 loads no new library. One load takes a computed path: `tray/branding.py` opens the tray's own
 launcher with `LoadLibraryExW`, but as a data file, to read its version resource, so none of that
 file's code runs. Most sites declare argument and return types before the call, so a wrong-width

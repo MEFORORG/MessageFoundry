@@ -397,7 +397,8 @@ from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth.anchor_path import (
     LINK,
     MISSING_ENTRY,
-    OVERLAY_NOT_THE_ANCHOR,
+    OVERLAY_HOLDS_AN_ENTRY,
+    OVERLAY_TABLE_CHANGED,
     PAST_A_FILE,
     PATH,
     POSIX_TRUSTED_FS,
@@ -1869,6 +1870,17 @@ def _untrusted_mount(verdict: AnchorVerdict) -> ChainFinding | None:
     return next((f for f in found if not f.overlay_root), found[0] if found else None)
 
 
+#: The fix for a finding on an overlay ``/`` that stands although the table puts the anchor's file
+#: on another mount the check trusts, by the reason it stands for. Any other reason gets
+#: :data:`_OVERLAY_ROOT_PASS`.
+_OVERLAY_ROOT_REMEDY = {
+    OVERLAY_HOLDS_AN_ENTRY: "Point the setting at the file itself, or keep every link on its path "
+    "off the overlay.",
+    OVERLAY_TABLE_CHANGED: "Check again once no mount is being made or removed; the file need not "
+    "move for this.",
+}
+
+
 def _safe_posix_folder(verdict: AnchorVerdict) -> str:
     """The folder a POSIX fix suggests moving an anchor into where no mount finding stands. Where
     the overlay root rule passed over ``/``, a folder such as :data:`_POSIX_FOLDER` is on that
@@ -1942,16 +1954,16 @@ def _mount_fix(
     lines.append(
         "As it stands, at warn the anchor is used with a warning; at enforce it is refused."
     )
-    if any(
-        f.overlay_root and f.reason.endswith(OVERLAY_NOT_THE_ANCHOR)
-        for f in _findings(verdict, insecure=False)
-    ):
-        lines.append(
-            "The anchor's file is already on another mount the check trusts, so do not move it for "
-            "this: deal with what the finding on '/' says."
+    root = next((f for f in _findings(verdict, insecure=False) if f.overlay_root), None)
+    if root is not None:
+        # Another mount that blocks first is said above; the remedy for the overlay's own reason
+        # applies only where nothing else blocks.
+        remedy = (
+            None
+            if root is not mount
+            else next((v for k, v in _OVERLAY_ROOT_REMEDY.items() if root.reason.endswith(k)), None)
         )
-    elif _below_overlay_root(verdict):
-        lines.append(_OVERLAY_ROOT_PASS)
+        lines.append(remedy or _OVERLAY_ROOT_PASS)
     elif mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
     if mount.fstype == "overlay" or _below_overlay_root(verdict):

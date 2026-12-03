@@ -1156,15 +1156,13 @@ OVERLAY_TABLE_CHANGED = (
     "the mount table changed, or could not be read again, while the path was checked; check again "
     "once no mount is being made or removed"
 )
-#: The reasons that stand though the anchor's file is already on another mount the check trusts.
-OVERLAY_NOT_THE_ANCHOR = (OVERLAY_HOLDS_AN_ENTRY, OVERLAY_MOUNT_DISAGREES, OVERLAY_TABLE_CHANGED)
 
 
 def _overlay_root_stands(
     anchor: str,
     non_folders: list[str],
     fstype_fn: Callable[[str], tuple[str, str] | None],
-    opened_fn: Callable[[str], OpenedAnchorMount] | None,
+    opened_fn: Callable[[str], OpenedAnchorMount],
 ) -> str | None:
     """Conditions (c) to (f) of the overlay root rule :func:`posix_path_verdict` states, for a walk
     that ended on the regular file ``anchor`` with ``/`` on overlay: ``None`` when they all hold,
@@ -1176,10 +1174,9 @@ def _overlay_root_stands(
         mounted = fstype_fn(obj)
         if mounted is None or mounted[0] == "/":
             return OVERLAY_HOLDS_AN_ENTRY
-    opened = opened_fn(anchor) if opened_fn is not None else None
+    opened = opened_fn(anchor)
     if (
-        opened is None
-        or opened.table_id is None
+        opened.table_id is None
         or opened.opened_id != opened.table_id
         or opened.magic != POSIX_TRUSTED_FS_MAGIC[held[1]]
     ):
@@ -1478,7 +1475,7 @@ def posix_path_verdict(
             ChainFinding(cur, DIRECTORY, True, "the path names a directory, not a file")
         )
     overlay_passed = False
-    if regular is not None:
+    if regular is not None and opened_fn is not None:
         for i, finding in enumerate(findings):
             if finding.overlay_root:
                 # The overlay root rule this function's docstring states.

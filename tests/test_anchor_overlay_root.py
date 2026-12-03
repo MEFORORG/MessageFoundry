@@ -349,12 +349,33 @@ def test_a_fix_never_suggests_a_folder_on_the_overlay_the_rule_passed_over(
 def test_a_fix_does_not_move_an_anchor_that_is_already_on_a_trusted_mount(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Where the finding on ``/`` stands for another condition, the fix points at that reason."""
-    v = _host_verdict(monkeypatch, [("/", "overlay"), ("/srv", "ext4")], table_after="")
+    """Where the finding on ``/`` stands for a changed table, the fix says to check again, not to
+    move the file. Where the kernel disagrees with the table, the file may be on the overlay, so
+    the fix says where an anchor can pass."""
+    spec = AnchorSpec("t", "[x]", _ANCHOR, None, None, loads_verified_bytes=False)
+    for facts, again in (({"table_after": ""}, True), ({"magic": OVERLAY}, False)):
+        v = _host_verdict(monkeypatch, [("/", "overlay"), ("/srv", "ext4")], **facts)
+        fix = ta._indeterminate_fix(spec, ta.AnchorVerdict("ab" * 32, True, None, v.ok, v))
+        assert ("Check again once no mount" in fix) is again, fix
+        assert (ta._OVERLAY_ROOT_PASS in fix) is not again, fix
+
+
+def test_a_link_on_the_overlay_above_an_nfs_mount_still_says_where_to_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The NFS mount blocks first, so the fix names it and where an anchor can pass, not the
+    overlay's link remedy."""
+    v = _host_verdict(
+        monkeypatch,
+        [("/", "overlay"), ("/srv", "nfs"), ("/srv/pki", "ext4")],
+        anchor="/opt/l",
+        table={"/opt/l": (0, LNK)},
+        links={"/opt/l": _ANCHOR},
+    )
     spec = AnchorSpec("t", "[x]", _ANCHOR, None, None, loads_verified_bytes=False)
     fix = ta._indeterminate_fix(spec, ta.AnchorVerdict("ab" * 32, True, None, v.ok, v))
-    assert "already on another mount the check trusts" in fix, fix
-    assert ta._OVERLAY_ROOT_PASS not in fix, fix
+    assert "mount at '/srv' (nfs)" in fix and ta._OVERLAY_ROOT_PASS in fix, fix
+    assert "Point the setting at the file itself" not in fix, fix
 
 
 def test_a_foreign_link_in_a_sticky_folder_below_an_overlay_root_is_still_refused(
@@ -462,6 +483,7 @@ def test_a_caller_that_passes_no_host_facts_never_gets_the_rule() -> None:
         fstype_fn=lambda p: ap.mount_of(p, mounts),
     )
     assert v.ok is None and _mounts(v) == ["/"]
+    assert v.findings[0].reason.endswith("this check cannot vouch for")
 
 
 # --- the real kernel reads, on the Linux legs only -------------------------------------------------
@@ -480,7 +502,9 @@ def test_the_kernel_agrees_with_the_mount_table_about_a_real_file(tmp_path: Path
     mount_id = [row_id for row_id, mounted in rows if mounted == held][-1]
     opened_id, magic = ap._opened_mount(str(anchor))
     assert opened_id == mount_id
-    assert magic is not None and magic == ap.POSIX_TRUSTED_FS_MAGIC.get(held[1], magic)
+    if held[1] not in MAGIC:
+        pytest.skip(f"tmp_path is on {held[1]}, whose magic this test does not know")
+    assert magic == MAGIC[held[1]]
 
 
 @_linux_only
