@@ -2011,7 +2011,7 @@ def _no_such_base() -> LdapUnansweredError:
     )
 
 
-#: The two unjudged outcomes that count over the probes asked besides the referral: what makes
+#: The unjudged outcomes that count over the probes asked besides the referral: what makes
 #: ``alice``'s probe one, its audit action, the row field holding its count, the plan field, the
 #: latched message's property and the alert's reason.
 _COUNTED_OVER_ASKED = [

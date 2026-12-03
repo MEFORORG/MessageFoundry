@@ -12223,8 +12223,8 @@ class AuthService:
         insufficientAccessRights says the configured base, or the service account's right to read
         it, is wrong, not that the account is gone (:attr:`~reconcile.ProbeOutcome.MISCONFIGURED`),
         and so does a service-account bind the directory refused, invalidCredentials included
-        (BACKLOG #8161). It leaves that account unjudged: no strike and no revocation. A deleted or moved search base
-        refuses every account on every pass, so while it lasts nothing is revoked and the sessions
+        (BACKLOG #8161). It leaves that account unjudged: no strike and no revocation. A deleted or
+        moved search base refuses every account on every pass, so while it lasts nothing is revoked and the sessions
         run to the absolute cap. Before #3010 such a search read as "not found", which tripped the
         mass-revoke breaker on a large enough estate, and a plain outage would page nobody until
         it lasted ``[auth].ad_reconcile_outage_passes`` passes (BACKLOG #3709). So

@@ -334,22 +334,35 @@ def test_a_service_bind_refused_with_invalid_credentials_reads_as_misconfigured(
 
 
 @pytest.mark.parametrize(
-    ("operation", "code", "configuration"),
+    ("operation", "code", "bind", "configuration"),
     [
-        pytest.param("service-account bind", 49, True, id="service-bind-49"),
-        pytest.param("service-account bind", 52, False, id="service-bind-52-outage"),
-        pytest.param("service-account bind", 8, False, id="service-bind-8-judged-nothing"),
-        pytest.param("user search", 49, False, id="search-49"),
-        pytest.param("user search", 32, True, id="search-32"),
+        pytest.param("service-account bind", 49, True, True, id="service-bind-49"),
+        pytest.param("service-account bind", 52, True, False, id="service-bind-52-outage"),
+        pytest.param("service-account bind", 8, True, False, id="service-bind-8-judged-nothing"),
+        # The caller's flag decides, never the label.
+        pytest.param("service-account bind", 49, False, False, id="label-without-flag-49"),
+        pytest.param("user search", 49, False, False, id="search-49"),
+        pytest.param("user search", 32, False, True, id="search-32"),
     ],
 )
 def test_only_a_refused_service_bind_adds_invalid_credentials_to_the_configuration_codes(
-    operation: str, code: int, configuration: bool
+    operation: str, code: int, bind: bool, configuration: bool
 ) -> None:
     """Item 1 widens the misconfigured reading for a refused service bind only: an outage code
-    still reads as unavailable, and a code 49 on an operation that is not a bind is no refusal."""
-    bind = operation == "service-account bind"
+    still reads as unavailable, and a code 49 the caller did not name a bind is no refusal."""
     assert ldap_module._unanswered(operation, code, bind=bind).configuration is configuration
+
+
+def test_a_refused_service_bind_keeps_its_reading_through_a_copy_and_a_pickle() -> None:
+    """``refused_bind`` is restored from ``__dict__``, so a copied or pickled refusal still reads
+    as misconfigured rather than falling back to unavailable (BACKLOG #8161)."""
+    import copy
+    import pickle
+
+    refused = ldap_module._unanswered("service-account bind", 49, bind=True)
+    for again in (copy.copy(refused), pickle.loads(pickle.dumps(refused))):  # noqa: S301
+        assert isinstance(again, LdapUnansweredError)
+        assert again.refused_bind and again.configuration and again.code == 49
 
 
 _CONFIGURATION = "which refused the bind; the engine reads it as a fault in the configuration"

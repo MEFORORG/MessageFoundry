@@ -1043,7 +1043,8 @@ def _refuse_unanswered(
     **The cost, named.** Neither reading revokes, so a code that recurs on every pass, such as a
     deleted search base, stops offboarding and the role re-diff for as long as it lasts. A
     configuration code alerts on every pass it answers, and a pass where nothing else answered
-    aborts as ``directory_misconfigured``. Any other code reads as an outage, which pages only once
+    aborts as ``directory_misconfigured``, and so does a service-account bind refused with
+    invalidCredentials (BACKLOG #8161). Any other code reads as an outage, which pages only once
     it lasts ``[auth].ad_reconcile_outage_passes`` passes (BACKLOG #3709).
     This warns once per operation and code, and the text carries no directory text: the code,
     ldap3's name for it and the operation, never the diagnostic message the directory sent.
@@ -1055,8 +1056,8 @@ def _refuse_unanswered(
     ``answers`` is a parameter so an operation whose answers differ, such as a bind, can reuse this
     with its own set; ``bind`` names the operation the service-account bind, which sets both the
     refusal's wording and its reading as a fault in the configuration (:func:`_unanswered`), so no
-    other operation passes it. A referral is refused first, as a referral, whatever ``answers`` holds, so
-    the reconciler still reads it as referred (BACKLOG #2538).
+    other operation passes it. A referral is refused first, as a referral, whatever ``answers``
+    holds, so the reconciler still reads it as referred (BACKLOG #2538).
     """
     from ldap3.core.results import RESULT_SUCCESS  # lazy, like every ldap3 import here
 
