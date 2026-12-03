@@ -3923,7 +3923,7 @@ def test_a_swapped_destination_is_reported_and_never_called_removed(
     assert dest.read_bytes() == swapped[0]
     named = [m for m in errors if str(dest) in m and "another restore" in m]
     assert named, errors
-    assert str(dest) in err and "before deleting anything there" in err, err
+    assert dr_backup._kept_at_dest(dest, replaced=True) in err, err
     assert dr_backup._kept_at_dest(dest) not in err, err
     assert not any("delete both by hand" in m or "delete it by hand" in m for m in named), named
 
@@ -3950,7 +3950,8 @@ def test_a_known_identity_after_an_inode_zero_read_is_another_file(
     assert removal.unlinks == 1, removal.unlinks
     assert dest.read_bytes() == swapped[0]
     assert any(str(dest) in m and "another restore" in m for m in errors), errors
-    assert "before deleting anything there" in err, err
+    assert dr_backup._kept_at_dest(dest, replaced=True) in err, err
+    assert dr_backup._kept_at_dest(dest) not in err, err
 
 
 def test_a_staged_copy_spared_beside_a_swapped_destination_is_emptied(
@@ -4033,3 +4034,99 @@ def test_a_failed_first_read_after_a_refusal_logs_that_refusal(
     else:
         assert dest.exists()
         assert dr_backup._kept_at_dest(dest) in err, err
+
+
+@pytest.mark.parametrize("vanished_read", [1, 2], ids=["first-read", "retry-read"])
+@pytest.mark.parametrize("by_path", ["refused", "removes"])
+def test_a_vanished_read_of_a_store_still_there_is_retried_by_path_and_named(
+    tmp_path, key_b64, capsys, vanished_read, by_path
+) -> None:
+    # BACKLOG #8251, the Lander's hold. A read of --to that raised FileNotFoundError while the
+    # store was still there, as a share blip on Windows can, counted the store removed, so the
+    # rollback skipped its later removal by path and the refusal did not name --to. The rest of
+    # the rollback now checks --to again after such a read, as main's did after a refused unlink.
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        if n == vanished_read:
+            raise FileNotFoundError(2, "the share blinked", str(dest))
+        return read()
+
+    # Every unlink inside the loop is refused; the later removal by path is refused or not.
+    removal, dest, err, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, lambda n: n is not None or by_path == "refused"
+    )
+    assert removal.reads == vanished_read, removal.reads  # positive control: that read vanished
+    if by_path == "refused":
+        assert dest.exists()
+        assert any("left a store behind" in m and str(dest) in m for m in errors), errors
+        assert dr_backup._kept_at_dest(dest) in err, err
+    else:
+        assert not dest.exists()
+
+
+def _identity_read(
+    identity: str,
+) -> Callable[[int, Callable[[], os.stat_result], Path], os.stat_result]:
+    """An ``answer`` for :class:`_PlacedRemovalProbe` that reads --to as it is, or as inode 0."""
+
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        return read() if identity == "known" else _zero_identity(read())
+
+    return answer
+
+
+def _assert_worded_for(line: str, dest: Path, identity: str) -> None:
+    """``line`` asks to check --to first only where the retry read its identity as unknown."""
+    check = f"check what is at {dest} before deleting anything there"
+    if identity == "known":
+        assert "delete both by hand" in line and check not in line, line
+    else:
+        assert check in line and "may be a second name" in line, line
+        assert "delete both by hand" not in line, line
+
+
+@pytest.mark.parametrize("identity", ["known", "inode-0"])
+def test_the_rollback_failed_line_asks_for_a_check_only_where_the_identity_is_unknown(
+    tmp_path, key_b64, capsys, identity
+) -> None:
+    # BACKLOG #8251, the Lander's hold. After reads of inode 0 the rollback cannot tell whether the
+    # file at --to is still this restore's store, so the staged copy may be no second name for it,
+    # and "delete both by hand" could delete another restore's store.
+    def extra(mp: pytest.MonkeyPatch) -> None:
+        _restore_staging_that_cannot_be_removed(mp)
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", (0.0,))
+        _hold(mp, _is_staged_store)
+
+    _, dest, _, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, _identity_read(identity), lambda n: True, extra
+    )
+    assert dest.exists()
+    (line,) = [m for m in errors if "rollback could not remove the placed store" in m]
+    _assert_worded_for(line, dest, identity)
+    (staging,) = dest.parent.glob("mefor-restore-*")
+    shutil.rmtree(staging)
+
+
+@pytest.mark.parametrize("identity", ["known", "inode-0"])
+def test_the_rollback_line_for_a_spared_copy_asks_for_a_check_only_where_the_identity_is_unknown(
+    tmp_path, key_b64, capsys, identity
+) -> None:
+    # BACKLOG #8251, the Lander's hold. Where the failure handler raised before it handled the
+    # staged copy, the rollback's own line names that copy, worded as the handler's would be.
+    def drop_fails(item: Path) -> bool:
+        raise RuntimeError("synthetic failure in the rollback handler")
+
+    def extra(mp: pytest.MonkeyPatch) -> None:
+        _hold(mp, _is_staged_store)  # the placement's own unlink of the staged name is refused
+        mp.setattr(dr_backup, "_drop_staged_name", drop_fails)
+
+    _, dest, _, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, _identity_read(identity), lambda n: True, extra
+    )
+    assert dest.exists()
+    (line,) = [m for m in errors if "rollback left a store behind" in m]
+    # The sentence for --to already asks for the check, so only the staged copy's part is read.
+    head, beside = line.split("; the staged copy", 1)  # positive control: the copy is named
+    assert dr_backup._kept_at_dest(dest) in head, head
+    _assert_worded_for(beside, dest, identity)
+    for staging in dest.parent.glob("mefor-restore-*"):
+        shutil.rmtree(staging)
