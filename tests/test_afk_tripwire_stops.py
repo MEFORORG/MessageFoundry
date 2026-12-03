@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -83,9 +84,7 @@ CLAUDE_MD = "\n".join(
 
 
 @pytest.fixture
-def sb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sandbox:
-    # A child inherits this process's environment, so a value set outside the tests may not reach it.
-    monkeypatch.delenv(SWITCH, raising=False)
+def sb(tmp_path: Path) -> Sandbox:
     return make_sandbox(tmp_path)
 
 
@@ -2668,10 +2667,11 @@ def test_a_quoted_operator_after_dashes_is_still_a_path(sb: Sandbox, word: str) 
         pytest.param("if ($a) { git commit -m x docs/a.md } ElseIf ($b) { 'no' }", id="elseif"),
         pytest.param("do { git commit -m x docs/a.md } while ($false)", id="while"),
         pytest.param("do { git commit -m x docs/a.md } until ($true)", id="until"),
+        pytest.param("Invoke-Command { git commit -m x docs/a.md } -ArgumentList y", id="argument"),
     ],
 )
-def test_a_powershell_keyword_after_a_block_is_no_path(sb: Sandbox, command: str) -> None:
-    # Finding 7: the keyword became a path no one knows, and had the whole index judged.
+def test_a_word_after_a_powershell_block_is_no_path(sb: Sandbox, command: str) -> None:
+    # Finding 7: the word became a path no one knows, and had the whole index judged.
     repo = _staged(sb, "scripts/hooks/g.ps1")
     _write(repo, "docs/a.md", "b\n")
     assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
@@ -2684,46 +2684,56 @@ def test_a_powershell_keyword_after_a_block_is_no_path(sb: Sandbox, command: str
         pytest.param(
             "try { 'a' } catch { git commit -m x } finally { 'z' }", "PowerShell", id="in-catch"
         ),
+        pytest.param("if ($a) { 'a' } git commit -m x", "PowerShell", id="after-a-block"),
         pytest.param("git commit -m x docs/a.md catch", "PowerShell", id="no-block-before"),
         pytest.param("{ git commit -m x docs/a.md } catch", "Bash", id="bash-word"),
     ],
 )
-def test_a_block_keyword_hides_no_commit(sb: Sandbox, command: str, tool: str) -> None:
+def test_a_block_s_close_hides_no_commit(sb: Sandbox, command: str, tool: str) -> None:
     repo = _staged(sb, "scripts/hooks/g.ps1")
     _write(repo, "docs/a.md", "b\n")
     assert _denied(_run(sb, command, tool=tool, cwd=repo)), command
 
 
-def _record_line(code: str, out: str) -> str:
-    """What Get-StopRecordLine, taken from the hook's own text, says of a decision.ps1 run."""
+def _record_lines(*runs: dict[str, Any] | None) -> list[str]:
+    """What Get-StopRecordLine, taken from the hook's own text, says of each decision.ps1 run."""
     script = (
+        "Set-StrictMode -Version Latest; "
         "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
-        f"'{STOPS}', [ref]$null, [ref]$null); "
+        "$env:T_STOPS, [ref]$null, [ref]$null); "
         "$f = $ast.Find({ $args[0] -is "
         "[System.Management.Automation.Language.FunctionDefinitionAst] -and "
         "$args[0].Name -eq 'Get-StopRecordLine' }, $true); "
         ". ([scriptblock]::Create($f.Extent.Text)); "
-        f"Get-StopRecordLine ([pscustomobject]@{{ Code = {code}; Out = '{out}'; Err = '' }})"
+        "foreach ($r in ($env:T_RUNS | ConvertFrom-Json)) { Get-StopRecordLine $r }"
     )
     proc = subprocess.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "T_STOPS": str(STOPS), "T_RUNS": json.dumps(runs)},
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=60,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    return proc.stdout.strip()
+    return proc.stdout.splitlines()
 
 
 def test_a_record_child_killed_at_the_deadline_is_not_called_unrecorded() -> None:
     # Finding 11: decision.ps1 can have spooled its record when the deadline ends it.
+    logged = "LOGGED d20260101T000000000-abcdef spooled"
     known = "Recorded as tripwire d20260101T000000000-abcdef in the decision log."
-    assert _record_line("$null", "LOGGED d20260101T000000000-abcdef spooled") == known
-    assert _record_line("0", "LOGGED d20260101T000000000-abcdef spooled") == known
-    killed = _record_line("$null", "")
-    assert "may or may not be recorded" in killed and "Not recorded" not in killed
-    assert _record_line("1", "") == "Not recorded: decision.ps1 wrote no record."
+    killed_after, ended, killed, unread, failed = _record_lines(
+        {"Code": None, "Out": logged},
+        {"Code": 0, "Out": logged},
+        {"Code": None, "Out": ""},
+        None,
+        {"Code": 1, "Out": ""},
+    )
+    assert killed_after == ended == known
+    assert "may or may not be recorded" in killed and killed == unread
+    assert failed == "Not recorded: decision.ps1 wrote no record."
     body = STOPS.read_text(encoding="utf-8").split("function Write-StopRecord", 1)[1]
     call = body.split("\nfunction ", 1)[0]
     # The child's output is read even when the deadline ends it, and inside the record's deadline.

@@ -315,8 +315,14 @@ class Sandbox:
 
     def env(self, **extra: str) -> dict[str, str]:
         # MEFOR_COORD_ROOT would point a child at a real shared root, and KORUS_AGENT=codex would
-        # move its seat lookup to the Codex box. A test that wants either passes it in `extra`.
-        dropped = {"CLAUDE_CODE_REMOTE", "MEFOR_COORD_ROOT", "KORUS_AGENT"}
+        # move its seat lookup to the Codex box. MEFOR_AFK_TRIPWIRE_STOPS would turn on the tripwire
+        # hook's deny mode. A test that wants one passes it in `extra`.
+        dropped = {
+            "CLAUDE_CODE_REMOTE",
+            "MEFOR_COORD_ROOT",
+            "KORUS_AGENT",
+            "MEFOR_AFK_TRIPWIRE_STOPS",
+        }
         env = {k: v for k, v in os.environ.items() if k not in dropped}
         env["PATH"] = str(self.shim) + os.pathsep + env.get("PATH", "")
         env["FAKE_GH_STATE"] = str(self.state_path)
