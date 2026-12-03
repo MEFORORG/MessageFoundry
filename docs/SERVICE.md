@@ -85,7 +85,14 @@ It refuses to build into a root that already exists, so it never upgrades in pla
 the root. NSSM is fetched and checked before the build, so a refused `-NssmPath` or `-NssmDir`, or
 a failed download, leaves no root. When a step after the build fails, such as the service
 registration, re-run with `-EngineWheel` left out to use the root it built.
-`-RequirementsLock` defaults to `requirements.lock` beside the wheel. `-BasePython` defaults to the first `python` on `PATH`; `Get-EngineBuildProblem` in the script lists what it
+`-RequirementsLock` defaults to `requirements.lock` beside the wheel. **That lock is exported with
+every extra** (`uv export --all-extras`), so a root built from it also holds the development tools
+and PySide6, and holds more than the release's SBOM, which inventories the runtime lock
+`docker/locks/requirements-core.lock`. The installer keeps that default, and the gap is open on the
+ledger (BACKLOG #4597). A build from the runtime lock alone, passed as `-RequirementsLock` with its
+hash, has not been run. **The build has no offline route** (BACKLOG #4597): it reads no wheelhouse,
+mirror or proxy, so a host that cannot reach `pypi.org` cannot build a root with `-EngineWheel`.
+`-BasePython` defaults to the first `python` on `PATH`; `Get-EngineBuildProblem` in the script lists what it
 refuses there, at least a launcher, a shim, a venv's interpreter, a Python older than 3.14 and
 one anyone but administrators can write. The installer installs the engine wheel only. Install
 the web console wheel by hand if the service serves `/ui`, then reset the owner as below.
@@ -195,6 +202,30 @@ Override any of them, e.g.:
 ```
 
 The install script is idempotent — re-running it reconfigures the existing service.
+
+**`-DataDir` must be a folder of its own** (BACKLOG #6309, #4594). The lockdown grants the service
+account Modify on it, inherited by everything below, so the installer refuses, before it changes
+anything, a `-DataDir` that is a junction, a link or a mounted volume, or sits below one, and a
+`-DataDir` that is the engine's install root, a folder above it or a folder inside it, or that is or
+holds `-NssmDir`. Point it at another folder, such as the default. The lockdown also removes the
+broad principals from the entries the `logs` folder and each file and folder already in it carry
+themselves, and names in a warning anything else it leaves there. It skips and names a link or a
+hard-linked file. It changes nothing else already in the data directory: the engine sets some of
+those entries itself, such as a read for Users on its generated certificate. **`-ServiceName` takes at most 255 characters**, the longest registry key
+name (BACKLOG #5997).
+
+### Reinstall over an existing service
+
+**A reinstall refuses while the service's environment holds a variable the installer does not
+write** (BACKLOG #6310). A reinstall rewrites the program and its arguments, but not the service's
+environment: NSSM's `AppEnvironment` and `AppEnvironmentExtra` under `Parameters` in the service's
+registry key, and the service's own `Environment` value on that key. So an override set there by
+hand would outlive a reinstall. The installer names each such variable, never its value, and
+changes nothing. It does not count the two it writes, `MEFOR_SECRETS_DIRECTORY` and
+`MEFOR_CUSTODY_DIRECTORY`, or `MEFOR_STORE_KEY_PROVIDER`, which it reads as an input. Either remove
+the ones you no longer want, editing the value in the registry as
+[Start / stop / status](#start--stop--status) shows and keeping those three, or re-run with `-KeepServiceEnvironment` to keep them as they
+are; the installer then names each one it kept in a warning.
 
 ### Configure off-box log forwarding before the first start
 
@@ -478,6 +509,12 @@ new wheel into the install root, then **restart** (elevated):
 Restart-Service MessageFoundry
 curl.exe --cacert C:\ProgramData\MessageFoundry\api-generated-cert.pem https://127.0.0.1:8765/health
 ```
+
+**This recipe skips the build's controls** (BACKLOG #4597). At least: nothing checks the wheel
+against a pinned SHA-256; the dependencies are not installed with `--require-hashes`; pip reads its
+configuration files, `PIP_` variables and index as your shell has them, and unpacks in your own
+temp folder; and no `pip check` runs. For an update with those controls, stop the service, delete
+the root and build it again with `-EngineWheel`.
 
 Install the release's `requirements.lock` first when its dependencies changed, then reset the
 owner as

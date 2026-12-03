@@ -518,6 +518,7 @@ def test_the_custody_directory_check_accepts_a_named_one_and_never_says_remove(
         "Get-LockPathProblem",
         "Get-ReparsePointAncestor",
         "Get-OtherServiceNamingPath",
+        "Test-PathAtOrInside",
         "ConvertTo-NormalPath",
         "ConvertTo-EngineStripped",
         "Get-EnvironmentListValue",

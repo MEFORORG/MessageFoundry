@@ -1378,7 +1378,12 @@ _BROAD = {
     "S-1-5-32-546": "Guests",
 }
 
-_ACL_FNS = ["Set-SecureDataDirAcl", "Get-WellKnownBroadSids", "Get-BroadAclResidue"]
+_ACL_FNS = [
+    "Set-SecureDataDirAcl",
+    "Set-DataDirTreeAcl",
+    "Get-WellKnownBroadSids",
+    "Get-BroadAclResidue",
+]
 
 _windows_only = pytest.mark.skipif(
     not sys.platform.startswith("win"), reason="icacls / Windows DACLs"
@@ -4107,7 +4112,9 @@ def test_the_secrets_directory_path_rule(tmp_path: Path) -> None:
   }} | ConvertTo-Json -Compress
 """
     got = json.loads(
-        _ok(_extract(_SCRIPT, ["Get-LockPathProblem"], body), tmp_path).strip().splitlines()[-1]
+        _ok(_extract(_SCRIPT, ["Get-LockPathProblem", "Test-PathAtOrInside"], body), tmp_path)
+        .strip()
+        .splitlines()[-1]
     )
     assert got["absent"] == "", got
     assert got["absentStrict"], "CONTROL FAILED: without -AllowMissing an absent path passed"
@@ -4193,6 +4200,7 @@ def test_a_junction_above_the_secrets_directory_is_named(tmp_path: Path) -> None
 
 _SHARER_FUNCTIONS = [
     "Get-OtherServiceNamingPath",
+    "Test-PathAtOrInside",
     "ConvertTo-EngineStripped",
     "ConvertTo-NormalPath",
     "Get-EnvironmentListValue",
