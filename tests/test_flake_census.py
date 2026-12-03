@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -781,3 +782,69 @@ def test_fails_and_untouched_count_runs_not_jobs_or_parameters() -> None:
     }
     (row,) = mod.run_census(FakeSource([_run(1)], jobs, logs, {}), "x", frozenset()).rows
     assert (row.failures, row.untouched) == (1, 1)
+
+
+# --- failure signatures and the gh retry (shared with scripts/ci/queue_evictions.py) ------------
+
+
+def test_parse_log_records_each_ids_first_signature() -> None:
+    parsed = mod.parse_log(
+        _log(
+            f"FAILED {_FLAKY}[a] - AssertionError: first",
+            f"FAILED {_FLAKY}[a] - second",
+            "FAILED tests/t.py::u",
+        )
+        + "\n2026-11-29T10:01:03Z [gw1] node down: worker 'gw1' crashed while running 'tests/c.py::k'"
+    )
+    assert dict(parsed.signatures) == {
+        f"{_FLAKY}[a]": "AssertionError: first",
+        "tests/c.py::k": mod.CRASH_SIGNATURE,
+    }
+    assert parsed.ids == (f"{_FLAKY}[a]", "tests/t.py::u", "tests/c.py::k")
+
+
+def _completed(code: int, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(["gh"], code, out, err)
+
+
+def test_gh_retries_a_gateway_error_a_bounded_number_of_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    sleeps: list[float] = []
+    replies = [_completed(1, err="gh: Bad Gateway (HTTP 502)"), _completed(0, out='{"ok": 1}')]
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return replies.pop(0)
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    gh = mod.Gh("o/r", sleep=sleeps.append)
+    assert gh._call("repos/o/r/x") == {"ok": 1}
+    assert sleeps == [1.0]
+
+    calls.clear()
+    sleeps.clear()
+    replies[:] = [_completed(1, err="gh: (HTTP 503)")] * (mod.GH_RETRIES + 1)
+    with pytest.raises(RuntimeError):
+        gh._call("repos/o/r/x")
+    assert len(calls) == mod.GH_RETRIES + 1
+    assert sleeps == [float(2**n) for n in range(mod.GH_RETRIES)]
+
+    calls.clear()
+    replies[:] = [_completed(1, err="gh: Not Found (HTTP 404)")]
+    with pytest.raises(RuntimeError):
+        gh._call("repos/o/r/x")
+    assert len(calls) == 1
+
+
+def test_gh_reads_logs_with_escape_sequences_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        return _completed(0, out="log text")
+
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    assert mod.Gh("o/r").log(5) == "log text"
+    assert seen[0][:3] == ["gh", "api", "--allow-escape-sequences"]

@@ -150,6 +150,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -199,6 +200,10 @@ PAGE = 100
 #: The commits and compare APIs list at most this many files on their first page. A list this long
 #: may be cut off, so it is not trusted to say a file was NOT touched.
 FILES_PAGE_CAP = 300
+#: A ``gh api`` call that fails with a gateway error is retried at most this many times.
+GH_RETRIES = 3
+#: gh's stderr for a gateway error GitHub may clear on a retry, for example ``(HTTP 502)``.
+_TRANSIENT = re.compile(r"\bHTTP 50[234]\b")
 
 #: Jobs that cannot fail a run: ci.yml's ``timing-quarantine`` job is ``continue-on-error``, so its
 #: failure says nothing about why the run went red. Matched on the name up to its matrix suffix.
@@ -242,7 +247,9 @@ _TIMESTAMP = re.compile(r"\A\d{4}-\d\d-\d\dT[0-9:.]+Z ")
 _SUMMARY_START = "short test summary info"
 #: A summary line. The node id is ``<file>.py::<test>``, or the bare ``<file>.py`` pytest prints for
 #: a collection error (``ERROR tests/test_x.py - ImportError: ...``).
-_SUMMARY_LINE = re.compile(r"\A(?:FAILED|ERROR) (?P<node>\S+\.py(?:::.+?)?)(?: - .*)?\Z")
+_SUMMARY_LINE = re.compile(r"\A(?:FAILED|ERROR) (?P<node>\S+\.py(?:::.+?)?)(?: - (?P<msg>.*))?\Z")
+#: The signature recorded for a node id read from xdist's crash line, which carries no message.
+CRASH_SIGNATURE = "xdist worker crashed while running it"
 #: A summary-block line SHAPED like a failure entry: the parser's positive floor (see
 #: :class:`ParsedLog`).
 _SUMMARY_SHAPED = re.compile(r"\A(?:FAILED|ERROR)\b")
@@ -279,6 +286,9 @@ class ParsedLog:
 
     ids: tuple[str, ...]
     reported: bool
+    #: ``(node id, message)`` for each id that carried one: the text after `` - `` on its first
+    #: summary line, or :data:`CRASH_SIGNATURE`. It is log text, so untrusted; print it escaped.
+    signatures: tuple[tuple[str, str], ...] = ()
 
 
 def parse_log(log: str) -> ParsedLog:
@@ -291,6 +301,7 @@ def parse_log(log: str) -> ParsedLog:
     suite twice in one step and a test that failed in both passes is still one failure of that job.
     """
     seen: dict[str, None] = {}
+    signatures: dict[str, str] = {}
     in_summary = reported = False
     for raw in log.splitlines():
         line = _TIMESTAMP.sub("", _ANSI.sub("", raw)).rstrip()
@@ -302,10 +313,15 @@ def parse_log(log: str) -> ParsedLog:
             in_summary = False
         if in_summary and _SUMMARY_SHAPED.match(line):
             reported = True
-        found = (_SUMMARY_LINE.match(line) if in_summary else None) or _CRASHED.match(line)
+        summary = _SUMMARY_LINE.match(line) if in_summary else None
+        found = summary or _CRASHED.match(line)
         if found:
-            seen.setdefault(normalise_node(found.group("node").strip()), None)
-    return ParsedLog(tuple(seen), reported)
+            node = normalise_node(found.group("node").strip())
+            seen.setdefault(node, None)
+            message = (summary.group("msg") or "").strip() if summary else CRASH_SIGNATURE
+            if message:
+                signatures.setdefault(node, message)
+    return ParsedLog(tuple(seen), reported, tuple(signatures.items()))
 
 
 def parse_failed_ids(log: str) -> list[str]:
@@ -421,6 +437,17 @@ def first_failed_step(job: Mapping[str, object]) -> str:
     return "(no failed step recorded)"
 
 
+def no_test_id_key(job: Mapping[str, object], ids: Sequence[str] | None) -> str:
+    """The row key of a blamed job whose log named no test: its first failed step, marked
+    ``(job cancelled)``, or else ``(log unreadable)`` when ``ids`` is None."""
+    step = first_failed_step(job)
+    if str(job.get("conclusion") or "").lower() == _CANCELLED:
+        step += " (job cancelled)"
+    elif ids is None:
+        step += " (log unreadable)"
+    return f"[no test id] {step}"
+
+
 def failures_for_run(
     run: Mapping[str, object],
     jobs: Iterable[Mapping[str, object]],
@@ -452,12 +479,7 @@ def failures_for_run(
         raw_id = job.get("id")
         ids = ids_by_job.get(raw_id) if isinstance(raw_id, int) else None
         if not ids:
-            step = first_failed_step(job)
-            if str(job.get("conclusion") or "").lower() == _CANCELLED:
-                step += " (job cancelled)"
-            elif ids is None:
-                step += " (log unreadable)"
-            found.append(failure(name, f"[no test id] {step}", "", False, False))
+            found.append(failure(name, no_test_id_key(job, ids), "", False, False))
             continue
         for node in ids:
             key, param = group_key(node)
@@ -654,23 +676,37 @@ def _page(payload: object, key: str, path: str) -> tuple[list[dict[str, object]]
 class Gh:
     """The live source, through the ``gh`` CLI and its auth."""
 
-    def __init__(self, repo: str | None) -> None:
+    def __init__(self, repo: str | None, sleep: Callable[[float], None] = time.sleep) -> None:
         self.slug = repo or ":owner/:repo"
+        self._sleep = sleep
         # Runs share head commits (a schedule run and the push before it, a re-run), so one
         # commit or compare payload is fetched once per census.
-        self._files: dict[str, frozenset[str] | None] = {}
+        self._files: dict[str, tuple[Mapping[str, object], ...] | None] = {}
 
-    def _call(self, path: str, *, raw: bool = False) -> object:
-        cmd = ["gh", "api", path]
+    def _run_gh(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run ``cmd``, retrying up to :data:`GH_RETRIES` times on a gateway error.
+
+        Only a reply whose stderr names HTTP 502, 503 or 504 is retried, after 1, 2, 4... seconds;
+        any other failure, and the last attempt's, is returned as it came.
+        """
+        attempt = 0
+        while True:
+            # Fixed argv, no shell. UTF-8 is explicit because the locale codec on Windows is
+            # cp1252, which garbles step names that carry an em dash and raises on some bytes.
+            out = subprocess.run(  # noqa: S603  # nosec B603
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180
+            )
+            if out.returncode == 0 or attempt == GH_RETRIES or not _TRANSIENT.search(out.stderr):
+                return out
+            self._sleep(float(2**attempt))
+            attempt += 1
+
+    def _call(self, path: str, *, raw: bool = False, args: Sequence[str] = ()) -> object:
+        cmd = ["gh", "api", path, *args]
         if raw:
             # A job log carries ANSI colour codes, which gh refuses to print without this flag.
             cmd.insert(2, "--allow-escape-sequences")
-        # Fixed argv, no shell; the only variable part is the operator-supplied --repo. UTF-8 is
-        # explicit because the locale codec on Windows is cp1252, which garbles step names that
-        # carry an em dash and raises on some bytes.
-        out = subprocess.run(  # noqa: S603  # nosec B603
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180
-        )
+        out = self._run_gh(cmd)
         if out.returncode != 0:
             raise RuntimeError(
                 f"gh api {path} failed ({out.returncode}): {out.stderr.strip()[:300]}"
@@ -741,11 +777,17 @@ class Gh:
             return None
         else:
             path = f"repos/{self.slug}/commits/{head}"
+        entries = self.file_entries(path)
+        return None if entries is None else frozenset(str(e["filename"]) for e in entries)
+
+    def file_entries(self, path: str) -> tuple[Mapping[str, object], ...] | None:
+        """The ``files`` entries of the commits or compare reply at ``path``, read once per path,
+        or None where they cannot say a file was NOT touched (see :meth:`_read_entries`)."""
         if path not in self._files:
-            self._files[path] = self._read_files(path)
+            self._files[path] = self._read_entries(path)
         return self._files[path]
 
-    def _read_files(self, path: str) -> frozenset[str] | None:
+    def _read_entries(self, path: str) -> tuple[Mapping[str, object], ...] | None:
         try:
             payload = self._call(path)
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -756,11 +798,13 @@ class Gh:
         # or at the page cap: neither can say a file was NOT touched.
         if not isinstance(files, list) or not files or len(files) >= FILES_PAGE_CAP:
             return None
-        names = [f.get("filename") if isinstance(f, dict) else None for f in files]
         # A malformed entry might be the touched file: the whole list is then unknown.
-        if not all(isinstance(name, str) and name for name in names):
+        if not all(
+            isinstance(f, dict) and isinstance(f.get("filename"), str) and f["filename"]
+            for f in files
+        ):
             return None
-        return frozenset(str(name) for name in names)
+        return tuple(files)
 
 
 @dataclass
