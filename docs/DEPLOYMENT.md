@@ -1083,11 +1083,13 @@ a PHI instance with **no** allow-list populated, and `block_unlisted_outbound` n
   `check_dimse_tls_exposure`, `check_http_tls_exposure`, and `check_tcp_tls_exposure` (raw-TCP **and** X12,
   shipped in PR #558) — each refuses a non-loopback bind without TLS, on the same paths and with the
   same effect as the MLLP guard: all four run through one function, `check_inbound_tls_exposure`.
-  All four treat a bind host as loopback by matching it, as written, against the literal set
-  `_LOOPBACK_HOSTS` in that module, not against an address range. So, for example, an MLLP or HTTP
-  bind on `127.0.0.2` is judged off loopback, and a bind on `localhost`, which the set holds, passes
-  whatever that name resolves to. HTTP's separate peer-control gate, `check_http_intake_auth`, uses
-  the CIDR-aware `is_loopback_hop_host` instead. raw-TCP/X12 are
+  All four, HTTP's separate peer-control gate `check_http_intake_auth`, and the DICOM SCP's own
+  peer-control check judge a bind host by one predicate, `is_loopback_hop_host` in
+  `config/tls_policy.py`, so one spelling cannot pass one gate and be refused by another (BACKLOG
+  #6027). It reads all of `127.0.0.0/8`, `::1` and their IPv4-mapped forms as loopback, and the name
+  `localhost` in any case, whatever that name resolves to; it never resolves DNS, so any other name,
+  and a spelling such as `localhost.`, `[::1]` or one with surrounding space, is judged off loopback.
+  An unset or blank host is judged as the `127.0.0.1` each listener then binds. raw-TCP/X12 are
   plaintext-only, so for them the supported passes include loopback and `--allow-insecure-bind` (or its
   config twin `[security].require_encryption_for_remote = false`) under the clamp below. OS
   firewall/segmentation is still worth doing, but it clears none of these gates. So every inbound

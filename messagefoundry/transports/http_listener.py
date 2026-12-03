@@ -1834,7 +1834,9 @@ class HttpSource(SourceConnector):
             # A chain a trusted CA signed, carrying a subject nobody allow-listed under THAT CA — an
             # AUTHORIZATION failure, and deliberately distinct from the 401 above (deny-by-default).
             return self._unlisted_refusal(peer)
-        self._note_intake_success(peer)
+        # Not noted as authenticated, as the MLLP allowlist does not note its listed senders: a
+        # listed certificate never reads the global arm, so the note would only exempt an unlisted
+        # certificate from the same address from it (BACKLOG #6627 item 3).
         return None
 
     def _unlisted_refusal(self, peer: tuple[str, ...]) -> HttpRequestError:

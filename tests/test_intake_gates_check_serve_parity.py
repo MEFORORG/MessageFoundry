@@ -21,7 +21,6 @@ Synthetic values only; every certificate is generated here.
 from __future__ import annotations
 
 import ssl
-import time
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +47,7 @@ from messagefoundry.pipeline.wiring_runner import (
     check_inbound_revocation,
     check_inbound_tls_exposure,
 )
+from messagefoundry.transports.dicom import DicomScpSource
 from messagefoundry.transports.http_listener import HttpRequestError, HttpSource
 from tests.test_api_tls import _dn, _new_ca, _pem, _self_signed
 from tests.test_inbound_http_intake_auth import (
@@ -202,6 +202,25 @@ def test_every_loopback_spelling_passes_every_gate(ctype: ConnectorType, host: s
     check_http_intake_auth(source, "ib", posture=_ENFORCING)
 
 
+@pytest.mark.parametrize("host", ["127.0.0.2", "LOCALHOST", "::ffff:127.0.0.2", ""])
+def test_the_dicom_scp_peer_check_reads_loopback_as_the_gates_do(host: str) -> None:
+    """The SCP's own construction-time peer-control check must not refuse, as remote, a bind the
+    DIMSE exposure gate passed as loopback."""
+    source = Source(
+        type=ConnectorType.DIMSE, settings={"ae_title": "MF_SCP", "host": host, "port": 0}
+    )
+    check_inbound_tls_exposure(source, "ib", allow_insecure_bind=False, posture=_ENFORCING)
+    DicomScpSource(source)
+
+
+def test_the_dicom_scp_peer_check_still_refuses_a_remote_bind() -> None:
+    source = Source(
+        type=ConnectorType.DIMSE, settings={"ae_title": "MF_SCP", "host": "10.0.0.1", "port": 0}
+    )
+    with pytest.raises(ValueError, match="non-loopback"):
+        DicomScpSource(source)
+
+
 @pytest.mark.parametrize("host", ["localhost.", "[::1]", "10.0.0.1", "0.0.0.0", " 127.0.0.1"])
 def test_a_spelling_that_is_not_proven_loopback_is_refused_by_both_http_gates(host: str) -> None:
     """The control: a spelling the shared predicate reads as remote is refused by both HTTP gates."""
@@ -246,6 +265,16 @@ def test_a_listed_sender_is_admitted_when_the_global_arm_is_spent() -> None:
     unlisted = src._authorize_peer_cert(_writer(_peercert("stranger.example"), der), "10.0.0.9")
     assert isinstance(unlisted, HttpRequestError) and unlisted.status == 403
     assert src._authorize_peer_cert(_writer(_peercert("partner.example"), der), "10.0.0.1") is None
+
+
+def test_a_listed_sender_does_not_exempt_its_address_from_the_global_arm() -> None:
+    """A listed certificate is not noted as authenticated, so an unlisted certificate from the same
+    address still meets the spent global arm, as the MLLP allowlist reads it."""
+    src, der = _mtls_source(_IntakeRateLimiter(per_peer=100, glob=1))
+    assert src._authorize_peer_cert(_writer(_peercert("partner.example"), der), "10.0.0.1") is None
+    src._authorize_peer_cert(_writer(_peercert("stranger.example"), der), "10.0.0.9")
+    same = src._authorize_peer_cert(_writer(_peercert("stranger.example"), der), "10.0.0.1")
+    assert isinstance(same, HttpRequestError) and same.status == 429
 
 
 def test_an_unlisted_sender_still_meets_the_spent_global_arm() -> None:
@@ -319,6 +348,14 @@ def test_a_codec_that_raises_a_bare_unicode_error_gives_no_echo() -> None:
     assert wiring_runner._header_segment(b"MSH|^~\\&|A|B\rPID|1\r", "undefined") == ""
 
 
+@pytest.mark.parametrize("codec", ["hex", "base64", "zlib", "rot13", "quopri"])
+def test_a_long_header_under_a_non_text_codec_gives_no_echo(codec: str) -> None:
+    """An MSH past the scan goes through the incremental decoder, which does not refuse a codec
+    that is not a text encoding as bytes.decode does."""
+    raw = b"MSH|" + b"A" * wiring_runner._UNLISTED_SENDER_HEADER_SCAN_BYTES
+    assert wiring_runner._header_segment(raw, codec) == ""
+
+
 def test_a_cut_through_a_multibyte_character_keeps_the_echo() -> None:
     """An MSH longer than the scan, cut inside a two-byte character, still echoes its first part."""
     cap = wiring_runner._UNLISTED_SENDER_HEADER_SCAN_BYTES
@@ -335,29 +372,36 @@ def test_a_cut_through_a_multibyte_character_keeps_the_echo() -> None:
 
 
 def test_the_success_record_never_grows_past_its_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full of live peers, a new one is not recorded: no peer still inside its window is evicted,
+    so a flood of authenticating addresses cannot push a partner back onto the global arm (AC-19)."""
     monkeypatch.setattr(wiring_runner, "_INTAKE_SUCCESS_KEEP_MAX", 4)
     limiter = _IntakeRateLimiter(per_peer=100, glob=1)
     for n in range(10):
         limiter.note_success(f"10.0.0.{n}")
-    assert len(limiter._succeeded) <= 4
-    # The newest stay exempt from the global arm; the oldest gave way.
+    assert len(limiter._succeeded) == 4
     limiter.charge_failure("attacker")
-    assert limiter.check("10.0.0.9")
-    assert not limiter.check("10.0.0.0")
+    assert limiter.check("10.0.0.0")
+    assert not limiter.check("10.0.0.9")
 
 
-def test_a_refreshed_peer_is_kept_over_an_older_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(wiring_runner, "_INTAKE_SUCCESS_KEEP_MAX", 3)
-    limiter = _IntakeRateLimiter(per_peer=100, glob=1)
-    for peer in ("a", "b", "c", "a", "d"):
-        limiter.note_success(peer)
-    assert set(limiter._succeeded) == {"a", "c", "d"}
-
-
-def test_expired_peers_are_pruned_before_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_recorded_peer_is_refreshed_at_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [1000.0]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    limiter = _IntakeRateLimiter(per_peer=100, glob=1, window_seconds=60.0)
+    monkeypatch.setattr(wiring_runner, "_INTAKE_SUCCESS_KEEP_MAX", 3)
+    limiter = _IntakeRateLimiter(per_peer=100, glob=1, clock=lambda: clock[0])
+    for peer in ("a", "b", "c"):
+        limiter.note_success(peer)
+    clock[0] += 30.0
+    limiter.note_success("a")
+    limiter.note_success("d")
+    assert list(limiter._succeeded) == ["b", "c", "a"]
+    clock[0] += 31.0  # b and c have expired; a, refreshed, has not
+    limiter.note_success("d")
+    assert list(limiter._succeeded) == ["a", "d"]
+
+
+def test_expired_peers_are_pruned_before_the_cap() -> None:
+    clock = [1000.0]
+    limiter = _IntakeRateLimiter(per_peer=100, glob=1, window_seconds=60.0, clock=lambda: clock[0])
     limiter.note_success("a")
     limiter.note_success("b")
     clock[0] += 61.0

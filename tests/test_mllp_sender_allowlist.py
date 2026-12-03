@@ -1332,6 +1332,33 @@ async def test_the_runner_wires_the_allowlist_seams_at_start(
         await asyncio.wait_for(runner.stop(), timeout=10.0)
 
 
+class _UnrenderableCertWriter:
+    """A sender whose verified certificate ``ssl`` cannot render (a long Registered ID OID)."""
+
+    def get_extra_info(self, name: str) -> Any:
+        if name != "ssl_object":
+            return None
+
+        class _Ssl:
+            def getpeercert(self, binary_form: bool = False) -> object:
+                raise ssl.SSLError("unsupported name in certificate")
+
+        return _Ssl()
+
+
+def test_a_certificate_ssl_cannot_render_is_unlisted(tmp_path: Path) -> None:
+    """BACKLOG #6627 item 2: the error is a refusal through the charged, audited path, never an
+    exception escaping into the per-connection handler."""
+    named = _ca("Partner CA")
+    source = MLLPSource(
+        Source(
+            type=ConnectorType.MLLP,
+            settings=_settings(tmp_path, [named[0]], {_issuer(named): [SUBJECT]}),
+        )
+    )
+    assert source._sender_listed(_UnrenderableCertWriter()) is False  # type: ignore[arg-type]
+
+
 def test_the_allowlist_refuses_tls_renegotiation(tmp_path: Path) -> None:
     """The certificate is checked once, after the handshake, so a TLS 1.2 renegotiation must not be
     able to swap it afterwards. The control: a bare mTLS listener's context is left as it was.

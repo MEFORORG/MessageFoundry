@@ -442,8 +442,17 @@ class _IntakeRateLimiter:
     sharding each shard counts separately, making the effective ceiling N x limit for N shards.
     """
 
-    def __init__(self, *, per_peer: int, glob: int, window_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        *,
+        per_peer: int,
+        glob: int,
+        window_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._window = window_seconds
+        #: The success record's clock. The two failed-attempt windows keep their own.
+        self._clock = clock
         self._per_peer = SlidingWindowRateLimiter(
             per_key=per_peer, glob=0, window_seconds=window_seconds
         )
@@ -452,8 +461,8 @@ class _IntakeRateLimiter:
             if glob
             else None
         )
-        #: Oldest first: :meth:`note_success` re-inserts a peer it refreshes, so the front is always
-        #: the stalest entry and pruning reads only the front (BACKLOG #6774).
+        #: Oldest first: :meth:`note_success` moves a peer it refreshes to the end, so the front is
+        #: always the stalest entry and pruning reads only the front (BACKLOG #6774).
         self._succeeded: OrderedDict[str, float] = OrderedDict()
 
     def check(self, peer: str) -> bool:
@@ -476,24 +485,29 @@ class _IntakeRateLimiter:
     def note_success(self, peer: str) -> None:
         """Record ``peer`` as authenticated now. Amortised constant time, and never more than
         :data:`_INTAKE_SUCCESS_KEEP_MAX` entries (BACKLOG #6774): expired entries are dropped from
-        the front as it goes, and past the cap the least recently authenticated peer gives way, which
-        only returns it to the global arm a peer with no record already meets."""
-        now = time.monotonic()
+        the front as it goes. A peer already recorded is refreshed. While the record is full of
+        peers still inside their window, a new peer is not recorded: evicting a live one would
+        hand it back to the global arm, the AC-19 lockout the record exists to prevent, while
+        leaving the new one out only treats it as any unrecorded peer is treated."""
+        now = self._clock()
         succeeded = self._succeeded
-        succeeded.pop(peer, None)
         cutoff = now - self._window
         while succeeded:
-            oldest, stamp = next(iter(succeeded.items()))
-            if stamp > cutoff and len(succeeded) < _INTAKE_SUCCESS_KEEP_MAX:
+            oldest = next(iter(succeeded))
+            if succeeded[oldest] > cutoff:
                 break
             del succeeded[oldest]
+        if peer in succeeded:
+            succeeded.move_to_end(peer)
+        elif len(succeeded) >= _INTAKE_SUCCESS_KEEP_MAX:
+            return
         succeeded[peer] = now
 
     def _authenticated_recently(self, peer: str) -> bool:
         stamp = self._succeeded.get(peer)
         if stamp is None:
             return False
-        if time.monotonic() - stamp > self._window:
+        if self._clock() - stamp > self._window:
             del self._succeeded[peer]
             return False
         return True
@@ -1408,6 +1422,10 @@ def _header_segment(raw: bytes, encoding: str) -> str:
             return prefix[: min(breaks)].decode(encoding)
         if len(raw) <= _UNLISTED_SENDER_HEADER_SCAN_BYTES:
             return prefix.decode(encoding)
+        # bytes.decode refuses a codec that is not a text encoding; the incremental decoder does
+        # not, so it is refused here the same way, by the attribute bytes.decode reads.
+        if not getattr(codecs.lookup(encoding), "_is_text_encoding", True):
+            return ""
         return codecs.getincrementaldecoder(encoding)("strict").decode(prefix, final=False)
     except (UnicodeError, LookupError):
         return ""
@@ -7492,7 +7510,7 @@ class RegistryRunner:
                     # below (backlog drains), exactly like a DR-filtered listener. No-op (byte-identical)
                     # when auto_start is True — every normal connection. Both flags are read through
                     # inbound_listener_starts, the predicate the offline build check uses to pick the
-                    # listeners it runs the exposure gates on (vault BACKLOG #2622 item 1).
+                    # listeners it runs the listener gates on (vault BACKLOG #2622 item 1, #6026).
                     # DR run-profile (#61, ADR 0048): a below-threshold inbound LISTENER is NOT bound
                     # (no source.start) — but its router + transform workers are still spawned below, so
                     # any crash-recovered ingress/routed backlog carried in the (cold-restored) store
@@ -9147,7 +9165,7 @@ class RegistryRunner:
         ``env_values`` defaults to the runner's own. A dry run passes the values it re-read, so it
         checks them without making them the live graph's (vault BACKLOG #2596).
 
-        ``now`` pins the schedule clock the exposure gates' predicate reads
+        ``now`` pins the schedule clock the listener gates' predicate reads
         (:meth:`listener_bind_predicate`); ``None`` reads the clock.
 
         Synchronous, for a caller that is not on a serving event loop; one that is awaits
@@ -9204,7 +9222,7 @@ class RegistryRunner:
             posture=self._hop_posture,
             trust_anchor_policy=self._trust_anchor_policy,
             allow_insecure_bind=self._allow_insecure_bind,
-            # The exposure gates run on the listeners this runner would bind, read against its live
+            # The listener gates run on the listeners this runner would bind, read against its live
             # state. A reload calls this under its lock; a dry run does not, and
             # listener_bind_predicate says why that window is accepted (vault BACKLOG #3063 item 5).
             exposure_gated=lambda ic: ic.name in gated,
@@ -16396,7 +16414,8 @@ def build_check_registry(
     the engine already accepted; ``messagefoundry check`` has no such flag and passes the
     setting half alone. The default ``False`` is the strict side: it refuses, never admits.
 
-    ``exposure_gated`` picks the inbound listeners those four gates run on. ``None`` means
+    ``exposure_gated`` picks the inbound listeners those four gates run on, and with them the
+    revocation and HTTP peer-control gates (BACKLOG #6026). ``None`` means
     :func:`inbound_listener_starts`, the deployed-and-auto-start test engine start applies, which is
     all an offline caller (``check``, ``connection``) can know. A live runner passes
     :meth:`RegistryRunner.listener_bind_predicate`. A listener the gates skip meets
@@ -16531,7 +16550,7 @@ def _build_check_connectors(
                     allow_insecure_bind=allow_insecure_bind,
                     posture=posture,
                 )
-                check_inbound_revocation(source_cfg, ic.name, posture=posture)
+                check_inbound_revocation(source_cfg, ic.name, posture=posture, binding=False)
                 check_http_intake_auth(source_cfg, ic.name, posture=posture)
             except WiringError as exc:
                 raise WiringError(f"{exc} {_build_check_exposure_tail(ic.name)}") from exc
@@ -16984,7 +17003,7 @@ def _inbound_revocation_gap_permitted(*, posture: HopPosture | None) -> bool:
 
 
 def check_inbound_revocation(
-    source: Source, name: str, *, posture: HopPosture | None = None
+    source: Source, name: str, *, posture: HopPosture | None = None, binding: bool = True
 ) -> None:
     """Exposed-gate sibling (BACKLOG #1005, ASVS 12.1.4 band B1): refuse an mTLS listener that
     verifies client certificates but checks NO revocation, on an enforcing instance
@@ -17022,8 +17041,10 @@ def check_inbound_revocation(
         # Nothing to warn about: the operator took responsibility. AUDIT only the crossing the
         # attestation actually bought (an enforcing instance would otherwise have refused), the
         # condition RevocationHopGuard.enforce_construction audits on the outbound side. The Source
-        # validator guarantees the reason is present.
-        if posture is not None and posture.enforcing:
+        # validator guarantees the reason is present. Only where the listener binds: the build
+        # check (``binding=False``) binds nothing, so recording a crossing there would count binds
+        # that never happened (BACKLOG #6026).
+        if binding and posture is not None and posture.enforcing:
             log_attested_crossing(
                 log,
                 crossing="mTLS listener that checks no client-certificate revocation bound",
@@ -17059,8 +17080,9 @@ def check_inbound_revocation(
 def inbound_listener_starts(ic: InboundConnection) -> bool:
     """Whether engine start binds ``ic``'s listener, by its declared lifecycle flags: deployed
     (#233, ADR 0111) and auto-start (#115). :meth:`RegistryRunner.start` applies it before the DR
-    filter, and the offline build check runs the inbound exposure gates only where it holds (vault
-    BACKLOG #2622 item 1). An operator can still start an ``auto_start = false`` listener at run time,
+    filter, and the offline build check runs the inbound listener gates only where it holds: the
+    exposure gates (vault BACKLOG #2622 item 1), the revocation gate and the HTTP peer-control gate
+    (BACKLOG #6026). An operator can still start an ``auto_start = false`` listener at run time,
     and that start runs the same gates."""
     return ic.deployed and ic.auto_start
 
@@ -17076,12 +17098,14 @@ class _ListenerSkip(Enum):
 
 
 def _build_check_exposure_tail(name: str) -> str:
-    """What the build check adds to an inbound exposure refusal (vault BACKLOG #2622 item 1). Start
-    isolates the one listener and brings the rest up (ADR 0031); the build check refuses the whole
-    config, so a reload, promote, connection edit or DR activation stops on this one listener.
+    """What the build check adds to an inbound listener gate's refusal: an exposure refusal (vault
+    BACKLOG #2622 item 1), a revocation refusal or an HTTP peer-control refusal (BACKLOG #6026).
+    Start isolates the one listener and brings the rest up (ADR 0031); the build check refuses the
+    whole config, so a reload, promote, connection edit or DR activation stops on this one listener.
 
-    It follows the gate's own text, which names ``serve --allow-insecure-bind``; ``check`` and
-    ``connection`` key their note on that flag. What each setting does when the listener is
+    It follows the gate's own text. An exposure refusal's names ``serve --allow-insecure-bind``, and
+    ``check`` and ``connection`` key their note on that flag; the other two name no flag, so that
+    note does not follow them. What each setting does when the listener is
     started is the meaning ``docs/SECURITY.md`` Table B gives (vault BACKLOG #3063 item 10)."""
     return (
         f"The build check refuses the whole config while {name!r} would be bound; engine start "

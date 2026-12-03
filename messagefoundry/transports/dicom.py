@@ -101,6 +101,7 @@ from messagefoundry.config.tls_policy import (
     harden_crl_check,
     harden_kex_groups,
     harden_verify_flags,
+    is_loopback_hop_host,
     relax_verify_expiry,
     resolve_trust_anchor,
     skips_validity_period,
@@ -299,11 +300,6 @@ _RJ_RESULT_TRANSIENT = 0x02
 _RJ_SOURCE_PRESENTATION = 0x03
 _RJ_REASON_TEMPORARY_CONGESTION = 0x01
 _RJ_REASON_LOCAL_LIMIT = 0x02
-
-#: Loopback bind interfaces that need no peer controls (the common dev/single-box case). A literal
-#: set; the runner's listener gates read ``config.tls_policy.is_loopback_hop_host`` instead
-#: (BACKLOG #6027), which accepts at least every spelling here.
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
 
 #: A refused peer address earns one WARNING per this many seconds, however often it is refused
 #: (vault BACKLOG #2583). A refused connection costs the peer nothing, so a line per refusal would let
@@ -2170,7 +2166,10 @@ class DicomScpSource(SourceConnector):
         # yet names this half; #2622 holds it until one does.
         mtls_on = flag_from_settings(s, "tls") and bool(s.get("tls_ca_file"))
         allowlist_on = allowlist_restricts(self._source_ip_allowlist)
-        if self._host not in _LOOPBACK_HOSTS and not (allowlist_on or mtls_on):
+        # A loopback bind needs no peer controls (the common dev/single-box case). Judged by the
+        # predicate the runner's listener gates read, so a spelling they pass as loopback is not
+        # refused here as remote (BACKLOG #6027).
+        if not is_loopback_hop_host(self._host) and not (allowlist_on or mtls_on):
             unpaired = (
                 " You set calling_ae_allowlist, but an AE Title is asserted by the caller and cannot be"
                 " verified, so it no longer satisfies this gate alone (BACKLOG #316) — keep it as a"

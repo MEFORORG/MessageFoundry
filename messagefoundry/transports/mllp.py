@@ -2829,7 +2829,11 @@ class MLLPSource(SourceConnector):
         ssl_object = writer.get_extra_info("ssl_object")
         try:
             peercert = ssl_object.getpeercert() if ssl_object is not None else None
-        except ValueError:  # ssl's "handshake not done": nothing verified, so refuse
+        except (ssl.SSLError, ValueError):
+            # ValueError is ssl's "handshake not done": nothing verified. SSLError is a verified
+            # certificate ssl cannot render, such as one with a long Registered ID OID (BACKLOG
+            # #6627 item 2). Either way it is refused through the charged, audited refusal, never
+            # left to escape into the per-connection handler, which neither charges nor audits.
             return False
         if not peercert:
             return False
