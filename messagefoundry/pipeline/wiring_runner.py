@@ -15309,7 +15309,7 @@ class RegistryRunner:
         before the current deadline passes share it, so an unordered lane's batch does not double
         the delay per row. A lane a per-lane worker drains gets one wake per new deadline, as
         :meth:`_arm_retry` gives a re-pended row; the pooled dispatcher parks on the deadline
-        returned."""
+        returned. Each held row gets ``last_error`` and a ``failed`` event, as a charged one does."""
         line = self._failed.get(("outbound", name))
         now = time.time()
         entry = self._store_fault_hold_delay.get(name)
@@ -15328,7 +15328,11 @@ class RegistryRunner:
             if line is not None:
                 step = min(delay * 2, _STORE_FAULT_HOLD_MAX_SECONDS)
                 self._store_fault_hold_delay[name] = (line, step, deadline)
-        await self.store.reschedule_claimed(ids, deadline)
+        # Recorded as the charging path records it, last_error and a 'failed' event per row, so a
+        # held row's history still shows each hold; only the attempt is not spent.
+        failure = self.outbound_failed(name)
+        detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
+        await self.store.reschedule_claimed(ids, deadline, error=detail)
         self._note_released(ids)
         if new and self._per_lane_delivery(name) and self._per_lane_wake:
             wake = max(0.0, deadline - now) + _RETRY_WAKE_SLACK_SECONDS

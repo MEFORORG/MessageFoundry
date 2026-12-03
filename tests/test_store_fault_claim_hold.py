@@ -247,6 +247,37 @@ async def test_each_hold_doubles_the_delay_to_its_cap(
         await runner.stop()
 
 
+async def test_each_hold_is_recorded_in_the_row_s_history(
+    store: MessageStore, tmp_path: Path, judged: None, long_backoff: None
+) -> None:
+    """A held row's history still shows each hold, as a charged one does: ``last_error`` names the
+    start failure and each hold writes a ``failed`` event, while the attempts stay unspent."""
+    runner, _faulty = _store_stopped(store, tmp_path)
+    await runner.start()
+    try:
+        assert runner.failed_on_store_fault("outbound", "OUT")
+        later = time.time() + 3600.0
+        mid = await store.enqueue_message(
+            channel_id="IB_X", raw=_ADT, deliveries=[("OUT", _ADT)], now=later
+        )
+        for _ in range(2):
+            head = await store.claim_next_fifo("OUT", now=later + 10_000.0)
+            assert head is not None
+            await runner._hold_store_fault_claim("OUT", [head.id])
+        [row] = await store.outbox_for(mid)
+        assert (row["status"], row["attempts"]) == ("pending", 0)
+        assert str(row["last_error"]).startswith("outbound failed to start: ")
+        held = [e for e in await store.events_for(mid) if e["event"] == "failed"]
+        assert len(held) == 2
+        assert all(e["destination"] == "OUT" for e in held)
+        assert all(
+            str(e["detail"]).startswith("held, attempt not charged: outbound failed to start: ")
+            for e in held
+        )
+    finally:
+        await runner.stop()
+
+
 async def test_a_lane_a_reload_dropped_is_not_held(
     store: MessageStore, tmp_path: Path, judged: None
 ) -> None:

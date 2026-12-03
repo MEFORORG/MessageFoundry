@@ -16701,17 +16701,51 @@ class MessageStore:
             await self._commit()
 
     async def reschedule_claimed(
-        self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
+        self,
+        ids: Sequence[str],
+        next_attempt_at: float,
+        now: float | None = None,
+        *,
+        error: str | None = None,
     ) -> None:
         """Re-pend never-dispatched INFLIGHT rows with a DURABLE backoff — the pooled T17 head-fault
         path (ADR 0070 fix A; see the base protocol for the full contract). Identical to
         :meth:`release_claimed`'s attempts undo (``attempts=MAX(attempts-1,0)``, status inflight→
         pending, ``updated_at=now``) but sets ``next_attempt_at`` to the supplied backoff deadline so
         the faulting head reads **not-due** and the sweep arms an exact timer instead of re-readying it
-        ~4×/s. FIFO-neutral (``rowid`` never re-minted); ``status='inflight'``-guarded + idempotent."""
+        ~4×/s. FIFO-neutral (``rowid`` never re-minted); ``status='inflight'``-guarded + idempotent.
+        An ``error`` is recorded per re-pended row, as the base contract says (vault BACKLOG #5147)."""
         now = time.time() if now is None else now
         id_list = list(dict.fromkeys(ids))
         if not id_list:
+            return
+        if error is not None:
+            error = safe_text(error)  # PHI chokepoint (#120)
+            async with _writer_guard(self._db, self._lock):
+                for outbox_id in id_list:
+                    row = await self._row(outbox_id)
+                    if row is None or row["status"] != OutboxStatus.INFLIGHT.value:
+                        continue
+                    await self._db.execute(
+                        "UPDATE queue SET status=?, attempts=MAX(attempts-1, 0), next_attempt_at=?,"
+                        " last_error=?, updated_at=? WHERE id=? AND status=?",
+                        (
+                            OutboxStatus.PENDING.value,
+                            next_attempt_at,
+                            await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                            now,
+                            outbox_id,
+                            OutboxStatus.INFLIGHT.value,
+                        ),
+                    )
+                    await self._event(
+                        row["message_id"],
+                        "failed",
+                        row["destination_name"],
+                        f"held, attempt not charged: {error}",
+                        now,
+                    )
+                await self._commit()
             return
         async with _writer_guard(self._db, self._lock):
             for i in range(0, len(id_list), _RELEASE_CHUNK):

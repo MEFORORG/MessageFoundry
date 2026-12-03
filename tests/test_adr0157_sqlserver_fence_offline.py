@@ -81,7 +81,8 @@ _EXPECTED: dict[str, tuple[int, int]] = {
     "claim_fifo_heads": (1, 0),
     # --- Writes that return a row to PENDING: deliberately UNGUARDED (C1). ---
     "release_claimed": (1, 0),
-    "reschedule_claimed": (1, 0),
+    # Two: the bulk re-pend, and the per-row one that records an error (vault BACKLOG #5147).
+    "reschedule_claimed": (2, 0),
     "reset_stale_inflight": (1, 0),
     # --- TERMINAL resolves: fail-OPEN guarded through _resolve_guard (Inc 3). ---
     "dead_letter_now": (1, 1),
