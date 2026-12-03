@@ -5084,6 +5084,33 @@ async def test_attachment_release_standalone_and_idempotent(store) -> None:
     assert await _a_refcount(store, ref) is None
 
 
+async def test_attachment_concurrent_releases_of_one_message_decref_once(store) -> None:
+    """BACKLOG #5695: concurrent releases naming the same message must decref its attachment
+    once between them, so a sibling message's reference keeps the document."""
+    ref = await store.put_attachment(_A_CHUNKS, "application/pdf")
+    mid = await store.enqueue_ingress(channel_id="IB", raw="MSH|skel", attachment_refs=[ref])
+    sibling = await store.enqueue_ingress(channel_id="IB", raw="MSH|sib", attachment_refs=[ref])
+    assert await _a_refcount(store, ref) == 2
+    await asyncio.gather(*(store.release_message_attachments(mid) for _ in range(4)))
+    assert await _a_refcount(store, ref) == 1
+    assert await _a_joins(store, mid) == 0 and await _a_joins(store, sibling) == 1
+    assert "".join(await _a_read(store, ref)) == _A_DOC
+
+
+@pytest.mark.parametrize("n_chunks", [4, 5])
+async def test_attachment_read_pages_a_multi_page_document(
+    store, monkeypatch: pytest.MonkeyPatch, n_chunks: int
+) -> None:
+    """BACKLOG #5728: the paged read returns every chunk in order across page boundaries, at an
+    exact multiple of the page and past one."""
+    from messagefoundry.store import sqlserver as sqlserver_mod
+
+    monkeypatch.setattr(sqlserver_mod, "_ATTACHMENT_READ_PAGE", 2)
+    chunks = [f"UEFHRQ=={n}::" for n in range(n_chunks)]
+    ref = await store.put_attachment(chunks, "application/pdf")
+    assert await _a_read(store, ref) == chunks
+
+
 async def test_attachment_dead_row_keeps_through_body_purge(store) -> None:
     ref = await store.put_attachment(_A_CHUNKS, "application/pdf")
     mid, oid = await _a_dead_deliver(store, now=0.0, ref=ref)

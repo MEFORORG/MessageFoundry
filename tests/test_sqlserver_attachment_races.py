@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""SQL Server attachment read and sweep, against a scripted cursor (BACKLOG #5696, #5728).
+
+These run on every leg, with no server. The cursor answers each statement from the state the
+fake database holds when that statement runs, so a change scripted to land between two
+statements is seen by the second and not the first: the read-committed-snapshot model, where
+each statement reads its own snapshot. The live behaviour runs on the gated SQL Server leg in
+``tests/test_sqlserver_store.py``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import threading
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+import pytest
+
+from messagefoundry.store import sqlserver as sqlserver_mod
+from messagefoundry.store.crypto import AesGcmCipher, cell_aad, generate_key, make_cipher
+from messagefoundry.store.sqlserver import SqlServerStore
+
+_COLS = ["total_bytes", "seq", "ciphertext"]
+
+
+class _Db:
+    """One attachment's header and chunks, as the paged read's statement reads them."""
+
+    def __init__(self, cipher: AesGcmCipher, chunks: list[str]) -> None:
+        self.doc = "".join(chunks)
+        self.ref = hashlib.sha256(self.doc.encode("utf-8")).hexdigest()
+        self.header: dict[str, int] | None = {"total_bytes": len(self.doc.encode("utf-8"))}
+        self.chunks: dict[int, str] = {
+            seq: cipher.encrypt(c, aad=cell_aad("attachment_chunk", "ciphertext", self.ref, seq))
+            for seq, c in enumerate(chunks)
+        }
+        self.statements: list[str] = []
+        self.after_statement: dict[int, Callable[[], None]] = {}
+        self.max_rows = 0
+
+    def collect(self) -> None:
+        self.header = None
+        self.chunks = {}
+
+    def answer(self, sql: str, params: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+        assert "OUTER APPLY (SELECT TOP (?) seq, ciphertext FROM attachment_chunk" in sql, sql
+        page, after, ref = params
+        assert ref == self.ref
+        if self.header is None:
+            return []
+        total = self.header["total_bytes"]
+        rows = [(total, s, self.chunks[s]) for s in sorted(self.chunks) if s > after][:page]
+        return rows or [(total, None, None)]
+
+
+class _Cursor:
+    def __init__(self, db: _Db | _SweepDb) -> None:
+        self._db = db
+        self._rows: list[tuple[Any, ...]] = []
+        self.rowcount = -1  # as under a session-wide SET NOCOUNT ON
+
+    async def execute(self, sql: str, *args: Any) -> None:
+        params: tuple[Any, ...] = tuple(args[0]) if args else ()
+        self._db.statements.append(sql)
+        self._rows = self._db.answer(sql, params)
+        self._db.max_rows = max(self._db.max_rows, len(self._rows))
+        hook = self._db.after_statement.get(len(self._db.statements))
+        if hook is not None:
+            hook()
+
+    async def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+
+class _Conn:
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
+def _store(cursor: _Cursor, cipher: Any) -> SqlServerStore:
+    store = object.__new__(SqlServerStore)
+    store._cipher = cipher
+    store.committed_txns = 0
+
+    @contextlib.asynccontextmanager
+    async def _acquire() -> AsyncIterator[_Conn]:
+        yield _Conn()
+
+    @contextlib.asynccontextmanager
+    async def _cursor(_conn: Any) -> AsyncIterator[Any]:
+        yield cursor
+
+    async def _commit(_conn: Any) -> None:
+        return None
+
+    async def _applock(cur: Any, resource: str, *, timeout_ms: int | None = None) -> None:
+        cursor._db.statements.append(f"APPLOCK {resource}")
+
+    store._acquire = _acquire  # type: ignore[method-assign]
+    store._cursor = _cursor  # type: ignore[method-assign,assignment]
+    store._commit = _commit  # type: ignore[method-assign,assignment]
+    store._commit_read = _commit  # type: ignore[method-assign,assignment]
+    store._applock = _applock  # type: ignore[method-assign]
+    return store
+
+
+def _cipher() -> AesGcmCipher:
+    cipher = make_cipher(generate_key())
+    assert isinstance(cipher, AesGcmCipher)
+    return cipher
+
+
+_CHUNKS = [f"QUJDRA=={n}::" for n in range(5)]
+
+
+async def _read(store: SqlServerStore, ref: str) -> list[str]:
+    return [c async for c in store.read_attachment(ref)]
+
+
+async def test_a_collection_between_statements_never_reads_back_a_short_document() -> None:
+    """BACKLOG #5728: a header read and a chunk read in two statements each see their own
+    snapshot, so a collection landing between them gave back no chunks and no error."""
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS)
+    db.after_statement[1] = db.collect
+    store = _store(_Cursor(db), cipher)
+    # One page holds the document, so its one statement read the header and every chunk together.
+    assert "".join(await _read(store, db.ref)) == db.doc
+    assert len(db.statements) == 1
+
+
+@pytest.mark.parametrize("n_chunks", [4, 5])
+async def test_the_read_pages_the_chunks(monkeypatch: pytest.MonkeyPatch, n_chunks: int) -> None:
+    """BACKLOG #5728: the whole chunk set was fetched into memory at once. With a page of two,
+    no statement returns more than two rows, and the document still reads back whole, at an
+    exact multiple of the page and past one."""
+    monkeypatch.setattr(sqlserver_mod, "_ATTACHMENT_READ_PAGE", 2)
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS[:n_chunks])
+    store = _store(_Cursor(db), cipher)
+    assert await _read(store, db.ref) == _CHUNKS[:n_chunks]
+    assert db.max_rows <= 2
+
+
+async def test_a_collection_between_pages_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BACKLOG #5728: once the read spans statements, a collection between them must fail the
+    read rather than end it early on a document the caller would take as whole."""
+    monkeypatch.setattr(sqlserver_mod, "_ATTACHMENT_READ_PAGE", 2)
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS)
+    db.after_statement[1] = db.collect
+    store = _store(_Cursor(db), cipher)
+    with pytest.raises(KeyError):
+        await _read(store, db.ref)
+
+
+async def test_a_collection_after_a_whole_read_is_not_a_fault(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A document that fills its last page exactly has been read whole once its bytes match the
+    header, so a collection after that page does not fail the read."""
+    monkeypatch.setattr(sqlserver_mod, "_ATTACHMENT_READ_PAGE", 2)
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS[:4])
+    db.after_statement[2] = db.collect
+    store = _store(_Cursor(db), cipher)
+    assert await _read(store, db.ref) == _CHUNKS[:4]
+
+
+@pytest.mark.parametrize("missing", [2, 4])
+async def test_a_read_missing_a_chunk_raises(missing: int) -> None:
+    """BACKLOG #5728: a chunk set short of the header's byte count, in the middle or at the end,
+    is refused rather than returned as the document."""
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS)
+    del db.chunks[missing]
+    store = _store(_Cursor(db), cipher)
+    with pytest.raises(KeyError):
+        await _read(store, db.ref)
+
+
+async def test_the_read_decrypts_off_the_event_loop() -> None:
+    """BACKLOG #5728: each chunk's AES-GCM open ran on the event loop, stalling it for the
+    length of the document."""
+    cipher = _cipher()
+    db = _Db(cipher, _CHUNKS)
+    threads: list[int] = []
+    decrypt = cipher.decrypt
+
+    def _recording_decrypt(stored: str, *, aad: bytes | None = None) -> str:
+        threads.append(threading.get_ident())
+        return decrypt(stored, aad=aad)
+
+    cipher.decrypt = _recording_decrypt  # type: ignore[method-assign,assignment]
+    store = _store(_Cursor(db), cipher)
+    assert "".join(await _read(store, db.ref)) == db.doc
+    assert threads, "nothing was decrypted"
+    assert threading.get_ident() not in threads
+
+
+_ZERO = ["0" * 64, "1" * 64]
+_LIVE = "2" * 64
+_ORPHAN = "3" * 64
+_LATE = "4" * 64
+
+
+class _SweepDb:
+    """Headers by id with their refcounts, and chunk groups by id; each statement reads the
+    state as it stands when that statement runs."""
+
+    def __init__(self) -> None:
+        self.headers: dict[str, int] = {_ZERO[0]: 0, _ZERO[1]: 0, _LIVE: 1}
+        self.chunks: dict[str, int] = {_ZERO[0]: 2, _ZERO[1]: 1, _LIVE: 3, _ORPHAN: 2}
+        self.statements: list[str] = []
+        self.after_statement: dict[int, Callable[[], None]] = {}
+        self.max_rows = 0
+
+    def put_commits(self) -> None:
+        """A put of a new document commits its header and chunks."""
+        self.headers[_LATE] = 0
+        self.chunks[_LATE] = 2
+
+    def answer(self, sql: str, params: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+        if sql.startswith("SELECT DISTINCT attachment_id FROM attachment_chunk"):
+            return [(i,) for i in sorted(self.chunks) if i not in self.headers]
+        if sql.startswith("DELETE FROM attachment OUTPUT deleted.id WHERE refcount<=0"):
+            gone = sorted(i for i, n in self.headers.items() if n <= 0)
+            for i in gone:
+                del self.headers[i]
+            return [(i,) for i in gone]
+        if sql == "DELETE FROM attachment_chunk WHERE attachment_id=?":
+            (ref,) = params
+            self.chunks.pop(ref, None)
+            return []
+        if sql.startswith("DELETE FROM attachment_chunk OUTPUT deleted.seq WHERE attachment_id=?"):
+            assert "NOT EXISTS (SELECT 1 FROM attachment WITH (READCOMMITTEDLOCK)" in sql
+            ref, header_ref = params
+            assert ref == header_ref
+            if ref in self.headers:
+                return []
+            return [(s,) for s in range(self.chunks.pop(ref, 0))]
+        raise AssertionError(f"unexpected statement: {sql}")
+
+
+async def test_the_sweep_counts_what_it_reclaims_under_nocount() -> None:
+    """BACKLOG #5696 item 1 (S05-46): under a session-wide SET NOCOUNT ON the cursor's rowcount is
+    -1, which the sweep clamped to 0, so it reported no reclaimed attachments."""
+    db = _SweepDb()
+    store = _store(_Cursor(db), _cipher())
+    assert await store.sweep_orphan_attachments() == 3  # two refcount-0 headers, one group
+    assert db.headers == {_LIVE: 1}
+    assert db.chunks == {_LIVE: 3}
+
+
+@pytest.mark.parametrize("lands_after", [1, 2, 3, 4])
+async def test_a_put_committing_during_the_sweep_keeps_its_chunks(lands_after: int) -> None:
+    """BACKLOG #5696: a sweep-wide header-less chunk delete read the headers from its snapshot and
+    the chunk rows as latest committed, so a put committing while it ran lost its chunks and kept
+    its header. The sweep deletes chunks only for the ids it read or deleted itself, so the put's
+    document either stays whole or, a refcount-0 header the unaged sweep reached, goes whole."""
+    db = _SweepDb()
+    db.after_statement[lands_after] = db.put_commits
+    store = _store(_Cursor(db), _cipher())
+    await store.sweep_orphan_attachments()
+    assert (_LATE in db.headers) == (_LATE in db.chunks)
+    if lands_after > 1:  # committed after the header delete: nothing of it is touched
+        assert db.headers.get(_LATE) == 0 and db.chunks.get(_LATE) == 2
+
+
+async def test_a_header_less_group_is_deleted_under_its_put_applock() -> None:
+    """BACKLOG #5696: the orphan group is deleted only after the sweep holds the content-address
+    applock a put of that address holds from its header insert to its commit."""
+    db = _SweepDb()
+    store = _store(_Cursor(db), _cipher())
+    await store.sweep_orphan_attachments()
+    lock = db.statements.index(f"APPLOCK mefor:attachment:{_ORPHAN}")
+    orphan_delete = next(
+        i
+        for i, s in enumerate(db.statements)
+        if s.startswith("DELETE FROM attachment_chunk OUTPUT")
+    )
+    assert lock < orphan_delete
