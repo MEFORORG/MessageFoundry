@@ -1217,6 +1217,15 @@ per tier which of those its code provides, and an operator carries the rest
   chunk carries its own tag and the attachment's `id` is the SHA-256 of the **verbatim plaintext**, so a
   re-seal (rotation) never changes the content address. `shared_body.body` is likewise addressed by the
   plaintext hash.
+  **A damaged attachment is refused, never served short (SQL Server, BACKLOG #5728).** Where an
+  attachment's chunks skip a `seq` or do not add up to its header's `total_bytes`, the SQL Server
+  store's read raises an error naming the attachment id, rather than return a truncated document. The
+  download route then answers 404, and a delivery that needs the document re-pends and retries until
+  its attempt cap dead-letters it. A retry cannot mend the stored copy. The remedy: delete that
+  attachment id's `attachment` and `attachment_chunk` rows, then have the sender re-send the source
+  message, which stores a fresh copy, and cancel the dead-lettered rows that held the damaged one.
+  Delete the rows first, because a re-send of the same content dedups onto the stored copy while its
+  header exists. The SQLite and Postgres stores do not run this check yet.
 - **Confidentiality / access.** `messages.raw` is read through the audited
   `GET /messages/{id}/raw` path under `messages:view_raw` + `require_phi_read` (the PHI-read hop guard +
   per-actor pacing) + per-channel scope. That route writes a `record_view` and a `message_body_view`

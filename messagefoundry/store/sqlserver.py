@@ -1142,6 +1142,13 @@ _SQL_INCREF_ATTACHMENT: Final[str] = (
 # buffers a page of sealed chunks at a time, the chunk batch's budget, rather than all of them. It
 # bounds only that buffer: a caller that joins the chunks still holds the whole plaintext.
 _ATTACHMENT_READ_PAGE: Final[int] = _ATTACHMENT_CHUNK_BATCH
+# The remedy a damaged attachment's refusal names (BACKLOG #5728). A re-put of the same content
+# dedups onto the damaged copy, so the rows must go before a re-send can store a fresh one.
+_ATTACHMENT_DAMAGED_REMEDY: Final[str] = (
+    "the stored copy is damaged and retrying cannot read it; delete this attachment's"
+    " attachment and attachment_chunk rows, then re-send the source message"
+    " (docs/PHI.md, section 3, Integrity)"
+)
 # The idempotency claim resend_to and reingress take under their per-key applock; read it with
 # _claim_resend_key, which says why it reports through OUTPUT. Params: key, message id, target,
 # from, now, key.
@@ -13703,7 +13710,10 @@ class SqlServerStore(ServerCipherWalk):
             chunks = [(int(r[1]), str(r[2])) for r in rows if r[1] is not None]
             for seq, _ in chunks:
                 if seq != after + 1:
-                    raise KeyError(f"attachment {ref!r} is missing chunk {after + 1}")
+                    raise KeyError(
+                        f"attachment {ref!r} is missing chunk {after + 1}:"
+                        f" {_ATTACHMENT_DAMAGED_REMEDY}"
+                    )
                 after = seq
             for plaintext, size in await self._open_chunks(ref, chunks):
                 seen += size
@@ -13713,7 +13723,9 @@ class SqlServerStore(ServerCipherWalk):
             if len(chunks) < page or seen == total:
                 break
         if seen != total:
-            raise KeyError(f"attachment {ref!r} read {seen} of its {total} bytes")
+            raise KeyError(
+                f"attachment {ref!r} read {seen} of its {total} bytes: {_ATTACHMENT_DAMAGED_REMEDY}"
+            )
 
     async def _open_chunks(self, ref: str, chunks: list[tuple[int, str]]) -> list[tuple[str, int]]:
         """Decrypt one page of ``(seq, ciphertext)`` chunk rows off the event loop (BACKLOG #5728),
@@ -13916,6 +13928,13 @@ class SqlServerStore(ServerCipherWalk):
                         " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
                     )
                     orphans = sorted(str(r[0]) for r in await cur.fetchall())
+                    # Each header-less group is deleted below under the put's own content-address
+                    # applock. They are all taken here, in address order, BEFORE the header DELETE
+                    # takes any row lock: a put holding one of them waits on no lock of this sweep,
+                    # so the sweep's wait for it cannot close a cycle, even if the DELETE escalates
+                    # to a table lock.
+                    for ref in orphans:
+                        await self._applock(cur, f"mefor:attachment:{ref}")
                     # Reclaim refcount-0 headers first, then their chunks. An incref landing after this
                     # finds no header and fails loud, rather than keeping a live header whose chunks
                     # are gone (BACKLOG #5615). OUTPUT, not rowcount, reports the headers: under a
@@ -13935,13 +13954,11 @@ class SqlServerStore(ServerCipherWalk):
                         await cur.execute(
                             "DELETE FROM attachment_chunk WHERE attachment_id=?", (ref,)
                         )
-                    # A header-less group is deleted under the put's own content-address applock, so no
-                    # put of that address is between its header insert and its commit, and the header
-                    # is re-read with locks, so a put that committed since the read above keeps its
-                    # chunks. In address order, as the other multi-key lockers take theirs.
+                    # Under its applock, taken above, no put of a group's address is between its
+                    # header insert and its commit, and the header is re-read with locks, so a put
+                    # that committed since the read above keeps its chunks.
                     incomplete = 0
                     for ref in orphans:
-                        await self._applock(cur, f"mefor:attachment:{ref}")
                         await cur.execute(
                             "DELETE FROM attachment_chunk OUTPUT deleted.seq WHERE attachment_id=?"
                             " AND NOT EXISTS (SELECT 1 FROM attachment WITH (READCOMMITTEDLOCK)"

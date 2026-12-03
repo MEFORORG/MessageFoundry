@@ -261,7 +261,7 @@ async def test_the_sweep_counts_what_it_reclaims_under_nocount() -> None:
     assert db.chunks == {_LIVE: 3}
 
 
-@pytest.mark.parametrize("lands_after", [1, 2, 3, 4])
+@pytest.mark.parametrize("lands_after", [1, 2, 3, 4, 5])
 async def test_a_put_committing_during_the_sweep_keeps_its_chunks(lands_after: int) -> None:
     """BACKLOG #5696: a sweep-wide header-less chunk delete read the headers from its snapshot and
     the chunk rows as latest committed, so a put committing while it ran lost its chunks and kept
@@ -272,7 +272,9 @@ async def test_a_put_committing_during_the_sweep_keeps_its_chunks(lands_after: i
     store = _store(_Cursor(db), _cipher())
     await store.sweep_orphan_attachments()
     assert (_LATE in db.headers) == (_LATE in db.chunks)
-    if lands_after > 1:  # committed after the header delete: nothing of it is touched
+    # Statement 1 reads the orphans and 2 is the orphan's applock, so after 3 the put committed
+    # after the header delete, and nothing of it is touched.
+    if lands_after > 2:
         assert db.headers.get(_LATE) == 0 and db.chunks.get(_LATE) == 2
 
 
@@ -289,3 +291,9 @@ async def test_a_header_less_group_is_deleted_under_its_put_applock() -> None:
         if s.startswith("DELETE FROM attachment_chunk OUTPUT")
     )
     assert lock < orphan_delete
+    # Taken before the header DELETE takes any row lock, so a put holding it waits on none of
+    # the sweep's locks.
+    header_delete = next(
+        i for i, s in enumerate(db.statements) if s.startswith("DELETE FROM attachment OUTPUT")
+    )
+    assert lock < header_delete
