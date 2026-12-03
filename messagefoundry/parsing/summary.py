@@ -10,13 +10,15 @@ The fields are read unescaped, so an HL7 hex escape such as ``\\X00\\`` arrives 
 character. Each C0 control and DEL is written as its ``\\uXXXX`` escape before it reaches the
 summary (vault BACKLOG #2823): a NUL is refused by a PostgreSQL text column, and the other controls
 have no place in display text. The escape is applied here, before any store sees the value, so it
-holds on every backend and on every caller's path.
+holds on every backend and on every caller's path. It never lifts the summary past the bound the
+expansion budget sets (the raw body plus ``DEFAULT_MAX_MESSAGE_BYTES``): where escaping would, the
+controls are deleted instead.
 """
 
 from __future__ import annotations
 
 from messagefoundry.controlchars import escape_control_chars
-from messagefoundry.parsing.peek import Peek
+from messagefoundry.parsing.peek import DEFAULT_MAX_MESSAGE_BYTES, Peek
 
 __all__ = ["summarize"]
 
@@ -50,4 +52,8 @@ def summarize(peek: Peek) -> str:
         if accession:
             parts.append(f"Acc {accession}")
 
-    return escape_control_chars(" · ".join(parts))
+    # The escape writes six characters per control, so it is held to the bound the expansion budget
+    # already sets on everything unescaped from this body: the raw text plus the fixed growth
+    # allowance (enforce_expansion_budget). Past it the controls are deleted instead of escaped.
+    limit = len(peek.raw) + DEFAULT_MAX_MESSAGE_BYTES
+    return escape_control_chars(" · ".join(parts), limit=limit)

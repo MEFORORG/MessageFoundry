@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 
 from messagefoundry.controlchars import has_control_char
-from messagefoundry.parsing.peek import Peek
+from messagefoundry.parsing.peek import DEFAULT_MAX_MESSAGE_BYTES, Peek
 from messagefoundry.parsing.summary import summarize
 
 
@@ -49,6 +49,18 @@ def test_the_name_and_order_fields_are_escaped_too() -> None:
     assert "DO\\u0000E, JA\\u000dNE" in summary
     assert "Order ORD\\u001c1" in summary
     assert "Acc ACC\\u000b9" in summary
+
+
+def test_a_control_heavy_summary_stays_within_the_expansion_budget() -> None:
+    """The escape writes six characters per control, so it must not lift the summary past the
+    bound the parser's expansion budget already sets: the raw body plus DEFAULT_MAX_MESSAGE_BYTES.
+    Here 4.5M hex-escaped NULs would escape to about 27M characters, past that bound."""
+    count = 4_500_000
+    peek = _peek("PID|1||\\X" + "00" * count + "\\^^^H^MR||DOE^JANE")
+    summary = summarize(peek)
+    assert len(summary) <= len(peek.raw) + DEFAULT_MAX_MESSAGE_BYTES
+    assert not has_control_char(summary)
+    assert "DOE, JANE" in summary
 
 
 def test_a_clean_summary_is_unchanged() -> None:

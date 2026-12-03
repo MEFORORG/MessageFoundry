@@ -210,7 +210,15 @@ _STORED_ESCAPES: dict[int, str] = {
 }
 
 
-def escape_control_chars(text: str) -> str:
+#: The same characters as :data:`_STORED_ESCAPES`, each mapped to deletion, for
+#: :func:`escape_control_chars`'s count and its over-limit fallback.
+_STORED_DELETIONS: dict[int, None] = dict.fromkeys(_STORED_ESCAPES)
+
+#: How many characters each escape in :data:`_STORED_ESCAPES` adds, at most.
+_STORED_ESCAPE_GROWTH = max(len(escape) for escape in _STORED_ESCAPES.values()) - 1
+
+
+def escape_control_chars(text: str, *, limit: int | None = None) -> str:
     """``text`` with each C0 control and DEL, tab included, written as its six-character
     ``\\uXXXX`` escape, and every other character left as it is.
 
@@ -219,7 +227,18 @@ def escape_control_chars(text: str) -> str:
     refuses. Its alphabet is :func:`has_control_char`'s, so the result never fails that test, within
     the range :data:`_STORED_ESCAPES` states: unlike :func:`scrub_control_chars` it escapes tab, and
     leaves C1 and the Unicode separators alone. A backslash in the text is not doubled, so text that
-    spells an escape reads the same as an escaped character, as in the log."""
+    spells an escape reads the same as an escaped character, as in the log.
+
+    ``limit`` bounds the escape's growth: where the escaped text would be longer than ``limit``,
+    each such character is deleted instead, so the result is never longer than ``text`` or
+    ``limit``, whichever is longer. The length is counted before any escaped text is built, in two
+    C-level passes, so an over-limit input never allocates its escaped form."""
+    stripped = text.translate(_STORED_DELETIONS)
+    controls = len(text) - len(stripped)
+    if not controls:
+        return text
+    if limit is not None and len(text) + controls * _STORED_ESCAPE_GROWTH > limit:
+        return stripped
     return text.translate(_STORED_ESCAPES)
 
 
