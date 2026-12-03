@@ -6172,17 +6172,50 @@ class PostgresStore(ServerCipherWalk):
                 )
 
     async def reschedule_claimed(
-        self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
+        self,
+        ids: Sequence[str],
+        next_attempt_at: float,
+        now: float | None = None,
+        *,
+        error: str | None = None,
     ) -> None:
         """Re-pend never-dispatched INFLIGHT rows with a DURABLE backoff — the pooled T17 head-fault
         path (ADR 0070 fix A; see the base protocol for the full contract). Identical to
         :meth:`release_claimed`'s attempts undo (``attempts=GREATEST(attempts-1,0)``, status inflight→
         pending, owner/lease cleared) but sets ``next_attempt_at`` to the supplied backoff deadline so
         the faulting head reads **not-due** and the sweep arms an exact timer instead of re-readying it
-        ~4×/s. Guarded ``status='inflight'`` — idempotent. Chunked <=500 ids, one commit for the call."""
+        ~4×/s. Guarded ``status='inflight'`` — idempotent. Chunked <=500 ids, one commit for the call.
+        An ``error`` is recorded per re-pended row, as the base contract says (vault BACKLOG #5147)."""
         now = time.time() if now is None else now
         id_list = list(dict.fromkeys(ids))
         if not id_list:
+            return
+        if error is not None:
+            error = safe_text(error)  # PHI chokepoint (#120)
+            async with self._timed_acquire() as conn, conn.transaction():
+                for outbox_id in id_list:
+                    row = await conn.fetchrow(
+                        "UPDATE queue SET status=$1, attempts=GREATEST(attempts - 1, 0),"
+                        " next_attempt_at=$2, last_error=$3, updated_at=$4, owner=NULL,"
+                        " lease_expires_at=NULL WHERE id=$5 AND status=$6"
+                        " RETURNING message_id, destination_name",
+                        OutboxStatus.PENDING.value,
+                        next_attempt_at,
+                        await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                        now,
+                        outbox_id,
+                        OutboxStatus.INFLIGHT.value,
+                    )
+                    if row is None:
+                        continue
+                    await self._event(
+                        conn,
+                        row["message_id"],
+                        "failed",
+                        row["destination_name"],
+                        f"held, attempt not charged: {error}",
+                        now,
+                    )
             return
         async with self._timed_acquire() as conn, conn.transaction():
             for i in range(0, len(id_list), _RELEASE_CHUNK):
