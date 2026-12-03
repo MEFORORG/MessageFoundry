@@ -2527,6 +2527,34 @@ def _resolve_snapshot_on_send(
         return PipelineSettings().snapshot_on_send
 
 
+def _resolve_simulate_all_egress(
+    config_dir: str | Path,
+    *,
+    service_config: str | Path | None,
+    suppress_search: bool,
+    env: str | None,
+) -> bool:
+    """Best-effort ``[shadow].simulate_all_egress`` for the dry-run preview's frame check (vault
+    BACKLOG #2824): live treats a batch as shadow when this or the outbound's own ``simulate`` is
+    set, and a shadow batch never rewrites its envelope. Resolved as
+    :func:`_resolve_snapshot_on_send` resolves its flag, with the ``ShadowSettings`` default when no
+    settings load; a :class:`~messagefoundry.config.settings.SectionNameEnvError` is raised for
+    :func:`_check_dryrun`."""
+    from messagefoundry.config.settings import SectionNameEnvError, ShadowSettings
+
+    toml, env_only = _settings_source(
+        config_dir, service_config=service_config, suppress_search=suppress_search, env=env
+    )
+    if toml is None and not env_only:
+        return ShadowSettings().simulate_all_egress
+    try:
+        return _load_check_settings(toml, env=env).shadow.simulate_all_egress
+    except SectionNameEnvError:
+        raise  # why: SectionNameEnvError's docstring
+    except _SETTINGS_LOAD_ERRORS:
+        return ShadowSettings().simulate_all_egress
+
+
 def _check_dryrun(
     config_dir: str | Path,
     messages_dir: str | Path | None,
@@ -2621,6 +2649,10 @@ def _check_dryrun(
         snapshot_on_send = _resolve_snapshot_on_send(
             config_dir, service_config=service_config, suppress_search=suppress_search, env=env
         )
+        # The frame check reads it as live does (vault BACKLOG #2824).
+        simulate_all_egress = _resolve_simulate_all_egress(
+            config_dir, service_config=service_config, suppress_search=suppress_search, env=env
+        )
     except SectionNameEnvError as exc:
         return _settings_refused("dryrun", required=True, exc=exc)
     errors: list[str] = []
@@ -2660,6 +2692,7 @@ def _check_dryrun(
                 inbound=ic_name,
                 snapshot_on_send=snapshot_on_send,
                 reference_view=reference_view,
+                simulate_all_egress=simulate_all_egress,
             )
             # A Router/Handler's own `raise` can quote field values, so its text goes through
             # `safe_error` before it enters the detail string (BACKLOG #1668). **No `show_phi=` keyword,

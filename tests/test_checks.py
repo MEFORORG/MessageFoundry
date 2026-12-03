@@ -1345,6 +1345,31 @@ def test_check_dryrun_honors_explicit_service_config(tmp_path: Path) -> None:
     assert dr.ok and dr.required and not dr.skipped, dr.detail
 
 
+def test_check_dryrun_threads_shadow_simulate_all_egress_into_the_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # vault BACKLOG #2824: the preview's frame check reads [shadow].simulate_all_egress as live
+    # does, so the gate passes the resolved value into every dry_run; with no settings, the
+    # ShadowSettings default (False).
+    import messagefoundry.pipeline.dryrun as dryrun_mod
+
+    real = dryrun_mod.dry_run
+    seen: list[object] = []
+
+    def _spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("simulate_all_egress"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dryrun_mod, "dry_run", _spy)
+    msgs_on = _feed_fixture(tmp_path / "on", ADT_A01.encode("utf-8"), None)
+    _run_dryrun(_fanout_repo(tmp_path / "on", "[shadow]\nsimulate_all_egress = true\n"), msgs_on)
+    assert seen and all(flag is True for flag in seen), seen
+    seen.clear()
+    msgs_off = _feed_fixture(tmp_path / "off", ADT_A01.encode("utf-8"), None)
+    _run_dryrun(_fanout_repo(tmp_path / "off", None), msgs_off)
+    assert seen and all(flag is False for flag in seen), seen
+
+
 # --- the empty-config refusal reaches the gate (BACKLOG #1648) ----------------
 
 
