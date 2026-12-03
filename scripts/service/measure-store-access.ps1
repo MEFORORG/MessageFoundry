@@ -74,16 +74,17 @@
     connects at start), bounded retention, and deny-by-default egress. Sign-in stays REQUIRED.
 
     Run elevated on a disposable Windows host, as the windows-service-smoke CI job does. It
-    installs and uninstalls the service and creates -DataDir from scratch. It refuses to start,
-    before deleting anything, when a service named -ServiceName is already registered, and its
-    cleanup uninstalls only a service this run installed.
+    installs and uninstalls the service and creates -DataDir from scratch. It refuses, before
+    deleting -DataDir and before installing anything, when a service named -ServiceName is already
+    registered: it checks at the start, and again right before the delete. Its cleanup uninstalls
+    only a service this run installed.
 
 .PARAMETER Order
     ProvisionFirst, StartFirst or StartFirstEndToEnd.
 
 .PARAMETER DataDir
-    A data directory this script owns for the run. It is DELETED first if it exists, once the
-    script has found no service already registered under -ServiceName. That check covers the
+    A data directory this script owns for the run. It is DELETED if it exists, right before the
+    install, once the script has found no service already registered under -ServiceName. That check covers the
     service NAME only: nothing checks whether another registered service keeps its data here.
 
 .EXAMPLE
@@ -501,32 +502,36 @@ function Get-RegisteredService([string]$Name) {
     }
 }
 
-function Assert-ServiceAbsent([string]$Name, [switch]$AfterSetup) {
+function Assert-ServiceAbsent([string]$Name, [switch]$Recheck) {
     <#
       Refuse to start on a host that already has a service under this name (BACKLOG #7216). The arm
       deletes -DataDir, installs its own service and uninstalls it at the end, so beside a service
       it did not install it would delete a data directory that service may use and then uninstall
-      that service. Called before anything is deleted, and again right before the install.
+      that service. Called twice, both times before -DataDir is deleted and before the install: at
+      the start, and again right before the delete, after the setup steps that run child processes.
 
       A service whose display name is $Name refuses too: SCM names and display names share one
       namespace, so the install would fail after -DataDir was gone. It checks the NAME only: it
       does not look for a registered service that keeps its data in -DataDir.
 
-      -AfterSetup is the second call, made after -DataDir was deleted and the arm's files written,
-      so its message says what was changed rather than that nothing was.
+      -Recheck is the second call. The first found no service, so one found now was registered
+      while this run was setting up, possibly by a concurrent run, and the remedy must not send the
+      operator to uninstall it.
     #>
     $found = @(Get-RegisteredService $Name)
     if ($found.Count -gt 0) {
-        $changed = if ($AfterSetup) {
-            "-DataDir was already deleted and recreated, and this arm's working, config and settings " +
-            "files were written, but no service was installed, changed or uninstalled"
-        } else { "nothing was deleted or changed" }
+        $remedy = if ($Recheck) {
+            "It was registered while this run was setting up, possibly by another run on this host: " +
+            "pass a -ServiceName no registered service uses, or stop that other run first."
+        } else {
+            "If an earlier run of this script left it, remove it with uninstall-service.ps1 " +
+            "-ServiceName '$($found[0].Name)'; otherwise run on a disposable host, or pass a " +
+            "-ServiceName no registered service uses."
+        }
         throw ("a service named or displayed as '$Name' ($($found[0].Name)) is already registered on " +
             "this host. measure-store-access.ps1 installs and uninstalls its own service and deletes " +
-            "-DataDir, so it will not run beside a registration it did not make; $changed. " +
-            "If an earlier run of this script left it, remove it with " +
-            "uninstall-service.ps1 -ServiceName '$($found[0].Name)'; otherwise run on a disposable " +
-            "host, or pass a -ServiceName no registered service uses.")
+            "-DataDir, so it will not run beside a registration it did not make. -DataDir was not " +
+            "deleted, and no service was installed or uninstalled. " + $remedy)
     }
 }
 
@@ -801,7 +806,8 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "measure-store-access.ps1 installs a service and must run elevated."
 }
-# Before -DataDir is deleted below. Cleanup uninstalls only what this run installed.
+# Before anything is written; checked again right before -DataDir is deleted, further down.
+# Cleanup uninstalls only what this run installed.
 Assert-ServiceAbsent $ServiceName
 $ServiceInstalledByThisRun = $false
 if (-not $AppExe) { $AppExe = (Get-Command messagefoundry).Source }
@@ -817,7 +823,6 @@ $Work = Join-Path $TempRoot "w0-store-access-$Order"
 $ConfigDir = Join-Path $TempRoot "w0-store-access-config"
 $Probe = Join-Path $Work "probe.py"
 
-if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
@@ -1010,9 +1015,12 @@ try {
     # service ran from the checkout.
     $installArgs = @{}
     if ($PSBoundParameters.ContainsKey('AppExe')) { $installArgs['AppExe'] = $AppExe }
-    # Checked again here, since the setup above ran child processes after the first check. Then set
-    # before the installer runs, so a registration it leaves behind on a failure is cleaned up.
-    Assert-ServiceAbsent $ServiceName -AfterSetup
+    # Checked again here, since the setup above ran child processes after the first check, and only
+    # then is -DataDir deleted, so neither refusal has deleted it. Nothing above needs it gone: the
+    # screen opens no store, and the settings file sits in a sibling folder.
+    Assert-ServiceAbsent $ServiceName -Recheck
+    if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
+    # Set before the installer runs, so a registration it leaves behind on a failure is cleaned up.
     $ServiceInstalledByThisRun = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
         -NssmDir $NssmDir -Config $ConfigDir -ServiceConfig $ServiceConfig -ProjectRoot $RepoRoot `

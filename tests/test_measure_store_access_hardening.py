@@ -15,7 +15,10 @@ this test starts. Each PowerShell case needs its own host and skips where it is 
   a trailing backslash reaches the child as one argument. ``-ServiceName`` is pinned to a pattern
   with no quote, since it is interpolated into WQL filters.
 - #7216: a service already registered under ``-ServiceName`` stops the run before ``-DataDir`` is
-  deleted, and the cleanup uninstalls only a service this run installed.
+  deleted and before anything is installed. It is checked at the start and again right before the
+  delete, so neither refusal comes after it, and the second refusal does not send the operator to
+  uninstall a service a concurrent run may own. The cleanup uninstalls only a service this run
+  installed.
 - #6186: the probe's HTTP calls ignore any configured proxy, follow no redirect, and cap each read.
 """
 
@@ -195,7 +198,7 @@ ConvertTo-Json -Compress -InputObject @{{ bound = $ok }}
 # --- #7216: a pre-existing service ------------------------------------------------------------------
 
 
-def test_a_registered_service_stops_the_run_before_anything_is_deleted(tmp_path: Path) -> None:
+def test_a_registered_service_stops_the_run_before_data_dir_is_deleted(tmp_path: Path) -> None:
     script = (
         _PARSE
         + r"""
@@ -233,11 +236,11 @@ $top = @($assert | Where-Object { $_.Parent.Parent -is [System.Management.Automa
     $_.Parent.Parent.Parent -eq $ast -and $_.CommandElements.Count -eq 2 -and
     $_.CommandElements[1].Extent.Text -eq '$ServiceName' }).Count
 $firstTop = @($assert | Select-Object -First 1 | Where-Object { $_.Parent.Parent.Parent -eq $ast }).Count
-# The re-check before the install: the one call that passes -AfterSetup, with $ServiceName.
+# The re-check right before the delete: the one call that passes -Recheck, with $ServiceName.
 $again = @($assert | Where-Object { $_.CommandElements.Count -eq 3 -and
     $_.CommandElements[1].Extent.Text -eq '$ServiceName' -and
     $_.CommandElements[2] -is [System.Management.Automation.Language.CommandParameterAst] -and
-    $_.CommandElements[2].ParameterName -eq 'AfterSetup' })
+    $_.CommandElements[2].ParameterName -eq 'Recheck' })
 ConvertTo-Json -Compress -InputObject @{
     assert_top = $top; first_top = $firstTop
     again_count = $again.Count; again = (First $again)
@@ -249,16 +252,13 @@ ConvertTo-Json -Compress -InputObject @{
     r = _run("pwsh", tmp_path, script)
     keys = ("assert", "remove", "install", "set_true", "set_count", "again", "again_count")
     at = {k: int(str(r[k])) for k in keys}
-    # The re-check runs after the delete and the setup, and before the flag and the installer.
-    assert at["again_count"] == 1, r
-    assert at["remove"] < at["again"] < at["set_true"] < at["install"], r
     assert r["remove_count"] == 1, r
-    # Once before the delete at the top level, and once again right before the install.
+    # Once at the top level, at the start, and once again (-Recheck) right before the delete, so
+    # neither refusal comes after -DataDir is gone. Then the flag, then the installer.
     assert r["first_top"] == 1, r
     assert int(str(r["assert_top"])) >= 1, r
-    assert 0 <= at["assert"] < at["remove"], r
-    # Set after the check and before the installer runs, so a half-finished install is cleaned up.
-    assert at["assert"] < at["set_true"] < at["install"], r
+    assert at["again_count"] == 1, r
+    assert 0 <= at["assert"] < at["again"] < at["remove"] < at["set_true"] < at["install"], r
     assert at["set_count"] >= 2, r  # cleared before the try, set before the install
     assert r["uninstall_count"] == 1 and r["guards"] == [True], r
 
@@ -279,29 +279,32 @@ function Get-Service {
         default { Write-Error -Message 'no such service' -ErrorId 'NoServiceFoundForGivenName' }
     }
 }
-function Probe([string]$Name, [switch]$AfterSetup) {
-    try { Assert-ServiceAbsent $Name -AfterSetup:$AfterSetup; 'absent' } catch { $_.Exception.Message }
+function Probe([string]$Name, [switch]$Recheck) {
+    try { Assert-ServiceAbsent $Name -Recheck:$Recheck; 'absent' } catch { $_.Exception.Message }
 }
 ConvertTo-Json -Compress -InputObject @{
     missing = (Probe 'Missing'); display = (Probe 'Windows Time')
     present = (Probe 'Present'); unreadable = (Probe 'Unreadable')
-    after = (Probe 'Present' -AfterSetup) }
+    recheck = (Probe 'Present' -Recheck) }
 """
     )
     r = _run(host, tmp_path, script)
     assert r["missing"] == "absent", r
     assert "'Windows Time' (W32Time) is already registered" in str(r["display"]), r
+    # Both calls come before the delete and the install, so both say so.
+    untouched = "-DataDir was not deleted, and no service was installed or uninstalled."
     present = str(r["present"])
     assert "'Present' (Present) is already registered" in present, r
+    assert untouched in present, r
     assert "uninstall-service.ps1 -ServiceName 'Present'" in present, r
-    assert "nothing was deleted or changed" in present, r
-    # The re-check before the install runs after -DataDir was deleted, so it must not say nothing was.
-    after = str(r["after"])
-    assert "'Present' (Present) is already registered" in after, r
-    assert "nothing was deleted" not in after, r
-    assert "-DataDir was already deleted and recreated" in after, r
-    assert "no service was installed, changed or uninstalled" in after, r
     assert "-ServiceName" in present, r  # the remedy names the knob
+    # The re-check found what the first check did not, so it may belong to a concurrent run: the
+    # remedy must not send the operator to uninstall it.
+    recheck = str(r["recheck"])
+    assert "'Present' (Present) is already registered" in recheck, r
+    assert untouched in recheck, r
+    assert "uninstall-service" not in recheck, r
+    assert "pass a -ServiceName no registered service uses, or stop that other run" in recheck, r
     # Any other SCM read failure is not "absent": the run stops rather than deleting -DataDir.
     assert "could not read 'Unreadable'" in str(r["unreadable"]), r
 
