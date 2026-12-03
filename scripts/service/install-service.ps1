@@ -839,11 +839,16 @@ function Set-DataDirTreeAcl {
       when every item is clean. A problem is at least: an item still granting access beyond SYSTEM,
       Administrators and $Account, an access list that could not be read or changed, a folder that
       could not be listed, a junction, link, mounted folder or other reparse point, or a hard-linked
-      file, each named and neither changed nor entered. An entry an item only inherits is judged
-      where it comes from. Nothing but the broad entries changes. Never throws.
+      file (LinkType says so, or fsutil lists other than one name for it), each named and neither
+      changed nor entered. An entry an item only inherits is judged where it comes from. On an item
+      with entries of its own, $Account (SYSTEM when empty) is first granted Modify, so removing a
+      broad entry never takes its only write; if that grant fails the item is named and left as it
+      was. Nothing else changes. Never throws.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account)
     $broad = Get-WellKnownBroadSids
+    # No -ServiceAccount means the service runs as LocalSystem.
+    $writer = if ($Account) { $Account } else { "*S-1-5-18" }
     $problems = @()
     # One item: skipped and named when it is a link of any kind, else its broad entries removed.
     $lockItem = {
@@ -854,17 +859,31 @@ function Set-DataDirTreeAcl {
             return "'$item' is a junction, a link or a mounted folder, so it was not changed or entered"
         }
         # A hard-linked file shares its list with its other names, perhaps outside $Path. A link
-        # type that cannot be read cannot be shown not to be one.
+        # type that cannot be read cannot be shown not to be one. LinkType is not relied on alone:
+        # whether it can read empty for a hard link on Windows PowerShell 5.1 is not settled, so the
+        # file's names are counted too, and a file with more than one, or whose names cannot be
+        # listed, is skipped whatever LinkType says.
         $linkType = $null
         try { $linkType = "$($Entry.LinkType)" } catch { $linkType = "unread" }
-        if (-not $Entry.PSIsContainer -and $linkType -in @("HardLink", "unread")) {
-            return "'$item' has, or may have, a hard link, so its entries, which every name of it shares, were not changed"
+        if (-not $Entry.PSIsContainer) {
+            $names = @(& fsutil hardlink list $item 2>$null | Where-Object { "$_".Trim() })
+            if ($linkType -in @("HardLink", "unread") -or $LASTEXITCODE -ne 0 -or $names.Count -ne 1) {
+                return "'$item' has, or may have, a hard link, so its entries, which every name of it shares, were not changed"
+            }
         }
         $acl = $null
         try { $acl = Get-Acl -LiteralPath $item -ErrorAction Stop } catch { }
         if ($null -eq $acl) { return "the permissions of '$item' could not be read" }
         $explicit = @($acl.Access | Where-Object { -not $_.IsInherited })
         if (-not $explicit) { return }
+        # The service account's own write first: an item whose inheritance is off may give it write
+        # only through a broad entry removed below, and the engine's log capture would then fail. If
+        # that grant fails, nothing on the item is removed.
+        $grant = if ($Entry.PSIsContainer) { "${writer}:(OI)(CI)M" } else { "${writer}:M" }
+        & icacls $item /L /grant $grant | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            return "the service account's own write on '$item' could not be granted (icacls exit $LASTEXITCODE), so its broad entries were not removed"
+        }
         # /L so a link that reached here despite the checks above is changed itself, never followed.
         & icacls $item /L /remove:g @broad | Out-Null
         if ($LASTEXITCODE -ne 0) {
@@ -1021,9 +1040,10 @@ function ConvertTo-EngineStripped {
 
 function Get-OtherServiceNamingPath {
     <#
-      The names of the services, other than $ServiceName, whose NSSM environment names as $Name the
-      directory $Path, a folder inside it, or a folder it sits inside, compared by Test-PathAtOrInside,
-      or names an absolute value it cannot read, which cannot be compared. Empty when none does. A
+      The services, other than $ServiceName, whose NSSM environment names as $Name the directory
+      $Path, a folder inside it, or a folder it sits inside, compared by Test-PathAtOrInside, or
+      names an absolute value it cannot compare. One object per service, with Service, Value (what
+      it names) and Compared ($false for a value that could not be compared). Empty when none does. A
       spelling Test-PathAtOrInside leaves apart is not recognised, and a service whose Parameters
       key cannot be read is skipped: at least some
       protected Windows services deny administrators that read, and none of them is an NSSM service.
@@ -1049,11 +1069,16 @@ function Get-OtherServiceNamingPath {
         if (-not $named -or ($named -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) { continue }
         # The same directory, or one inside the other: the lockdown of either reaches the other.
         # A value .NET cannot read here, such as a path over 260 characters on Windows PowerShell
-        # 5.1, may still name a directory that overlaps, so it counts as one rather than a miss
-        # (Test-PathAtOrInside returns $null for it).
-        if ((Test-PathAtOrInside -Path $named -Root $Path) -ne $false -or
-                (Test-PathAtOrInside -Path $Path -Root $named) -ne $false) {
-            $found += $svc.PSChildName
+        # 5.1 or one on a drive that is missing, may still name a directory that overlaps, so it
+        # counts as one rather than a miss (Test-PathAtOrInside returns $null for it). Compared is
+        # $false then, so the caller names the value that could not be compared rather than
+        # saying the two overlap.
+        $inside = Test-PathAtOrInside -Path $named -Root $Path
+        $around = Test-PathAtOrInside -Path $Path -Root $named
+        if ($inside -eq $true -or $around -eq $true) {
+            $found += [pscustomobject]@{ Service = $svc.PSChildName; Value = $named; Compared = $true }
+        } elseif ($null -eq $inside -or $null -eq $around) {
+            $found += [pscustomobject]@{ Service = $svc.PSChildName; Value = $named; Compared = $false }
         }
     }
     return $found
@@ -1312,12 +1337,20 @@ function Get-CustodyDirProblem {
     # Another service's custody or secrets directory: the lockdown here would strip its grants.
     $sharers = @(foreach ($name in @("MEFOR_CUSTODY_DIRECTORY", "MEFOR_SECRETS_DIRECTORY")) {
             Get-OtherServiceNamingPath -ServiceName $ServiceName -Name $name -Path $Path })
-    if ($sharers) {
-        return ("the service(s) $(@($sharers | Select-Object -Unique) -join ', ') name it, a folder " +
-            "inside it, a folder around it, or a path this installer cannot compare with it, as their " +
-            "custody or secrets directory, and the lockdown here could reach theirs. Pass -CustodyDir " +
-            "with a folder for this service")
+    $overlap = @($sharers | Where-Object { $_.Compared } | ForEach-Object { $_.Service } | Select-Object -Unique)
+    $unread = @($sharers | Where-Object { -not $_.Compared } | ForEach-Object { "$($_.Service) names '$($_.Value)'" })
+    $parts = @()
+    if ($overlap) {
+        $parts += ("the service(s) $($overlap -join ', ') name it, a folder inside it or a folder " +
+            "around it as their custody or secrets directory, and the lockdown here could reach " +
+            "theirs. Pass -CustodyDir with a folder for this service")
     }
+    if ($unread) {
+        $parts += ("as a custody or secrets directory, $($unread -join '; '), a path this installer " +
+            "could not compare with '$Path' (for example its drive is missing), so it may be the same " +
+            "folder. Correct that service's MEFOR_CUSTODY_DIRECTORY or MEFOR_SECRETS_DIRECTORY")
+    }
+    if ($parts) { return ($parts -join "; and ") }
     if (-not (Test-Path -LiteralPath $Path)) { return "" }
     if (-not $Named) {
         # What it holds decides the text: an empty folder is not said to hold a key. A listing that
@@ -3276,8 +3309,17 @@ $NssmDir = Resolve-AbsolutePath $NssmDir
 # make the root first, and the build refuses a root that exists.
 # Compared as Windows resolves the two, so a short name, a \\?\ prefix or a trailing period for a
 # folder in the root is caught too (BACKLOG #4594); one that cannot be compared is refused.
-if ($BuildsInstall -and ((Test-PathAtOrInside -Path $NssmDir -Root $DefaultInstallRoot) -ne $false)) {
-    throw "-NssmDir '$NssmDir' is inside the install root '$DefaultInstallRoot' that -EngineWheel builds. Keep it outside."
+if ($BuildsInstall) {
+    $nssmInRoot = Test-PathAtOrInside -Path $NssmDir -Root $DefaultInstallRoot
+    if ($null -eq $nssmInRoot) {
+        throw ("-NssmDir '$NssmDir' could not be compared with the install root '$DefaultInstallRoot' " +
+            "that -EngineWheel builds (for example its drive is missing, or it is not a drive or UNC " +
+            "path), so it may be inside it. Pass an -NssmDir on a drive or share that is present, " +
+            "outside the install root.")
+    }
+    if ($nssmInRoot) {
+        throw "-NssmDir '$NssmDir' is inside the install root '$DefaultInstallRoot' that -EngineWheel builds. Keep it outside."
+    }
 }
 # The data directory gets the service account's Modify grant, so it must not reach the install, or
 # be moved by a junction (Get-DataDirProblem; BACKLOG #6309, #4594). Judged before anything acts.
@@ -3339,15 +3381,21 @@ if (-not $secretsProblem) {
     # Another service's custody directory too (vault BACKLOG #3411): this lockdown would strip the
     # add-file grant its first start needs.
     $SecretsDirSharers = @(foreach ($named in @("MEFOR_SECRETS_DIRECTORY", "MEFOR_CUSTODY_DIRECTORY")) {
-            Get-OtherServiceNamingPath -ServiceName $ServiceName -Name $named -Path $SecretsDir }) |
-        Select-Object -Unique
-    if ($SecretsDirSharers) {
-        $secretsProblem = ("the service(s) $(@($SecretsDirSharers) -join ', ') name it, a folder inside " +
-            "it, a folder around it, or a path this installer cannot compare with it, as their secrets " +
-            "or custody directory, and the lockdown here could reach theirs. Pass -SecretsDir with a folder for " +
-            "this service. A path this installer cannot compare is refused whatever -SecretsDir names, " +
-            "so correct that service's MEFOR_SECRETS_DIRECTORY or MEFOR_CUSTODY_DIRECTORY instead")
+            Get-OtherServiceNamingPath -ServiceName $ServiceName -Name $named -Path $SecretsDir })
+    $overlap = @($SecretsDirSharers | Where-Object { $_.Compared } | ForEach-Object { $_.Service } | Select-Object -Unique)
+    $unread = @($SecretsDirSharers | Where-Object { -not $_.Compared } | ForEach-Object { "$($_.Service) names '$($_.Value)'" })
+    $parts = @()
+    if ($overlap) {
+        $parts += ("the service(s) $($overlap -join ', ') name it, a folder inside it or a folder " +
+            "around it as their secrets or custody directory, and the lockdown here could reach " +
+            "theirs. Pass -SecretsDir with a folder for this service")
     }
+    if ($unread) {
+        $parts += ("as a secrets or custody directory, $($unread -join '; '), a path this installer " +
+            "could not compare with '$SecretsDir' (for example its drive is missing), so it may be the " +
+            "same folder. Correct that service's MEFOR_SECRETS_DIRECTORY or MEFOR_CUSTODY_DIRECTORY")
+    }
+    if ($parts) { $secretsProblem = ($parts -join "; and ") }
 }
 # Does the service already name this directory? Then it is a rerun's own directory, and its files
 # are the operator's, so long as its owner is still the Administrators or SYSTEM every run sets.

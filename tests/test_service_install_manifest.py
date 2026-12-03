@@ -4235,9 +4235,12 @@ def _sharer_hits(
         -Value @('MEFOR_X=1', $s[1])
     }}
     New-Item -Path (Join-Path $root 'NoParams') -Force | Out-Null
-    $hits = @(Get-OtherServiceNamingPath -ServiceName 'Mine' -Name 'MEFOR_SECRETS_DIRECTORY' `
+    $found = @(Get-OtherServiceNamingPath -ServiceName 'Mine' -Name 'MEFOR_SECRETS_DIRECTORY' `
       -Path 'C:\PD\MF-secrets' -ServicesKey $root)
-    [pscustomobject]@{{ hits = $hits; extra = $({extra or "$null"}) }} | ConvertTo-Json -Compress
+    $hits = @($found | ForEach-Object {{ $_.Service }})
+    $unread = @($found | Where-Object {{ -not $_.Compared }} | ForEach-Object {{ $_.Service }})
+    [pscustomobject]@{{ hits = $hits; unread = $unread; extra = $({extra or "$null"}) }} |
+      ConvertTo-Json -Compress
   }} finally {{ Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }}
 """
     out = _ok(_extract(_SCRIPT, _SHARER_FUNCTIONS, body), tmp_path, host)
@@ -4265,6 +4268,7 @@ def test_a_secrets_directory_another_service_names_is_found(tmp_path: Path) -> N
         ],
     )
     assert sorted(got["hits"]) == ["Around", "Dots", "First", "Inside"], got
+    assert got["unread"] == [], got
 
 
 @_windows_only
@@ -4286,6 +4290,8 @@ def test_a_secrets_directory_value_that_cannot_be_compared_counts_as_a_sharer(
     if got["extra"] is not True:
         pytest.skip(f"SKIP (nothing measured): this host reads the long path: {got}")
     assert sorted(got["hits"]) == ["Long"], got
+    # Marked as not compared, so the refusal names the value rather than saying the two overlap.
+    assert got["unread"] == ["Long"], got
 
 
 @_windows_only

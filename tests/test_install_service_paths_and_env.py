@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 import messagefoundry.service as svc
-from tests.test_service_install_manifest import _ACL_FNS, _extract, _ok, _psq
+from tests.test_service_install_manifest import _ACL_FNS, _extract, _ok, _psq, _sharer_hits
 
 _SCRIPT = svc.install_script_path()
 
@@ -204,6 +204,106 @@ def test_the_log_dir_and_old_logs_lose_their_broad_entries_and_a_link_is_not_fol
     assert str(link) in warnings and "junction" in warnings, warnings
 
 
+_HAS_ENTRY = r"""
+  $entry = { param($p, $sid) @((Get-Acl -LiteralPath $p).Access | Where-Object {
+    -not $_.IsInherited -and $(try { $_.IdentityReference.Translate(
+      [Security.Principal.SecurityIdentifier]).Value -eq $sid } catch { $false }) }) }
+"""
+
+
+@_windows_only
+def test_the_log_walk_grants_the_account_its_own_write_before_removing_broad_entries(
+    tmp_path: Path,
+) -> None:
+    """A log file whose inheritance is off, which the service account could write only through an
+    explicit BUILTIN\\Users entry, keeps the account's write: Set-DataDirTreeAcl grants the account
+    Modify on the item before it removes the broad entry. Without that grant, removing the Users
+    entry took the account's only write and the engine's log capture would fail. The control read
+    is taken before: Users is there and the account has no entry of its own."""
+    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
+    logs.mkdir()
+    log = logs / "service.out.log"
+    log.write_text("x", encoding="utf-8")
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $log = {_psq(str(log))}
+{_HAS_ENTRY}
+  try {{
+    & icacls $log /inheritance:r /grant "${{me}}:F" '*S-1-5-32-545:M' | Out-Null
+    $before = [ordered]@{{
+      users = [bool]@(& $entry $log 'S-1-5-32-545').Count
+      account = [bool]@(& $entry $log 'S-1-5-20').Count
+    }}
+    $problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account 'NT AUTHORITY\NETWORK SERVICE')
+    $own = @(& $entry $log 'S-1-5-20')
+    $write = [bool]@($own | Where-Object {{
+      ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData) -and
+      $_.AccessControlType -eq 'Allow' }}).Count
+    [pscustomobject]@{{
+      before = $before; users = [bool]@(& $entry $log 'S-1-5-32-545').Count; write = $write
+      problems = @($problems)
+    }} | ConvertTo-Json -Compress -Depth 4
+  }} finally {{
+    & icacls $log /inheritance:e /grant "${{me}}:F" | Out-Null
+  }}
+"""
+    got = _json(_DATA_ACL_FNS, body, tmp_path)
+    assert got["before"]["users"] is True and got["before"]["account"] is False, (
+        f"CONTROL FAILED: {got}"
+    )
+    assert got["users"] is False, f"the broad entry was not removed: {got}"
+    assert got["write"] is True, f"the service account lost its only write on the log: {got}"
+
+
+@_windows_only
+def test_a_hard_linked_log_is_skipped_even_when_its_link_type_reads_empty(tmp_path: Path) -> None:
+    """A log file with a second name outside the log directory is skipped and named, by its link
+    count, even when LinkType reads empty, so the entries every name of it shares are not changed.
+    The control: LinkType does read empty through the stub, and a log file with one name loses its
+    broad entry."""
+    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
+    logs.mkdir()
+    outside = tmp_path / "outside.log"
+    outside.write_text("x", encoding="utf-8")
+    linked = logs / "linked.log"
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/H", str(linked), str(outside)], capture_output=True, text=True
+    )
+    assert made.returncode == 0, made.stderr
+    single = logs / "single.log"
+    single.write_text("x", encoding="utf-8")
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+{_HAS_ENTRY}
+  # LinkType is a type-level member an instance cannot override, so each item is a stand-in that
+  # carries what the walk reads, with LinkType empty.
+  function Get-ChildItem {{
+    [CmdletBinding()] param([string]$LiteralPath, [switch]$Force)
+    Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $LiteralPath -Force -ErrorAction Stop |
+      ForEach-Object {{ [pscustomobject]@{{ FullName = $_.FullName; Attributes = $_.Attributes
+        PSIsContainer = $_.PSIsContainer; LinkType = '' }} }}
+  }}
+  $outside = {_psq(str(outside))}
+  $single = {_psq(str(single))}
+  & icacls $outside /grant '*S-1-5-32-545:RX' | Out-Null
+  & icacls $single /grant '*S-1-5-32-545:RX' | Out-Null
+  $types = @(Get-ChildItem -LiteralPath {_psq(str(logs))} -Force | ForEach-Object {{ "$($_.LinkType)" }})
+  $problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account $me)
+  [pscustomobject]@{{
+    types = @($types)
+    outside = [bool]@(& $entry $outside 'S-1-5-32-545').Count
+    single = [bool]@(& $entry $single 'S-1-5-32-545').Count
+    problems = @($problems)
+  }} | ConvertTo-Json -Compress -Depth 4
+"""
+    got = _json(_DATA_ACL_FNS, body, tmp_path)
+    assert got["types"] == ["", ""], f"CONTROL FAILED: LinkType did not read empty: {got}"
+    assert got["single"] is False, f"CONTROL FAILED: a one-name log kept its entry: {got}"
+    assert got["outside"] is True, f"a hard-linked log's shared entries were changed: {got}"
+    problems = " ".join(got["problems"] or [])
+    assert str(linked) in problems and "hard link" in problems, problems
+
+
 @_windows_only
 def test_a_data_dir_that_became_a_junction_is_not_locked(tmp_path: Path) -> None:
     """Set-SecureDataDirAcl reads the path again before it grants anything. A data directory that
@@ -349,13 +449,14 @@ def test_a_path_inside_the_root_is_found_however_it_is_spelled(tmp_path: Path) -
 
 
 @_windows_only
-@pytest.mark.parametrize("spelling", ["qmark", "dot", "plain"])
+@pytest.mark.parametrize("spelling", ["qmark", "dot", "plain", "uncompared"])
 def test_the_nssm_dir_guard_catches_the_root_however_it_is_spelled(
     tmp_path: Path, spelling: str
 ) -> None:
     """The installer's own -NssmDir guard, lifted by AST: an -NssmDir inside the root -EngineWheel
-    builds is refused whether it is written with a \\\\?\\ prefix or a trailing period. The control
-    is an -NssmDir beside the root."""
+    builds is refused whether it is written with a \\\\?\\ prefix or a trailing period. One it
+    cannot compare, a volume GUID path, is refused with its own message naming it, never as one
+    inside the root. The control is an -NssmDir beside the root."""
     pf = tmp_path / "pf"
     pf.mkdir()
     root = pf / "engine"
@@ -363,6 +464,7 @@ def test_the_nssm_dir_guard_catches_the_root_however_it_is_spelled(
         "qmark": f"\\\\?\\{root}\\nssm",
         "dot": f"{root}.\\nssm",
         "plain": str(pf / "nssm"),
+        "uncompared": "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\nssm",
     }[spelling]
     body = rf"""
   $BuildsInstall = $true
@@ -378,6 +480,9 @@ def test_the_nssm_dir_guard_catches_the_root_however_it_is_spelled(
     got = _json(["Test-PathAtOrInside"], body, tmp_path)
     if spelling == "plain":
         assert got["error"] == "", f"CONTROL FAILED: an -NssmDir beside the root is refused: {got}"
+    elif spelling == "uncompared":
+        assert "could not be compared" in got["error"] and nssm in got["error"], got
+        assert "is inside the install root" not in got["error"], got
     else:
         assert "is inside the install root" in got["error"], got
 
@@ -405,6 +510,114 @@ def test_the_lock_rule_sees_a_held_folder_written_as_a_short_name(tmp_path: Path
         pytest.skip("8.3 names are off on this volume")
     assert "it holds" in got["holds"], got
     assert "it is inside" in got["within"], got
+
+
+def _missing_drive() -> str:
+    for letter in "ZYXWVUTSRQPONMLKJIHGFED":
+        if not Path(f"{letter}:\\").exists():
+            return letter
+    pytest.skip("SKIP (nothing measured): every drive letter is in use")
+
+
+@_windows_only
+def test_a_sharer_on_a_missing_drive_is_marked_as_not_compared(tmp_path: Path) -> None:
+    """Get-OtherServiceNamingPath returns a service whose secrets directory is on a missing drive,
+    which cannot be compared, marked as not compared, so the refusal names its path rather than
+    saying the two overlap. The controls: a service naming the same folder is returned as
+    compared, and one naming another folder is not returned."""
+    drive = _missing_drive()
+    got = _sharer_hits(
+        tmp_path,
+        [
+            ("Gone", f"{drive}:\\PD\\MF-secrets"),
+            ("First", "C:\\PD\\MF-secrets"),
+            ("Other", "C:\\PD\\elsewhere"),
+        ],
+    )
+    assert sorted(got["hits"]) == ["First", "Gone"], got
+    assert got["unread"] == ["Gone"], got
+
+
+_STUB_SHARERS = r"""
+  function Get-OtherServiceNamingPath {
+    param($ServiceName, $Name, $Path)
+    if ($Name -eq 'MEFOR_CUSTODY_DIRECTORY') { $global:stubSharers }
+  }
+"""
+
+
+def _stub_case(compared: bool | None) -> str:
+    rows = []
+    if compared in (True, None):
+        rows.append("[pscustomobject]@{ Service = 'Near'; Value = 'C:\\PD\\c'; Compared = $true }")
+    if compared in (False, None):
+        rows.append(
+            "[pscustomobject]@{ Service = 'Far'; Value = 'Q:\\gone\\c'; Compared = $false }"
+        )
+    return "@(" + ", ".join(rows) + ")"
+
+
+def _assert_sharer_texts(got: dict[str, str]) -> None:
+    assert "name it" in got["overlap"] and "could not compare" not in got["overlap"], got
+    assert "could not compare" in got["unread"] and "Q:\\gone\\c" in got["unread"], got
+    assert "Far" in got["unread"] and "name it" not in got["unread"], got
+    assert "name it" in got["both"] and "Q:\\gone\\c" in got["both"], got
+
+
+@_windows_only
+def test_the_custody_refusal_names_a_sharer_path_it_could_not_compare(tmp_path: Path) -> None:
+    """Get-CustodyDirProblem, with Get-OtherServiceNamingPath stubbed: a sharer that could not be
+    compared gets its own text, naming the service and the path, and never the text for one that
+    overlaps. The control is a sharer that overlaps, and both together give both texts."""
+    path = tmp_path / "custody"
+    cases = {"overlap": True, "unread": False, "both": None}
+    rows = "\n".join(
+        f"  $global:stubSharers = {_stub_case(v)}\n"
+        f"  $res[{_psq(k)}] = [string](Get-CustodyDirProblem -Path {_psq(str(path))} "
+        "-ServiceName 'NoSuchSvc-w7' -Named)"
+        for k, v in cases.items()
+    )
+    body = f"""
+{_STUB_SHARERS}
+  $res = [ordered]@{{}}
+{rows}
+  $res | ConvertTo-Json -Compress
+"""
+    names = [
+        "Get-CustodyDirProblem",
+        "Get-LockPathProblem",
+        "Get-ReparsePointAncestor",
+        "Test-PathAtOrInside",
+        "ConvertTo-NormalPath",
+    ]
+    _assert_sharer_texts(_json(names, body, tmp_path))
+
+
+@_windows_only
+def test_the_secrets_refusal_names_a_sharer_path_it_could_not_compare(tmp_path: Path) -> None:
+    """The installer's own secrets-directory sharer check, lifted by AST, with
+    Get-OtherServiceNamingPath stubbed: the same texts as the custody directory's."""
+    cases = {"overlap": True, "unread": False, "both": None}
+    rows = "\n".join(
+        f"  $global:stubSharers = {_stub_case(v)}\n"
+        "  $secretsProblem = $null\n"
+        "  . ([scriptblock]::Create($block.Extent.Text))\n"
+        f"  $res[{_psq(k)}] = [string]$secretsProblem"
+        for k, v in cases.items()
+    )
+    body = f"""
+{_STUB_SHARERS}
+  $ServiceName = 'Mine'
+  $SecretsDir = {_psq(str(tmp_path / "secrets"))}
+  $block = $ast.Find({{ $args[0] -is [System.Management.Automation.Language.IfStatementAst] -and
+    $args[0].Extent.Text.StartsWith('if (-not $secretsProblem)') -and
+    $args[0].Extent.Text.Contains('Get-OtherServiceNamingPath') }}, $true)
+  if (-not $block) {{ throw "CONTROL FAILED: the secrets sharer check was not found" }}
+  $res = [ordered]@{{}}
+{rows}
+  $res | ConvertTo-Json -Compress
+"""
+    _assert_sharer_texts(_json([], body, tmp_path))
 
 
 # --- BACKLOG #6310: a reinstall over a service with an environment of its own ---------------------
