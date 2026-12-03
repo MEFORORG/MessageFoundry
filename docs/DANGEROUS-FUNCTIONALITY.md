@@ -622,9 +622,11 @@ pure-Python equivalent:
 **What holds them.** Every library whose code runs is loaded by a name fixed in the code, never by a
 path from configuration. On Windows that is a system library such as `kernel32` or `advapi32`. The
 non-Windows loads include at least `store/crypto.py`, which reaches the C library already loaded
-into the process to call at least `mlock` and `munlock`, and
-`restricted_file.linux_file_system_type`, which reaches the same library on Linux to call
-`fstatfs64` or `fstatfs`. Both reach it with `CDLL(None)`, which opens the process's own symbols and
+into the process to call at least `mlock` and `munlock`, and `auth/anchor_path.py`, whose
+`linux_fstatfs_magic` reaches the same library on Linux to call `fstatfs64` or `fstatfs`.
+`restricted_file.linux_file_system_type` reads a key file's type through it, and the trust-anchor
+path check reads an anchor's through it where `/` is an overlay mount (vault BACKLOG #8509). Both
+reach it with `CDLL(None)`, which opens the process's own symbols and
 loads no new library. One load takes a computed path: `tray/branding.py` opens the tray's own
 launcher with `LoadLibraryExW`, but as a data file, to read its version resource, so none of that
 file's code runs. Most sites declare argument and return types before the call, so a wrong-width

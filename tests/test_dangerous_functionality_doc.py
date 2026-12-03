@@ -527,7 +527,7 @@ def test_every_library_load_names_its_library_with_a_literal() -> None:
 #: The modules that reach the process's own symbols with ``CDLL(None)``, and how many such calls
 #: each makes, so a new call in a listed module is reviewed too. Section 5's "What holds them"
 #: paragraph names each module (vault BACKLOG #6674 item 8).
-_REVIEWED_PROCESS_SYMBOL_LOADS: dict[str, int] = {"restricted_file.py": 1, "store/crypto.py": 2}
+_REVIEWED_PROCESS_SYMBOL_LOADS: dict[str, int] = {"auth/anchor_path.py": 1, "store/crypto.py": 2}
 
 
 def _pythonapi_uses(source: str) -> int:

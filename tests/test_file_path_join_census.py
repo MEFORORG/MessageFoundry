@@ -522,6 +522,11 @@ SITES: dict[str, Site] = {
     "messagefoundry/api/tls.py::_staged_files": Site(
         3, OPERATOR, "A fixed suffix on the certificate paths the operator configured."
     ),
+    "messagefoundry/auth/anchor_path.py::_opened_mount": Site(
+        1,
+        INTERNAL,
+        "The number of a descriptor this function opened, under the fixed /proc/self/fdinfo.",
+    ),
     "messagefoundry/auth/anchor_path.py::posix_path_verdict": Site(
         2,
         OPERATOR,

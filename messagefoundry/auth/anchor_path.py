@@ -30,12 +30,13 @@ A definite ``False`` anywhere beats ``None``: the walk evaluates every object it
 after a failure.
 
 The policies are pure functions over recorded data, so the Linux CI leg runs the logic of both
-arms. Only :func:`anchor_path_verdict` touches the file system, and only its Windows half uses
-ctypes.
+arms. Only the host readers touch the file system. The Windows ones use ctypes, and on POSIX
+:func:`linux_fstatfs_magic` does.
 """
 
 from __future__ import annotations
 
+import errno
 import functools
 import logging
 import ntpath
@@ -43,8 +44,9 @@ import os
 import posixpath
 import stat
 import sys
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, cast
 
 # The DACL walk is shared with config/wiring.py's and restricted_file.py's readers, so it sits in
@@ -81,7 +83,7 @@ class ChainFinding:
     marks a finding about who owns the object rather than about a grant. ``writable`` marks a POSIX
     finding about group or other write bits, so its fix is the chmod alone and never a chown.
     ``mount`` marks a POSIX finding that a mount's type is outside :data:`POSIX_TRUSTED_FS`, or
-    could not be read, so the fix text can say that no location below it passes. A type that could
+    could not be read, so the fix text can say which locations can pass. A type that could
     not be read names the first object the walk reached, ``/`` on a host with no mount table, where
     no path's type can be read. ``fstype`` is the mount's type, empty where it could not be read.
     ``unconfirmed`` marks a definite finding the check refuses without confirming that anyone can
@@ -100,6 +102,12 @@ class ChainFinding:
     mount: bool = False
     fstype: str = ""
     unconfirmed: bool = False
+
+    @property
+    def overlay_root(self) -> bool:
+        """Whether this is the mount finding the overlay root rule can drop: ``/`` is overlay,
+        condition (a) of the rule :func:`posix_path_verdict` states."""
+        return self.mount and self.path == "/" and self.fstype == "overlay"
 
 
 @dataclass(frozen=True)
@@ -1091,12 +1099,84 @@ class PosixStat:
     mode: int
 
 
+#: The ``statfs`` magic of each type in :data:`POSIX_TRUSTED_FS` (``linux/magic.h``), which the
+#: overlay root rule holds the kernel's answer to.
+POSIX_TRUSTED_FS_MAGIC: Mapping[str, int] = MappingProxyType(
+    {
+        "ext2": 0xEF53,
+        "ext3": 0xEF53,
+        "ext4": 0xEF53,
+        "xfs": 0x58465342,
+        "btrfs": 0x9123683E,
+        "tmpfs": 0x01021994,
+    }
+)
 #: File systems whose owner and mode bits are real. CIFS, NFS, FUSE and 9p can show a clean ``755``
 #: chain while the server lets others replace the file, so they answer indeterminate. So does
 #: ``overlay`` (vault BACKLOG #8390 item 31): this check reads only a mount's type, not the lower
 #: layers an overlay's mount options list, and a lower layer on NFS or CIFS keeps that server's
-#: owners and modes. docker/README.md says what that means for a container whose root is overlay.
-POSIX_TRUSTED_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs"})
+#: owners and modes. ``overlay`` stays off this set: the one case an overlay mount is passed over
+#: is the overlay root rule :func:`posix_path_verdict` states (vault BACKLOG #8509).
+POSIX_TRUSTED_FS = frozenset(POSIX_TRUSTED_FS_MAGIC)
+
+
+@dataclass(frozen=True)
+class OpenedAnchorMount:
+    """What the host read about the mount of the anchor file the walk reached, after the walk, for
+    conditions (e) and (f) of the overlay root rule :func:`posix_path_verdict` states.
+
+    ``table_id`` is the mount id of the row :func:`mount_of` picks for the file in the table the
+    walk was judged on. ``opened_id`` and ``magic`` are the kernel's own mount id and ``statfs``
+    magic for the file opened. Each is ``None`` where it could not be read. ``table_settled`` is
+    whether the table read after the open equals the one read before the walk."""
+
+    table_id: str | None
+    opened_id: str | None
+    magic: int | None
+    table_settled: bool
+
+
+#: What a standing overlay root finding adds to its reason where the walk ended on a regular file,
+#: so the message says which condition of the rule did not hold.
+OVERLAY_HOLDS_THE_ANCHOR = (
+    "the anchor's file is on it, or on another mount whose type the check does not trust"
+)
+OVERLAY_HOLDS_AN_ENTRY = "a link on the path, or another object that is not a folder, is on it"
+OVERLAY_MOUNT_DISAGREES = (
+    "the mount the kernel opened the anchor on could not be read, or is not the one the mount "
+    "table gives"
+)
+OVERLAY_TABLE_CHANGED = (
+    "the mount table changed, or could not be read again, while the path was checked; check again "
+    "once no mount is being made or removed"
+)
+
+
+def _overlay_root_stands(
+    anchor: str,
+    non_folders: list[str],
+    fstype_fn: Callable[[str], tuple[str, str] | None],
+    opened_fn: Callable[[str], OpenedAnchorMount] | None,
+) -> str | None:
+    """Conditions (c) to (f) of the overlay root rule :func:`posix_path_verdict` states, for a walk
+    that ended on the regular file ``anchor`` with ``/`` on overlay: ``None`` when they all hold,
+    else which one did not."""
+    held = fstype_fn(anchor)
+    if held is None or held[0] == "/" or held[1] not in POSIX_TRUSTED_FS:
+        return OVERLAY_HOLDS_THE_ANCHOR
+    for obj in non_folders:
+        mounted = fstype_fn(obj)
+        if mounted is None or mounted[0] == "/":
+            return OVERLAY_HOLDS_AN_ENTRY
+    opened = opened_fn(anchor) if opened_fn is not None else None
+    if (
+        opened is None
+        or opened.table_id is None
+        or opened.opened_id != opened.table_id
+        or opened.magic != POSIX_TRUSTED_FS_MAGIC[held[1]]
+    ):
+        return OVERLAY_MOUNT_DISAGREES
+    return None if opened.table_settled else OVERLAY_TABLE_CHANGED
 
 
 def _posix_owner_finding(
@@ -1171,11 +1251,13 @@ def posix_path_verdict(
     lstat_fn: Callable[[str], PosixStat],
     readlink_fn: Callable[[str], str],
     fstype_fn: Callable[[str], tuple[str, str] | None],
+    opened_fn: Callable[[str], OpenedAnchorMount] | None = None,
 ) -> PathVerdict:
     """Evaluate the POSIX chain. Pure: every input that touches the host is injected.
 
     ``fstype_fn`` answers ``(mount point, type)`` for a link-free path, or ``None`` when the type
-    cannot be read.
+    cannot be read. ``opened_fn`` answers the host's own reads of the mount of the regular file the
+    walk reached, for the overlay root rule below; left out, that rule never holds.
 
     Each object must be owned by root or by the engine; when the engine runs as root, only root.
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
@@ -1195,6 +1277,25 @@ def posix_path_verdict(
     such as ``1722`` or a read-only mount can leave no account able to add one. Its unread finding
     follows it too, for a caller that keeps only that.
 
+    **The overlay root rule** (vault BACKLOG #8509). This is its one statement; other text links
+    here. A mount whose type is not in :data:`POSIX_TRUSTED_FS` is an indeterminate finding wherever
+    the walk crosses it. That finding is dropped only when all of these hold, and stands otherwise:
+
+    (a) the type is exactly ``overlay`` and the mount point is ``/``;
+    (b) the walk ended on a regular file with nothing after it;
+    (c) the mount holding that file is a different mount, of a type in :data:`POSIX_TRUSTED_FS`;
+    (d) every object the walk read on the overlay is a directory, so no link is on it;
+    (e) the kernel agrees with the mount table: with the file opened, its mount id is that of the
+        row :func:`mount_of` picked, and its ``statfs`` magic is the one
+        :data:`POSIX_TRUSTED_FS_MAGIC` gives that row's type. Anything unreadable disagrees;
+    (f) the mount table read after that equals the one read before the walk.
+
+    It drops that one finding and nothing else: every owner, write-bit, sticky, link and
+    missing-entry finding on an overlay directory is made as on any other, and every other untrusted
+    or unread mount stays a finding, between ``/`` and the anchor's own mount too. What the rule
+    does not judge is stated once, in the overlay note under "Residuals / gotchas" in
+    docker/README.md.
+
     A path that continues past a file is indeterminate (:data:`PAST_A_FILE`), a trailing ``/`` or
     ``/.`` included (:data:`TRAILING_AFTER_A_FILE`), and the file's own findings are still made.
     Those made after the file, that it is not a regular file or has a write bit, are
@@ -1210,6 +1311,13 @@ def posix_path_verdict(
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
     findings: list[ChainFinding] = []
     fs_seen: set[str] = set()
+    non_folders: list[str] = []  # every object read that is not a directory, links included
+
+    def read(obj: str) -> PosixStat:
+        st = lstat_fn(obj)
+        if not stat.S_ISDIR(st.mode):
+            non_folders.append(obj)
+        return st
 
     def visit(obj: str, st: PosixStat, kind: str) -> None:
         owned = _posix_owner_finding(obj, st, kind, trusted)
@@ -1247,7 +1355,7 @@ def posix_path_verdict(
     hops = 0
     regular: str | None = None
     try:
-        cur_st = lstat_fn(cur)
+        cur_st = read(cur)
     except OSError as exc:
         unread = ChainFinding("/", DIRECTORY, False, f"it could not be read: {exc}")
         return PathVerdict(None, (unread,), "posix", engine)
@@ -1259,7 +1367,7 @@ def posix_path_verdict(
         if name == "..":
             cur = posixpath.dirname(cur)
             try:
-                cur_st = lstat_fn(cur)
+                cur_st = read(cur)
             except OSError as exc:
                 findings.append(ChainFinding(cur, PATH, False, f"it could not be read: {exc}"))
                 break
@@ -1268,7 +1376,7 @@ def posix_path_verdict(
         child_st: PosixStat | None = None
         missing: OSError | None = None
         try:
-            child_st = lstat_fn(child)
+            child_st = read(child)
         except OSError as exc:
             missing = exc
         writable = _posix_folder_write_finding(cur, cur_st)
@@ -1315,7 +1423,7 @@ def posix_path_verdict(
             try:
                 target = readlink_fn(child)
                 if target.startswith("/"):
-                    cur, cur_st = "/", lstat_fn("/")
+                    cur, cur_st = "/", read("/")
             except OSError as exc:
                 findings.append(
                     ChainFinding(child, LINK, False, f"the link could not be read: {exc}")
@@ -1360,6 +1468,16 @@ def posix_path_verdict(
         findings.append(
             ChainFinding(cur, DIRECTORY, True, "the path names a directory, not a file")
         )
+    if regular is not None:
+        for i, finding in enumerate(findings):
+            if finding.overlay_root:
+                # The overlay root rule this function's docstring states.
+                why = _overlay_root_stands(regular, non_folders, fstype_fn, opened_fn)
+                if why is None:
+                    del findings[i]
+                else:
+                    findings[i] = replace(finding, reason=f"{finding.reason}; {why}")
+                break  # one mount point makes one finding
     found = _dedupe(findings, fold_case=False)
     return PathVerdict(_combine(found), found, "posix", engine, regular)
 
@@ -1369,9 +1487,10 @@ def posix_path_verdict(
 # =================================================================================================
 
 
-def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
-    """``(mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes decoded."""
-    mounts: list[tuple[str, str]] = []
+def _mount_rows(text: str) -> list[tuple[str, tuple[str, str]]]:
+    """``(mount id, (mount point, type))`` per line of ``/proc/self/mountinfo``, octal escapes
+    decoded."""
+    rows: list[tuple[str, tuple[str, str]]] = []
     for line in text.splitlines():
         head, sep, tail = line.partition(" - ")
         fields = head.split()
@@ -1381,8 +1500,13 @@ def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
         point = fields[4]
         for code in ("\\040", "\\011", "\\012", "\\134"):
             point = point.replace(code, chr(int(code[1:], 8)))
-        mounts.append((point, rest[0]))
-    return mounts
+        rows.append((fields[0], (point, rest[0])))
+    return rows
+
+
+def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
+    """``(mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes decoded."""
+    return [mounted for _mount_id, mounted in _mount_rows(text)]
 
 
 def mount_of(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None:
@@ -1396,26 +1520,105 @@ def mount_of(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None
     return best
 
 
-def read_mounts() -> list[tuple[str, str]] | None:
-    """This process's mounts as ``(mount point, type)``, from ``/proc/self/mountinfo``, or ``None``
-    where that table cannot be read: not Linux, or no ``/proc``."""
+def _read_mountinfo() -> str | None:
+    """The text of ``/proc/self/mountinfo``, or ``None`` where it cannot be read: not Linux, or no
+    ``/proc``."""
     try:
         with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
-            return _parse_mountinfo(fh.read())
+            return fh.read()
     except OSError:
         return None
 
 
+def read_mounts() -> list[tuple[str, str]] | None:
+    """This process's mounts as ``(mount point, type)``, from ``/proc/self/mountinfo``, or ``None``
+    where that table cannot be read: not Linux, or no ``/proc``."""
+    text = _read_mountinfo()
+    return None if text is None else _parse_mountinfo(text)
+
+
+def linux_fstatfs_magic(fd: int) -> int:
+    """The ``statfs`` magic of the file system that holds the open file ``fd`` (``fstatfs``).
+
+    Read through the descriptor, so it is the file system of the file that was opened, not of
+    whatever a name points to now. Raises ``OSError`` off Linux, when the call fails, and when the
+    C library offers no ``fstatfs``, there chained from the error that said so."""
+    if sys.platform != "linux":
+        raise OSError(errno.ENOSYS, "a file system type is read on Linux only")
+    try:
+        import ctypes
+
+        # The process's own symbols, which hold the C library's; no library search, so no
+        # subprocess. fstatfs64 first: on a 32-bit C library plain fstatfs refuses a large file
+        # system with EOVERFLOW. Both structs open with f_type.
+        libc = ctypes.CDLL(None, use_errno=True)
+        fstatfs = getattr(libc, "fstatfs64", None) or libc.fstatfs
+    except (ImportError, AttributeError) as exc:  # no ctypes, or a C library with no fstatfs
+        raise OSError(errno.ENOSYS, "this process's C library offers no fstatfs") from exc
+    fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    fstatfs.restype = ctypes.c_int
+    # struct statfs opens with f_type: an unsigned int on s390x, and a native long (__fsword_t) on
+    # the other Linux ABIs. The rest of the struct is under 128 bytes everywhere; the buffer is
+    # larger.
+    buffer = ctypes.create_string_buffer(256)
+    if fstatfs(fd, buffer) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    f_type = ctypes.c_uint if os.uname().machine == "s390x" else ctypes.c_ulong
+    return f_type.from_buffer(buffer).value & 0xFFFFFFFF
+
+
+def _fdinfo_mount_id(text: str) -> str | None:
+    """The ``mnt_id`` in a ``/proc/self/fdinfo`` text, or ``None``: the id in the first column of
+    ``/proc/self/mountinfo``."""
+    for line in text.splitlines():
+        name, _, value = line.partition(":")
+        if name == "mnt_id" and value.strip().isdigit():
+            return value.strip()
+    return None
+
+
+def _opened_mount(path: str) -> tuple[str | None, int | None]:
+    """The mount id and ``statfs`` magic the kernel gives for the regular file at ``path``, opened
+    with ``O_PATH``, which reads none of it. ``(None, None)`` when any step fails: not Linux, no
+    ``/proc``, or an object there that is no longer a regular file."""
+    if sys.platform != "linux":
+        return None, None
+    try:
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None, None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, None
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as fh:
+            mount_id = _fdinfo_mount_id(fh.read())
+        return mount_id, linux_fstatfs_magic(fd)
+    except OSError:
+        return None, None
+    finally:
+        os.close(fd)
+
+
 def _posix_host_verdict(path: str) -> PathVerdict:
     # No table: every object answers indeterminate for its type.
-    mounts = read_mounts()
+    table = _read_mountinfo()
+    rows = [] if table is None else _mount_rows(table)
+    mounts = [mounted for _mount_id, mounted in rows]
+    # Of two rows with one point and type the last is kept, as mount_of picks it.
+    ids = {mounted: mount_id for mount_id, mounted in rows}
 
     def lstat_fn(p: str) -> PosixStat:
         st = os.lstat(p)
         return PosixStat(st.st_uid, st.st_mode)
 
-    def fstype_fn(p: str) -> tuple[str, str] | None:
-        return mount_of(p, mounts) if mounts else None
+    def opened_fn(p: str) -> OpenedAnchorMount:
+        held = mount_of(p, mounts)
+        table_id = None if held is None else ids[held]
+        opened_id, magic = _opened_mount(p)
+        # Read last, so it covers the open as well as the walk.
+        settled = table is not None and _read_mountinfo() == table
+        return OpenedAnchorMount(table_id, opened_id, magic, settled)
 
     geteuid = getattr(os, "geteuid", None)
     return posix_path_verdict(
@@ -1424,7 +1627,8 @@ def _posix_host_verdict(path: str) -> PathVerdict:
         euid=geteuid() if geteuid is not None else -1,
         lstat_fn=lstat_fn,
         readlink_fn=os.readlink,
-        fstype_fn=fstype_fn,
+        fstype_fn=lambda p: mount_of(p, mounts),
+        opened_fn=opened_fn,
     )
 
 
@@ -1715,7 +1919,8 @@ def _windows_host_verdict(path: str) -> PathVerdict:
 
 def anchor_path_verdict(path: str | os.PathLike[str]) -> PathVerdict:
     """Check the resolution chain of the anchor at ``path`` on this host. READ-ONLY: it opens each
-    object for READ_CONTROL on Windows and calls ``lstat`` on POSIX, and changes nothing."""
+    object for READ_CONTROL on Windows and calls ``lstat`` on POSIX, where an anchor below an
+    overlay ``/`` may be opened too, with ``O_PATH``. It changes nothing."""
     text = os.fspath(path)
     try:
         if sys.platform == "win32":

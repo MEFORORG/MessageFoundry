@@ -1191,7 +1191,8 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
       account can write, or a module that is a link into such a directory. It is not taken here, at
       least for these reasons. It answers *indeterminate* for any file system outside its short
       allowlist (`POSIX_TRUSTED_FS` in `messagefoundry/auth/anchor_path.py`), such as a CIFS, NFS,
-      FUSE or 9p mount, and for one whose type it cannot read. The loader then has to choose
+      FUSE or 9p mount, and for one whose type it cannot read; the one overlay mount it passes over
+      is the case that function's overlay root rule states. The loader then has to choose
       between refusing every start from such a file system and passing what the walk could not
       vouch for, and that choice has not been made. A Kubernetes ConfigMap or projected volume
       reaches each file through two links (`<file>` to `..data/<file>`, and `..data` to a dated

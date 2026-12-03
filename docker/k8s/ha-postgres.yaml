@@ -327,11 +327,12 @@ spec:
             # - { name: MEFOR_ALERTS_EMAIL_FROM, value: "REPLACE-mefor@example.org" }
             # - { name: MEFOR_ALERTS_EMAIL_TO, value: "REPLACE-mefor-ops@example.org" }
             # Off-box log forwarding: verified TLS to a collector that is not this host (ADR 0200),
-            # on the egress allowlist block_unlisted_outbound requires. Bake the CA and CRL into the
-            # config image under /config, root-owned like the config itself, because the engine
-            # refuses a CA another account could replace. Rebuild the image with a fresh CRL before
-            # the baked one's nextUpdate. Then read the overlay note in docker/README.md,
-            # "Residuals / gotchas".
+            # on the egress allowlist block_unlisted_outbound requires. MOUNT the CA and CRL: uncomment
+            # the pki volume and its volumeMount below. Do not bake them into the image: a baked
+            # file is on the container's overlay `/`, and the engine refuses a CA there (the overlay
+            # note in docker/README.md, "Residuals / gotchas"; BACKLOG #8509). It also refuses one
+            # another account could replace. Update the Secret with a fresh CRL before the old one's
+            # nextUpdate, then restart the pods.
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }
             # - { name: MEFOR_LOGGING_FORWARD_PROTOCOL, value: "tls" }
@@ -346,7 +347,7 @@ spec:
             # - { name: MEFOR_SECURITY_ALLOW_KEEPING_TRANSFORM_STATE_INDEFINITELY, value: "true" }
             # The store hop checks revocation: under enforce, a verified Postgres hop with no CRL
             # refuses at store open. Postgres only: a SQL Server store refuses this setting at load.
-            # Every replica reads the same file, so a baked CRL expires on all three at once at its
+            # Every replica reads the same file, so the CRL expires on all three at once at its
             # nextUpdate; replace it before then, with a coordinated rollout (docs/CLOUD-DEPLOYMENT.md
             # section 4).
             # - { name: MEFOR_STORE_SSL_CRL_FILE, value: "/config/pki/store-crl.pem" }
@@ -363,6 +364,7 @@ spec:
               valueFrom: { secretKeyRef: { name: mefor-secrets, key: api-tls-key-password, optional: true } }
           volumeMounts:
             - { name: tls, mountPath: /etc/mefor/tls, readOnly: true }   # copy-tls's 0600 copies
+            # - { name: pki, mountPath: /config/pki, readOnly: true }   # the trust files, with the block above
             - { name: tmp, mountPath: /tmp }               # writable tmpfs for the read-only root fs
             - { name: log-spool, mountPath: /var/lib/mefor/log-spool }   # the forwarder's spool, above
             # NOTE: NO store PVC here — durability is in the external Postgres, the pods are stateless.
@@ -399,6 +401,9 @@ spec:
             items:
               - { key: api.crt, path: api.crt }
               - { key: api.key, path: api.key }
+        # The trust files the enforcing block names: syslog-ca.pem and syslog-crl.pem, and store-crl.pem.
+        # - name: pki
+        #   secret: { secretName: REPLACE-mefor-pki }   # a Secret volume is a tmpfs, a type the check trusts
         - name: tmp
           emptyDir: { medium: Memory }
         # On the node's disk, so it outlives a container restart. Keep sizeLimit above

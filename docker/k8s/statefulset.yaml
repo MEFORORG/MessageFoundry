@@ -217,11 +217,12 @@ spec:
             # - { name: MEFOR_ALERTS_EMAIL_FROM, value: "REPLACE-mefor@example.org" }
             # - { name: MEFOR_ALERTS_EMAIL_TO, value: "REPLACE-mefor-ops@example.org" }
             # Off-box log forwarding: verified TLS to a collector that is not this host (ADR 0200),
-            # on the egress allowlist block_unlisted_outbound requires. Bake the CA and CRL into the
-            # config image under /config, root-owned like the config itself, because the engine
-            # refuses a CA another account could replace. Rebuild the image with a fresh CRL before
-            # the baked one's nextUpdate. Then read the overlay note in docker/README.md,
-            # "Residuals / gotchas".
+            # on the egress allowlist block_unlisted_outbound requires. MOUNT the CA and CRL: uncomment
+            # the pki volume and its volumeMount below. Do not bake them into the image: a baked
+            # file is on the container's overlay `/`, and the engine refuses a CA there (the overlay
+            # note in docker/README.md, "Residuals / gotchas"; BACKLOG #8509). It also refuses one
+            # another account could replace. Update the Secret with a fresh CRL before the old one's
+            # nextUpdate, then restart the pods.
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }
             # - { name: MEFOR_LOGGING_FORWARD_PROTOCOL, value: "tls" }
@@ -244,6 +245,7 @@ spec:
           volumeMounts:
             - { name: store, mountPath: /var/lib/mefor }   # PHI store (PVC); WAL writes -wal/-shm siblings here
             - { name: tls, mountPath: /etc/mefor/tls, readOnly: true }   # copy-tls's 0600 copies
+            # - { name: pki, mountPath: /config/pki, readOnly: true }   # the trust files, with the block above
             - { name: tmp, mountPath: /tmp }               # writable tmpfs for the read-only root fs
           # /health is tokenless and always 200, but the API port opens only once serve's startup
           # (store open, WAL recovery, engine.start) has finished: uvicorn runs the lifespan before it
@@ -276,6 +278,9 @@ spec:
             items:
               - { key: api.crt, path: api.crt }
               - { key: api.key, path: api.key }
+        # The trust files the enforcing block names: syslog-ca.pem and syslog-crl.pem.
+        # - name: pki
+        #   secret: { secretName: REPLACE-mefor-pki }   # a Secret volume is a tmpfs, a type the check trusts
         - name: tmp
           emptyDir: { medium: Memory }
   volumeClaimTemplates:

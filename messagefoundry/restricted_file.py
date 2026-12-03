@@ -85,6 +85,7 @@ from messagefoundry.auth.anchor_path import (
     _win_probe,
     describe_sid,
     evaluate_windows_object,
+    linux_fstatfs_magic,
     mount_of,
     posix_path_verdict,
     read_mounts,
@@ -1587,27 +1588,7 @@ def linux_file_system_type(fd: int) -> int:
     that said so."""
     if sys.platform != "linux":
         raise RestrictedFileError("a file system type is read on Linux only")
-    try:
-        import ctypes
-
-        # The process's own symbols, which hold the C library's; no library search, so no
-        # subprocess. fstatfs64 first: on a 32-bit C library plain fstatfs refuses a large file
-        # system with EOVERFLOW. Both structs open with f_type.
-        libc = ctypes.CDLL(None, use_errno=True)
-        fstatfs = getattr(libc, "fstatfs64", None) or libc.fstatfs
-    except (ImportError, AttributeError) as exc:  # no ctypes, or a C library with no fstatfs
-        raise OSError(errno.ENOSYS, "this process's C library offers no fstatfs") from exc
-    fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
-    fstatfs.restype = ctypes.c_int
-    # struct statfs opens with f_type: an unsigned int on s390x, and a native long (__fsword_t) on
-    # the other Linux ABIs. The rest of the struct is under 128 bytes everywhere; the buffer is
-    # larger.
-    buffer = ctypes.create_string_buffer(256)
-    if fstatfs(fd, buffer) != 0:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code))
-    field = ctypes.c_uint if os.uname().machine == "s390x" else ctypes.c_ulong
-    return field.from_buffer(buffer).value & 0xFFFFFFFF
+    return linux_fstatfs_magic(fd)
 
 
 #: ``IsReparseTagNameSurrogate``'s bit: a reparse tag with it stands for another name. A symbolic

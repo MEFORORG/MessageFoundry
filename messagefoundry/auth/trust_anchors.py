@@ -399,6 +399,7 @@ from messagefoundry.auth.anchor_path import (
     MISSING_ENTRY,
     PAST_A_FILE,
     PATH,
+    POSIX_TRUSTED_FS,
     TRAILING_AFTER_A_FILE,
     ChainFinding,
     PathVerdict,
@@ -1776,11 +1777,14 @@ def _past_a_file_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
     return lines
 
 
-def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str]:
+def _missing_entry_fix(
+    spec: AnchorSpec, mount: ChainFinding | None, *, below_overlay_root: bool
+) -> list[str]:
     """The fix for the missing-entry rule's finding (``anchor_path.posix_path_verdict`` states the
     rule). It never suggests changing the shared folder's mode, and says that no command for
     another finding fixes it (vault BACKLOG #6063). The limits an untrusted mount sets are said
-    only of a copy that stays under it, or of every copy where no location passes."""
+    only of a copy that stays under it, or of every copy where no location passes. Under an overlay
+    ``/`` a copy on another mount can pass (the overlay root rule, also stated there)."""
     noun, source = _anchor_kind(spec)
     refresh = (
         " Whatever refreshes the CRL must then write the restored copy, or the engine keeps a CRL "
@@ -1814,7 +1818,7 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
             f"such as a root-owned 755 folder like {_POSIX_FOLDER}, whose whole path is on mounts "
             "the check trusts. That location must still pass every other check."
         )
-    elif mount.path == "/":
+    elif mount.path == "/" and not mount.overlay_root:
         kind = mount.fstype or "unread mount table"
         lines += [
             f"No location passes on this host: the check cannot vouch for the mount at '/' "
@@ -1824,13 +1828,16 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
             "there.",
         ]
     else:
-        under = mount.path
+        under = "on the overlay" if mount.overlay_root else f"under {mount.path!r}"
         lines += [
-            "A copy whose whole path is on mounts the check trusts, outside "
-            f"{under!r}, can pass, if it passes every other check.",
-            f"A copy left under {under!r} clears the missing entry but not the mount finding, and "
-            f"an anchor read again by path cannot pass at enforce under {under!r}.",
-            f"For a copy left under {under!r}, {pin}.",
+            "A copy on another mount can pass, as the last lines here say, if it passes every "
+            "other check."
+            if below_overlay_root
+            else "A copy whose whole path is on mounts the check trusts, outside "
+            f"{mount.path!r}, can pass, if it passes every other check.",
+            f"A copy left {under} clears the missing entry but not the mount finding, and "
+            f"an anchor read again by path cannot pass at enforce {under}.",
+            f"For a copy left {under}, {pin}.",
         ]
     return lines
 
@@ -1844,12 +1851,26 @@ _POSIX_FOLDER = "/etc/messagefoundry/"
 _OVERLAY_NOTE = (
     "the overlay note under 'Residuals / gotchas' in docker/README.md, in the MessageFoundry source"
 )
+#: Where an anchor can pass under an overlay ``/``: the overlay root rule
+#: ``anchor_path.posix_path_verdict`` states, for an operator.
+_OVERLAY_ROOT_PASS = (
+    "An anchor can pass where its file is on another mount, of a type the check trusts "
+    f"({', '.join(sorted(POSIX_TRUSTED_FS))}), if no link on its path is on the overlay and every "
+    "other mount its path crosses is of such a type."
+)
 
 
 def _untrusted_mount(verdict: AnchorVerdict) -> ChainFinding | None:
     """The finding that a mount's type is one the check cannot vouch for, or could not be read.
-    The walk runs from ``/`` down, so the first is the topmost."""
-    return next((f for f in _findings(verdict, insecure=False) if f.mount), None)
+    The walk runs from ``/`` down, so the first is the topmost. An overlay ``/`` comes after any
+    other, since an anchor below it can pass and one below another cannot."""
+    found = [f for f in _findings(verdict, insecure=False) if f.mount]
+    return next((f for f in found if not f.overlay_root), found[0] if found else None)
+
+
+def _below_overlay_root(verdict: AnchorVerdict) -> bool:
+    """Whether the finding on an overlay ``/`` stands (``anchor_path.posix_path_verdict``)."""
+    return any(f.overlay_root for f in _findings(verdict, insecure=False))
 
 
 _NO_PIN = (
@@ -1894,9 +1915,10 @@ def _mount_fix(
     no definite finding (``path_ok`` is not ``False``), and not where ``offer_pin`` is off, as for
     a path that continues past a file."""
     kind = mount.fstype or "unread mount table"
+    reach = "this anchor" if mount.overlay_root else "any anchor below that mount"
     lines = [
         f"The check cannot vouch for the mount at {mount.path!r} ({kind}), so it cannot settle "
-        "any anchor below that mount.",
+        f"{reach}.",
         *fixes,
     ]
     if offer_pin and verdict.path_ok is not False and spec.loads_verified_bytes:
@@ -1907,9 +1929,11 @@ def _mount_fix(
     lines.append(
         "As it stands, at warn the anchor is used with a warning; at enforce it is refused."
     )
-    if mount.path != "/" and mount.fstype:
+    if _below_overlay_root(verdict):
+        lines.append(_OVERLAY_ROOT_PASS)
+    elif mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
-    if mount.fstype == "overlay":
+    if mount.fstype == "overlay" or _below_overlay_root(verdict):
         lines.append(f"For an overlay mount, {_OVERLAY_NOTE}, says more.")
     return lines
 
@@ -2005,7 +2029,7 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
                 "link"
             )
             fix += [others + ":", *cmds] if cmds else [others + "."]
-        fix += _missing_entry_fix(spec, mount)
+        fix += _missing_entry_fix(spec, mount, below_overlay_root=_below_overlay_root(verdict))
         return fix if mount is None else _mount_fix(spec, verdict, mount, fix)
     if mount is not None:
         lead = "The path is also replaceable; fix that first"
@@ -3520,9 +3544,10 @@ def _transient_read_fault(exc: OSError | ValueError) -> bool:
     open whatever the network does. On POSIX a share can read as either, depending on the owners
     and mode bits along its path (:func:`~messagefoundry.auth.anchor_path.anchor_path_verdict`),
     and so can at least a local disk of a type outside
-    :data:`~messagefoundry.auth.anchor_path.POSIX_TRUSTED_FS`, such as ZFS, vfat or exfat, any
-    overlay mount, whatever its layers (vault BACKLOG #8390 item 31), and any host without
-    ``/proc/self/mountinfo``. On Windows a path that reaches a share or a mapped
+    :data:`~messagefoundry.auth.anchor_path.POSIX_TRUSTED_FS`, such as ZFS, vfat or exfat, an
+    overlay mount, whatever its layers (vault BACKLOG #8390 item 31), except where the overlay root
+    rule :func:`~messagefoundry.auth.anchor_path.posix_path_verdict` states holds, and any host
+    without ``/proc/self/mountinfo``. On Windows a path that reaches a share or a mapped
     network drive reads as indeterminate, unless the walk already found an object others can
     write, which reads as insecure; so does at least a local volume that is not NTFS or ReFS.
     So at ``enforce`` this exemption
