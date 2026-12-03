@@ -15,6 +15,7 @@ store-side ``repend_held`` has live server arms in ``tests/test_claim_per_lane_r
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -22,8 +23,10 @@ from typing import Any
 import pytest
 
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.pipeline.stage_dispatcher import HoldResult
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore, Stage
+from messagefoundry.store.queue_tag import RependReport
 from tests.test_backlog1611_inflight_watch import (
     RAW,
     RAW_B,
@@ -133,6 +136,49 @@ async def test_a_delivery_claim_that_escapes_is_put_back_and_delivered(
         assert escaped  # the fault was injected
     finally:
         await runner.stop()
+
+
+async def test_a_fenced_ref_ends_the_hold_superseded_with_no_retry(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-3 finding 1: a ``fenced`` ref means another lease refused this node's write, so this
+    node is a superseded leader and must deliver nothing. The hold ends ``SUPERSEDED`` at once: it
+    neither sleeps to retry nor sends the unfenced ``reschedule_claimed`` of ``ids`` again, which
+    could re-pend a row a successor already took over."""
+    _fast_backoffs(monkeypatch)
+    await store.enqueue_ingress(channel_id="IB", raw=RAW, now=1.0)
+    await store.enqueue_ingress(channel_id="IB2", raw=RAW_B, now=1.0)
+    a = await store.claim_next_fifo("IB", now=2.0, stage=Stage.INGRESS.value)
+    b = await store.claim_next_fifo("IB2", now=2.0, stage=Stage.INGRESS.value)
+    assert a is not None and b is not None and a.claim_stamp is not None
+    calls = {"reschedule_claimed": 0, "repend_held": 0, "sleep": 0}
+    real_reschedule = store.reschedule_claimed
+
+    async def reschedule(*args: Any, **kwargs: Any) -> None:
+        calls["reschedule_claimed"] += 1
+        await real_reschedule(*args, **kwargs)
+
+    async def repend_held(refs: Any, **kwargs: Any) -> RependReport:
+        calls["repend_held"] += 1
+        return RependReport(fenced=frozenset(r[0] for r in refs))
+
+    monkeypatch.setattr(store, "reschedule_claimed", reschedule)
+    monkeypatch.setattr(store, "repend_held", repend_held)
+    runner = RegistryRunner(
+        _registry(tmp_path), store, egress=EgressSettings(deny_by_default=False)
+    )
+
+    async def no_sleep(delay: float) -> bool:
+        calls["sleep"] += 1
+        return True  # a stop, so a retrying hold cannot spin this test forever
+
+    monkeypatch.setattr(runner, "_stop_or_sleep", no_sleep)
+    held = await asyncio.wait_for(
+        runner._repend_claimed_on_fault("router", "IB", [b.id], refs=[(a.id, a.claim_stamp)]),
+        timeout=5.0,
+    )
+    assert held is HoldResult.SUPERSEDED
+    assert calls == {"reschedule_claimed": 1, "repend_held": 1, "sleep": 0}
 
 
 def test_every_engine_per_lane_claim_passes_a_held_out_list() -> None:

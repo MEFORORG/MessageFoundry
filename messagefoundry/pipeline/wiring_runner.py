@@ -1845,16 +1845,6 @@ def _reply_step_boundary(body: _ItemBody) -> _ItemBody:
     return bounded
 
 
-class _HeldRefsNotLanded(Exception):
-    """A ``repend_held`` of an escaped claim's refs found a ref ``fenced``: still under its own
-    stamp, but refused by the lease guard (BACKLOG #5723 design M4). Raised inside the hold's
-    write so the hold counts it as a failed write and retries it on its backoff. Its text is a
-    count, never a row id or content."""
-
-    def __init__(self, fenced: int) -> None:
-        super().__init__(f"repend_held: the lease guard refused {fenced} claimed row(s)")
-
-
 @dataclass(eq=False)
 class _HeldRows:
     """The rows one per-lane worker task holds in flight, and the lease it claimed them under
@@ -11532,9 +11522,9 @@ class RegistryRunner:
         failed, or one a fenced row refused) leaves every one of them in flight, and ``ids`` names
         none of them. Those refs are re-pended in the same hold through ``repend_held``, which puts
         back only a row still in flight under its own ref's stamp. A ``fenced`` ref (still under
-        its own stamp, but refused by the lease guard) counts as a failed write, and the hold
-        retries it on its backoff, where the fence ends it as ``SUPERSEDED`` once this node leads
-        under another lease. An ``unaccounted`` ref (in flight under another claim's stamp) is left
+        its own stamp, but refused by the lease guard) means another lease now leads, so the hold
+        ends ``SUPERSEDED`` at once, with a WARNING and no retry: this node must deliver nothing,
+        and a retry would send ``reschedule_claimed`` of ``ids`` again, unfenced. An ``unaccounted`` ref (in flight under another claim's stamp) is left
         to that claim and logged at WARNING by a row-id prefix, as the claim's own set-aside write
         leaves it (:func:`~messagefoundry.store.queue_tag.set_aside_held`), so ``LANDED`` means
         every row is pending again, settled, or held by another claim or node. ``ids`` go first,
@@ -11566,7 +11556,18 @@ class RegistryRunner:
                 if held_refs:
                     report = await self.store.repend_held(held_refs, until=until)
                     if report.fenced:
-                        raise _HeldRefsNotLanded(len(report.fenced))
+                        # Another lease refused the write, so this node is a superseded leader and
+                        # must deliver nothing: no retry, and above all no second unfenced
+                        # reschedule_claimed, which could re-pend a row a successor took over.
+                        log.warning(
+                            "%s worker %r: the lease guard refused the re-pend of %d claimed "
+                            "row(s), so this node no longer leads under its lease; the hold ends "
+                            "superseded and sends no retry",
+                            worker,
+                            name,
+                            len(report.fenced),
+                        )
+                        return HoldResult.SUPERSEDED
                     for rid in sorted(report.unaccounted):
                         log.warning(
                             "%s worker %r: claimed queue row %s is in flight under another "
