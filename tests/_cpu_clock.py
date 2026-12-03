@@ -124,7 +124,7 @@ def lockstep_thread_cpu(
     ``clock``. Passes go on until every arm has spent ``floor`` and ``min_passes`` passes have run.
     The result is each arm's time over its calls. Past ``max_passes`` passes it raises rather than
     spin, for an arm that accrues no thread CPU. ``clock`` is a parameter so a test can pin the
-    pass arithmetic; every caller times on the default.
+    pass arithmetic; every caller times on the default, or forwards a test's stand-in clock.
 
     **Every arm in every pass, where :func:`interleaved_thread_cpu` drops an arm once it is done
     (BACKLOG #4899).** There, a dear arm met its floor in a few calls and the cheap arm then ran
