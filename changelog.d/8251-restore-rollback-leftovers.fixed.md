@@ -6,14 +6,16 @@
   The rollback's first unlink of the placed store, where it is refused, is retried, as for a
   scanner's brief hold, before the staging teardown, and only while `--to` still reads with the
   identity the first refused attempt found there. The read and the unlink are two calls, so a file
-  swapped in between them is not detected. Where that identity cannot be read, or reads inode 0,
-  which a volume without stable inode numbers can report, the loop does not retry it. Where `--to`
-  reads as another file, the loop does not unlink it again and does not count the store removed: it
-  logs it at ERROR, and the refusal names it and asks the operator to check what is there before
-  deleting anything, since it may be another restore's store. A refused attempt is logged even where
-  the store is gone by a later one. The rollback's later removal of the placed store, after the
-  staging teardown, and those of config members, are still tried once by path and are not checked
-  that way. A staged store placed by a copy is no longer kept as a second name for the placed
+  swapped in between them is not detected. Where that identity cannot be read, the loop does not
+  retry it. Where it reads inode 0, as a volume without stable inode numbers reports every file
+  and Windows reports a delete-pending one, the loop never unlinks it again and only reads it
+  again, counting the store removed if the name goes. Where `--to` reads as another file, neither
+  the loop nor the rest of the rollback unlinks it, and the store is not counted removed: the
+  restore logs it at ERROR, and the refusal names it and asks the operator to check what is there
+  before deleting anything, since it may be another restore's store. A refused attempt is logged
+  even where the store is gone by a later one. Otherwise the rollback's later removal of the
+  placed store, after the staging teardown, and those of config members, are still tried once by
+  path and are not checked that way. A staged store placed by a copy is no longer kept as a second name for the placed
   store, whatever a same-file check would answer, so the teardown empties it as the plaintext copy
   it is.
   (`BACKLOG #8251`)

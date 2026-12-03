@@ -3910,8 +3910,10 @@ def test_a_swapped_destination_is_reported_and_never_called_removed(
             swapped.append(_swap_in_another_store(dest))
         return st
 
+    # Only the loop's first unlink is refused, so the rollback's later removal by path would
+    # reach the swapped-in file if it were tried.
     removal, dest, err, _, errors = _rollback_failure(
-        tmp_path, key_b64, capsys, answer, lambda n: True
+        tmp_path, key_b64, capsys, answer, lambda n: n == 1
     )
     assert removal.reads == 2 and swapped, removal.reads  # positive control: the swap ran
     assert removal.unlinks == 1, removal.unlinks
@@ -3921,6 +3923,27 @@ def test_a_swapped_destination_is_reported_and_never_called_removed(
     assert str(dest) in err and "before deleting anything there" in err, err
     assert dr_backup._kept_at_dest(dest) not in err, err
     assert not any("delete both by hand" in m or "delete it by hand" in m for m in named), named
+
+
+def test_an_inode_zero_name_that_goes_later_counts_as_removed(tmp_path, key_b64, capsys) -> None:
+    # BACKLOG #8251, review of the repair. Windows reads a delete-pending file as inode 0 and
+    # device 0 on any volume, and its name goes once its holder closes. An unknown identity is
+    # never unlinked again, but the name is still read on the retry schedule, so a store that goes
+    # on its own counts as removed rather than kept.
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        if n == 1:
+            return _zero_identity(read())
+        os.unlink(dest)  # the holder closed, and the delete-pending name went
+        return read()
+
+    removal, dest, err, warned, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, lambda n: True
+    )
+    assert removal.reads == 2 and removal.unlinks == 1, (removal.reads, removal.unlinks)
+    assert not dest.exists()
+    assert not any("left a store behind" in m for m in errors), errors
+    assert dr_backup._kept_at_dest(dest) not in err, err
+    assert any(str(dest) in m and "held open by a scanner" in m for m in warned), warned
 
 
 @pytest.mark.parametrize("read_fails", ["vanished", "unreadable"])
@@ -3941,7 +3964,8 @@ def test_a_failed_first_read_after_a_refusal_logs_that_refusal(
         tmp_path, key_b64, capsys, answer, lambda n: True
     )
     assert removal.reads == 1 and removal.unlinks == 1, (removal.reads, removal.unlinks)
-    assert any(str(dest) in m and "PermissionError" in m for m in warned), warned
+    # The unlink's own refusal, not the read's error, is what the line names.
+    assert any(str(dest) in m and "held open by a scanner" in m for m in warned), warned
     if read_fails == "vanished":
         assert not dest.exists()
         assert not any("left a store behind" in m for m in errors), errors
