@@ -1333,15 +1333,21 @@ async def test_the_runner_wires_the_allowlist_seams_at_start(
 
 
 class _UnrenderableCertWriter:
-    """A sender whose verified certificate ``ssl`` cannot render (a long Registered ID OID)."""
+    """A peer whose ``getpeercert()`` raises ``error``: by default the ``ssl.SSLError`` of a verified
+    certificate ``ssl`` cannot render (a long Registered ID OID). Shared with the HTTP listener's
+    cases in ``tests/test_intake_gates_check_serve_parity.py``."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self._error = error or ssl.SSLError("unsupported name in certificate")
 
     def get_extra_info(self, name: str) -> Any:
         if name != "ssl_object":
             return None
+        error = self._error
 
         class _Ssl:
             def getpeercert(self, binary_form: bool = False) -> object:
-                raise ssl.SSLError("unsupported name in certificate")
+                raise error
 
         return _Ssl()
 

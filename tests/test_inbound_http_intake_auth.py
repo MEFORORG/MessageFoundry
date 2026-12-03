@@ -334,13 +334,17 @@ class _CountingLimiter:
         #: The keys whose charge also spent the global window (BACKLOG #5525).
         self.global_charges: list[str] = []
         self.successes: list[str] = []
+        #: The own-arm-only consults: MLLP's allowlist and the HTTP mtls_subject arm read it ahead
+        #: of the certificate (BACKLOG #6627 item 3); the header modes read ``check``.
+        self.peer_checks: list[str] = []
 
     def check(self, peer: str) -> bool:
         self.checks.append(peer)
         return self.allow
 
-    def check_peer(self, peer: str) -> bool:  # MLLP's; the HTTP listener reads check
-        raise AssertionError("the HTTP listener consults check, never check_peer")
+    def check_peer(self, peer: str) -> bool:
+        self.peer_checks.append(peer)
+        return self.allow
 
     def charge_failure(self, peer: str, *, charge_global: bool = True) -> None:
         self.charges.append(peer)

@@ -117,8 +117,11 @@ neither. `check_inbound_revocation` covers a mutual-TLS listener, and `tls_crl_f
 `tls_revocation_attested` clears it. `check_http_intake_auth` covers a non-loopback HTTP listener,
 which [CONNECTIONS.md](CONNECTIONS.md#http-web-service-listener--http-inbound-only-adr-0023)
 describes. Both checks are in `messagefoundry/pipeline/wiring_runner.py`. They run when each inbound
-Connection starts. So a running engine does not prove that every listener passed. On a config reload
-the same refusal fails the whole reload.
+Connection starts. So a running engine does not prove that every listener passed. They also run at
+`messagefoundry check`, a config reload and a connection edit, but only on a listener that would be
+bound, where the same refusal fails the whole check, reload or edit (BACKLOG #6026). A listener with
+`auto_start = false` or `deployed = false` meets them when it is started, so a green `check` does not
+prove that it passed.
 
 **The operator socket serves TLS in every topology but one.** With no operator certificate, the
 engine mints a self-signed pair on first run and serves TLS with it. The exception is

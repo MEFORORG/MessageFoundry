@@ -56,6 +56,7 @@ from tests.test_inbound_http_intake_auth import (
     _peercert,
     _writer,
 )
+from tests.test_mllp_sender_allowlist import _UnrenderableCertWriter
 
 _ENFORCING = HopPosture(enforcing=True)
 _EGRESS = EgressSettings(deny_by_default=False)
@@ -292,25 +293,21 @@ def test_an_address_that_spent_its_own_arm_is_refused_whatever_it_presents() -> 
     assert isinstance(spent, HttpRequestError) and spent.status == 429
 
 
-class _UnrenderableWriter:
-    """A peer whose verified certificate ``ssl`` cannot render (a long Registered ID OID)."""
-
-    def get_extra_info(self, name: str) -> Any:
-        if name != "ssl_object":
-            return None
-
-        class _Ssl:
-            def getpeercert(self, binary_form: bool = False) -> object:
-                raise ssl.SSLError("unsupported name in certificate")
-
-        return _Ssl()
+def test_a_handshake_not_done_is_an_authentication_failure() -> None:
+    """ssl's ``ValueError`` means nothing was verified, so it is the 401 of no certificate, not
+    the 403 of a certificate that was read and refused."""
+    src, _ = _mtls_source(_IntakeRateLimiter(per_peer=5, glob=0))
+    writer = _UnrenderableCertWriter(ValueError("handshake not done yet"))
+    refused = src._authorize_peer_cert(writer, "10.0.0.1")  # type: ignore[arg-type]
+    assert isinstance(refused, HttpRequestError)
+    assert refused.status == 401 and refused.kind == "intake_auth_failed"
 
 
 def test_a_certificate_ssl_cannot_render_is_a_charged_403() -> None:
     """Item 2: the error must deny through the charged, audited path, never escape."""
     limiter = _IntakeRateLimiter(per_peer=1, glob=0)
     src, _ = _mtls_source(limiter)
-    denied = src._authorize_peer_cert(_UnrenderableWriter(), "10.0.0.1")  # type: ignore[arg-type]
+    denied = src._authorize_peer_cert(_UnrenderableCertWriter(), "10.0.0.1")  # type: ignore[arg-type]
     assert isinstance(denied, HttpRequestError)
     assert denied.status == 403 and denied.kind == "auth_subject_denied"
     assert not limiter.check_peer("10.0.0.1")  # charged

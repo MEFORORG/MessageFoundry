@@ -437,6 +437,13 @@ class _IntakeRateLimiter:
     ``429`` **pre-ingress**, where it is not even counted. That is exactly the silent-loss defect this
     design exists to avoid, merely relocated from the per-peer arm to the global one.
 
+    **One limit on that (BACKLOG #6774):** the record of authenticated peers holds at most
+    :data:`_INTAKE_SUCCESS_KEEP_MAX` entries. While it is full of peers still inside their window, a
+    peer that authenticates is not recorded, so it can be refused by a spent global arm. Filling it
+    takes that many distinct budget keys each holding a valid credential within one window. The
+    alternative, evicting a recorded peer, would refuse a partner already exempt instead; growing
+    without a bound would let the same churn grow memory without limit.
+
     Injected as a synchronous predicate, so ``transports/`` gains no ``auth/`` edge. In-process and
     non-distributed: under HA only the leader binds (so it is effectively global), and under engine
     sharding each shard counts separately, making the effective ceiling N x limit for N shards.
@@ -1420,13 +1427,14 @@ def _header_segment(raw: bytes, encoding: str) -> str:
     try:
         if breaks:
             return prefix[: min(breaks)].decode(encoding)
-        if len(raw) <= _UNLISTED_SENDER_HEADER_SCAN_BYTES:
+        try:
+            # bytes.decode refuses a codec that is not a text encoding (LookupError), which the
+            # incremental decoder below does not, so it is asked first.
             return prefix.decode(encoding)
-        # bytes.decode refuses a codec that is not a text encoding; the incremental decoder does
-        # not, so it is refused here the same way, by the attribute bytes.decode reads.
-        if not getattr(codecs.lookup(encoding), "_is_text_encoding", True):
-            return ""
-        return codecs.getincrementaldecoder(encoding)("strict").decode(prefix, final=False)
+        except UnicodeDecodeError:
+            if len(raw) <= _UNLISTED_SENDER_HEADER_SCAN_BYTES:
+                raise
+            return codecs.getincrementaldecoder(encoding)("strict").decode(prefix, final=False)
     except (UnicodeError, LookupError):
         return ""
 
@@ -6473,27 +6481,14 @@ class RegistryRunner:
         source_cfg = _source_config(
             ic, self._inbound_bind_host, self._env_values, self._trust_anchor_policy
         )
-        # Exposed-gate (ADR 0002 §0 / ADR 0025 §9): refuse a non-loopback MLLP or DICOM SCP listener
-        # without TLS at start, and a non-loopback raw-TCP/X12 listener (plaintext-only — no TLS option)
-        # at start (cleartext PHI on the wire). Each guard no-ops for the other's type.
-        # #200: thread the derived instance posture so --allow-insecure-bind is CLAMPED — a
-        # production-PHI listener refuses cleartext even with the flag (a per-connection
-        # tls_hop_attested is the surgical per-hop opt-in).
-        check_inbound_tls_exposure(
+        # The listener gates, through the one list the offline build check also runs (BACKLOG
+        # #6026). #200: the derived instance posture, so --allow-insecure-bind is CLAMPED.
+        check_inbound_listener_gates(
             source_cfg,
             ic.name,
             allow_insecure_bind=self._allow_insecure_bind,
             posture=self._hop_posture,
         )
-        # #1005: the revocation sibling of the four gates above. Separate because it fires on the
-        # opposite condition -- those refuse a listener with NO TLS, this one refuses a listener
-        # whose TLS is correct but whose client certificates are never checked for revocation.
-        check_inbound_revocation(source_cfg, ic.name, posture=self._hop_posture)
-        # ADR 0154 D7, immediately after its confidentiality sibling and deliberately separate from it:
-        # check_http_tls_exposure returns early whenever tls is truthy, which is exactly the case an
-        # authentication requirement most needs to cover. No allow_insecure_bind is passed — a
-        # cleartext escape hatch does not get to waive authentication.
-        check_http_intake_auth(source_cfg, ic.name, posture=self._hop_posture)
         # BACKLOG #5677: the resolved budgets, before the off-loop build below does any TLS work.
         check_intake_budgets(source_cfg, ic.name, ic.spec.settings)
         # BACKLOG #1729, sited with the gates above because it shares their seam and nothing else does:
@@ -16542,16 +16537,14 @@ def _build_check_connectors(
         # #6026): refusing a reload or a DR activation for one that stays down would be worse than
         # start, which never sees it, and skipping one gate there would pass what start refuses.
         if listener_starts(ic):
-            posture = current_hop_posture()
             try:
-                check_inbound_tls_exposure(
+                check_inbound_listener_gates(
                     source_cfg,
                     ic.name,
                     allow_insecure_bind=allow_insecure_bind,
-                    posture=posture,
+                    posture=current_hop_posture(),
+                    binding=False,
                 )
-                check_inbound_revocation(source_cfg, ic.name, posture=posture, binding=False)
-                check_http_intake_auth(source_cfg, ic.name, posture=posture)
             except WiringError as exc:
                 raise WiringError(f"{exc} {_build_check_exposure_tail(ic.name)}") from exc
         check_intake_budgets(source_cfg, ic.name, ic.spec.settings)  # BACKLOG #5677, as at start
@@ -17115,6 +17108,34 @@ def _build_check_exposure_tail(name: str) -> str:
         "started; the reload that deploys it meets the refusal if the engine would then bind it, "
         "and otherwise its first start does."
     )
+
+
+def check_inbound_listener_gates(
+    source: Source,
+    name: str,
+    *,
+    allow_insecure_bind: bool,
+    posture: HopPosture | None,
+    binding: bool = True,
+) -> None:
+    """Run every inbound listener gate, in order: the four exposure gates, the revocation gate,
+    then ADR 0154 D7's HTTP peer-control gate. The one list listener start and the offline build
+    check both run (BACKLOG #6026), so a gate added here reaches both and the two cannot drift
+    apart. ``binding=False`` is the build check, which binds nothing, so the revocation gate
+    records no attested crossing there.
+
+    * The exposure gates refuse a listener with no TLS off loopback (cleartext on the wire).
+    * The revocation gate (#1005) fires on the opposite condition: TLS is right, but client
+      certificates are never checked for revocation.
+    * The peer-control gate stays separate from its confidentiality sibling: the HTTP exposure
+      gate returns early whenever ``tls`` is truthy, exactly the case an authentication
+      requirement most needs to cover. It takes no ``allow_insecure_bind``: a cleartext escape
+      does not get to waive authentication."""
+    check_inbound_tls_exposure(
+        source, name, allow_insecure_bind=allow_insecure_bind, posture=posture
+    )
+    check_inbound_revocation(source, name, posture=posture, binding=binding)
+    check_http_intake_auth(source, name, posture=posture)
 
 
 def check_inbound_tls_exposure(

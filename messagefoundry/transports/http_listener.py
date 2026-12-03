@@ -1800,21 +1800,26 @@ class HttpSource(SourceConnector):
         if limited is not None:
             return limited
         ssl_object = writer.get_extra_info("ssl_object")
+        unreadable = False
         try:
             peercert = ssl_object.getpeercert() if ssl_object is not None else None
-        except (ssl.SSLError, ValueError):
+        except ssl.SSLError:
             # A verified certificate ssl cannot render (a long Registered ID OID raises SSLError):
-            # deny through the charged, audited 403, never escape into the per-connection handler,
-            # which neither charges nor audits (BACKLOG #6627 item 2). No traceback: the text can
-            # carry a name from the certificate.
-            logger.warning(
+            # denied below through the charged, audited 403, never left to escape into the
+            # per-connection handler, which neither charges nor audits (BACKLOG #6627 item 2). DEBUG
+            # and no traceback: the audit row and the event already record the refusal, a peer can
+            # repeat it on every connection, and the text can carry a name from the certificate.
+            logger.debug(
                 "HTTP source %s: could not read a verified client certificate; denying",
                 self._log_name,
             )
-            return self._unlisted_refusal(peer)
-        if not peercert:
-            # No verified chain presented at all — an AUTHENTICATION failure. No certificate is
-            # listed, so the global arm applies as it did before the certificate was read.
+            peercert, unreadable = None, True
+        except ValueError:
+            # ssl's "handshake not done": nothing verified, so no certificate was presented.
+            peercert = None
+        # No certificate is listed on any refusal below, so the global arm applies from here.
+        if not peercert and not unreadable:
+            # No verified chain presented at all — an AUTHENTICATION failure.
             limited = self._rate_limit_refusal(peer)
             if limited is not None:
                 return limited
@@ -1822,26 +1827,23 @@ class HttpSource(SourceConnector):
                 peer,
                 HttpRequestError(401, "intake authentication required", kind="intake_auth_failed"),
             )
-        # Lazy, as _client_issuer_index's: pki pulls in cryptography.
-        from messagefoundry.pki import peer_othernames_intact
+        if peercert:
+            # Lazy, as _client_issuer_index's: pki pulls in cryptography.
+            from messagefoundry.pki import peer_othernames_intact
 
-        verified = {
-            **peercert,
-            VERIFIED_ISSUER_KEY: self._verified_issuer(ssl_object),
-            OTHERNAMES_INTACT_KEY: peer_othernames_intact(ssl_object),
-        }
-        if client_cert_principal_under_issuer(verified, self._intake_subjects) is None:
-            # A chain a trusted CA signed, carrying a subject nobody allow-listed under THAT CA — an
-            # AUTHORIZATION failure, and deliberately distinct from the 401 above (deny-by-default).
-            return self._unlisted_refusal(peer)
-        # Not noted as authenticated, as the MLLP allowlist does not note its listed senders: a
-        # listed certificate never reads the global arm, so the note would only exempt an unlisted
-        # certificate from the same address from it (BACKLOG #6627 item 3).
-        return None
-
-    def _unlisted_refusal(self, peer: tuple[str, ...]) -> HttpRequestError:
-        """An ``mtls_subject`` certificate refused: ``429`` where the global arm is spent, else the
-        charged ``403``. Read only once the certificate is refused (BACKLOG #6627 item 3)."""
+            verified = {
+                **peercert,
+                VERIFIED_ISSUER_KEY: self._verified_issuer(ssl_object),
+                OTHERNAMES_INTACT_KEY: peer_othernames_intact(ssl_object),
+            }
+            if client_cert_principal_under_issuer(verified, self._intake_subjects) is not None:
+                # Not noted as authenticated, as the MLLP allowlist does not note its listed
+                # senders: a listed certificate never reads the global arm, so the note would only
+                # exempt an unlisted certificate from the same address from it (BACKLOG #6627 item 3).
+                return None
+        # A chain a trusted CA signed, carrying a subject nobody allow-listed under THAT CA, or one
+        # that could not be read — an AUTHORIZATION failure, and deliberately distinct from the 401
+        # above (deny-by-default). The global arm is read only now (BACKLOG #6627 item 3).
         limited = self._rate_limit_refusal(peer)
         if limited is not None:
             return limited
