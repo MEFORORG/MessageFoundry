@@ -8,4 +8,7 @@
   and such a sequence spanning a subcomponent separator. A C0 byte written raw as an MSH-2
   separator the message declares still passes, as the field's structure. An OBX-5 value the free-text rule would
   keep, a number or a code, is redacted when it holds such a byte, raw or escaped, rather than
-  kept. DEL and the C1 controls are still not refused.
+  kept. DEL and the C1 controls are still not refused. The check runs before the site-code scrub,
+  which, with a site prefix configured, can re-pair escapes so that one decodes to a C0 byte in the
+  output. On a message's last line the engine trims some trailing control bytes and keeps the OBX-5
+  value.
