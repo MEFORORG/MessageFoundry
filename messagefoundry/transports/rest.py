@@ -3340,16 +3340,8 @@ class RestDestination(DestinationConnector):
         # it would dead-letter the row instead (Lander finding 6 on engine PR 2576).
         if self._hop_guard is not None:
             self._hop_guard.assert_delivery_url(self.url, connector="REST")
-        # #68: build this message's dynamic headers from its user-metadata bag (pure; None → {} → byte-
-        # identical). urllib is blocking — keep it off the event loop (the delivery worker awaits this).
-        dynamic_headers = outbound_headers_from_metadata(metadata)
-        if self._header_rule is not None:
-            refuse_held_dynamic_headers(
-                dynamic_headers,
-                rule=self._header_rule,
-                connector="REST destination",
-                connection=self._connection_name,
-            )
+        # urllib is blocking — keep it off the event loop (the delivery worker awaits this).
+        dynamic_headers = self._dynamic_headers(metadata)
         body, status, headers = await asyncio.to_thread(self._post, payload, dynamic_headers)
         if isinstance(body, ReplyBodyDropped):
             # Capture is off. Delivered; the worker records the drop on the message (vault
@@ -3366,6 +3358,34 @@ class RestDestination(DestinationConnector):
         return DeliveryResponse(
             body=body, outcome="accepted", detail=f"HTTP {status}", headers=headers
         )
+
+    def _dynamic_headers(self, metadata: Mapping[str, str] | None) -> dict[str, str]:
+        """#68: this message's dynamic headers, built from its user-metadata bag (pure; None gives
+        none, byte-identical), refused where :func:`refuse_held_dynamic_headers` refuses them."""
+        dynamic_headers = outbound_headers_from_metadata(metadata)
+        if self._header_rule is not None:
+            refuse_held_dynamic_headers(
+                dynamic_headers,
+                rule=self._header_rule,
+                connector="REST destination",
+                connection=self._connection_name,
+            )
+        return dynamic_headers
+
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The refusals :meth:`send` makes before it posts (vault BACKLOG #2829): the per-message
+        headers, a body its ``encoding`` cannot carry, and the send-time length gate over the
+        per-message headers. No bearer or signature is minted, so the gate's arm over a minted
+        credential is not here. The URL is the configured one, which construction bounded."""
+        dynamic_headers = self._dynamic_headers(metadata)
+        encode_wire_body(payload, self.encoding, transport="REST")
+        if dynamic_headers:
+            enforce_send_time_length_limits(
+                self.url,
+                {**self._headers, **dynamic_headers},
+                connector=f"REST {_redact_url(self.url)}",
+                message_header_names=frozenset(dynamic_headers),
+            )
 
     async def test_connection(self) -> None:
         await asyncio.to_thread(self._probe)

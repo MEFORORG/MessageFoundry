@@ -473,6 +473,22 @@ egress** (no bytes/SQL leave the box) and retains the would-send payload for par
 shadow instance can process real traffic without double-delivering. Set it per-outbound here, or force it
 on for every outbound with `[shadow].simulate_all_egress` (see [CONFIGURATION.md](CONFIGURATION.md)). A
 simulated lane shows as `simulated` on `GET /connections` and `[SIMULATED]` in the console.
+A shadow row still runs the checks a live send makes on the payload before it sends a byte, through
+the connector's `check_send` hook (vault BACKLOG #2829), so a message a live send would refuse is
+dead-lettered in shadow too, at least: a body the outbound's `encoding` cannot carry, a DATABASE body
+that is not a JSON object holding every parameter, a body FHIR's peek or path gates refuse, a body
+that is not a carried DICOM object, a refused per-message REST or FHIR header, a SOAP body-secret
+token that does not appear exactly once, and the MLLP and TCP frame checks. Refusals that need the
+peer, such as a partner's reply or an association's, do not run, since nothing is sent. Shadow
+handles every refusal as live does, so not every one dead-letters. A fault of the connection, such
+as a DIRECT certificate outside its validity window or an EMAIL subject, sender or recipient that
+cannot be encoded, stops the shadow lane and keeps its queue under the default
+`credential_fault_policy`; fix the connection and start the lane. A SOAP WS-* `<Body>` fragment the
+Handler wrote that is not well-formed XML, carries a DOCTYPE, or declares a WS-* namespace or a
+`<Header>` goes to the outbound's `internal_error` policy, which may also stop the lane; fix the
+Handler, then start the lane. The hop guards do not run in shadow, since nothing crosses the hop, so
+on a hop a live send would stop for, shadow judges the payload instead. X12's encode refusal comes
+only after a live send dials, and shadow refuses it at once.
 
 > **TLS** composes with the fail-closed `[egress].allowed_mllp` allowlist (both enforced). A non-loopback
 > MLLP listener **must** set `tls=true` — it is **refused at wiring time** otherwise

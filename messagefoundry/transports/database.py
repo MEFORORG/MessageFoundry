@@ -5154,6 +5154,11 @@ class DatabaseDestination(DestinationConnector):
             await _close_and_release(pool, conn, cur, discard=discard)
         return captured
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes before it borrows a connection: a body that is
+        not a JSON object holding every statement parameter (vault BACKLOG #2829)."""
+        _bind_params(payload, self._param_names)
+
     async def _capture(self, cur: Any) -> DeliveryResponse:
         """Serialize the statement's RETURNING/OUTPUT result-set to a bounded JSON body (ADR 0013).
 

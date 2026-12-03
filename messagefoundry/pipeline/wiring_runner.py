@@ -686,6 +686,13 @@ class _ConnectorRetired(Exception):
     back runs after the ``try``, where a store fault cannot reach the internal-error arm."""
 
 
+class _ShadowEnded(Exception):
+    """Raised inside the single-row shadow path's ``try`` when a reload turned ``simulate`` off
+    during its awaits and kept the connector (vault BACKLOG #2829). The lane is live now, so the row
+    is handed back un-charged for it, as after :class:`_ConnectorRetired`, rather than completed
+    unsent."""
+
+
 class _SendGated(Exception):
     """Raised inside the single-row send path's ``try`` when the lane gate
     (:meth:`RegistryRunner._may_send`) refuses the send after the awaits before it: a pause, the
@@ -12156,6 +12163,7 @@ class RegistryRunner:
         # dead-letters the row at the retry cap. None until a live send is attempted.
         sent: str | None = None
         retired = False  # a reload retired `connector` before the send (_connector_retired)
+        shadow_ended = False  # a reload turned simulate off during a shadow row (_ShadowEnded)
         gated = False  # the lane gate refused the send (_may_send, BACKLOG #5906)
         try:
             if self._simulate.get(name, False):
@@ -12165,40 +12173,95 @@ class RegistryRunner:
                 # = None → mark_done → the message finalizes PROCESSED, and the would-send
                 # outbound payload is retained on the done row for parity comparison. (A
                 # capturing/reingress_to outbound therefore captures nothing in simulate.)
-                # ADR 0205 rule 1 lives in send(), which shadow skips, so run its check here: a
-                # payload a live MLLP/TCP send would dead-letter dead-letters in shadow too. On the
-                # hydrated payload, as a live send sees it: an explicit TCP codec may use a byte of
-                # the base64 alphabet a re-attached document carries. A connector that does not
-                # frame keeps the default no-op, so it pays no hydration.
+                # The refusals a live send makes before it sends a byte live in send(), which
+                # shadow skips, so run the connector's pre-send hook here (vault BACKLOG #2829): a
+                # payload a live send would dead-letter dead-letters in shadow too. The hook is
+                # check_send, whose default is the frame check (ADR 0205 rule 1, MLLP and TCP); each
+                # other family carries its own, such as an encoding the body cannot take or a body
+                # its format refuses. On the hydrated payload, as a live send sees it: an explicit
+                # TCP codec may use a byte of the base64 alphabet a re-attached document carries.
+                # The message's metadata goes to a connector that reads it, as the live send below
+                # passes it. A connector with neither hook keeps the default no-op, so it pays no
+                # hydration.
                 # check_frame runs the same delimiter rewrite send() does, so on this single-row
                 # path a re-encode refusal (permanent, code "reencode": ADR 0204, ADR 0206)
                 # dead-letters in shadow as it would live. A shadow BATCH does not: it checks each
                 # member with rewrite=False and never rewrites the envelope. A retryable hydration
                 # failure (a DeliveryError) is not a refusal, so it stays what shadow made it before,
-                # a completed delivery. A shadow outbound that does not frame never hydrates, so it
+                # a completed delivery. A shadow outbound with no hook never hydrates, so it
                 # completes the row. A store read fault is not a hydration failure: it re-pends, as
                 # live (vault #2756).
-                if _frames(connector):
+                if _checks_send(connector):
                     try:
                         framed = await self._hydrate_payload(item.payload, item.message_id)
-                        # BACKLOG #5906: the hydrate is an await, so the same gate as the live
-                        # send's below, before the frame check can dead-letter the row or the row
-                        # is marked done. Inside the try only so a hydrate fault keeps its arm.
+                        consumes = getattr(connector, "consumes_metadata", False)
+                        metadata = (
+                            await self._user_metadata_for(item.message_id) if consumes else None
+                        )
+                        # BACKLOG #5906: the reads are awaits, so the same gate as the live send's
+                        # below, before the check runs. Inside the try only so a hydrate fault keeps
+                        # its arm.
                         if not self._may_send(name):
                             raise _SendGated
-                        connector.check_frame(framed)
+                        # A reload during those reads retired the connector: no check runs on it,
+                        # as no live send would (BACKLOG #5718).
+                        if self._connector_retired(name, connector):
+                            raise _ConnectorRetired
+                        # A family's own checks can scale with the payload (a parse, a screen, an
+                        # encode), so they run on a worker thread; a check that is one long C call
+                        # can still hold the loop while it runs. The frame check alone stays
+                        # inline, as it ran before the hook. Whatever the check raises is held until
+                        # the lane has been read again after that await: a refusal, or an error for
+                        # the internal-error arm, is acted on only on a node that may still send,
+                        # only on the connector still in the lane, and only while the lane is still
+                        # a shadow one. Otherwise the row goes back un-charged, as a live send's
+                        # does after a reload (BACKLOG #5718): a reload that turned simulate off
+                        # keeps the connector, and must not see the row completed unsent.
+                        held: Exception | None = None
+                        try:
+                            if _overrides_check_send(connector):
+                                await asyncio.to_thread(_check_send, connector, framed, metadata)
+                            else:
+                                _check_send(connector, framed, metadata)
+                        except Exception as exc:  # noqa: BLE001 - held, then re-raised below
+                            held = exc
+                        lane_closed = not self._may_send(name)
+                        handed_back = lane_closed or self._connector_retired(name, connector)
+                        if not handed_back and not self._simulate.get(name, False):
+                            handed_back = True
+                        if handed_back and held is not None:
+                            log.debug(
+                                "delivery worker %r: shadow pre-send check result set aside "
+                                "for a hand-back (%s)",
+                                name,
+                                type(held).__name__,
+                            )
+                        if lane_closed:
+                            raise _SendGated
+                        if self._connector_retired(name, connector):
+                            raise _ConnectorRetired
+                        if handed_back:
+                            raise _ShadowEnded
+                        if held is not None:
+                            raise held
                     except NegativeAckError:
                         raise
                     except DeliveryError as exc:
                         log.debug(
-                            "delivery worker %r: shadow frame check skipped (%s)",
+                            "delivery worker %r: shadow pre-send check skipped (%s)",
                             name,
                             type(exc).__name__,
                         )
-                    # The same gate again, for a hydrate fault the arm above logged: its await ran
-                    # too, and the row is marked done below.
+                    # The same reads again, for a hydrate fault the arm above logged: its await ran
+                    # too, and the row is marked done below. A reload in that await that retired
+                    # the connector, or turned simulate off and left the lane live, hands the row
+                    # back un-charged rather than completing it unsent.
                     if not self._may_send(name):
                         raise _SendGated
+                    if self._connector_retired(name, connector):
+                        raise _ConnectorRetired
+                    if not self._simulate.get(name, False):
+                        raise _ShadowEnded
                 response = None
             else:
                 # PHASE (a): the connector send->ACK round-trip. On a real cross-box outbound this is
@@ -12237,6 +12300,8 @@ class RegistryRunner:
                     self._delivery_phase_stats.record_send_ack(time.perf_counter_ns() - _send_t0)
         except _ConnectorRetired:
             retired = True
+        except _ShadowEnded:
+            shadow_ended = True
         except _SendGated:
             gated = True
         except NegativeAckError as exc:
@@ -12474,8 +12539,8 @@ class RegistryRunner:
                 self._delivery_phase_stats.maybe_emit(stage="outbound")
         if gated:
             return await self._refuse_claimed(name, [item.id])
-        if retired:
-            return await self._release_retired(name, [item.id])
+        if retired or shadow_ended:
+            return await self._release_retired(name, [item.id], shadow_ended=shadow_ended)
         return _ItemOutcome.PROCESSED, retry_until
 
     async def _process_delivery_batch(
@@ -15267,7 +15332,7 @@ class RegistryRunner:
         return self._destinations.get(name) is not connector
 
     async def _release_retired(
-        self, name: str, ids: list[str]
+        self, name: str, ids: list[str], *, shadow_ended: bool = False
     ) -> tuple[_ItemOutcome, float | None]:
         """Hand claimed rows of ``name`` back un-errored, with no attempt spent and their due time
         kept, because a reload retired the connector they were meant for
@@ -15275,11 +15340,14 @@ class RegistryRunner:
         if one did, at once: the pooled dispatcher gets a retry due now, not a park. Under a halt or
         on a demoted node they resolve as :meth:`_refuse_claimed` resolves gated rows. The partner
         may have received a send that failed late, so this can deliver one twice, which
-        at-least-once allows."""
+        at-least-once allows. ``shadow_ended`` says the reload instead turned ``simulate`` off and
+        kept the connector (:class:`_ShadowEnded`), and the line says so."""
+        cause = "a reload turned simulate off" if shadow_ended else "a reload retired the connector"
         log.info(
-            "delivery worker %r: a reload retired the connector under %d claimed row(s); handed "
-            "back un-errored (no attempt spent)",
+            "delivery worker %r: %s under %d claimed row(s); handed back un-errored (no attempt "
+            "spent)",
             name,
+            cause,
             len(ids),
         )
         if self._delivery_halted or not self._coordinator.is_leader():
@@ -15769,6 +15837,32 @@ def _frames(connector: object) -> bool:
     defined the hook counts as not framing."""
     hook = getattr(type(connector), "check_frame", None)
     return hook is not None and hook is not DestinationConnector.check_frame
+
+
+def _checks_send(connector: object) -> bool:
+    """Whether ``connector`` overrides :meth:`DestinationConnector.check_send` or, through its
+    default, :meth:`DestinationConnector.check_frame`: whether a shadow row has a pre-send check
+    to run (vault BACKLOG #2829). Read off the class, as :func:`_frames` is, so a connector with
+    neither costs a shadow row no hydration, and a duck-typed test double that never defined the
+    hook counts as having none."""
+    return _frames(connector) or _overrides_check_send(connector)
+
+
+def _overrides_check_send(connector: object) -> bool:
+    """Whether ``connector``'s class carries its own :meth:`DestinationConnector.check_send`,
+    rather than the default that runs only the frame check."""
+    hook = getattr(type(connector), "check_send", None)
+    return hook is not None and hook is not DestinationConnector.check_send
+
+
+def _check_send(connector: object, payload: str, metadata: Mapping[str, str] | None) -> None:
+    """Run ``connector``'s pre-send hook on ``payload``, as :func:`_checks_send` judged it has one.
+    A duck-typed double that defines only ``check_frame`` is judged by that, as before the hook."""
+    hook = getattr(connector, "check_send", None)
+    if hook is None:
+        connector.check_frame(payload)  # type: ignore[attr-defined]
+    else:
+        hook(payload, metadata=metadata)
 
 
 def _hl7_batch_timestamp(created_at: float | None) -> str:

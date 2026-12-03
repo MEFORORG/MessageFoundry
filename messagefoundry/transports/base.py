@@ -2115,6 +2115,28 @@ class DestinationConnector(abc.ABC):
         any delimiter rewrite to the whole envelope, not to the member."""
         return None
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """Raise what :meth:`send` would raise for ``payload`` and this message's ``metadata``
+        before it sends a byte, without sending it (vault BACKLOG #2829): usually a permanent
+        :class:`NegativeAckError`, though a family whose :meth:`send` raises something else there
+        raises that, and the delivery worker handles it as it would live, a lane stop included.
+        The delivery stage calls it on a simulate (shadow) outbound, where :meth:`send` never runs,
+        so a payload a live send would refuse is refused in shadow too. An override runs on a
+        worker thread, off the loop's own code, though a check that is one long C call can still
+        hold the loop while it runs; the default runs inline, as the frame check did before the
+        hook.
+
+        The default is :meth:`check_frame`. A connector family overrides it with the refusals its
+        :meth:`send` makes on the payload: an encoding the body cannot take, a body its format
+        refuses, a request built from the message that the send would refuse. It must do no I/O,
+        mint no credential and leave the connector's delivery state as it found it, since nothing
+        is sent. The hop guards are not here: they keep a byte from crossing a refused hop, and
+        shadow sends none, so on a hop a live send would stop for, shadow judges the payload
+        instead. A refusal a live send meets only after it dials, such as X12's encode, is here
+        too, since every retry meets it; shadow then refuses at once where live first retries a
+        peer it cannot reach."""
+        self.check_frame(payload)
+
     async def forget_payload(self, payload: str) -> None:
         """Drop any state this connector keeps in memory about ``payload`` across sends. The delivery
         worker calls it once the store has dead-lettered a single row it sent ``payload`` for at the
