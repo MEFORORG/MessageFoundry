@@ -1195,8 +1195,8 @@ function Set-SecretsDirAcl {
             $sids = @($denied | ForEach-Object { "*$($_.Sid)" } | Select-Object -Unique)
             $denyRefusal = ("a deny entry on it for $($who -join ', ') takes a right that a read of " +
                 "it, or of a file made in it, needs, so the service may be unable to read its " +
-                "secrets. Remove it with this command, then re-run the installer: " +
-                "icacls ""$Path"" /remove:d $($sids -join ' ')")
+                "secrets. Remove it with the command on the next line, then re-run the installer:" +
+                "`nicacls ""$Path"" /remove:d $($sids -join ' ')")
         }
         # The account's own read, read back by SID: a spelling of the account that does not
         # translate would have made its grant look like residue, and the loop above removed it.
@@ -1235,11 +1235,31 @@ function Get-SecretsDirRefusalConsequence {
       for a deny entry alone ("is restricted, but a deny entry") lets nobody in, so saying the
       secrets directory is one others can read would be false there (vault BACKLOG #8387).
     #>
-    param([Parameter(Mandatory)][string]$Message)
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Message)
     if ($Message -match "(?s)^The secrets directory '.*' is restricted, but a deny entry") {
         return "it does not start while a deny entry on its secrets directory may keep it from reading its secrets"
     }
+    # Anything it cannot classify, an empty message included, keeps the line every other
+    # refusal gets.
     return "it cannot start with a secrets directory others can read"
+}
+
+function Get-SecretsDirRefusalText {
+    <#
+      What the installer throws after Set-SecretsDirAcl refused with $Message: the message, then,
+      on a line of its own, what Disable-RefusedService did. The message can end with an icacls
+      command on its own line, so nothing goes after the command on that line, in any shape.
+
+      THE SERVICE IS DISABLED WHATEVER THE CLASSIFIER DOES. Get-SecretsDirRefusalConsequence only
+      words the Disabled line; if it throws, the line every other refusal gets is used, and
+      Disable-RefusedService still runs. A refusal must never leave the service able to start.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Message,
+        [Parameter(Mandatory)][string]$ServiceName)
+    $consequence = "it cannot start with a secrets directory others can read"
+    try { $consequence = Get-SecretsDirRefusalConsequence -Message $Message }
+    catch { Write-Warning "The secrets directory refusal could not be classified ($($_.Exception.Message))." }
+    return "$Message`n$(Disable-RefusedService -ServiceName $ServiceName -Consequence $consequence)"
 }
 
 function Get-SecretsDirHeldProblem {
@@ -3806,8 +3826,7 @@ Set-DataDirOwner -Path $DataDir
 # disabled first, as the other refusals after registration are.
 try { Set-SecretsDirAcl -Path $SecretsDir -Account $ServiceAccount }
 catch {
-    $consequence = Get-SecretsDirRefusalConsequence -Message $_.Exception.Message
-    throw "$($_.Exception.Message) $(Disable-RefusedService -ServiceName $ServiceName -Consequence $consequence)"
+    throw (Get-SecretsDirRefusalText -Message "$($_.Exception.Message)" -ServiceName $ServiceName)
 }
 try {
     $replacedSecretsDir = Set-ServiceEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_SECRETS_DIRECTORY" -Value $SecretsDir

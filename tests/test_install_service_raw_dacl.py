@@ -246,7 +246,8 @@ def test_a_deny_on_the_secrets_directory_is_refused(tmp_path: Path, deny: str, h
     sid = _DENY_SIDS[deny.strip("()").split(";")[-1]]
     clause = said[said.index("a deny entry") :]
     assert f"[{sid}]" in clause, said
-    assert said.rstrip().endswith(f"/remove:d *{sid}"), said
+    last = said.rstrip().splitlines()[-1]
+    assert last.startswith('icacls "') and last.endswith(f'" /remove:d *{sid}'), said
 
 
 def test_a_deny_only_refusal_is_not_called_readable_by_others(tmp_path: Path) -> None:
@@ -258,7 +259,7 @@ def test_a_deny_only_refusal_is_not_called_readable_by_others(tmp_path: Path) ->
         r"The secrets directory 'C:\PD\MF-secrets' is restricted, but a deny entry on it for "
         r"NT AUTHORITY\Authenticated Users [S-1-5-11] (access mask 0x1) takes a right that a "
         r"read of it, or of a file made in it, needs, so the service may be unable to read its "
-        r"secrets. Remove it with this command, then re-run the installer: "
+        "secrets. Remove it with the command on the next line, then re-run the installer:\n"
         r'icacls "C:\PD\MF-secrets" /remove:d *S-1-5-11'
     )
     not_restricted = (
@@ -268,23 +269,111 @@ def test_a_deny_only_refusal_is_not_called_readable_by_others(tmp_path: Path) ->
     )
     body = (
         f"  [pscustomobject]@{{ deny = (Get-SecretsDirRefusalConsequence -Message {_psq(deny_only)});"
-        f" other = (Get-SecretsDirRefusalConsequence -Message {_psq(not_restricted)}) }} |"
+        f" other = (Get-SecretsDirRefusalConsequence -Message {_psq(not_restricted)});"
+        " empty = (Get-SecretsDirRefusalConsequence -Message '') } |"
         " ConvertTo-Json -Compress\n"
     )
     out = _ok(_extract(_SCRIPT, ["Get-SecretsDirRefusalConsequence"], body), tmp_path)  # type: ignore[arg-type]
     got = json.loads(out.strip().splitlines()[-1])
     assert "others can read" not in got["deny"] and "deny entry" in got["deny"], got
     assert got["other"] == "it cannot start with a secrets directory others can read", got
+    assert got["empty"] == got["other"], got
+
+
+_DENY_ONLY = (
+    "The secrets directory 'C:\\PD\\MF-secrets' is restricted, but a deny entry on it for "
+    "NT AUTHORITY\\Authenticated Users [S-1-5-11] (access mask 0x1) takes a right that a read of "
+    "it, or of a file made in it, needs, so the service may be unable to read its secrets. Remove "
+    "it with the command on the next line, then re-run the installer:\n"
+    'icacls "C:\\PD\\MF-secrets" /remove:d *S-1-5-11'
+)
+_ALSO = (
+    "The secrets directory 'C:\\PD\\MF-secrets' is not restricted: its owner is still S-1-5-21-1. "
+    "Anyone it still lets in could read the service's secrets. Restrict it. Also, a deny entry on "
+    "it for X [S-1-5-11] (access mask 0x1) takes a right that a read of it, or of a file made in "
+    "it, needs, so the service may be unable to read its secrets. Remove it with the command on "
+    "the next line, then re-run the installer:\n"
+    'icacls "C:\\PD\\MF-secrets" /remove:d *S-1-5-11'
+)
+_COMMAND = 'icacls "C:\\PD\\MF-secrets" /remove:d *S-1-5-11'
+
+#: Stands in for Disable-RefusedService's success branch, so no real service is touched, and
+#: records the consequence it was handed.
+_DISABLED_STUB = (
+    "  function Disable-RefusedService { param($ServiceName, $Consequence)\n"
+    "    $global:consequence = $Consequence; \"'$ServiceName' was set to Disabled so $Consequence.\" }\n"
+)
+
+
+def _refusal_text(tmp_path: Path, prelude: str, message: str, service: str) -> dict[str, str]:
+    """Run Get-SecretsDirRefusalText on ``message`` after ``prelude``."""
+    body = (
+        prelude + "  $global:consequence = ''\n"
+        f"  $text = Get-SecretsDirRefusalText -Message {_psq(message)} -ServiceName {_psq(service)}\n"
+        "  [pscustomobject]@{ text = $text; consequence = $global:consequence } |"
+        " ConvertTo-Json -Compress\n"
+    )
+    names = [
+        "Get-SecretsDirRefusalText",
+        "Get-SecretsDirRefusalConsequence",
+        "Disable-RefusedService",
+    ]
+    out = _ok(_extract(_SCRIPT, names, body), tmp_path)  # type: ignore[arg-type]
+    got: dict[str, str] = json.loads(out.strip().splitlines()[-1])
+    return got
+
+
+@pytest.mark.parametrize("shape", ["alone", "also", "warning"])
+def test_the_icacls_remedy_is_alone_on_its_line_in_the_text_the_operator_sees(
+    tmp_path: Path, shape: str
+) -> None:
+    """#8387: the composed refusal, message and Disabled line together, keeps the icacls command
+    on a line of its own with nothing after it, so it can be copied as it stands. The WARNING
+    shape is Disable-RefusedService's own branch for a service it cannot find, run for real on a
+    name no service has."""
+    message = _ALSO if shape == "also" else _DENY_ONLY
+    if shape == "warning":
+        got = _refusal_text(tmp_path, "", message, f"mf-none-{uuid.uuid4().hex[:8]}")
+        assert "could NOT be set to Disabled" in got["text"], got
+    else:
+        got = _refusal_text(tmp_path, _DISABLED_STUB, message, "Svc")
+        assert "'Svc' was set to Disabled so" in got["text"], got
+    lines = got["text"].splitlines()
+    assert _COMMAND in lines, got
+    after = lines[lines.index(_COMMAND) + 1]
+    assert after.startswith(("'Svc' was set", "WARNING:")), got
+
+
+@pytest.mark.parametrize(
+    "prelude",
+    [
+        "",
+        # The classifier throws: the service is disabled all the same, with the fallback line.
+        "  function Get-SecretsDirRefusalConsequence { throw 'boom' }\n",
+    ],
+    ids=["empty-message", "classifier-throws"],
+)
+def test_a_refusal_the_classifier_cannot_word_still_disables_the_service(
+    tmp_path: Path, prelude: str
+) -> None:
+    """#8387, fail closed: an empty refusal message, or a classifier that throws, never stops
+    Disable-RefusedService. The Disabled line falls back to the one every other refusal gets."""
+    message = "" if not prelude else _DENY_ONLY
+    got = _refusal_text(tmp_path, _DISABLED_STUB + prelude, message, "Svc")
+    assert got["consequence"] == "it cannot start with a secrets directory others can read", got
+    assert "'Svc' was set to Disabled so it cannot start" in got["text"], got
 
 
 def test_the_installer_words_its_disabled_line_by_the_refusal() -> None:
-    """CALL-SITE guard: the secrets directory's Disabled line comes from
-    Get-SecretsDirRefusalConsequence, never a fixed "others can read" consequence."""
+    """CALL-SITE guard: the secrets directory's refusal goes through Get-SecretsDirRefusalText,
+    never a fixed "others can read" consequence or a Disabled line on the command's line."""
     text = _script_text()
     call = text.index("try { Set-SecretsDirAcl -Path $SecretsDir -Account $ServiceAccount }")
-    window = text[call : call + 400]
-    assert "Get-SecretsDirRefusalConsequence -Message $_.Exception.Message" in window, window
-    assert "-Consequence $consequence" in window, window
+    window = text[call : call + 300]
+    assert (
+        'throw (Get-SecretsDirRefusalText -Message "$($_.Exception.Message)" '
+        "-ServiceName $ServiceName)"
+    ) in window, window
     assert "others can read'" not in window, window
 
 
