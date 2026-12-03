@@ -216,10 +216,13 @@ class EngineSample:
     #: stats reset, and a replay of an errored message lowers it. Default 0 for a fake sample.
     in_errored: int = 0
     #: Harness monotonic time, on ``elapsed_s``'s origin, taken before the sample's FIRST request
-    #: (BACKLOG #4773). The engine reads ``uptime_s`` somewhere between this and ``elapsed_s``, so
-    #: the pair brackets that instant and a slow reply cannot make the engine look younger than it
-    #: is. ``None`` on a sample built without it, a test fake for instance.
+    #: (BACKLOG #4773). Every engine shard reads its uptime somewhere between this and
+    #: ``elapsed_s``. ``None`` on a sample built without it, a test fake for instance.
     started_s: float | None = None
+    #: Each engine shard's process id, as its ``/status`` reported it (``EngineInfo.pid``), in poll
+    #: order (BACKLOG #4773). A change between two samples is a new engine process: a restart.
+    #: Empty, or ``None`` for one shard, on a sample built without it, a test fake for instance.
+    pids: tuple[int | None, ...] = ()
 
     @property
     def outbound_backlog(self) -> int:
@@ -310,6 +313,7 @@ class _ShardSample:
     pool_max_size: int | None = None
     poller_requests: int = 0  # this shard's poller request count at its /stats read (#2794)
     in_errored: int = 0  # Σ this engine shard's inbound `errored` (BACKLOG #5436)
+    pid: int | None = None  # this engine shard's process id off /status (BACKLOG #4773)
 
 
 #: The pool ``acquire_wait`` MEAN measured on the STEP-2 rig at the ~16 msg/s broadcast plateau, where the
@@ -1121,6 +1125,7 @@ class EnginePoller:
             # Per engine shard, like `read`: /connections carries only that engine's own inbounds.
             in_errored=sum(s.in_errored for s in shard_samples),  # BACKLOG #5436
             started_s=started - self._origin,  # BACKLOG #4773
+            pids=tuple(s.pid for s in shard_samples),  # BACKLOG #4773, one per engine shard
         )
 
     def _renew_if_signed_out(self, index: int, client: EngineClient, url: str) -> None:
@@ -1209,4 +1214,8 @@ class EnginePoller:
             pool_acquire_wait_mean_ms=float(_pool_wait_attr(status, "mean_ms") or 0.0),
             poller_requests=requests_at_stats,
             in_errored=in_errored,
+            # BACKLOG #4773. getattr, like the B11 reads above, so a stand-in status without one
+            # reads None and the restart check falls back to uptime; the real model always has it,
+            # and test_sample_shard_reads_the_pid_off_the_status_body pins the name.
+            pid=getattr(status.engine, "pid", None),
         )

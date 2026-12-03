@@ -914,19 +914,29 @@ def _reconcile(
 
 def _counter_reset(poller: EnginePoller) -> str | None:
     """Name the first step between consecutive samples (the baseline is the first, the final the
-    last) where ``read`` or ``written`` went backwards, or where the engine's uptime is shorter than
-    the harness's own monotonic time since the previous sample -- it started after that sample.
+    last) where ``read`` or ``written`` went backwards, or where an engine shard's process changed.
 
-    Uptime is compared to the elapsed gap rather than to the previous uptime because the engine
-    derives uptime from the wall clock, so a clock step back is not a restart. At least a restart
-    of one shard whose summed counters and max uptime kept rising is missed here.
+    THE RESTART VERDICT READS EACH ENGINE SHARD'S PROCESS ID (BACKLOG #4773). Every sample carries
+    the pid each engine shard's ``/status`` reported, and a pid that differs from the previous
+    sample's for the same engine shard is a new process. No clock enters it, so neither a late reply
+    nor a wall-clock step can fake a restart or hide one, and a restart of one engine shard among
+    several is caught. A restarted engine that the OS gave its predecessor's pid is missed by it.
+    Only a counter step back can then show that restart, and none can at a step whose earlier sample
+    read 0, the baseline of a fresh engine for one.
 
-    THE GAP RUNS FROM THE END OF THE PREVIOUS SAMPLE TO THE START OF THIS ONE (BACKLOG #4773). The
-    engine reads its uptime part way through a sample, so it read the previous one no later than
-    ``prev.elapsed_s`` and this one no earlier than ``cur.started_s``. Only an uptime shorter than
-    that gap puts the engine's start after the previous sample; an end-to-end gap also counts the
-    time this sample's replies took to arrive, so a late reply read as a restart. A sample without
-    ``started_s`` falls back to its ``elapsed_s``."""
+    WHERE A PID IS MISSING, for any engine shard on either sample of a step, that step falls back to
+    uptime. ``/status`` always reports a pid, so in practice that is a sample built without one, a
+    test fake for instance. The engine started after the previous sample if its uptime is shorter than the harness's
+    own monotonic time from the previous sample's end (``prev.elapsed_s``) to this one's start
+    (``cur.started_s``, or ``cur.elapsed_s`` without it). Measured to this sample's start, the time
+    this sample's replies took cannot make a running engine look restarted. The fallback has blind
+    spots. A restart that began after the previous sample's uptime read, and less than this
+    sample's start-to-uptime-read time after the previous sample ended, is missed; that time covers
+    the requests to every engine shard polled before the one read, so it grows with the shard
+    count. The uptime is the max across engine shards, so a restart of one engine shard while
+    another keeps running is missed entirely. Uptime is compared to that gap rather than to the
+    previous uptime because the engine derives it from the wall clock, so a clock step back is not
+    a restart."""
     for prev, cur in pairwise(poller.samples):
         # A counter step back is a restart, a stats reset or a purge of counted rows; this cannot
         # tell which, so it says so.
@@ -935,6 +945,13 @@ def _counter_reset(poller: EnginePoller) -> str | None:
                 f"engine counters went backwards (read {prev.read} -> {cur.read}, written "
                 f"{prev.written} -> {cur.written}): an engine restart, a stats reset or a purge"
             )
+        shards = len(cur.pids)
+        for index, (was, now) in enumerate(zip(prev.pids, cur.pids, strict=False)):
+            if was is not None and now is not None and was != now:
+                where = f"engine shard {index + 1} of {shards}, " if shards > 1 else ""
+                return f"the engine restarted mid-run ({where}process id {was} -> {now})"
+        if shards and len(prev.pids) == shards and None not in prev.pids and None not in cur.pids:
+            continue
         # The engine clamps a negative wall-clock uptime to 0.0, so 0.0 is a large clock step back
         # on a running engine rather than evidence of a restart, and is not read as one.
         cur_start = cur.elapsed_s if cur.started_s is None else cur.started_s

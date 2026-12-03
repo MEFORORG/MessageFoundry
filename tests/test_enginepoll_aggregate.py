@@ -50,6 +50,7 @@ def _shard(
     committed_txns: int = 0,
     claim_lock_timeouts: int = 0,
     claim_head_skips: int = 0,
+    pid: int | None = None,
 ) -> _ShardSample:
     return _ShardSample(
         pending=pending,
@@ -68,6 +69,7 @@ def _shard(
         committed_txns=committed_txns,
         claim_lock_timeouts=claim_lock_timeouts,
         claim_head_skips=claim_head_skips,
+        pid=pid,
     )
 
 
@@ -191,12 +193,12 @@ def _stats(
     )
 
 
-def _status() -> SystemStatus:
+def _status(pid: int = 1) -> SystemStatus:
     return SystemStatus(
         engine=EngineInfo(
             version="0",
             uptime_seconds=12.5,
-            pid=1,
+            pid=pid,
             channels_total=1,
             channels_running=1,
             channels_stopped=0,
@@ -219,8 +221,9 @@ def _status() -> SystemStatus:
 class _StatsClient:
     """A stand-in for an opened ``EngineClient``: the three reads ``_sample_shard`` performs."""
 
-    def __init__(self, stats: StatsResponse) -> None:
+    def __init__(self, stats: StatsResponse, pid: int = 1) -> None:
         self._stats = stats
+        self._pid = pid
 
     def stats(self) -> StatsResponse:
         return self._stats
@@ -229,7 +232,7 @@ class _StatsClient:
         return []
 
     def status(self) -> SystemStatus:
-        return _status()
+        return _status(self._pid)
 
 
 def test_sample_shard_reads_claim_lock_timeouts_off_the_stats_body() -> None:
@@ -279,6 +282,62 @@ def test_one_unreachable_shard_skips_the_whole_sample(monkeypatch: pytest.Monkey
     sample = asyncio.run(poller.sample_once())
     assert sample is None
     assert poller.samples == []
+
+
+def test_sample_shard_reads_the_pid_off_the_status_body() -> None:
+    """BACKLOG #4773: the restart verdict reads this pid, so the real ``_sample_shard`` must carry
+    the one ``/status`` reported. No monkeypatch, over the real ``SystemStatus``, as above."""
+    poller = EnginePoller(["http://shard-a"], None, origin=time.perf_counter())
+    client = _StatsClient(_stats(claim_lock_timeouts=0, in_pipeline=0, committed_txns=0), pid=4242)
+    poller._clients = [client]  # type: ignore[list-item]
+
+    sample = asyncio.run(poller.sample_once())
+
+    assert sample is not None
+    assert sample.pids == (4242,)
+
+
+def test_sample_carries_each_engine_shards_pid_in_poll_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # BACKLOG #4773: one pid per engine shard, not one for the cluster, so a restart of any one of
+    # them shows. Distinct values, so a dropped or reordered engine shard cannot pass.
+    poller = _poller_over(
+        [[_shard(pid=11)], [_shard(pid=22)], [_shard(pid=33)]],
+        monkeypatch,
+    )
+    sample = asyncio.run(poller.sample_once())
+    assert sample is not None
+    assert sample.pids == (11, 22, 33)
+
+
+def test_the_sample_start_is_stamped_before_its_first_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #4773: the uptime fallback measures its gap to ``started_s``. A stamp taken too late
+    widens that gap and can fake a restart; one taken too early, or left over from an earlier
+    sample, narrows it and can hide one. So it is bounded on both sides: no earlier than this call,
+    no later than the first engine shard's read, on the same origin as ``elapsed_s``."""
+    origin = time.perf_counter()
+    reads: list[float] = []
+    poller = EnginePoller(["http://shard-a", "http://shard-b"], None, origin=origin)
+    fakes: list[Any] = [object(), object()]  # never read: `_sample_shard` is faked below
+    poller._clients = fakes
+
+    def fake_sample_shard(self: EnginePoller, index: int, client: object) -> _ShardSample:
+        reads.append(time.perf_counter() - origin)
+        return _shard()
+
+    monkeypatch.setattr(enginepoll.EnginePoller, "_sample_shard", fake_sample_shard)
+    assert poller._sample_sync() is not None  # an earlier sample, whose stamp must not carry over
+    reads.clear()
+    before = time.perf_counter() - origin
+    sample = poller._sample_sync()
+    after = time.perf_counter() - origin
+    assert sample is not None and sample.started_s is not None
+    assert len(reads) == 2
+    assert before <= sample.started_s <= min(reads)
+    assert max(reads) <= sample.elapsed_s <= after
 
 
 def test_await_drain_waits_for_every_shard_to_empty(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -73,11 +73,10 @@ counters so the split cannot be mistaken for drift.
 
 from __future__ import annotations
 
-import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 
 import pytest
 
@@ -85,13 +84,14 @@ from harness.load.connscale import batchbox as bb
 from harness.load.connscale import report as connscale_report
 from harness.load.connscale.runner import ConnScaleError, _ReloadAccount
 from harness.load.connscale.runner import _reconcile as _connscale_reconcile
-from harness.load.enginepoll import EnginePoller, EngineSample, _ShardSample
+from harness.load.enginepoll import EnginePoller, EngineSample
 from harness.load.estate import report as estate_report
 from harness.load.estate.runner import _reconcile as _estate_reconcile
 from harness.load.metrics import Counters, Histogram
 from harness.load.profile import Phase, Slo
 from harness.load.report import (
     _RATE_SLO_MIN_SENT,
+    NoLoss,
     PhaseRecord,
     _phase_slos,
 )
@@ -1097,6 +1097,7 @@ def _staged(
     uptime_s: float = 1.0,
     elapsed_s: float = 1.0,
     started_s: float | None = None,
+    pids: tuple[int | None, ...] = (),
 ) -> EngineSample:
     return replace(
         _sample(read=read, written=written),
@@ -1104,10 +1105,17 @@ def _staged(
         uptime_s=uptime_s,
         elapsed_s=elapsed_s,
         started_s=started_s,
+        pids=pids,
     )
 
 
 _CLEAN = Counters(sent=90, acked=90, sink_received=90)
+
+
+def _reconcile_pair(base: EngineSample, final: EngineSample) -> NoLoss:
+    return load_reconcile(
+        _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
+    )
 
 
 def test_load_reconcile_clean_control_for_the_inconclusive_cases() -> None:
@@ -1188,13 +1196,12 @@ def test_load_reconcile_a_reset_hidden_by_regrowth_is_still_caught() -> None:
 
 
 def test_load_reconcile_a_restart_with_rising_counters_is_caught_by_uptime() -> None:
-    # The counters regrew past the previous sample between two polls, so only the uptime shows the
-    # restart: 0.5 s of uptime one second (harness monotonic time) after the previous sample.
+    # The counters regrew past the previous sample between two polls, and these samples carry no
+    # pid, so only the uptime fallback shows the restart: 0.5 s of uptime one second (harness
+    # monotonic time) after the previous sample.
     base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0)
     final = _staged(read=90, written=90, uptime_s=0.5, elapsed_s=11.0)
-    result = load_reconcile(
-        _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
-    )
+    result = _reconcile_pair(base, final)
     assert not result.ok and result.inconclusive, result.detail
     assert "uptime" in result.detail
 
@@ -1204,9 +1211,7 @@ def test_load_reconcile_a_wall_clock_step_back_is_not_a_restart() -> None:
     # two polls while the engine keeps running and the counters keep rising. Not a restart.
     base = _staged(read=0, written=0, uptime_s=100.5, elapsed_s=10.0)
     final = _staged(read=90, written=90, uptime_s=100.2, elapsed_s=11.0)
-    result = load_reconcile(
-        _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
-    )
+    result = _reconcile_pair(base, final)
     assert result.ok, result.detail
 
 
@@ -1215,87 +1220,88 @@ def test_load_reconcile_a_large_clock_step_back_reading_zero_uptime_is_not_a_res
     # reads 0.0 on a running engine.
     base = _staged(read=0, written=0, uptime_s=40.0, elapsed_s=10.0)
     final = _staged(read=90, written=90, uptime_s=0.0, elapsed_s=11.0)
-    result = load_reconcile(
-        _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
-    )
+    result = _reconcile_pair(base, final)
     assert result.ok, result.detail
 
 
-# BACKLOG #4773. The first connscale in-hold sample of a fresh engine: the engine read 1.8 s of
-# uptime 0.1 s after the baseline, and the reply reached the harness 2.7 s after the baseline's.
-# Those are the numbers windows-2025 merge-group run 45590117542 printed, every message delivered.
-_FRESH_BASE = _staged(read=0, written=0, uptime_s=1.7, elapsed_s=10.0)
-_LATE_REPLY = _staged(read=90, written=90, uptime_s=1.8, elapsed_s=12.7, started_s=10.05)
+# BACKLOG #4773. The CI signature: the windows-2025 merge-group run 45590117542 printed "uptime
+# 1.8s is shorter than the 2.7s since the previous sample", and its intake audit printed
+# INTAKE_COMPLETE. The log holds no more of the timing than that, so the baseline's 1.7 s and the
+# uptime read 0.05 s into this sample below are chosen to reproduce the line, not read from the log.
+_FRESH_BASE = _staged(read=0, written=0, uptime_s=1.7, elapsed_s=10.0, pids=(4100,))
+_LATE_REPLY = _staged(
+    read=90, written=90, uptime_s=1.8, elapsed_s=12.7, started_s=10.05, pids=(4100,)
+)
 
 
 def test_load_reconcile_a_late_reply_from_a_fresh_engine_is_not_a_restart() -> None:
-    result = load_reconcile(
-        _CLEAN,
-        _poller(_LATE_REPLY, samples=[_FRESH_BASE, _LATE_REPLY]),
-        1.0,
-        tolerance=0,
-        unconfirmed_budget=4,
-    )
+    result = _reconcile_pair(_FRESH_BASE, _LATE_REPLY)
     assert result.ok, result.detail
 
 
-def test_the_late_reply_reads_as_a_restart_without_the_sample_start() -> None:
-    # The control: the same two samples with no start stamp fall back to the end-to-end gap and
-    # print the CI signature, so the case above passes because of the bracket and nothing else.
+def test_an_unchanged_pid_is_not_a_restart_whatever_the_timing() -> None:
+    # The verdict reads the pid, not a clock: with no start stamp the timing alone is the CI
+    # signature (the control below), and the same pid on both samples still clears it.
     late = replace(_LATE_REPLY, started_s=None)
-    result = load_reconcile(
-        _CLEAN, _poller(late, samples=[_FRESH_BASE, late]), 1.0, tolerance=0, unconfirmed_budget=4
-    )
+    result = _reconcile_pair(_FRESH_BASE, late)
+    assert result.ok, result.detail
+
+
+def test_the_late_reply_reads_as_a_restart_with_neither_pid_nor_sample_start() -> None:
+    # The control: the same two samples with no pid and no start stamp fall back to the end-to-end
+    # gap and print the CI signature, so the two cases above pass because of the pid alone.
+    base = replace(_FRESH_BASE, pids=())
+    late = replace(_LATE_REPLY, started_s=None, pids=())
+    result = _reconcile_pair(base, late)
     assert not result.ok and result.inconclusive, result.detail
     assert "uptime 1.8s is shorter than the 2.7s since the previous sample" in result.detail
 
 
-def test_load_reconcile_a_restart_between_bracketed_samples_is_still_caught() -> None:
-    # The engine started 0.5 s before this sample's uptime read, which began a second after the
-    # previous sample ended, so it started after that sample: a restart, whatever the reply cost.
-    base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0)
-    final = _staged(read=90, written=90, uptime_s=0.5, elapsed_s=13.0, started_s=11.0)
-    result = load_reconcile(
-        _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
+def test_without_a_pid_the_bracketed_uptime_clears_the_late_reply() -> None:
+    # The fallback: no pid, but the start stamp keeps the reply's latency out of the gap.
+    result = _reconcile_pair(replace(_FRESH_BASE, pids=()), replace(_LATE_REPLY, pids=()))
+    assert result.ok, result.detail
+
+
+def test_a_restart_the_uptime_fallback_cannot_see_is_caught_by_the_pid() -> None:
+    # A fresh engine's baseline reads 0, so no counter can step back at its first step. The new
+    # process started at 10.1 s, after the baseline ended at 10.0 s, and read 0.6 s of uptime at
+    # 10.7 s: longer than the 0.05 s from the baseline's end to this sample's start, so the uptime
+    # fallback misses it (the control). The pid changed, and that alone names it.
+    base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0, pids=(4100,))
+    final = _staged(
+        read=90, written=90, uptime_s=0.6, elapsed_s=10.8, started_s=10.05, pids=(5200,)
     )
+    result = _reconcile_pair(base, final)
+    assert not result.ok and result.inconclusive, result.detail
+    assert "the engine restarted mid-run (process id 4100 -> 5200)" in result.detail
+    blind = _reconcile_pair(replace(base, pids=()), replace(final, pids=()))
+    assert blind.ok, "control: the uptime fallback alone was meant to miss this restart"
+
+
+def test_a_restart_of_one_engine_shard_among_two_is_caught_by_the_pid() -> None:
+    # The second engine shard restarted, the first kept running: the summed counters and the max
+    # uptime both kept rising, so only that engine shard's own pid shows it.
+    base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0, pids=(4100, 4200))
+    final = _staged(
+        read=90, written=90, uptime_s=101.0, elapsed_s=11.0, started_s=10.9, pids=(4100, 5300)
+    )
+    result = _reconcile_pair(base, final)
+    assert not result.ok and result.inconclusive, result.detail
+    assert "(engine shard 2 of 2, process id 4200 -> 5300)" in result.detail
+
+
+@pytest.mark.parametrize("pids", [(), (4100, None)], ids=["no-pid", "one-engine-shard-no-pid"])
+def test_load_reconcile_a_restart_between_bracketed_samples_is_still_caught(
+    pids: tuple[int | None, ...],
+) -> None:
+    # A pid is missing, so the uptime fallback: the engine started 0.5 s before this sample's
+    # uptime read, which began a second after the previous sample ended, so after that sample.
+    base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0, pids=pids)
+    final = _staged(read=90, written=90, uptime_s=0.5, elapsed_s=13.0, started_s=11.0, pids=pids)
+    result = _reconcile_pair(base, final)
     assert not result.ok and result.inconclusive, result.detail
     assert "uptime 0.5s is shorter than the 1.0s since the previous sample" in result.detail
-
-
-def test_the_poller_stamps_the_sample_start_before_its_first_read(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The bracket is only sound if `started_s` precedes every read the uptime can come from and
-    # `elapsed_s` follows them, on one origin.
-    origin = time.perf_counter()
-    reads: list[float] = []
-    poller = EnginePoller(["http://shard-a", "http://shard-b"], None, origin=origin)
-    fakes: list[Any] = [object(), object()]  # never read: `_sample_shard` is faked below
-    poller._clients = fakes
-
-    def fake_sample_shard(self: EnginePoller, index: int, client: object) -> _ShardSample:
-        reads.append(time.perf_counter() - origin)
-        return _ShardSample(
-            pending=0,
-            inflight=0,
-            done=0,
-            dead=0,
-            read=0,
-            written=0,
-            out_dead=0,
-            queue_depth=0,
-            in_pipeline=0,
-            db_size_bytes=0,
-            uptime_s=1.0,
-            journal_mode="wal",
-            synchronous="normal",
-        )
-
-    monkeypatch.setattr(EnginePoller, "_sample_shard", fake_sample_shard)
-    sample = poller._sample_sync()
-    assert sample is not None and sample.started_s is not None
-    assert len(reads) == 2
-    assert sample.started_s <= min(reads) and max(reads) <= sample.elapsed_s
 
 
 def test_load_reconcile_a_dead_ack_path_stays_loss_across_a_counter_reset() -> None:
