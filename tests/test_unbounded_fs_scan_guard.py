@@ -896,7 +896,7 @@ _KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (\d+)$", re.MULTILINE
 #: The guard's last allow. The instrumented copy prints the keyword clock just before it.
 _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 
-#: Room past the budget for the one text, or the one view's bounds, a pass is reading when it
+#: The LEAST room past the budget for the one text, or the one view's bounds, a pass is reading when it
 #: expires. Measured locally on 2026-12-02 at a 2000 ms budget, the clock read 2029 to 2060 ms on the
 #: quoted shape below and 2023 on the other; with no budget, 13361 to 13689 and 4291. A hosted
 #: ubuntu runner read about 440 ms with no budget on the second, under the real budget, so the
@@ -916,10 +916,11 @@ def _keyword_room_ms(control: int) -> int:
     return min(_KEYWORD_OVERRUN_CAP_MS, max(_KEYWORD_OVERRUN_MS, control // 10))
 
 
-def test_the_keyword_room_never_lets_a_budget_that_does_nothing_pass() -> None:
+def test_the_keyword_line_is_under_any_control_over_2500_ms() -> None:
     """The room leaves its floor only once the control is past 5000 ms. From there the line, at the
     2000 ms budget ceiling, is at most six tenths of the control, which is what a budget that does
-    nothing would read."""
+    nothing would read. With a control at or below 2500 ms the line does not catch such a budget,
+    and the scaled arm is what fails it."""
     for control in range(200, 5001, 100):
         assert _keyword_room_ms(control) == 500
     for control in range(5010, 60_000, 10):
@@ -1010,8 +1011,9 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
         f"{_KEYWORD_CONTROL_FLOOR_MS} ms floor, so the command does not test the budget here"
     )
     # Judge the least of up to three readings, since a stall after the budget expires only adds
-    # time. A guard that ignored its budget reads near the control every time, so wherever the
-    # control is over the line it still fails. An overrun on only some runs can pass.
+    # time. A guard that ignored its budget reads near the control every time, so it fails here where
+    # the control is well over the line, and the scaled arm below is what fails it elsewhere. An
+    # overrun on only some runs can pass.
     room = _keyword_room_ms(control)
     line = budget + room
     readings: list[int] = []
