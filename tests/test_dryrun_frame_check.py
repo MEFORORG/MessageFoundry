@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from messagefoundry.config.models import BatchConfig, ConnectorType, Validation
+from messagefoundry.config.models import BatchConfig, ConnectorType, ContentType, Validation
 from messagefoundry.config.wiring import (
     ConnectionSpec,
     EnvRef,
@@ -45,18 +45,27 @@ def _registry(
     out_settings: dict[str, Any] | None = None,
     extra: tuple[str, ...] = (),
     batch: BatchConfig | None = None,
+    content_type: ContentType = ContentType.HL7V2,
 ) -> Registry:
-    """One MLLP inbound, one outbound ``out`` of ``out_type``, and a Handler sending ``payload``
-    there and ``ADT_A01`` to each name in ``extra`` (each a FILE outbound)."""
+    """One inbound of ``content_type`` (MLLP for HL7, FILE otherwise), one outbound ``out`` of
+    ``out_type``, and a Handler sending ``payload`` there and ``ADT_A01`` to each name in ``extra``
+    (each a FILE outbound)."""
     reg = Registry()
-    reg.add_inbound(
-        InboundConnection(
-            "in",
-            ConnectionSpec(ConnectorType.MLLP, {"host": "0.0.0.0", "port": 2575}),
-            router="r",
-            validation=Validation(strict=False, hl7_version="2.5.1"),
+    if content_type is ContentType.HL7V2:
+        reg.add_inbound(
+            InboundConnection(
+                "in",
+                ConnectionSpec(ConnectorType.MLLP, {"host": "0.0.0.0", "port": 2575}),
+                router="r",
+                validation=Validation(strict=False, hl7_version="2.5.1"),
+            )
         )
-    )
+    else:
+        reg.add_inbound(
+            InboundConnection(
+                "in", ConnectionSpec(ConnectorType.FILE, {}), router="r", content_type=content_type
+            )
+        )
     settings = out_settings if out_settings is not None else {"host": "127.0.0.1", "port": 2600}
     reg.add_outbound(OutboundConnection("out", ConnectionSpec(out_type, settings), batch=batch))
     for name in extra:
@@ -126,6 +135,21 @@ def test_tcp_codec_comes_from_the_outbound_settings() -> None:
     )
     assert mllp_framed.disposition is MessageStatus.RECEIVED
     assert [d.to for d in mllp_framed.deliveries] == ["out"]
+
+
+def test_a_non_hl7_inbound_preview_reports_the_refusal() -> None:
+    """The non-HL7 dry-run path previews a relayed body toward a TCP outbound the same way."""
+    reg = _registry(
+        '{"a": "x\x02y"}',
+        out_type=ConnectorType.TCP,
+        out_settings={"host": "127.0.0.1", "port": 2600, "framing": "stx_etx"},
+        content_type=ContentType.JSON,
+    )
+    result = dry_run(reg, b'{"a": 1}')
+    assert result.disposition is MessageStatus.ERROR
+    assert result.error is not None
+    assert "'out'" in result.error
+    assert result.deliveries == []
 
 
 def test_a_clean_payload_still_previews_as_delivered() -> None:

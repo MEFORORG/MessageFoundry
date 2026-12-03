@@ -341,8 +341,8 @@ cannot hold is now a content-free permanent failure on MLLP and TCP too.
 
 **Out of scope** --
 
-- The dry-run, `messagefoundry check` and the Test Bench do not run `frame_for_delivery`, so a
-  payload a live MLLP or TCP outbound would refuse at rule 1 previews as a delivery. Rule 4 means an
+- The dry-run, `messagefoundry check` and the Test Bench did not run `frame_for_delivery`, so a
+  payload a live MLLP or TCP outbound would refuse at rule 1 previewed as a delivery. Rule 4 means an
   `hl7v2` inbound toward an MLLP outbound that sends the parsed message previews correctly. The gap
   is a non-HL7 payload, another codec's bytes toward a TCP outbound, and (*qualified 2026-10-02, in
   review*) a Handler that sends a `str` or a `RawMessage` it built holding a raw `0x0B` or `0x1C`:
@@ -361,9 +361,10 @@ cannot hold is now a content-free permanent failure on MLLP and TCP too.
 - The test harness builds its hostile messages through the model, which no longer writes a raw
   frame byte or NUL, so it now puts those bytes back after the encode, in place of a placeholder.
 
-- The ingress **summary** still decodes a hex-escaped NUL, `0x0B` or `0x1C` to the raw character,
+- The ingress **summary** decoded a hex-escaped NUL, `0x0B` or `0x1C` to the raw character,
   because `summarize` reads unescaped fields. That is a read-side path into the store, not into a
-  frame, and none of the five rules reaches it. It is left for its own item.
+  frame, and none of the five rules reaches it. It was left for its own item, vault #2823, which
+  closed it: `summarize` now writes each C0 control and DEL as its `\uXXXX` escape.
 - The ACK side on a persistent MLLP connection was not analysed further. Rule 1 means a forged
   second frame never leaves, so it cannot draw a second ACK.
 - A second `MSH` inside one message, and data becoming structure through `copy_field` or the

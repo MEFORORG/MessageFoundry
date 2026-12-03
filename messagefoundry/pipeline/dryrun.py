@@ -1041,9 +1041,13 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
         if any(isinstance(settings.get(key), EnvRef) for key in keys):
             _refuse_more_than_one_message(delivery.payload, oc.spec.type.value.upper())
         elif oc.spec.type is ConnectorType.MLLP:
+            rewrites = settings.get("encoding_characters") is not None or bool(
+                settings.get("hl7_raw_separators", False)
+            )
             if oc.batch is not None:
                 check_mllp_frame(settings, delivery.payload, rewrite=False)
-            check_mllp_frame(settings, delivery.payload, rewrite=True)
+            if oc.batch is None or rewrites:
+                check_mllp_frame(settings, delivery.payload, rewrite=True)
         else:
             check_tcp_frame(settings, delivery.payload)
     except NegativeAckError as exc:
