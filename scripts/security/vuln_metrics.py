@@ -25,8 +25,10 @@ them, rather than faked.
 A source that could not be READ is not a source that answered nothing (BACKLOG #5447). A failed `gh`
 call listing the Dependabot PRs, a failed CISA KEV or FIRST EPSS fetch, or an answer from one in a
 shape this cannot read, leaves the metrics it feeds as `n/a` naming the source, never `0`. So does
-an unread adopter source once `--adopter-repos` opts in. The run then exits 2 after writing the CSV
-and summary, so the weekly job goes red rather than recording a feed outage as zero exposure.
+an unread adopter source once `--adopter-repos` opts in, and an open KEV PR with no open date,
+which leaves the KEV exposure age `n/a` rather than leaving that PR out. The run then exits 2 after
+writing the CSV and summary, so the weekly job goes red rather than recording a feed outage as zero
+exposure.
 """
 
 from __future__ import annotations
@@ -386,8 +388,9 @@ def compute(
     reachability: str | None,
     failures: list[str] | None = None,
 ) -> dict[str, str]:
-    """The metrics row. Each source that could not be read is appended to ``failures`` and leaves
-    the metrics it feeds as ``n/a`` naming it, never a zero computed over nothing (BACKLOG #5447)."""
+    """The metrics row. Each source that could not be read, and an open KEV PR with no open date,
+    is appended to ``failures`` and leaves the metrics it feeds as ``n/a`` naming it, never a zero
+    computed over nothing (BACKLOG #5447)."""
     failed: list[str] = [] if failures is None else failures
     unread: dict[str, str] = {}
 
@@ -442,12 +445,20 @@ def compute(
     )
 
     # 3. KEV-exposure-age — oldest OPEN security PR whose CVE is on KEV (0 if none open).
-    kev_ages = [
-        (now - c).total_seconds() / 86400
-        for p in sec_open
-        if _cves_in(p) & kev and (c := _parse_dt(p.get("createdAt")))
+    kev_opened = [(p, _parse_dt(p.get("createdAt"))) for p in sec_open if _cves_in(p) & kev]
+    # Only an int number is quoted: this text reaches a workflow command and the summary table.
+    undated = [
+        str(n) if isinstance(n := p.get("number"), int) else "?" for p, c in kev_opened if c is None
     ]
-    m["kev_exposure_max_age_days"] = f"{max(kev_ages):.1f}" if kev_ages else "0"
+    if undated:
+        # An open KEV PR with no open date cannot be aged, and leaving it out understates the
+        # exposure, to 0 when it is the only one (BACKLOG #5447).
+        why = f"open KEV PR #{', #'.join(undated)} has no createdAt"
+        failed.append(f"the KEV exposure age: {why}")
+        m["kev_exposure_max_age_days"] = f"n/a: {why}"
+    else:
+        kev_ages = [(now - c).total_seconds() / 86400 for _, c in kev_opened if c]
+        m["kev_exposure_max_age_days"] = f"{max(kev_ages):.1f}" if kev_ages else "0"
 
     # 4. EPSS coverage — share of seen CVEs scored + count at the >=0.7 imminent bar.
     if seen_cves:
