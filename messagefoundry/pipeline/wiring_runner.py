@@ -1846,15 +1846,13 @@ def _reply_step_boundary(body: _ItemBody) -> _ItemBody:
 
 
 class _HeldRefsNotLanded(Exception):
-    """A ``repend_held`` of an escaped claim's refs left a ref ``unaccounted`` or ``fenced``
-    (BACKLOG #5723 design M4): raised inside the hold's write so the hold counts it as a failed
-    write and retries it on its backoff. Its text is two counts, never a row id or content."""
+    """A ``repend_held`` of an escaped claim's refs found a ref ``fenced``: still under its own
+    stamp, but refused by the lease guard (BACKLOG #5723 design M4). Raised inside the hold's
+    write so the hold counts it as a failed write and retries it on its backoff. Its text is a
+    count, never a row id or content."""
 
-    def __init__(self, unaccounted: int, fenced: int) -> None:
-        super().__init__(
-            f"repend_held left {unaccounted} claimed row(s) in flight under another claim's stamp"
-            f" and {fenced} refused by the lease guard"
-        )
+    def __init__(self, fenced: int) -> None:
+        super().__init__(f"repend_held: the lease guard refused {fenced} claimed row(s)")
 
 
 @dataclass(eq=False)
@@ -11533,19 +11531,21 @@ class RegistryRunner:
         only then opens the rows; an error that escapes the open step (a set-aside write that
         failed, or one a fenced row refused) leaves every one of them in flight, and ``ids`` names
         none of them. Those refs are re-pended in the same hold through ``repend_held``, which puts
-        back only a row still in flight under its own ref's stamp. The write lands only when no ref
-        is left ``unaccounted`` (in flight under another stamp with no proof another node holds it)
-        or ``fenced`` (still under its own stamp, but refused by the lease guard); otherwise it
-        counts as a failed write, and the hold retries it on its backoff, so the lane claims nothing
-        past those rows while it holds. ``ids`` go first, through ``reschedule_claimed``, because
-        they are the earlier rows: an escaped claim's rows follow any row this pass already held.
-        Two writes, so a hold that ends with only the first landed (``ABANDONED``, ``SUPERSEDED``)
-        can leave the earlier rows pending while the escaped ones are still in flight; that case is
-        stated, not closed, until a worker keeps such refs owed across passes.
+        back only a row still in flight under its own ref's stamp. A ``fenced`` ref (still under
+        its own stamp, but refused by the lease guard) counts as a failed write, and the hold
+        retries it on its backoff, where the fence ends it as ``SUPERSEDED`` once this node leads
+        under another lease. An ``unaccounted`` ref (in flight under another claim's stamp) is left
+        to that claim and logged at WARNING by a row-id prefix, as the claim's own set-aside write
+        leaves it (:func:`~messagefoundry.store.queue_tag.set_aside_held`), so ``LANDED`` means
+        every row is pending again, settled, or held by another claim or node. ``ids`` go first,
+        through ``reschedule_claimed``, because they are the earlier rows: an escaped claim's rows
+        follow any row this pass already held. Two writes, so a hold that ends with only the first
+        landed (``ABANDONED``, ``SUPERSEDED``) can leave the earlier rows pending while the escaped
+        ones are still in flight; that case is stated, not closed, until a worker keeps such refs
+        owed across passes.
         """
         held_refs = list(dict.fromkeys(refs))
-        ref_ids = {rid for rid, _stamp in held_refs}
-        rows = [rid for rid in ids if rid not in ref_ids]
+        rows = list(ids)
         if not rows and not held_refs:
             return HoldResult.LANDED
         if fence is None:  # read before the first write, which can hang across a flap
@@ -11565,8 +11565,16 @@ class RegistryRunner:
                     await self.store.reschedule_claimed(rows, until)
                 if held_refs:
                     report = await self.store.repend_held(held_refs, until=until)
-                    if report.unaccounted or report.fenced:
-                        raise _HeldRefsNotLanded(len(report.unaccounted), len(report.fenced))
+                    if report.fenced:
+                        raise _HeldRefsNotLanded(len(report.fenced))
+                    for rid in sorted(report.unaccounted):
+                        log.warning(
+                            "%s worker %r: claimed queue row %s is in flight under another "
+                            "claim's stamp; left to that claim",
+                            worker,
+                            name,
+                            rid[:12],
+                        )
             except Exception as exc:  # noqa: BLE001 — retried while holding the lane; see the docstring
                 failures += 1
                 if faults is not None:
@@ -12514,8 +12522,10 @@ class RegistryRunner:
         its count and pinning the extras' line to positions the schedule never emits."""
         fence = self._repend_fence()  # #1611: before the extras are claimed
         members: list[OutboxItem] = [head]
+        # #5723 M4: the refs of an extra claim that escaped, which ``members`` never names.
+        window_refs: list[ClaimRef] = []
         try:
-            return await self._deliver_coalesced_batch(name, cfg, members)
+            return await self._deliver_coalesced_batch(name, cfg, members, window_refs=window_refs)
         except Exception:
             # EXCEPT, never FINALLY. Every normal return below has already resolved all N (done /
             # dead-lettered / re-pended failed) or handed them back (leadership lost, a pause, the
@@ -12526,6 +12536,7 @@ class RegistryRunner:
             extras = [it.id for it in members[1:]]
             if extras_out is not None:
                 extras_out.extend(extras)  # the caller's re-pend owns them now
+                self._hand_window_refs_on(window_refs)
             # The batch's fault is re-raised however the hold on the extras ended; one that did not
             # land leaves them INFLIGHT. That is the stop path too, not only the landed one: the head
             # is the pooled dispatcher's, whose T17 arm sends its one permitted first write and then
@@ -12544,6 +12555,7 @@ class RegistryRunner:
                     give_up_after=(
                         self._infra_fault_stop_after if self._infra_fault_policy == "stop" else None
                     ),
+                    refs=window_refs,
                 )
                 if held is not HoldResult.LANDED:
                     log.warning(
@@ -12564,12 +12576,25 @@ class RegistryRunner:
             # charge the respawn's reschedule_claimed undoes the head's attempts and a poison head
             # is re-claimed forever. A cancellation or close appends harmlessly: it respawns nothing.
             extras_out.extend(it.id for it in members[1:])
+            self._hand_window_refs_on(window_refs)
             if _kills_the_worker(exc):
                 await self._record_worker_death("delivery", name, head, exc)
             raise
 
+    def _hand_window_refs_on(self, window_refs: Sequence[ClaimRef]) -> None:
+        """Hand an escaped window claim's refs to the per-lane worker's holder (BACKLOG #5723 M4),
+        whose fault arm, or a respawn's recovery, re-pends them with the head and the extras."""
+        held = self._current_held()
+        if held is not None:
+            held.refs.extend(window_refs)
+
     async def _deliver_coalesced_batch(
-        self, name: str, cfg: BatchConfig, items: list[OutboxItem]
+        self,
+        name: str,
+        cfg: BatchConfig,
+        items: list[OutboxItem],
+        *,
+        window_refs: list[ClaimRef] | None = None,
     ) -> tuple[_ItemOutcome, float | None]:
         """The body of :meth:`_process_delivery_batch` — split out ONLY so that method can wrap the whole
         post-head region in the BACKLOG #1579 re-pend guard without re-indenting it. ``items`` is the
@@ -12584,18 +12609,16 @@ class RegistryRunner:
         deadline = base + cfg.max_wait_ms / 1000.0
         # BACKLOG #5706: an operator pause or the #122 halt ends the window too, so the window claims
         # no further row under either; the gate below the loop hands back what it already holds.
-        # BACKLOG #5723 M4: on the per-lane path an extra claim that escapes leaves its refs in the
-        # worker's held list, whose fault arm re-pends them with the head and the held extras. The
-        # pooled path keeps none (its guard below re-pends the extras it holds, as before).
-        held = self._current_held()
+        # BACKLOG #5723 M4: an extra claim that escapes leaves its refs in ``window_refs``, which
+        # :meth:`_process_delivery_batch`'s guard hands to the per-lane worker's holder or re-pends
+        # itself on the pooled path. Emptied before each claim and once it returns, so it names only
+        # the rows of a claim that escaped.
         while len(items) < cfg.max_count and self._lane_may_deliver(name):
-            if held is not None:
-                held.refs.clear()
-            more = await self.store.claim_next_fifo(
-                name, held_out=None if held is None else held.refs
-            )
-            if held is not None:
-                held.refs.clear()  # returned: ``items`` names it, and the guard hands it on
+            if window_refs is not None:
+                window_refs.clear()
+            more = await self.store.claim_next_fifo(name, held_out=window_refs)
+            if window_refs is not None:
+                window_refs.clear()  # returned: ``items`` names it, and the guard hands it on
             if more is not None:
                 items.append(more)
                 continue  # drain everything instantly due first, regardless of stop (never a WAIT)

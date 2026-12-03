@@ -510,6 +510,12 @@ so the procs deploy in the provisioning login's default schema, beside the table
 them, and the `{CALL}` addresses them, in the schema of the `queue` table the runtime login resolves. The `dbo.`
 names in the sections above describe `_v1`, which keeps its shipped bytes and its `dbo.` head.
 [`DEPLOY-SERVER-DB.md`](../DEPLOY-SERVER-DB.md) §1.1 is the operator's statement of where the procs live.)*
+*(Note 2026-12-03, BACKLOG #5723: the `_v2` bodies were changed IN PLACE again, on purpose, for the same
+reasons. They take a tenth parameter, `@stamp FLOAT = NULL`, last and defaulted, and STEP 5 writes
+`updated_at = COALESCE(@stamp, @now)`, so the claim stamp is bound apart from the not-due cutoff, which stays
+`@now`. The `{CALL}` now binds ten parameters (the "fixed arity 9" above is the arity before this change), the
+prepared text nine, and the ad-hoc batch declares `@stamp` after `@inflight`. A `{CALL}` that binds only nine
+still runs, and the sole result set is unchanged. `_v1` keeps its shipped bytes.)*
 **Downgrade** to a pre-0114 build leaves the version-named procs **orphaned and inert** (nothing calls or drops
 them; re-upgrade reclaims them via `CREATE OR ALTER`); mixed-vintage schema-marker thrash on restarts is
 pre-existing ADR 0064 behavior — applock-serialized and idempotent — recorded here so an operator seeing

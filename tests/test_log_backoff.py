@@ -645,7 +645,7 @@ async def test_a_failed_batch_pass_records_its_re_pend_once(
     runner = _runner(store)
     runner._batch["OB"] = BatchConfig(max_count=3, max_wait_ms=1)
 
-    async def coalesce_then_fail(name: str, cfg: Any, items: list[OutboxItem]) -> Any:
+    async def coalesce_then_fail(name: str, cfg: Any, items: list[OutboxItem], **_k: Any) -> Any:
         items.extend([_row("extra-1"), _row("extra-2")])
         raise RuntimeError("simulated fault after coalescing")
 

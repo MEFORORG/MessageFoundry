@@ -152,6 +152,14 @@ def test_every_engine_per_lane_claim_passes_a_held_out_list() -> None:
         and isinstance(node.func, ast.Attribute)
         and node.func.attr in ("claim_next_fifo", "claim_ready", "claim_next_fifo_batch")
     ]
-    assert len(claims) >= 7  # delivery 2, batch window 1, router 2, response 1, transform 2
-    missing = [n.lineno for n in claims if not any(k.arg == "held_out" for k in n.keywords)]
+    assert len(claims) >= 8  # delivery 2, batch window 1, router 2, response 1, transform 2
+    missing = [
+        n.lineno
+        for n in claims
+        if not any(
+            k.arg == "held_out"
+            and not (isinstance(k.value, ast.Constant) and k.value.value is None)
+            for k in n.keywords
+        )
+    ]
     assert missing == []
