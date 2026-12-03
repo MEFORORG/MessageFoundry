@@ -617,6 +617,20 @@ class ShardLaneOwnershipError(RuntimeError):
         self.shard = shard
 
 
+class InboundHeldOutError(WiringError):
+    """An inbound whose stop() failed is held out, so it is not started or bound over (BACKLOG
+    #4684): its listener or poller may still be live, and a second one over it would take the same
+    port or resource twice. Raised by a start of it. A :class:`WiringError`, so the control route
+    answers it with an audited 409. The text names the inbound only."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"inbound {name!r}: its earlier stop() failed, so its listener may still be live and "
+            "it is held out; stop or restart it to retry that stop"
+        )
+        self.name = name
+
+
 class RunnerNotRunningError(RuntimeError):
     """A run-state CONTROL (at least an inbound start or restart, an outbound start, stop or
     restart) targeted a runner whose graph is not running (BACKLOG #5702). Its subclass
@@ -3981,6 +3995,19 @@ class RegistryRunner:
     def inbound_running(self, name: str) -> bool:
         return name in self._sources
 
+    def adopt_held_out(self, other: RegistryRunner) -> None:
+        """Take over the sources ``other`` held out after a failed stop (BACKLOG #4684), for a runner
+        that replaces one whose start failed. Before :meth:`start`, whose residual teardown then
+        retries their stops and holds out again any that still fail, so this runner never binds
+        over one."""
+        self._held_out_sources.update(other._held_out_sources)
+        other._held_out_sources.clear()
+
+    def _may_be_listening(self, name: str) -> bool:
+        """Running, or held out after a failed stop (BACKLOG #4684) and so possibly still live: the
+        set a stop of every inbound must cover."""
+        return name in self._sources or name in self._held_out_sources
+
     # --- outbound operator pause: read accessors (connection controls) -------
 
     def _validate_outbound(self, name: str) -> None:
@@ -4587,13 +4614,24 @@ class RegistryRunner:
         listening before it began, which an operator had started (vault BACKLOG #3263)."""
         async with self._reload_lock:
             self.set_dr_threshold(self._dr_threshold, standby=standby)
-            stopping = frozenset(self._sources) - keep
+            # A held-out source (BACKLOG #4684) may still be live, so it is stopped and marked too.
+            stopping = frozenset(self._sources).union(self._held_out_sources) - keep
+            failed: BaseException | None = None
             try:
                 for name in list(self.registry.inbound):
-                    if name not in keep:
+                    if name in keep:
+                        continue
+                    try:
                         await self._stop_inbound_unsafe(name)
+                    except Exception as exc:
+                        # One stop that keeps failing must not leave every later inbound bound.
+                        # The release still fails, on the first such stop, once all are tried.
+                        if failed is None:
+                            failed = exc
             finally:
                 self._rewrite_inbound_parks(stopping)
+            if failed is not None:
+                raise failed
 
     def _dr_filters_out(self, name: str, declared: Priority | None, *, kind: Direction) -> bool:
         """Whether the DR run-profile parks this connection (its resolved tier is below the threshold).
@@ -6425,12 +6463,7 @@ class RegistryRunner:
         if name in self._sources:
             return
         if name in self._held_out_sources:
-            # BACKLOG #4684: its earlier stop failed, so its listener or poller may still be live;
-            # a second one over it would take the same port or resource twice.
-            raise RuntimeError(
-                f"inbound {name!r}: its earlier stop() failed and its listener may still be live; "
-                "stop or restart it to retry that stop before starting it"
-            )
+            raise InboundHeldOutError(name)
         if not self._deployed(name, "inbound"):
             raise NotDeployedError(name)
         ic = self.registry.inbound[name]
@@ -6628,16 +6661,21 @@ class RegistryRunner:
     async def _stop_inbound_unsafe(self, name: str) -> None:
         """stop_inbound body without the reload lock — for callers that already hold it.
 
-        A source start() held out (BACKLOG #4684) has its stop retried here, and is released only
-        once that stop succeeds; a failure leaves it held out, so nothing binds over it."""
+        A stop that fails holds the source out (BACKLOG #4684) rather than forget it, since its
+        listener or poller may still be live, and re-raises the stop's own error. A held-out source
+        has its stop retried here, and is released only once that stop succeeds. A cut stop is held
+        out too, and the cancel goes on unchanged."""
         source = self._sources.pop(name, None)
-        if source is not None:
+        if source is None:
+            source = self._held_out_sources.get(name)
+            if source is None:
+                return
+        try:
             await source.stop()
-            return
-        held = self._held_out_sources.get(name)
-        if held is not None:
-            await held.stop()
-            self._held_out_sources.pop(name, None)
+        except BaseException:
+            self._held_out_sources[name] = source
+            raise
+        self._held_out_sources.pop(name, None)
 
     def _record_failed(
         self, name: str, exc: BaseException, *, kind: Direction, store_fault: bool | None = None
@@ -6828,7 +6866,8 @@ class RegistryRunner:
 
         Ownership is read through :meth:`_owns_for_pause`, so an ownership check that raises pauses
         that outbound rather than aborting the halt or skipping the lane (BACKLOG #5704)."""
-        inbounds = [name for name in self.registry.inbound if name in self._sources]
+        # A held-out source (BACKLOG #4684) may still be live, so its stop is retried with the rest.
+        inbounds = [name for name in self.registry.inbound if self._may_be_listening(name)]
         outbounds = [
             name
             for name in self.registry.outbound
@@ -7123,7 +7162,7 @@ class RegistryRunner:
         :meth:`_start_inbound_unsafe`'s own refusal path stops the listener it just bound. Pages
         through the NOTIFIER rather than a log line, for the reason the whole control does: the thing
         that is broken is the log."""
-        bound = [name for name in self.registry.inbound if name in self._sources]
+        bound = [name for name in self.registry.inbound if self._may_be_listening(name)]
         for name in bound:
             try:
                 await self._stop_inbound_unsafe(name)

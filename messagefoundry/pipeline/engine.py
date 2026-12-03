@@ -949,6 +949,10 @@ class Engine:
         initial = env_values_provider() if env_values_provider is not None else env_values
         self._env_values: dict[str, Any] = dict(initial or {})
         self._registry_runner: RegistryRunner | None = None
+        # Runners a failed single-node first load cleared while they still held out a source whose
+        # stop failed (BACKLOG #4684): the next first load adopts those sources, and stop() retries
+        # whatever is left, so a listener that may still be live is never out of reach.
+        self._held_out_runners: list[RegistryRunner] = []
         # Active-passive graph supervisor (Workstream A1). In CLUSTERED mode the wired graph (listeners
         # + workers) runs ONLY while this node holds leadership: this task polls leadership and
         # starts/stops the graph on acquire/lose, so a standby stays warm without binding listeners or
@@ -1833,6 +1837,11 @@ class Engine:
         runner: RegistryRunner | None = None
         try:
             runner = self.add_registry(registry)
+            # A source an earlier failed first load held out may still be listening, so this start
+            # retries its stop rather than binding over it (BACKLOG #4684).
+            for prior in self._held_out_runners:
+                runner.adopt_held_out(prior)
+            self._held_out_runners = [p for p in self._held_out_runners if p.has_residual_state]
             # That check warned for this graph, so this start does not (vault BACKLOG #2910),
             # except for a lookup it left out, which the start warns for (vault BACKLOG #3582).
             if self._coordinator.is_clustered():
@@ -1864,7 +1873,11 @@ class Engine:
             # path and no-op the start, wedging intake. Clear it so a retry re-enters cleanly.
             # Exception only: RegistryRunner.start() does not tear itself down on a cancellation,
             # so clearing the reference then would orphan a running runner that engine.stop()
-            # could no longer reach.
+            # could no longer reach. A source the failed start held out after its stop failed may
+            # still be listening, so its runner stays in reach of the next load and of stop()
+            # (BACKLOG #4684).
+            if runner is not None and runner.has_residual_state:
+                self._held_out_runners.append(runner)
             self._registry_runner = None
             self._env_values = previous_env_values
             raise
@@ -4694,6 +4707,14 @@ class Engine:
             self._state_convergence = None
         if self._reference_runner is not None:
             await self._reference_runner.stop()
+        held_out, self._held_out_runners = self._held_out_runners, []
+        for prior in held_out:
+            # A failed first load's held-out source (BACKLOG #4684): retry its stop. A failure is
+            # logged, not raised, so it does not keep the live graph below from stopping.
+            try:
+                await prior.stop()
+            except Exception as exc:
+                log.warning("a held-out inbound stop failed again at shutdown: %s", safe_exc(exc))
         if self._registry_runner is not None:
             await self._registry_runner.stop()
         # After the graph, so the listeners are already closed when the monitor opens the gate on its

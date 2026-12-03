@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""An inbound whose stop() failed is never forgotten and never bound over (BACKLOG #4684).
+
+Its listener or poller may still be live, so a second one over it would take the same port or
+resource twice. These pin each path that could lose or bind over one:
+
+* a per-connection stop that fails holds the source out rather than forgetting it;
+* the #122 log-write halt, and the unbind at a start into a dead log, retry a held-out stop;
+* a DR release (``park_intake``) does not abort on a held-out stop that keeps failing, and
+  still unbinds the rest;
+* a start over a held-out inbound is a typed refusal (a ``WiringError``, which the control
+  route answers with an audited 409), never a bare error;
+* a single-node first load that fails keeps the held-out source in reach of ``Engine.stop()``,
+  and a later load does not bind over it.
+
+Deliberately ASCII-only: pytest echoes a failing body to a cp1252 console on Windows.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from messagefoundry.config.models import ConnectorType, Priority
+from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.wiring import (
+    ConnectionSpec,
+    InboundConnection,
+    OutboundConnection,
+    Registry,
+    Send,
+    WiringError,
+)
+from messagefoundry.pipeline.engine import Engine
+from messagefoundry.pipeline.wiring_runner import RegistryRunner
+from messagefoundry.store import MessageStore
+
+
+@pytest.fixture
+async def store(tmp_path: Path):
+    s = await MessageStore.open(tmp_path / "held-out.db")
+    yield s
+    await s.close()
+
+
+class _FailingSource:
+    """A stand-in source whose ``stop()`` raises while ``fail`` is set."""
+
+    def __init__(self) -> None:
+        self.fail = True
+        self.calls = 0
+
+    async def stop(self) -> None:
+        self.calls += 1
+        if self.fail:
+            raise OSError("port release failed")
+
+
+def _registry(tmp_path: Path, *names: str) -> Registry:
+    outdir = tmp_path / "out"
+    outdir.mkdir(exist_ok=True)
+    reg = Registry()
+    for name in names:
+        inbox = tmp_path / f"in_{name}"
+        inbox.mkdir(exist_ok=True)
+        reg.add_inbound(
+            InboundConnection(
+                name,
+                ConnectionSpec(
+                    ConnectorType.FILE,
+                    {"directory": str(inbox), "pattern": "*.hl7", "poll_seconds": 0.05},
+                ),
+                router="r",
+            )
+        )
+    reg.add_outbound(
+        OutboundConnection(
+            "OB1",
+            ConnectionSpec(
+                ConnectorType.FILE, {"directory": str(outdir), "filename": "{MSH-10}.hl7"}
+            ),
+        )
+    )
+    reg.add_router("r", lambda m: ["h"])
+    reg.add_handler("h", lambda m: Send("OB1", "OUTBODY"))
+    return reg
+
+
+def _runner(store: MessageStore, tmp_path: Path, *names: str) -> RegistryRunner:
+    return RegistryRunner(
+        _registry(tmp_path, *names), store, egress=EgressSettings(deny_by_default=False)
+    )
+
+
+async def _start_with_held_out(runner: RegistryRunner, name: str) -> _FailingSource:
+    """Start ``runner`` over a residual inbound ``name`` whose stop keeps failing."""
+    stuck = _FailingSource()
+    runner._sources[name] = stuck  # type: ignore[assignment]
+    await runner.start()
+    assert not runner.inbound_running(name)
+    return stuck
+
+
+async def test_a_failed_per_connection_stop_holds_the_source_out(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Finding 1: the stop popped the source before awaiting it, so a failure forgot a listener
+    that may still be live, and the next start bound a second one over it."""
+    runner = _runner(store, tmp_path, "IB")
+    await runner.start()
+    real = runner._sources["IB"]
+    stuck = _FailingSource()
+    runner._sources["IB"] = stuck  # type: ignore[assignment]
+    try:
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.stop_inbound("IB")
+        assert not runner.inbound_running("IB")
+        with pytest.raises(WiringError):
+            await runner.start_inbound("IB")  # never bound over the held-out source
+        assert not runner.inbound_running("IB")
+        stuck.fail = False
+        await runner.stop_inbound("IB")  # the retried stop releases it
+        await runner.start_inbound("IB")
+        assert runner.inbound_running("IB")
+    finally:
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
+async def test_the_log_write_halt_retries_a_held_out_stop(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Finding 2, the mid-run halt: it picked its listeners from the running sources only."""
+    runner = _runner(store, tmp_path, "IB")
+    stuck = await _start_with_held_out(runner, "IB")
+    calls = stuck.calls
+    try:
+        stuck.fail = False
+        await runner._stop_all_for_log_failure(sink="test", reason="unwritable")
+        assert stuck.calls == calls + 1  # the held-out stop was retried, and went through
+        assert runner._held_out_sources == {}
+    finally:
+        stuck.fail = False
+        await runner.stop()
+
+
+async def test_the_unbind_at_a_start_into_a_dead_log_retries_a_held_out_stop(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Finding 2, the start-time unbind: it picked its listeners from the running sources only."""
+    runner = _runner(store, tmp_path, "IB")
+    stuck = await _start_with_held_out(runner, "IB")
+    calls = stuck.calls
+    try:
+        stuck.fail = False
+        async with runner._reload_lock:
+            await runner._unbind_for_log_failure()
+        assert stuck.calls == calls + 1
+    finally:
+        stuck.fail = False
+        await runner.stop()
+
+
+async def test_a_dr_release_unbinds_the_rest_past_a_held_out_stop_that_keeps_failing(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Finding 3: the release raised at the held-out inbound and left every later one bound."""
+    runner = _runner(store, tmp_path, "IA", "IB")
+    stuck = await _start_with_held_out(runner, "IA")
+    assert runner.inbound_running("IB")
+    try:
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.park_intake(Priority.CRITICAL)
+        assert stuck.calls >= 2  # the held-out stop was retried
+        assert not runner.inbound_running("IB")  # and the release went on past it
+    finally:
+        stuck.fail = False
+        await runner.stop()
+
+
+async def test_a_start_over_a_held_out_inbound_is_a_wiring_error(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Finding 4: a bare RuntimeError reached the control route as an unaudited 500."""
+    runner = _runner(store, tmp_path, "IB")
+    stuck = await _start_with_held_out(runner, "IB")
+    try:
+        with pytest.raises(WiringError, match="IB"):
+            await runner.start_inbound("IB", operator=True)
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.stop_inbound("IB")  # the retried stop fails again, with its own error
+        with pytest.raises(WiringError, match="IB"):
+            await runner.start_inbound("IB", operator=True)  # still held out
+    finally:
+        stuck.fail = False
+        await runner.stop()
+
+
+def _write_config(cfg: Path, inbox: Path, outdir: Path) -> None:
+    cfg.mkdir(parents=True, exist_ok=True)
+    inbox.mkdir(parents=True, exist_ok=True)
+    body = (
+        "from messagefoundry import inbound, outbound, router, handler, Send, File\n"
+        f"inbound('IB_T_ADT', File(directory={str(inbox)!r}, pattern='*.hl7', "
+        "poll_seconds=0.02), router='r')\n"
+        f"outbound('FILE-OUT_T_ADT', File(directory={str(outdir)!r}, filename='{{MSH-10}}.hl7'))\n"
+        "@router('r')\n"
+        "def route(msg):\n"
+        "    return ['h']\n"
+        "@handler('h')\n"
+        "def handle(msg):\n"
+        "    return Send('FILE-OUT_T_ADT', msg)\n"
+    )
+    (cfg / "cfg.py").write_text(body, encoding="utf-8")
+
+
+async def _failed_first_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Engine, _FailingSource, Path]:
+    """An engine whose first load binds IB_T_ADT to a source whose stop keeps failing, then fails
+    the start, so the unwind holds that source out."""
+    good = tmp_path / "good"
+    _write_config(good, tmp_path / "in", tmp_path / "out")
+    eng = await Engine.create(
+        tmp_path / "e.db", poll_interval=0.02, egress_settings=EgressSettings(deny_by_default=False)
+    )
+    await eng.start()
+    stuck = _FailingSource()
+
+    async def _bind(self: RegistryRunner, name: str) -> None:
+        self._sources[name] = stuck  # type: ignore[assignment]
+
+    def _boom(self: RegistryRunner) -> None:
+        raise RuntimeError("start boom")
+
+    monkeypatch.setattr(RegistryRunner, "_start_inbound_unsafe", _bind)
+    monkeypatch.setattr(RegistryRunner, "_activate_statement_batching", _boom)
+    with pytest.raises(RuntimeError, match="start boom"):
+        await eng.reload(good)
+    monkeypatch.undo()
+    assert stuck.calls == 1  # the unwind's stop ran, and failed
+    return eng, stuck, good
+
+
+async def test_engine_stop_reaches_a_source_a_failed_first_load_held_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 5: the single-node first load dropped the runner, and with it the held-out
+    source, out of Engine.stop()'s reach."""
+    eng, stuck, _good = await _failed_first_load(tmp_path, monkeypatch)
+    stuck.fail = False
+    await eng.stop()
+    assert stuck.calls == 2  # Engine.stop() retried the held-out stop
+
+
+async def test_a_later_first_load_does_not_bind_over_a_held_out_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 5: the retry built a new runner that bound a second poller over the held-out one."""
+    eng, stuck, good = await _failed_first_load(tmp_path, monkeypatch)
+    try:
+        await eng.reload(good)
+        runner = eng.registry_runner
+        assert runner is not None and runner.running
+        assert not runner.inbound_running("IB_T_ADT")
+        assert runner.inbound_failed("IB_T_ADT") is not None
+        assert stuck.calls == 2  # the new start retried the held-out stop, which failed again
+    finally:
+        stuck.fail = False
+        await eng.stop()

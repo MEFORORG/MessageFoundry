@@ -250,10 +250,13 @@ async def test_a_failed_release_leaves_the_box_active_with_the_profile_parks(
         if fails_at == "first_park":
             source = rr._sources[_CRIT]
             real_stop = source.stop
+            stops: list[None] = []
 
             async def stop_then_raise() -> None:
                 await real_stop()
-                raise OSError("injected release failure")
+                stops.append(None)
+                if len(stops) == 1:  # once: the operator's retried stop below goes through
+                    raise OSError("injected release failure")
 
             source.stop = stop_then_raise  # type: ignore[method-assign]
         elif fails_at == "second_park":
@@ -285,6 +288,12 @@ async def test_a_failed_release_leaves_the_box_active_with_the_profile_parks(
         assert rr.filtered_inbound() == parks_before  # the profile's parks, reasons and all
         await _alert_control_action(engine, "restart_inbound", _NORM, default_target=False)
         assert not await _accepts(norm_port)
+        if fails_at == "first_park":
+            # The failed stop held the critical feed out, since its listener may still be live,
+            # so no reload binds over it until a stop of it goes through (BACKLOG #4684).
+            await engine.reload_detail(cfg)
+            assert not rr.inbound_running(_CRIT)
+            await rr.stop_inbound(_CRIT)
         await engine.reload_detail(cfg)
         assert await _accepts(crit_port) and not await _accepts(norm_port)
 

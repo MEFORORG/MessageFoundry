@@ -1563,5 +1563,16 @@ next `stop()` settles them.
 failed-start unwind holds out a failing stop the same way, so the rest of what the start built is
 released, and logs it; the start failure is raised.
 
+**Every other stop path holds a failing stop out too, and none forgets one (N5).** A
+per-connection stop or restart whose stop fails holds that inbound out and re-raises the stop's
+own error. The #122 log-write halt, and the unbind at a start into an unwritable log, retry the
+stop of a held-out inbound with the rest. A DR release (`park_intake`) stops the held-out inbounds
+it parks along with the running ones, goes on past a stop that fails, and raises the first
+failure once every park is written. A start of a held-out inbound raises `InboundHeldOutError`,
+a `WiringError`, so the control route answers it with an audited 409. On a single node, a failed
+first load whose unwind held a source out keeps that runner in the engine's reach: the next first
+load adopts its held-out sources before it starts, and `Engine.stop()` retries whatever is left.
+
 The plain SHUTDOWN `stop()` is unchanged: a failed stop still ends its teardown before the drain
-side, as Amendment B states. Tests: `tests/test_runner_failed_stop_restart.py`.
+side, as Amendment B states. Tests: `tests/test_runner_failed_stop_restart.py` and
+`tests/test_runner_held_out_recut.py`.

@@ -34,7 +34,7 @@ from messagefoundry.config.wiring import (
     Send,
 )
 from messagefoundry.pipeline import wiring_runner
-from messagefoundry.pipeline.wiring_runner import RegistryRunner
+from messagefoundry.pipeline.wiring_runner import InboundHeldOutError, RegistryRunner
 from messagefoundry.store import MessageStore
 
 
@@ -130,7 +130,7 @@ async def test_a_held_out_inbound_is_retried_by_its_own_stop_and_never_bound_ove
     runner._sources["IB"] = stuck  # type: ignore[assignment]
     await runner.start()
     try:
-        with pytest.raises(RuntimeError, match="earlier stop"):
+        with pytest.raises(InboundHeldOutError, match="earlier stop"):
             await runner.start_inbound("IB")
         with pytest.raises(OSError, match="port release failed"):
             await runner.stop_inbound("IB")
