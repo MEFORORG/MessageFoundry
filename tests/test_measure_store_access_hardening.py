@@ -233,15 +233,25 @@ $top = @($assert | Where-Object { $_.Parent.Parent -is [System.Management.Automa
     $_.Parent.Parent.Parent -eq $ast -and $_.CommandElements.Count -eq 2 -and
     $_.CommandElements[1].Extent.Text -eq '$ServiceName' }).Count
 $firstTop = @($assert | Select-Object -First 1 | Where-Object { $_.Parent.Parent.Parent -eq $ast }).Count
+# The re-check before the install: the one call that passes -AfterSetup, with $ServiceName.
+$again = @($assert | Where-Object { $_.CommandElements.Count -eq 3 -and
+    $_.CommandElements[1].Extent.Text -eq '$ServiceName' -and
+    $_.CommandElements[2] -is [System.Management.Automation.Language.CommandParameterAst] -and
+    $_.CommandElements[2].ParameterName -eq 'AfterSetup' })
 ConvertTo-Json -Compress -InputObject @{
     assert_top = $top; first_top = $firstTop
+    again_count = $again.Count; again = (First $again)
     assert = (First $assert); remove = (First $remove); remove_count = $remove.Count
     install = (First $install); set_true = (First $setTrue); set_count = $sets.Count
     uninstall_count = $uninstall.Count; guards = @($guards) }
 """
     )
     r = _run("pwsh", tmp_path, script)
-    at = {k: int(str(r[k])) for k in ("assert", "remove", "install", "set_true", "set_count")}
+    keys = ("assert", "remove", "install", "set_true", "set_count", "again", "again_count")
+    at = {k: int(str(r[k])) for k in keys}
+    # The re-check runs after the delete and the setup, and before the flag and the installer.
+    assert at["again_count"] == 1, r
+    assert at["remove"] < at["again"] < at["set_true"] < at["install"], r
     assert r["remove_count"] == 1, r
     # Once before the delete at the top level, and once again right before the install.
     assert r["first_top"] == 1, r
@@ -269,12 +279,13 @@ function Get-Service {
         default { Write-Error -Message 'no such service' -ErrorId 'NoServiceFoundForGivenName' }
     }
 }
-function Probe([string]$Name) {
-    try { Assert-ServiceAbsent $Name; 'absent' } catch { $_.Exception.Message }
+function Probe([string]$Name, [switch]$AfterSetup) {
+    try { Assert-ServiceAbsent $Name -AfterSetup:$AfterSetup; 'absent' } catch { $_.Exception.Message }
 }
 ConvertTo-Json -Compress -InputObject @{
     missing = (Probe 'Missing'); display = (Probe 'Windows Time')
-    present = (Probe 'Present'); unreadable = (Probe 'Unreadable') }
+    present = (Probe 'Present'); unreadable = (Probe 'Unreadable')
+    after = (Probe 'Present' -AfterSetup) }
 """
     )
     r = _run(host, tmp_path, script)
@@ -283,6 +294,13 @@ ConvertTo-Json -Compress -InputObject @{
     present = str(r["present"])
     assert "'Present' (Present) is already registered" in present, r
     assert "uninstall-service.ps1 -ServiceName 'Present'" in present, r
+    assert "nothing was deleted or changed" in present, r
+    # The re-check before the install runs after -DataDir was deleted, so it must not say nothing was.
+    after = str(r["after"])
+    assert "'Present' (Present) is already registered" in after, r
+    assert "nothing was deleted" not in after, r
+    assert "-DataDir was already deleted and recreated" in after, r
+    assert "no service was installed, changed or uninstalled" in after, r
     assert "-ServiceName" in present, r  # the remedy names the knob
     # Any other SCM read failure is not "absent": the run stops rather than deleting -DataDir.
     assert "could not read 'Unreadable'" in str(r["unreadable"]), r

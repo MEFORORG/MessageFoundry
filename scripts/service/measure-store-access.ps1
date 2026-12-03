@@ -501,7 +501,7 @@ function Get-RegisteredService([string]$Name) {
     }
 }
 
-function Assert-ServiceAbsent([string]$Name) {
+function Assert-ServiceAbsent([string]$Name, [switch]$AfterSetup) {
     <#
       Refuse to start on a host that already has a service under this name (BACKLOG #7216). The arm
       deletes -DataDir, installs its own service and uninstalls it at the end, so beside a service
@@ -511,13 +511,20 @@ function Assert-ServiceAbsent([string]$Name) {
       A service whose display name is $Name refuses too: SCM names and display names share one
       namespace, so the install would fail after -DataDir was gone. It checks the NAME only: it
       does not look for a registered service that keeps its data in -DataDir.
+
+      -AfterSetup is the second call, made after -DataDir was deleted and the arm's files written,
+      so its message says what was changed rather than that nothing was.
     #>
     $found = @(Get-RegisteredService $Name)
     if ($found.Count -gt 0) {
+        $changed = if ($AfterSetup) {
+            "-DataDir was already deleted and recreated, and this arm's working, config and settings " +
+            "files were written, but no service was installed, changed or uninstalled"
+        } else { "nothing was deleted or changed" }
         throw ("a service named or displayed as '$Name' ($($found[0].Name)) is already registered on " +
             "this host. measure-store-access.ps1 installs and uninstalls its own service and deletes " +
-            "-DataDir, so it will not run beside a registration it did not make; nothing was deleted " +
-            "or changed. If an earlier run of this script left it, remove it with " +
+            "-DataDir, so it will not run beside a registration it did not make; $changed. " +
+            "If an earlier run of this script left it, remove it with " +
             "uninstall-service.ps1 -ServiceName '$($found[0].Name)'; otherwise run on a disposable " +
             "host, or pass a -ServiceName no registered service uses.")
     }
@@ -1005,7 +1012,7 @@ try {
     if ($PSBoundParameters.ContainsKey('AppExe')) { $installArgs['AppExe'] = $AppExe }
     # Checked again here, since the setup above ran child processes after the first check. Then set
     # before the installer runs, so a registration it leaves behind on a failure is cleaned up.
-    Assert-ServiceAbsent $ServiceName
+    Assert-ServiceAbsent $ServiceName -AfterSetup
     $ServiceInstalledByThisRun = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
         -NssmDir $NssmDir -Config $ConfigDir -ServiceConfig $ServiceConfig -ProjectRoot $RepoRoot `
