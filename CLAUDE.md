@@ -595,11 +595,11 @@ Builder, a subagent included, still never waits and puts its question in its rep
   whether a queued entry drops a later push is unmeasured; [`docs/METHOD.md`](docs/METHOD.md),
   *Auto-merge: the hazard kept*, says why. The full text is in the same file, *CLAUDE.md text moved
   in wave 3*. **A write-access push leaves auto-merge armed**, so a head pushed after arming can
-  merge with no review. Where korus `roles/LANDER.md` *4c* tells an author to push again, the
-  Lander first disarms with `gh pr merge <N> --disable-auto` and reads the state back; once the PR
-  is queued, that command does not remove the entry (korus `docs/TIPS-AND-TRICKS.md`), so the
-  Lander tells the author to wait. This is a summary: the stubs above say to read all of
-  `docs/roles/GOVERNANCE.md`, which holds the full rule, before telling an author to push again.
+  merge with no review. Where korus `roles/LANDER.md` *4c* tells an author to push again, disarm
+  first with `gh pr merge <N> --disable-auto` and read the state back; once the PR is queued, that
+  command does not remove the entry (korus `docs/TIPS-AND-TRICKS.md`), so tell the author to wait.
+  This is a summary: the stubs above say to read all of `docs/roles/GOVERNANCE.md`, which holds the
+  full rule, before telling an author to push again.
 
 - Work on a feature branch. Which seat opens the PR, and when, is the batching bullet below. Commit
   at logical stops, **one coherent layer per commit**, with clear messages. Direct pushes to `main` stay blocked by the harness.

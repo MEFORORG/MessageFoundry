@@ -136,7 +136,10 @@ METHOD_TEXT = (
 #: outside both stubs, as well as in the moved text.
 ALWAYS_LOADED = (
     "**A write-access push leaves auto-merge armed**",
-    "the Lander first disarms with `gh pr merge <N> --disable-auto` and reads the state back",
+    "so a head pushed after arming can merge with no review",
+    "disarm first with `gh pr merge <N> --disable-auto` and read the state back",
+    "that command does not remove the entry (korus `docs/TIPS-AND-TRICKS.md`), so tell the author "
+    "to wait",
 )
 #: METHOD.md's four "current rules win" lines, each naming GOVERNANCE.md, and the form they replaced.
 METHOD_RULES_WIN = (
@@ -147,8 +150,8 @@ METHOD_RULES_WIN_COUNT = 4
 METHOD_STALE = "`CLAUDE.md` now disagree, `CLAUDE.md` wins"
 AUTONOMY = _REPO / "docs" / "AUTONOMY-PLAN.md"
 AUTONOMY_LIVE = (
-    "**What is live:** each section 3 change listed above applies, including the Class C row's "
-    "listing of `docs/roles/GOVERNANCE.md` from engine PR 3505."
+    "**What is live:** the Class C row's listing of `docs/roles/GOVERNANCE.md`, from engine PR 3505 "
+    "above, applies."
 )
 CARD_POINTER = "Before a stub-listed act, read `docs/roles/GOVERNANCE.md`."
 ARRIVAL_STEP = {
@@ -157,17 +160,10 @@ ARRIVAL_STEP = {
     "watchdog": "2. Read `docs/roles/GOVERNANCE.md` on arrival; it holds the conflict, auto-merge and "
     "held-PR repair rules moved out of CLAUDE.md section 5.",
 }
-#: The manager card's one arrival line, scoped to the Repair Manager. Any other arrival step there
-#: is refused.
+#: The manager card's one arrival line, scoped to the Repair Manager, in its On arrival section.
+#: Apart from it and CARD_POINTER, the manager card may not name the file at all, in any case, so
+#: no generic Manager arrival step can be worded past the check.
 REPAIR_MANAGER_ARRIVAL = "4. Repair Manager: read `docs/roles/GOVERNANCE.md` on arrival."
-#: Once the one allowed line is removed, the file named in one sentence with an arrival or
-#: session-start time, either order, case-insensitively. ``card_problems`` also refuses the file
-#: anywhere in the manager card's On arrival section.
-_ARRIVAL_STEP = re.compile(
-    r"governance\.md`?[^.]{0,80}?(?:on arrival|start of each session)"
-    r"|(?:on arrival|start of each session)[^.]{0,80}?governance\.md",
-    re.IGNORECASE,
-)
 _ON_ARRIVAL = "## On arrival"
 LANDER_REREAD = (
     "Read `docs/roles/GOVERNANCE.md` again after a compaction and before any stub-listed act."
@@ -432,11 +428,11 @@ def card_problems(cards: dict[str, str]) -> list[str]:
         if _fold(step) not in folded[name]:
             problems.append(f"{name} card lacks the arrival step")
     manager = folded["manager"]
-    if manager.count(REPAIR_MANAGER_ARRIVAL) != 1:
+    arrival = manager.split(_ON_ARRIVAL, 1)[1].split(" ## ", 1)[0] if _ON_ARRIVAL in manager else ""
+    if manager.count(REPAIR_MANAGER_ARRIVAL) != 1 or REPAIR_MANAGER_ARRIVAL not in arrival:
         problems.append("manager card lacks the one Repair Manager arrival line")
-    rest = manager.replace(REPAIR_MANAGER_ARRIVAL, "", 1)
-    arrival = rest.split(_ON_ARRIVAL, 1)[1].split(" ## ", 1)[0] if _ON_ARRIVAL in rest else ""
-    if _ARRIVAL_STEP.search(rest) or "governance.md" in arrival.lower():
+    rest = manager.replace(REPAIR_MANAGER_ARRIVAL, "", 1).replace(CARD_POINTER, "", 1)
+    if "governance.md" in rest.lower():
         problems.append("manager card has an arrival step")
     if LANDER_REREAD not in folded["lander"]:
         problems.append("lander card lacks the reread line")
@@ -564,8 +560,9 @@ def test_each_telling_fails_when_removed() -> None:
     assert folded.count(METHOD_RULES_WIN) == METHOD_RULES_WIN_COUNT
     reverted = folded.replace(f"a block {METHOD_RULES_WIN}", f"a block and {METHOD_STALE}.", 1)
     assert reverted != folded and method_telling_problems(reverted)
-    assert autonomy_problems(_read(AUTONOMY)) == []
-    assert autonomy_problems(_read(AUTONOMY).replace("applies, including", "applies; see", 1))
+    plan = _read(AUTONOMY)
+    assert plan.count("from engine PR 3505 above, applies.") == 1
+    assert autonomy_problems(plan.replace("from engine PR 3505 above, applies.", "is listed.", 1))
 
 
 def test_the_push_warning_stays_in_always_loaded_text() -> None:
@@ -629,6 +626,11 @@ def test_each_card_check_fails_when_its_text_is_removed() -> None:
         " 5. Every Manager reads `docs/roles/GOVERNANCE.md` on arrival.",
         " On arrival, read `docs/roles/GOVERNANCE.md`.",
         " Read `docs/roles/GOVERNANCE.md` at the start of each session.",
+        " Read `docs/roles/GOVERNANCE.md` at session start.",
+        " Read `docs/roles/GOVERNANCE.md` when you arrive.",
+        " Read `docs/roles/GOVERNANCE.md` first, before anything else.",
+        " Read `DOCS/ROLES/GOVERNANCE.MD` too.",
+        " " + CARD_POINTER,
     ):
         broken = dict(cards, manager=cards["manager"] + extra)
         assert card_problems(broken), extra
@@ -641,6 +643,13 @@ def test_each_card_check_fails_when_its_text_is_removed() -> None:
     unscoped = cards["manager"].replace("Repair Manager: read", "Read", 1)
     assert unscoped != cards["manager"]
     assert "manager card has an arrival step" in card_problems(dict(cards, manager=unscoped))
+    # The scoped line moved out of the On arrival section fails.
+    moved_out = (
+        cards["manager"].replace(REPAIR_MANAGER_ARRIVAL, "", 1) + " " + REPAIR_MANAGER_ARRIVAL
+    )
+    assert "manager card lacks the one Repair Manager arrival line" in card_problems(
+        dict(cards, manager=moved_out)
+    )
     # The bare file name the root GOVERNANCE.md shares fails the lander's reread check.
     bare = cards["lander"].replace(LANDER_REREAD, LANDER_REREAD.replace("docs/roles/", "", 1))
     assert "lander card lacks the reread line" in card_problems(dict(cards, lander=bare))
