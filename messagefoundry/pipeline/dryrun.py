@@ -1005,7 +1005,9 @@ _FRAME_CHECK_SETTINGS: dict[ConnectorType, tuple[str, ...]] = {
 }
 
 
-def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
+def _frame_refusal(
+    registry: Registry, delivery: DeliveryPreview, *, simulate_all_egress: bool = False
+) -> str | None:
     """The refusal a live MLLP or TCP send would raise for ``delivery`` before any dial, or ``None``
     (vault BACKLOG #2824): a payload holding its frame's own start or end byte (ADR 0205 rule 1),
     more than one ``MSH`` segment (ADR 0209), a character its charset cannot encode, or, on MLLP, a
@@ -1017,10 +1019,10 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
     (:func:`~messagefoundry.transports.mllp.check_mllp_frame`,
     :func:`~messagefoundry.transports.tcp.check_tcp_frame`). A batched MLLP outbound checks the
     member twice, as the live batch path refuses it: as it sits in the envelope, with no rewrite,
-    then after the delimiter rewrite the send applies to the whole envelope. A shadow (``simulate``)
-    batch skips the second check, since live it never rewrites the envelope; the deployment-wide
-    ``[shadow].simulate_all_egress`` is a service setting the preview cannot see, so only the
-    outbound's own ``simulate`` counts here. Where a framing setting
+    then after the delimiter rewrite the send applies to the whole envelope. A shadow batch skips
+    the second check, since live it never rewrites the envelope. A batch is shadow, as live
+    resolves it, when the outbound's own ``simulate`` is set or ``simulate_all_egress``, the
+    service's ``[shadow].simulate_all_egress``, is. Where a framing setting
     is an ``env()`` reference, only the more-than-one-``MSH`` refusal runs, since it reads no
     setting. A pass-through target, a non-framing outbound and a setting the constructor would
     refuse are not checked; the last fails ``check``'s connector build instead, so it is logged
@@ -1053,8 +1055,10 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
             if oc.batch is not None:
                 check_mllp_frame(settings, delivery.payload, rewrite=False)
             # A shadow (simulate) batch never rewrites the envelope, so live refuses no member for
-            # the rewrite there, and neither does the preview.
-            if oc.batch is None or (rewrites and not bool(oc.simulate)):
+            # the rewrite there, and neither does the preview. Shadow as live resolves it: the
+            # outbound's own flag or the service-wide one (_resolve_simulate).
+            shadow = bool(oc.simulate) or simulate_all_egress
+            if oc.batch is None or (rewrites and not shadow):
                 check_mllp_frame(settings, delivery.payload, rewrite=True)
         else:
             check_tcp_frame(settings, delivery.payload)
@@ -1071,7 +1075,7 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
 
 
 def _apply_frame_checks(
-    registry: Registry, outcome: RouteOutcome
+    registry: Registry, outcome: RouteOutcome, *, simulate_all_egress: bool = False
 ) -> tuple[RouteOutcome, MessageStatus, str | None]:
     """``outcome`` with each delivery a live MLLP or TCP send would refuse (:func:`_frame_refusal`)
     marked :attr:`DeliveryPreview.refused`, its preview disposition, and the refusals joined, or
@@ -1082,7 +1086,7 @@ def _apply_frame_checks(
     marked: list[DeliveryPreview] = []
     refusals: list[str] = []
     for delivery in outcome.deliveries:
-        refusal = _frame_refusal(registry, delivery)
+        refusal = _frame_refusal(registry, delivery, simulate_all_egress=simulate_all_egress)
         if refusal is None:
             marked.append(delivery)
         else:
@@ -1196,6 +1200,7 @@ def _dry_run_raw(
     tracer: TraceHook | None = None,
     snapshot_on_send: bool = True,
     reference_view: Mapping[str, Mapping[str, Any]] | None = None,
+    simulate_all_egress: bool = False,
 ) -> DryRunResult:
     """Dry-run a non-HL7 inbound (ADR 0004): no HL7 peek/validate; route the body as a RawMessage.
 
@@ -1234,7 +1239,9 @@ def _dry_run_raw(
             message_type=ct,
             error=f"router/handler error: {exc}",
         )
-    outcome, disposition, frame_refused = _apply_frame_checks(registry, outcome)
+    outcome, disposition, frame_refused = _apply_frame_checks(
+        registry, outcome, simulate_all_egress=simulate_all_egress
+    )
     return DryRunResult(
         inbound=ic.name,
         disposition=disposition,
@@ -1338,6 +1345,7 @@ def dry_run(
     tracer: TraceHook | None = None,
     snapshot_on_send: bool = True,
     reference_view: Mapping[str, Mapping[str, Any]] | None = None,
+    simulate_all_egress: bool = False,
 ) -> DryRunResult:
     """Decode → guard → parse → (strict-validate) → route one message; return disposition + payloads.
 
@@ -1360,7 +1368,10 @@ def dry_run(
 
     The delivery checks a live MLLP or TCP send runs before any dial are mirrored (vault BACKLOG
     #2824, :func:`_frame_refusal`): a payload one would refuse is ``ERROR``, its refusal in
-    ``error``, and it leaves ``deliveries`` while its siblings stay.
+    ``error``, and it stays in ``deliveries`` beside its siblings, marked
+    :attr:`DeliveryPreview.refused`. ``simulate_all_egress`` is the service's
+    ``[shadow].simulate_all_egress``, which with an outbound's own ``simulate`` decides, as live,
+    whether a batch is shadow and so skips the envelope rewrite.
 
     ``tracer`` (ADR 0072) is an optional observer threaded to the routing core so the traced dry-run
     (:func:`messagefoundry.pipeline.dryrun_trace.trace_dry_run`) can capture the Router/Handler execution;
@@ -1396,6 +1407,7 @@ def dry_run(
             tracer=tracer,
             snapshot_on_send=snapshot_on_send,
             reference_view=reference_view,
+            simulate_all_egress=simulate_all_egress,
         )
 
     try:
@@ -1476,7 +1488,9 @@ def dry_run(
 
     # The live MLLP and TCP delivery checks (vault BACKLOG #2824): a payload a live send would
     # dead-letter reports ERROR here, rather than previewing as delivered.
-    outcome, disposition, frame_refused = _apply_frame_checks(registry, outcome)
+    outcome, disposition, frame_refused = _apply_frame_checks(
+        registry, outcome, simulate_all_egress=simulate_all_egress
+    )
     return DryRunResult(
         inbound=ic.name,
         disposition=disposition,

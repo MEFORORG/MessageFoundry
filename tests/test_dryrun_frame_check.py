@@ -186,14 +186,21 @@ def test_a_refused_delivery_keeps_its_payload_in_the_preview() -> None:
 
 def test_a_shadow_batch_is_not_refused_for_an_envelope_rewrite_it_never_does() -> None:
     """Live, a shadow (simulate) batch checks each member with no rewrite and never rewrites the
-    envelope, so a payload only the rewrite refuses is PROCESSED there; the preview agrees. The
-    same outbound out of shadow rewrites the envelope and refuses it."""
+    envelope, so a payload only the rewrite refuses is PROCESSED there; the preview agrees. A
+    batch is shadow when its own ``simulate`` is set or the service's
+    ``[shadow].simulate_all_egress`` is, as live resolves it. The same outbound out of shadow
+    rewrites the envelope and refuses it."""
     settings = {"host": "127.0.0.1", "port": 2600, "encoding_characters": "#^~\\&"}
     payload = ADT_A01 + "Z#1|x\r"  # a segment id holding the target field separator
     batch = BatchConfig(max_count=10, max_wait_ms=100)
     shadow = dry_run(_registry(payload, out_settings=settings, batch=batch, simulate=True), ADT_A01)
     assert shadow.disposition is MessageStatus.RECEIVED
     assert shadow.error is None
+    shadow_all = dry_run(
+        _registry(payload, out_settings=settings, batch=batch), ADT_A01, simulate_all_egress=True
+    )
+    assert shadow_all.disposition is MessageStatus.RECEIVED
+    assert shadow_all.error is None
     live = dry_run(_registry(payload, out_settings=settings, batch=batch), ADT_A01)
     assert live.disposition is MessageStatus.ERROR
     assert live.error is not None
