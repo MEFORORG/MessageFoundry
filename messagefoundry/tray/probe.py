@@ -111,6 +111,29 @@ def _is_content_coded(response: httpx.Response) -> bool:
     return bool(codings - {"", "identity"})
 
 
+#: The tray log's line for a content-coded reply, naming the cause and the remedy (BACKLOG #1577).
+#: Fixed text: the header's value is the answering server's to choose, so it is not quoted.
+CODED_REPLY_WARNING = (
+    "the reply to GET %s came in a content coding this tray did not ask for, so it was not read; "
+    "/health then reads as another program on the port. A proxy between the tray and the engine "
+    "is compressing replies: have it pass Accept-Encoding: identity through, or re-encode its "
+    "replies as identity"
+)
+
+# The paths the line above was logged for since their last reply that was not coded, so a poll
+# every few seconds logs it once per spell rather than once per poll.
+_coded_paths: set[str] = set()
+
+
+def _note_coding(path: str, coded: bool) -> None:
+    """Log :data:`CODED_REPLY_WARNING` once per spell of coded replies to ``path``."""
+    if not coded:
+        _coded_paths.discard(path)
+    elif path not in _coded_paths:
+        _coded_paths.add(path)
+        log.warning(CODED_REPLY_WARNING, path)
+
+
 #: Every key the engine's tokenless ``GET /health`` carries (BACKLOG #1715).
 #:
 #: The route answers through ``api/models.Health``, which declares ``status``, ``version`` and
@@ -214,12 +237,15 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     any other content coding comes back ``None`` with its status, unread, as an oversized one does,
     so ``/health`` reads it as not the engine's and ``/ui`` is decided by its status alone. So the
     bytes counted are the bytes that arrived (BACKLOG #1577). That connection is closed rather than
-    drained, so the next probe connects afresh.
+    drained, so the next probe connects afresh. The tray log names the cause and the remedy
+    (:data:`CODED_REPLY_WARNING`), once per spell of such replies.
     """
     request = client.build_request("GET", path, headers={"Accept-Encoding": _ACCEPT_ENCODING})
     response = client.send(request, stream=True, follow_redirects=False)
     try:
-        if _is_content_coded(response):
+        coded = _is_content_coded(response)
+        _note_coding(path, coded)
+        if coded:
             return response.status_code, None
         chunks: list[bytes] = []
         total = 0

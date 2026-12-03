@@ -10764,7 +10764,11 @@ def _build_provision_auth_service(
     from messagefoundry.auth.service import AuthService
     from messagefoundry.auth.webauthn import configured_rp_id
     from messagefoundry.config.ai_policy import SecurityEnforcement
-    from messagefoundry.config.secretprovider import SecretProviderError, resolve_secret_provider
+    from messagefoundry.config.secretprovider import (
+        SecretProviderBuildError,
+        SecretProviderError,
+        resolve_secret_provider,
+    )
     from messagefoundry.config.tls_policy import InsecureHopRefused, is_vault_hop_refusal
     from messagefoundry.transports.signing import SigningError
 
@@ -10799,6 +10803,10 @@ def _build_provision_auth_service(
                 f"the [secrets] Vault hop was refused ({type(cause).__name__}); its text is not "
                 "shown, because it is not the Vault hop's own fixed refusal"
             )
+        elif isinstance(exc, SecretProviderBuildError):
+            # BACKLOG #4881: before the build failure was converted it reached the dispatch floor,
+            # which printed it as `safe_exc` renders it. `detail` is that rendering.
+            refusal = f"{_sentence(exc)} {exc.detail}"
         else:
             refusal = _PROVISION_AUTH_REFUSALS["reference"]
     except LdapError:

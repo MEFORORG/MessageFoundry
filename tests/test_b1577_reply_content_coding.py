@@ -58,16 +58,21 @@ class _CountingStream(httpx.SyncByteStream):
 
 
 def _engine_client(
-    stream: _CountingStream, headers: dict[str, str], seen: list[httpx.Request] | None = None
+    stream: _CountingStream,
+    headers: dict[str, str],
+    seen: list[httpx.Request] | None = None,
+    *,
+    status: int = 200,
 ) -> EngineClient:
     """A loopback client whose real transport builds each request, and whose ``send`` answers it
-    with ``stream`` under ``headers``. ``seen`` collects each request as it went out."""
+    with ``stream`` under ``headers`` and ``status``. ``seen`` collects each request as it went
+    out."""
     client = EngineClient(_BASE)
 
     def _send(request: httpx.Request, *args: object, **kwargs: object) -> httpx.Response:
         if seen is not None:
             seen.append(request)
-        return httpx.Response(200, headers=headers, stream=stream, request=request)
+        return httpx.Response(status, headers=headers, stream=stream, request=request)
 
     client._http.send = _send  # type: ignore[method-assign]
     return client
@@ -112,6 +117,46 @@ def test_apiclient_refuses_a_compression_bomb_without_inflating_it(
         pytest.raises(ApiError, match="content coding"),
     ):
         client.health()
+    assert stream.yielded == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [
+        (401, {}),
+        (403, {"X-MFA-Required": "1"}),
+        (403, {"X-Step-Up-Required": "1"}),
+    ],
+)
+def test_a_coded_refusal_carries_no_status_and_starts_no_second_factor(
+    status: int, headers: dict[str, str]
+) -> None:
+    """The coded reply was never read, so the refusal carries no status: no caller can read it as
+    the engine's 401 or 403 (a session already ended, a sign-in refused), and neither the MFA nor
+    the step-up handler runs. Its text names the cause and the remedy (Lander hold items 2 and 4).
+
+    Mutation: give the refusal the reply's status. Red: ``exc.status`` is 401 or 403."""
+    called: list[str] = []
+
+    def _mfa() -> bool:
+        called.append("mfa")
+        return True
+
+    def _step_up() -> bool:
+        called.append("step-up")
+        return True
+
+    stream = _CountingStream(gzip.compress(b"{}", mtime=0))
+    with _engine_client(stream, {"content-encoding": "gzip", **headers}, status=status) as client:
+        client.set_mfa_handler(_mfa)
+        client.set_step_up_handler(_step_up)
+        with pytest.raises(ApiError) as caught:
+            client.health()
+    assert caught.value.status is None
+    assert type(caught.value) is ApiError
+    assert called == []
+    assert "proxy" in str(caught.value)
+    assert "Accept-Encoding: identity" in str(caught.value)
     assert stream.yielded == 0
 
 
@@ -255,6 +300,40 @@ def test_a_zero_length_header_does_not_exempt_a_coded_chunked_reply() -> None:
     with _probe_client(_Transport(stream, 200, headers)) as client:
         assert probe_health(client) is HealthProbe.FOREIGN
     assert stream.yielded == 0
+
+
+def test_the_tray_log_names_a_coded_reply_and_its_remedy_once_per_spell(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A coded /health reply reads FOREIGN, so the tray log says why and what to change (Lander hold
+    item 2). Logged once per spell of coded replies, since the poller probes every few seconds.
+
+    Mutation: drop the ``_note_coding`` call. Red: no line names the cause."""
+    monkeypatch.setattr(probe_mod, "_coded_paths", set())
+    coded = {"content-type": "application/json", "content-encoding": "gzip"}
+    plain = {"content-type": "application/json"}
+    body = json.dumps(_STOCK_HEALTH_BODY).encode()
+    caplog.set_level("WARNING", logger="messagefoundry.tray.probe")
+
+    def _poll(headers: dict[str, str]) -> HealthProbe:
+        with _probe_client(_Transport(_CountingStream(body), 200, headers)) as client:
+            return probe_health(client)
+
+    def _lines() -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.name == "messagefoundry.tray.probe"]
+
+    assert _poll(coded) is HealthProbe.FOREIGN
+    assert _poll(coded) is HealthProbe.FOREIGN
+    assert len(_lines()) == 1
+    line = _lines()[0]
+    assert "GET /health" in line
+    assert "content coding" in line
+    assert "proxy" in line
+    assert "Accept-Encoding: identity" in line
+    assert _poll(plain) is HealthProbe.OK
+    assert len(_lines()) == 1
+    assert _poll(coded) is HealthProbe.FOREIGN
+    assert len(_lines()) == 2
 
 
 def test_probe_health_still_reads_an_identity_reply() -> None:

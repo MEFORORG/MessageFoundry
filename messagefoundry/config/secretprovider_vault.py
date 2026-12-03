@@ -34,12 +34,15 @@ import sys
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
-from messagefoundry.config.secretprovider import SecretProviderError, log_import_failure
+from messagefoundry.config.secretprovider import (
+    SecretProviderBuildError,
+    SecretProviderError,
+    log_import_failure,
+)
 from messagefoundry.config.tls_policy import (
     VAULT_CLIENT_BUILD_ERRORS,
     InsecureHopRefused,
     assert_hvac_tls_suites,
-    vault_client_build_text,
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
@@ -297,10 +300,12 @@ class VaultSecretProvider:
         #
         # Its own try instead (BACKLOG #4881), as the store's KEK provider has: each of
         # VAULT_CLIENT_BUILD_ERRORS left this method raw, past a caller's arm for this provider's
-        # type. Worded as the store's are. A SecretProviderError from the build is not caught, and
-        # nor is an InsecureHopRefused, which callers already name by its own class
-        # (provision-admin keeps a marked one's text).
+        # type. A SecretProviderError from the build is not caught, and nor is an
+        # InsecureHopRefused, which callers already name by its own class (provision-admin keeps a
+        # marked one's text). The text names only the type: check-privileges prints it whole, and a
+        # library's text can quote a proxy's userinfo. The redacted rendering rides as `detail`.
         refusal: str | None = None
+        detail = ""
         try:
             client = _build_client(
                 addr,
@@ -312,13 +317,17 @@ class VaultSecretProvider:
         except InsecureHopRefused:
             raise
         except VAULT_CLIENT_BUILD_ERRORS as exc:
+            # Lazy, as tls_policy imports it.
+            from messagefoundry.redaction import safe_exc
+
             refusal = (
-                f"[secrets].provider={_EXTRA!r}: the Vault client could not be built: "
-                f"{vault_client_build_text(exc, _VAULT_KV_CONNECTOR)}"
+                f"[secrets].provider={_EXTRA!r}: the Vault client could not be built "
+                f"({type(exc).__name__})"
             )
+            detail = safe_exc(exc)
         if refusal is not None:
             # Raised outside the handler, so a codec error's bytes do not ride along as context.
-            raise SecretProviderError(refusal)
+            raise SecretProviderBuildError(refusal, detail=detail)
         try:
             # read_secret_version returns {'data': {'data': {<field>: <value>, ...}, 'metadata': {...}}}.
             response: Any = client.secrets.kv.v2.read_secret_version(path=path, mount_point=mount)

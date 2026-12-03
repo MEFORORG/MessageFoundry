@@ -69,7 +69,7 @@ A status-coloured disc, themed to your taskbar (light/dark), one per engine stat
 | 🟡 amber | `STARTING` / `STOPPING` | A service transition is in flight |
 | ⚪ gray | `STOPPED` / `NOT_INSTALLED` | Service stopped, or not installed |
 | 🔴 red | `WEDGED` | Service reports running but `/health` is not answering |
-| 🟣 violet | `FOREIGN` | Something that isn't MessageFoundry answers on the port |
+| 🟣 violet | `FOREIGN` | Something that isn't MessageFoundry answers on the port, or a proxy compresses the engine's replies (see [Logs](#logs)) |
 | ◻ slate | `UNKNOWN` | The service state could not be read |
 
 `UNKNOWN` also covers the tray's own status check failing. A failed check does not change what the
@@ -305,6 +305,12 @@ these:
 - The status-check failures and their recovery, described below. A check or icon update that raises
   while the tray is stopping gets one INFO line with no traceback.
 - `tray crashed`, with a traceback, when the tray stops on an unhandled error.
+- A warning when a status check's reply comes in a content coding, such as gzip, that the tray did
+  not ask for. The tray asks for `Accept-Encoding: identity` and does not read any other coding, so
+  the icon then shows `FOREIGN`. The engine never compresses its replies, so the usual cause is a
+  proxy between the tray and the engine. The remedy is to have that proxy pass
+  `Accept-Encoding: identity` through, or re-encode its replies as identity. The line is written
+  once, and again only after an uncoded reply has come in between.
 
 `tray.log` does **not** hold state transitions, menu actions that worked, or the result of a
 service Start, Stop or Restart. That includes whether the UAC prompt was accepted. It also holds

@@ -235,35 +235,91 @@ def test_a_kv_client_that_cannot_be_built_is_a_secret_provider_error(
     with pytest.raises(SecretProviderError) as caught:
         secretprovider_vault.VaultSecretProvider(SecretsSettings()).resolve("mefor/ad#password")
     text = str(caught.value)
-    assert "the Vault client could not be built" in text, text
-    assert "[secrets].provider='vault'" in text, text
+    assert text == (
+        f"[secrets].provider='vault': the Vault client could not be built ({type(error).__name__})"
+    ), text
+    assert str(error) not in text, "the library's own text was printed"
     assert "could not read secret" not in text, (
         "a configuration refusal read as a Vault-side failure"
     )
     assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
-def test_a_kv_build_library_error_keeps_no_raw_text(
-    secrets_env: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from messagefoundry.config import secretprovider_vault
+#: What a library's ValueError can quote: urllib.parse's names a whole proxy URL (vault BACKLOG
+#: #3454), userinfo included.
+_PROXY_USERINFO = "synthetic-user:synthetic-pass@proxy.synthetic.test"
 
-    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(OSError("x" * 500)))
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError(f"bad proxy http://{_PROXY_USERINFO}:3128"), OSError("x" * 500)],
+    ids=["ValueError", "OSError"],
+)
+def test_a_kv_build_library_error_keeps_no_raw_text(
+    error: Exception, secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lander hold item 1: check-privileges prints this text whole, so it carries the type and
+    fixed text only, as main printed the raw ValueError's type alone.
+
+    Mutation: build the text from the library's text again. Red: the userinfo is in it."""
+    from messagefoundry.config import secretprovider_vault
+    from messagefoundry.privilege_probes import _why
+
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
     with pytest.raises(SecretProviderError) as caught:
         secretprovider_vault.VaultSecretProvider(SecretsSettings()).resolve("mefor/ad")
-    assert "OSError" in str(caught.value) and "x" * 500 not in str(caught.value)
+    assert type(error).__name__ in str(caught.value)
+    for text in (str(caught.value), _why(caught.value)):
+        assert "synthetic-pass" not in text and "x" * 500 not in text, text
+
+
+def test_provision_admin_names_the_kv_build_failure_as_main_did(
+    secrets_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lander hold item 3. Before the conversion a KV build ValueError reached the dispatch floor,
+    which printed it as ``safe_exc`` renders it: type and redacted, bounded text. provision-admin
+    still prints that rendering, after the converted refusal, rather than only the fixed
+    "reference" text.
+
+    Mutation: drop the ``SecretProviderBuildError`` arm. Red: the cause is not named."""
+    import messagefoundry.__main__ as cli
+    import messagefoundry.auth.service as service
+    from messagefoundry.config import secretprovider_vault
+    from messagefoundry.config.settings import ServiceSettings
+    from messagefoundry.config.tls_policy import HopPosture
+    from messagefoundry.redaction import safe_exc
+
+    error = ValueError("synthetic TLS suite refusal")
+    monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(error))
+
+    def _resolving(*args: object, **kwargs: object) -> None:
+        secretprovider_vault.VaultSecretProvider(SecretsSettings()).resolve("mefor/ad")
+
+    monkeypatch.setattr(service, "AuthService", _resolving)
+    with pytest.raises(cli._ProvisionAuthRefused) as caught:
+        cli._build_provision_auth_service(
+            ServiceSettings(),
+            object(),  # type: ignore[arg-type]
+            posture=HopPosture(enforcing=True),
+        )
+    text = str(caught.value)
+    assert safe_exc(error) in text, text
+    assert "the Vault client could not be built (ValueError)" in text, text
+    assert text != cli._PROVISION_AUTH_REFUSALS["reference"]
 
 
 def test_a_codec_error_from_the_kv_build_names_no_byte(
     secrets_env: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from messagefoundry.config import secretprovider_vault
+    from messagefoundry.config.secretprovider import SecretProviderBuildError
 
     monkeypatch.setattr(secretprovider_vault, "_build_client", _raising(_decode_error()))
-    with pytest.raises(SecretProviderError) as caught:
+    with pytest.raises(SecretProviderBuildError) as caught:
         secretprovider_vault.VaultSecretProvider(SecretsSettings()).resolve("mefor/ad")
     for spelling in _BYTE_SPELLINGS:
         assert spelling not in _whole(caught.value)
+        assert spelling not in caught.value.detail
 
 
 def test_a_kv_hop_refusal_from_the_build_passes_through(

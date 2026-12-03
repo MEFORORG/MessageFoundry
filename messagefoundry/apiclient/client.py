@@ -285,8 +285,8 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
 
     **The bound counts the bytes that arrived, and they are the bytes the caller gets.** The client
     asks for :data:`_ACCEPT_ENCODING` only, and a reply that names any other content coding is
-    refused here with :class:`ApiError` before a byte of its body is read. What ``iter_bytes``
-    yields past that check is undecoded, since the only decoder left is httpx's identity one.
+    refused here with :class:`ApiError`, carrying no status, before a byte of its body is read.
+    What ``iter_bytes`` yields past that check is undecoded, since the only decoder left is httpx's identity one.
     Without the check, ``iter_bytes`` undid gzip or deflate one network chunk at a time, so one
     small compressed chunk could inflate past the bound in a single allocation before the count saw
     it (the residual BACKLOG #1577 kept open).
@@ -303,10 +303,13 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     """
     try:
         if _content_codings(streaming):
+            # No status, on purpose: a caller reads a 401 or 403 as the engine's answer (a session
+            # already ended, a sign-in refused), and this reply was never read, so what the engine
+            # answered is unknown, which is what a missing status means to every caller.
             raise ApiError(
-                "engine reply is in a content coding this client did not ask for; "
-                "refusing to read it",
-                status=streaming.status_code,
+                "engine reply is in a content coding this client did not ask for; refusing to read "
+                "it. A proxy between this client and the engine is compressing replies: have it pass "
+                "Accept-Encoding: identity through, or re-encode its replies as identity"
             )
         chunks: list[bytes] = []
         total = 0

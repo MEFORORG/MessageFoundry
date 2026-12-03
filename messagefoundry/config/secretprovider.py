@@ -68,6 +68,19 @@ class SecretProviderError(RuntimeError):
     store KeyProvider's :class:`~messagefoundry.store.keyprovider.KeyProviderError`."""
 
 
+class SecretProviderBuildError(SecretProviderError):
+    """A provider's client could not be built (BACKLOG #4881). Its text is fixed and names only the
+    failure's type, so a caller that prints it whole, such as ``check-privileges``, prints no library
+    text, which can quote a proxy's userinfo. ``detail`` is the failure as
+    :func:`~messagefoundry.redaction.safe_exc` renders it, redacted and bounded, for a caller that
+    names the cause to the operator: ``provision-admin`` printed that rendering before the failure
+    was converted."""
+
+    def __init__(self, message: str, *, detail: str) -> None:
+        super().__init__(message)
+        self.detail = detail
+
+
 class _UnnamedReferenceError(SecretProviderError):
     """A refusal that leaves the reference out of its text (BACKLOG #5326), so it does not say which
     credential failed. :func:`resolve_connector_secret` re-raises it with the credential's ``label``
