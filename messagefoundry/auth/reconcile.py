@@ -169,6 +169,10 @@ class Probe:
     #: group search was refused for its bounds rather than unanswered (vault BACKLOG #3696), else
     #: None. None for every other outcome.
     detail: str | None = None
+    #: For :attr:`ProbeOutcome.MISCONFIGURED`: true when the directory refused the service-account
+    #: bind (``LdapUnansweredError.refused_bind``) rather than a search, so the pass pages it under
+    #: its own source and a suspend of the search refusal's page cannot mute it. False otherwise.
+    refused_bind: bool = False
 
 
 @dataclass(frozen=True)
@@ -318,6 +322,11 @@ class ReconcilePlan:
     #: (:attr:`ProbeOutcome.MISCONFIGURED`, BACKLOG #3010). Any one alerts, and none of them stops
     #: the rest of the pass being judged.
     misconfigured: tuple[str, ...] = ()
+    #: Whether any of ``misconfigured`` was a refused service-account bind
+    #: (:attr:`Probe.refused_bind`), and whether any was a refused search. The API pages each under
+    #: its own source, so suspending one does not mute the other.
+    refused_bind: bool = False
+    refused_search: bool = False
     #: Non-None when the pass ABORTED and must apply nothing: the breaker tripped, every probe the
     #: pass asked failed (a whole-directory outage), or every probe it asked went unjudged with at
     #: least one of them referred, refused for its configuration or faulted, which take the slug in
@@ -593,6 +602,8 @@ def plan_pass(
     referred = [p for p in probes if p.outcome is ProbeOutcome.REFERRED]
     faulted = [p for p in probes if p.outcome is ProbeOutcome.FAULT]
     misconfigured = [p for p in probes if p.outcome is ProbeOutcome.MISCONFIGURED]
+    refused_bind = any(p.refused_bind for p in misconfigured)
+    refused_search = any(not p.refused_bind for p in misconfigured)
     # BACKLOG #2434. The caller reads a row it may not ask about as UNKEYED, so that outcome is
     # the one mark of "never asked": it says nothing about whether the directory answered.
     asked = sum(1 for p in probes if p.outcome is not ProbeOutcome.UNKEYED)
@@ -620,6 +631,8 @@ def plan_pass(
             referred=tuple(p.user_id for p in referred),
             faulted=tuple(p.user_id for p in faulted),
             misconfigured=tuple(p.user_id for p in misconfigured),
+            refused_bind=refused_bind,
+            refused_search=refused_search,
             aborted=aborted,
             latched=latched,
         )
@@ -730,6 +743,8 @@ def plan_pass(
         referred=tuple(p.user_id for p in referred),
         faulted=tuple(p.user_id for p in faulted),
         misconfigured=tuple(p.user_id for p in misconfigured),
+        refused_bind=refused_bind,
+        refused_search=refused_search,
         outcomes=outcomes,
         hold=hold,
         latched=hold_latches(undetermined=undetermined, latched=latched),

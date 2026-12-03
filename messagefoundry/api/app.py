@@ -13048,6 +13048,10 @@ _PROBE_FAULT_ALERT_SOURCE = "directory-reconciler-probe-fault"
 #: The source label of the configuration refusal's own ``ad_reconcile_aborted`` instance (BACKLOG
 #: #3010), apart from the others for the same reasons.
 _MISCONFIGURED_ALERT_SOURCE = "directory-reconciler-misconfigured"
+#: The source label of a refused service-account bind's own ``ad_reconcile_aborted`` instance,
+#: with the same reason as the search refusal's: a suspend of a deleted search base's page must
+#: not mute a service password that later expires, and the reverse.
+_SERVICE_BIND_ALERT_SOURCE = "directory-reconciler-service-bind"
 #: The source label prefix of a paging refusal's ``ad_reconcile_aborted`` instance (vault BACKLOG
 #: #3696). The account name follows it, so each account is its own instance and throttle, as
 #: ``ad_session_revoked`` is keyed on the account: a second account entering inside the first's
@@ -13148,7 +13152,9 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     service-account bind the directory refuses, as for a wrong password, refuses every probe.
     Any pass with such a refusal is ``auth.ad_reconcile_misconfigured`` and becomes one
     ``ad_reconcile_aborted`` alert with reason ``directory_misconfigured``, under its own source
-    label (:data:`_MISCONFIGURED_ALERT_SOURCE`). Like the fault's, it has no inverse. Before #3010
+    label: a refused search under :data:`_MISCONFIGURED_ALERT_SOURCE`, a refused service-account
+    bind under :data:`_SERVICE_BIND_ALERT_SOURCE`, and one under each when the pass saw both. Like
+    the fault's, it has no inverse. Before #3010
     such a base read as "not found" for every account, so it tripped the breaker on an estate
     large enough; read as an outage, it would page only once the outage lasted (BACKLOG #3709).
 
@@ -13235,13 +13241,25 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
             detail=auth.directory_reconcile_referral or REFERRAL_ABORT,
         )
     if plan.misconfigured:
-        # BACKLOG #3010. Beside the referral's, in the same order the service records them.
-        sink.ad_reconcile_aborted(
-            _MISCONFIGURED_ALERT_SOURCE,
-            reason=MISCONFIGURED_ABORT,
-            probed=plan.asked,
-            detail=auth.directory_reconcile_misconfigured or MISCONFIGURED_ABORT,
-        )
+        # BACKLOG #3010. Beside the referral's, in the same order the service records them. A
+        # refused service bind and a refused search each raise under their own source, both when
+        # both happened, so a suspend of one cannot mute the other. A plan naming refusals with
+        # neither flag set raises under the search's source rather than nothing.
+        detail = auth.directory_reconcile_misconfigured or MISCONFIGURED_ABORT
+        if plan.refused_bind:
+            sink.ad_reconcile_aborted(
+                _SERVICE_BIND_ALERT_SOURCE,
+                reason=MISCONFIGURED_ABORT,
+                probed=plan.asked,
+                detail=detail,
+            )
+        if plan.refused_search or not plan.refused_bind:
+            sink.ad_reconcile_aborted(
+                _MISCONFIGURED_ALERT_SOURCE,
+                reason=MISCONFIGURED_ABORT,
+                probed=plan.asked,
+                detail=detail,
+            )
     if plan.faulted:
         # BACKLOG #3100.
         sink.ad_reconcile_aborted(

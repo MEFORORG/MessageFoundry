@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import logging
 import pickle
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,9 +35,17 @@ from ldap3.core.results import (
     RESULT_UNAVAILABLE,
 )
 
+from messagefoundry.api.app import _alert_reconcile_plan
 from messagefoundry.auth import ldap as ldap_module
 from messagefoundry.auth.ldap import LdapUnansweredError
-from messagefoundry.auth.reconcile import MISCONFIGURED_ABORT, OUTAGE_ABORT, ProbeOutcome
+from messagefoundry.auth.reconcile import (
+    MISCONFIGURED_ABORT,
+    OUTAGE_ABORT,
+    Probe,
+    ProbeOutcome,
+    plan_pass,
+)
+from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
 from tests.test_ad_user_account_control import (
     _alive,
     _audited,
@@ -44,6 +53,7 @@ from tests.test_ad_user_account_control import (
     _settings,
     _signed_in_estate,
 )
+from tests.test_alert_sinks import _drain, _RecordingTransport
 from tests.test_approval_requester_recheck import _Sink
 
 #: The service account the estate's settings bind as.
@@ -176,7 +186,7 @@ async def test_a_refused_service_bind_pages_on_every_pass_and_never_revokes(
         assert _LEAK not in caplog.text  # formatted records, tracebacks included
         pages = [e[1] for e in sink.events if e[0] == "ad_reconcile_aborted"]
         if misconfigured:
-            assert pages == ["directory-reconciler-misconfigured"] * passes
+            assert pages == ["directory-reconciler-service-bind"] * passes
             alert = service.directory_reconcile_misconfigured
             assert alert is not None
             # The setting a refused bind points at leads the message, inside the store's
@@ -187,3 +197,82 @@ async def test_a_refused_service_bind_pages_on_every_pass_and_never_revokes(
             outage = [e[2]["reason"] for e in sink.events if e[1] == "directory-reconciler-outage"]
             assert pages == ["directory-reconciler-outage"] and outage == [OUTAGE_ABORT]
             assert service.directory_reconcile_misconfigured is None
+
+
+async def test_a_refused_service_bind_still_pages_while_the_search_refusal_is_suspended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A notifier keys a suspend on the alert's type and source. An operator who suspends the
+    search refusal's page, for a deleted group base, must still be paged when the service password
+    then expires, so the refused service bind pages under its own source.
+
+    RED before the fix: the refused bind paged under the search refusal's source, which the
+    suspend muted."""
+    names = ["user00", "user01"]
+    async with _signed_in_estate(monkeypatch, names) as (_directory, service, _store, _tokens):
+        _refuse_the_service_bind(monkeypatch, RESULT_INVALID_CREDENTIALS)
+        transport = _RecordingTransport("t")
+        sink = NotifierAlertSink([transport], realert_seconds=0.0)
+        sink.suspend(
+            "ad_reconcile_aborted", "directory-reconciler-misconfigured", until=time.time() + 3600
+        )
+        plan = await _pass(service, sink)
+        assert plan.aborted == MISCONFIGURED_ABORT
+        await _drain(sink)
+        assert [
+            (e["connection"], e["reason"])
+            for e in transport.events
+            if e["type"] == "ad_reconcile_aborted"
+        ] == [("directory-reconciler-service-bind", MISCONFIGURED_ABORT)]
+
+
+class _Auth:
+    """The latched messages :func:`_alert_reconcile_plan` reads, none latched."""
+
+    directory_reconcile_alert = None
+    directory_reconcile_referral = None
+    directory_reconcile_misconfigured = None
+    directory_reconcile_fault = None
+
+
+@pytest.mark.parametrize(
+    ("bind", "search", "sources"),
+    [
+        pytest.param(True, False, ["directory-reconciler-service-bind"], id="bind"),
+        # THE CONTROLS: a refused search keeps its source, and a pass with both raises both.
+        pytest.param(False, True, ["directory-reconciler-misconfigured"], id="search"),
+        pytest.param(
+            True,
+            True,
+            ["directory-reconciler-service-bind", "directory-reconciler-misconfigured"],
+            id="both",
+        ),
+    ],
+)
+@pytest.mark.parametrize("answered", [False, True], ids=["aborted", "beside-an-answer"])
+def test_each_refusal_raises_under_its_own_source(
+    bind: bool, search: bool, sources: list[str], answered: bool
+) -> None:
+    """A refused service bind raises under ``directory-reconciler-service-bind`` and a refused
+    search under ``directory-reconciler-misconfigured``, on an aborted pass and on one that judged
+    another account."""
+    probes = [
+        Probe(f"u{n}", f"user{n}", ProbeOutcome.MISCONFIGURED, refused_bind=refused)
+        for n, refused in enumerate([True] * bind + [False] * search)
+    ]
+    if answered:
+        probes.append(Probe("ok", "ok", ProbeOutcome.PRESENT))
+    plan = plan_pass(
+        probes,
+        prior_strikes={},
+        current_roles={},
+        target_roles={},
+        strike_threshold=3,
+        max_absolute=10,
+        max_fraction=0.5,
+    )
+    assert (plan.refused_bind, plan.refused_search) == (bind, search)
+    assert (plan.aborted == MISCONFIGURED_ABORT) is not answered
+    sink = _Sink()
+    _alert_reconcile_plan(plan, _Auth(), sink)  # type: ignore[arg-type]
+    assert [e[1] for e in sink.events if e[0] == "ad_reconcile_aborted"] == sources

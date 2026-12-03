@@ -10227,7 +10227,11 @@ class AuthService:
                 # diagnostic message.
                 _log.debug("directory probe of %s was refused: %s", user.username, exc)
                 return reconcile.Probe(
-                    user.id, user.username, reconcile.ProbeOutcome.MISCONFIGURED, detail=str(exc)
+                    user.id,
+                    user.username,
+                    reconcile.ProbeOutcome.MISCONFIGURED,
+                    detail=str(exc),
+                    refused_bind=exc.refused_bind,
                 )
             # FAIL OPEN, for the reconciler. verify_mfa reads the same UNAVAILABLE as a refusal and
             # fails closed, because it grants rather than revokes (BACKLOG #2023). It writes an audit
