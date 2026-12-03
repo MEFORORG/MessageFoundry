@@ -3334,6 +3334,12 @@ def _validate_new_name(config_dir: Path, target_kind: str, new: str) -> None:
             f"the new name {new!r} is not a valid connection name: it must match "
             f"{CONNECTION_NAME_PATTERN}"
         )
+    # A renamed reference set must still load: Registry.add_reference refuses a set name ending in a
+    # space (BACKLOG #6613). U+0000 is a control character, refused above.
+    if target_kind == "reference" and new.endswith(" "):
+        raise WiringError(
+            f"the new name {new!r} is not a valid set name: it must not end with a space"
+        )
     if target_kind in _FILE_BACKED_KINDS:
         # Reuse the exact traversal/drive/containment rules the codeset writer enforces on a file stem.
         from messagefoundry.config.code_sets import CODESETS_DIR_NAME

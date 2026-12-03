@@ -2045,7 +2045,7 @@ async def test_mark_done_writes_reply_dropped_with_the_delivery(store, verbosity
     rides the DONE flip beside ``delivered``. Controls: a vanished row writes nothing and returns
     False, and a plain ``mark_done`` writes no ``reply_dropped``. Events are read through
     ``events_for``, which decrypts ``detail``. Parametrized over the event verbosity as the
-    SQLite test is (BACKLOG #4917): ``delivered`` is thinned below ``all`` and ``reply_dropped``
+    SQLite test is (BACKLOG #3462): ``delivered`` is thinned below ``all`` and ``reply_dropped``
     is not. Set on the fixture's store, since each backend reads it at write time."""
     store._message_events = verbosity
     delivered = [("delivered", "OB1", None)] if verbosity == "all" else []
@@ -4095,7 +4095,7 @@ async def test_reference_keys_differing_by_a_trailing_space_fail_guard(
     not refusing a case the database would have accepted."""
     import pyodbc
 
-    from messagefoundry.store.sqlserver import SqlServerStore
+    from messagefoundry.store import sqlserver
 
     await store.write_reference_snapshot(name="padded", version="v1", rows={"ok": "1"})
     twins = {"MRN-1": "a", "MRN-1 ": "b"}
@@ -4108,7 +4108,8 @@ async def test_reference_keys_differing_by_a_trailing_space_fail_guard(
     await store.write_reference_snapshot(name="padded", version="v3", rows={"MRN-2 ": "c"})
     assert store.reference_view()["padded"] == {"MRN-2 ": "c"}
 
-    monkeypatch.setattr(SqlServerStore, "_guard_reference_widths", lambda self, name, rows: None)
+    # The shared guard every backend runs (BACKLOG #6613), as this module bound it.
+    monkeypatch.setattr(sqlserver, "refuse_unstorable_reference_keys", lambda name, rows: None)
     with pytest.raises(pyodbc.IntegrityError):
         await store.write_reference_snapshot(name="padded", version="v4", rows=twins)
     assert store.reference_view()["padded"] == {"MRN-2 ": "c"}

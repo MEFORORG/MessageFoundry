@@ -86,11 +86,12 @@ def _stub(
     gh_ok: bool = True,
     kev_ok: bool = True,
     epss_ok: bool = True,
+    prs: list[dict[str, Any]] | None = None,
 ) -> None:
     def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         if not gh_ok:
             raise subprocess.CalledProcessError(1, argv, "", "gh: synthetic failure")
-        return subprocess.CompletedProcess(argv, 0, json.dumps(_prs()), "")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(_prs() if prs is None else prs), "")
 
     def urlopen(req: Any, timeout: float = 0) -> _Resp:
         url = req.full_url
@@ -694,6 +695,59 @@ def test_control_an_unpinned_adopter_is_na_without_a_failure(
     lag = mod.adopter_lag("example/repo", ["example/stale", "example/range"], _NOW, 1.0, failures)
     assert lag.startswith("n/a") and "example/range" in lag, lag
     assert failures == []
+
+
+def _main_with_prs(
+    monkeypatch: pytest.MonkeyPatch, mod, tmp_path: Path, prs: list[dict[str, Any]]
+) -> tuple[int, dict[str, str]]:
+    _stub(monkeypatch, mod, prs=prs)
+    return _main(mod, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "missing", [pytest.param(True, id="missing"), pytest.param(False, id="null")]
+)
+def test_an_open_kev_pr_with_no_created_at_is_not_age_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: bool
+) -> None:
+    """BACKLOG #5447 closing step 1: the only open KEV PR, with ``createdAt`` null or absent, was
+    left out of the exposure age, which then recorded 0 with exit 0."""
+    mod = _load()
+    prs = _prs()
+    if missing:
+        del prs[0]["createdAt"]
+    else:
+        prs[0]["createdAt"] = None
+    code, row = _main_with_prs(monkeypatch, mod, tmp_path, prs)
+    assert code == 2, row
+    assert row["kev_exposure_max_age_days"].startswith("n/a"), row
+    assert "#1" in row["kev_exposure_max_age_days"], row
+    assert row["dependabot_prs_window"] == "2", "one undated PR must not blank the other metrics"
+
+
+def test_an_undated_open_kev_pr_beside_a_dated_one_is_not_the_dated_age(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The undated PR may be the older one, so the dated PR's age would understate the maximum."""
+    mod = _load()
+    prs = _prs()
+    prs.append({**prs[0], "number": 3, "createdAt": None})
+    code, row = _main_with_prs(monkeypatch, mod, tmp_path, prs)
+    assert code == 2, row
+    assert row["kev_exposure_max_age_days"].startswith("n/a"), row
+    assert "#3" in row["kev_exposure_max_age_days"], row
+
+
+def test_control_an_undated_open_pr_off_kev_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Control: an open PR whose CVE is not on KEV does not feed the age, so no date is needed."""
+    mod = _load()
+    prs = _prs()
+    prs.append({**prs[1], "number": 3, "state": "OPEN", "createdAt": None, "mergedAt": None})
+    code, row = _main_with_prs(monkeypatch, mod, tmp_path, prs)
+    assert code == 0, row
+    assert row["kev_exposure_max_age_days"] == "10.0", row
 
 
 def test_control_a_read_adopter_pin_exits_clean(

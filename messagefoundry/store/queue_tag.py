@@ -65,6 +65,7 @@ __all__ = [
     "UNOPENABLE_NOT_WRITTEN_OUTCOME",
     "UNOPENABLE_WRITE_FAILED_OUTCOME",
     "QueueOpenFault",
+    "check_claim_limit",
     "fault_text",
     "no_verdict_fault",
     "queue_open_fault",
@@ -190,6 +191,15 @@ def no_verdict_fault(exc: BaseException) -> QueueOpenFault | None:
     if isinstance(exc, PROGRAMMING_ERRORS) or not is_transient_open_failure(exc):
         return None
     return queue_open_fault(exc)
+
+
+def check_claim_limit(name: str, value: int, floor: int) -> None:
+    """Refuse a claim's row limit below ``floor`` with :class:`ValueError`, on every backend and
+    before any statement runs (BACKLOG #5723). SQLite reads a negative ``LIMIT`` as no limit at
+    all, so the claim would take every due row of its stage. An explicit refusal, never an
+    ``assert``, which ``python -O`` strips."""
+    if value < floor:
+        raise ValueError(f"{name} must be >= {floor}, got {value}")
 
 
 class _Releaser(Protocol):

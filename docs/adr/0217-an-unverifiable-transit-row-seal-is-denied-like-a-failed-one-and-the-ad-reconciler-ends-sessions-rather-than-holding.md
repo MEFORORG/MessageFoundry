@@ -313,7 +313,9 @@ give, or freeze a revocation a failed seal would not**. That is the test each an
 A correction, added 2026-11-11: the Outage row's "the refused request itself is audited where the
 audit append still works" does not hold for a request the approval gate refuses on an Outage, which
 writes no row; that path and two others are named in *Open audit gaps, a correction added
-2026-11-11*, in (c).
+2026-11-11*, in (c). A later correction, added 2026-12-01: the approval gate's path is gap (3)
+there, which that list now records as narrowed, not closed. At least gaps (1), (3), (4), (6) and
+(7) there, with its extension, are paths where the Outage row's audit promise does not fully hold.
 
 A correction, added 2026-11-11: the Unverifiable row's audit action and page do not hold on at
 least gaps (1), (2), (5) and (6) of *Open audit gaps, a correction added 2026-11-11*, and its
@@ -1130,6 +1132,39 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   writes no row. The owner ruled on 2026-11-11, in the Lander's session, that this ADR names them
   as open and the build merges with them filed: "do it"
   (https://github.com/MEFORORG/MessageFoundry/pull/2860#issuecomment-6785384065).
+  **A correction, added 2026-12-01:** gap (3) is narrowed, not closed (vault BACKLOG #8202 item
+  146). `_approval_seal_outage` now tries a best-effort, throttled
+  `approval.seal_check_unavailable` row under the actor `system` beside its page, an `approval.*`
+  action rather than `integrity.*`, since an Outage records no seal failure. What it records is
+  the approval row whose seal went unchecked: it does not name who was refused, from where, or for
+  which act. It is throttled per request on the gate's seal-report interval
+  (`SEAL_FAILURE_REPORT_INTERVAL_SECONDS`), in each gate and so in each engine process, not across
+  a cluster, and an attempt spends that interval whether or not it lands, so at least these
+  refusals write no row of their own: a second refusal on the same request inside the interval,
+  by any operator; one whose attempt fell in an interval a failed or untried write already spent,
+  though the append may work again by then; one whose slot the gate's own read-back after a failed
+  write spent, which tries the row though no caller was refused; and every one whose check met an
+  error that chains an `OSError` (at least a connection error, a timeout, a TLS handshake or
+  certificate-verification failure, a missing CA file, or a reply head the HTTP client could not
+  parse) or a gateway or server timeout reply (HTTP 408 or 504). Under
+  `vault_transit` the audit append's MAC goes through Transit too, under the store's writer lock,
+  so where the Outage's error is one of those (`TransitSealUnavailableError.unreachable`) the row
+  is not tried, so the
+  refusal does not hold the store's writer lock for an audit MAC; it is logged at ERROR and paged
+  as lost. Otherwise the row is tried, as a task the gate tracks
+  and its shutdown drain waits for, which the 503 does not wait on, so no caller drops it; it may
+  still fail, and a Vault that replies slowly with a failure, or stops replying between the check
+  and the append, can hold the store's writer lock for as long as the Transit call takes, which Transit's
+  timeout does not bound (`TRANSIT_REQUEST_TIMEOUT_S`), at most once per request per throttle
+  interval in each gate while that gate's throttle still remembers the request (it forgets the
+  oldest past `SEAL_FAILURE_TRACK_MAX` requests), so several refused requests can each hold it in
+  turn; before this change no append ran on this path. A failed or untried write
+  is logged and paged as the gate's other soft rows are, under the key `approval:<id>:seal-check`.
+  A write cancelled when the loop stops is logged at ERROR, not paged. Its page,
+  WARNING and 503 text no longer say the request was refused, that nothing was done, or that Vault
+  did not answer, as (c) item 4 requires (item 145), since the same check runs on the gate's
+  read-back after a write or a release. Gaps (1) and (2) are still open, and so is at least the
+  extension's list below.
 - **Open audit gaps, extended 2026-11-11.** The three paths above are not the whole list. At least
   these are open too, named here for filing on vault BACKLOG #8202, and each fails closed. (4) A
   disable reads every account: `update_user` asks `is_last_enabled_admin`, which reads every

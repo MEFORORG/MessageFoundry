@@ -236,7 +236,8 @@ class FlowCache:
         """Stage ``flow`` under ``sha256(flow_id)``, enforcing the global and per-IP caps, and return
         the staged copy, stamped with the instant it was staged and a deadline of that instant
         plus this cache's TTL. Both read this cache's clock, and any deadline ``flow`` carried is
-        replaced, so no caller can set one on another clock.
+        replaced, so no caller can set one on another clock. Any ``redeemed`` stamp is cleared, so
+        a flow consumed earlier and staged again ages from this staging (BACKLOG #8161).
 
         A cap of ``0`` or below refuses every flow, an empty cache included: ``0`` does not mean
         unlimited."""
@@ -253,7 +254,7 @@ class FlowCache:
                 f"OIDC login refused: too many pending flows from {flow.client_ip} "
                 f"({self._per_ip_cap})."
             )
-        staged = replace(flow, started=now, deadline=now + self._ttl)
+        staged = replace(flow, started=now, deadline=now + self._ttl, redeemed=None)
         self._entries[self._key(flow_id)] = staged
         return staged
 
