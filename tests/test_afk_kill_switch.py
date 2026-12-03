@@ -73,13 +73,84 @@ def test_no_gh_on_path_reads_on(sb: Sandbox, tmp_path: Path) -> None:
     assert proc.stdout.strip() == "ON"
 
 
-def test_a_hung_read_reads_on_inside_its_timeout(sb: Sandbox) -> None:
-    sb.set_state(hang=6, variables={"MEFOR_AFK_KILL": "off"})
-    start = time.monotonic()
-    out, err = _status(sb, "-TimeoutSeconds", "1")
-    assert out == "ON"
-    assert "did not finish" in err
-    assert time.monotonic() - start < 6
+# How long the fake gh hangs: far past any load seen on one pwsh launch, so a starved script still
+# answers first, and under the 120 s each run is allowed.
+HUNG_GH_S = 100
+HUNG_TEST_TIMEOUT_S = 420  # one run of up to 120 s, and a sandbox setup measured at 210 s
+
+
+def _room_beside_the_wait() -> int:
+    """The seconds the SessionStart hook's timeout leaves -Banner beside its own default wait."""
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    (handler,) = [
+        h
+        for group in settings["hooks"]["SessionStart"]
+        for h in group["hooks"]
+        if any(str(a).endswith("scripts/coord/afk-kill.ps1") for a in h.get("args", []))
+    ]
+    assert "-TimeoutSeconds" not in handler["args"], "the hook no longer uses the default wait"
+    default = re.search(r"\[int\]\$TimeoutSeconds = (\d+)", KILL.read_text(encoding="utf-8"))
+    assert default, "afk-kill.ps1 states no default -TimeoutSeconds"
+    return int(handler["timeout"]) - int(default[1])
+
+
+@pytest.mark.timeout(720)  # five runs of up to HUNG_GH_S each, and the sandbox setup
+def test_a_hung_read_reads_on_before_the_hook_would_be_killed(sb: Sandbox) -> None:
+    """A cold -Status run asked to wait 1 s ends within 1 s plus the room the -Banner hook has.
+
+    -Banner and the default wait are not run here against a hung gh.
+
+    An intermittent overrun can still pass, because a run over the limit is tried again.
+    """
+    limit = 1 + _room_beside_the_wait()
+    took: list[float] = []
+    for n in range(5):
+        # Its own state file, so a gh left over from an earlier run cannot write this one's.
+        sb.state_path = sb.state_path.with_name(f"gh-state-hung-{n}.json")
+        sb.set_state(hang=HUNG_GH_S, variables={"MEFOR_AFK_KILL": "off"})
+        start = time.monotonic()
+        out, err = _status(sb, "-TimeoutSeconds", "1")
+        took.append(time.monotonic() - start)
+        assert out == "ON"
+        assert "did not finish" in err
+        assert took[-1] < HUNG_GH_S, took
+        if took[-1] < limit:
+            break
+    assert min(took) < limit, took
+
+
+@pytest.mark.timeout(HUNG_TEST_TIMEOUT_S)
+def test_a_hung_read_waits_about_as_long_as_it_was_asked_to(sb: Sandbox) -> None:
+    # Timed inside one pwsh, so its launch, the largest cost on a loaded machine, is not counted.
+    # Load only adds time, so the script is called until one call is quick enough, up to 5 times.
+    # A script whose every call takes 4 s or more fails. A doubled or tripled wait passes both tests,
+    # though the hook's 10 s wait would then reach its 20 s timeout and print no banner. A wait too
+    # long in only some calls can pass, even if the first call in every process is slow; only the
+    # cold runs above catch that, and only where no cold run is under their limit.
+    sb.set_state(hang=HUNG_GH_S, variables={"MEFOR_AFK_KILL": "off"})
+    script = str(sb.repo / KILL.relative_to(ROOT)).replace("'", "''")
+    command = (
+        "foreach ($n in 1..5) { $w = [Diagnostics.Stopwatch]::StartNew(); "
+        f"$out = & '{script}' -Status -TimeoutSeconds 1; $s = $w.Elapsed.TotalSeconds; "
+        'Write-Output "$out $s"; if ($s -lt 4) { break } }'
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=str(sb.repo),
+        env=sb.env(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
+    )
+    calls = [line.split() for line in proc.stdout.splitlines()]
+    assert calls and all(word == "ON" for word, _ in calls), (proc.stdout, proc.stderr)
+    # Every call timed out, so each time below is that of a wait and not of a read that failed.
+    assert proc.stderr.count("did not finish") == len(calls), proc.stderr
+    took = [float(seconds) for _, seconds in calls]
+    assert 0.9 < min(took) < 4, took
 
 
 def test_the_banner_is_loud_when_on_and_silent_when_off_with_no_hook_input(sb: Sandbox) -> None:
