@@ -39,7 +39,7 @@ NODE = shutil.which("node")
 RUN_TIMEOUT_S = 60
 
 #: A run that ends after longer than this warns with its time, pass or fail (one killed at
-#: RUN_TIMEOUT_S fails with TimeoutExpired instead), so a stall that lands after
+#: RUN_TIMEOUT_S fails through ``pytest.fail`` instead, see run_harness), so a stall that lands after
 #: the warm-up -- the case the first-launch inference below cannot cover -- leaves a measurement
 #: even when it stays inside RUN_TIMEOUT_S. About four times the loaded worst case measured above.
 RUN_WARN_S = 10
@@ -85,18 +85,28 @@ def needs_node[F: Callable[..., object]](test: F) -> F:
     return test
 
 
-#: Written to stderr, synchronously, by the first line of every harness this module writes, before
-#: the harness reads app.js. A run killed at its bound with this in its captured stderr had node
-#: running the script, so the time went to the harness or app.js, not to node starting. A run killed
-#: without it never got that far: the cold-start signature.
+#: Written to stderr, synchronously, once app.js has been read and compiled and just before it runs.
+#: The prelude below wraps ``vm.runInContext``, which every harness here loads app.js through, so the
+#: harness sources stay as they are. A run killed at its bound with this in its captured stderr had
+#: node running app.js or the steps, so the time went there: a hang. A run killed without it never
+#: got that far -- node starting, or the first read or compile of a script file, all of which the
+#: cold-start comment above names as candidates -- so it is the cold-start signature.
 STARTED_MARKER = "mf-node-harness-started"
-_MARKER_JS = f'require("fs").writeSync(2, "{STARTED_MARKER}\\n");\n'
+_PRELUDE_JS = (
+    'const mfVm = require("vm");\n'
+    "mfVm.runInContext = (code, context, options) => {\n"
+    "  const script = new mfVm.Script(code, options);\n"
+    f'  require("fs").writeSync(2, "{STARTED_MARKER}\\n");\n'
+    "  return script.runInContext(context);\n"
+    "};\n"
+)
 
-#: Harness path -> why its module's later runs fail at once. Once a run in a module hits its bound
-#: past the cold start, a hang in app.js is the likely cause, and every later run would only wait out
-#: the same bound: one test per RUN_TIMEOUT_S, which over a module of node tests reaches the step's
-#: wall-clock cap before any test fails by name. The breaker makes the rest fail fast, naming the
-#: timeout that tripped it.
+#: Harness path -> why its module's later runs fail at once. A run killed at its bound with the
+#: marker in its stderr is a hang in app.js or a harness step, and every later run would likely only
+#: wait out the same bound: one test per RUN_TIMEOUT_S, which over a module of node tests reaches the
+#: step's wall-clock cap before any test fails by name. The breaker makes the rest fail fast, naming
+#: the timeout that tripped it. A run killed WITHOUT the marker fails only its own test: a stall in
+#: node itself says nothing about the next launch.
 _TRIPPED: dict[Path, str] = {}
 
 
@@ -125,22 +135,28 @@ def _captured(output: str | bytes | None) -> str:
     return output or ""
 
 
-def _timeout_reason(what: str, exc: subprocess.TimeoutExpired) -> str:
+def _node_stderr(stderr: str) -> str:
+    # What node itself wrote: the marker is the helper's, not the harness's or app.js's.
+    return stderr.replace(STARTED_MARKER + "\n", "").strip()[-500:]
+
+
+def _timed_out(what: str, exc: subprocess.TimeoutExpired) -> tuple[bool, str]:
+    """Whether node was running app.js when ``exc`` killed it, and a reason naming which."""
     stderr = _captured(exc.stderr)
-    started = STARTED_MARKER in stderr
+    hung = STARTED_MARKER in stderr
     where = (
-        "node was running the harness, so app.js or the harness hung"
-        if started
-        else "node never started the harness: the cold-start signature"
+        "node was running app.js or the harness steps, so they hung"
+        if hung
+        else "node never reached app.js: the cold-start signature"
     )
-    return f"{what} timed out at {exc.timeout} s; {where}; stderr: {stderr[-500:]!r}"
+    return hung, f"{what} timed out at {exc.timeout} s; {where}; stderr: {_node_stderr(stderr)!r}"
 
 
 def run_harness(harness: Path, *args: str) -> str:
     """Run ``harness`` over the real app.js with ``args`` and return its last stdout line.
 
-    A run killed at RUN_TIMEOUT_S fails, and trips the module's breaker, so its later runs fail at
-    once rather than each waiting out the same bound.
+    A run killed at RUN_TIMEOUT_S fails. If node was running app.js by then, it also trips the
+    module's breaker, so its later runs fail at once rather than each waiting out the same bound.
     """
     if harness in _TRIPPED:
         pytest.fail(
@@ -150,18 +166,20 @@ def run_harness(harness: Path, *args: str) -> str:
     try:
         proc = _launch(harness, args, RUN_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
-        _TRIPPED[harness] = _timeout_reason("a harness run", exc)
-        pytest.fail(_TRIPPED[harness])
+        hung, reason = _timed_out("a harness run", exc)
+        if hung:
+            _TRIPPED[harness] = reason
+        pytest.fail(reason)
     elapsed = time.monotonic() - started
     if elapsed > RUN_WARN_S:
         warnings.warn(
             f"node harness run took {elapsed:.1f} s, exit {proc.returncode}", stacklevel=2
         )
     if proc.returncode != 0:
-        pytest.fail(f"node exited {proc.returncode}: {proc.stderr}")
+        pytest.fail(f"node exited {proc.returncode}: {_node_stderr(proc.stderr)}")
     lines = proc.stdout.strip().splitlines()
     if not lines:
-        pytest.fail(f"node exited 0 with no output: {proc.stderr}")
+        pytest.fail(f"node exited 0 with no output: {_node_stderr(proc.stderr)}")
     return lines[-1]
 
 
@@ -171,30 +189,30 @@ def write_and_warm(directory: Path, source: str, *args: str) -> Path:
     Pass the argv shape the tests use, so whatever the cold cost is, this run pays it. It FAILS SOFT
     on node itself: a cold-start timeout, a launch failure or a non-zero exit only warns, and each
     test then runs under its own RUN_TIMEOUT_S, so a real app.js fault still fails the tests by name.
-    A timeout AFTER node started the harness is not a cold start, so it trips the breaker and every
+    A timeout once node was running app.js is not a cold start, so it trips the breaker and every
     test fails at once, naming it. It warns past COLD_START_WARN_S too, so the next stall leaves a
     measurement, and the warning says which of those it was, with the stderr node wrote.
     """
     path = directory / "harness.js"
-    path.write_text(_MARKER_JS + source, encoding="utf-8")
+    path.write_text(_PRELUDE_JS + source, encoding="utf-8")
     _TRIPPED.pop(path, None)
     succeeded = False
     started = time.monotonic()
     try:
         proc = _launch(path, args, COLD_START_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
-        outcome = _timeout_reason("the warm-up", exc)
-        if STARTED_MARKER in _captured(exc.stderr):
+        hung, outcome = _timed_out("the warm-up", exc)
+        if hung:
             _TRIPPED[path] = outcome
     except (subprocess.SubprocessError, OSError) as exc:
         outcome = f"launch failed: {exc!r}"
     else:
-        stderr = proc.stderr.replace(STARTED_MARKER, "").strip()
+        stderr = _node_stderr(proc.stderr)
         if proc.returncode != 0:
-            outcome = f"exit {proc.returncode}; stderr: {stderr[-500:]!r}"
+            outcome = f"exit {proc.returncode}; stderr: {stderr!r}"
         else:
             succeeded = True
-            outcome = "slow success" + (f"; stderr: {stderr[-500:]!r}" if stderr else "")
+            outcome = "slow success" + (f"; stderr: {stderr!r}" if stderr else "")
     elapsed = time.monotonic() - started
     if not succeeded or elapsed > COLD_START_WARN_S:
         warnings.warn(f"node warm-up ended after {elapsed:.1f} s: {outcome}", stacklevel=2)

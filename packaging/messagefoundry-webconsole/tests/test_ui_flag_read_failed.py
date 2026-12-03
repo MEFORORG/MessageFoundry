@@ -145,8 +145,8 @@ def _argv(
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The harness, written once and warmed by ``write_and_warm`` on a run with no steps: it loads
-    app.js as every test does, and a hang in a handler then costs each test its own bound rather
-    than the cold-start bound too."""
+    app.js as every test does, so a hang at load trips the breaker in the warm-up, and a hang in a
+    handler costs the first test that reaches it its run bound and trips the breaker there."""
     path = tmp_path_factory.mktemp("flag_read_failed")
     return write_and_warm(path, _HARNESS, *_argv(True, _VALUES, ()))
 
