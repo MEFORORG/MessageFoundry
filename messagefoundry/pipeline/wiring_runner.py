@@ -11542,7 +11542,11 @@ class RegistryRunner:
         back only a row still in flight under its own ref's stamp. A ``fenced`` ref (still under
         its own stamp, but refused by the lease guard) means another lease now leads, so the hold
         ends ``SUPERSEDED`` at once, with a WARNING and no retry: this node must send no further
-        write of any kind. Once ``reschedule_claimed`` of ``ids`` lands, the hold drops them, from
+        write of any kind. Those ids go into ``fenced_out`` when the caller passed one: it is the
+        only way to tell that store refusal from a ``SUPERSEDED`` end the fence alone decided
+        (this node leading again under a newer lease), and the pooled batch guard raises
+        :class:`~messagefoundry.pipeline.stage_dispatcher.RependSuperseded` only for the first,
+        so the dispatcher's T17 arm sends no head write. Once ``reschedule_claimed`` of ``ids`` lands, the hold drops them, from
         the caller's list too when it passed one, so neither a retry nor a respawn's recovery sends
         that unfenced write again. An ``unaccounted`` ref (in flight under another claim's stamp)
         is left to that claim and logged at WARNING by a row-id prefix, as the claim's own
@@ -12566,9 +12570,8 @@ class RegistryRunner:
             # would re-pend rows that legitimately completed. ``reschedule_claimed`` being
             # ``status='inflight'``-guarded is what makes this safe over a PARTIALLY resolved set —
             # it is not a licence to run the re-pend unconditionally.
-            extras = [it.id for it in members[1:]]
             if extras_out is not None:
-                extras_out.extend(extras)  # the caller's re-pend owns them now
+                extras_out.extend(it.id for it in members[1:])  # the caller's re-pend owns them
                 self._hand_window_refs_on(window_refs)
             # The batch's fault is re-raised however the hold on the extras ended; one that did not
             # land leaves them INFLIGHT. That is the stop path too, not only the landed one: the head
@@ -12588,7 +12591,6 @@ class RegistryRunner:
                 stamped = [it.claim_ref for it in members[1:] if it.claim_ref is not None]
                 unstamped = [it.id for it in members[1:] if it.claim_ref is None]
                 held_refs = [*stamped, *window_refs]
-                count = len(unstamped) + len(held_refs)
                 fenced: list[str] = []
                 held = await self._repend_claimed_on_fault(
                     "batch delivery",
@@ -12608,7 +12610,7 @@ class RegistryRunner:
                         "re-pend had not landed (%s); they stay in flight until a store recovery "
                         "path re-pends them, at least the next start",
                         name,
-                        count,
+                        len(unstamped) + len(held_refs),  # unstamped rows that landed are dropped
                         held.name.lower(),
                     )
                 if fenced:

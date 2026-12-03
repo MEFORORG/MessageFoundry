@@ -290,7 +290,9 @@ async def test_a_superseded_pooled_batch_guard_sends_no_write_only_when_the_stor
         is_leader=lambda: True,
         current_epoch=lambda: lease.epoch,
     )
-    d._states["OB"] = stage_dispatcher._LaneState(phase=stage_dispatcher._LanePhase.PROCESSING)
+    d._states["OB"] = stage_dispatcher._LaneState(
+        phase=stage_dispatcher._LanePhase.PROCESSING, infra_error_streak=1
+    )
     try:
         await asyncio.wait_for(d._run_lane("OB", [head]), timeout=5.0)
         st = d._states["OB"]
@@ -299,10 +301,14 @@ async def test_a_superseded_pooled_batch_guard_sends_no_write_only_when_the_stor
             # One stamp-guarded write for the extras and the escaped claim, and nothing after it.
             assert writes == [("repend_held", (extra.id, "f" * 32))]
             assert (extra.id, extra.claim_stamp) in repended
-            assert st.infra_error_streak == 0  # a lease change is not an infra fault
+            assert st.infra_error_streak == 1  # a lease change neither counts nor resets
             assert await _statuses(store, Stage.OUTBOUND) == ["inflight", "inflight"]
         else:
-            assert ("reschedule_claimed", (head.id,)) in writes  # the head's first write
+            assert writes == [
+                ("repend_held", (extra.id, "f" * 32)),
+                ("reschedule_claimed", (head.id,)),  # the head's first write
+            ]
+            assert st.infra_error_streak == 2  # counted as the T17 fault it is
     finally:
         d._cancel_timer("OB")
 

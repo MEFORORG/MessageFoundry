@@ -138,9 +138,9 @@ class HoldResult(Enum):
 class RependFence:
     """The leadership a held re-pend's RETRIES are gated on (BACKLOG #1611). The first write is
     always sent (ADR 0157 C1), except the pooled head's after a body raised
-    :class:`RependSuperseded` (BACKLOG #5723); a retry only while this node leads under the lease it claimed the
-    rows under. Callers :meth:`capture` that lease before the claim's work runs, so a flap during
-    that work, or during a hung first write, is seen.
+    :class:`RependSuperseded` (BACKLOG #5723); a retry only while this node leads under the lease
+    it claimed the rows under. Callers :meth:`capture` that lease before the claim's work runs, so
+    a flap during that work, or during a hung first write, is seen.
 
     The epoch bumps only when the lease changes owner, so a node that regains the lease after
     another node led holds a newer one, and that node may have claimed these rows meanwhile:
@@ -2163,15 +2163,17 @@ class StageDispatcher:
                 park_until,
             )
         elif isinstance(exc, RependSuperseded):
-            log.error(
-                "StageDispatcher %s lane %s serializer failed at item %d and the store's lease "
-                "guard refused the body's own re-pend, so this node sends no further write for "
-                "the claim, the head's T17 re-pend included; the rows the body did not re-pend "
-                "stay in flight for the leading node's recovery",
+            # A lease change, not a fault: the body's hold already logged the refusal. The body's
+            # own fault is named by type only; it is this claim's, and nothing will retry it here.
+            log.warning(
+                "StageDispatcher %s lane %s: item %d failed (%s) and the store's lease guard "
+                "refused its own re-pend, so this node sends no further write for the claim, the "
+                "head's T17 re-pend included; its rows stay in flight for the leading node's "
+                "recovery",
                 self._stage.value,
                 lane,
                 i,
-                exc_info=exc,
+                type(exc.__cause__).__name__,
             )
         else:
             log.error(
