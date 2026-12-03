@@ -373,7 +373,6 @@ def test_a_subdirectory_commit_judges_the_root_claude_md(sb: Sandbox) -> None:
         pytest.param('cd "$REPO" && git commit -m x', id="variable"),
         pytest.param("cd - && git commit -m x", id="cd-dash"),
         pytest.param("git -C /no/such/dir commit -m x", id="missing-dir"),
-        pytest.param("git commit -m x $files", id="variable-pathspec"),
     ],
 )
 def test_a_directory_the_text_cannot_tell_fails_open(sb: Sandbox, command: str) -> None:
@@ -2189,6 +2188,10 @@ def test_each_gap_the_header_numbers_has_its_pinning_test() -> None:
         # Words of a message this reading splits are no pathspecs, so they narrow nothing.
         pytest.param('git commit -m "$(printf "fix: a b")"', id="nested-quotes"),
         pytest.param('git commit -m "$(cat "my notes.txt")"', id="nested-file"),
+        pytest.param('git commit -m "$(printf "fix: %s" "$x")"', id="nested-variable"),
+        pytest.param("git commit -m x $files", id="variable-pathspec"),
+        # The shell takes a redirection out after `--` too.
+        pytest.param('git commit -m x -- scripts/hooks/g.ps1 >"$log"', id="redirect-after-dashes"),
         # A quoted assignment behind a prefix still leaves the commit a command.
         pytest.param("env GIT_EDITOR='true' git commit --amend", id="env-quoted"),
         pytest.param('if A="b c" git commit -m x; then :; fi', id="if-quoted"),
@@ -2200,6 +2203,29 @@ def test_each_gap_the_header_numbers_has_its_pinning_test() -> None:
 def test_a_split_or_quoted_word_hides_no_commit(sb: Sandbox, command: str) -> None:
     repo = _staged(sb, "scripts/hooks/g.ps1")
     assert _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git commit -m x -- docs/a.md 2>&1 | tail -3", id="redirect"),
+        pytest.param("git commit -m x -- README.md", id="deleted-file"),
+        pytest.param("git mv docs/a.md docs/b.md && git commit -m x docs/a.md docs/b.md", id="mv"),
+    ],
+)
+def test_a_real_path_limit_still_limits_the_commit(sb: Sandbox, command: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    (repo / "README.md").unlink()
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+def test_an_add_in_another_repository_hides_no_commit(sb: Sandbox, tmp_path: Path) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    _write(other, "f.txt", "f\n")
+    assert _denied(_run(sb, "git add ../other/f.txt; git commit -m x", cwd=repo))
 
 
 def test_an_engine_claude_md_git_calls_binary_is_still_stopped(sb: Sandbox) -> None:
@@ -2290,6 +2316,7 @@ def test_an_approved_call_keeps_the_detector_s_record_and_message(
     t = _transcript(tmp_path, _owner(_approval(code)))
     out = _run(sb, command, cwd=repo, cloud=False, transcript_path=str(t))
     assert out is not None and not _denied(out), out
+    assert UNFINISHED not in out["additionalContext"]
     assert out["additionalContext"].startswith("AFK TRIPWIRE (ADR 0211; docs/AUTONOMY-PLAN.md")
     assert "this command carries git commit --no-verify" in out["additionalContext"]
     assert sorted(r["outcome"] for r in _records(sb)) == ["detected", "owner-approved"]

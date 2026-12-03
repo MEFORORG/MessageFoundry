@@ -13,8 +13,8 @@
     pass's own context when it is not. With nothing to add it returns nothing.
 
     IT HAS ITS OWN DEADLINE. A cheap look decides whether anything here could be stopped: a command
-    naming git with `commit` in it, or gh with `merge`, once quotes, escapes and line ends are
-    dropped, or else a transcript tail holding two denials and this command twice. Only then are the acts judged, in a
+    naming git with `commit` in it, or gh with the word `merge`, as typed or once quotes, escapes and
+    line continuations are dropped, or else a transcript tail holding two denials and this command twice. Only then are the acts judged, in a
     child process with a deadline (-Judge), killed when it passes. The deadline is the earliest of 8
     seconds, 10.5 seconds after the hook started, and 68 seconds after its process did; the record
     of a stop then has until 14.5 and 72. So the hook's 15-second share, and the dispatcher's 75
@@ -221,7 +221,7 @@
         revert, rebase or `am` that commits itself, a script, or `git commit` run through another
         program (`xargs`, `timeout`, `nice`, `find -exec`, `eval`, `Invoke-Expression`,
         `Start-Process`) or spelled by a variable or function.
-      * A commit whose directory or paths the text does not tell (a variable, `cd -`), which is not
+      * A commit whose directory the text does not tell (a variable, `cd -`), which is not
         judged at all; and a repository, work tree or index moved in a way this hook does not read,
         at least: a variable spelled by another variable, `source` of a file that sets one, a moved
         `core.worktree`, and an environment the session inherited. A commit in a repository moved a
@@ -257,7 +257,9 @@
       * Found by the review of the stop pass and left open, at least: commit arguments after a `(`, a
         `<(` or a `2>&1` are not read, so a later `-a` is missed and a later path is lost; a commit
         in a one-line bash `case` branch (`x) git commit ...`) is not found; a `<<WORD` inside quotes
-        or a comment is taken for a heredoc, which hides the lines after it. NOT MEASURED: whether an
+        or a comment is taken for a heredoc, which hides the lines after it; and a commit behind a
+        prefix's option or a leading redirection (`env -u X git commit`, `time -p`, `>f git commit`)
+        is not found. NOT MEASURED: whether an
         owner message queued while a turn runs is a user entry when the next call is judged; one that
         is not neither approves nor withdraws an approval.
       * Every non-shell tool. Covering another tool needs a wider matcher in .claude/settings.json,
@@ -777,7 +779,7 @@ function Get-StagedPaths([string]$Sub, $CallArgs, [string]$Dir) {
     $ended = $false
     for ($p = 0; $p -lt $CallArgs.Count; $p++) {
         $t = $CallArgs[$p].T
-        if (-not $ended -and $t -match $script:RedirectPattern) {
+        if ((-not $ended -or -not $CallArgs[$p].Q) -and $t -match $script:RedirectPattern) {
             if (-not $Matches[3]) { $p++ }
             continue
         }
@@ -961,7 +963,7 @@ function Get-CommitMode($CommitArgs) {
     # What `git commit` would record, from its own options: the index (no option), every tracked
     # change (-a), the named paths (pathspecs, --only being the default), or both (-i). A redirection
     # (`<<EOF`, `2>&1`, `> f`) is not a pathspec.
-    $mode = [pscustomobject]@{ Dry = $false; All = $false; Include = $false; Unknown = $false; Paths = [System.Collections.Generic.List[string]]::new() }
+    $mode = [pscustomobject]@{ Dry = $false; All = $false; Include = $false; Paths = [System.Collections.Generic.List[string]]::new() }
     # The last of --dry-run and --no-dry-run wins, as git reads them, and so does the last status
     # format (--short, --porcelain, --long, or a `--no-` form, which clears it); a format makes the
     # commit a dry run whatever the dry-run flag says.
@@ -974,13 +976,15 @@ function Get-CommitMode($CommitArgs) {
         # A PowerShell block comment in the arguments: the words this hook would read as pathspecs,
         # or as a dry run, may be inside it, so every tracked change is judged, the widest reading.
         if (-not $CommitArgs[$p].Q -and ($t.StartsWith('<#') -or $t.EndsWith('#>'))) { $mode.All = $true; $block = $true; continue }
-        if (-not $ended -and $t -match $script:RedirectPattern) {
+        # The shell takes a redirection out wherever it stands, after `--` too.
+        if ((-not $ended -or -not $CommitArgs[$p].Q) -and $t -match $script:RedirectPattern) {
             if (-not $Matches[3]) { $p++ }
             continue
         }
         if ($ended -or -not $t.StartsWith('-') -or $t -eq '-') {
-            # A variable the text does not expand: what the commit records cannot be told.
-            if ($t -match '[$%`]') { $mode.Unknown = $true }
+            # A variable the text does not expand, or the rest of a message this reading split: what
+            # the commit records cannot be told, so every tracked change is judged.
+            if ($t -match '[$%`]') { $mode.All = $true }
             $mode.Paths.Add($t)
             continue
         }
@@ -1091,11 +1095,17 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
     } elseif ($Mode.Paths.Count) {
         # A path as the shell hands it to git: Git Bash's /d/x is D:/x.
         $named = @($Mode.Paths | ForEach-Object { ConvertFrom-ShellPath $_ })
-        # A word that names nothing on disk and is no pattern may be no path at all, but the rest of
-        # a message this reading split (`-m "$(printf "a b")"`), so the index is read too.
+        # A word that is no pattern and names nothing on disk, in the index, in HEAD or in an earlier
+        # add may be no path at all, but the rest of a message this reading split
+        # (`-m "$(printf "a b")"`), so the index is read too.
         $odd = @($named | Where-Object {
-                $full = if ($_ -notmatch '[*?\[]' -and -not $_.StartsWith(':')) { Resolve-TripwirePath $Dir $_ } else { '' }
-                $null -eq $full -or ($full -and -not [System.IO.File]::Exists($full) -and -not [System.IO.Directory]::Exists($full))
+                if ($_ -match '[*?\[]' -or $_.StartsWith(':')) { return $false }
+                $full = Resolve-TripwirePath $Dir $_
+                if (-not $full) { return $true }
+                if ([System.IO.File]::Exists($full) -or [System.IO.Directory]::Exists($full)) { return $false }
+                if (@($Staged | Where-Object { $_ -and $_.Full -eq $full }).Count) { return $false }
+                $known = Invoke-TripwireGit $Dir @('ls-files', '--with-tree=HEAD', '-z', '--', $_)
+                -not $known -or $known.Code -ne 0 -or -not $known.Out
             })
         if ($odd.Count) { $Mode.Include = $true }
         if ($Mode.Include) { $specs.Add([pscustomobject]@{ Rev = $cached; Paths = @() }) }
@@ -1191,7 +1201,7 @@ function Get-StagedChanges([string]$Dir, $Mode, $Staged) {
     $kept = [System.Collections.Generic.List[object]]::new()
     $seen = [System.Collections.Generic.HashSet[string]]::new()
     foreach ($s in @($Staged)) {
-        $root = @($roots | Where-Object { $s.Full.StartsWith($_, $cmp) })[0]
+        $root = $roots | Where-Object { $s.Full.StartsWith($_, $cmp) } | Select-Object -First 1
         if (-not $root -or -not $seen.Add("$($s.Full)|$($s.Gone)")) { continue }
         if ($limits -and -not @($limits | Where-Object { $_ -eq '*' -or ($_ -and ($s.Full.Equals($_, $cmp) -or $s.Full.StartsWith($_.TrimEnd('\', '/') + $sep, $cmp))) }).Count) { continue }
         $kept.Add([pscustomobject]@{ Full = $s.Full; Rel = $s.Full.Substring($root.Length).Replace('\', '/'); Gone = [bool]$s.Gone })
@@ -1274,7 +1284,6 @@ function Get-ClassCChanges([string]$Dir, $CommitArgs, $Staged) {
     # cannot say what the commit records.
     $mode = Get-CommitMode $CommitArgs
     if ($mode.Dry) { return [pscustomobject]@{ Items = @(); Fingerprint = $null } }
-    if ($mode.Unknown) { return $null }
     $base = Get-ClassCBase $Dir
     if (-not $base) { return $null }
     $found = Get-ClassCItems $Dir $mode $base.Base $Staged
@@ -1800,10 +1809,11 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
     }
 
     $open = @($stops | Where-Object { -not $_.Code -or $_.Code -notin $approved })
+    # What the detector told the session is kept, because a deny carries no context of its own. Read
+    # before the record, so an answer that does not parse cannot leave a STOPPED record and no stop.
+    $also = try { Get-DetectorContext $Detected } catch { $Detected }
     $logged = Write-StopRecord $stops ($open.Count -eq 0) $j $recordEnds
     if ($open.Count) {
-        # What the detector told the session is kept, because a deny carries no context of its own.
-        $also = Get-DetectorContext $Detected
         if ($also) { $also = " THIS CALL DID NOT RUN. The detector, which only records, also wrote this about it, and nothing in it releases the stop: $also" }
         if ($unfinished) { $also = " $unfinished$also" }
         $each = @($open | ForEach-Object {
