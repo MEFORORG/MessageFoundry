@@ -6,6 +6,14 @@
     docs/AUTONOMY-PLAN.md section 4.4).
 
 .DESCRIPTION
+    THE STOP PASS IS ANOTHER FILE, AND IT RUNS LAST (BACKLOG #4408). Once the detector below has
+    written its record and its answer, the `finally` at the end of this file runs
+    afk-tripwire-stops.ps1 beside it, which reads some forms of three other section 4.4 tripwires. It
+    records by default, and denies a repeated denial alone unless its deny mode is on. That file's
+    header is the record of both, and of what it stops and misses. It may only add: it
+    has its own deadline, and when it fails, throws or runs out of time the detector's answer goes
+    out as it was. The rest of this header is about the detector alone.
+
     IT DOES NOT BLOCK, AND SO IT DOES NOT MEET PLAN SECTION 4.4, which says a tripwire "stops the
     act". Blocking was left out of this slice by its brief. Most of these acts are not denied by
     anything else either: the deny rules in .claude/settings.json match a few command prefixes
@@ -59,8 +67,8 @@
     `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, or a
     moved `HOME` or `XDG_CONFIG_HOME`); and a persistent `git config core.hooksPath <dir>` write.
     The other section 4.4 tripwires -- a diff touching Class C paths, the same permission denial
-    twice, `main` red for two hours, two seats on one item -- are rules only in this slice; ADR 0211
-    says which the digest reports.
+    twice, `main` red for two hours, two seats on one item -- are not the detector's: the stop
+    pass's header says what is built of them, and ADR 0211 says which the digest reports.
 
     A KNOWN DUPLICATE. This is one more hand-written reading of shell text beside the ones in
     block-blanket-git-stage.ps1 and block-unbounded-fs-scan.ps1, whose header says the copies should
@@ -388,6 +396,13 @@ function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '
     }
 }
 
+# Everything between these lines and the `finally` is the detector. Its answer is held here, because
+# a hook writes one JSON object and the stop pass may have to add a deny to it.
+$TripwireStarted = [DateTime]::UtcNow
+$TripwireStdout = [Console]::Out
+$TripwireAnswer = [System.IO.StringWriter]::new()
+$raw = ''
+[Console]::SetOut($TripwireAnswer)
 try {
     $raw = [Console]::In.ReadToEnd()
     if (-not $raw) { exit 0 }
@@ -442,4 +457,16 @@ try {
 } catch {
     # Fail open, always: a broken tripwire must not wedge every shell call in the fleet.
     exit 0
+} finally {
+    # `exit` above still runs this. The detector's record is already written. The stop pass returns an
+    # answer only when it has something to add; otherwise the detector's own goes out as it was.
+    [Console]::SetOut($TripwireStdout)
+    $TripwireFinal = $TripwireAnswer.ToString()
+    try {
+        $TripwireAdded = [string](& (Join-Path $PSScriptRoot 'afk-tripwire-stops.ps1') -Raw $raw -Detected $TripwireFinal -Started $TripwireStarted)
+        if ($TripwireAdded) { $TripwireFinal = $TripwireAdded }
+    } catch {
+        [Console]::Error.WriteLine("afk-tripwire: the stop pass failed, so it stopped nothing: $($_.Exception.Message)")
+    }
+    [Console]::Out.Write($TripwireFinal)
 }

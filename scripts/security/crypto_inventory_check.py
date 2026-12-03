@@ -3369,6 +3369,18 @@ POWERSHELL_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # the digest's reader only; the decision record itself names the recommendation, and any
     # session can read the record.
     "scripts/coord/digest.ps1": frozenset({"csprng:RandomNumberGenerator", "hash:SHA256"}),
+    # --- The AFK tripwire (ADR 0211): names a stopped act. The hashed text can hold a secret. ---
+    # The AFK tripwire hook's stop pass (BACKLOG #4408). SHA-256 names a stopped act: at least, the
+    # act's approval code is the first ten hex digits (40 bits) of an unkeyed SHA-256 of a
+    # description of the act, and that description can itself hold SHA-256 digests of files the
+    # command staged. What the description holds for each kind of act, and who and what can approve
+    # one, is the header paragraph "THE OWNER APPROVES A STOPPED COMMIT OR MERGE" and the bypass
+    # lists after it; this row does not restate them. The code is not a secret, since the deny
+    # reason prints it and the decision log records it, and it is not a MAC: nothing here makes it
+    # hard for a session to find a second act with the same code, or to write an approval the hook
+    # would read. The described act can hold the command text, which can carry a secret, so the
+    # printed code is a short unsalted digest of that text.
+    "scripts/hooks/afk-tripwire-stops.ps1": frozenset({"hash:SHA256"}),
     # --- Lab research, run by hand against a throwaway lab VM. Not a security control. ---
     # The DPAPI reboot spike (BACKLOG #3411). Its one PowerShell hash is a SHA-256 of the throwaway
     # service executable its install step has just compiled, emitted beside the path so the step's
