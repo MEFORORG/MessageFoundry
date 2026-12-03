@@ -708,19 +708,21 @@ def anonymize(msg):
   is an **upsert by `(namespace, key)`** the engine applies **inside the routed→outbound handoff
   transaction**. `Send`-only Handlers are unchanged — fully **backward compatible**.
 - **Keys are exact, and bounded.** `namespace` and `key` must be non-empty strings that do not end
-  in a space (U+0020) and contain no NUL (U+0000) and no lone surrogate (U+D800 to U+DFFF). Each is
+  in a space (U+0020) and contain no NUL (U+0000) and no surrogate code point (U+D800 to U+DFFF),
+  whether lone or half of a pair held as two code points. Each is
   at most 256 UTF-16 code units, and the two together at most 450. `SetState(...)` raises
   `StateKeyError` (a `WiringError`) at construction otherwise, on every store backend, and the error
   names the field, never its value. Why: SQL Server ignores trailing spaces when it compares keys,
   so `k` and `k ` would otherwise be one stored row there and two everywhere else; Postgres text
-  cannot hold NUL; no backend stores a lone surrogate; and SQL Server's `state` columns are
+  cannot hold NUL; no backend stores a surrogate code point; and SQL Server's `state` columns are
   `NVARCHAR(256)` under a clustered primary key capped at 900 bytes. A field read from a fixed-width
   sender can carry padding: strip it before keying on it, for example
   `(msg["PID-3.1"] or "").rstrip(" ")`. Case and accents are compared exactly on SQLite, on
   Postgres, and on a SQL Server database whose `state` table this release or a later one created. A
   SQL Server `state` table created earlier keeps the database's default collation, which may fold
   case (BACKLOG #1588); the engine logs a WARNING at every open of a table whose key columns are not
-  binary, naming the collation and the remedy, and repairs nothing (BACKLOG #4917).
+  binary, naming the collation and the remedy, and repairs nothing (BACKLOG #4917). The
+  warning itself does not stop the open.
 - **Exactly-once / re-run safety.** Because the write commits in the **same transaction** as the
   outbound rows, a crash before commit leaves **no** state (atomic with the handoff) and the attempt
   that commits applies the write **exactly once per message** — this preserves the staged pipeline's
@@ -811,6 +813,25 @@ crash-re-run — the same accepted caveat as a code-set hot-reload).
   seconds, default `30`, `0` = no limit) bounds each call, the execute and each fetch, and a result
   that does not fit its columns, at least a missing or doubled column, a NULL key or a duplicate key, fails the sync rather than replacing the last-good snapshot; see
   [`CONNECTIONS.md`](CONNECTIONS.md) §*A `DatabaseRef` statement passes the same gate, and a row ceiling*.
+- **Keys and set names are exact.** Every store backend refuses a snapshot holding two keys that
+  differ only by trailing spaces (U+0020), which SQL Server compares as equal, a key holding NUL
+  (U+0000), which Postgres text cannot store, or a key holding a surrogate code point (U+D800 to
+  U+DFFF), which no backend stores, before the snapshot's transaction (BACKLOG #4917, #6613). The
+  sync then fails and alerts every interval until the source changes, and the last-good snapshot
+  stays active. The log line names the set and the keys by 0-based ordinal, their position among
+  the keys the source yielded, never a key; an ordinal is not a file line number. The line also
+  names the remedy, at the source: for two keys that differ only by trailing spaces, remove one of
+  the two and strip the spaces from the one kept; for NUL or a lone surrogate, strip it or remove
+  that key; for a surrogate pair, write it as its one character or remove that key. Keep only one of
+  any two keys that leaves equal. A lone key with a trailing space is not refused. A dry run and
+  `messagefoundry check` skip such a file-backed set, with a warning naming the same
+  set, rule and ordinals, since the next sync refuses it; an engine that synced the set before keeps serving its last-good snapshot meanwhile. A
+  `Reference(...)` name that ends in a space or holds NUL or a surrogate code point is refused at
+  load, on every backend, and so is a rename to such a name. SQL Server compares `npi` and `npi `
+  as one name, so a set renamed from one to the other across a reload would share the old set's
+  stored rows there. SQL Server also bounds a key at 450 UTF-16 code units and a set name at 256,
+  and reports a non-binary collation on the `reference` and `reference_version` key columns at
+  open, at WARNING, repairing nothing.
 - **Sync.** The engine's `ReferenceSyncRunner` materializes each set once at startup (before listeners
   serve, so `reference(...)` resolves on the first message) and every `refresh_seconds`. A source
   failure is **isolated**: it's logged + alerted and the **last-good snapshot is kept** (the write
