@@ -20,17 +20,14 @@ separator would add fields and renumber every later field for any reader of the 
 surrogate writes itself, such as the date fill's ``+``, the free-text redaction's ``[`` and ``]``
 and a street's space, is judged first, against the field separator and the MSH-2 delimiters, the
 same on both adapters, in the shared ``surrogates.surrogate_field_recorded`` (BACKLOG #5540).
-:func:`_whole_field` then checks the whole field a rule wrote, sender text it kept included, for
-the field separator, CR, LF, an MLLP frame byte or NUL, which the engine adapter's whole-field
-``Message.set`` refuses too. CR, LF and the frame bytes never reach a field:
-``normalized_message`` turns CR and LF into segment breaks and strips the frame bytes, so of the
-five only NUL can reach :func:`_whole_field`. Under a rule other than a ``keep``,
-``surrogate_field_recorded`` refuses an undeclared C0 byte in what the surrogate wrote first
-(BACKLOG #5533 item 14), so there a NUL reaches :func:`_whole_field` only when the message
-declares it. A ``keep`` rule passed straight to this adapter skips that shared C0 refusal, and
-the kept value is written back, so an undeclared NUL in it reaches :func:`_whole_field`, which
-refuses it. The shared site-code pass that runs after the rules writes no digit the message
-declares as a separator.
+:func:`_whole_field`, the shared ``surrogates.whole_field_checked`` the engine adapter runs too,
+then checks the whole field a rule wrote, sender text it kept included, for at least the field
+separator and NUL, so both adapters refuse those with the same class (BACKLOG #8392 item 5).
+Under a rule other than a ``keep``, ``surrogate_field_recorded`` refuses a C0 byte that is not a
+declared separator in what the rule wrote first (BACKLOG #5533 item 14, #8392). A ``keep`` rule
+passed straight to this adapter skips that shared C0 refusal, and the kept value is written back,
+so a NUL in it reaches :func:`_whole_field`, which refuses it. The shared site-code pass that
+runs after the rules writes no digit the message declares as a separator.
 """
 
 from __future__ import annotations
@@ -45,7 +42,6 @@ from .rules import (
 )
 from .surrogates import (
     Seps,
-    SurrogateSeparatorRefused,
     normalized_message,
     obx5_kind,
     preserve_obx5_value,
@@ -53,6 +49,7 @@ from .surrogates import (
     repeats_encoding_characters,
     scrub_message_site_codes,
     surrogate_field_recorded,
+    whole_field_checked,
 )
 
 
@@ -123,21 +120,9 @@ def anonymize_message(
     return output
 
 
-#: Beside the field separator, what the engine's whole-field ``Message.set`` refuses: CR, LF, then
-#: its ``_STRUCTURE_REFUSED``, which the tee cannot import. A test pins the two refusing alike.
-_REFUSED_IN_FIELD = ("\r", "\n", "\x0b", "\x1c", "\x00")
-
-
-def _whole_field(path: str, value: str, field_sep: str) -> str:
-    """``value``, unless it holds the field separator or a character in ``_REFUSED_IN_FIELD``; then a
-    body-free :class:`SurrogateSeparatorRefused` naming the rule and the cause, never the value."""
-    if field_sep in value:
-        cause = "the message's field separator (MSH-1)"
-    elif any(char in value for char in _REFUSED_IN_FIELD):
-        cause = "a segment separator, an MLLP frame byte or NUL"
-    else:
-        return value
-    raise SurrogateSeparatorRefused(path, cause)
+#: The whole-field check, shared with the engine adapter so both raise the same class for the same
+#: cause (``surrogates.whole_field_checked``, BACKLOG #8392 item 5).
+_whole_field = whole_field_checked
 
 
 def _skip_obx5(rule: FieldRule, fields: list[str], seps: Seps) -> bool:

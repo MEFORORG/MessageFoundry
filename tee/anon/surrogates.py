@@ -212,7 +212,7 @@ def _declared(seps: Seps) -> tuple[tuple[str, str], ...]:
 def _reserved(seps: Seps) -> str:
     """The field, component, repetition and subcomponent separators and the escape character the
     message declares: the characters a fabricated letter or digit never is (BACKLOG #5540)."""
-    return seps.field + "".join(char for _, char in _declared(seps))
+    return _structure(seps) + seps.escape
 
 
 def _free_digits(seps: Seps) -> str:
@@ -235,8 +235,11 @@ def _free_letters(seps: Seps) -> str:
 def _fake_like(rng: random.Random, sample: str, seps: Seps) -> str:
     """A fabricated value with the **same width** as ``sample``. Away from an escape character,
     each digit becomes an ASCII digit, each letter and each other non-ASCII character becomes an
-    upper-case ASCII letter, and ASCII punctuation and spaces are kept verbatim, so ``A0049``
-    becomes ``X7321``, not a shrunk digit-only string. A non-ASCII letter used
+    upper-case ASCII letter, and every other ASCII character, punctuation, spaces and a C0 control
+    character included, is kept verbatim, so ``A0049`` becomes ``X7321``, not a shrunk digit-only
+    string. A kept C0 control character is not dropped or fabricated here: the shared
+    :func:`_no_control` refuses the field it lands in unless the message declares it as a
+    separator (BACKLOG #8392). A non-ASCII letter used
     to be kept as it was, so an accented letter of a real id reached the output (BACKLOG #5534).
 
     No fabricated letter or digit is a separator or escape character the message declares
@@ -277,24 +280,21 @@ def _components(rep: str, seps: Seps) -> list[str]:
 
 
 class SurrogateSeparatorRefused(AnonError):
-    """A rule's surrogate would hold a character that splits or ends a field, so writing it would
-    add a field, a line or a component, or start an escape sequence, and move what follows past
-    its rule (BACKLOG #5540), or a C0 control character the message does not declare as its
-    field separator, an MSH-2 separator or its escape character (:func:`_no_control`, BACKLOG
-    #5533 item 14). What a surrogate writes itself is judged here, the same on both adapters
-    (:func:`_written`). The whole written field is checked by each adapter as it writes it: the
-    tee raises this class, while the engine adapter's ``Message.set`` refusal comes out as a plain
-    :class:`AnonError` with no address. Of the C0 bytes, those whole-field checks refuse NUL and a
-    C0 field separator; a declared TAB, US, RS or C0 escape character passes them. CR, LF and the
-    two MLLP frame bytes never reach a field: :func:`normalized_message` turns the first two into
-    segment breaks and strips the others. An undeclared NUL that a surrogate copies from the
-    sender, under a rule other than a ``keep``, is refused by :func:`_no_control` before either
-    whole-field check sees it. A surrogate that replaces the text, at least a ``name`` rule and an
-    ``ssn`` rule's first component, drops the NUL without a refusal. A ``keep`` rule passed
-    straight to an adapter skips :func:`_no_control`, but the adapter still writes the kept value
-    back, so a NUL there reaches its whole-field check, which refuses it. A ``keep`` on that field
-    does not help: it would emit the captured value. ``path`` is the rule's field address, never a
-    value."""
+    """A field a rule writes would hold something that breaks the field or the message, so the
+    adapter refuses the message and names the rule, never the value. The causes include at least
+    these. A character that splits or ends a field, which would add a field, a line or a
+    component, or start an escape sequence, and move what follows past its rule (BACKLOG #5540):
+    what a surrogate writes itself is judged the same on both adapters (:func:`_written`). A C0
+    control character that is not a separator the message declares, as written or decoded from
+    an escape sequence such as ``\\X07\\`` (:func:`_no_control`, BACKLOG #5533 item 14, #8392);
+    a C0 byte the message declares as its escape character counts. The field separator or NUL in
+    the whole written field, which each adapter checks as it writes it, through the shared
+    :func:`whole_field_checked` (BACKLOG #8392 item 5).
+
+    A ``keep`` rule passed straight to an adapter skips :func:`_no_control`, but the adapter still
+    writes the kept value back through :func:`whole_field_checked`, so at least a NUL there is
+    refused, the same way on both adapters. A ``keep`` on a refused field does not help: it would
+    emit the captured value. ``path`` is the rule's field address, never a value."""
 
     def __init__(self, path: str, cause: str) -> None:
         super().__init__(f"the surrogate for {path} would hold {cause} — refusing to emit")
@@ -308,8 +308,8 @@ class _HeldDelimiter(AnonError):
     rule's address and raises
     :class:`SurrogateSeparatorRefused`. It is an ``AnonError`` itself, so a caller that reaches
     :func:`_written` by another route still fails closed. :func:`_no_control` runs only in
-    :func:`surrogate_field_recorded`, so a caller of :func:`surrogate_field` or a per-kind
-    surrogate gets no C0 refusal."""
+    :func:`surrogate_field_recorded`, which both adapters call, so a caller of
+    :func:`surrogate_field` or a per-kind surrogate gets no C0 refusal."""
 
     def __init__(self, cause: str) -> None:
         super().__init__(f"a surrogate would hold {cause} — refusing to emit")
@@ -692,21 +692,73 @@ def surrogate_field_recorded(
 
 def _no_control(value: str, seps: Seps) -> None:
     """Refuse (:class:`_HeldDelimiter`) a whole field a rule wrote that holds a C0 control
-    character, 0x00 to 0x1F, TAB included, unless the message declares that character as its
-    field separator, an MSH-2 separator or its escape character (:func:`_reserved`, BACKLOG #5533
-    item 14). A declared escape character is exempt too, so a sender that declares a C0 byte as
-    its escape character gets that byte past this check in text a surrogate copies. Unlike
-    :func:`_written`, this judges the written value itself, so sender text a surrogate copies,
-    such as an identifier's punctuation or a kept CX.4, is checked with the rest. Both adapters
-    reach it through :func:`surrogate_field_recorded`, so where they read the same value they
-    refuse the same undeclared bytes with the same cause. A declared C0 character is passed on
-    to each adapter's own whole-field guard, which refuses it only when it is NUL or the field
-    separator, so a declared TAB, US, RS or C0 escape character is emitted by both. Not checked,
-    at least: DEL (0x7F), a C1 control, an escape sequence such as ``\\X09\\``, and a field no rule
-    writes, such as one a keep leaves or an OBX-5 value the free-text rule preserves."""
-    reserved = _reserved(seps)
-    if any(char < " " and char not in reserved for char in value):
+    character (:func:`_holds_control`, BACKLOG #5533 item 14, #8392). Unlike :func:`_written`,
+    this judges the written value itself, so sender text a surrogate copies, such as an
+    identifier's punctuation or a kept CX.4, is checked with the rest. Both adapters reach it
+    through :func:`surrogate_field_recorded`, so where they read the same value they refuse the
+    same bytes with the same cause. A C0 separator the message declares is passed on to each
+    adapter's whole-field check (:func:`whole_field_checked`), which refuses it only when it is
+    NUL or the field separator, so a declared TAB, US or RS separator is emitted by both. Not
+    checked, at least: DEL (0x7F), a C1 control, U+2028, and a field no rule writes, such as one a
+    keep leaves. An OBX-5 value holding a C0 byte is not preserved by the free-text rule
+    (:func:`preserve_obx5_value`), so it is redacted rather than refused."""
+    if _holds_control(value, seps):
         raise _HeldDelimiter("a C0 control character")
+
+
+#: Any C0 control character, 0x00 to 0x1F, TAB included.
+_C0: re.Pattern[str] = re.compile("[\x00-\x1f]")
+
+
+def _structure(seps: Seps) -> str:
+    """The field, component, repetition and subcomponent separators the message declares: a
+    field's structure. The escape character is not among them: a surrogate never writes it, and
+    the text a surrogate copies is the only way one reaches a written field (BACKLOG #8392)."""
+    return seps.field + seps.component + seps.repetition + seps.subcomponent
+
+
+def _holds_control(value: str, seps: Seps) -> bool:
+    """True if ``value`` holds a C0 control character, 0x00 to 0x1F, TAB included, that is not a
+    separator the message declares (:func:`_structure`). A C0 byte the message declares as its
+    escape character counts (BACKLOG #8392 item 1). So does a C0 byte an escape sequence decodes
+    to, such as ``\\X07\\`` or ``\\X09\\``, read a subcomponent at a time as :func:`unescape`
+    reads it (item 4): a consumer that decodes the value sees the byte. One that decodes to a
+    declared separator is structure, as ``\\S\\`` is, and does not count."""
+    structure = _structure(seps)
+    if any(char not in structure for char in _C0.findall(value)):
+        return True
+    escape = seps.escape
+    if not escape or escape not in value:
+        return False
+    return any(
+        char not in structure
+        for rep in value.split(seps.repetition)
+        for comp in rep.split(seps.component)
+        for leaf in comp.split(seps.subcomponent)
+        if escape in leaf
+        for char in _C0.findall(unescape(leaf, seps, seps.field))
+    )
+
+
+#: Beside the field separator, what the engine's whole-field ``Message.set`` refuses: CR, LF, then
+#: its ``_STRUCTURE_REFUSED``, which the tee cannot import. A test pins the two refusing alike.
+REFUSED_IN_FIELD = ("\r", "\n", "\x0b", "\x1c", "\x00")
+
+
+def whole_field_checked(path: str, value: str, field_sep: str) -> str:
+    """``value``, unless it holds the field separator or a character in :data:`REFUSED_IN_FIELD`;
+    then a body-free :class:`SurrogateSeparatorRefused` naming the rule and the cause, never the
+    value. Both adapters run it on every field a rule writes, a ``keep`` included, before they
+    write it, so they refuse alike with the same class (BACKLOG #8392 item 5). CR, LF and the two
+    MLLP frame bytes never reach it: :func:`normalized_message` turns the first two into segment
+    breaks and strips the others, so of the five only NUL can."""
+    if field_sep in value:
+        cause = "the message's field separator (MSH-1)"
+    elif any(char in value for char in REFUSED_IN_FIELD):
+        cause = "a segment separator, an MLLP frame byte or NUL"
+    else:
+        return value
+    raise SurrogateSeparatorRefused(path, cause)
 
 
 def _reads_as_site_code(part: str, seps: Seps, field_sep: str) -> bool:
@@ -1456,6 +1508,11 @@ def preserve_obx5_value(value_type: str | None, value: str | None, seps: Seps) -
     A grammar cannot tell a number from an identifier written as a number: an undashed nine or ten
     digit run is a valid ``NM`` and is kept. ``docs/PHI.md`` section 9 names that gap.
 
+    A value holding a C0 control character that is not a declared separator, as written or as an
+    escape sequence such as ``\\X07\\`` (:func:`_holds_control`), is never preserved, so the rule
+    redacts it: no value type holds one, and a preserved value is checked by nothing else
+    (BACKLOG #8392 item 2).
+
     A date type (``DT``, ``TS``) is never preserved. :func:`obx5_kind` says what it gets instead.
     """
     declared = (value_type or "").strip().upper()
@@ -1465,6 +1522,8 @@ def preserve_obx5_value(value_type: str | None, value: str | None, seps: Seps) -
     # sentence into bare tokens, so no numeric or coded value is kept. A date type never reaches
     # this function. The field separator is not read.
     if any(mark.isspace() for mark in (seps.component, seps.repetition, seps.subcomponent)):
+        return False
+    if _holds_control(text, seps):
         return False
     if (grammar := _NUMERIC_OBX_GRAMMAR.get(declared)) is not None:
         return _fits_numeric_grammar(grammar, text, seps)

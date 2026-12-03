@@ -29,7 +29,7 @@ from __future__ import annotations
 from messagefoundry.parsing.message import Message
 
 from .keying import Keyer
-from .rules import AnonError, FieldRule, SurrogateKind, _refuse_unwritable_rules
+from .rules import HEADER_SEGMENTS, AnonError, FieldRule, SurrogateKind, _refuse_unwritable_rules
 from .surrogates import (
     Seps,
     normalized_message,
@@ -39,6 +39,7 @@ from .surrogates import (
     repeats_encoding_characters,
     scrub_message_site_codes,
     surrogate_field_recorded,
+    whole_field_checked,
 )
 
 
@@ -98,6 +99,11 @@ def anonymize_message(
                     continue
                 kind = _kind_for(rule, msg, occ)
                 scrubbed = surrogate_field_recorded(rule.path, kind, value, keyer, seps, found)
+                # The tee's whole-field check, run first, so both adapters refuse a NUL or the field
+                # separator with the same class and cause (BACKLOG #8392 item 5). ``Message.set``
+                # still runs its own refusal after it.
+                if not _is_separator_field(rule.path):
+                    scrubbed = whole_field_checked(rule.path, scrubbed, seps.field)
                 msg.set(rule.path, scrubbed, occurrence=occ)
         encoded = msg.encode()
     except AnonError:
@@ -111,6 +117,14 @@ def anonymize_message(
     if blanked is not None and found:
         blanked.extend(found)
     return output
+
+
+def _is_separator_field(path: str) -> bool:
+    """True for ``MSH-1``, ``BHS-1`` or ``FHS-1``: the engine reads the field separator itself
+    there. Only a ``keep`` may name it (``_refuse_unwritable_rules``), which writes it back as
+    read, so the whole-field check, which refuses the field separator, is not run on it."""
+    seg_id, _, number = path.partition("-")
+    return seg_id in HEADER_SEGMENTS and number == "1"
 
 
 def _skip_obx5(rule: FieldRule, msg: Message, occurrence: int, value: str, seps: Seps) -> bool:

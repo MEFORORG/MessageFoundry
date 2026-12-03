@@ -93,9 +93,9 @@ def test_a_field_a_keep_rule_leaves_is_not_checked(char: str) -> None:
 @pytest.mark.parametrize("char", ["\x07", "\t"], ids=["BEL", "TAB"])
 def test_a_keep_rule_passed_straight_to_an_adapter_is_not_checked(char: str) -> None:
     """Each adapter's ``anonymize_message`` takes keep rules too. The shared C0 check skips a
-    keep, so the field it keeps passes for these bytes, as on origin/main, on both adapters alike.
-    The adapter's whole-field check still runs on the kept value; it refuses a NUL, which this
-    test does not cover."""
+    keep, so the field it keeps passes for these bytes, on both adapters alike. The shared
+    whole-field check still runs on the kept value and refuses a NUL there, the same way on both
+    adapters; ``tests/test_anon_c0_paths_8392.py`` pins that (BACKLOG #8392 items 5 and 10)."""
     message = _message(f"{_NEEDLE}{char}34^^^H^MR")
     engine_keep = (engine_anon.FieldRule("PID-3", engine_anon.SurrogateKind.KEEP),)
     tee_keep = (tee_anon.FieldRule("PID-3", tee_anon.SurrogateKind.KEEP),)
