@@ -330,6 +330,67 @@ async def test_tcp_presents_its_client_certificate(tmp_path: Path) -> None:
     assert received == [b"\x02" + PAYLOAD.encode() + b"\x03"]
 
 
+@pytest.mark.parametrize("persistent", [False, True], ids=["per-send", "persistent"])
+@pytest.mark.parametrize(
+    ("connector", "type_", "payload"),
+    [
+        (TcpDestination, ConnectorType.TCP, PAYLOAD),
+        (X12Destination, ConnectorType.X12, INTERCHANGE),
+    ],
+    ids=["Tcp", "X12"],
+)
+async def test_a_rejected_client_certificate_is_not_a_delivery(
+    connector: type, type_: ConnectorType, payload: str, persistent: bool, tmp_path: Path
+) -> None:
+    """Under TLS 1.3 the server judges the client's certificate after the client's side of the
+    handshake has finished, so its refusal arrives as an alert after the write. A send that
+    expects no reply, and the connection test, must fail on it rather than count a delivery the
+    peer never took."""
+    for part in ("server", "client", "other"):
+        (tmp_path / part).mkdir()
+    cert, key = _cert(tmp_path / "server")
+    client_cert, client_key = _cert(tmp_path / "client")
+    other_ca, _ = _cert(tmp_path / "other")  # the only CA the peer trusts for clients
+    received: list[bytes] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            received.append(await reader.read())
+        except OSError:
+            pass
+        finally:
+            writer.close()
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(cert, key)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(other_ca)
+    server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=ctx)
+    try:
+        dest = connector(
+            _dest(
+                type_,
+                _port(server),
+                tls=True,
+                tls_ca_file=cert,
+                tls_cert_file=client_cert,
+                tls_key_file=client_key,
+                persistent=persistent,
+            )
+        )
+        try:
+            with pytest.raises(DeliveryError):
+                await dest.send(payload)
+            with pytest.raises(DeliveryError):
+                await dest.test_connection()
+        finally:
+            await dest.aclose()
+    finally:
+        await _stop(server)
+    assert not any(received)
+
+
 async def test_x12_delivers_over_verified_tls(tmp_path: Path) -> None:
     """An interchange reaches a TLS-only peer verbatim over a verified channel."""
     cert, key = _cert(tmp_path)

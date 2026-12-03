@@ -2276,6 +2276,58 @@ def build_destination(
     return builder(config)
 
 
+#: The most a TLS 1.3 send that reads no reply waits for the peer's verdict on the client's side of
+#: the handshake (:func:`tls13_peer_refusal`). A peer that accepts usually answers at once with a
+#: session ticket, which ends the wait early.
+TLS13_VERDICT_SECONDS = 1.0
+_TLS13_VERDICT_POLL_SECONDS = 0.01
+
+
+async def tls13_peer_refusal(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, timeout: float
+) -> BaseException | None:
+    """The peer's refusal of a TLS 1.3 connection that arrives after the client's own handshake
+    finished, or ``None`` (BACKLOG #311).
+
+    Under TLS 1.3 the server judges the client's certificate (a missing one, an untrusted one)
+    after the client has already sent its Finished, so ``open_connection`` returns and a write
+    succeeds before the server's alert arrives. A send that reads no reply would then count a
+    delivery the peer refused and never took. This waits, at most ``timeout`` and never past
+    :data:`TLS13_VERDICT_SECONDS`, for whichever comes first:
+
+    - a session ticket, which a server sends only once it has accepted the handshake: ``None``;
+    - the transport failing, which the stream reader holds as its exception: that exception;
+    - the peer closing before any ticket: a refusal. asyncio can surface a refused handshake as a
+      plain end of stream with no exception (measured on Windows, Python 3.14), so an end of
+      stream with no ticket reads as one. A peer that issues no tickets and closes at once after
+      the write reads the same, and fails visibly and is retried rather than passing.
+
+    A peer that sends no ticket and does not close costs the whole wait, and is taken as
+    accepting. It reads no application byte, so a reply or stray byte stays in the reader for
+    whoever reads next. Not TLS 1.3, or no TLS: ``None`` at once, since an earlier version
+    settles the client's certificate in the handshake."""
+    ssl_object = writer.get_extra_info("ssl_object")
+    if ssl_object is None or ssl_object.version() != "TLSv1.3":
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + min(timeout, TLS13_VERDICT_SECONDS)
+    while True:
+        session = ssl_object.session
+        if session is not None and session.has_ticket:
+            return None
+        refusal = reader.exception()
+        if refusal is not None:
+            return refusal
+        if reader.at_eof():
+            return ConnectionAbortedError(
+                "the peer closed the TLS 1.3 connection without accepting the handshake "
+                "(no session ticket)"
+            )
+        if loop.time() >= deadline:
+            return None
+        await asyncio.sleep(_TLS13_VERDICT_POLL_SECONDS)
+
+
 async def probe_tcp_reachable(
     host: str,
     port: int,
@@ -2284,6 +2336,7 @@ async def probe_tcp_reachable(
     *,
     ssl_context: ssl.SSLContext | None = None,
     server_hostname: str | None = None,
+    await_tls13_verdict: bool = False,
 ) -> None:
     """Open a connection to ``host:port`` and immediately close it — a no-data reachability probe
     shared by the socket destinations (MLLP/TCP/X12) for ``test_connection``. Raises
@@ -2305,12 +2358,14 @@ async def probe_tcp_reachable(
     application byte is ever sent. There is deliberately no plaintext retry when the handshake
     fails — that downgrade is the fall-back ASVS 12.3.1 forbids, and the failure is the finding.
     ``server_hostname`` defaults to ``host``, matching the send path's SNI and hostname-check
-    subject."""
+    subject. ``await_tls13_verdict`` (the raw-TCP and X12 destinations, BACKLOG #311) also waits
+    for a TLS 1.3 peer's verdict on the client's certificate (:func:`tls13_peer_refusal`) and
+    raises on a refusal, so the test fails where a no-reply delivery would."""
     # asyncio rejects server_hostname on a plaintext connection, so it is threaded only alongside
     # a context.
     hostname = (server_hostname or host) if ssl_context is not None else None
     try:
-        _reader, writer = await asyncio.wait_for(
+        reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=ssl_context, server_hostname=hostname),
             timeout,
         )
@@ -2320,6 +2375,12 @@ async def probe_tcp_reachable(
         # operator to the firewall for what is a certificate problem.
         stage = "TLS handshake" if isinstance(exc, ssl.SSLError) else "connect"
         raise DeliveryError(f"{label} {stage} to {host}:{port} failed: {exc}") from exc
+    if await_tls13_verdict and (refusal := await tls13_peer_refusal(reader, writer, timeout)):
+        writer.close()
+        raise DeliveryError(
+            f"{label} TLS handshake to {host}:{port} refused by the peer: "
+            f"{type(refusal).__name__}: {refusal}"
+        ) from refusal
     writer.close()
     try:  # noqa: SIM105
         await writer.wait_closed()

@@ -73,6 +73,7 @@ from messagefoundry.transports.base import (
     recover_handler_fault,
     register_destination,
     register_source,
+    tls13_peer_refusal,
     wait_for_intake,
 )
 from messagefoundry.transports.framing import (
@@ -360,6 +361,19 @@ class X12Destination(DestinationConnector):
                 f"X12 {stage} to {self.host}:{self.port} failed: {type(exc).__name__}: {exc}"
             ) from exc
 
+    async def _refuse_on_tls13_verdict(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """As :meth:`TcpDestination._refuse_on_tls13_verdict`: raise when a TLS 1.3 peer refuses
+        the client's side of the handshake after the write, where no reply would show it
+        (BACKLOG #311)."""
+        refusal = await tls13_peer_refusal(reader, writer, self.timeout)
+        if refusal is not None:
+            raise DeliveryError(
+                f"X12 TLS handshake to {self.host}:{self.port} refused by the peer after the "
+                f"write; the peer took nothing: {type(refusal).__name__}: {refusal}"
+            ) from refusal
+
     async def _send_once(self, payload: str) -> DeliveryResponse | None:
         """Connect-per-send (``persistent=false``) — the pre-#97 wire behavior, with the close now
         bounded (#55) and the fail-loud serial-``send()`` assert in :meth:`send`. Reads the returned
@@ -389,6 +403,8 @@ class X12Destination(DestinationConnector):
                     response = self._check_ta1(interchange, payload=payload)
                     if self.capture_response:
                         return response
+            else:
+                await self._refuse_on_tls13_verdict(reader, writer)
         except TimeoutError as exc:
             if self._closed:
                 raise self._closed_error(written=True) from exc
@@ -424,6 +440,7 @@ class X12Destination(DestinationConnector):
                 )
                 await self._close_bounded(conn[1])
                 conn = None
+        fresh = conn is None
         if conn is None:
             # aclose() may run during the stale socket's close above or during the dial below, and it
             # cannot see a socket that is not cached yet. Without these checks the send would cache
@@ -450,6 +467,9 @@ class X12Destination(DestinationConnector):
                     "X12 send failed in the drain phase (payload written — delivery "
                     f"indeterminate): {exc}"
                 ) from exc
+            if fresh and not need_reply:
+                # A reused connection's handshake was judged on its first send.
+                await self._refuse_on_tls13_verdict(reader, writer)
             if need_reply:
                 try:
                     interchange, leftover = await asyncio.wait_for(
@@ -538,7 +558,12 @@ class X12Destination(DestinationConnector):
         # Reachability only: open + close a connection (no interchange sent) so a test never delivers.
         # Over the delivery's own TLS context, so a tls=true hop is tested as it delivers (#1178).
         await probe_tcp_reachable(
-            self.host, self.port, self.connect_timeout, "X12", ssl_context=self._ssl
+            self.host,
+            self.port,
+            self.connect_timeout,
+            "X12",
+            ssl_context=self._ssl,
+            await_tls13_verdict=True,
         )
 
     async def _read_reply(self, reader: asyncio.StreamReader) -> bytes:
