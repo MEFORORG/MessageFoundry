@@ -1252,7 +1252,8 @@ function Get-SecretsDirRefusalText {
 
       THE SERVICE IS DISABLED WHATEVER THE CLASSIFIER DOES. Get-SecretsDirRefusalConsequence only
       words the Disabled line; if it throws, the line every other refusal gets is used, and
-      Disable-RefusedService still runs. A refusal must never leave the service able to start.
+      Disable-RefusedService still runs. A refusal disables the service; if disabling fails,
+      Disable-RefusedService's sentence warns of it, and the service can still start.
     #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Message,
         [Parameter(Mandatory)][string]$ServiceName)
