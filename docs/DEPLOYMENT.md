@@ -437,9 +437,9 @@ the management API, and it does not inherit the API's auth: harden it deliberate
   [CONNECTIONS.md](CONNECTIONS.md#http-web-service-listener--http-inbound-only-adr-0023).
 - **Off loopback, a peer control is required, and TLS alone is not one.** `check_http_tls_exposure`
   checks only that **TLS is on**. `check_http_intake_auth` runs beside it each time the engine starts
-  the connection, and again at `messagefoundry check`, a reload and a connection edit, but there
-  only on a listener that would be bound: an `auto_start = false` or `deployed = false` listener
-  meets it when it is started (BACKLOG #6026). Under the default `[security].enforcement =
+  the connection, and again at `messagefoundry check`, a reload and a connection edit, on every
+  deployed listener, an `auto_start = false` one included; a `deployed = false` listener is skipped
+  there and meets it when it is deployed and started. Under the default `[security].enforcement =
   enforce` it refuses to start an off-loopback `Http()` that has no effective peer control. Under
   `warn` it only logs a warning. The listener then accepts a POST from any peer that can reach it, so
   configure a control anyway. What counts depends on `intake_auth`. With `api_key` or `bearer` it is

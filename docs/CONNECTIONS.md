@@ -2829,6 +2829,14 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   `READ_WRITE` refuses a read-intent connection, and every sync of that set then fails. Point the
   `DatabaseRef` at a listener or replica that admits read-intent connections. Azure SQL read
   scale-out also sends it to a read-only replica. The table above says where the keyword acts.
+- **An `env()` value that is present but unusable refuses the graph.** The build check, which
+  `messagefoundry check`, every reload and promote, and every connection edit run, reads each
+  `env()` reference on a `DatabaseRef(...)`. Only a key with no value and no `default=` is left to
+  the set's sync as not provisioned yet (BACKLOG #6026). A value that fails its cast, a blank value
+  for a setting that needs one, or an unusable `default=` is refused, naming the set and the
+  setting and withholding the value, and check, reload, promote and every connection edit are
+  refused until it is fixed. The remedy: fix the value in this environment's values
+  (`environments/<env>.toml` or `MEFOR_VALUE_<KEY>`), or fix the `default=` in the config.
 - **The row ceiling.** `DatabaseRef(max_rows=…)`, default `100000`, bounds one sync. The driver is asked
   for at most `max_rows + 1` rows, and a statement that returns more fails that sync as
   `ReferenceRowCeilingExceeded`: the last-good snapshot keeps serving, the AlertSink fires, and a set

@@ -1803,10 +1803,12 @@ class HttpSource(SourceConnector):
         unreadable = False
         try:
             peercert = ssl_object.getpeercert() if ssl_object is not None else None
-        except ssl.SSLError:
-            # A verified certificate ssl cannot render (a long Registered ID OID raises SSLError):
-            # denied below through the charged, audited 403, never left to escape into the
-            # per-connection handler, which neither charges nor audits (BACKLOG #6627 item 2). DEBUG
+        except (ssl.SSLError, UnicodeError):
+            # A verified certificate ssl cannot render (a long Registered ID OID raises SSLError, a
+            # SAN with bytes that do not decode raises UnicodeDecodeError, which is caught here
+            # before the ValueError below): denied through the charged, audited 403, never left
+            # to escape into the per-connection handler, which neither charges nor audits, nor
+            # read as "no certificate" (BACKLOG #6627 item 2). DEBUG
             # and no traceback: the audit row and the event already record the refusal, a peer can
             # repeat it on every connection, and the text can carry a name from the certificate.
             logger.debug(

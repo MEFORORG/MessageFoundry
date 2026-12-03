@@ -438,11 +438,11 @@ class _IntakeRateLimiter:
     design exists to avoid, merely relocated from the per-peer arm to the global one.
 
     **One limit on that (BACKLOG #6774):** the record of authenticated peers holds at most
-    :data:`_INTAKE_SUCCESS_KEEP_MAX` entries. While it is full of peers still inside their window, a
-    peer that authenticates is not recorded, so it can be refused by a spent global arm. Filling it
-    takes that many distinct budget keys each holding a valid credential within one window. The
-    alternative, evicting a recorded peer, would refuse a partner already exempt instead; growing
-    without a bound would let the same churn grow memory without limit.
+    :data:`_INTAKE_SUCCESS_KEEP_MAX` entries. A peer that authenticates is always recorded: while
+    the record is full of peers still inside their window, the oldest is evicted to make room, and
+    that evicted peer can then be refused by a spent global arm until it authenticates again. Forcing
+    that takes that many distinct budget keys each holding a valid credential within one window.
+    Growing without a bound would let the same churn grow memory without limit.
 
     Injected as a synchronous predicate, so ``transports/`` gains no ``auth/`` edge. In-process and
     non-distributed: under HA only the leader binds (so it is effectively global), and under engine
@@ -493,9 +493,8 @@ class _IntakeRateLimiter:
         """Record ``peer`` as authenticated now. Amortised constant time, and never more than
         :data:`_INTAKE_SUCCESS_KEEP_MAX` entries (BACKLOG #6774): expired entries are dropped from
         the front as it goes. A peer already recorded is refreshed. While the record is full of
-        peers still inside their window, a new peer is not recorded: evicting a live one would
-        hand it back to the global arm, the AC-19 lockout the record exists to prevent, while
-        leaving the new one out only treats it as any unrecorded peer is treated."""
+        peers still inside their window, the oldest is evicted, so a peer that has just
+        authenticated is always recorded, as it was before the cap."""
         now = self._clock()
         succeeded = self._succeeded
         cutoff = now - self._window
@@ -507,7 +506,9 @@ class _IntakeRateLimiter:
         if peer in succeeded:
             succeeded.move_to_end(peer)
         elif len(succeeded) >= _INTAKE_SUCCESS_KEEP_MAX:
-            return
+            # Every entry left is live (the prune above), so evict the oldest: the newly
+            # authenticated peer is always recorded, as before the cap.
+            succeeded.popitem(last=False)
         succeeded[peer] = now
 
     def _authenticated_recently(self, peer: str) -> bool:
@@ -16515,9 +16516,10 @@ def _build_check_connectors(
     one still raises here, which is exactly the promote-time gate ("a graph whose env keys aren't defined
     for the target never goes live").
 
-    The inbound listener gates are the one lifecycle-filtered step: the four exposure gates, the
-    revocation gate and the HTTP peer-control gate run only on a listener ``exposure_gated`` says
-    would be bound (:func:`build_check_registry` says why)."""
+    The inbound listener gates are the one lifecycle-filtered step: the four exposure gates and the
+    revocation gate run only on a listener ``exposure_gated`` says would be bound
+    (:func:`build_check_registry` says why). The HTTP peer-control gate runs on every deployed
+    inbound, bound or parked."""
     # ADR 0154 D4: normalise the graph BEFORE validating it, so the passthrough content-type rule
     # below sees the implied header rather than refusing the ADR's own headline shape. Idempotent.
     apply_sync_reply_capture_implication(registry)
@@ -16533,9 +16535,7 @@ def _build_check_connectors(
         # exposure gates (vault BACKLOG #2622 item 1), the revocation gate, then ADR 0154 D7's
         # peer-control gate. Same posture (the one active_hop_posture stamped) and the caller's own
         # escape value. Without them `messagefoundry check` passed a listener serve then refused.
-        # Only on a listener the caller's start or reload would bind, all three alike (BACKLOG
-        # #6026): refusing a reload or a DR activation for one that stays down would be worse than
-        # start, which never sees it, and skipping one gate there would pass what start refuses.
+        # All of them on a listener the caller's start or reload would bind (BACKLOG #6026).
         if listener_starts(ic):
             try:
                 check_inbound_listener_gates(
@@ -16547,6 +16547,11 @@ def _build_check_connectors(
                 )
             except WiringError as exc:
                 raise WiringError(f"{exc} {_build_check_exposure_tail(ic.name)}") from exc
+        else:
+            # A parked listener still meets ADR 0154 D7's peer-control gate here, as it always has:
+            # a deployed HTTP intake with no peer control is refused at check, reload and connection
+            # edit whether or not it binds now, so parking it is never how a config passes.
+            check_http_intake_auth(source_cfg, ic.name, posture=current_hop_posture())
         check_intake_budgets(source_cfg, ic.name, ic.spec.settings)  # BACKLOG #5677, as at start
         build_source(source_cfg, egress=egress)
     # The whole config's Loopback inbounds — NOT just this process's. Under engine sharding (ADR 0073)
@@ -16625,7 +16630,11 @@ def _build_check_connectors(
             # raises unchained for that reason.
             refused = str(exc)
         if refused is not None:
-            raise WiringError(f"reference set {rname!r}: {refused}")
+            raise WiringError(
+                f"reference set {rname!r}: {refused}. Until it is fixed, check, reload, promote and "
+                "every connection edit are refused; only a key with no value and no default is "
+                "left to the set's sync."
+            )
         if unprovisioned:
             continue
         if not literal_statement:

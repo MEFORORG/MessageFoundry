@@ -82,13 +82,23 @@ def _registry(ic: InboundConnection) -> Registry:
 # --- #6026: the build check gates the listeners start would bind, and only those --------------------
 
 
-def test_a_parked_http_listener_with_no_peer_control_does_not_refuse_the_check() -> None:
-    """``auto_start = false`` leaves the listener unbound, so start never meets its peer-control
-    gate. The check must not refuse the whole config for it, as it does not for the exposure gate."""
+def test_a_parked_http_listener_with_no_peer_control_still_refuses_the_check() -> None:
+    """``auto_start = false`` leaves the listener unbound, but the check refuses its missing peer
+    control as ``origin/main`` did, so a config with no peer control never passes check, reload or
+    a connection edit on the strength of the listener being parked."""
     parked = InboundConnection(
         "ib", ConnectionSpec(ConnectorType.HTTP, {"port": 0}), router="r", auto_start=False
     )
-    _check(_registry(parked))
+    with pytest.raises(WiringError, match="no effective peer control"):
+        _check(_registry(parked))
+
+
+def test_a_not_deployed_http_listener_is_skipped_by_the_check() -> None:
+    """The control: ``deployed = false`` skips the connection entirely, as on ``origin/main``."""
+    shelved = InboundConnection(
+        "ib", ConnectionSpec(ConnectorType.HTTP, {"port": 0}), router="r", deployed=False
+    )
+    _check(_registry(shelved))
 
 
 def test_a_started_http_listener_with_no_peer_control_still_refuses_the_check() -> None:
@@ -165,6 +175,16 @@ def test_an_uncastable_reference_value_is_refused_at_check() -> None:
     with pytest.raises(WiringError, match="reference set 'codes'.*uncastable") as refused:
         _check(reg, bind_host="127.0.0.1", env_values={"mefor_test_6026_rows": "lots"})
     assert "lots" not in str(refused.value)
+
+
+def test_the_reference_value_refusal_names_its_remedy() -> None:
+    """Item 4 of the hold: the refusal says where to fix the value and what it blocks meanwhile."""
+    reg = _ref_registry(max_rows=env("MEFOR_TEST_6026_ROWS", cast=int))
+    with pytest.raises(WiringError) as refused:
+        _check(reg, bind_host="127.0.0.1", env_values={"mefor_test_6026_rows": "lots"})
+    text = str(refused.value)
+    assert "environments/<env>.toml" in text
+    assert "check, reload, promote and every connection edit are refused" in text
 
 
 def test_an_uncastable_value_beside_a_missing_one_is_still_refused() -> None:
@@ -313,6 +333,20 @@ def test_a_certificate_ssl_cannot_render_is_a_charged_403() -> None:
     assert not limiter.check_peer("10.0.0.1")  # charged
 
 
+def test_a_san_that_does_not_decode_is_a_charged_403() -> None:
+    """Item 3 of the hold: a ``UnicodeDecodeError`` is a ``ValueError``, but it means a certificate
+    was presented and could not be read, so it is the audited 403, not the 401 of no certificate."""
+    limiter = _IntakeRateLimiter(per_peer=1, glob=0)
+    src, _ = _mtls_source(limiter)
+    writer = _UnrenderableCertWriter(
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    )
+    denied = src._authorize_peer_cert(writer, "10.0.0.1")  # type: ignore[arg-type]
+    assert isinstance(denied, HttpRequestError)
+    assert denied.status == 403 and denied.kind == "auth_subject_denied"
+    assert not limiter.check_peer("10.0.0.1")  # charged
+
+
 def test_an_mtls_subject_listener_refuses_tls_renegotiation(tmp_path: Path) -> None:
     """Item 3: the subject is checked once at accept, so a renegotiation must not swap the
     certificate after it. The control: a bare mTLS listener's context is left as it was."""
@@ -369,16 +403,16 @@ def test_a_cut_through_a_multibyte_character_keeps_the_echo() -> None:
 
 
 def test_the_success_record_never_grows_past_its_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Full of live peers, a new one is not recorded: no peer still inside its window is evicted,
-    so a flood of authenticating addresses cannot push a partner back onto the global arm (AC-19)."""
+    """Full, the record evicts its oldest entry to record a newly authenticated peer, as
+    ``origin/main`` always recorded one, so the newest peer is never refused by the global arm."""
     monkeypatch.setattr(wiring_runner, "_INTAKE_SUCCESS_KEEP_MAX", 4)
     limiter = _IntakeRateLimiter(per_peer=100, glob=1)
     for n in range(10):
         limiter.note_success(f"10.0.0.{n}")
-    assert len(limiter._succeeded) == 4
+    assert list(limiter._succeeded) == [f"10.0.0.{n}" for n in range(6, 10)]
     limiter.charge_failure("attacker")
-    assert limiter.check("10.0.0.0")
-    assert not limiter.check("10.0.0.9")
+    assert limiter.check("10.0.0.9")
+    assert not limiter.check("10.0.0.0")
 
 
 def test_a_recorded_peer_is_refreshed_at_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -389,9 +423,9 @@ def test_a_recorded_peer_is_refreshed_at_the_cap(monkeypatch: pytest.MonkeyPatch
         limiter.note_success(peer)
     clock[0] += 30.0
     limiter.note_success("a")
-    limiter.note_success("d")
-    assert list(limiter._succeeded) == ["b", "c", "a"]
-    clock[0] += 31.0  # b and c have expired; a, refreshed, has not
+    limiter.note_success("d")  # full: b, the oldest, is evicted
+    assert list(limiter._succeeded) == ["c", "a", "d"]
+    clock[0] += 31.0  # c has expired; a, refreshed, has not
     limiter.note_success("d")
     assert list(limiter._succeeded) == ["a", "d"]
 
