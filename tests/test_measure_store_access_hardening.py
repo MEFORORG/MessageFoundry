@@ -376,22 +376,96 @@ $out = @{{
     unrelated = (Try-Clear {_psq(str(other))} $keep)
     not_yet = (Try-Clear (Join-Path $base 'w0-store-access-ProvisionFirst') $keep)
     sibling = (Try-Clear (Join-Path $base 'w0-store') $keep)
-    unresolvable = (Try-Clear 'Q:\\no\\such\\drive' $keep)
+    unresolvable = 'skipped'
     short = 'skipped'
 }}
+# A drive letter this runner does not have, found here rather than assumed.
+$free = @([char[]](90..68) | Where-Object {{ -not (Test-Path -LiteralPath ($_ + ':\\')) }}) | Select-Object -First 1
+if ($free) {{ $out.unresolvable = (Try-Clear ($free + ':\\no\\such\\drive') $keep) }}
 if ($short -and $short -ne $base) {{ $out.short = (Try-Clear $short $keep) }}
 ConvertTo-Json -Compress -InputObject $out
 """
     )
     r = _run(host, tmp_path, script)
-    for name in ("junction_data", "junction_keep", "not_yet", "unresolvable"):
+    for name in ("junction_data", "junction_keep", "not_yet"):
         message = str(r[name])
         assert "equals or contains" in message, (name, r)
         assert "Pick a -DataDir outside both." in message, (name, r)
-    if r["short"] != "skipped":
-        assert "equals or contains" in str(r["short"]), r
+    for name in ("short", "unresolvable"):
+        if r[name] != "skipped":
+            assert "equals or contains" in str(r[name]), (name, r)
     assert r["unrelated"] == "ok", r
     assert r["sibling"] == "ok", r
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_an_alias_that_leads_into_data_dir_is_refused(tmp_path: Path, host: str) -> None:
+    """The kept folder's path runs through a junction whose TARGET lies inside -DataDir.
+
+    Its parents as written never include -DataDir, so only a compare along the real parents of
+    the folder the alias points to sees that deleting -DataDir would delete the config.
+    """
+    if sys.platform != "win32":
+        pytest.skip("SKIP (nothing run): junctions are a Windows feature")
+    data = tmp_path / "data"
+    real_tmp = data / "tmp"
+    (real_tmp / "w0-store-access-config").mkdir(parents=True)
+    alias = tmp_path / "temp-alias"
+    other = tmp_path / "other"
+    other.mkdir()
+    script = _lift(["Assert-DataDirClear"]) + (
+        f"""
+New-Item -ItemType Junction -Path {_psq(str(alias))} -Target {_psq(str(real_tmp))} | Out-Null
+$keep = @((Join-Path {_psq(str(alias))} 'w0-store-access-ProvisionFirst'),
+    (Join-Path {_psq(str(alias))} 'w0-store-access-config'))
+function Try-Clear([string]$d, [string[]]$k) {{
+    try {{ Assert-DataDirClear $d $k; 'ok' }} catch {{ $_.Exception.Message }}
+}}
+ConvertTo-Json -Compress -InputObject @{{
+    into = (Try-Clear {_psq(str(data))} $keep)
+    other = (Try-Clear {_psq(str(other))} $keep) }}
+"""
+    )
+    r = _run(host, tmp_path, script)
+    assert "equals or contains" in str(r["into"]), r
+    assert "Pick a -DataDir outside both." in str(r["into"]), r
+    assert r["other"] == "ok", r
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_a_folder_whose_id_cannot_be_read_is_refused(tmp_path: Path, host: str) -> None:
+    """A -DataDir whose file ID cannot be read is refused, never compared as text.
+
+    The folder's read-attributes right is denied to this user for the case, then restored. Where
+    this host still reads the ID (an implicit grant, or a backup privilege), the case skips with
+    that reading rather than asserting on a folder that was readable.
+    """
+    if sys.platform != "win32":
+        pytest.skip("SKIP (nothing run): folder ACLs are a Windows feature")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    script = _lift(["Assert-DataDirClear"]) + (
+        f"""
+$locked = {_psq(str(locked))}
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+# Lifting defines the ID helper on the first call, so make one call that passes first.
+try {{ Assert-DataDirClear {_psq(str(other))} @({_psq(str(tmp_path / "w0"))}) }} catch {{ }}
+$null = & icacls $locked /deny ($me + ':(RA)')
+try {{
+    $id = [MeforStoreAccessDirId]::Get($locked)
+    $result = try {{ Assert-DataDirClear $locked @({_psq(str(other / "w0"))}); 'ok' }} catch {{ $_.Exception.Message }}
+}} finally {{
+    $null = & icacls $locked /remove:d $me
+}}
+ConvertTo-Json -Compress -InputObject @{{ id = $id; result = $result }}
+"""
+    )
+    r = _run(host, tmp_path, script)
+    if r["id"]:
+        pytest.skip(f"SKIP (read, not asserted): the denied folder's ID was still readable: {r}")
+    assert "equals or contains" in str(r["result"]), r
 
 
 def test_the_data_dir_check_runs_before_anything_is_deleted(tmp_path: Path) -> None:

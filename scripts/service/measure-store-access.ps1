@@ -547,7 +547,11 @@ function Assert-DataDirClear([string]$Path, [string[]]$Keep) {
       follows junctions and links), not by spelling, so an 8.3 short name, a junction, a link, a
       subst drive or another spelling of the same folder is caught. A path that does not exist yet
       is compared as its deepest existing folder, by ID, plus the rest of its components as text.
-      A side that cannot be resolved this way is refused with the same message, never passed.
+      That deepest folder is first resolved to its final path, so the parents walked are the real
+      parents of the folder an alias points to, not the parents of the alias as written: a TEMP
+      that is a junction or subst drive for a folder inside -DataDir is caught. A side that cannot
+      be resolved this way, including any folder whose ID cannot be read, is refused with the same
+      message, never passed or compared as text.
     #>
     if (-not ('MeforStoreAccessDirId' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -566,35 +570,84 @@ public static class MeforStoreAccessDirId {
         IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle,
+        System.Text.StringBuilder path, uint size, uint flags);
     // FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (opens a folder,
-    // and follows a junction or link to its target). Null when it cannot be read.
+    // and follows a junction or link to its target).
+    private static SafeFileHandle Open(string path) {
+        return CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+    }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetFileAttributesW(string name);
+    // "folder" when the path is an existing folder, "missing" only when Windows says it is not
+    // there (file or path not found), and "unknown" for anything else, such as access denied or a
+    // file in the way, which the caller refuses rather than reading as absent.
+    public static string State(string path) {
+        uint a = GetFileAttributesW(path);
+        if (a != 0xFFFFFFFF) { return (a & 0x10) != 0 ? "folder" : "unknown"; }
+        int e = Marshal.GetLastWin32Error();
+        return (e == 2 || e == 3) ? "missing" : "unknown";
+    }
+    // The folder's ID. Null when it cannot be read.
     public static string Get(string path) {
-        using (SafeFileHandle h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+        using (SafeFileHandle h = Open(path)) {
             if (h.IsInvalid) { return null; }
             Info i;
             if (!GetFileInformationByHandle(h, out i)) { return null; }
             return i.VolumeSerial.ToString("x8") + ":" + i.IndexHigh.ToString("x8") + i.IndexLow.ToString("x8");
         }
     }
+    // The folder's final path, every junction, link and subst drive resolved, as a DOS path
+    // (\\?\C:\... or \\?\UNC\...). Null when it cannot be read.
+    public static string Final(string path) {
+        using (SafeFileHandle h = Open(path)) {
+            if (h.IsInvalid) { return null; }
+            System.Text.StringBuilder b = new System.Text.StringBuilder(1024);
+            uint n = GetFinalPathNameByHandleW(h, b, (uint)b.Capacity, 0);
+            if (n == 0) { return null; }
+            if (n >= b.Capacity) {
+                b = new System.Text.StringBuilder((int)n + 1);
+                n = GetFinalPathNameByHandleW(h, b, (uint)b.Capacity, 0);
+                if (n == 0 || n >= b.Capacity) { return null; }
+            }
+            return b.ToString();
+        }
+    }
 }
 '@
     }
-    # Every existing folder on the path, deepest first, with its ID and the components after it.
+    # [char[]] explicitly: PowerShell 7 would bind a plain array to Split(string, ...).
+    $parts = { param([string]$s) @($s.Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)) }
+    # The deepest existing folder on the path, resolved to its final path, then each of that final
+    # path's real parents, deepest first, with its ID and the components after it (the final path's
+    # own, then the part of the path as written that does not exist yet). Throws when any of it
+    # cannot be read, which the caller turns into a refusal.
     $resolve = {
         param([string]$Spelled)
         $full = [IO.Path]::GetFullPath($Spelled)
         if ($full.Length -gt [IO.Path]::GetPathRoot($full).Length) { $full = $full.TrimEnd('\', '/') }
+        # Up past folders Windows reports as not there; anything it cannot say for certain stops it.
+        $e = $full
+        while ($e) {
+            $state = [MeforStoreAccessDirId]::State($e)
+            if ($state -eq 'folder') { break }
+            if ($state -ne 'missing') { throw "whether '$e' exists cannot be read" }
+            $e = [IO.Path]::GetDirectoryName($e)
+        }
+        if (-not $e) { throw "no existing folder on '$Spelled'" }
+        $tail = @(& $parts $full.Substring($e.Length))
+        $real = [MeforStoreAccessDirId]::Final($e)
+        if (-not $real) { throw "the final path of '$e' cannot be read" }
+        if ($real.StartsWith('\\?\UNC\')) { $real = '\\' + $real.Substring(8) }
+        elseif ($real.StartsWith('\\?\')) { $real = $real.Substring(4) }
         $out = @()
-        $p = $full
+        $p = $real
         while ($p) {
-            if (Test-Path -LiteralPath $p -PathType Container) {
-                $id = [MeforStoreAccessDirId]::Get($p)
-                if ($id) {
-                    # [char[]] explicitly: PowerShell 7 would bind a plain array to Split(string, ...).
-                    $rest = @($full.Substring($p.Length).Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries))
-                    $out += New-Object PSObject -Property @{ Id = $id; Rest = $rest }
-                }
-            }
+            $id = [MeforStoreAccessDirId]::Get($p)
+            if (-not $id) { throw "the ID of '$p' cannot be read" }
+            $rest = @(& $parts $real.Substring($p.Length)) + $tail
+            $out += New-Object PSObject -Property @{ Id = $id; Rest = $rest }
             $p = [IO.Path]::GetDirectoryName($p)
         }
         return $out
