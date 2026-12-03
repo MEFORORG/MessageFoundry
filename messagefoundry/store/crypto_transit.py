@@ -94,6 +94,7 @@ from messagefoundry.store.keyprovider_vault import (
     _build_client,
     _recorded_refusal,
     _vault_ca_kwargs,
+    build_client_or_refuse,
     checked_transit_key_name,
     is_transit_key_name,
     is_vault_bad_request,
@@ -1642,8 +1643,11 @@ def build_transit_cipher(
     addr, token = store_vault_hop()
     # The CA anchor is read once too, like the address and token, and handed to every thread's own
     # client (BACKLOG #5963). Not everything is: each build still reads the settings object, and
-    # hvac and requests read their own environment (at least proxies) as each client is made.
-    ca_kwargs = _vault_ca_kwargs(addr)
+    # hvac and requests read their own environment (at least proxies) as each client is made. It
+    # is read under the same conversion as the first client below (BACKLOG #4881), because the
+    # KEK provider reads it inside its build and converts what it raises.
+    cell = f"[store].cipher_provider={PROVIDER_NAME!r}"
+    ca_kwargs = build_client_or_refuse(lambda: _vault_ca_kwargs(addr), cell, keep_value_class=True)
 
     def build_client() -> Any:
         # One construction for the first client and for each thread's own (BACKLOG #5963), so every
@@ -1664,7 +1668,13 @@ def build_transit_cipher(
     # key", turning a configuration refusal into what reads as a connectivity failure. Fail-closed is
     # unchanged either way: both paths propagate and the cipher provider refuses to come up.
     # lazy hvac import; fails closed naming the [vault] extra
-    client = build_client()
+    #
+    # A ValueError, OSError or re.error from the build is raised as KeyProviderError, as the KEK
+    # provider's own build is (BACKLOG #4881): without that, each left this function raw. A
+    # ValueError keeps that class too, so `base.build_store_cipher`, this function's one caller,
+    # judges each as it did before; `build_client_or_refuse` says how. A later thread's build
+    # through `client_factory` meets the cipher's own build-failure handling instead.
+    client = build_client_or_refuse(build_client, cell, keep_value_class=True)
     try:
         # Startup connectivity + key-existence + key-TYPE check: read the key metadata (no crypto, no
         # secrets). This turns a mis-provisioned Vault into a refuse-to-start rather than a first-write

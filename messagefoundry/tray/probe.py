@@ -89,6 +89,29 @@ DEFAULT_TIMEOUT_S = 2.0
 #: which is the same layering reason ``apiclient`` duplicates its own bounds.
 MAX_PROBE_RESPONSE_BYTES = 1024 * 1024
 
+#: BACKLOG #1577, the residual: the only content coding a probe asks for, and the only one it reads,
+#: so :data:`MAX_PROBE_RESPONSE_BYTES` counts what arrived. A COPY of
+#: ``messagefoundry.apiclient.client._ACCEPT_ENCODING``, whose comment says why, for the layering
+#: reason the bound above gives; ``tests/test_b1577_reply_content_coding.py`` pins the two checks
+#: equal.
+_ACCEPT_ENCODING = "identity"
+
+
+def _is_content_coded(response: httpx.Response) -> bool:
+    """Whether ``response`` names any content coding but ``identity``, across every field. Never
+    for a reply with no body (a ``1xx``, ``204`` or ``304``, or ``Content-Length: 0``), which has no
+    coded bytes to inflate; the ``apiclient``'s copy says why."""
+    if response.status_code < 200 or response.status_code in (204, 304):
+        return False
+    if response.headers.get_list("content-length") == ["0"]:
+        return False
+    codings = {
+        coding.strip(" \t").lower()
+        for field in response.headers.get_list("content-encoding")
+        for coding in field.split(",")
+    }
+    return bool(codings - {"", "identity"})
+
 
 #: Every key the engine's tokenless ``GET /health`` carries (BACKLOG #1715).
 #:
@@ -188,10 +211,18 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     ``follow_redirects`` is passed explicitly rather than left to the client default. ``/ui`` answers
     ``303``; a followed redirect would turn it into the ``200`` login page and destroy the only
     signal :func:`classify_ui` reads.
+
+    The request asks for :data:`_ACCEPT_ENCODING` whatever ``client`` was built with, and a reply in
+    any other content coding comes back ``None`` with its status, unread, as an oversized one does,
+    so ``/health`` reads it as not the engine's and ``/ui`` is decided by its status alone. So the
+    bytes counted are the bytes that arrived (BACKLOG #1577). That connection is closed rather than
+    drained, so the next probe connects afresh.
     """
-    request = client.build_request("GET", path)
+    request = client.build_request("GET", path, headers={"Accept-Encoding": _ACCEPT_ENCODING})
     response = client.send(request, stream=True, follow_redirects=False)
     try:
+        if _is_content_coded(response):
+            return response.status_code, None
         chunks: list[bytes] = []
         total = 0
         for chunk in response.iter_bytes():
@@ -393,6 +424,9 @@ def make_probe_client(
         base_url=engine_url.rstrip("/"),
         timeout=timeout,
         follow_redirects=False,
+        # BACKLOG #1577. :func:`_get_bounded` sets it on each request too; this keeps it on a read
+        # a future probe makes some other way.
+        headers={"Accept-Encoding": _ACCEPT_ENCODING},
         verify=pinned if pinned is not None else build_verify(engine_url, cacert),
         # BACKLOG #300: never through a web proxy. httpx would read HTTPS_PROXY, ALL_PROXY and the
         # Windows system proxy, without that proxy's local-address bypass, and would run the TLS

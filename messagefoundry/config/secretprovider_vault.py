@@ -36,8 +36,10 @@ from typing import TYPE_CHECKING, Any
 
 from messagefoundry.config.secretprovider import SecretProviderError, log_import_failure
 from messagefoundry.config.tls_policy import (
+    VAULT_CLIENT_BUILD_ERRORS,
     InsecureHopRefused,
     assert_hvac_tls_suites,
+    vault_client_build_text,
     vault_client_verify_kwargs,
     vault_hop_refusal_text,
 )
@@ -292,13 +294,31 @@ class VaultSecretProvider:
         # from Vault KV" — turning a configuration refusal into what reads as a connectivity failure,
         # the same mistake ADR 0180 records for the LDAPS site. Fail-closed is unchanged either way:
         # both paths propagate and the subsystem refuses to come up.
-        client = _build_client(
-            addr,
-            token,
-            revocation_attested=self._settings.vault_revocation_attested,
-            posture=self._posture,
-            revocation_reason=self._settings.vault_revocation_attested_reason,
-        )
+        #
+        # Its own try instead (BACKLOG #4881), as the store's KEK provider has: each of
+        # VAULT_CLIENT_BUILD_ERRORS left this method raw, past a caller's arm for this provider's
+        # type. Worded as the store's are. A SecretProviderError from the build is not caught, and
+        # nor is an InsecureHopRefused, which callers already name by its own class
+        # (provision-admin keeps a marked one's text).
+        refusal: str | None = None
+        try:
+            client = _build_client(
+                addr,
+                token,
+                revocation_attested=self._settings.vault_revocation_attested,
+                posture=self._posture,
+                revocation_reason=self._settings.vault_revocation_attested_reason,
+            )
+        except InsecureHopRefused:
+            raise
+        except VAULT_CLIENT_BUILD_ERRORS as exc:
+            refusal = (
+                f"[secrets].provider={_EXTRA!r}: the Vault client could not be built: "
+                f"{vault_client_build_text(exc, _VAULT_KV_CONNECTOR)}"
+            )
+        if refusal is not None:
+            # Raised outside the handler, so a codec error's bytes do not ride along as context.
+            raise SecretProviderError(refusal)
         try:
             # read_secret_version returns {'data': {'data': {<field>: <value>, ...}, 'metadata': {...}}}.
             response: Any = client.secrets.kv.v2.read_secret_version(path=path, mount_point=mount)
