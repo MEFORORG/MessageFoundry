@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -148,12 +149,33 @@ def load_protected_key(path: str | Path) -> str:
 
     Every command that opens the store reads the key here, so this is where a key file a broad
     group can read or change is WARNED about, whatever the command (vault BACKLOG #2601). Each file
-    is checked once in a process, after the key has unprotected. ``serve`` and ``supervise`` know
-    ``[security].enforcement``, so under ``enforce`` they refuse such a file before they open the
-    store."""
-    from messagefoundry.restricted_file import broad_access_problem
+    is checked once in a process, before it is read, so the warning is given even when the read or
+    the unprotect then fails (vault BACKLOG #4708), off Windows too, where the unprotect then
+    refuses for want of DPAPI, though there an answer typed ``UncheckedProblem``, such as an unread
+    mount table, is not warned of (other answers, findings and plain-text could-not-examine answers
+    alike, still are); a file that does not exist is not checked, and the read says it is
+    missing. ``serve`` and
+    ``supervise`` know ``[security].enforcement``, so under ``enforce`` they refuse such a file
+    before they open the store."""
+    from messagefoundry.restricted_file import UncheckedProblem, broad_access_problem
 
     p = Path(path)
+    # The check before the read, which follows a link. It only warns, so the read still runs.
+    if str(p) not in _checked_key_files and os.path.lexists(p):
+        _checked_key_files.add(str(p))
+        problem = broad_access_problem(p)
+        # Off Windows the unprotect refuses next, so an answer that found nothing, only that the
+        # check could not be completed (such as an unread mount table), is not warned of as "not
+        # restricted" right before that refusal.
+        if sys.platform != "win32" and isinstance(problem, UncheckedProblem):
+            problem = None
+        if problem is not None:
+            _log.warning(
+                "the store key file named by [store].encryption_key_file is not restricted: %s. "
+                "Restrict it to the account the engine runs as, SYSTEM and Administrators, in a "
+                "folder no broad group may delete a file in, with no junction or link on its path, or folder holding or above one, that an account the check does not trust can change (it trusts at least SYSTEM and Administrators, and the engine's own account unless it is Local service or Network service, or cannot be read).",
+                problem,
+            )
     try:
         blob = p.read_bytes()
     except OSError as exc:
@@ -168,15 +190,4 @@ def load_protected_key(path: str | Path) -> str:
             f"encryption_key_file {p} unprotected to bytes that are not ASCII, so it does not hold "
             "a base64 store key; write it again with `messagefoundry protect-key`"
         )
-    key = plain.decode("ascii").strip()
-    if str(p) not in _checked_key_files:
-        _checked_key_files.add(str(p))
-        problem = broad_access_problem(p)
-        if problem is not None:
-            _log.warning(
-                "the store key file named by [store].encryption_key_file is not restricted: %s. "
-                "Restrict it to the account the engine runs as, SYSTEM and Administrators, in a "
-                "folder no broad group may delete a file in, with no junction or link on its path, or folder holding or above one, that an account the check does not trust can change (it trusts at least SYSTEM and Administrators, and the engine's own account unless it is Local service or Network service, or cannot be read).",
-                problem,
-            )
-    return key
+    return plain.decode("ascii").strip()

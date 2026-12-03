@@ -723,7 +723,8 @@ class AlertSink(Protocol):
         id>``, the key :meth:`approval_too_early` uses, ``approval:<approval id>:resolve`` for a
         resolution's lost provenance row (vault BACKLOG #3438), and ``approval:listing`` for a lost
         ``approval.standing_shown`` row, which belongs to a listing rather than to one request
-        (vault BACKLOG #3747). ``POST /config/reload`` uses
+        (vault BACKLOG #3747), and ``approval:<approval id>:seal-check`` for a lost
+        ``approval.seal_check_unavailable`` row (vault BACKLOG #8202). ``POST /config/reload`` uses
         ``config_reload:inline`` when it loses the ``config_reload_attempted`` row it writes before
         an ungated reload, and then refuses the reload with 503 (vault BACKLOG #2254). The IdP
         step-up return's audit budget uses ``step_up_return:audit_budget:<action>`` when its

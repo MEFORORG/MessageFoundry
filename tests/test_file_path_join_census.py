@@ -722,6 +722,13 @@ SITES: dict[str, Site] = {
         "can reach the join (vault BACKLOG #2595).",
         "messagefoundry/engine_secrets.py::open_secrets_directory",
     ),
+    "messagefoundry/engine_secrets.py::_link_above": Site(
+        1,
+        REVIEWED,
+        "Rebuilds the operator's own MEFOR_SECRETS_DIRECTORY path one of its own parts at a time, "
+        "from its anchor down, to lstat each folder above it; it adds no part the path lacks and "
+        "opens nothing (vault BACKLOG #4708).",
+    ),
     "messagefoundry/restricted_file.py::_posix_parent": Site(
         1,
         INTERNAL,
@@ -944,6 +951,13 @@ SITES: dict[str, Site] = {
     "messagefoundry/pipeline/dr_backup.py::_verify_in_staging": Site(
         1, INTERNAL, "A fixed name in a staging directory this module made."
     ),
+    "messagefoundry/pipeline/dr_backup.py::_open_where_no_link_can_be": Site(
+        1,
+        OPERATOR,
+        "A config file's parts below the operator's config directory, as the archive walk listed "
+        "them, joined to that directory resolved, and opened by name only where its volume "
+        "reports it holds no reparse points (vault BACKLOG #6573).",
+    ),
     "messagefoundry/pipeline/dr_backup.py::_walk_unfollowed": Site(
         1,
         OPERATOR,
@@ -1072,6 +1086,9 @@ SITES: dict[str, Site] = {
         1, OPERATOR, "Parts of the operator's archive directory below the watch root."
     ),
     "messagefoundry/transports/file.py::_win_open_confined": Site(
+        1, GUARDED, _CONFINED, "messagefoundry/transports/file.py::_listed_parts"
+    ),
+    "messagefoundry/transports/file.py::_win_open_confined_rechecked": Site(
         1, GUARDED, _CONFINED, "messagefoundry/transports/file.py::_listed_parts"
     ),
     "messagefoundry/transports/remotefile.py::RemoteFileDestination._unique": Site(
