@@ -2297,9 +2297,9 @@ async def probe_tcp_reachable(
     cert, an untrusted CA, an expired chain or a hostname mismatch, so it reports the partner
     reachable and the first real delivery finds the break instead.
 
-    ``None`` (the default) keeps the plaintext probe. That is the honest posture for a connector
-    with no TLS to speak — raw TCP and X12 have no ``tls`` parameter at all — where the plaintext
-    socket *is* the hop, gated separately by :class:`InsecureHopGuard` at construction.
+    ``None`` (the default) keeps the plaintext probe. That is the honest posture for a hop with no
+    TLS to speak, such as a raw-TCP or X12 destination with ``tls`` off, where the plaintext socket
+    *is* the hop, gated separately by :class:`InsecureHopGuard` at construction.
 
     It stays a **no-data** probe either way: under TLS the handshake is all that crosses and no
     application byte is ever sent. There is deliberately no plaintext retry when the handshake

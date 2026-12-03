@@ -1802,9 +1802,7 @@ count is above `0` (vault BACKLOG #2613).
   not in that exception: it crosses its cleartext leg under this declaration, as the
   [credential rule](#no-escape-sends-a-credential-to-an-unverified-peer) says.
 - **When acceptable:** a peer that genuinely cannot do TLS — vendor firmware that predates it, or a
-  transport with no TLS support at all. For `Tcp()` and `X12()` the declaration is **permanent and
-  structural**: those connectors have no `tls` parameter, so there is nothing to migrate to
-  (BACKLOG #311). For MLLP / HTTP / DICOM / SMTP / FTP it should be **transitional** — it names work to
+  transport with no TLS support at all. For MLLP / HTTP / DICOM / SMTP / FTP / TCP / X12 it should be **transitional** — it names work to
   be done, and it should disappear when the peer gains TLS.
 - **Do not use it to describe a hop that *is* secure.** If a proxy terminates TLS in front of the hop, or
   the segment is genuinely isolated, that is a different claim entirely — `tls_hop_attested`, which ALLOWs

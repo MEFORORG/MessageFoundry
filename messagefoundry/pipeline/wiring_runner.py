@@ -16965,8 +16965,8 @@ def check_inbound_revocation(
     revocation-checking PKI outside the engine covers these certificates.
 
     Applies only where an mTLS listener exists: MLLP (which also serves the inbound HTTP listener),
-    HTTP and DIMSE. Raw TCP/X12 have no TLS option at all, so they cannot have a client certificate
-    to revoke."""
+    HTTP and DIMSE. Raw TCP/X12 listeners have no TLS (their outbound alone takes it, BACKLOG #311),
+    so they cannot have a client certificate to revoke."""
     if source.type not in (ConnectorType.MLLP, ConnectorType.HTTP, ConnectorType.DIMSE):
         return
     settings = source.settings
