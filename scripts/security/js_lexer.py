@@ -17,6 +17,27 @@ verdict :func:`strict_verdicts` gives to judge each token only this view finds.
 
 from __future__ import annotations
 
+import re
+
+# The scanner matches each run below at once, where it once stepped one character per loop. Each
+# stops where that loop stopped. ``[\w$]`` is exactly ``str.isalnum()`` or ``_$`` on every code
+# point (``tests/test_crypto_inventory_scanner.py`` checks all of them).
+#: Identifier characters.
+_WORD_RUN = re.compile(r"[\w$]+")
+#: Characters that are code one by one and change nothing but ``prev``: no quote, no identifier
+#: character, no ``/`` and no brace.
+_PLAIN_RUN = re.compile(r"[^\w$'\"`/{}]+")
+#: A quoted literal's body after its opening quote, up to the character that ends it: the same
+#: quote, or a newline for any quote but a backtick. A backslash takes the next character, newline
+#: included, so only a backslash that is the source's last character stops a match.
+_QUOTED_BODY = {
+    "'": re.compile(r"[^'\n\\]*(?:\\[\s\S][^'\n\\]*)*"),
+    '"': re.compile(r'[^"\n\\]*(?:\\[\s\S][^"\n\\]*)*'),
+    "`": re.compile(r"[^`\\]*(?:\\[\s\S][^`\\]*)*"),
+}
+#: A template literal's text, up to a backtick or a ``${``, with the same backslash rule.
+_TEMPLATE_TEXT = re.compile(r"[^`\\$]*(?:(?:\\[\s\S]|\$(?!\{))[^`\\$]*)*")
+
 #: Characters after which a ``/`` opens a regex literal rather than dividing.
 _REGEX_OPENERS = frozenset("(,=:[!&|?{};+-*%<>~^")
 #: Keywords after which a ``/`` opens a regex literal too (``return /x/.test(s)``).
@@ -86,10 +107,34 @@ def strict_verdicts(first: str, second: str) -> str:
     if first == second:
         return first
     both = (CODE, LITERAL)
+
+    def merge(a_part: str, b_part: str) -> str:
+        return "".join(
+            a if a == b else LITERAL if a in both and b in both else CONTINUED
+            for a, b in zip(a_part, b_part, strict=True)
+        )
+
+    if len(first) != len(second):
+        return merge(first, second)  # raises, as zip's strict check always has
+    # Two scans of one source mostly agree, and where a block agrees every verdict in it is kept
+    # as it is, so only a block that differs is merged one character at a time. The scans differ
+    # inside template holes, which are short and spread through a file, so blocks are short too.
+    step = 64
     return "".join(
-        a if a == b else LITERAL if a in both and b in both else CONTINUED
-        for a, b in zip(first, second, strict=True)
+        a_block if a_block == b_block else merge(a_block, b_block)
+        for a_block, b_block in (
+            (first[at : at + step], second[at : at + step]) for at in range(0, len(first), step)
+        )
     )
+
+
+def _match_end(run: re.Pattern[str], source: str, start: int) -> int:
+    """Where ``run`` stops matching from ``start``. Every run the scanner uses either may match
+    nothing or is called where its first character matches, so a miss is a scanner bug."""
+    match = run.match(source, start)
+    if match is None:
+        raise AssertionError(f"js_lexer: {run.pattern!r} did not match at {start}")
+    return match.end()
 
 
 def _raw_backtick(source: str, start: int, end: int) -> bool:
@@ -133,17 +178,13 @@ def _scan(source: str, *, with_verdicts: bool, holes: bool) -> tuple[str, str]:
     def template_text(start: int) -> tuple[int, bool]:
         """Template text from ``start``: ``(end, opens_hole)``, ``end`` just past the closing
         backtick or the ``${`` that opens a hole, or the end of the source."""
-        j = start
-        while j < n:
-            if source[j] == "\\":
-                j += 2
-            elif source[j] == "`":
-                return j + 1, False
-            elif source[j] == "$" and source[j + 1 : j + 2] == "{":
-                return j + 2, True
-            else:
-                j += 1
-        return n, False
+        j = _match_end(_TEMPLATE_TEXT, source, start)
+        stop = source[j : j + 1]
+        if stop == "`":
+            return j + 1, False
+        if stop == "$":  # the text stops at a ``$`` only where a ``{`` follows it
+            return j + 2, True
+        return n, False  # the end of the source, or a backslash that is its last character
 
     while i < n:
         char, nxt = source[i], source[i + 1 : i + 2]
@@ -167,15 +208,25 @@ def _scan(source: str, *, with_verdicts: bool, holes: bool) -> tuple[str, str]:
             open_holes[-1][0] += 1 if char == "{" else -1
         if char in "'\"`":
             kind = LITERAL
-            while end < n and source[end] != char and (char == "`" or source[end] != "\n"):
-                end += 2 if source[end] == "\\" else 1
+            end = _match_end(_QUOTED_BODY[char], source, end)
+            if source[end : end + 1] == "\\":  # the source's last character
+                end += 2
             end += 1
         elif char.isalnum() or char in "_$":
-            while end < n and (source[end].isalnum() or source[end] in "_$"):
-                end += 1
+            end = _match_end(_WORD_RUN, source, i)
             emit(source[i:end], CODE)
             # A property named like a keyword (``obj.in``) is an operand, so a / after it divides.
             prev = "x" if i and source[i - 1] == "." else source[i:end]
+            i = end
+            continue
+        elif char not in "/{}":
+            # What one loop per character gave the run before: code, one verdict per character
+            # with a newline kept, and ``prev`` set to the last character that is not whitespace.
+            end = _match_end(_PLAIN_RUN, source, i)
+            emit(source[i:end], CODE)
+            last = source[i:end].rstrip()
+            if last:
+                prev = last[-1]
             i = end
             continue
         elif char == "/" and nxt in ("/", "*"):
@@ -204,7 +255,6 @@ def _scan(source: str, *, with_verdicts: bool, holes: bool) -> tuple[str, str]:
                 kind, end = CODE, i
             end += 1
         emit(source[i:end], kind)
-        if not char.isspace():
-            prev = char
+        prev = char  # a quote, a ``/`` or a brace: whitespace is a plain run above
         i = end
     return "".join(out), "".join(verdicts)

@@ -36,8 +36,13 @@ package (``scripts/`` has no ``__init__``), so load it standalone by file path l
 from __future__ import annotations
 
 import ast
+import gc
 import importlib.util
+import inspect
+import random
 import re
+import sys
+from collections import Counter
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -2499,3 +2504,375 @@ def test_a_weak_call_marked_not_code_names_both_remedies(tmp_path: Path) -> None
     weak = [v for v in gate.check_non_python_randomness(repo)[0] if "WEAK randomness" in v]
     assert len(weak) == 1 and "Math.random (not code)" in weak[0], weak
     assert "THE RESIDUAL" in weak[0] and "only if it is prose, reword" in weak[0], weak
+
+
+# --- The hook's cost, pinned by structure and not by a clock ------------------------------------
+# The crypto-inventory pre-commit hook runs on every commit, so how much work one run does is
+# pinned here as counts. The speedups that made these true must not change a verdict, so the
+# tests after the first check each fast path against the slower one it replaced.
+
+
+def test_one_gate_run_parses_each_python_file_once_and_walks_each_tree_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate()
+    ops = gate.crypto_operations
+    package = tmp_path / "costpkg"
+    package.mkdir()
+    sources = {
+        "a.py": "import hashlib\n\n\ndef h():\n    return hashlib.sha256()\n",
+        "b.py": "from costpkg.a import h\n\n\ndef g():\n    return h()\n",
+        "c.py": "import ssl\n\nctx = ssl.create_default_context()\nctx.check_hostname = True\n",
+    }
+    for name, text in sources.items():
+        (package / name).write_text(text, encoding="utf-8")
+
+    parsed: Counter[str] = Counter()
+    walked: list[ast.AST] = []
+    indexed: list[ast.Module] = []
+    rewalked: list[ast.Module] = []
+    real_parse, real_children = ast.parse, ast.iter_child_nodes
+    # Read with a default so the code before ``_index`` existed fails this test by assertion,
+    # not by AttributeError: it then counts no index call at all.
+    real_index, real_owners = getattr(ops, "_index", None), ops._enclosing_functions
+
+    def counting_parse(source: Any, *args: Any, **kwargs: Any) -> Any:
+        parsed[source] += 1
+        return real_parse(source, *args, **kwargs)
+
+    def counting_children(node: ast.AST) -> Any:
+        walked.append(node)
+        return real_children(node)
+
+    def counting_index(tree: ast.Module) -> Any:
+        indexed.append(tree)
+        assert real_index is not None
+        return real_index(tree)
+
+    def counting_owners(tree: ast.Module) -> dict[int, str]:
+        rewalked.append(tree)
+        return real_owners(tree)
+
+    monkeypatch.setattr(ast, "parse", counting_parse)
+    monkeypatch.setattr(ast, "iter_child_nodes", counting_children)
+    monkeypatch.setattr(ops, "_index", counting_index, raising=False)
+    monkeypatch.setattr(ops, "_enclosing_functions", counting_owners)
+
+    # CONTROL: every counter is live, so a zero below is the gate's and not a dead patch.
+    ops._enclosing_functions(real_parse("def f():\n    pass\n"))
+    list(ast.walk(ast.parse("x = 1\n")))
+    if real_index is not None:
+        ops._index(real_parse("x = 1\n"))
+    assert parsed and walked and rewalked and (indexed or real_index is None)
+    parsed.clear()
+    walked.clear()
+    indexed.clear()
+    rewalked.clear()
+
+    assert gate.main(["--package", str(package)]) in (0, 1)
+    # Each file is read and parsed ONCE per run, for both Python arms. Before, --package parsed
+    # every file twice, once for the import arm and once for the operation arm.
+    assert [parsed[text] for text in sources.values()] == [1, 1, 1], parsed
+    # Each tree is walked once, by the gate's own index. No pass re-walks a module, or any of its
+    # statements, through ``ast.walk``, and the owner map comes from the index, not a walk of every
+    # function per reading. What is still walked is expressions: a crypto call's arguments, for
+    # the algorithm they name. Only a module with a PEP 562 ``__getattr__`` takes a statement
+    # walk, and neither the fixture nor the gate's own positive control has one.
+    statements = [type(node).__name__ for node in walked if isinstance(node, (ast.mod, ast.stmt))]
+    assert statements == [], Counter(statements)
+    assert walked, "the argument walk should still be counted, or the counter is dead"
+    assert rewalked == [], f"{len(rewalked)} owner-map walks"
+    planted = {id(tree) for tree in indexed}
+    assert len(indexed) == len(planted) == len(sources) + len(gate._SELF_TEST_SOURCES), indexed
+
+
+def _isinstance_types(function: Any, module: ModuleType) -> set[type]:
+    """Every type ``function`` tests a variable named ``node`` against with ``isinstance``, other
+    than through ``_SCOPED_NODES``, the tuple these tests check against what the branches test."""
+    found: set[type] = set()
+
+    def resolve(expr: ast.expr) -> None:
+        if isinstance(expr, ast.Tuple):
+            for element in expr.elts:
+                resolve(element)
+        elif isinstance(expr, ast.Starred):
+            resolve(expr.value)
+        elif isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            assert expr.value.id == "ast", ast.unparse(expr)
+            found.add(getattr(ast, expr.attr))
+        elif isinstance(expr, ast.Name):
+            named = getattr(module, expr.id)
+            found.update(named if isinstance(named, tuple) else (named,))
+        else:
+            raise AssertionError(f"unread isinstance argument {ast.unparse(expr)}")
+
+    for call in ast.walk(ast.parse(inspect.getsource(function).strip())):
+        if (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "isinstance"
+            and isinstance(call.args[0], ast.Name)
+            and call.args[0].id == "node"
+            and not (isinstance(call.args[1], ast.Name) and call.args[1].id == "_SCOPED_NODES")
+        ):
+            resolve(call.args[1])
+    return found
+
+
+def test_each_hand_kept_node_type_list_names_exactly_the_types_its_readers_test() -> None:
+    # The speedups keep three tuples of AST node types: the nodes the scope-aware reading does more
+    # for than walk past, and the import and assignment statements the index collects. Each must
+    # name exactly what its readers' own ``isinstance`` tests name, or a node type dropped from one
+    # silently stops being read. The readers are parsed here, so an entry dropped from a tuple, or a
+    # branch added to a reader without one, reds this.
+    ops = _gate().crypto_operations
+    scoped = _isinstance_types(ops.scoped_bindings, ops)
+    assert {ast.Name, ast.ClassDef, ast.Lambda, ast.ImportFrom} <= scoped  # the parse reads them
+    assert set(ops._SCOPED_NODES) == scoped
+    imports = _isinstance_types(ops._import_bindings, ops)
+    assert set(ops._IMPORT_NODES) == imports == {ast.Import, ast.ImportFrom}
+    assigns = _isinstance_types(ops._posture_targets, ops)
+    assert set(ops._ASSIGN_NODES) == assigns == {ast.Assign, ast.AnnAssign, ast.AugAssign}
+    # The pass that reads the index's op_nodes tests no type the index does not collect, so a
+    # branch added there for another node type reds here rather than never running.
+    assert _isinstance_types(ops._direct_operations, ops) == {ast.Call, *ops._ASSIGN_NODES}
+    # What the index collects is what a full walk filtered by those types gives, in walk order,
+    # and its owner of each collected node is the one the per-function walk gives.
+    source = _SCOPE_FIXTURE
+    tree = ast.parse(source)
+    module = ops.parse_sources({"messagefoundry/fx.py": source})[0]
+    walk = list(ast.walk(module.tree))
+    assert [type(n) for n in module.nodes] == [type(n) for n in walk]
+    assert all(a is b for a, b in zip(module.nodes, walk, strict=True))
+    assert module.import_nodes == [n for n in walk if isinstance(n, (ast.Import, ast.ImportFrom))]
+    assert module.calls == [n for n in walk if isinstance(n, ast.Call)]
+    assert module.op_nodes == [
+        n for n in walk if isinstance(n, (ast.Call, ast.Assign, ast.AnnAssign, ast.AugAssign))
+    ]
+    owners = ops._enclosing_functions(module.tree)
+    assert module.owners == {id(n): owners[id(n)] for n in module.op_nodes if id(n) in owners}
+    assert len(module.owners) > 3 and len(module.op_nodes) > len(module.owners)
+    # A module built without the index derives the same lists from its nodes.
+    rebuilt = ops.ParsedModule(
+        path=module.path,
+        mod=module.mod,
+        tree=tree,
+        nodes=list(ast.walk(tree)),
+        aliases={},
+        local_defs=set(),
+        functions=set(),
+    )
+    assert [type(n) for n in rebuilt.op_nodes] == [type(n) for n in module.op_nodes]
+    assert [type(n) for n in rebuilt.import_nodes] == [type(n) for n in module.import_nodes]
+
+
+#: Every binding shape the scope-aware reading treats specially, plus a call and an assignment in
+#: each kind of place an owner is taken from.
+_SCOPE_FIXTURE = (
+    "import hashlib\nfrom os import urandom as u\n"
+    "async def af(x=hashlib.md5(), *a, k=u(1), **kw) -> hashlib.sha1:\n"
+    "    global g\n    import hmac as g\n"
+    "    async with x as y:\n        pass\n"
+    "    return [hashlib.sha256(i) for i in a], {i: i for i in a}, (lambda q: q.sign())(x)\n"
+    "def outer():\n    import ssl\n    def inner():\n        nonlocal ssl\n"
+    "        ssl.verify_mode = 1\n    try:\n        pass\n    except ImportError as e:\n"
+    "        ctx: int = ssl.create_default_context()\n        ctx.options |= 4\n"
+    "    return {hashlib.sha224(i) for i in []}, (hashlib.md5(i) for i in [] if i)\n"
+    "class C:\n    import secrets\n    z = secrets.token_hex()\n    def m(self):\n"
+    "        return secrets.token_hex()\n"
+    "type T = int\nw = hashlib.blake2b()\n"
+)
+
+
+def test_the_scope_aware_reading_is_unchanged_when_every_node_takes_the_slow_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The reading skips the isinstance chain for a node of none of _SCOPED_NODES' types. With every
+    # type sent down the chain instead, it must read every name and import the same.
+    ops = _gate().crypto_operations
+    tree = ast.parse(_SCOPE_FIXTURE)
+    fast = ops.scoped_bindings(tree, "messagefoundry.fx", False)
+    monkeypatch.setattr(ops, "_SCOPED_NODES", (ast.AST,))
+    slow = ops.scoped_bindings(tree, "messagefoundry.fx", False)
+    assert fast == slow
+    # The fixture resolves names, reaches the module, and exports.
+    assert fast[0] and fast[1] and fast[2]
+    # CONTROL: a tuple missing one branch's type changes the reading, so the comparison can fail.
+    every = _isinstance_types(ops.scoped_bindings, ops)
+    monkeypatch.setattr(ops, "_SCOPED_NODES", tuple(t for t in every if t is not ast.Global))
+    assert ops.scoped_bindings(tree, "messagefoundry.fx", False) != fast
+
+
+def test_the_lexer_runs_match_the_per_character_tests_on_every_code_point() -> None:
+    # js_lexer matches identifier and plain-code runs with a regex where it once tested one
+    # character at a time. That is the same only if the classes agree on every code point.
+    lexer = _gate().js_lexer
+    word_run, plain_run = lexer._WORD_RUN, lexer._PLAIN_RUN
+    words = 0
+    for code in range(sys.maxunicode + 1):
+        char = chr(code)
+        is_word = char.isalnum() or char in "_$"
+        words += is_word
+        assert (word_run.fullmatch(char) is not None) is is_word, hex(code)
+        assert (plain_run.fullmatch(char) is not None) is (not is_word and char not in "'\"`/{}"), (
+            hex(code)
+        )
+        # A plain run sets ``prev`` to its last character ``rstrip`` keeps, where the
+        # per-character loop skipped each character ``isspace`` called whitespace.
+        assert (char.rstrip() == "") is char.isspace(), hex(code)
+    assert 0 < words < sys.maxunicode
+
+
+def _old_quoted_end(source: str, i: int) -> int:
+    """The quoted-literal loop js_lexer ran before its body became a regex, verbatim."""
+    char, n, end = source[i], len(source), i + 1
+    while end < n and source[end] != char and (char == "`" or source[end] != "\n"):
+        end += 2 if source[end] == "\\" else 1
+    return end + 1
+
+
+def _old_template_text(source: str, start: int) -> tuple[int, bool]:
+    """The template-text loop js_lexer ran before it became a regex, verbatim."""
+    j, n = start, len(source)
+    while j < n:
+        if source[j] == "\\":
+            j += 2
+        elif source[j] == "`":
+            return j + 1, False
+        elif source[j] == "$" and source[j + 1 : j + 2] == "{":
+            return j + 2, True
+        else:
+            j += 1
+    return n, False
+
+
+def test_the_literal_runs_end_where_the_per_character_loops_ended() -> None:
+    lexer = _gate().js_lexer
+    rng = random.Random(1164)
+    alphabet = ["a", " ", "\\", "\n", "'", '"', "`", "$", "{", "}", "\u2028"]
+    checked = 0
+    for _ in range(20000):
+        source = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 12)))
+        for i, char in enumerate(source):
+            if char in "'\"`":
+                end = lexer._match_end(lexer._QUOTED_BODY[char], source, i + 1)
+                end = (end + 2 if source[end : end + 1] == "\\" else end) + 1
+                assert end == _old_quoted_end(source, i), repr(source)
+                checked += 1
+            # What js_lexer's ``template_text`` makes of where the run stops.
+            scanned = lexer._match_end(lexer._TEMPLATE_TEXT, source, i)
+            stop = source[scanned : scanned + 1]
+            if stop == "`":
+                new = (scanned + 1, False)
+            elif stop == "$":
+                new = (scanned + 2, True)
+            else:
+                new = (len(source), False)
+            assert new == _old_template_text(source, i), repr(source)
+    assert checked > 10000  # the trailing-backslash and escaped-newline cases are in there too
+
+
+def test_strict_verdicts_by_block_is_the_per_character_merge() -> None:
+    lexer = _gate().js_lexer
+    both = (lexer.CODE, lexer.LITERAL)
+
+    def per_character(a: str, b: str) -> str:
+        return "".join(
+            x if x == y else lexer.LITERAL if x in both and y in both else lexer.CONTINUED
+            for x, y in zip(a, b, strict=True)
+        )
+
+    rng = random.Random(5578)
+    for size in (1, 63, 64, 65, 129, 4097, 20000):
+        first = "".join(rng.choice("clt#\n") for _ in range(size))
+        second = list(first)
+        for _ in range(rng.randint(1, 6)):
+            at = rng.randrange(size)
+            second[at] = rng.choice([v for v in "clt#\n" if v != first[at]])
+        changed = "".join(second)
+        assert changed != first  # CONTROL: a block differs, so the per-block merge runs
+        assert lexer.strict_verdicts(first, changed) == per_character(first, changed)
+    assert lexer.strict_verdicts("", "") == ""
+    with pytest.raises(ValueError):
+        lexer.strict_verdicts("c" * 5000, "l" * 5001)
+
+
+def test_the_randomness_screen_drops_no_line_a_pattern_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate = _gate()
+    patterns = (*gate.STRONG_RANDOMNESS_PATTERNS.values(), *gate.WEAK_RANDOMNESS_PATTERNS.values())
+    screen = gate._any_match_screen(patterns)
+    assert screen is not None, "the real tables should be screened"
+    rng = random.Random(1172)
+    pieces = [
+        "randomBytes",
+        "Math",
+        ".",
+        "random",
+        " ",
+        "(",
+        "x",
+        "$",
+        "_",
+        "\t",
+        "getRandomValues",
+    ]
+    pieces += ["randomUUID", "randomInt", "randomFillSync", "pseudoRandomBytes", "\n", "/"]
+    hits = 0
+    for _ in range(20000):
+        line = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 8)))
+        anyone = any(p.search(line) for p in patterns)
+        hits += anyone
+        assert (screen.search(line) is not None) is anyone, repr(line)
+    assert hits > 500  # both answers are well represented (about 730 of 20000 lines match)
+    # A table the screen cannot stand in for exactly gets none.
+    assert gate._any_match_screen((re.compile(r"(a)\1"), re.compile("b"))) is None
+    assert gate._any_match_screen((re.compile("a", re.I), re.compile("b"))) is None
+    assert gate._any_match_screen((re.compile("a # x", re.X),)) is None
+    assert gate._any_match_screen((re.compile("(?i)a"),)) is None  # a global flag mid-pattern
+    assert gate._any_match_screen(()) is None
+    # On the real corpus, screened and unscreened views agree, file by file.
+    texts = [
+        path.read_text(encoding="utf-8")
+        for root in gate.NON_PYTHON_WALK_ROOTS
+        for path in gate.non_python_sources(_ROOT / root)
+    ]
+    screened = [gate.randomness_token_views(text) for text in texts]
+    monkeypatch.setattr(gate, "_any_match_screen", lambda _patterns: None)
+    assert screened == [gate.randomness_token_views(text) for text in texts]
+    assert any(found for found, _ in screened)
+
+
+def test_main_pauses_the_garbage_collector_and_restores_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate()
+    package = tmp_path / "gcpkg"
+    package.mkdir()
+    (package / "x.py").write_text("x = 1\n", encoding="utf-8")
+    seen: list[bool] = []
+    real = gate._main
+
+    def spy(argv: list[str] | None) -> int:
+        seen.append(gc.isenabled())
+        return int(real(argv))
+
+    monkeypatch.setattr(gate, "_main", spy)
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        gate.main(["--package", str(package)])
+        assert seen == [False] and gc.isenabled()
+        # Restored when the run raises, too: argparse exits on a bad flag.
+        with pytest.raises(SystemExit):
+            gate.main(["--no-such-flag"])
+        assert gc.isenabled()
+        gc.disable()
+        gate.main(["--package", str(package)])
+        assert not gc.isenabled()  # a caller's own setting is left as it was
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()

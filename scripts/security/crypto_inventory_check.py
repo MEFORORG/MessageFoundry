@@ -118,6 +118,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
+import gc
 import re
 import sys
 from collections.abc import Callable, Iterable
@@ -2296,11 +2298,21 @@ def python_sources(package: Path) -> list[Path]:
 
 def discover(package: Path) -> dict[str, frozenset[str]]:
     """Map repo-relative module path -> crypto modules it actually imports (only files that use crypto)."""
+    return import_arm(
+        (path.relative_to(package.parent).as_posix(), ast.walk(ast.parse(path.read_text("utf-8"))))
+        for path in python_sources(package)
+    )
+
+
+def import_arm(modules: Iterable[tuple[str, Iterable[ast.AST]]]) -> dict[str, frozenset[str]]:
+    """The import arm over ``(repo-relative path, the module's nodes)``: each file's crypto trigger
+    tokens, for the files with any. :func:`discover` and the gate's run both read it here; the
+    run hands it each module's import nodes from the parse the operation arm shares."""
     out: dict[str, frozenset[str]] = {}
-    for path in python_sources(package):
-        mods = crypto_imports_in(path.read_text(encoding="utf-8"))
+    for relpath, nodes in modules:
+        mods = crypto_imports_in_nodes(nodes)
         if mods:
-            out[path.relative_to(package.parent).as_posix()] = frozenset(mods)
+            out[relpath] = frozenset(mods)
     return out
 
 
@@ -2681,9 +2693,50 @@ def _randomness_line_tokens(line: str, verdicts: str | None) -> tuple[set[str], 
     return found, confirmed
 
 
+@functools.lru_cache(maxsize=8)
+def _any_match_screen(patterns: tuple[re.Pattern[str], ...]) -> re.Pattern[str] | None:
+    """One pattern that finds a match in a string whenever at least one of ``patterns`` does, or
+    ``None`` where that is not certain.
+
+    The screen is the patterns' alternation. At each position a search tries, an alternation
+    matches when any branch matches there, so a branch's match is never missed. That holds when
+    the branches are the patterns themselves: text patterns, with one set of flags (not
+    ``re.VERBOSE``, whose ``#`` could swallow the joining ``)|(``), and no group, so no group
+    number or name moves when they are joined. A table that fails any of these, patched or not,
+    gets no screen and is matched line by line as before. Built once per table, as the cache
+    keys it, so the stderr note below prints once per table per process."""
+    if not patterns or not all(isinstance(p.pattern, str) and not p.groups for p in patterns):
+        return None
+    if len({p.flags for p in patterns}) != 1 or patterns[0].flags & re.VERBOSE:
+        return None
+    try:
+        return re.compile("|".join(f"(?:{p.pattern})" for p in patterns), patterns[0].flags)
+    except re.error as exc:
+        # Still correct without it, only slower, so say so on stderr and carry on.
+        print(
+            f"crypto-inventory: no randomness screen ({exc}); lines matched one by one",
+            file=sys.stderr,
+        )
+        return None
+
+
 def randomness_token_views(text: str) -> tuple[set[str], set[str]]:
-    """``(found, verified)`` randomness-source tokens, strong and weak, for :func:`judge_tokens`."""
-    return _js_token_views(text, _randomness_line_tokens)
+    """``(found, verified)`` randomness-source tokens, strong and weak, for :func:`judge_tokens`.
+
+    A line the screen (:func:`_any_match_screen`) finds nothing in has no token, so it is not
+    matched pattern by pattern."""
+    screen = _any_match_screen(
+        (*STRONG_RANDOMNESS_PATTERNS.values(), *WEAK_RANDOMNESS_PATTERNS.values())
+    )
+    if screen is None:
+        return _js_token_views(text, _randomness_line_tokens)
+
+    def screened(line: str, verdicts: str | None) -> tuple[set[str], set[str]]:
+        if screen.search(line) is None:
+            return set(), set()
+        return _randomness_line_tokens(line, verdicts)
+
+    return _js_token_views(text, screened)
 
 
 def randomness_tokens_in(text: str) -> set[str]:
@@ -3544,7 +3597,7 @@ def scanned_line(
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(description="Cryptographic-discovery gate (ASVS 11.1.3).")
     parser.add_argument(
         "--package",
@@ -3573,7 +3626,6 @@ def main(argv: list[str] | None = None) -> int:
         return _main_non_python_operations()
 
     scanning_default = args.package is None
-    actual: dict[str, frozenset[str]] = {}
     ide_violations: list[str] = []
     randomness_violations: list[str] = []
     randomness_scanned = 0
@@ -3587,25 +3639,21 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         for root in roots:
             files += python_sources(root)
-        # One parse for both Python arms: the import arm reads the same walked nodes the operation
-        # arm does, rather than parsing all ~460 files a second time on every commit.
-        modules = crypto_operations.parse_files(files, repo)
-        for module in modules:
-            tokens = crypto_imports_in_nodes(module.nodes)
-            if tokens:
-                actual[module.path] = frozenset(tokens)
-        ide_violations = _assert_ide_is_typescript(repo)
-        randomness_violations, randomness_scanned = check_non_python_randomness(repo)
     else:
         package = args.package
         if not package.is_dir():
             print(f"crypto-inventory: package not found: {package}", file=sys.stderr)
             return 2
-        actual = discover(package)
         files = python_sources(package)
         repo = package.parent
         roots = [package]
-        modules = crypto_operations.parse_files(files, repo)
+    # One parse for both Python arms, in either mode: the import arm reads the import nodes of the
+    # parse the operation arm uses, rather than parsing every file a second time on every commit.
+    modules = crypto_operations.parse_files(files, repo)
+    actual = import_arm((module.path, module.import_nodes) for module in modules)
+    if scanning_default:
+        ide_violations = _assert_ide_is_typescript(repo)
+        randomness_violations, randomness_scanned = check_non_python_randomness(repo)
 
     undocumented, stale = find_violations(actual, INVENTORY, check_stale=scanning_default)
     operation_violations, operations, judged = check_operations(
@@ -3659,6 +3707,24 @@ def main(argv: list[str] | None = None) -> int:
         "Coverage is AT LEAST this: THE RESIDUAL in crypto_operations.py says what no arm sees."
     )
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the gate (:func:`_main`) with the cyclic garbage collector paused, and restore it after.
+
+    Every parsed tree stays alive for the whole run, about two million AST nodes, and each
+    collection walks them again only to find nothing to free: an AST holds no reference cycle. That
+    was about a quarter of the hook's wall time. Reference counting still frees what is not in a
+    cycle; anything that is waits for the run to end, so the walk keeps none per node (see
+    ``crypto_operations._visit_posture_target``). What the gate reads, finds and prints does not
+    depend on when a collection runs."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        return _main(argv)
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 if __name__ == "__main__":
