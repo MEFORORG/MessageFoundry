@@ -440,7 +440,8 @@ class _IntakeRateLimiter:
     **One limit on that (BACKLOG #6774):** the record of authenticated peers holds at most
     :data:`_INTAKE_SUCCESS_KEEP_MAX` entries. A peer that authenticates is always recorded: while
     the record is full of peers still inside their window, the oldest is evicted to make room, and
-    that evicted peer can then be refused by a spent global arm until it authenticates again. Forcing
+    that evicted peer can then get a 429 while the global arm stays spent, because that arm is read
+    before its credential; it is recorded again on its next successful authentication. Forcing
     that takes that many distinct budget keys each holding a valid credential within one window.
     Growing without a bound would let the same churn grow memory without limit.
 
@@ -17115,7 +17116,9 @@ def _build_check_exposure_tail(name: str) -> str:
         "or set auto_start = false and stop it if it is running. An operator start of an "
         "auto_start = false listener meets the same refusal. A deployed = false listener cannot be "
         "started; the reload that deploys it meets the refusal if the engine would then bind it, "
-        "and otherwise its first start does."
+        "and otherwise its first start does. An HTTP peer-control refusal is the exception: the "
+        "build check runs that gate on every deployed listener, so auto_start = false does not "
+        "clear it. Give the listener a peer control, or set deployed = false on it."
     )
 
 
