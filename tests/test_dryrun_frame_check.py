@@ -10,7 +10,10 @@ These tests pin that the preview now reports the refusal instead.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+import pytest
 
 from messagefoundry.config.models import BatchConfig, ConnectorType, ContentType, Validation
 from messagefoundry.config.wiring import (
@@ -284,6 +287,27 @@ def test_an_env_reference_still_leaves_the_more_than_one_msh_refusal() -> None:
     assert result.disposition is MessageStatus.ERROR
     assert result.error is not None
     assert "more than one MSH" in result.error
+
+
+def test_an_unexpected_frame_check_fault_falls_back_to_no_check(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An exception the frame check does not expect leaves the delivery as main previewed it,
+    unchecked, and logs a WARNING naming its type, rather than escaping ``dry_run`` and ending a
+    ``check`` run."""
+    import messagefoundry.transports.mllp as mllp_mod
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("frame helper fault DOE")
+
+    monkeypatch.setattr(mllp_mod, "check_mllp_frame", _boom)
+    with caplog.at_level(logging.WARNING, logger="messagefoundry"):
+        result = dry_run(_registry(FS_PAYLOAD), ADT_A01)
+    assert result.disposition is MessageStatus.RECEIVED
+    assert result.error is None
+    assert [(d.to, d.refused) for d in result.deliveries] == [("out", False)]
+    assert "RuntimeError" in caplog.text
+    assert "DOE" not in caplog.text
 
 
 def test_an_unusable_encoding_in_an_unvalidated_registry_does_not_raise() -> None:

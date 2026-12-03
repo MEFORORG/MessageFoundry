@@ -1071,6 +1071,15 @@ def _frame_refusal(
             delivery.to,
             type(exc).__name__,
         )
+    except Exception as exc:  # noqa: BLE001 - any other fault falls back to no check
+        # A fault the frame check does not expect must not escape the preview and end a `check`
+        # run; the delivery is previewed as it was before the check existed. The type only, since
+        # the text can quote the payload.
+        log.warning(
+            "dry-run: frame check of outbound %r raised %s; previewing the delivery unchecked",
+            delivery.to,
+            type(exc).__name__,
+        )
     return None
 
 
