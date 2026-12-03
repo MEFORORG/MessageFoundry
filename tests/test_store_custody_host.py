@@ -1918,6 +1918,43 @@ def test_audit_verify_reads_a_tampered_genesis_record_as_a_broken_chain(
 
 
 @host_file_platforms
+async def test_the_pin_rereads_a_genesis_row_committed_after_the_first_read(
+    tmp_path: Path,
+) -> None:
+    # Added item 20: a genesis row another process commits between the caller's read of row 1 and
+    # the pin's rows read is judged as that row, never as "no genesis record" (a false exit 1 in
+    # audit-verify). The first read is made to miss the row, which stands for that window.
+    from messagefoundry.store import store as store_module
+
+    settings = _settings(tmp_path)
+    blob = _mint(settings)
+    await _create(settings, blob)
+    store = await open_store(settings, read_only=True)
+    try:
+        real = store._audit_genesis_row  # type: ignore[attr-defined]
+        row = await real()
+        assert row is not None
+        reads: list[int] = []
+
+        async def _second_read_sees_it() -> object:
+            reads.append(1)
+            return await real()
+
+        store._audit_genesis_row = _second_read_sees_it  # type: ignore[attr-defined]
+        refusal, judged = await store_module._store_pin_refusal(
+            store,  # type: ignore[arg-type]
+            None,
+            store_pin(blob),
+            writable=False,
+        )
+    finally:
+        await store.close()
+    assert refusal is None
+    assert judged is not None and judged["detail"] == row["detail"]
+    assert reads == [1]  # read once more, after the rows read
+
+
+@host_file_platforms
 def test_audit_verify_still_cannot_start_on_a_store_made_without_a_store_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

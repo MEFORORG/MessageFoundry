@@ -7911,8 +7911,15 @@ _PIN_NEEDS_THE_WRAP: Final = (
 
 async def _store_pin_refusal(
     host: AuditRangeHost, first: Mapping[str, Any] | None, pin: StorePin, *, writable: bool
-) -> _PinRefusal | None:
-    """Why the chain does not hold the store to ``pin``, or ``None``.
+) -> tuple[_PinRefusal | None, Mapping[str, Any] | None]:
+    """Why the chain does not hold the store to ``pin``, or ``None``, and the row at sequence
+    number 1 it judged, which the caller judges the chain by from then on.
+
+    ``first`` is the caller's read of that row. When it is ``None`` and the log holds rows, the row
+    is read once more, after that rows read: another process may have committed its genesis row
+    between the caller's read and the rows read, and that is not a chain with no genesis record
+    (vault BACKLOG #3411 added item 20). A genesis row is a chain's first write, so once the rows
+    read sees any row, a later read of sequence number 1 sees it too unless it is gone.
 
     An EMPTY chain passes a read-only open, which writes nothing, and a writable open whose pin
     carries the recovery wrap: the minting command's, which writes the genesis record with the pin
@@ -7928,10 +7935,20 @@ async def _store_pin_refusal(
     an accepted store id and a key the handle does not hold is one too, since the id it names
     cannot be trusted. Only a record naming another store's id, or none, under a key the handle
     does not hold, stays a plain refusal: the host blob may be another store's."""
-    if first is None and not await host._audit_rows(limit=1):
-        if writable and not pin.recovery_wrap:
-            return _PinRefusal(_PIN_NEEDS_THE_WRAP, never_started=True)
-        return None
+    if first is None:
+        if not await host._audit_rows(limit=1):
+            if writable and not pin.recovery_wrap:
+                return _PinRefusal(_PIN_NEEDS_THE_WRAP, never_started=True), None
+            return None, None
+        first = await host._audit_genesis_row()
+    return await _judge_genesis_row(host, first, pin), first
+
+
+async def _judge_genesis_row(
+    host: AuditRangeHost, first: Mapping[str, Any] | None, pin: StorePin
+) -> _PinRefusal | None:
+    """:func:`_store_pin_refusal`'s verdict on a chain that holds rows, ``first`` being its row at
+    sequence number 1 (``None`` when there is none)."""
     problem = _store_pin_problem(first, pin)
     if first is None or (problem is not None and problem.record_refused):
         return problem
@@ -7947,18 +7964,6 @@ async def _store_pin_refusal(
             record_refused=True,
         )
     return None
-
-
-async def _settled_genesis_row(
-    host: AuditRangeHost, first: Mapping[str, Any] | None
-) -> Mapping[str, Any] | None:
-    """``first``, the row read at sequence number 1, read again when it was ``None`` and the log
-    now holds rows: another process may have committed its genesis row between the two reads, and
-    the pin must not read that as a chain with no genesis record (vault BACKLOG #3411 added item
-    20). The caller judges the chain by the row this returns."""
-    if first is None and await host._audit_rows(limit=1):
-        return await host._audit_genesis_row()
-    return first
 
 
 #: The pin's refusal of a genesis record that fails its MAC under a key the host blob holds.
@@ -8003,8 +8008,9 @@ async def check_open_store_pin(host: AuditRangeHost) -> None:
     pin = OPEN_STORE_PIN.get()
     if pin is None:
         return
-    first = await _settled_genesis_row(host, await host._audit_genesis_row())
-    refusal = await _store_pin_refusal(host, first, pin, writable=True)
+    refusal, _first = await _store_pin_refusal(
+        host, await host._audit_genesis_row(), pin, writable=True
+    )
     if refusal is None:
         if (check := OPEN_STORE_PIN_CHECK.get()) is not None:
             check.passed = True  # the open may write under the key from here on
@@ -8792,13 +8798,12 @@ async def _load_audit_chain(host: AuditRangeHost, *, read_only: bool) -> None:
                 expect_prev="",
             )
         first = await host._audit_genesis_row()
+    refusal: _PinRefusal | None = None
     if pin is not None:
-        first = await _settled_genesis_row(host, first)
-    if (
-        pin is not None
-        and (refusal := await _store_pin_refusal(host, first, pin, writable=not read_only))
-        is not None
-    ):
+        # The pin may re-read row 1 (a genesis row committed after the read above); the chain
+        # is judged below by the row it judged.
+        refusal, first = await _store_pin_refusal(host, first, pin, writable=not read_only)
+    if refusal is not None:
         # Vault BACKLOG #3411: at EVERY open under the host key provider, the host blob's store id
         # must be the one the store was created under, or an earlier one of the same blob. A
         # refusal of the genesis row itself has its own class, which audit-verify reads as a
