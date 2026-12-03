@@ -2031,6 +2031,22 @@ _COUNTED_OVER_ASKED = [
         reconcile.MISCONFIGURED_ABORT,
         id="configuration-refusal",
     ),
+    # BACKLOG #8161: a service-account bind refused with invalidCredentials reads the same way.
+    pytest.param(
+        lambda: LdapUnansweredError(
+            "AD ended the service-account bind with result code 49 (invalidCredentials), which "
+            "refused the bind",
+            code=49,
+            code_name="invalidCredentials",
+            operation="service-account bind",
+            refused_bind=True,
+        ),
+        "auth.ad_reconcile_misconfigured",
+        "misconfigured",
+        "directory_reconcile_misconfigured",
+        reconcile.MISCONFIGURED_ABORT,
+        id="service-bind-refusal",
+    ),
 ]
 
 

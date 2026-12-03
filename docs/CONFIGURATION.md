@@ -1023,10 +1023,14 @@ WARNING lines that name each faulting account stop.
 A configuration refusal opens its own `ad_reconcile_aborted` instance as well, with reason
 `directory_misconfigured` and source `directory-reconciler-misconfigured` (BACKLOG #3010). The
 reconciler raises it on every pass in which the directory refuses a search with noSuchObject,
-invalidDNSyntax or insufficientAccessRights, as a deleted or moved search base does. Before #3010
-such a base read as "not found" for every account. Nothing resolves it automatically either. A
-search base changes only on a restart, so resolve it by hand once the base is fixed and the ERROR
-line naming the code stops.
+invalidDNSyntax or insufficientAccessRights, as a deleted or moved search base does. It also raises
+it when the directory refuses the service-account bind with one of those codes or with
+invalidCredentials, as a wrong or expired `[auth].ad_bind_password` (or
+`[auth].ad_bind_password_secret`) does, and as a locked-out service account does (BACKLOG #8161).
+Before #3010 such a base read as "not found" for every account. Nothing resolves it automatically
+either. A search base, the bind DN and the bind password are read only at start, so a fix to any of
+them needs a restart; a lockout can clear in the directory with none. Resolve the alert by hand once
+the ERROR line naming the code stops.
 
 A paging refusal opens one `ad_reconcile_aborted` instance per account, under the source
 `directory-reconciler-paging:<username>` (vault BACKLOG #3696). Nothing resolves it automatically.
