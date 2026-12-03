@@ -158,10 +158,14 @@ def test_setstate_bounds_each_field_and_the_pair_in_utf16_units() -> None:
     # A lone surrogate is refused as a key fault, not raised as a bare UnicodeEncodeError, and at
     # construction rather than inside the handoff, where the backend's bind of the key would raise
     # it as a store error. cell_aad binds a lone surrogate via surrogatepass (BACKLOG #5962).
-    for lone in (chr(0xD800), chr(0xDFFF), "MRN-" + chr(0xDC80)):
-        with pytest.raises(StateKeyError, match="lone surrogate") as exc:
-            SetState("ns", lone, 1)
-        assert "MRN" not in str(exc.value)
+    # BACKLOG #6613: a valid pair held as two code points (U+D83D U+DE00, not U+1F600) is refused
+    # too, since no backend stores it as two code points either, and the message no longer calls
+    # it a lone surrogate.
+    pair = chr(0xD83D) + chr(0xDE00)
+    for surrogate in (chr(0xD800), chr(0xDFFF), "MRN-" + chr(0xDC80), "MRN-" + pair):
+        with pytest.raises(StateKeyError, match=r"surrogate code point \(U\+D800") as exc:
+            SetState("ns", surrogate, 1)
+        assert "MRN" not in str(exc.value) and "lone" not in str(exc.value)
         # Nothing chained: the encode error's `.object` is the whole key.
         assert exc.value.__cause__ is None and exc.value.__context__ is None
     # A non-ASCII key already over the limit in code points is refused without an encode.
