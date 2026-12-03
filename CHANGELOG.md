@@ -182,6 +182,16 @@ for engine 0.5.3 is built from the README at the `v0.5.3` tag, so it still carri
   also dead-letters an object it can never propose instead of retrying it. (`BACKLOG #6637`)
 
 ### Changed
+- **The SQL Server pooled claim writes a claim stamp, and its `_v2` claim procedures changed in
+  place on purpose.** `claim_fifo_heads` on SQL Server wrote `updated_at` as the raw `now`, which
+  can equal a stamp an earlier claim of the same row wrote; that claim's put-back would then read
+  the row as its own. Every path now binds the stamp apart from `now`: the ad-hoc batch declares
+  `@stamp`, the prepared text takes a ninth parameter, and `mefor_claim_fifo_heads_cid_v2` and
+  `mefor_claim_fifo_heads_dst_v2` take a tenth, `@stamp FLOAT = NULL`, written as
+  `COALESCE(@stamp, @now)`. The not-due cutoff stays `@now` on every step. The two `_v2` bodies
+  change under their existing names rather than as a `_v3`, on purpose: the result set is
+  unchanged, a `{CALL}` that binds only nine parameters still runs, and nothing is deployed that an
+  in-place change could break. The `_v1` bodies keep the bytes they shipped with. (`BACKLOG #5723`)
 - **The WARNING for a log spool directory reported in use by another process now states what that
   means.** It still says off-box log forwarding runs without an on-disk spool. It adds facts, not
   a procedure, because the same WARNING stands for more than one cause and cannot say which one

@@ -1269,3 +1269,85 @@ async def test_the_postgres_pooled_claim_writes_a_claim_stamp() -> None:
     assert "updated_at=$9" in sql and "updated_at=$4" not in sql
     assert first[3] == second[3] == at  # $4, the not-due cutoff
     assert at <= first[8] < second[8]  # $9, the stamp
+
+
+class _RecordingMsCursor:
+    """A SQL Server cursor that claims nothing and records each statement and its arguments."""
+
+    def __init__(self) -> None:
+        self.executed: list[tuple[str, tuple[Any, ...]]] = []
+        self.description: list[tuple[str]] | None = None
+
+    async def execute(self, sql: str, params: Any = ()) -> None:
+        self.executed.append((sql, tuple(params)))
+        self.description = [("keep_id",), ("id",), ("channel_id",)]
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        return []
+
+
+def _pooled_ms_store(*, proc: bool) -> tuple[Any, _RecordingMsCursor]:
+    """A SQL Server store with no pool whose pooled claim runs the ad-hoc batch, or with ``proc``
+    the versioned proc's ``{CALL}``, on a cursor that records what it is sent."""
+    from messagefoundry.store.sqlserver import SqlServerStore  # noqa: PLC0415
+
+    store: Any = SqlServerStore.__new__(SqlServerStore)
+    cur = _RecordingMsCursor()
+    store._acquire = lambda: contextlib.nullcontext(_MsConn())
+    store._cursor = lambda _conn: contextlib.nullcontext(cur)
+
+    async def commit(_conn: Any) -> None:
+        return None
+
+    store._commit = commit
+    store._leader_epoch = None
+    store._lease_key = None
+    store._fifo_claim_fold_reset = False
+    store._fifo_claim_proc = proc
+    store._claim_proc_effective = proc
+    store._claim_proc_schema = "[dbo]" if proc else None
+    store._claim_proc_input_sizes = None
+    store._claim_proc_setinputsizes_warned = True
+    store._fifo_claim_prepared = False
+    store._claim_prepared_effective = False
+    return store, cur
+
+
+@pytest.mark.parametrize("path", ["batch", "proc"])
+async def test_the_sqlserver_pooled_claim_writes_a_claim_stamp(path: str) -> None:
+    """``claim_fifo_heads`` on SQL Server writes ``updated_at`` as a claim stamp, bound apart from
+    the not-due cutoff, on the ad-hoc batch and on the proc's ``{CALL}``: two claims given the same
+    ``now`` bind the same cutoff and two different stamps (BACKLOG #5723, option (a))."""
+    store, cur = _pooled_ms_store(proc=path == "proc")
+    at = 1000.0
+    for _ in range(2):
+        await store.claim_fifo_heads("ingress", [_LANE], now=at)
+    claims = [(s, a) for s, a in cur.executed if not s.startswith("SET LOCK_TIMEOUT -1")]
+    (sql, first), (_sql, second) = claims
+    assert first[0] == second[0] == at  # @now, the not-due cutoff
+    if path == "batch":
+        assert "@stamp FLOAT = ?" in sql
+        assert "updated_at = COALESCE(@stamp, @now)" in sql
+        stamp_at = 5  # declared right after @inflight, ahead of the lane list
+    else:
+        assert sql.count("?") == 10
+        stamp_at = 9  # the proc's last parameter
+    assert at <= first[stamp_at] < second[stamp_at]
+
+
+def test_the_sqlserver_claim_texts_bind_the_stamp_apart_from_the_cutoff() -> None:
+    """The called v2 procs and the prepared text take ``@stamp`` for ``updated_at`` only; the
+    not-due cutoff stays ``@now``. A ``NULL`` stamp, from a caller that does not bind one, falls
+    back to ``@now``. The retained ``_v1`` bodies keep the bytes they shipped with."""
+    import messagefoundry.store.sqlserver as ss  # noqa: PLC0415
+
+    for name, col in ((ss._CLAIM_PROC_CID, "channel_id"), (ss._CLAIM_PROC_DST, "destination_name")):
+        body = ss._claim_proc_body(name, col)
+        assert "@fold_reset BIT = 0, @stamp FLOAT = NULL AS" in body
+        assert "updated_at = COALESCE(@stamp, @now)," in body
+        assert "IIF(h.next_attempt_at <= @now, 1, 0)" in body
+        assert "q.next_attempt_at <= @now" in body
+    for name, col in ss._RETAINED_CLAIM_PROCS:
+        assert "@stamp" not in ss._claim_proc_body(name, col)
+    assert "@leader_epoch BIGINT = ?, @stamp FLOAT = ?;" in ss._PREPARED_CLAIM_SQL
+    assert ss._PREPARED_CLAIM_SQL.count("?") == 9

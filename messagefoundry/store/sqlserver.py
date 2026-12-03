@@ -849,10 +849,11 @@ def _encode_proc_lanes(lanes: Sequence[str]) -> str:
 
 
 def _claim_proc_param_pins() -> list[tuple[int, int, int]]:
-    """The 9 fixed parameter-descriptor pins for the claim procs' ``{CALL}``, in signature order
+    """The 10 fixed parameter-descriptor pins for the claim procs' ``{CALL}``, in signature order
     (ADR 0114 §4): @now FLOAT, @stage NVARCHAR(16), @k INT, @pending/@inflight NVARCHAR(32),
-    @lanes NVARCHAR(MAX), @lease_key NVARCHAR(256), @leader_epoch BIGINT, @fold_reset BIT.
-    Lazy-imports pyodbc (the ``sqlserver`` extra) — called only on the gated proc path."""
+    @lanes NVARCHAR(MAX), @lease_key NVARCHAR(256), @leader_epoch BIGINT, @fold_reset BIT,
+    @stamp FLOAT (the claim stamp, BACKLOG #5723). Lazy-imports pyodbc (the ``sqlserver`` extra)
+    — called only on the gated proc path."""
     import pyodbc
 
     return [
@@ -865,6 +866,7 @@ def _claim_proc_param_pins() -> list[tuple[int, int, int]]:
         (pyodbc.SQL_WVARCHAR, 256, 0),  # @lease_key (nullable — the pin defeats describe fallback)
         (pyodbc.SQL_BIGINT, 0, 0),  # @leader_epoch (nullable — ditto)
         (pyodbc.SQL_BIT, 0, 0),  # @fold_reset
+        (pyodbc.SQL_DOUBLE, 0, 0),  # @stamp FLOAT, the claim stamp (BACKLOG #5723)
     ]
 
 
@@ -1816,10 +1818,14 @@ def _fifo_heads_steps(
         heads_lane, partition = "", "l.lane"
         discover = f"{lane_col} = l.lane"
         probe = f"qq.{lane_col} = L.lane"
+        claimed_at = "@now"
     else:
         heads_lane, partition = _LANE_BIN, f"l.lane{_LANE_BIN}"
         discover = _lane_eq(lane_col, "l.lane")
         probe = _lane_eq(f"qq.{lane_col}", "L.lane")
+        # BACKLOG #5723 option (a): updated_at is the claim stamp, bound apart from the not-due
+        # cutoff, which stays @now on every step. A NULL @stamp (a caller that binds none) is @now.
+        claimed_at = "COALESCE(@stamp, @now)"
     return (
         f" DECLARE @heads TABLE (lane NVARCHAR(256){heads_lane} NOT NULL,"
         " id NVARCHAR(64) NOT NULL PRIMARY KEY,"
@@ -1874,7 +1880,7 @@ def _fifo_heads_steps(
         " AND NOT EXISTS (SELECT 1 FROM @locked k WHERE k.id = p.id));"
         # STEP 5: claim exactly the kept prefixes (rows already U-locked from STEP 3; the
         # re-checks + verbatim epoch guard are belt-and-suspenders — plan-robust by the ID pin).
-        " UPDATE q SET status = @inflight, attempts = attempts + 1, updated_at = @now,"
+        f" UPDATE q SET status = @inflight, attempts = attempts + 1, updated_at = {claimed_at},"
         " owner = NULL, lease_expires_at = NULL"
         " OUTPUT inserted.id, inserted.message_id, inserted.channel_id,"
         " inserted.destination_name, inserted.handler_name, inserted.payload,"
@@ -2056,8 +2062,11 @@ def _claim_proc_body(proc_name: str, lane_col: str) -> str:
         " @lanes NVARCHAR(MAX),"
         " @lease_key NVARCHAR(256) = NULL,"
         " @leader_epoch BIGINT = NULL,"
-        " @fold_reset BIT = 0"
-        " AS"
+        " @fold_reset BIT = 0" + ("" if v1 else ", @stamp FLOAT = NULL") + " AS"
+        # BACKLOG #5723 option (a): the claim stamp for updated_at, last and defaulted, so a CALL
+        # that binds only the first nine still runs (COALESCE(@stamp, @now) in the UPDATE). The
+        # _v2 body changes in place on purpose: the result set is unchanged, and nothing is
+        # deployed that an in-place change could break (CLAUDE.md section 0).
         " SET NOCOUNT ON;"
         " SET LOCK_TIMEOUT 0;"
         + _fifo_heads_steps(
@@ -2234,13 +2243,15 @@ def _claim_proc_shipped_hashes() -> dict[str, dict[str, str]]:
 # OUTBOUND/RESPONSE always take the shipped batch. The trailing SET LOCK_TIMEOUT -1 rides INSIDE
 # the stable text (§5 fail-closed coupling: B requires the fold — without it the finally-guard's
 # separate reset would evict the retained cursor's one-slot prepare cache every call, silently
-# zeroing B), so the whole scope has ONE statement identity: 8 parameters, every call.
+# zeroing B), so the whole scope has ONE statement identity: 9 parameters, every call (the ninth,
+# @stamp, is the claim stamp updated_at takes; BACKLOG #5723).
 _PREPARED_CLAIM_SQL = (
     "SET NOCOUNT ON;"
     " SET LOCK_TIMEOUT 0;"
     " DECLARE @now FLOAT = ?, @stage NVARCHAR(16) = ?, @k INT = ?,"
     " @pending NVARCHAR(32) = ?, @inflight NVARCHAR(32) = ?,"
-    " @lanes NVARCHAR(MAX) = ?, @lease_key NVARCHAR(256) = ?, @leader_epoch BIGINT = ?;"
+    " @lanes NVARCHAR(MAX) = ?, @lease_key NVARCHAR(256) = ?, @leader_epoch BIGINT = ?,"
+    " @stamp FLOAT = ?;"
     + _fifo_heads_steps(
         lane_col="channel_id",
         lane_source=_CLAIM_PROC_LANE_SOURCE,
@@ -2251,7 +2262,7 @@ _PREPARED_CLAIM_SQL = (
 
 
 def _claim_prepared_param_pins() -> list[tuple[int, int, int]]:
-    """The 8 fixed parameter-descriptor pins for the stable claim text, in DECLARE order (ADR 0114
+    """The 9 fixed parameter-descriptor pins for the stable claim text, in DECLARE order (ADR 0114
     §5): the proc pins minus @fold_reset (the reset is unconditional inside the stable text). The
     lanes parameter is pinned to the long class so a 1-lane and a 500-lane call bind identically —
     no binding-class flip can silently force a re-prepare. Lazy-imports pyodbc (the ``sqlserver``
@@ -2267,6 +2278,7 @@ def _claim_prepared_param_pins() -> list[tuple[int, int, int]]:
         (pyodbc.SQL_WVARCHAR, 0, 0),  # @lanes NVARCHAR(MAX) (0 = MAX; the long class, always)
         (pyodbc.SQL_WVARCHAR, 256, 0),  # @lease_key (nullable — the pin defeats describe fallback)
         (pyodbc.SQL_BIGINT, 0, 0),  # @leader_epoch (nullable — ditto)
+        (pyodbc.SQL_DOUBLE, 0, 0),  # @stamp FLOAT, the claim stamp (BACKLOG #5723)
     ]
 
 
@@ -4203,7 +4215,7 @@ class SqlServerStore(ServerCipherWalk):
 
     def _apply_claim_input_sizes(self, cur: Any, sizes: list[tuple[int, int, int]] | None) -> None:
         """Pin the claim-path parameter descriptors on ``cur`` (ADR 0114 §4/§5 NULL-typing
-        hazard; 9 descriptors on the proc path, 8 on the prepared stable-text path). If no sync
+        hazard; 10 descriptors on the proc path, 9 on the prepared stable-text path). If no sync
         surface is reachable, warn ONCE and proceed unpinned (the G-A0 wire trace decides whether
         describe traffic appears — degraded observability, never an outage)."""
         if sizes is None:
@@ -12553,7 +12565,7 @@ class SqlServerStore(ServerCipherWalk):
         # loop (AC-5) enforces the no-DML premise at run time rather than trusting it silently.
         fold = self._fifo_claim_fold_reset and stage in (Stage.INGRESS.value, Stage.ROUTED.value)
         # ADR 0114 sub-lever A (fifo_claim_proc): with the flag ON and the startup gate green, the
-        # claim crosses the driver as a fixed-arity 9-parameter {CALL} of the lane family's
+        # claim crosses the driver as a fixed-arity 10-parameter {CALL} of the lane family's
         # versioned proc — one stable statement identity, ~60 chars instead of the ~3KB batch text,
         # one JSON lanes parameter instead of an arity-varying VALUES list. The proc body is the
         # SAME _fifo_heads_steps render (plus the conditional @fold_reset tail composing sub-lever
@@ -12587,10 +12599,15 @@ class SqlServerStore(ServerCipherWalk):
             # invariant hold even against a future gate reorder or a hand-set effective flag.
             and fold
         )
+        # BACKLOG #5723 option (a): updated_at is a claim stamp, as on every other claim, bound
+        # apart from @now, which stays the not-due cutoff on every step. A raw ``now`` equal to a
+        # stamp an earlier claim of the same row wrote would read as that claim's, and its holder's
+        # put-back (repend_held) would then take a row this claim holds.
+        stamp = self._stamp(now)
         args: tuple[Any, ...]
         if proc_schema is not None:
             proc_name = _CLAIM_PROC_CID if lane_col == "channel_id" else _CLAIM_PROC_DST
-            sql = f"{{CALL {proc_schema}.{proc_name} (?,?,?,?,?,?,?,?,?)}}"
+            sql = f"{{CALL {proc_schema}.{proc_name} (?,?,?,?,?,?,?,?,?,?)}}"
             args = (
                 now,
                 stage,
@@ -12607,6 +12624,7 @@ class SqlServerStore(ServerCipherWalk):
                 # Sub-lever C's composition: the proc's conditional tail folds the reset for
                 # exactly the calls the batch path would fold (OUTBOUND/RESPONSE never set it).
                 1 if fold else 0,
+                stamp,  # @stamp: updated_at only
             )
         elif use_prepared:
             # ONE statement identity for the whole INGRESS/ROUTED scope: arity-invariant (the
@@ -12623,6 +12641,7 @@ class SqlServerStore(ServerCipherWalk):
                 _encode_proc_lanes(lane_list),
                 self._lease_key,
                 self._leader_epoch,
+                stamp,  # @stamp: updated_at only
             )
         else:
             lanes_values = ",".join("(?)" for _ in lane_list)
@@ -12644,7 +12663,7 @@ class SqlServerStore(ServerCipherWalk):
                 # on EVERY exit path.
                 " SET LOCK_TIMEOUT 0;"
                 " DECLARE @now FLOAT = ?, @stage NVARCHAR(16) = ?, @k INT = ?,"
-                " @pending NVARCHAR(32) = ?, @inflight NVARCHAR(32) = ?;"
+                " @pending NVARCHAR(32) = ?, @inflight NVARCHAR(32) = ?, @stamp FLOAT = ?;"
                 + _fifo_heads_steps(
                     lane_col=lane_col,
                     lane_source=f"(VALUES {lanes_values})",
@@ -12673,6 +12692,7 @@ class SqlServerStore(ServerCipherWalk):
                 per_lane_limit,
                 OutboxStatus.PENDING.value,
                 OutboxStatus.INFLIGHT.value,
+                stamp,  # @stamp: updated_at only
                 *lane_list,
                 *epoch_args,  # STEP 3 probe guard
                 *epoch_args,  # STEP 5 UPDATE guard
@@ -12711,11 +12731,11 @@ class SqlServerStore(ServerCipherWalk):
                     # NULL-parameter typing (ADR 0114 §4): the fixed-nullable signature binds None
                     # for @lease_key/@leader_epoch whenever the fence is off, and pyodbc's
                     # None-typing can fall back to SQLDescribeParam — a server metadata round trip,
-                    # never cached on the fresh-HSTMT lifecycle. Pin all 9 parameter descriptors so
+                    # never cached on the fresh-HSTMT lifecycle. Pin all 10 parameter descriptors so
                     # no describe traffic rides the claim path (G-A0 asserts this on the wire).
                     self._apply_claim_input_sizes(cur, self._claim_proc_input_sizes)
                 elif use_prepared:
-                    # §5: the 8 stable-text pins, re-applied per call — a cheap sync client-side
+                    # §5: the 9 stable-text pins, re-applied per call — a cheap sync client-side
                     # assignment, so a guard eviction or driver hiccup can never leave descriptor
                     # drift on the retained cursor (a binding-class flip would silently force a
                     # re-prepare; G-B's wire proof catches a re-prepare storm regardless).
@@ -12732,7 +12752,7 @@ class SqlServerStore(ServerCipherWalk):
                 head_skipped = frozenset(d[lane_col] for d in decoded if d["keep_id"] is None)
                 decoded = [d for d in decoded if d["keep_id"] is not None]
                 if use_proc:
-                    # The proc CALL pinned 9 parameter descriptors on this POOLED cursor
+                    # The proc CALL pinned 10 parameter descriptors on this POOLED cursor
                     # (descriptor[0] = SQL_DOUBLE for @now FLOAT); those pins are PERSISTENT cursor
                     # state, and the H2 delivery DML below runs on the SAME cursor at OUTBOUND —
                     # binding the NVARCHAR d["id"] against the stale SQL_DOUBLE descriptor throws a

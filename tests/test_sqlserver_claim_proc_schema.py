@@ -39,7 +39,7 @@ async def test_the_call_names_the_schema_the_gate_verified(
     ops, _, _ = await _drive_proc(stage, ["lane-0"], store=store)
     kind, sql, _ = ops[0]
     assert kind == "execute-batch"
-    assert sql == f"{{CALL [mefor_app].{proc_name} (?,?,?,?,?,?,?,?,?)}}"
+    assert sql == f"{{CALL [mefor_app].{proc_name} (?,?,?,?,?,?,?,?,?,?)}}"
 
 
 async def test_an_unresolvable_queue_table_degrades_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
