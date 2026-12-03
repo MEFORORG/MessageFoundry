@@ -73,6 +73,8 @@ def test_fhir_intake_sends_a_json_like_body_led_by_other_whitespace_to_error(
 ) -> None:
     # The Router's not-JSON test skips every whitespace str.lstrip() skips, so a body that looks like
     # JSON after a form feed or NBSP reaches FhirPeek.parse and is recorded as ERROR, not UNROUTED.
+    # The NBSP case is dry-run only: on a live File inbound the ingress sniff moves an NBSP-led body
+    # to .error before routing, and dry_run does not mirror that sniff.
     result = dry_run(samples_graph, body, inbound="IB_FHIR_INTAKE")
     assert result.disposition is MessageStatus.ERROR
 

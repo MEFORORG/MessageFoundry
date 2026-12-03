@@ -46,7 +46,9 @@ def route(msg):
     # JSON but is malformed lets FhirPeek.parse raise below → ERROR/dead-letter (count-and-log). The
     # test first skips a leading UTF-8 BOM, which an editor may write and FhirPeek.parse also skips,
     # then any whitespace. So a BOM-led file routes rather than reading as not-JSON, and a body led by
-    # other whitespace (a form feed, NBSP) still reaches FhirPeek.parse and goes to ERROR.
+    # other whitespace (a form feed) still reaches FhirPeek.parse and goes to ERROR. On a live File
+    # inbound, the ingress sniff moves a body led by other characters, such as NBSP, to .error before
+    # routing.
     if not msg.raw.lstrip(_BOM).lstrip().startswith("{"):
         return []
     peek = FhirPeek.parse(msg.raw)  # cheap shallow read, no [fhir] extra
