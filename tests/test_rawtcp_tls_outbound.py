@@ -330,8 +330,7 @@ async def test_tcp_presents_its_client_certificate(tmp_path: Path) -> None:
     assert received == [b"\x02" + PAYLOAD.encode() + b"\x03"]
 
 
-@pytest.mark.parametrize("persistent", [False, True], ids=["per-send", "persistent"])
-@pytest.mark.parametrize(
+_RAW_TLS_DESTINATIONS = pytest.mark.parametrize(
     ("connector", "type_", "payload"),
     [
         (TcpDestination, ConnectorType.TCP, PAYLOAD),
@@ -339,23 +338,24 @@ async def test_tcp_presents_its_client_certificate(tmp_path: Path) -> None:
     ],
     ids=["Tcp", "X12"],
 )
-async def test_a_rejected_client_certificate_is_not_a_delivery(
-    connector: type, type_: ConnectorType, payload: str, persistent: bool, tmp_path: Path
-) -> None:
-    """Under TLS 1.3 the server judges the client's certificate after the client's side of the
-    handshake has finished, so its refusal arrives as an alert after the write. A send that
-    expects no reply, and the connection test, must fail on it rather than count a delivery the
-    peer never took."""
+
+
+async def _mtls_peer(
+    tmp_path: Path, *, trust_client: bool, received: list[bytes]
+) -> tuple[asyncio.Server, str, str, str]:
+    """A TLS 1.3-only peer that requires a client certificate and issues no session tickets, so
+    only the client's own certificate decides it. With ``trust_client`` false it trusts another
+    CA and refuses the client after the client's side of the handshake finished. Returns the
+    server, its cert (the client's CA), and the client's cert and key."""
     for part in ("server", "client", "other"):
         (tmp_path / part).mkdir()
     cert, key = _cert(tmp_path / "server")
     client_cert, client_key = _cert(tmp_path / "client")
-    other_ca, _ = _cert(tmp_path / "other")  # the only CA the peer trusts for clients
-    received: list[bytes] = []
+    other_ca, _ = _cert(tmp_path / "other")
 
     async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            received.append(await reader.read())
+            received.append(await reader.read())  # held open until the client closes
         except OSError:
             pass
         finally:
@@ -363,10 +363,29 @@ async def test_a_rejected_client_certificate_is_not_a_delivery(
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.num_tickets = 0
     ctx.load_cert_chain(cert, key)
     ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.load_verify_locations(other_ca)
+    ctx.load_verify_locations(client_cert if trust_client else other_ca)
     server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=ctx)
+    return server, cert, client_cert, client_key
+
+
+@pytest.mark.parametrize("persistent", [False, True], ids=["per-send", "persistent"])
+@_RAW_TLS_DESTINATIONS
+async def test_a_rejected_client_certificate_is_not_detected_at_send(
+    connector: type, type_: ConnectorType, payload: str, persistent: bool, tmp_path: Path
+) -> None:
+    """The documented residual (docs/CONNECTIONS.md, *Outbound TLS on Tcp() and X12()*): under
+    TLS 1.3 the peer refuses the client's certificate after the client's side of the handshake
+    finished, so a send that reads no reply returns before the refusal arrives, and the peer took
+    nothing. A send does not wait for that verdict, because a peer that took the payload and then
+    closed would read the same, and failing it would deliver twice. ``test_connection`` finds it;
+    ``expect_reply`` confirms a delivery."""
+    received: list[bytes] = []
+    server, cert, client_cert, client_key = await _mtls_peer(
+        tmp_path, trust_client=False, received=received
+    )
     try:
         dest = connector(
             _dest(
@@ -380,15 +399,69 @@ async def test_a_rejected_client_certificate_is_not_a_delivery(
             )
         )
         try:
-            with pytest.raises(DeliveryError):
-                await dest.send(payload)
-            with pytest.raises(DeliveryError):
-                await dest.test_connection()
+            assert await dest.send(payload) is None
         finally:
             await dest.aclose()
     finally:
         await _stop(server)
     assert not any(received)
+
+
+@_RAW_TLS_DESTINATIONS
+async def test_the_connection_test_finds_a_rejected_client_certificate(
+    connector: type, type_: ConnectorType, payload: str, tmp_path: Path
+) -> None:
+    """``test_connection`` waits for the TLS 1.3 peer's verdict and fails when the peer closes
+    without accepting the session, naming a rejected client certificate as the likely cause."""
+    server, cert, client_cert, client_key = await _mtls_peer(
+        tmp_path, trust_client=False, received=[]
+    )
+    try:
+        dest = connector(
+            _dest(
+                type_,
+                _port(server),
+                tls=True,
+                tls_ca_file=cert,
+                tls_cert_file=client_cert,
+                tls_key_file=client_key,
+            )
+        )
+        try:
+            with pytest.raises(DeliveryError, match="closed without accepting the session"):
+                await dest.test_connection()
+        finally:
+            await dest.aclose()
+    finally:
+        await _stop(server)
+
+
+@_RAW_TLS_DESTINATIONS
+async def test_the_connection_test_passes_an_accepting_peer_with_no_tickets(
+    connector: type, type_: ConnectorType, payload: str, tmp_path: Path
+) -> None:
+    """Control: a peer that accepts the client's certificate but issues no session ticket gives
+    no early verdict, so the test waits out its bound and passes."""
+    server, cert, client_cert, client_key = await _mtls_peer(
+        tmp_path, trust_client=True, received=[]
+    )
+    try:
+        dest = connector(
+            _dest(
+                type_,
+                _port(server),
+                tls=True,
+                tls_ca_file=cert,
+                tls_cert_file=client_cert,
+                tls_key_file=client_key,
+            )
+        )
+        try:
+            await dest.test_connection()
+        finally:
+            await dest.aclose()
+    finally:
+        await _stop(server)
 
 
 async def test_x12_delivers_over_verified_tls(tmp_path: Path) -> None:

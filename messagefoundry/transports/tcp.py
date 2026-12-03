@@ -59,7 +59,6 @@ from messagefoundry.transports.base import (
     recover_handler_fault,
     register_destination,
     register_source,
-    tls13_peer_refusal,
     wait_for_intake,
 )
 from messagefoundry.transports.framing import (
@@ -331,19 +330,6 @@ class TcpDestination(DestinationConnector):
                 f"TCP {stage} to {self.host}:{self.port} failed: {type(exc).__name__}: {exc}"
             ) from exc
 
-    async def _refuse_on_tls13_verdict(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
-        """Raise when a TLS 1.3 peer refuses the client's side of the handshake after the write
-        (BACKLOG #311). With no reply to read, the refusal would otherwise pass as a delivery the
-        peer never took. A no-op with TLS off or below 1.3 (:func:`tls13_peer_refusal`)."""
-        refusal = await tls13_peer_refusal(reader, writer, self.timeout)
-        if refusal is not None:
-            raise DeliveryError(
-                f"TCP TLS handshake to {self.host}:{self.port} refused by the peer after the "
-                f"write; the peer took nothing: {type(refusal).__name__}: {refusal}"
-            ) from refusal
-
     async def _send_once(self, wire: bytes) -> DeliveryResponse | None:
         """Connect-per-send (``persistent=false``) — byte-identical wire behavior to the pre-#97 code,
         with the close now bounded (the #55 Proactor-wedge pattern; the legacy path awaited
@@ -355,8 +341,6 @@ class TcpDestination(DestinationConnector):
             await asyncio.wait_for(writer.drain(), self.timeout)
             if self.expect_reply:
                 reply = await asyncio.wait_for(self._read_reply(reader), self.timeout)
-            else:
-                await self._refuse_on_tls13_verdict(reader, writer)
         except TimeoutError as exc:
             raise DeliveryError("TCP timed out") from exc
         except OSError as exc:
@@ -394,7 +378,6 @@ class TcpDestination(DestinationConnector):
                 )
                 await self._close_bounded(conn[1])
                 conn = None
-        fresh = conn is None
         if conn is None:
             conn = await self._dial()
             self._established_at = time.monotonic()
@@ -413,9 +396,6 @@ class TcpDestination(DestinationConnector):
                     "TCP send failed in the drain phase (payload written — delivery "
                     f"indeterminate): {exc}"
                 ) from exc
-            if fresh and not self.expect_reply:
-                # A reused connection's handshake was judged on its first send.
-                await self._refuse_on_tls13_verdict(reader, writer)
             if self.expect_reply:
                 try:
                     reply, leftover = await asyncio.wait_for(

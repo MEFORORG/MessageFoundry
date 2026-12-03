@@ -810,6 +810,13 @@ it declares `tls_revocation_attested` with its reason (the second bullet below).
 - `tls_verify=false` is refused as on MLLP, unless `MEFOR_ALLOW_INSECURE_TLS` is set on an instance
   at `[security].enforcement = warn`.
 - A connection test (`test_connection`) handshakes over the same context as a delivery.
+- **A rejected client certificate is not detected at send time over TLS 1.3 when no reply is
+  read.** TLS 1.3 lets the peer refuse the client's certificate after the client's side of the
+  handshake has finished, so a send with `expect_reply = false` (and, on `X12(...)`, no
+  `capture_response` or `ta1_required`) can count as delivered although the peer took nothing.
+  `test_connection` does detect it: it waits for the peer's verdict and fails when the peer closes
+  without accepting the session. Run it after any certificate change, and set `expect_reply` where
+  a delivery has to be confirmed.
 - **The inbound listeners have no TLS.** At least the client TLS settings the factories take
   (`tls`, `tls_cert_file`, `tls_key_file`, `tls_key_password`, `tls_ca_file`, `tls_ca_pin`,
   `tls_verify`, `tls_check_hostname`, `tls_allow_expired`, `tls_ciphers`), set off their defaults on

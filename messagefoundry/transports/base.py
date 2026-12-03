@@ -2276,8 +2276,8 @@ def build_destination(
     return builder(config)
 
 
-#: The most a TLS 1.3 send that reads no reply waits for the peer's verdict on the client's side of
-#: the handshake (:func:`tls13_peer_refusal`). A peer that accepts usually answers at once with a
+#: The most a connection test waits for a TLS 1.3 peer's verdict on the client's side of the
+#: handshake (:func:`tls13_peer_refusal`). A peer that accepts usually answers at once with a
 #: session ticket, which ends the wait early.
 TLS13_VERDICT_SECONDS = 1.0
 _TLS13_VERDICT_POLL_SECONDS = 0.01
@@ -2286,26 +2286,29 @@ _TLS13_VERDICT_POLL_SECONDS = 0.01
 async def tls13_peer_refusal(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter, timeout: float
 ) -> BaseException | None:
-    """The peer's refusal of a TLS 1.3 connection that arrives after the client's own handshake
-    finished, or ``None`` (BACKLOG #311).
+    """For a connection test, a TLS 1.3 peer's closing of the session before it accepted the
+    client's side of the handshake, or ``None`` (BACKLOG #311).
 
     Under TLS 1.3 the server judges the client's certificate (a missing one, an untrusted one)
-    after the client has already sent its Finished, so ``open_connection`` returns and a write
-    succeeds before the server's alert arrives. A send that reads no reply would then count a
-    delivery the peer refused and never took. This waits, at most ``timeout`` and never past
+    after the client has already sent its Finished, so ``open_connection`` returns before the
+    server's verdict arrives. This waits, at most ``timeout`` and never past
     :data:`TLS13_VERDICT_SECONDS`, for whichever comes first:
 
     - a session ticket, which a server sends only once it has accepted the handshake: ``None``;
     - the transport failing, which the stream reader holds as its exception: that exception;
-    - the peer closing before any ticket: a refusal. asyncio can surface a refused handshake as a
-      plain end of stream with no exception (measured on Windows, Python 3.14), so an end of
-      stream with no ticket reads as one. A peer that issues no tickets and closes at once after
-      the write reads the same, and fails visibly and is retried rather than passing.
+    - the peer closing before any ticket. asyncio can surface a refused handshake as a plain end
+      of stream with no exception (measured on Windows, Python 3.14), so this reads as a closing
+      without acceptance. A peer that issues no tickets and closes an idle connection at once
+      reads the same.
 
     A peer that sends no ticket and does not close costs the whole wait, and is taken as
-    accepting. It reads no application byte, so a reply or stray byte stays in the reader for
-    whoever reads next. Not TLS 1.3, or no TLS: ``None`` at once, since an earlier version
-    settles the client's certificate in the handshake."""
+    accepting. It reads no application byte. Not TLS 1.3, or no TLS: ``None`` at once, since an
+    earlier version settles the client's certificate in the handshake.
+
+    Only the connection test calls this. A send does not: a peer that took the payload, issues
+    no tickets and then closes would read the same, so a send failed on it would be retried and
+    delivered twice. A no-reply send over TLS 1.3 therefore does not detect a rejected client
+    certificate; ``docs/CONNECTIONS.md`` states that residual."""
     ssl_object = writer.get_extra_info("ssl_object")
     if ssl_object is None or ssl_object.version() != "TLSv1.3":
         return None
@@ -2319,10 +2322,7 @@ async def tls13_peer_refusal(
         if refusal is not None:
             return refusal
         if reader.at_eof():
-            return ConnectionAbortedError(
-                "the peer closed the TLS 1.3 connection without accepting the handshake "
-                "(no session ticket)"
-            )
+            return ConnectionAbortedError("end of stream before any session ticket")
         if loop.time() >= deadline:
             return None
         await asyncio.sleep(_TLS13_VERDICT_POLL_SECONDS)
@@ -2360,7 +2360,8 @@ async def probe_tcp_reachable(
     ``server_hostname`` defaults to ``host``, matching the send path's SNI and hostname-check
     subject. ``await_tls13_verdict`` (the raw-TCP and X12 destinations, BACKLOG #311) also waits
     for a TLS 1.3 peer's verdict on the client's certificate (:func:`tls13_peer_refusal`) and
-    raises on a refusal, so the test fails where a no-reply delivery would."""
+    raises when the peer closes without accepting the session, so the test finds a rejected
+    client certificate that a no-reply send does not."""
     # asyncio rejects server_hostname on a plaintext connection, so it is threaded only alongside
     # a context.
     hostname = (server_hostname or host) if ssl_context is not None else None
@@ -2375,13 +2376,17 @@ async def probe_tcp_reachable(
         # operator to the firewall for what is a certificate problem.
         stage = "TLS handshake" if isinstance(exc, ssl.SSLError) else "connect"
         raise DeliveryError(f"{label} {stage} to {host}:{port} failed: {exc}") from exc
-    if await_tls13_verdict and (refusal := await tls13_peer_refusal(reader, writer, timeout)):
+    try:
+        refusal = await tls13_peer_refusal(reader, writer, timeout) if await_tls13_verdict else None
+    finally:
+        # Closed on every exit, a cancellation during the wait included.
         writer.close()
+    if refusal is not None:
         raise DeliveryError(
-            f"{label} TLS handshake to {host}:{port} refused by the peer: "
-            f"{type(refusal).__name__}: {refusal}"
+            f"{label} TLS to {host}:{port}: the peer closed without accepting the session; a "
+            f"rejected client certificate is the likely cause: {type(refusal).__name__}: "
+            f"{refusal}"
         ) from refusal
-    writer.close()
     try:  # noqa: SIM105
         await writer.wait_closed()
     except OSError:
