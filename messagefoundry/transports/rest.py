@@ -549,13 +549,15 @@ def _no_redirect_opener(
 def _verifying_opener(
     *extra_handlers: urllib.request.BaseHandler,
     trust_anchor: TrustAnchor,
+    connector: str = _HTTP_FAMILY_CELL,
 ) -> urllib.request.OpenerDirector:
     """The verifying, no-redirect opener for a hop with ``extra_handlers`` and ``trust_anchor``:
     rest.py's shared opener when there is no handler and the anchor narrows nothing, otherwise one
-    of the hop's own from :func:`_no_redirect_opener` (BACKLOG #5527 item 10). At least the
-    DICOMweb destination and the token hops call it."""
+    of the hop's own from :func:`_no_redirect_opener` (BACKLOG #5527 item 10). ``connector`` is
+    handed on to that one, which says what it labels; the shared opener keeps the default. At
+    least the DICOMweb destination, the token hops and the AI broker call it."""
     if extra_handlers or trust_anchor.narrows:
-        return _no_redirect_opener(*extra_handlers, trust_anchor=trust_anchor)
+        return _no_redirect_opener(*extra_handlers, trust_anchor=trust_anchor, connector=connector)
     return _shared_no_redirect_opener()
 
 
