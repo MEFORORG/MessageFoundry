@@ -74,10 +74,10 @@ from tests.test_adr0114_claim_fold import (
 )
 
 # The CALL names the schema the gate verified the procs in (BACKLOG #5722); these rigs set [dbo].
-_CALL_CID = "{CALL [dbo].mefor_claim_fifo_heads_cid_v2 (?,?,?,?,?,?,?,?,?)}"
-_CALL_DST = "{CALL [dbo].mefor_claim_fifo_heads_dst_v2 (?,?,?,?,?,?,?,?,?)}"
+_CALL_CID = "{CALL [dbo].mefor_claim_fifo_heads_cid_v2 (?,?,?,?,?,?,?,?,?,?)}"
+_CALL_DST = "{CALL [dbo].mefor_claim_fifo_heads_dst_v2 (?,?,?,?,?,?,?,?,?,?)}"
 
-_FAKE_PINS = [(1, 0, 0)] * 9  # stands in for _claim_proc_param_pins() (pyodbc-free CI)
+_FAKE_PINS = [(1, 0, 0)] * 10  # stands in for _claim_proc_param_pins() (pyodbc-free CI)
 
 # (proc name, lane column) for both lane families — the gate's two subjects.
 _PROCS = (
@@ -131,7 +131,7 @@ async def test_lint_batch_renders_from_the_shared_fragments() -> None:
         "SET NOCOUNT ON;"
         " SET LOCK_TIMEOUT 0;"
         " DECLARE @now FLOAT = ?, @stage NVARCHAR(16) = ?, @k INT = ?,"
-        " @pending NVARCHAR(32) = ?, @inflight NVARCHAR(32) = ?;"
+        " @pending NVARCHAR(32) = ?, @inflight NVARCHAR(32) = ?, @stamp FLOAT = ?;"
         + ss._fifo_heads_steps(lane_col="channel_id", lane_source="(VALUES (?))", epoch_guard="")
     )
     ops: _Ops = []
@@ -160,7 +160,8 @@ def test_lint_proc_body_is_header_plus_fragments_plus_tail(proc_name: str, lane_
         " @lanes NVARCHAR(MAX),"
         " @lease_key NVARCHAR(256) = NULL,"
         " @leader_epoch BIGINT = NULL,"
-        " @fold_reset BIT = 0"
+        " @fold_reset BIT = 0,"
+        " @stamp FLOAT = NULL"  # BACKLOG #5723 option (a): updated_at only, defaulted
         " AS"
         " SET NOCOUNT ON;"
         " SET LOCK_TIMEOUT 0;"
@@ -661,10 +662,14 @@ def test_ac9_result_processing_is_one_shared_path_after_the_pin_clear() -> None:
 # deployed database holds _v2 (MessageFoundry has never been deployed). Measured substitution-only:
 # reverting the collation clauses reproduces the previous pins. RE-PINNED again for BACKLOG #5722,
 # the unqualified head (the proc lands in the store's schema): restoring `dbo.` after the head
-# reproduces the #5721 pins, so nothing else moved.
+# reproduces the #5721 pins, so nothing else moved. RE-PINNED IN PLACE again for BACKLOG #5723
+# option (a), on purpose and under the same names: a tenth parameter, `@stamp FLOAT = NULL`, last
+# and defaulted, and STEP 5 writes `updated_at = COALESCE(@stamp, @now)`, so a CALL binding nine
+# still runs and the result set is unchanged. Removing exactly those two clauses reproduces the
+# #5722 pins.
 _GOLDEN_PROC_BODY_SHA256 = {
-    "mefor_claim_fifo_heads_cid_v2": "c2dddb3139890fd403fe087f875e7385f0434b755f0f99086018651f9b264c69",
-    "mefor_claim_fifo_heads_dst_v2": "a0a3bec4e5c13f03c362ce405e381c30643969e80076fe45e4b1ffec7f166d45",
+    "mefor_claim_fifo_heads_cid_v2": "d66c0386312f94ae9664c0aae8107f610295c28a682ad0917ae970ba92ed3d6d",
+    "mefor_claim_fifo_heads_dst_v2": "5e5897d9b2ec83887995f9b40d998b909fdcef9bd988f33f259d5b04b13cbc3f",
 }
 # The retained _v1 bodies, pinned at their origin/main values (before BACKLOG #1270). ADR 0114: a
 # newer build's _v2 never touches _v1, because an older build sharing the store mid-upgrade still
@@ -742,12 +747,12 @@ async def test_call_text_per_lane_family(stage: str, call_text: str) -> None:
 
 @pytest.mark.parametrize("n_lanes", [1, 4, 64])
 @pytest.mark.parametrize("epoch", [False, True])
-async def test_fixed_arity_nine_at_every_lane_count(n_lanes: int, epoch: bool) -> None:
+async def test_fixed_arity_ten_at_every_lane_count(n_lanes: int, epoch: bool) -> None:
     store = _proc_store(epoch=epoch)
     lanes = [f"lane-{i:03d}" for i in range(n_lanes)]
     ops, _, _ = await _drive_proc("ingress", lanes, store=store, per_lane_limit=2)
     params = ops[0][2]
-    assert len(params) == 9
+    assert len(params) == 10
     assert params[0] == _NOW and params[1] == "ingress" and params[2] == 2
     assert params[3] == "pending" and params[4] == "inflight"
     assert json.loads(params[5]) == lanes  # request order preserved
@@ -756,6 +761,7 @@ async def test_fixed_arity_nine_at_every_lane_count(n_lanes: int, epoch: bool) -
     else:
         assert params[6] is None and params[7] is None  # fence off = NULL pair (fixed arity)
     assert params[8] == 0  # fold flag OFF
+    assert params[9] == _NOW  # @stamp: a fresh store's first claim stamp is `now` (BACKLOG #5723)
 
 
 @pytest.mark.parametrize(
@@ -944,7 +950,8 @@ async def test_ac11_oversized_lane_is_skipped_on_the_AD_HOC_BATCH_too(
     # TWO slots for three requested lanes — the oversized name never reaches the constant scan.
     assert "(VALUES (?),(?))" in sql, f"the oversized lane must not get a VALUES slot: {sql[:200]}"
     assert "x" * 257 not in args, "the oversized lane must never be bound on the batch"
-    assert args[5:] == ("ok-lane", "another-ok"), args[5:]
+    # Six scalars (the sixth is the claim stamp, BACKLOG #5723), then the lanes.
+    assert args[6:] == ("ok-lane", "another-ok"), args[6:]
     assert any("257-UTF-16-unit requested lane name" in r.getMessage() for r in caplog.records)
     assert result == ClaimedHeads(by_lane={}, rearm=frozenset())
 

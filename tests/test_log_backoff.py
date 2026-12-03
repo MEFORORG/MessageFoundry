@@ -358,6 +358,9 @@ class _PoisonRowStore:
     async def reschedule_claimed(self, ids: Any, next_attempt_at: float, now: Any = None) -> None:
         return None
 
+    async def pending_depth(self, *args: Any, **kwargs: Any) -> tuple[int, float | None]:
+        return 0, None  # the build-up check a landed re-pend runs (#5723 item 4): an empty lane
+
 
 @pytest.mark.parametrize(
     ("worker_attr", "body_attr", "stage"),
@@ -420,6 +423,9 @@ class _UnorderedLaneStore:
 
     async def reschedule_claimed(self, ids: Any, next_attempt_at: float, now: Any = None) -> None:
         return None
+
+    async def pending_depth(self, *args: Any, **kwargs: Any) -> tuple[int, float | None]:
+        return 0, None  # the build-up check a landed re-pend runs (#5723 item 4): an empty lane
 
 
 async def _drive_unordered_lane(
@@ -510,7 +516,7 @@ async def test_a_failing_re_pend_in_the_same_arm_backs_off_too(
     repends = [
         r
         for r in _faults(caplog, _RUNNER_LOGGER, logging.WARNING)
-        if "reschedule_claimed failed" in r.getMessage()
+        if "the re-pend failed" in r.getMessage()
     ]
     n = store.reschedules
     assert [_count(r) for r in repends] == [k for k in (1, 2, 4, 8, 16, 32, 64) if k <= n]
@@ -645,7 +651,7 @@ async def test_a_failed_batch_pass_records_its_re_pend_once(
     runner = _runner(store)
     runner._batch["OB"] = BatchConfig(max_count=3, max_wait_ms=1)
 
-    async def coalesce_then_fail(name: str, cfg: Any, items: list[OutboxItem]) -> Any:
+    async def coalesce_then_fail(name: str, cfg: Any, items: list[OutboxItem], **_k: Any) -> Any:
         items.extend([_row("extra-1"), _row("extra-2")])
         raise RuntimeError("simulated fault after coalescing")
 
@@ -662,7 +668,7 @@ async def test_a_failed_batch_pass_records_its_re_pend_once(
     repends = [
         r
         for r in _faults(caplog, _RUNNER_LOGGER, logging.WARNING)
-        if "reschedule_claimed failed" in r.getMessage()
+        if "the re-pend failed" in r.getMessage()
     ]
     n = len(store.reschedules)
     assert [_count(r) for r in repends] == [k for k in (1, 2, 4, 8, 16, 32, 64) if k <= n]

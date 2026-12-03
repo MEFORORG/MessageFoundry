@@ -101,7 +101,8 @@ async def test_case_variant_lanes_reach_the_batch_as_two_lanes() -> None:
     kind, sql, params = ops[0]
     assert kind == "execute-batch"
     assert "(VALUES (?),(?))" in sql
-    assert params[5:7] == ("IB_CASE", "ib_case")
+    # After six scalars, the sixth being the claim stamp (BACKLOG #5723).
+    assert params[6:8] == ("IB_CASE", "ib_case")
 
 
 @pytest.mark.parametrize(

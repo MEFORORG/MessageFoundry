@@ -250,6 +250,7 @@ from messagefoundry.pipeline.stage_dispatcher import (
     LaneItemResult,
     LaneResultKind,
     RependFence,
+    RependSuperseded,
     RependWithoutFault,
     StageDispatcher,
     _capped_backoff,
@@ -279,6 +280,7 @@ from messagefoundry.store.crypto import (
 )
 from messagefoundry.store.metadata import intake_metadata_json, user_metadata
 from messagefoundry.store.queue_tag import (
+    ClaimRef,
     QueueOpenFault,
     QueueTagError,
     fault_text,
@@ -821,7 +823,7 @@ class _WorkerFaultLog:
         if self._repend_run.count:
             self._repend_run = self._repend_run.clear(
                 log,
-                prefix + " reschedule_claimed",
+                prefix + " the re-pend",
                 self._worker,
                 self._name,
                 quiet,
@@ -1863,9 +1865,17 @@ class _HeldRows:
     does not count that row a second time (:meth:`RegistryRunner._record_worker_death`).
     ``released`` names the rows handed back unsent since the current claim (a release or a park,
     no attempt spent), so a death below the cap after that hand-back does not send the row
-    through ``mark_failed``, which would add a backoff and an error to a row nobody sent."""
+    through ``mark_failed``, which would add a backoff and an error to a row nobody sent.
+
+    ``refs`` is the ``held_out`` list every per-lane claim call site passes (BACKLOG #5723 design
+    M4): a claim writes each row's ``(id, stamp)`` ref into it right after its commit. The worker
+    empties it before each claim and again once the claim returns, so it is non-empty only after a
+    claim that escaped, whose rows ``ids`` does not name. The fault arm, and a respawn's recovery,
+    re-pend those refs through ``repend_held``, guarded by each row's own stamp
+    (:meth:`RegistryRunner._repend_claimed_on_fault`)."""
 
     ids: list[str]
+    refs: list[ClaimRef] = field(default_factory=list)
     fence: RependFence | None = None
     charged: bool = False
     failed: set[str] = field(default_factory=set)
@@ -2662,6 +2672,9 @@ class RegistryRunner:
         self._pooled_buildup_at: dict[str, float] = {}
         # Vault BACKLOG #2770: the log backoff for a failing delivery alert check, per check and lane.
         self._delivery_alert_check_runs: dict[str, FailureRun] = {}
+        # BACKLOG #5723 item 4: when each per-lane worker's held-lane page check last read its
+        # (stage, lane), so the check gates the pending_depth read itself (approval change 6).
+        self._lane_page_checked_at: dict[str, float] = {}
         # Vault BACKLOG #2756: the log backoff for a pre-send store read fault, per lane.
         self._store_read_fault_runs: dict[str, FailureRun] = {}
         self._singleton_for_stage: dict[Stage, asyncio.Event] = {
@@ -8607,15 +8620,28 @@ class RegistryRunner:
         nothing: the rows stay in flight for the leader's recovery, as
         :meth:`_release_tail_on_stop` leaves its tail on a node that lost leadership, and the
         replacement runs at once. With ``NullCoordinator`` this node always leads and keeps no
-        epoch, so the re-pend is always sent."""
-        if dead is not None and dead.ids:
+        epoch, so the re-pend is always sent.
+
+        **At least these cases are stated, not closed** (BACKLOG #5723, approval change 5). At
+        :data:`_WORKER_DEATH_LIMIT`, on the ``may_write()`` false branch, and when the recovery
+        hold ends ``SUPERSEDED`` or ``ABANDONED``, the dead task's rows still in flight, an escaped
+        claim's ``refs`` included, are not kept owed: the replacement runs at once, so on a FIFO
+        lane it can claim and deliver a later row while they stay in flight. On the false branch
+        that includes a node that leads under a later lease, and one whose lease lapsed before any
+        successor advanced the epoch, whose claims the epoch guard still passes until the graph
+        stops. The recovery each relies on: the in-flight watch's page on their claim age
+        (:meth:`_check_inflight_strands`) and ``reset_stale_inflight`` at the next start; where
+        another node took over, also its promotion recovery or, on Postgres, its lease reclaim,
+        which re-pends another node's in-flight rows. Postgres's promotion recovery skips this
+        node's own rows, so a node that regains leadership relies on the watch and the reset."""
+        if dead is not None and (dead.ids or dead.refs):
             if dead.fence is not None and not dead.fence.may_write():
                 log.warning(
                     "%s worker %r: this node no longer leads under the lease the dead worker "
                     "claimed its %d held row(s) under; leaving them to the leader's recovery",
                     worker,
                     name,
-                    len(dead.ids),
+                    len(dead.ids) + len(dead.refs),
                 )
                 await work(name)
                 return
@@ -8631,20 +8657,22 @@ class RegistryRunner:
                         name,
                         count,
                         _WORKER_DEATH_LIMIT,
-                        len(dead.ids),
+                        len(dead.ids) + len(dead.refs),
                     )
                     await work(name)
                     return
             # Taken over by this task first, so a death during the re-pend hands the same rows on.
+            # The refs are a claim's that the death interrupted after its commit (#5723 M4).
             held = self._held_rows()
             held.ids[:] = dead.ids
+            held.refs[:] = dead.refs
             held.fence = dead.fence
             log.warning(
                 "%s worker %r: re-pending the %d row(s) the dead worker held (those still in "
                 "flight) before the replacement claims",
                 worker,
                 name,
-                len(held.ids),
+                len(held.ids) + len(held.refs),
             )
             ended = await self._repend_claimed_on_fault(
                 worker,
@@ -8654,12 +8682,14 @@ class RegistryRunner:
                 abandon=(lambda: not self._lane_may_deliver(name))
                 if worker == "delivery"
                 else None,
+                refs=held.refs,
             )
             if ended is HoldResult.STOPPED:
                 return  # stopped while holding them: they stay INFLIGHT for the next start
             # Cleared on every other end, as each fault arm clears: the loop re-stamps the fence
             # with its own lease, under which a later re-pend of these rows would pass unfenced.
             held.ids.clear()
+            held.refs.clear()
             if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                 return
         await work(name)
@@ -11443,6 +11473,7 @@ class RegistryRunner:
         fence: RependFence | None = None,
         abandon: Callable[[], bool] | None = None,
         give_up_after: int | None = None,
+        refs: Sequence[ClaimRef] = (),
     ) -> HoldResult:
         """Re-pend the rows a per-lane worker was holding when its loop faulted, retrying while it
         holds the lane (BACKLOG #1611 steps 1 and 2) — the per-lane analogue of the pooled T17 head
@@ -11501,39 +11532,86 @@ class RegistryRunner:
         failure; that run closes, with a line, on the worker's quiet rule rather than when the write
         lands. A caller without one gets a backoff of its own, which logs a line when the write lands.
         Each line carries counts and the exception, never a row's content.
+
+        **``refs``: the rows of a claim that escaped** (BACKLOG #5723 design M4). A per-lane claim
+        commits, writes each claimed row's ``(id, stamp)`` ref into the worker's ``held_out``, and
+        only then opens the rows; an error that escapes the open step (a set-aside write that
+        failed, or one a fenced row refused) leaves every one of them in flight, and ``ids`` names
+        none of them. Those refs are re-pended in the same hold through ``repend_held``, which puts
+        back only a row still in flight under its own ref's stamp. A ``fenced`` ref (still under
+        its own stamp, but refused by the lease guard) means another lease now leads, so the hold
+        ends ``SUPERSEDED`` at once, with a WARNING and no retry: this node must send no further
+        write of any kind. Once ``reschedule_claimed`` of ``ids`` lands, the hold drops them, from
+        the caller's list too when it passed one, so neither a retry nor a respawn's recovery sends
+        that unfenced write again. An ``unaccounted`` ref (in flight under another claim's stamp)
+        is left to that claim and logged at WARNING by a row-id prefix, as the claim's own
+        set-aside write
+        leaves it (:func:`~messagefoundry.store.queue_tag.set_aside_held`), so ``LANDED`` means
+        every row is pending again, settled, or held by another claim or node. ``ids`` go first,
+        through ``reschedule_claimed``, because they are the earlier rows: an escaped claim's rows
+        follow any row this pass already held. Two writes, so a hold that ends with only the first
+        landed (``ABANDONED``, ``SUPERSEDED``) can leave the earlier rows pending while the escaped
+        ones are still in flight; that case is stated, not closed, until a worker keeps such refs
+        owed across passes.
         """
-        if not ids:
-            return HoldResult.LANDED
+        held_refs = list(dict.fromkeys(refs))
         rows = list(ids)
+        if not rows and not held_refs:
+            return HoldResult.LANDED
         if fence is None:  # read before the first write, which can hang across a flap
             fence = self._repend_fence()
         # Without a worker's `faults` (#1844), this call logs on its own backoff and closes it.
         own = FailureRun()
         failures = 0
         message = (
-            "%s worker %r: reschedule_claimed failed for %d claimed row(s); holding the lane "
+            "%s worker %r: the re-pend failed for %d claimed row(s); holding the lane "
             "and retrying, so no later row overtakes them"
         )
         while True:
+            count = len(rows) + len(held_refs)  # what is still held, for this pass's lines
             try:
-                await self.store.reschedule_claimed(
-                    rows, time.time() + _WORKER_ERROR_BACKOFF_SECONDS
-                )
+                until = time.time() + _WORKER_ERROR_BACKOFF_SECONDS
+                if rows:
+                    await self.store.reschedule_claimed(rows, until)
+                    # Landed: a retry or a respawn re-sends only the stamp-guarded repend_held,
+                    # never this unfenced write, which a successor's in-flight rows could fall under.
+                    rows = []
+                    if isinstance(ids, list):
+                        ids.clear()  # the holder's record, which a respawn would re-pend
+                    count = len(held_refs)
+                if held_refs:
+                    report = await self.store.repend_held(held_refs, until=until)
+                    for rid in sorted(report.unaccounted):
+                        log.warning(
+                            "%s worker %r: claimed queue row %s is in flight under another "
+                            "claim's stamp; left to that claim",
+                            worker,
+                            name,
+                            rid[:12],
+                        )
+                    if report.fenced:
+                        # Another lease refused the write, so this node is a superseded leader and
+                        # must deliver nothing: no retry, so no further write of any kind.
+                        log.warning(
+                            "%s worker %r: the lease guard refused the re-pend of %d claimed "
+                            "row(s), so this node no longer leads under its lease; the hold ends "
+                            "superseded and sends no retry",
+                            worker,
+                            name,
+                            len(report.fenced),
+                        )
+                        return HoldResult.SUPERSEDED
             except Exception as exc:  # noqa: BLE001 — retried while holding the lane; see the docstring
                 failures += 1
                 if faults is not None:
-                    faults.repend_failed(exc, message, worker, name, len(rows))
+                    faults.repend_failed(exc, message, worker, name, count)
                 else:
-                    own = own.record(
-                        log, exc, message, worker, name, len(rows), level=logging.WARNING
-                    )
+                    own = own.record(log, exc, message, worker, name, count, level=logging.WARNING)
                 if give_up_after is not None and failures >= give_up_after:
                     return HoldResult.EXHAUSTED
             else:
                 # A worker's own `faults` closes the re-pend run on quiet, with its main run.
-                own.clear(
-                    log, "%s worker %r: reschedule_claimed", worker, name, level=logging.WARNING
-                )
+                own.clear(log, "%s worker %r: the re-pend", worker, name, level=logging.WARNING)
                 return HoldResult.LANDED
             # One WARNING per leadership loss; a loss after a regain in this retry warns again.
             ended = await wait_to_retry(
@@ -11546,14 +11624,14 @@ class RegistryRunner:
                 abandon=abandon,
                 not_leader=functools.partial(
                     log.warning,
-                    "%s worker %r: reschedule_claimed failed %d time(s) for %d claimed row(s) "
+                    "%s worker %r: the re-pend failed %d time(s) for %d claimed row(s) "
                     "and this node is not the leader, so no retry is sent; the lane stays held "
                     "with the rows in flight, and the retry resumes only if this node leads "
                     "again before it stops",
                     worker,
                     name,
                     failures,
-                    len(rows),
+                    count,
                 ),
             )
             if ended is not None:
@@ -11774,7 +11852,8 @@ class RegistryRunner:
                     # H2: if the claimed head is an already-delivered duplicate (its outbox_id is in the
                     # idempotency ledger), claim_next_fifo completes it in place and returns None — so the
                     # worker never re-sends it; it simply re-polls and the lane advances (no reorder).
-                    head = await self.store.claim_next_fifo(name)
+                    holding.refs.clear()  # #5723 M4: the claim's refs, if it escapes
+                    head = await self.store.claim_next_fifo(name, held_out=holding.refs)
                     items = [head] if head is not None else []
                 else:
                     # UNORDERED lanes are intentionally NOT lane-owned — concurrent draining across
@@ -11782,11 +11861,14 @@ class RegistryRunner:
                     # who may claim at all: claim_ready is leader-epoch fenced like every other claim
                     # path (ADR 0157 C5), so a superseded ex-leader draining an unordered lane claims
                     # nothing.
+                    holding.refs.clear()  # #5723 M4: the claim's refs, if it escapes
                     items = await self.store.claim_ready(
-                        limit=self.claim_limit, destination_name=name
+                        limit=self.claim_limit, destination_name=name, held_out=holding.refs
                     )
                 # #1611: taken before anything else can raise, so the except arm re-pends THESE rows.
                 claimed[:] = [it.id for it in items]
+                set_aside = len(holding.refs) > len(items)  # #5723 item 4: see the helper
+                holding.refs.clear()  # returned: ``claimed`` names them now
                 holding.failed.clear()  # a re-claimed row may be failed again in this pass
                 holding.released.clear()  # and is in flight again until handed back
                 if self._delivery_phase_timing:
@@ -11800,6 +11882,8 @@ class RegistryRunner:
                         time.perf_counter_ns() - _claim_t0, lanes=1, rows=len(items)
                     )
                     self._claim_phase_stats.maybe_emit(stage="outbound", claimers=1)
+                if set_aside:
+                    await self._held_lane_page_check("delivery", name, Stage.OUTBOUND)
                 if not items:
                     faults.healthy()
                     self._empty_claims.record_empty(woken=woken)  # B11 wall #3
@@ -11856,6 +11940,7 @@ class RegistryRunner:
                 # #1844: log with a backoff, not a traceback per pass (see _WorkerFaultLog).
                 faults.failed(exc, "delivery worker %r: unexpected error; backing off and retrying")
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
+                re_pended = bool(claimed or holding.refs)  # #5723 item 4: page only after a write
                 held = await self._repend_claimed_on_fault(
                     "delivery",
                     name,
@@ -11863,10 +11948,14 @@ class RegistryRunner:
                     faults=faults,
                     fence=fence,
                     abandon=lambda: not self._lane_may_deliver(name),
+                    refs=holding.refs,  # #5723 M4: an escaped claim's rows, the window's included
                 )
                 if held is HoldResult.STOPPED:
                     return  # stopped while holding them: they stay INFLIGHT for the next start
                 claimed.clear()
+                holding.refs.clear()
+                if re_pended and held is HoldResult.LANDED:  # the rows count as pending now
+                    await self._held_lane_page_check("delivery", name, Stage.OUTBOUND)
                 if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                     return
 
@@ -12463,9 +12552,11 @@ class RegistryRunner:
         its count and pinning the extras' line to positions the schedule never emits."""
         fence = self._repend_fence()  # #1611: before the extras are claimed
         members: list[OutboxItem] = [head]
+        # #5723 M4: the refs of an extra claim that escaped, which ``members`` never names.
+        window_refs: list[ClaimRef] = []
         try:
-            return await self._deliver_coalesced_batch(name, cfg, members)
-        except Exception:
+            return await self._deliver_coalesced_batch(name, cfg, members, window_refs=window_refs)
+        except Exception as exc:
             # EXCEPT, never FINALLY. Every normal return below has already resolved all N (done /
             # dead-lettered / re-pended failed) or handed them back (leadership lost, a pause, the
             # #122 halt), so a `finally`
@@ -12475,11 +12566,14 @@ class RegistryRunner:
             extras = [it.id for it in members[1:]]
             if extras_out is not None:
                 extras_out.extend(extras)  # the caller's re-pend owns them now
+                self._hand_window_refs_on(window_refs)
             # The batch's fault is re-raised however the hold on the extras ended; one that did not
             # land leaves them INFLIGHT. That is the stop path too, not only the landed one: the head
             # is the pooled dispatcher's, whose T17 arm sends its one permitted first write and then
             # reads the same stop, so re-raising ends the pass at once. Returning a result here
-            # instead would tell the dispatcher the head resolved. This hold is the pooled
+            # instead would tell the dispatcher the head resolved. A SUPERSEDED end is the one
+            # exception: it raises RependSuperseded, and the T17 arm then sends no write at all,
+            # not even that first one (BACKLOG #5723). This hold is the pooled
             # dispatcher's, so it ends as that dispatcher's own holds do: on a pause of the lane,
             # and under infra_fault_policy = stop at infra_fault_stop_after failures, after which
             # the head's hold counts its own failures toward the lane's STOP.
@@ -12493,6 +12587,7 @@ class RegistryRunner:
                     give_up_after=(
                         self._infra_fault_stop_after if self._infra_fault_policy == "stop" else None
                     ),
+                    refs=window_refs,
                 )
                 if held is not HoldResult.LANDED:
                     log.warning(
@@ -12500,9 +12595,15 @@ class RegistryRunner:
                         "re-pend had not landed (%s); they stay in flight until a store recovery "
                         "path re-pends them, at least the next start",
                         name,
-                        len(extras),
+                        len(extras) + len(window_refs),  # extras that landed are dropped
                         held.name.lower(),
                     )
+                if held is HoldResult.SUPERSEDED:
+                    # BACKLOG #5723 round-5 finding 1: the lease guard refused this claim's write,
+                    # so the dispatcher's T17 arm must not send the head's first write either.
+                    raise RependSuperseded(
+                        "the lease guard refused the batch's re-pend; no write for this claim"
+                    ) from exc
             raise
         except BaseException as exc:
             if extras_out is None:
@@ -12513,12 +12614,25 @@ class RegistryRunner:
             # charge the respawn's reschedule_claimed undoes the head's attempts and a poison head
             # is re-claimed forever. A cancellation or close appends harmlessly: it respawns nothing.
             extras_out.extend(it.id for it in members[1:])
+            self._hand_window_refs_on(window_refs)
             if _kills_the_worker(exc):
                 await self._record_worker_death("delivery", name, head, exc)
             raise
 
+    def _hand_window_refs_on(self, window_refs: Sequence[ClaimRef]) -> None:
+        """Hand an escaped window claim's refs to the per-lane worker's holder (BACKLOG #5723 M4),
+        whose fault arm, or a respawn's recovery, re-pends them with the head and the extras."""
+        held = self._current_held()
+        if held is not None:
+            held.refs.extend(window_refs)
+
     async def _deliver_coalesced_batch(
-        self, name: str, cfg: BatchConfig, items: list[OutboxItem]
+        self,
+        name: str,
+        cfg: BatchConfig,
+        items: list[OutboxItem],
+        *,
+        window_refs: list[ClaimRef] | None = None,
     ) -> tuple[_ItemOutcome, float | None]:
         """The body of :meth:`_process_delivery_batch` — split out ONLY so that method can wrap the whole
         post-head region in the BACKLOG #1579 re-pend guard without re-indenting it. ``items`` is the
@@ -12533,8 +12647,16 @@ class RegistryRunner:
         deadline = base + cfg.max_wait_ms / 1000.0
         # BACKLOG #5706: an operator pause or the #122 halt ends the window too, so the window claims
         # no further row under either; the gate below the loop hands back what it already holds.
+        # BACKLOG #5723 M4: an extra claim that escapes leaves its refs in ``window_refs``, which
+        # :meth:`_process_delivery_batch`'s guard hands to the per-lane worker's holder or re-pends
+        # itself on the pooled path. Emptied before each claim and once it returns, so it names only
+        # the rows of a claim that escaped.
         while len(items) < cfg.max_count and self._lane_may_deliver(name):
-            more = await self.store.claim_next_fifo(name)
+            if window_refs is not None:
+                window_refs.clear()
+            more = await self.store.claim_next_fifo(name, held_out=window_refs)
+            if window_refs is not None:
+                window_refs.clear()  # returned: ``items`` names it, and the guard hands it on
             if more is not None:
                 items.append(more)
                 continue  # drain everything instantly due first, regardless of stop (never a WAIT)
@@ -13035,14 +13157,24 @@ class RegistryRunner:
                 # runs on the leader ONLY, so a single node drains this lane. ADR 0058: when
                 # fifo_claim_batch == 1 (default) claim the single head (byte-identical); when > 1 claim
                 # the contiguous due head-prefix in one commit and process each row in FIFO order below.
+                holding.refs.clear()  # #5723 M4: the claim's refs, if it escapes
                 if self._fifo_batch <= 1:
-                    one = await self.store.claim_next_fifo(name, stage=Stage.INGRESS.value)
+                    one = await self.store.claim_next_fifo(
+                        name, stage=Stage.INGRESS.value, held_out=holding.refs
+                    )
                     items = [one] if one is not None else []
                 else:
                     items = await self.store.claim_next_fifo_batch(
-                        name, stage=Stage.INGRESS.value, limit=self._fifo_batch
+                        name,
+                        stage=Stage.INGRESS.value,
+                        limit=self._fifo_batch,
+                        held_out=holding.refs,
                     )
                 claimed[:] = [it.id for it in items]  # #1611
+                set_aside = len(holding.refs) > len(items)  # #5723 item 4: see the helper
+                holding.refs.clear()  # returned: ``claimed`` names them now
+                if set_aside:
+                    await self._held_lane_page_check("router", name, Stage.INGRESS)
                 if not items:
                     faults.healthy()
                     self._empty_claims.record_empty(woken=woken)  # B11 wall #3
@@ -13083,12 +13215,16 @@ class RegistryRunner:
                         exc, "router worker %r: unexpected error; backing off and retrying"
                     )
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
+                re_pended = bool(claimed or holding.refs)  # #5723 item 4: page only after a write
                 held = await self._repend_claimed_on_fault(
-                    "router", name, claimed, faults=faults, fence=fence
+                    "router", name, claimed, faults=faults, fence=fence, refs=holding.refs
                 )
                 if held is HoldResult.STOPPED:
                     return  # stopped while holding them: they stay INFLIGHT for the next start
                 claimed.clear()
+                holding.refs.clear()
+                if re_pended and held is HoldResult.LANDED:  # the rows count as pending now
+                    await self._held_lane_page_check("router", name, Stage.INGRESS)
                 if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                     return
 
@@ -13467,8 +13603,12 @@ class RegistryRunner:
                 woken = await self._wait_for_work(wait_ev)
                 continue
             try:
-                item = await self.store.claim_next_fifo(name, stage=Stage.RESPONSE.value)
+                holding.refs.clear()  # #5723 M4: the claim's refs, if it escapes
+                item = await self.store.claim_next_fifo(
+                    name, stage=Stage.RESPONSE.value, held_out=holding.refs
+                )
                 claimed[:] = [] if item is None else [item.id]  # #1611
+                holding.refs.clear()  # returned: ``claimed`` names it now
                 if item is None:
                     faults.healthy()
                     self._empty_claims.record_empty(woken=woken)  # B11 wall #3 (loopback lane)
@@ -13513,11 +13653,12 @@ class RegistryRunner:
                 faults.failed(exc, "response worker %r: unexpected error; backing off and retrying")
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
                 held = await self._repend_claimed_on_fault(
-                    "response", name, claimed, faults=faults, fence=fence
+                    "response", name, claimed, faults=faults, fence=fence, refs=holding.refs
                 )
                 if held is HoldResult.STOPPED:
                     return  # stopped while holding them: they stay INFLIGHT for the next start
                 claimed.clear()
+                holding.refs.clear()
                 # BACKLOG #5727: a token whose step faults with no verdict on every pass takes this
                 # arm, never the success path, and is re-pended between claims, so the in-flight
                 # watch never sees it held. Checked here too, only once the re-pend landed, so the
@@ -13539,23 +13680,60 @@ class RegistryRunner:
         redacted stand-in through a per-lane :class:`~messagefoundry.log_backoff.FailureRun`, as
         :meth:`_delivery_failure_alert_checks` logs its checks, since the driver's text can quote
         a cell and the fault arm runs it about once a second while the store is down."""
-        key = f"response-buildup:{name}"
+        await self._stage_buildup_check("response", name, Stage.RESPONSE, "loopback")
+
+    async def _stage_buildup_check(self, worker: str, name: str, stage: Stage, kind: str) -> None:
+        """Run a non-outbound lane's build-up check against the global default as a diagnostic: a
+        failed read is logged as a redacted stand-in through a per-lane
+        :class:`~messagefoundry.log_backoff.FailureRun`, never raised. Shared by the response
+        worker's check (BACKLOG #5727) and :meth:`_held_lane_page_check` (BACKLOG #5723)."""
+        key = f"{worker}-buildup:{name}"
         try:
             await self._maybe_alert_buildup(
-                name, stage=Stage.RESPONSE.value, threshold=self._buildup_default
+                name, stage=stage.value, threshold=self._buildup_default
             )
         except Exception as exc:  # noqa: BLE001 -- a diagnostic; see the docstring
             stand_in = _RedactedFault(safe_exc(exc)).with_traceback(exc.__traceback__)
             failures = self._delivery_alert_check_runs.get(key, FailureRun())
             self._delivery_alert_check_runs[key] = failures.record(
-                log, stand_in, "response build-up check failed for loopback %r", name
+                log, stand_in, "%s build-up check failed for %s %r", worker, kind, name
             )
         else:
             open_run = self._delivery_alert_check_runs.pop(key, None)
             if open_run is not None:
                 open_run.clear(
-                    log, "response build-up check for loopback %r", name, level=logging.WARNING
+                    log, "%s build-up check for %s %r", worker, kind, name, level=logging.WARNING
                 )
+
+    async def _held_lane_page_check(self, worker: str, name: str, stage: Stage) -> None:
+        """Page a per-lane lane whose claims set rows aside (BACKLOG #5723 item 4, decision C4's
+        condition). A row whose open step always fails with a fault that is not the row's (route b)
+        or an engine error (route c) is set aside by the claim, which returns the rows ahead of it,
+        or nothing, so the worker never reaches its success path's own check for it. The router,
+        transform and delivery workers call this when a claim returned fewer rows than it wrote
+        into ``held_out`` (a row set aside, or dead-lettered for its content), and once a fault
+        arm's re-pend lands. So an idle or healthy lane issues no read here.
+
+        Rate-limited per ``(stage, lane)`` to :data:`_BUILDUP_CHECK_INTERVAL` on the monotonic
+        clock, before any store read, so the ``pending_depth`` read itself is bounded, not only the
+        alert (approval change 6). On the leader only, as the response worker checks (BACKLOG
+        #5727). A diagnostic: a failed read never escapes into the worker's fault arm. An outbound
+        lane runs :meth:`_delivery_failure_alert_checks`; any other lane
+        :meth:`_stage_buildup_check`. What it can page: ``queue_buildup`` on the lane's build-up
+        threshold (the global default on a router or transform lane), the opt-in saturation check,
+        and on an outbound lane ``message_stall`` on its stall threshold."""
+        key = f"{stage.value}:{name}"
+        now = time.monotonic()
+        last = self._lane_page_checked_at.get(key)
+        if last is not None and now - last < _BUILDUP_CHECK_INTERVAL:
+            return
+        if not self._coordinator.is_leader():
+            return
+        self._lane_page_checked_at[key] = now
+        if stage is Stage.OUTBOUND:
+            await self._delivery_failure_alert_checks(name)
+            return
+        await self._stage_buildup_check(worker, name, stage, "lane")
 
     @_records_worker_death("response")
     @_reply_step_boundary
@@ -13768,14 +13946,24 @@ class RegistryRunner:
                 # leader ONLY, so a single node drains this lane. ADR 0058: single head when
                 # fifo_claim_batch == 1 (default, byte-identical); else the contiguous due head-prefix in
                 # one commit, processed in FIFO order below.
+                holding.refs.clear()  # #5723 M4: the claim's refs, if it escapes
                 if self._fifo_batch <= 1:
-                    one = await self.store.claim_next_fifo(name, stage=Stage.ROUTED.value)
+                    one = await self.store.claim_next_fifo(
+                        name, stage=Stage.ROUTED.value, held_out=holding.refs
+                    )
                     items = [one] if one is not None else []
                 else:
                     items = await self.store.claim_next_fifo_batch(
-                        name, stage=Stage.ROUTED.value, limit=self._fifo_batch
+                        name,
+                        stage=Stage.ROUTED.value,
+                        limit=self._fifo_batch,
+                        held_out=holding.refs,
                     )
                 claimed[:] = [it.id for it in items]  # #1611
+                set_aside = len(holding.refs) > len(items)  # #5723 item 4: see the helper
+                holding.refs.clear()  # returned: ``claimed`` names them now
+                if set_aside:
+                    await self._held_lane_page_check("transform", name, Stage.ROUTED)
                 if not items:
                     faults.healthy()
                     self._empty_claims.record_empty(woken=woken)  # B11 wall #3
@@ -13840,12 +14028,16 @@ class RegistryRunner:
                         exc, "transform worker %r: unexpected error; backing off and retrying"
                     )
                 # #1611: surviving is not enough — hand the claimed row back (see the helper).
+                re_pended = bool(claimed or holding.refs)  # #5723 item 4: page only after a write
                 held = await self._repend_claimed_on_fault(
-                    "transform", name, claimed, faults=faults, fence=fence
+                    "transform", name, claimed, faults=faults, fence=fence, refs=holding.refs
                 )
                 if held is HoldResult.STOPPED:
                     return  # stopped while holding them: they stay INFLIGHT for the next start
                 claimed.clear()
+                holding.refs.clear()
+                if re_pended and held is HoldResult.LANDED:  # the rows count as pending now
+                    await self._held_lane_page_check("transform", name, Stage.ROUTED)
                 if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                     return
 

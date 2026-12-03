@@ -786,6 +786,7 @@ class _FifoClaimSpyStore:
         now: float | None = None,
         *,
         stage: str = "outbound",
+        held_out: list[tuple[str, float]] | None = None,
     ) -> None:
         self.calls.append((name, stage))
         self._stop.set()  # one claim then break the worker loop

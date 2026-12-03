@@ -33,10 +33,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
-from collections.abc import Iterable, Mapping, Sequence
+import traceback
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NoReturn, Protocol
 
 from messagefoundry.store.crypto import (
     NO_STORE_ID,
@@ -64,12 +67,20 @@ __all__ = [
     "TRANSIENT_OPEN_BACKOFF_SECONDS",
     "UNOPENABLE_NOT_WRITTEN_OUTCOME",
     "UNOPENABLE_WRITE_FAILED_OUTCOME",
+    "ClaimEngineFault",
+    "ClaimRef",
+    "OpenFailureRoute",
     "QueueOpenFault",
+    "RependReport",
     "check_claim_limit",
+    "classify_open_failure",
+    "engine_fault",
     "fault_text",
+    "next_claim_stamp",
     "no_verdict_fault",
     "queue_open_fault",
     "release_unreturned",
+    "repend_report",
     "set_aside_deadline",
     "CorruptQueueCellError",
     "QueueTagCause",
@@ -82,8 +93,11 @@ __all__ = [
     "open_queue_cell",
     "queue_payload_aad",
     "queue_row_aad",
+    "raise_bare",
     "report_queue_tag_failure",
     "reseal_unless_tag_failure",
+    "set_aside_held",
+    "settle_open_failure",
     "unopenable_log_text",
 ]
 
@@ -146,8 +160,24 @@ def set_aside_deadline(claim_now: float | None) -> float:
     return max(fault_at, claim_now or fault_at) + TRANSIENT_OPEN_BACKOFF_SECONDS
 
 
-#: The errors a claim never contains as a failed dead-letter write (BACKLOG #5735): each names a
-#: fault in the engine's own code, which must stay loud, never one in the store or the key service.
+#: The errors that name a fault in the engine's own code, never one in the store or the key service
+#: (BACKLOG #5735, #5723). From a claim's open step (the opener, the dead-letter write or the
+#: tag-failure report) such an error is **never dead-lettered, never reported as a store or
+#: key-service fault, never raised out of the claim and never swallowed silently**
+#: (:func:`settle_open_failure`): it is the lane's own fault at that row, handled where the lane's
+#: other bugs are. A per-lane claim sets the row aside, with every later row of a FIFO claim, and
+#: returns the rows ahead of it; ``claim_fifo_heads`` returns that lane's rows from the failing one
+#: on as :class:`ClaimEngineFault` items for the pooled dispatcher's T17 path, and every other lane
+#: as normal. It stays loud: one ERROR record per occurrence, with the traceback's frames (file,
+#: line, function), never source lines, their locals or the error's own text (:func:`engine_fault`).
+#: Nothing bounds the total: a FIFO lane writes about one record per set-aside backoff
+#: (:data:`TRANSIENT_OPEN_BACKOFF_SECONDS`), or per fault-arm backoff when the set-aside write
+#: itself fails; an unordered ``claim_ready`` one per failing row per backoff; and the runner's log
+#: bound does not see them. The page is the runner's (BACKLOG #5723 item 4,
+#: ``_held_lane_page_check`` for the per-lane workers; T17 for ``claim_fifo_heads``). Any other
+#: ``Exception``
+#: that is neither a :class:`CipherError` nor a store read error takes the same route
+#: (:func:`classify_open_failure`).
 PROGRAMMING_ERRORS: Final = (AssertionError, AttributeError, LookupError, NameError, TypeError)
 
 
@@ -162,6 +192,83 @@ class QueueOpenFault(Exception):
     the handoff's frames from that traceback and its own copies of the reply and the values peeked
     from it. The worker and dispatcher frames left hold that lane's response tokens, whose payloads
     are references to the reply rather than its body."""
+
+
+class ClaimEngineFault(QueueOpenFault):
+    """A claimed queue row whose open step hit an error in the engine's own code, or any other
+    error that is neither a :class:`CipherError` nor a store read error (BACKLOG #5723, decisions
+    C1 and C2). It says nothing about the message, so the row is never dead-lettered: a per-lane
+    claim sets it aside, and ``claim_fifo_heads`` hands it to T17 for its lane only. Built by
+    :func:`engine_fault` with no cause, context or traceback, and named by the error's type alone."""
+
+
+#: What a claim's open step does with an error: dead-letter the row (a verdict on it), set it aside
+#: (a key service's silence or a failed store read), or take the engine route (anything else).
+OpenFailureRoute = Literal["dead_letter", "set_aside", "engine"]
+
+
+def classify_open_failure(
+    exc: BaseException, store_read_errors: tuple[type[BaseException], ...]
+) -> OpenFailureRoute:
+    """The one rule every backend's claims settle an open failure by (BACKLOG #5723 item 5).
+
+    A :class:`CipherError` is tested first, so an error that is both a cipher error and a
+    programming error, such as :class:`~messagefoundry.store.crypto.AADComponentError`, is a verdict
+    on the row: dead-lettered unless the key service gave no verdict
+    (:func:`is_transient_open_failure`), which sets it aside. Then :data:`PROGRAMMING_ERRORS` take
+    the engine route, the backend's own ``store_read_errors`` are set aside, and every other
+    ``Exception`` takes the engine route too: every content defect is already a
+    :class:`CipherError`, so an error that is not one says nothing about the message."""
+    if isinstance(exc, CipherError):
+        return "set_aside" if is_transient_open_failure(exc) else "dead_letter"
+    if isinstance(exc, PROGRAMMING_ERRORS):
+        return "engine"
+    if isinstance(exc, store_read_errors):
+        return "set_aside"
+    return "engine"
+
+
+def engine_fault(logger: logging.Logger, row_id: object, exc: BaseException) -> ClaimEngineFault:
+    """Log ``exc``, an engine error from a claim's open step, at ERROR with its traceback, and
+    return a fresh :class:`ClaimEngineFault` for it (BACKLOG #5723 item 3).
+
+    The traceback is formatted here, from its frame summaries: file, line and function for each
+    frame, never a local and never a source line, whose lookup would read source files from disk on
+    the event loop. The error is named by its type, never its text, which can echo a value. The
+    record holds only that text, never the error or its traceback, so no handler that keeps records
+    keeps the claim's frames, and other rows' opened bodies in them, alive."""
+    named = type(exc).__name__
+    summary = traceback.StackSummary.extract(
+        traceback.walk_tb(exc.__traceback__), lookup_lines=False
+    )
+    frames = "".join(f'  File "{f.filename}", line {f.lineno}, in {f.name}\n' for f in summary)
+    logger.error(
+        "engine error opening claimed queue row %s (%s): not a store or key-service fault; the row"
+        " is held back from delivery and never dead-lettered\nTraceback (most recent call last):"
+        "\n%s%s",
+        row_id,
+        named,
+        frames,
+        named,
+    )
+    return ClaimEngineFault(
+        f"engine error opening a claimed row ({named}); not a store or key-service fault"
+    )
+
+
+def raise_bare(error: BaseException) -> NoReturn:
+    """Raise ``error`` with no cause and no context, keeping its own traceback (BACKLOG #5723 item
+    3): nothing a claim hands on carries a chain, so a key service's error it was raised under
+    (BACKLOG #2318) never travels with it. Call it outside any ``except`` block, so raising does not
+    chain the error being handled there; the caller drops its own reference to ``error`` in a
+    ``finally``, or the traceback's frame keeps it, and every local of that frame, alive."""
+    error.__cause__ = None
+    error.__context__ = None
+    error.__suppress_context__ = False
+    try:
+        raise error
+    finally:
+        del error
 
 
 def fault_text(exc: BaseException) -> str:
@@ -202,27 +309,135 @@ def check_claim_limit(name: str, value: int, floor: int) -> None:
         raise ValueError(f"{name} must be >= {floor}, got {value}")
 
 
+#: One claimed row as its holder knows it (BACKLOG #5723 design M1): the row's ``id`` and the
+#: claim's stamp, the exact ``updated_at`` the claim wrote when it moved the row to ``inflight``.
+#: Nothing rewrites ``updated_at`` while the row stays in flight, so a row still in flight under
+#: that stamp is still this claim's.
+type ClaimRef = tuple[str, float]
+
+
+def next_claim_stamp(last: float, now: float) -> float:
+    """The stamp a claim writes: ``max(now, nextafter(last))``, where ``last`` is the previous
+    stamp this store instance wrote (BACKLOG #5723 approval change 4). So two claims of one row in
+    one store instance never share a stamp, even when the clock or an injected ``now`` repeats."""
+    return max(now, math.nextafter(last, math.inf))
+
+
+@dataclass(frozen=True, slots=True)
+class RependReport:
+    """What one :meth:`~messagefoundry.store.base.QueueStore.repend_held` call found for each ref
+    (BACKLOG #5723 design M2), every id in exactly one set.
+
+    ``matched``: in flight under its own stamp, and put back by this write. ``settled``: no longer
+    in flight, or gone (an earlier write landed, an unknown commit among them). ``other_node``: in
+    flight under another stamp, and Postgres ``owner`` names another node. ``unaccounted``: in
+    flight under another stamp, with no proof another node holds it; always so on SQLite and SQL
+    Server, whose claims write no owner. ``fenced``: in flight under its own stamp, but the write's
+    guard refused it (the leader epoch, or on Postgres the owner)."""
+
+    matched: frozenset[str] = frozenset()
+    settled: frozenset[str] = frozenset()
+    other_node: frozenset[str] = frozenset()
+    unaccounted: frozenset[str] = frozenset()
+    fenced: frozenset[str] = frozenset()
+
+
+def repend_report(
+    refs: Sequence[ClaimRef],
+    matched: Iterable[str],
+    current: Mapping[str, tuple[str, float, str | None]],
+    *,
+    owner: str | None,
+) -> RependReport:
+    """Sort ``refs`` into a :class:`RependReport` from the ids the write ``matched`` and the
+    ``current`` ``(status, updated_at, owner)`` of each unmatched id, read after the write in the
+    same transaction. ``owner`` is this store's owner where its claims write one (Postgres), else
+    ``None``, and then no row is ever ``other_node``."""
+    put_back = frozenset(matched)
+    settled: set[str] = set()
+    other_node: set[str] = set()
+    unaccounted: set[str] = set()
+    fenced: set[str] = set()
+    for rid, stamp in refs:
+        if rid in put_back:
+            continue
+        row = current.get(rid)
+        if row is None or row[0] != "inflight":
+            settled.add(rid)
+        elif row[1] == stamp:
+            fenced.add(rid)
+        elif owner is not None and row[2] is not None and row[2] != owner:
+            other_node.add(rid)
+        else:
+            unaccounted.add(rid)
+    # A ref whose id another ref of the same call settled or put back is not left owed.
+    unaccounted -= put_back | settled
+    return RependReport(
+        matched=put_back,
+        settled=frozenset(settled),
+        other_node=frozenset(other_node - put_back),
+        unaccounted=frozenset(unaccounted),
+        fenced=frozenset(fenced - put_back),
+    )
+
+
+class _Repender(Protocol):
+    async def repend_held(
+        self, refs: Sequence[ClaimRef], *, until: float, now: float | None = None
+    ) -> RependReport: ...
+
+
+async def set_aside_held(store: _Repender, refs: Sequence[ClaimRef], until: float) -> None:
+    """A per-lane claim's set-aside write (BACKLOG #5735), through ``store.repend_held`` under the
+    claim's own refs (BACKLOG #5723 design M2). Two outcomes escape the claim, and the holder then
+    re-pends the claim's refs: the write itself raising, and a ``fenced`` ref, still under this
+    claim's stamp but refused by the leader-epoch or owner guard, which means this node is a
+    superseded leader and must deliver nothing. Both escape as raised here, before any other row
+    is returned.
+
+    An ``unaccounted`` ref is in flight under another claim's stamp: another claim has re-stamped
+    the row and holds it now. It is left to that claim and logged at WARNING by row id alone, and
+    the write returns normally, so the claim still returns the rows it opened ahead of it (BACKLOG
+    #5723 finding 1). Raising there would leave those rows in flight with no holder, while the
+    rows this write put back could be delivered ahead of them."""
+    report = await store.repend_held(refs, until=until)
+    if report.fenced:
+        raise QueueOpenFault(
+            f"the set-aside write's leader-epoch or owner guard refused {len(report.fenced)}"
+            " claimed row(s) still under this claim's stamp"
+        )
+    for row_id in sorted(report.unaccounted):
+        _log.warning(
+            "claimed queue row %s is in flight under another claim's stamp; left to that claim",
+            row_id,
+        )
+
+
 class _Releaser(Protocol):
     async def release_claimed(self, ids: Sequence[str], now: float | None = None) -> None: ...
 
 
 async def release_unreturned(store: _Releaser, lanes: Iterable[Iterable[Any]]) -> None:
-    """Return every row of ``lanes`` that ``claim_fifo_heads`` claimed but will not return to
-    ``pending``, through ``store.release_claimed``, before the claim re-raises an ``Exception``
-    that escaped its decode (BACKLOG #5735). The claim committed before it decoded, so without
+    """Return every row of ``lanes`` that ``claim_fifo_heads`` committed but will not return to
+    ``pending`` before the claim re-raises an ``Exception`` that escaped its decode (BACKLOG
+    #5735), through ``store.release_claimed``, due at once, with the claim's ``attempts`` increment
+    undone. The per-lane claims never put rows back themselves: they hand their refs to the holder
+    (BACKLOG #5723 design M3). The claim committed before it decoded, so without
     this every lane's rows stay ``inflight`` and the next claim delivers past them. A cancellation,
     or any other ``BaseException`` that is not an ``Exception``, that escapes the decode never
     reaches this: the claim leaves its rows ``inflight`` then, as the pooled dispatcher's teardown
     leaves a cancelled serializer's (ADR 0066), for lease expiry or ``reset_stale_inflight``, with
-    the claim's ``attempts`` increment left in place. A release during a demotion's cancel is a
-    return-to-``pending`` write ADR 0157 C1 leaves unfenced, so it could re-pend rows a successor
-    already claimed. A row the claim already settled (dead-lettered) is
-    not ``inflight``, and the release leaves it as it is. A release that fails with an
-    ``Exception``, building the id list included, is logged and swallowed, so the caller re-raises
-    the original error; the rows then stay ``inflight`` until ``reset_stale_inflight``. A
-    cancellation delivered while the release awaits is not swallowed: it propagates in place of
-    the original error, which survives only as its ``__context__``, and the release may not land,
-    leaving the rows ``inflight`` as any other cancellation does."""
+    the claim's ``attempts`` increment left in place. The release is a return-to-``pending``
+    write guarded only by ``status='inflight'``, never by owner or lease, as ADR 0157 C1 leaves
+    it: a release during a demotion's cancel, or after a claim held its rows past their lease
+    (Postgres), could re-pend rows a successor already claimed. A row the claim already settled
+    (dead-lettered, or set aside) is not ``inflight``, and the release leaves it as it is. A
+    release that fails with an ``Exception``, building the id list included, is logged and
+    swallowed, so the caller re-raises the original error; the rows then stay ``inflight`` until
+    lease expiry (Postgres) or ``reset_stale_inflight``. A cancellation delivered while the
+    release awaits is not swallowed: it propagates in place of the original error, which survives
+    only as its ``__context__``, and the release may not land, leaving the rows ``inflight`` as
+    any other cancellation does."""
     ids: list[str] = []
     try:
         ids = [str(row["id"]) for rows in lanes for row in rows]
@@ -230,7 +445,7 @@ async def release_unreturned(store: _Releaser, lanes: Iterable[Iterable[Any]]) -
     except Exception as failed:  # noqa: BLE001 -- the error being re-raised must stay the caller's
         _log.error(
             "could not release %d claimed queue row(s) after an error in the claim (%s);"
-            " they stay inflight until the next start",
+            " they stay inflight until the next start, or on Postgres their lease expiry",
             len(ids),
             type(failed).__name__,
         )
@@ -787,6 +1002,66 @@ async def report_queue_tag_failure(
             _error_code(exc),
         )
     alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+
+
+async def settle_open_failure(
+    store: _AuditSink,
+    cipher: object,
+    row: Any,
+    exc: Exception,
+    *,
+    logger: logging.Logger,
+    store_read_errors: tuple[type[BaseException], ...],
+    dead_letter: Callable[[], Awaitable[bool]],
+) -> QueueOpenFault | None:
+    """Settle a claimed ``row`` whose open raised ``exc``, by :func:`classify_open_failure`, the
+    same way on every backend (BACKLOG #5735, #5723 items 3 and 5). Returns ``None`` when the row
+    was dead-lettered (or the store declined the write because the row was already settled), else
+    the fault the caller holds the row back for: a per-lane claim sets it aside, and
+    ``claim_fifo_heads`` hands it to T17. Never raises an ``Exception``.
+
+    * A verdict on the row is dead-lettered through ``dead_letter`` and logged
+      (:func:`log_unopenable`); a tag failure is also audited and alerted
+      (:func:`report_queue_tag_failure`).
+    * A key service's silence or a failed store read returns its :class:`QueueOpenFault`, with
+      nothing written.
+    * An engine error returns a :class:`ClaimEngineFault`, logged at ERROR (:func:`engine_fault`).
+    * A dead-letter write that fails returns its own fault, after a tag failure is still reported:
+      a :class:`ClaimEngineFault` when it is a :data:`PROGRAMMING_ERRORS` instance, else a
+      :class:`QueueOpenFault` named by its type.
+    * An ``Exception`` from the logging or the tag-failure report is an engine error too."""
+    route = classify_open_failure(exc, store_read_errors)
+    if route == "set_aside":
+        return queue_open_fault(exc)
+    if route == "engine":
+        return engine_fault(logger, row["id"], exc)
+    try:
+        try:
+            wrote = await dead_letter()
+        except Exception as failed:  # noqa: BLE001 -- contained below, by its class
+            log_unopenable_write_failed(logger, row["id"], exc, failed)
+            if isinstance(exc, QueueTagError):
+                await report_queue_tag_failure(
+                    store, cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
+                )
+            if isinstance(failed, PROGRAMMING_ERRORS):
+                return engine_fault(logger, row["id"], failed)
+            return queue_open_fault(failed)
+        log_unopenable(logger, row["id"], exc, wrote=wrote)
+        if isinstance(exc, QueueTagError):
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
+            # written either way and its detail holds no outcome; only the WARNING and the alert
+            # say what this call's write did.
+            await report_queue_tag_failure(
+                store,
+                cipher,
+                row,
+                error=exc,
+                **({} if wrote else {"outcome": UNOPENABLE_NOT_WRITTEN_OUTCOME}),
+            )
+    except Exception as bug:  # noqa: BLE001 -- the report's own engine error; logged, never raised
+        return engine_fault(logger, row["id"], bug)
+    return None
 
 
 def alert_queue_tag_failure(

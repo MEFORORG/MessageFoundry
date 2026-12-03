@@ -83,6 +83,9 @@ _EXPECTED: dict[str, tuple[int, int]] = {
     "release_claimed": (1, 0),
     "reschedule_claimed": (1, 0),
     "reset_stale_inflight": (1, 0),
+    # The held put-back (BACKLOG #5723 design M2): returns rows to PENDING under the FAIL-OPEN
+    # resolve guard, so a missing lease row never strands a row and only a newer epoch declines it.
+    "repend_held": (1, 1),
     # --- TERMINAL resolves: fail-OPEN guarded through _resolve_guard (Inc 3). ---
     "dead_letter_now": (1, 1),
     "mark_done": (1, 1),

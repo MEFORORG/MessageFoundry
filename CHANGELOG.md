@@ -65,6 +65,31 @@ All notable changes to MessageFoundry are documented here. The format follows
   true. `AlertRuleInfo` gained `id_withheld`, so a null id
   no longer means both "unlabelled" and "withheld". (`BACKLOG #6638`)
 
+### Changed
+- **The SQL Server pooled claim writes a claim stamp, and its `_v2` claim procedures changed in
+  place on purpose.** `claim_fifo_heads` on SQL Server wrote `updated_at` as the raw `now`, which
+  can equal a stamp an earlier claim of the same row wrote; that claim's put-back would then read
+  the row as its own. Every path now binds the stamp apart from `now`: the ad-hoc batch declares
+  `@stamp`, the prepared text takes a ninth parameter, and `mefor_claim_fifo_heads_cid_v2` and
+  `mefor_claim_fifo_heads_dst_v2` take a tenth, `@stamp FLOAT = NULL`, written as
+  `COALESCE(@stamp, @now)`. The not-due cutoff stays `@now` on every step. The two `_v2` bodies
+  change under their existing names rather than as a `_v3`, on purpose: the result set is
+  unchanged, a `{CALL}` that binds only nine parameters still runs, and nothing is deployed that an
+  in-place change could break. The `_v1` bodies keep the bytes they shipped with. (`BACKLOG #5723`)
+- **A claim's open step settles an error by one rule on all three backends.** A `CipherError`
+  that is a verdict on the row, `AADComponentError` included, still dead-letters it. A key service
+  that gave no verdict, or a failed store read, still sets the row aside with a backoff, with no
+  ERROR line. Any other error from the open step, which says nothing about the message, now takes
+  the engine route: the row is set aside per lane with a backoff and logged at ERROR, named by the
+  error's type and its traceback's frames, never its text, and is never dead-lettered. On SQLite
+  such an error used to dead-letter a healthy message to `ERROR`; it is now held. On Postgres and
+  SQL Server it used to escape the claim and strand the claimed rows in flight until the next start
+  or a lease reclaim; that is replaced by the same set-aside. The per-lane router, transform and
+  delivery workers now run a rate-limited build-up check when a claim returns fewer rows than it
+  claimed, and after a landed re-pend, so a lane whose claims keep setting a row aside pages
+  `queue_buildup` where its build-up threshold is on: an outbound lane's own, and the global
+  default for a router or transform lane. No retry cap applies. (`BACKLOG #5723`)
+
 ## [0.5.3] — 2026-11-27 — Early Access
 
 This engine pairs with web console 0.5.3, which is published after it under its own

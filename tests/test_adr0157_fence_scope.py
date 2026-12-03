@@ -134,6 +134,10 @@ _EXPECTED: dict[str, tuple[int, int]] = {
     "reschedule_claimed": (1, 0),
     "reset_stale_inflight": (1, 0),
     "reclaim_expired_leases": (1, 0),
+    # The held put-back (BACKLOG #5723 design M2) returns rows to PENDING, but only under the
+    # FAIL-OPEN resolve guard through _resolve_guard: a missing lease row lets it land, so it never
+    # strands a row, and only a newer epoch declines it, reported as ``fenced``.
+    "repend_held": (1, 1),
     # --- The promotion recovery: fail-CLOSED, as a claim (BACKLOG #5759). It takes over OTHER
     # owners' rows, so a stale node's write is declined; the successor and the sweep recover them.
     # This departs from the letter of C1 pending an owner ruling; the method's docstring says so. ---

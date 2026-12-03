@@ -90,6 +90,7 @@ from messagefoundry.store.privilege import (
     probe_failure,
     sqlite_not_applicable,
 )
+from messagefoundry.store.queue_tag import ClaimRef, RependReport
 from messagefoundry.store.row_seal import AnyRowSealer, ResealOutcome
 from messagefoundry.store.store import (
     ANY_CLAIM_OWNER,
@@ -642,6 +643,7 @@ class QueueStore(StoreLifecycle, Protocol):
         stage: str = Stage.OUTBOUND.value,
         channel_id: str | None = None,
         destination_name: str | None = None,
+        held_out: list[ClaimRef] | None = None,
     ) -> list[OutboxItem]: ...
 
     async def claim_next_fifo(
@@ -650,6 +652,7 @@ class QueueStore(StoreLifecycle, Protocol):
         now: float | None = None,
         *,
         stage: str = Stage.OUTBOUND.value,
+        held_out: list[ClaimRef] | None = None,
     ) -> OutboxItem | None:
         """Claim the single oldest *due* pending row for one lane at ``stage`` (strict FIFO; the head
         blocks the lane while it backs off). The lane key is stage-aware: ``destination_name`` for
@@ -668,11 +671,33 @@ class QueueStore(StoreLifecycle, Protocol):
         to ``pending`` with ``attempts`` undone and ``next_attempt_at`` five seconds past the fault
         (:meth:`reschedule_claimed`), and is retried no sooner than that, for as long as the
         failure lasts, with no cap and no alert of its own. A tag failure whose dead-letter write
-        failed is still alerted, and its audit row attempted. On the server backends, which contain only
-        ``CipherError``, any other error propagates and leaves the row ``inflight`` until
-        :meth:`reset_stale_inflight` or, on Postgres, its lease expiry re-pends it; the SQLite
-        claims dead-letter it as an unopenable row. :meth:`claim_ready` and
+        failed is still alerted, and its audit row attempted. Any other error, an engine bug
+        (:data:`~messagefoundry.store.queue_tag.PROGRAMMING_ERRORS`) or an error that is neither a
+        cipher error nor a store read error, is the engine's fault and never a verdict on the
+        message: the row is set aside the same way and logged at ERROR with its traceback, on every
+        backend (BACKLOG #5723 decisions C1 and C2,
+        :func:`~messagefoundry.store.queue_tag.classify_open_failure`). :meth:`claim_ready` and
         :meth:`claim_next_fifo_batch` settle a row the same way.
+
+        **The claim stamp and the held refs (BACKLOG #5723 design M1 and M3).** Every per-lane
+        claim (this one, :meth:`claim_ready`, :meth:`claim_next_fifo_batch`) writes ``updated_at``
+        as a stamp unique within the store instance (``max(now, nextafter(last stamp))``), and its
+        items carry it as ``claim_stamp``. Right after its commit it writes each claimed row's ref,
+        ``(id, stamp)``, into ``held_out``. The one error that can escape its open step is a
+        set-aside write that failed, or that the leader-epoch or owner guard refused for a row
+        still under the claim's stamp (``fenced``); the claim then writes nothing more,
+        empties the opened bodies its frames hold, and raises that error with no cause or context.
+        A set-aside row in flight under another claim's stamp (``unaccounted``) is left to that
+        claim and logged at WARNING by id; the claim does not raise for it and returns the rows it
+        opened, which on a FIFO claim are the rows ahead of the first row it set aside.
+        Only then does the holder owe the refs: it puts the rows back from ``held_out``
+        (:meth:`repend_held`). When the claim returns, ``held_out`` still names every claimed row,
+        the returned items' rows among them, which are now the caller's to deliver; a holder must
+        not re-pend those. With ``held_out`` ``None`` the rows stay ``inflight`` until
+        ``reset_stale_inflight`` (or, on Postgres, a lease reclaim). Every per-lane claim the
+        runner makes passes a list, and its fault arm re-pends an escaped claim's refs while it
+        holds the lane (the runner's holder, design M4; ``RegistryRunner._HeldRows``). A
+        cancellation leaves them ``inflight``.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before
@@ -681,7 +706,13 @@ class QueueStore(StoreLifecycle, Protocol):
         ...
 
     async def claim_next_fifo_batch(
-        self, name: str, now: float | None = None, *, stage: str, limit: int
+        self,
+        name: str,
+        now: float | None = None,
+        *,
+        stage: str,
+        limit: int,
+        held_out: list[ClaimRef] | None = None,
     ) -> list[OutboxItem]:
         """Claim the **contiguous DUE head-prefix** (up to ``limit`` rows) for one lane at ``stage`` in
         ONE commit — the batched cousin of :meth:`claim_next_fifo` (ADR 0058). It takes the ``limit``
@@ -760,10 +791,13 @@ class QueueStore(StoreLifecycle, Protocol):
         lane, as an item whose ``open_fault`` is set and whose ``payload`` is empty and must not be
         read: the caller treats it as an infra fault at that item (ADR 0070 T17). The claim writes
         nothing for it, except where the row failed its queue tag and the dead-letter write then
-        failed: that tag failure is still alerted, and its audit row attempted. An ``Exception``
-        that escapes the decode releases every claimed row back to ``pending`` before it is
-        re-raised; a cancellation leaves them ``inflight`` (``queue_tag.release_unreturned`` says
-        why).
+        failed: that tag failure is still alerted, and its audit row attempted. An engine error at
+        a row (BACKLOG #5723 decisions C1 and C2) is returned the same way, for that lane only,
+        with ``open_fault`` a :class:`~messagefoundry.store.queue_tag.ClaimEngineFault`, and logged
+        at ERROR; every other lane is returned as normal. An ``Exception`` that still escapes the
+        decode releases every claimed row back to ``pending`` before it is re-raised with no cause
+        or context, and with no opened body left in the claim's frames; a cancellation leaves them
+        ``inflight`` (``queue_tag.release_unreturned`` says why).
 
         **The lane set is always explicit** (the caller's ready-lane subset, registry-intersected).
         There is deliberately no all-lanes-of-stage claim form: disjoint-inbound sharding runs
@@ -811,11 +845,32 @@ class QueueStore(StoreLifecycle, Protocol):
         left untouched — idempotent. Chunked <=500 ids per statement."""
         ...
 
+    async def repend_held(
+        self, refs: Sequence[ClaimRef], *, until: float, now: float | None = None
+    ) -> RependReport:
+        """Put back the rows a holder claimed, each only while it is still ``inflight`` under its
+        own ref's stamp (BACKLOG #5723 design M2): ``status`` pending, ``attempts`` undone once
+        (floored at 0), ``next_attempt_at = until`` for every re-pended row, owner and lease
+        cleared, ``updated_at = now``. ``seq`` is never re-minted, so the rows keep their lane
+        position. On Postgres a row must also still be owned by this node. On Postgres and SQL
+        Server, while an epoch is held, the FAIL-OPEN terminal-resolve guard applies, not the
+        claims' fail-closed one: a missing lease row lets the write land, and only a newer epoch
+        declines it (``fenced``). One transaction, chunked by bound variables.
+
+        It then reads every id the write did not match and returns a :class:`RependReport` sorting
+        each ref: ``matched``, ``settled``, ``other_node`` (Postgres only), ``unaccounted`` or
+        ``fenced``. A list mixing refs from several claims is safe, since each ref carries its own
+        stamp. A write that committed and then raised is safe to retry: its rows read as
+        ``settled`` then. The pooled T17 writes do not use this; they keep
+        :meth:`reschedule_claimed` and :meth:`release_claimed`, guarded on status only."""
+        ...
+
     async def reschedule_claimed(
         self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
     ) -> None:
         """Re-pend never-dispatched INFLIGHT rows to ``pending`` with a **durable backoff** — the
-        pooled T17 machinery-fault head path (ADR 0070 fix A). Identical to :meth:`release_claimed`'s
+        pooled T17 machinery-fault head path (ADR 0070 fix A). The per-lane claims' set-aside goes
+        through :meth:`repend_held` instead (BACKLOG #5723). Identical to :meth:`release_claimed`'s
         claim-increment undo (``attempts = MAX(attempts - 1, 0)``, ``status`` inflight→pending,
         owner/lease cleared, ``updated_at = now``) but sets ``next_attempt_at`` to the supplied
         **backoff deadline** instead of leaving it unchanged. This is the whole point of fix A: a plain

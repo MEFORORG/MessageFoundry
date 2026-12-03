@@ -62,22 +62,26 @@ from messagefoundry.store.store import ClaimAbortPhase, ClaimedHeads, ClaimLockT
 # conjunct beside the discovery and probe equalities, and a DATABASE_DEFAULT label on the marker
 # arm's lane). Measured substitution-only: reverting exactly those clauses in each new text
 # reproduced all 12 previous hashes.
+# RE-PINNED for BACKLOG #5723 option (a), a reviewed change: the batch declares a ninth scalar,
+# `@stamp FLOAT = ?` after @inflight, and STEP 5 writes `updated_at = COALESCE(@stamp, @now)`; the
+# not-due cutoff stays @now. Measured substitution-only: removing exactly those two clauses from
+# each new text reproduced all 12 previous hashes.
 # ingress/routed/response share one text (the channel_id lane family); outbound is the
 # destination_name family. The text does not depend on `now` (a parameter), only on N and epoch.
 _GOLDEN_SQL_SHA256 = {
     # (lane_family, n_lanes, epoch_on): sha256(batch_text)
-    ("cid", 1, False): "4715d6c4af1d339c7b8e794fc35a3346c53fc5de6b532bf046a2716f21ebe444",
-    ("cid", 1, True): "41b9e63b7a6a5e959507ee2c1f5eef2ae8cda227e7a788f6e92b060ff2255ebc",
-    ("cid", 4, False): "6c9145dd2ec28b2c247aac7925f5434f4d5a09498fb008b51d3df37487e2fee6",
-    ("cid", 4, True): "ba40fa3bbfcdb245dec3c81a82b8ea49b1421af8e905dae51d25d7bcc870c581",
-    ("cid", 64, False): "4bef1c1c0a16c776141641dba4f802e88cdac46083a5770918e18e47dc9c5a8e",
-    ("cid", 64, True): "d8072172db5de53937c7c3cfba9091df395573c954f3fbb5c81d0ffb6b956914",
-    ("dst", 1, False): "e82d039517db4b69e6033fa4871051526569ba5ef0f544b9938d48529286ad8b",
-    ("dst", 1, True): "04533518bb04d7ab854a8c06560864bf18ed0ef586d7bd92151b85376c1722d2",
-    ("dst", 4, False): "e4d023a83d6b04429426f727ffee604b8c5eac6c3e406fcbb6c6e84e661fd0dc",
-    ("dst", 4, True): "b434c5778cdfcc05706948bface22779219444f4d7897579a0ed5eb324ff8e77",
-    ("dst", 64, False): "03b75e2d6f7884889c44a1272faed141ba25b9bafc0d802f54932199990d6cb3",
-    ("dst", 64, True): "d63dcae850eef4fd232dea44283dc760d87c0eb658de00285119c1a9dc823bb2",
+    ("cid", 1, False): "af33a234a297f96c72bab18bfb99247d0ff9286719377db11ed3f9515a152d36",
+    ("cid", 1, True): "4e83348a6b6bbb8e3e7e232d3cb6c4db5ed657e2002f0387a43e2e47912f6b92",
+    ("cid", 4, False): "f17cf8edccc1fa24c1228844309dadc4172ce0938bf012c8452973a409a35694",
+    ("cid", 4, True): "907bdcd354fc8ddeb0562df5a793255a881c1d9d0f1b8ca9dcb36563c1683708",
+    ("cid", 64, False): "10558633302f646f11738103e0241db4022cec9607200a7a3cce89993dd7f281",
+    ("cid", 64, True): "915e1f3fc5be3dab91e7a3f968ff1d956a2fcc6919782e1018ba02eb584fee00",
+    ("dst", 1, False): "6cb474f97556845491c8934ed8913a13c5cba2da324f8142a8a945c0caf4175a",
+    ("dst", 1, True): "affdf979353401e58e10ce763075a9ae50849901efae771287662f0fdb37c896",
+    ("dst", 4, False): "1a926f3a96fa7177d58fd48e795c9cf7cedfadf86ed22d700fa9f01d74c6c56c",
+    ("dst", 4, True): "7e98abd4f05f489c5a4154104cceaab7b339f0d69f61efde8a6a570638d27d22",
+    ("dst", 64, False): "95c68d80c3daee08378317b03da6f97fec97519cdf854a4ff7b3eee6803c8df5",
+    ("dst", 64, True): "a3d7261d7573cacf956f067ccf3699a5f40eed9fa3a0183c1ed6539a67979666",
 }
 _FAMILY = {"ingress": "cid", "routed": "cid", "response": "cid", "outbound": "dst"}
 _TRAILING_RESET = " SET LOCK_TIMEOUT -1;"
@@ -369,8 +373,9 @@ async def test_ac1_flags_off_batch_text_and_args_byte_identical(
         hashlib.sha256(sql.encode()).hexdigest()
         == _GOLDEN_SQL_SHA256[(_FAMILY[stage], n_lanes, epoch)]
     ), f"claim batch text drifted from the pre-ADR-0114 shipped construction ({stage})"
-    # Parameter tuple: 5 scalars + N lanes (+ the epoch pair three times — the probe and UPDATE
-    # guards, and the #1270 head-skip marker's guard).
+    # Parameter tuple: 6 scalars + N lanes (+ the epoch pair three times — the probe and UPDATE
+    # guards, and the #1270 head-skip marker's guard). The sixth is the claim stamp (BACKLOG
+    # #5723); a fresh store's first stamp is `now` itself.
     expected_k = 1 if stage in ("outbound", "response") else 2
     expected_params: tuple[Any, ...] = (
         _NOW,
@@ -378,6 +383,7 @@ async def test_ac1_flags_off_batch_text_and_args_byte_identical(
         expected_k,
         "pending",
         "inflight",
+        _NOW,
         *[f"lane-{i:03d}" for i in range(n_lanes)],
     )
     if epoch:

@@ -437,7 +437,7 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
     assert head is not None
     extras: list[str] = []
 
-    async def coalesce_then_die(name: str, cfg: Any, items: list[Any]) -> Any:
+    async def coalesce_then_die(name: str, cfg: Any, items: list[Any], **_k: Any) -> Any:
         for _ in range(2):
             more = await store.claim_next_fifo(name, now=2.0)
             assert more is not None
@@ -458,9 +458,13 @@ async def test_a_death_inside_a_batch_hands_the_extras_to_the_respawn(
     # The extras are left for the respawn on the per-lane path. The head is charged with the death
     # there, a failed send that re-pends it with its attempts kept, so a poison head reaches the
     # lane's cap; the pooled half writes nothing.
-    assert await store.inflight_by_lane(stage=Stage.OUTBOUND.value) == {
-        "OB": (2, 2.0) if per_lane else (3, 2.0)
-    }
+    # Claim time to within a few ulps: three claims at one ``now`` write distinct stamps, each the
+    # next float past the last (BACKLOG #5723 approval change 4), so the oldest left in flight on
+    # the per-lane path, an extra, reads a hair above 2.0.
+    inflight = await store.inflight_by_lane(stage=Stage.OUTBOUND.value)
+    assert set(inflight) == {"OB"}
+    assert inflight["OB"][0] == (2 if per_lane else 3)
+    assert inflight["OB"][1] == pytest.approx(2.0, abs=1e-12)
     cur = await store._db.execute("SELECT status, attempts FROM queue WHERE id=?", (head.id,))
     row = await cur.fetchone()
     assert row is not None

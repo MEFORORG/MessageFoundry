@@ -227,9 +227,16 @@ async def test_a_failed_dead_letter_write_still_reports_the_tag_failure(
 
 
 @_ALL_CLAIMS
-async def test_a_programming_error_in_the_dead_letter_write_stays_loud(
-    tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
+async def test_a_programming_error_in_the_dead_letter_write_is_contained_and_reported(
+    tmp_path: pathlib.Path,
+    claim: Claim,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """The head fails its tag and its dead-letter write hits an engine bug (BACKLOG #5723, decision
+    C1). The bug stays loud as an ERROR record with its traceback, the tag failure is still audited,
+    and the claim does not raise: a per-lane claim sets the head aside, and the pooled claim hands
+    it to T17 as an engine fault. The head is never dead-lettered."""
     store, _cipher, db = await _open(tmp_path)
     try:
         _tamper_head(db)
@@ -238,8 +245,20 @@ async def test_a_programming_error_in_the_dead_letter_write_stays_loud(
             raise TypeError("dead_letter_now() got an unexpected keyword argument")
 
         monkeypatch.setattr(store, "dead_letter_now", broken)
-        with pytest.raises(TypeError):
-            await claim(store)
+        caplog.set_level(logging.WARNING)
+        got = await claim(store)
+        assert "dead" not in [s for s, _a in _rows(db)]
+        assert _audited(db) >= 1
+        assert any(
+            r.levelno >= logging.ERROR and "Traceback" in r.getMessage() for r in caplog.records
+        )
+        if claim is _claim_fifo_heads:
+            from messagefoundry.store.queue_tag import ClaimEngineFault  # noqa: PLC0415
+
+            assert got and isinstance(got[0].open_fault, ClaimEngineFault)
+        else:
+            assert _deferred(db)  # set aside with the backoff
+            assert all(i.payload != "B1" for i in got)
     finally:
         await store.close()
 
@@ -513,19 +532,23 @@ async def test_the_set_aside_deadline_runs_from_the_fault_not_the_claim(
 async def test_the_server_set_aside_deadline_runs_from_the_fault(
     backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The server backends compute the deadline the same way, from the clock at the write."""
+    """The server backends compute the deadline the same way, from the clock at the write, and
+    write it through ``repend_held`` under the claim's stamp (#5723 design M2)."""
+    from messagefoundry.store.queue_tag import RependReport  # noqa: PLC0415
+
     store = _server_store(backend, _FakeServer(None))
-    written: list[tuple[list[str], float]] = []
+    written: list[tuple[list[tuple[str, float]], float]] = []
 
-    async def reschedule(ids: Any, when: float) -> None:
-        written.append((list(ids), when))
+    async def repend_held(refs: Any, *, until: float, now: float | None = None) -> RependReport:
+        written.append((list(refs), until))
+        return RependReport(matched=frozenset(i for i, _s in refs))
 
-    store.reschedule_claimed = reschedule
+    store.repend_held = repend_held
     monkeypatch.setattr(time, "time", lambda: 1060.0)
-    await store._set_aside_claimed([{"id": "row-1"}], 1000.0)  # the claim started at 1000
-    assert written == [(["row-1"], 1065.0)]
-    await store._set_aside_claimed([{"id": "row-2"}], 2000.0)  # an injected later claim time
-    assert written[-1] == (["row-2"], 2005.0)
+    await store._set_aside_claimed([{"id": "row-1"}], 1000.0, 7.0)  # the claim started at 1000
+    assert written == [([("row-1", 7.0)], 1065.0)]
+    await store._set_aside_claimed([{"id": "row-2"}], 2000.0, 8.0)  # an injected later claim time
+    assert written[-1] == ([("row-2", 8.0)], 2005.0)
 
 
 # --- the pooled claim hands the fault to the dispatcher's T17 path --------------------------------
@@ -689,9 +712,15 @@ async def test_the_server_classifier_matches_sqlite(backend: str) -> None:
     assert isinstance(fault, QueueOpenFault) and str(fault) == "OSError"
     assert fake.audited == [QUEUE_TAG_FAILED_ACTION]
 
-    fake = _FakeServer(TypeError("bug"))  # an engine bug stays loud
-    with pytest.raises(TypeError):
-        await _classify(backend, _server_store(backend, fake), QueueTagError("t"))
+    # An engine bug in the dead-letter write is the engine's fault: never a dead-letter, the tag
+    # failure still reported, and handed back as an engine fault rather than raised (#5723 C1).
+    fake = _FakeServer(TypeError("bug"))
+    fault = await _classify(backend, _server_store(backend, fake), QueueTagError("t"))
+    assert isinstance(fault, QueueOpenFault)
+    assert fake.audited == [QUEUE_TAG_FAILED_ACTION]
+    from messagefoundry.store.queue_tag import ClaimEngineFault  # noqa: PLC0415 -- new name
+
+    assert isinstance(fault, ClaimEngineFault)
 
 
 @pytest.mark.parametrize("backend", ["sqlserver", "postgres"])
@@ -899,12 +928,13 @@ async def _broken_dead_letter(*_a: Any, **_kw: Any) -> None:
     raise TypeError("dead_letter_now() got an unexpected keyword argument")
 
 
-async def test_an_engine_error_in_the_pooled_claim_releases_every_lane(
+async def test_an_engine_error_in_one_pooled_lane_is_that_lanes_t17_fault(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two lanes are claimed in one commit. Lane A's two rows open; lane B's head is refused and
-    its dead-letter write hits an engine bug, which the claim re-raises. Every claimed row is back
-    to ``pending`` with its attempts undone, and the next claim returns each lane's head first."""
+    its dead-letter write hits an engine bug (BACKLOG #5723, decision C1). Lane A is returned
+    opened; lane B's rows, from the failing one on, come back as ``ClaimEngineFault`` items for the
+    dispatcher's T17 path, still in flight under it, and nothing is dead-lettered."""
     inner = make_cipher(generate_key(), write_v2=True)
     assert isinstance(inner, AesGcmCipher)
     cipher = _RefusingCipher(inner)
@@ -917,16 +947,15 @@ async def test_an_engine_error_in_the_pooled_claim_releases_every_lane(
                 await store.enqueue_ingress(channel_id=lane, raw=f"MSH|{lane}{k}", now=100.0 + t)
         cipher.healthy_opens = 2  # lane A's two rows open, then lane B's head is refused
         monkeypatch.setattr(store, "dead_letter_now", _broken_dead_letter)
-        with pytest.raises(TypeError):
-            await store.claim_fifo_heads("ingress", lanes, per_lane_limit=10)
-        rows = _side(db, "SELECT status, attempts FROM queue WHERE stage='ingress' ORDER BY rowid")
-        assert [(str(s), int(a)) for s, a in rows] == [("pending", 0)] * 4
-
-        cipher.healthy_opens = None
-        monkeypatch.undo()
         heads = await store.claim_fifo_heads("ingress", lanes, per_lane_limit=10)
         assert [i.payload for i in heads.by_lane["IB_A"]] == ["MSH|IB_A0", "MSH|IB_A1"]
-        assert [i.payload for i in heads.by_lane["IB_B"]] == ["MSH|IB_B0", "MSH|IB_B1"]
+        lane_b = heads.by_lane["IB_B"]
+        assert len(lane_b) == 2
+        rows = _side(db, "SELECT status FROM queue WHERE stage='ingress' ORDER BY rowid")
+        assert [str(s) for (s,) in rows] == ["inflight"] * 4  # T17 holds lane B's rows
+        from messagefoundry.store.queue_tag import ClaimEngineFault  # noqa: PLC0415 -- new name
+
+        assert all(isinstance(i.open_fault, ClaimEngineFault) for i in lane_b)
     finally:
         await store.close()
 
@@ -946,16 +975,16 @@ def _server_row(lane: str, seq: int) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("backend", ["sqlserver", "postgres"])
-async def test_the_server_pooled_claim_releases_every_lane_on_an_engine_error(
+async def test_the_server_pooled_claim_makes_an_engine_error_that_lanes_t17_fault(
     backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The server twins of the test above, offline: the decode step that runs after the claim
-    commits hands every claimed row of every lane, lane A's opened rows included, to the backend's
-    own ``release_claimed`` before it re-raises an engine bug. That release's ``inflight`` guard is
-    what puts them back to ``pending``; it is covered on each backend by test_claim_fifo_heads."""
+    """The server twins of the test above, offline: lane B's head fails its tag and its dead-letter
+    write hits an engine bug. Lane A is returned, lane B's rows carry ``ClaimEngineFault``, the tag
+    failure is still audited, and nothing is released (BACKLOG #5723, decision C1)."""
     from messagefoundry.store.queue_tag import QueueTagError  # noqa: PLC0415
 
-    store = _server_store(backend, _FakeServer(TypeError("bug")))
+    fake = _FakeServer(TypeError("bug"))
+    store = _server_store(backend, fake)
     released: list[str] = []
 
     async def release_claimed(ids: Any, now: float | None = None) -> None:
@@ -974,13 +1003,17 @@ async def test_the_server_pooled_claim_releases_every_lane_on_an_engine_error(
 
     if backend == "sqlserver":
         monkeypatch.setattr(store, "_open_claimed", opened)
-        with pytest.raises(TypeError):
-            await store._open_claimed_heads(by_lane_rows, "ingress", set())
+        by_lane = await store._open_claimed_heads(by_lane_rows, "ingress", set())
     else:
         monkeypatch.setattr(store, "_outbox_item", opened)
-        with pytest.raises(TypeError):
-            await store._open_claimed_heads(by_lane_rows, set())
-    assert sorted(released) == ["A-1", "A-2", "B-3", "B-4"]
+        by_lane = await store._open_claimed_heads(by_lane_rows, set())
+    assert [i.id for i in by_lane["A"]] == ["A-1", "A-2"]
+    assert [i.id for i in by_lane["B"]] == ["B-3", "B-4"]
+    assert fake.audited == [QUEUE_TAG_FAILED_ACTION]
+    assert released == []
+    from messagefoundry.store.queue_tag import ClaimEngineFault  # noqa: PLC0415 -- new name
+
+    assert all(isinstance(i.open_fault, ClaimEngineFault) for i in by_lane["B"])
 
 
 async def _claim_raising(
@@ -1078,14 +1111,15 @@ async def _server_claim_raising(
     return sorted(released)
 
 
-@pytest.mark.parametrize("at_open", [True, False], ids=["at-open", "at-dead-letter"])
 @pytest.mark.parametrize("backend", ["sqlserver", "postgres"])
 async def test_the_server_pooled_claim_releases_every_lane_on_an_escaping_error(
-    backend: str, monkeypatch: pytest.MonkeyPatch, at_open: bool
+    backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every claimed row of every lane is handed to ``release_claimed``."""
+    """Every claimed row of every lane is handed to ``release_claimed``. The error escapes the
+    handling of lane B's refusal; one the opener itself raises is no longer an escape but that
+    lane's engine fault (#5723 decision C2, test_claim_per_lane_release)."""
     released = await _server_claim_raising(
-        backend, monkeypatch, ValueError("not a bug"), at_open=at_open
+        backend, monkeypatch, ValueError("not a bug"), at_open=False
     )
     assert released == ["A-1", "A-2", "B-3", "B-4"]
 

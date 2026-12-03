@@ -67,7 +67,7 @@ from tests.test_adr0114_claim_fold import (
 from tests.test_adr0114_claim_proc import _FAKE_PINS as _FAKE_PROC_PINS
 from tests.test_adr0114_claim_proc import _proc_store
 
-_FAKE_PINS_8 = [(2, 0, 0)] * 8  # stands in for _claim_prepared_param_pins() (pyodbc-free CI)
+_FAKE_PINS_9 = [(2, 0, 0)] * 9  # stands in for _claim_prepared_param_pins() (pyodbc-free CI)
 
 
 class _GateableCursor(_FakeCursor):
@@ -213,7 +213,8 @@ def test_stable_text_is_header_plus_fragments_plus_inline_reset() -> None:
         " SET LOCK_TIMEOUT 0;"
         " DECLARE @now FLOAT = ?, @stage NVARCHAR(16) = ?, @k INT = ?,"
         " @pending NVARCHAR(32) = ?, @inflight NVARCHAR(32) = ?,"
-        " @lanes NVARCHAR(MAX) = ?, @lease_key NVARCHAR(256) = ?, @leader_epoch BIGINT = ?;"
+        " @lanes NVARCHAR(MAX) = ?, @lease_key NVARCHAR(256) = ?, @leader_epoch BIGINT = ?,"
+        " @stamp FLOAT = ?;"  # BACKLOG #5723 option (a): updated_at only
         + ss._fifo_heads_steps(
             lane_col="channel_id",
             lane_source=ss._CLAIM_PROC_LANE_SOURCE,
@@ -225,10 +226,10 @@ def test_stable_text_is_header_plus_fragments_plus_inline_reset() -> None:
     # The trailing reset is INSIDE the one identity (§5 coupling); exactly the opener + the tail.
     assert ss._PREPARED_CLAIM_SQL.count("SET LOCK_TIMEOUT") == 2
     assert ss._PREPARED_CLAIM_SQL.endswith(" SET LOCK_TIMEOUT -1;")
-    # channel_id family only (INGRESS/ROUTED scope); the parameter count is 8 (no @fold_reset —
-    # the reset is unconditional in the stable text).
+    # channel_id family only (INGRESS/ROUTED scope); the parameter count is 9 (no @fold_reset —
+    # the reset is unconditional in the stable text; the ninth is the claim stamp).
     assert "destination_name = l.lane" not in ss._PREPARED_CLAIM_SQL
-    assert ss._PREPARED_CLAIM_SQL.count("?") == 8
+    assert ss._PREPARED_CLAIM_SQL.count("?") == 9
 
 
 async def test_one_statement_identity_across_lane_counts_and_epoch_modes() -> None:
@@ -240,7 +241,7 @@ async def test_one_statement_identity_across_lane_counts_and_epoch_modes() -> No
             kind, sql, params = rig.ops[0]
             assert kind == "execute-batch@ded"
             texts.add(sql)
-            assert len(params) == 8
+            assert len(params) == 9
     assert len(texts) == 1, "the stable text must be ONE identity across N and epoch modes"
     assert texts == {ss._PREPARED_CLAIM_SQL}
 
@@ -259,6 +260,7 @@ async def test_dispatch_args_shape(stage: str, epoch: bool) -> None:
         assert params[6] == "lease-key-golden" and params[7] == 7
     else:
         assert params[6] is None and params[7] is None
+    assert params[8] == _NOW  # @stamp: a fresh store's first claim stamp (BACKLOG #5723)
 
 
 async def test_prepared_lane_encoding_shares_the_proc_rules() -> None:
@@ -601,7 +603,7 @@ async def test_straggler_claim_after_close_discards_its_holder() -> None:
 
 
 async def test_prepared_pins_applied_via_impl_before_execute() -> None:
-    store = _prepared_store(pins=_FAKE_PINS_8)
+    store = _prepared_store(pins=_FAKE_PINS_9)
     rig = _Rig(store)
 
     pinned: list[Any] = []
@@ -615,7 +617,7 @@ async def test_prepared_pins_applied_via_impl_before_execute() -> None:
 
     store._connect_claim_conn = connect  # type: ignore[method-assign]
     await rig.claim()
-    assert pinned == [_FAKE_PINS_8]
+    assert pinned == [_FAKE_PINS_9]
 
 
 # --- AC-13: the startup-gate couplings -------------------------------------------------------------
@@ -629,7 +631,7 @@ async def _gate_prepared(
         return {"compatibility_level": compat}
 
     store._fetchone = fake_fetchone  # type: ignore[method-assign]
-    monkeypatch.setattr(ss, "_claim_prepared_param_pins", lambda: _FAKE_PINS_8)
+    monkeypatch.setattr(ss, "_claim_prepared_param_pins", lambda: _FAKE_PINS_9)
     await store._gate_claim_prepared()
     return store
 
@@ -667,13 +669,13 @@ async def test_ac13_gate_superseded_by_green_proc_gate(
     assert store.claim_prepared_degraded_reason is not None
     assert "superseded-for-now by fifo_claim_proc" in store.claim_prepared_degraded_reason
     # The claim rides the proc path, never the stable text — proven by the CALL going to the
-    # pooled connection with the proc's 9-arg shape.
+    # pooled connection with the proc's 10-arg shape.
     rig = _Rig(store)
     await rig.claim()
     kind, sql, params = rig.ops[0]
     assert kind == "execute-batch@pool"
     assert sql.startswith("{CALL [dbo].mefor_claim_fifo_heads_cid_v2")
-    assert len(params) == 9
+    assert len(params) == 10
     assert rig.conns == []
 
 
@@ -684,7 +686,7 @@ async def test_ac13_gate_accepts_fold_on_no_proc_compat_ok(
     await _gate_prepared(store, monkeypatch)
     assert store.claim_prepared_effective is True
     assert store.claim_prepared_degraded_reason is None
-    assert store._claim_prepared_input_sizes == _FAKE_PINS_8
+    assert store._claim_prepared_input_sizes == _FAKE_PINS_9
 
 
 async def test_ac13_gate_degrades_below_compat_130(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -702,7 +704,7 @@ async def test_ac13_gate_probe_failure_degrades(monkeypatch: pytest.MonkeyPatch)
         raise RuntimeError("transient metadata failure")
 
     store._fetchone = boom  # type: ignore[method-assign]
-    monkeypatch.setattr(ss, "_claim_prepared_param_pins", lambda: _FAKE_PINS_8)
+    monkeypatch.setattr(ss, "_claim_prepared_param_pins", lambda: _FAKE_PINS_9)
     await store._gate_claim_prepared()  # must NOT raise
     assert store.claim_prepared_effective is False
     assert store.claim_prepared_degraded_reason is not None

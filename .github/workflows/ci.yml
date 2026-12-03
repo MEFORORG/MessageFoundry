@@ -4018,6 +4018,8 @@ jobs:
           tests/test_batch_claim_worker.py
           tests/test_batch_claim_locking.py
           tests/test_claim_fifo_heads.py
+          tests/test_claim_per_lane_release.py
+          tests/test_claim_transient_open.py
           tests/test_seq_only_fifo.py
           tests/test_fifo_index_migration.py
           tests/test_sqlserver_postgres_schema_verify_1720.py
@@ -4527,6 +4529,8 @@ jobs:
           tests/test_batch_claim_worker.py
           tests/test_batch_claim_locking.py
           tests/test_claim_fifo_heads.py
+          tests/test_claim_per_lane_release.py
+          tests/test_claim_transient_open.py
           tests/test_seq_only_fifo.py
           tests/test_fifo_index_migration.py
           tests/test_sqlserver_postgres_schema_verify_1720.py
@@ -4803,6 +4807,8 @@ jobs:
           tests/test_batch_claim_worker.py
           tests/test_batch_claim_locking.py
           tests/test_claim_fifo_heads.py
+          tests/test_claim_per_lane_release.py
+          tests/test_claim_transient_open.py
           tests/test_seq_only_fifo.py
           tests/test_fifo_index_migration.py
           tests/test_sqlserver_postgres_schema_verify_1720.py
