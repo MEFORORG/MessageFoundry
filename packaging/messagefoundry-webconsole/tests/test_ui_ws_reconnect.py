@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 from _node_harness import NODE_MARKS, run_harness, write_and_warm
 
-pytestmark = NODE_MARKS
+pytestmark = list(NODE_MARKS)
 
 #: Loads app.js against just enough of a browser for the [data-poll] feature, then runs a scenario:
 #: a list of "open", "close", "flush" (fire every pending timer) and "advance:<ms>" steps. Prints the

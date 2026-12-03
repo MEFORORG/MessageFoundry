@@ -6,6 +6,9 @@ A sibling helper module rather than fixtures in ``conftest.py`` (the pattern ``_
 uses here). ``test_ui_ws_reconnect.py`` and ``test_ui_flag_read_failed.py`` each load app.js under
 their own harness script; both launch node the same way and pay the same first-launch cost, so the
 bounds and the warm-up that absorbs that cost live here once.
+
+pytest does not rewrite this module's asserts, so its checks are explicit ``pytest.fail`` calls and
+survive ``python -O``.
 """
 
 from __future__ import annotations
@@ -24,15 +27,21 @@ import messagefoundry_webconsole
 APP_JS = Path(messagefoundry_webconsole.__file__).parent / "static" / "app.js"
 NODE = shutil.which("node")
 
-#: The bound on ONE harness run, which is what catches a hang in app.js. Neither harness can loop on
-#: its own: ``setInterval`` is a no-op, ``fetch`` never resolves, and a ``setTimeout`` either does
-#: nothing or only pushes onto a list the scenario drains. So once the cold start below is paid, a
-#: run that outlives this bound is app.js looping -- synchronously or through a microtask chain, the
-#: hang these files must still fail on -- or node itself stalling again, which this bound cannot tell
-#: apart. Measured on a 32-core Windows 11 box with node 24 (2026-12-03): 200 warm runs of the
-#: flag-read harness took median 0.23 s, p99 1.1 s, max 1.4 s; 150 runs under 48 busy-loop
+#: The bound on ONE harness run, which is what catches a hang in app.js. The harnesses are built so
+#: they do not loop on their own -- at least ``setInterval`` is a no-op, ``fetch`` never resolves,
+#: and a ``setTimeout`` either does nothing or only pushes onto a list the scenario drains -- so once
+#: the cold start below is paid, a run that outlives this bound most likely is app.js looping,
+#: synchronously or through a microtask chain, the hang these files must still fail on. It can also
+#: be node itself stalling again, which this bound cannot tell apart, or a harness step added later
+#: that re-enters. Measured on a 32-core Windows 11 box with node 24 (2026-12-03): 200 warm runs of
+#: the flag-read harness took median 0.23 s, p99 1.1 s, max 1.4 s; 150 runs under 48 busy-loop
 #: processes took median 0.51 s, p99 2.3 s, max 2.4 s. The bound is 25 times that worst case.
 RUN_TIMEOUT_S = 60
+
+#: A run that takes longer than this warns with its time, pass or fail, so a stall that lands after
+#: the warm-up -- the case the first-launch inference below cannot cover -- leaves a measurement
+#: even when it stays inside RUN_TIMEOUT_S. About four times the loaded worst case measured above.
+RUN_WARN_S = 10
 
 #: The bound on a module's FIRST harness run, kept apart from the run bound above. On windows-2025
 #: under xdist a node launch has stalled past 60 s: run 41141529043 lost the first of
@@ -48,17 +57,24 @@ RUN_TIMEOUT_S = 60
 COLD_START_TIMEOUT_S = 180
 COLD_START_WARN_S = 10
 
+#: The most harness runs any one node test makes. Some flag-read tests run twice: the state before
+#: their last click, then after it.
+MAX_RUNS_PER_TEST = 2
+
 #: The cold start is charged to the setup of whichever node test first asks for its module's
 #: harness fixture, which -k or another --dist mode can change, so every node test carries the
 #: timeout mark. Under the CI tiers' per-test --timeout, which today sits below it, pytest-timeout's
-#: thread method would kill the worker before the cold-start bound fires. One cold start plus one run, plus 60 s of slack,
-#: lets each subprocess bound fire first. (func_only=True would keep the call bound tight but leave
-#: fixture setup with no watchdog at all.) A cold start past the step's faulthandler_timeout writes a
-#: stack dump to the log; the dump does not end the run.
-NODE_MARKS = [
+#: thread method would kill the worker before the cold-start bound fires. One cold start plus the
+#: most runs a test makes, plus 60 s of slack, lets each subprocess bound fire first. The cost: a
+#: node test that does not pay the cold start is watched at this bound too, not the leg's; each of
+#: its runs is still held to RUN_TIMEOUT_S. (func_only=True would keep the call bound tight but
+#: leave fixture setup with no watchdog at all.) A cold start past the step's faulthandler_timeout
+#: writes a stack dump to the log; the dump does not end the run. A tuple, so a module's
+#: ``pytestmark`` built from it cannot change it for another module.
+NODE_MARKS = (
     pytest.mark.skipif(NODE is None, reason="node is not installed"),
-    pytest.mark.timeout(COLD_START_TIMEOUT_S + RUN_TIMEOUT_S + 60),
-]
+    pytest.mark.timeout(COLD_START_TIMEOUT_S + MAX_RUNS_PER_TEST * RUN_TIMEOUT_S + 60),
+)
 
 
 def needs_node[F: Callable[..., object]](test: F) -> F:
@@ -72,29 +88,30 @@ def _launch(
     harness: Path, args: tuple[str, ...], timeout: float
 ) -> subprocess.CompletedProcess[str]:
     # One launch shape for the warm-up and the runs, so the warm-up pays the cost the runs would.
-    assert NODE is not None
+    # Node writes UTF-8; decoding it as the Windows locale codec could raise on a stack trace.
+    if NODE is None:
+        pytest.fail("node is not installed; a node test reached the launcher without its skip mark")
     return subprocess.run(
         [NODE, str(harness), str(APP_JS), *args],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
 
 
 def run_harness(harness: Path, *args: str) -> str:
-    """Run ``harness`` over the real app.js with ``args`` and return its last stdout line.
-
-    A run that passes but takes longer than COLD_START_WARN_S warns with its time, so a stall that
-    lands after the warm-up -- the case the first-launch inference above cannot cover -- leaves a
-    measurement even when it stays inside the bound.
-    """
+    """Run ``harness`` over the real app.js with ``args`` and return its last stdout line."""
     started = time.monotonic()
     proc = _launch(harness, args, RUN_TIMEOUT_S)
     elapsed = time.monotonic() - started
-    if elapsed > COLD_START_WARN_S:
-        warnings.warn(f"node harness run took {elapsed:.1f} s", stacklevel=2)
-    assert proc.returncode == 0, proc.stderr
+    if elapsed > RUN_WARN_S:
+        warnings.warn(
+            f"node harness run took {elapsed:.1f} s, exit {proc.returncode}", stacklevel=2
+        )
+    if proc.returncode != 0:
+        pytest.fail(f"node exited {proc.returncode}: {proc.stderr}")
     return proc.stdout.strip().splitlines()[-1]
 
 
@@ -102,9 +119,9 @@ def write_and_warm(directory: Path, source: str, *args: str) -> Path:
     """Write the harness ``source`` and pay the first-launch cost on it, outside the run bound.
 
     Pass the argv shape the tests use, so whatever the cold cost is, this run pays it. It FAILS SOFT:
-    a timeout or a non-zero exit only warns, and each test then runs under its own RUN_TIMEOUT_S, so
-    the warm-up can never error the tests by itself and a real app.js fault still fails them by name.
-    It also warns with its time past COLD_START_WARN_S, so the next stall leaves a measurement.
+    a timeout, a launch failure or a non-zero exit only warns, and each test then runs under its own
+    RUN_TIMEOUT_S, so a real app.js fault still fails the tests by name. It also warns with its time
+    past COLD_START_WARN_S, so the next stall leaves a measurement.
     """
     path = directory / "harness.js"
     path.write_text(source, encoding="utf-8")
@@ -114,7 +131,7 @@ def write_and_warm(directory: Path, source: str, *args: str) -> Path:
         outcome = "ok" if proc.returncode == 0 else f"exit {proc.returncode}"
     except subprocess.TimeoutExpired:
         outcome = "still running at the bound, killed; the real cost is longer"
-    except OSError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
         outcome = f"launch failed: {exc!r}"
     elapsed = time.monotonic() - started
     if outcome != "ok" or elapsed > COLD_START_WARN_S:

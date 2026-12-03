@@ -133,27 +133,29 @@ console.log(JSON.stringify({
 """
 
 
+_VALUES: tuple[str, ...] = ("1", "0", "unknown")
+_STEPS: tuple[str | dict[str, str], ...] = ("click",)
+
+
 def _argv(
-    flagged_only: bool,
-    values: tuple[str, ...] = ("1", "0", "unknown"),
-    steps: tuple[str | dict[str, str], ...] = ("click",),
+    flagged_only: bool, values: tuple[str, ...], steps: tuple[str | dict[str, str], ...]
 ) -> tuple[str, str, str]:
     return json.dumps(values), json.dumps(flagged_only), json.dumps(steps)
 
 
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The harness, written once and warmed by ``write_and_warm``."""
+    """The harness, written once and warmed by ``write_and_warm`` on the default run."""
     path = tmp_path_factory.mktemp("flag_read_failed")
-    return write_and_warm(path, _HARNESS, *_argv(flagged_only=True))
+    return write_and_warm(path, _HARNESS, *_argv(True, _VALUES, _STEPS))
 
 
 def _run_app_js(
     harness: Path,
     *,
     flagged_only: bool,
-    values: tuple[str, ...] = ("1", "0", "unknown"),
-    steps: tuple[str | dict[str, str], ...] = ("click",),
+    values: tuple[str, ...] = _VALUES,
+    steps: tuple[str | dict[str, str], ...] = _STEPS,
     query: str = "",
 ) -> dict[str, Any]:
     if query:
