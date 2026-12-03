@@ -206,9 +206,10 @@ async def test_a_refused_service_bind_pages_on_every_pass_beside_the_outage(
         assert service.directory_reconcile_misconfigured is None
         if refused:
             [detail] = {e[2]["detail"] for e in sink.events if e[1] == _SERVICE_BIND}
-            # The setting a refused bind points at leads the text, inside the store's
-            # 200-character cut of an alert instance's reason.
-            assert "[auth].ad_bind_dn" in detail[:200] and "password" in detail[:200], detail
+            # The setting a refused bind points at leads the text, and the whole text fits the
+            # store's 200-character cut of an alert instance's reason.
+            assert "[auth].ad_bind_dn" in detail and "password" in detail, detail
+            assert len(detail) <= 200, len(detail)
 
 
 async def test_a_refused_service_bind_still_pages_while_the_search_refusal_is_suspended(

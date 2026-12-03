@@ -6828,7 +6828,8 @@ lockout. **The cost:** while the
 refusal lasts, the refused accounts' sessions are never revoked by the reconciler, so they run to
 the absolute cap. Other result codes that are not an answer, such as busy or unavailable, are an
 outage. A second-factor step-up and a passkey assertion, which probe the directory before they
-grant, refuse the account with outcome `misconfigured`. At least two other step-up legs refuse it
+grant, refuse the account with outcome `misconfigured` for one of those codes, and as for an
+outage for a service bind refused with invalidCredentials. At least two other step-up legs refuse it
 as `directory_unavailable`, the reason each gives for any directory error: the password step-up, a
 live re-bind, and the federated step-up's directory lookup.
 

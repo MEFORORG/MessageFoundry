@@ -5,9 +5,9 @@ directory being unreachable, whatever else it pages (BACKLOG #8161).
 
 Each test here runs a sequence of reconcile passes through the real auth service and a notifier
 sink with alert state, and asserts that the lasting outage's page, or an unreached account's,
-reaches the transport. The sequences are written against the API ``origin/main`` already has, so
-the same file runs unchanged on it: every assertion holds there too. The service bind's own page
-is added on top of these and must take none of them away.
+reaches the transport. The sequences use only APIs that predate BACKLOG #8161, so the same file
+runs unchanged on the engine from before it, where every assertion holds too. The service bind's
+own page is added on top of these and must take none of them away.
 
 ``K`` is ``[auth].ad_reconcile_outage_passes``. Synthetic data only; nothing here touches PHI.
 """
@@ -151,9 +151,12 @@ async def test_a_restart_inside_k_passes_still_pages_the_outage(
         directory.everyone = _refused_bind
         transport = _RecordingTransport("t")
         sink = _sink(store, transport)
-        for _ in range(K - 1):
-            await _pass(service, sink)
-        await _suspend_everything_open(store, sink)
+        try:
+            for _ in range(K - 1):
+                await _pass(service, sink)
+            await _suspend_everything_open(store, sink)
+        finally:
+            await _settle(sink)  # no state write may outlive the store
         await _drain(sink)
 
         restarted = AuthService(store, _settings(**settings), ldap=service._ldap)

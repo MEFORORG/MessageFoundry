@@ -848,15 +848,19 @@ class AlertSink(Protocol):
         the breaker, how many principals the pass judged, its denominator, and a paging refusal
         carries that same count of candidates the pass took up, asked or not, which counts any
         id-less row: a paging refusal concerns one account, and its count is still the pass's. For
-        a referral, a configuration refusal, a probe fault, a lasting outage and an unreached
-        account it is how many
+        a referral, a configuration refusal, a refused service-account bind, a probe fault, a
+        lasting outage and an unreached account it is how many
         probes the pass sent to the directory, which leaves out an id-less row (BACKLOG #3170).
         ``detail`` is the operator-facing explanation the auth service latches, or for a paging
-        refusal or a lasting outage a fixed sentence. No PHI. Emitted by the API-lifespan
-        reconciler task, never from ``auth/``. A single whole-directory outage pass is NOT this
-        event: it is audited as ``auth.ad_reconcile_skipped`` and pages nothing, because the
-        accounts are fine. A pass where every probe fails and none is referred, refused or faults
-        is such an outage."""
+        refusal, a refused service-account bind or a lasting outage a fixed sentence. No PHI.
+        Emitted by the API-lifespan reconciler task, never from ``auth/``. A single
+        whole-directory outage pass is NOT this event for its outage: it is audited as
+        ``auth.ad_reconcile_skipped`` and raises no outage page, because the accounts are fine.
+        A pass where every probe fails and none is referred, refused or faults is such an outage.
+        Such a pass still raises this event under ``"directory-reconciler-service-bind"`` when a
+        probe met a refused service-account bind (BACKLOG #8161), with reason
+        ``directory_misconfigured`` though the pass reads as an outage, and no audit row of its
+        own."""
         ...
 
     def ad_reconcile_held(self, name: str, *, reason: str, undetermined: int, detail: str) -> None:

@@ -13056,8 +13056,8 @@ _SERVICE_BIND_ALERT_SOURCE = "directory-reconciler-service-bind"
 #: 200-character reason. The service password is read once, at start.
 _SERVICE_BIND_ALERT_TEXT: Final[str] = (
     "LDAP service-account bind refused: check [auth].ad_bind_dn, its password, and whether the "
-    "account is locked or its password expired. A corrected password takes effect after a "
-    "restart. No refused account is revoked."
+    "account is locked or its password expired. No refused account is revoked. A new password "
+    "needs a restart."
 )
 #: The source label prefix of a paging refusal's ``ad_reconcile_aborted`` instance (vault BACKLOG
 #: #3696). The account name follows it, so each account is its own instance and throttle, as
@@ -13130,7 +13130,8 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     leaves off the returned plan (BACKLOG #3085; ``AuthService._apply_reconcile_revocation`` says
     which are quiet). A whole-directory outage aborts too, but it is audited as
     ``auth.ad_reconcile_skipped``: the accounts are fine, the directory is not, and the pass is
-    fail-open. One such pass pages nothing. A run of ``[auth].ad_reconcile_outage_passes`` of them
+    fail-open. One such pass raises no outage page, though a refused service bind on it still
+    pages under its own source (below). A run of ``[auth].ad_reconcile_outage_passes`` of them
     pages once, as ``ad_reconcile_aborted`` with reason ``directory_unavailable`` under its own
     source label (:data:`_OUTAGE_ALERT_SOURCE`), and the first pass that reaches the directory
     resolves it (BACKLOG #3709; ``AuthService._note_directory_outage`` says when each is set).
@@ -13224,8 +13225,8 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
                 probed=plan.asked,
                 detail=_OUTAGE_ALERT_TEXT.format(passes=plan.outage_passes),
             )
-        # BACKLOG #8161. After the outage's page, which main raised alone, so a sink that raises
-        # here cannot cost it.
+        # BACKLOG #8161. After the paging refusals', the unreached accounts' and the outage's
+        # pages, so a sink that raises here cannot cost one of them.
         _alert_refused_service_bind(plan, sink)
         return
     if plan.aborted is not None and not plan.judged_nothing:
@@ -13278,7 +13279,8 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
             undetermined=plan.undetermined,
             detail=auth.directory_reconcile_hold or HOLD_REASON,
         )
-    # BACKLOG #8161. After every page main raised, so a sink that raises here cannot cost one.
+    # BACKLOG #8161. After every other page of the pass, and before the inverses, so a sink that
+    # raises here cannot cost another page.
     _alert_refused_service_bind(plan, sink)
     # The inverses LAST: they page nobody, so a sink raising on one cannot cost a page above.
     if plan.breaker_clear:
