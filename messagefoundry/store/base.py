@@ -694,9 +694,10 @@ class QueueStore(StoreLifecycle, Protocol):
         (:meth:`repend_held`). When the claim returns, ``held_out`` still names every claimed row,
         the returned items' rows among them, which are now the caller's to deliver; a holder must
         not re-pend those. With ``held_out`` ``None`` the rows stay ``inflight`` until
-        ``reset_stale_inflight`` (or, on Postgres, a lease reclaim). No engine call site passes a
-        list yet (the runner's holder, design M4, is not built). A cancellation leaves them
-        ``inflight``.
+        ``reset_stale_inflight`` (or, on Postgres, a lease reclaim). Every per-lane claim the
+        runner makes passes a list, and its fault arm re-pends an escaped claim's refs while it
+        holds the lane (the runner's holder, design M4; ``RegistryRunner._HeldRows``). A
+        cancellation leaves them ``inflight``.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before

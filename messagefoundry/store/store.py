@@ -16236,9 +16236,9 @@ class MessageStore:
         context and its own traceback (:func:`~messagefoundry.store.queue_tag.raise_bare`), so a key
         service's error it was raised under never travels with it. The holder re-pends the rows from
         ``held_out`` (:meth:`repend_held`). With ``held_out`` ``None`` the rows stay ``inflight``
-        until ``reset_stale_inflight``. No engine call site passes a list yet: the runner's holder
-        (design M4) is not built, so until it lands a failed set-aside leaves every claimed row
-        ``inflight`` until the next start. A cancellation leaves them ``inflight`` too."""
+        until ``reset_stale_inflight``. Every per-lane claim the runner makes passes a list, and its
+        fault arm re-pends those refs while it holds the lane (the runner's holder, design M4). A
+        cancellation leaves them ``inflight``."""
         if held_out is not None:
             held_out.extend((r["id"], stamp) for r in rows)
         items: list[OutboxItem] = []
