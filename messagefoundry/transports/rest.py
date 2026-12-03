@@ -3360,8 +3360,8 @@ class RestDestination(DestinationConnector):
         )
 
     def _dynamic_headers(self, metadata: Mapping[str, str] | None) -> dict[str, str]:
-        """#68: this message's dynamic headers, built from its user-metadata bag (pure; None → {} →
-        byte-identical), refused where :func:`refuse_held_dynamic_headers` refuses them."""
+        """#68: this message's dynamic headers, built from its user-metadata bag (pure; None gives
+        none, byte-identical), refused where :func:`refuse_held_dynamic_headers` refuses them."""
         dynamic_headers = outbound_headers_from_metadata(metadata)
         if self._header_rule is not None:
             refuse_held_dynamic_headers(

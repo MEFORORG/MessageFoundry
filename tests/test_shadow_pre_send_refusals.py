@@ -308,6 +308,27 @@ async def test_a_reload_during_the_check_hands_the_row_back_uncharged(store: Mes
         await runner.stop()
 
 
+async def test_a_reload_that_ends_shadow_during_the_check_does_not_complete_the_row(
+    store: MessageStore,
+) -> None:
+    # A reload that turns simulate off keeps the connector, so the retired check alone would mark
+    # the row done with nothing sent. The row goes back un-charged, for the live lane to send.
+    holder: dict[str, wiring_runner.RegistryRunner] = {}
+
+    class _Passes(_ShadowDouble):
+        def check_send(self, payload: str, *, metadata: Any = None) -> None:
+            holder["runner"]._simulate[DEST] = False
+
+    runner, mid, item = await _shadow_runner(store, _Passes(lambda: None, ValueError("unused")))
+    holder["runner"] = runner
+    try:
+        await runner._process_delivery_item(DEST, item)
+        (row,) = await store.outbox_for(mid)
+        assert row["status"] == "pending" and row["attempts"] == 0 and not row["last_error"]
+    finally:
+        await runner.stop()
+
+
 async def test_an_error_from_the_check_waits_for_the_lane_gate(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

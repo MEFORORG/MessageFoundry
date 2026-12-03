@@ -2116,12 +2116,15 @@ class DestinationConnector(abc.ABC):
         return None
 
     def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
-        """Raise the permanent :class:`NegativeAckError` :meth:`send` would raise for ``payload``
-        and this message's ``metadata`` before it sends a byte, without sending it (vault BACKLOG
-        #2829). The delivery stage calls it on a simulate (shadow) outbound, where :meth:`send`
-        never runs, so a payload a live send would refuse is refused in shadow too. An override
-        runs on a worker thread, so a check that scales with the payload never holds the event
-        loop; the default runs inline, as the frame check did before the hook.
+        """Raise what :meth:`send` would raise for ``payload`` and this message's ``metadata``
+        before it sends a byte, without sending it (vault BACKLOG #2829): usually a permanent
+        :class:`NegativeAckError`, though a family whose :meth:`send` raises something else there
+        raises that, and the delivery worker handles it as it would live, a lane stop included.
+        The delivery stage calls it on a simulate (shadow) outbound, where :meth:`send` never runs,
+        so a payload a live send would refuse is refused in shadow too. An override runs on a
+        worker thread, off the loop's own code, though a check that is one long C call can still
+        hold the loop while it runs; the default runs inline, as the frame check did before the
+        hook.
 
         The default is :meth:`check_frame`. A connector family overrides it with the refusals its
         :meth:`send` makes on the payload: an encoding the body cannot take, a body its format

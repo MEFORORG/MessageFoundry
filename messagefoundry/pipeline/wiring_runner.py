@@ -12118,14 +12118,20 @@ class RegistryRunner:
                         # its arm.
                         if not self._may_send(name):
                             raise _SendGated
+                        # A reload during those reads retired the connector: no check runs on it,
+                        # as no live send would (BACKLOG #5718).
+                        if self._connector_retired(name, connector):
+                            raise _ConnectorRetired
                         # A family's own checks can scale with the payload (a parse, a screen, an
-                        # encode), so they run on a worker thread rather than hold the loop. The
-                        # frame check alone stays inline, as it ran before the hook. Whatever the
-                        # check raises is held until the lane has been read again after that await:
-                        # a refusal, or an error for the internal-error arm, is acted on only on a
-                        # node that may still send, and only on the connector still in the lane. A
-                        # reload during the check retired it, and the row goes back un-charged for
-                        # the new one, as a live send's does (BACKLOG #5718).
+                        # encode), so they run on a worker thread; a check that is one long C call
+                        # can still hold the loop while it runs. The frame check alone stays
+                        # inline, as it ran before the hook. Whatever the check raises is held until
+                        # the lane has been read again after that await: a refusal, or an error for
+                        # the internal-error arm, is acted on only on a node that may still send,
+                        # only on the connector still in the lane, and only while the lane is still
+                        # a shadow one. Otherwise the row goes back un-charged, as a live send's
+                        # does after a reload (BACKLOG #5718): a reload that turned simulate off
+                        # keeps the connector, and must not see the row completed unsent.
                         held: Exception | None = None
                         try:
                             if _overrides_check_send(connector):
@@ -12134,9 +12140,20 @@ class RegistryRunner:
                                 _check_send(connector, framed, metadata)
                         except Exception as exc:  # noqa: BLE001 - held, then re-raised below
                             held = exc
-                        if not self._may_send(name):
+                        lane_closed = not self._may_send(name)
+                        handed_back = lane_closed or self._connector_retired(name, connector)
+                        if not handed_back and not self._simulate.get(name, False):
+                            handed_back = True
+                        if handed_back and held is not None:
+                            log.debug(
+                                "delivery worker %r: shadow pre-send check result set aside "
+                                "for a hand-back (%s)",
+                                name,
+                                type(held).__name__,
+                            )
+                        if lane_closed:
                             raise _SendGated
-                        if self._connector_retired(name, connector):
+                        if handed_back:
                             raise _ConnectorRetired
                         if held is not None:
                             raise held

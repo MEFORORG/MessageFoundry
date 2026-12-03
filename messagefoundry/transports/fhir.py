@@ -1586,7 +1586,7 @@ class FhirDestination(DestinationConnector):
         request = self._resolve_request(payload)
         # #68: fold this message's dynamic http.header.* entries into the per-request headers, MERGED
         # OVER the static ones but UNDER the connector's interaction headers (If-Match/If-None-Exist),
-        # which are semantically required and must win. Pure; None → {} → byte-identical.
+        # which are semantically required and must win. Pure; None gives none, byte-identical.
         dynamic_headers = outbound_headers_from_metadata(metadata)
         if self._header_rule is not None:
             # Only the Handler's headers: request.headers are the connector's own interaction headers.
