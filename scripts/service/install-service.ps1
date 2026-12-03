@@ -1195,8 +1195,8 @@ function Set-SecretsDirAcl {
             $sids = @($denied | ForEach-Object { "*$($_.Sid)" } | Select-Object -Unique)
             $denyRefusal = ("a deny entry on it for $($who -join ', ') takes a right that a read of " +
                 "it, or of a file made in it, needs, so the service may be unable to read its " +
-                "secrets. Remove it with: icacls ""$Path"" /remove:d $($sids -join ' '), and re-run " +
-                "the installer.")
+                "secrets. Remove it with this command, then re-run the installer: " +
+                "icacls ""$Path"" /remove:d $($sids -join ' ')")
         }
         # The account's own read, read back by SID: a spelling of the account that does not
         # translate would have made its grant look like residue, and the loop above removed it.
@@ -1227,6 +1227,19 @@ function Set-SecretsDirAcl {
     if ($denyRefusal) {
         throw "The secrets directory '$Path' is restricted, but $denyRefusal"
     }
+}
+
+function Get-SecretsDirRefusalConsequence {
+    <#
+      What the caller's Disabled line says after Set-SecretsDirAcl refused with $Message. A refusal
+      for a deny entry alone ("is restricted, but a deny entry") lets nobody in, so saying the
+      secrets directory is one others can read would be false there (vault BACKLOG #8387).
+    #>
+    param([Parameter(Mandatory)][string]$Message)
+    if ($Message -match "(?s)^The secrets directory '.*' is restricted, but a deny entry") {
+        return "it does not start while a deny entry on its secrets directory may keep it from reading its secrets"
+    }
+    return "it cannot start with a secrets directory others can read"
 }
 
 function Get-SecretsDirHeldProblem {
@@ -3793,7 +3806,8 @@ Set-DataDirOwner -Path $DataDir
 # disabled first, as the other refusals after registration are.
 try { Set-SecretsDirAcl -Path $SecretsDir -Account $ServiceAccount }
 catch {
-    throw "$($_.Exception.Message) $(Disable-RefusedService -ServiceName $ServiceName -Consequence 'it cannot start with a secrets directory others can read')"
+    $consequence = Get-SecretsDirRefusalConsequence -Message $_.Exception.Message
+    throw "$($_.Exception.Message) $(Disable-RefusedService -ServiceName $ServiceName -Consequence $consequence)"
 }
 try {
     $replacedSecretsDir = Set-ServiceEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_SECRETS_DIRECTORY" -Value $SecretsDir

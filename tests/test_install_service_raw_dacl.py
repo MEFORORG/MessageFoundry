@@ -233,17 +233,59 @@ def test_a_deny_on_the_secrets_directory_is_refused(tmp_path: Path, deny: str, h
     # The deny has its own message: never inside the "not restricted ... Anyone it still lets in"
     # refusal, which is false for a deny. Unelevated, the owner problem leaves that refusal in
     # place, so the deny text follows it as "Also, ..."; elevated, it stands alone.
-    restricted_part = said.partition("Anyone it still lets in")[0]
-    assert "a deny entry" not in restricted_part, said
     if "is not restricted" in said:
+        restricted_part = said.partition("Anyone it still lets in")[0]
+        assert "a deny entry" not in restricted_part, said
         assert "Also, a deny entry on it for" in said, said
     else:
         assert "is restricted, but a deny entry on it for" in said, said
+        assert "Anyone it still lets in" not in said, said
     # The remedy names the holder by SID, which icacls takes for an APPLICATION PACKAGE AUTHORITY
-    # principal whose name it refuses.
+    # principal whose name it refuses, and the command ends the message, with no punctuation after
+    # it, so it can be copied as it stands.
     sid = _DENY_SIDS[deny.strip("()").split(";")[-1]]
     clause = said[said.index("a deny entry") :]
-    assert f"[{sid}]" in clause and f"/remove:d *{sid}" in clause, said
+    assert f"[{sid}]" in clause, said
+    assert said.rstrip().endswith(f"/remove:d *{sid}"), said
+
+
+def test_a_deny_only_refusal_is_not_called_readable_by_others(tmp_path: Path) -> None:
+    """#8387, the caller's Disabled line: a refusal for a deny entry alone lets nobody in, so it
+    must not say the secrets directory is one others can read. A refusal for anything else keeps
+    that line. The two messages are shaped as Set-SecretsDirAcl throws them; elevated, which the
+    unelevated tests cannot reach, the deny-only one is what it throws."""
+    deny_only = (
+        r"The secrets directory 'C:\PD\MF-secrets' is restricted, but a deny entry on it for "
+        r"NT AUTHORITY\Authenticated Users [S-1-5-11] (access mask 0x1) takes a right that a "
+        r"read of it, or of a file made in it, needs, so the service may be unable to read its "
+        r"secrets. Remove it with this command, then re-run the installer: "
+        r'icacls "C:\PD\MF-secrets" /remove:d *S-1-5-11'
+    )
+    not_restricted = (
+        r"The secrets directory 'C:\PD\MF-secrets' is not restricted: its owner is still S-1-5-21-1."
+        r" Anyone it still lets in could read the service's secrets. Restrict it. Also, a deny "
+        r"entry on it for X [S-1-5-11] (access mask 0x1) takes a right"
+    )
+    body = (
+        f"  [pscustomobject]@{{ deny = (Get-SecretsDirRefusalConsequence -Message {_psq(deny_only)});"
+        f" other = (Get-SecretsDirRefusalConsequence -Message {_psq(not_restricted)}) }} |"
+        " ConvertTo-Json -Compress\n"
+    )
+    out = _ok(_extract(_SCRIPT, ["Get-SecretsDirRefusalConsequence"], body), tmp_path)  # type: ignore[arg-type]
+    got = json.loads(out.strip().splitlines()[-1])
+    assert "others can read" not in got["deny"] and "deny entry" in got["deny"], got
+    assert got["other"] == "it cannot start with a secrets directory others can read", got
+
+
+def test_the_installer_words_its_disabled_line_by_the_refusal() -> None:
+    """CALL-SITE guard: the secrets directory's Disabled line comes from
+    Get-SecretsDirRefusalConsequence, never a fixed "others can read" consequence."""
+    text = _script_text()
+    call = text.index("try { Set-SecretsDirAcl -Path $SecretsDir -Account $ServiceAccount }")
+    window = text[call : call + 400]
+    assert "Get-SecretsDirRefusalConsequence -Message $_.Exception.Message" in window, window
+    assert "-Consequence $consequence" in window, window
+    assert "others can read'" not in window, window
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])
