@@ -6935,12 +6935,12 @@ def _remove_placed_store(dest_store_path: Path) -> _PlacedRemoval:
     ``"removed"`` where an unlink succeeded or the name was gone when read; a refused attempt
     before that is logged. ``"kept"``, logged, where every attempt was refused, or the name is
     still there after the loop stopped unlinking it: its identity could not be read, or read inode
-    0, as a volume without stable inode numbers reports every file and Windows reports a
-    delete-pending one, so it is unknown and never retried on, only read again in case the name
-    goes. ``"replaced"``, logged at ERROR, where ``--to`` read as another file than the one the
-    first refused attempt found there: it may be another restore's store, which won the exclusive
-    create, or this one's read under another identity, so it is neither unlinked again nor
-    called removed.
+    0, as some volumes report for every file and Windows reports for a delete-pending one, so it
+    is unknown and never retried on, only read again in case the name goes. ``"replaced"``, logged
+    at ERROR, where ``--to`` read as another file than the one the first refused attempt found
+    there, or as any file after an inode-0 read: it may be another restore's store, which won the
+    exclusive create, or this one's read under another identity, as a volume whose client mints
+    inode numbers can answer, so it is neither unlinked again nor called removed.
 
     A retry reads the identity and then unlinks by path, two calls, so a file swapped in between
     them is not detected and is unlinked."""
@@ -6962,18 +6962,21 @@ def _remove_placed_store(dest_store_path: Path) -> _PlacedRemoval:
                 if not read_failed:
                     read_failed = True
                     log.warning(
-                        "could not read %s to retry its removal, so attempts are skipped while "
-                        "it cannot be read: %s",
+                        "could not read %s to retry its removal, so it is not unlinked while it "
+                        "cannot be read: %s",
                         dest_store_path,
                         safe_exc(exc),
                     )
                 continue
-            if unknown:
-                continue
             identity = _known_identity(now)
             if identity is None:
-                unknown = True
-                _log_unknown_identity(dest_store_path)
+                if not unknown:
+                    unknown = True
+                    _log_unknown_identity(dest_store_path)
+                continue
+            # After an unknown read, the same identity as the one refused still names no file
+            # this loop can be sure of, so it is only read again; any other is another file.
+            if unknown and identity == placed:
                 continue
             if identity != placed:
                 log.error(
@@ -7023,8 +7026,8 @@ def _remove_placed_store(dest_store_path: Path) -> _PlacedRemoval:
 
 
 def _known_identity(st: os.stat_result) -> tuple[int, int] | None:
-    """``(st_dev, st_ino)``, or ``None`` where inode 0 makes it unknown, as a volume without stable
-    inode numbers reports every file and Windows a delete-pending one. Stricter than
+    """``(st_dev, st_ino)``, or ``None`` where inode 0 makes it unknown, as some volumes report for
+    every file and Windows for a delete-pending one. Stricter than
     `uploads._no_identity`, which needs the device 0 as well: a placed store's removal is retried
     only on an identity that names one file."""
     return None if st.st_ino == 0 else (st.st_dev, st.st_ino)
@@ -7033,8 +7036,8 @@ def _known_identity(st: os.stat_result) -> tuple[int, int] | None:
 def _log_unknown_identity(dest_store_path: Path) -> None:
     log.warning(
         "%s reads inode 0, an unknown identity, so this loop does not unlink it again and only "
-        "reads it again in case the name goes; the rollback tries it once more after the staging "
-        "teardown",
+        "reads it again in case the name goes; where it is still there and reads as no other "
+        "file, the rollback tries it once more after the staging teardown",
         dest_store_path,
     )
 

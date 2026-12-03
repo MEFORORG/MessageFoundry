@@ -3833,10 +3833,11 @@ def _rollback_failure(
     capsys,
     answer: Callable[[int, Callable[[], os.stat_result], Path], os.stat_result],
     refuse: Callable[[int | None], bool],
+    extra: Callable[[pytest.MonkeyPatch], None] | None = None,
 ):
     """Run a restore that fails after placing its store, under a :class:`_PlacedRemovalProbe`
-    built from ``answer`` and ``refuse``, and return ``(probe, dest, stderr,
-    warnings_and_errors, errors)``."""
+    built from ``answer`` and ``refuse`` and any ``extra`` patches, and return ``(probe, dest,
+    stderr, warnings_and_errors, errors)``."""
     archive, toml = _make_archive(tmp_path, key_b64, capsys)
     dest = tmp_path / "restored" / "msg.db"
     errors = _ErrorRecords()
@@ -3849,6 +3850,8 @@ def _rollback_failure(
     ):
         mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", (0.0,))
         mp.setattr(dr_backup, "_MAX_CONFIG_MEMBERS", 1)
+        if extra is not None:
+            extra(mp)
         probe = _PlacedRemovalProbe(mp, dest, answer, refuse)
         assert main(_restore_argv(archive, toml, dest, tmp_path / "bundle")) == 1
     return probe, dest, _refusal(capsys), warned.messages, errors.messages
@@ -3923,6 +3926,64 @@ def test_a_swapped_destination_is_reported_and_never_called_removed(
     assert str(dest) in err and "before deleting anything there" in err, err
     assert dr_backup._kept_at_dest(dest) not in err, err
     assert not any("delete both by hand" in m or "delete it by hand" in m for m in named), named
+
+
+def test_a_known_identity_after_an_inode_zero_read_is_another_file(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, review of the repair. After an inode-0 read the loop only reads --to again;
+    # a later read with a real identity is another file, as one another restore created once the
+    # name went, so it is reported and left, never unlinked by the rollback.
+    swapped: list[bytes] = []
+
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        if n == 1:
+            st = _zero_identity(read())
+            swapped.append(_swap_in_another_store(dest))
+            return st
+        return read()
+
+    removal, dest, err, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, lambda n: n == 1
+    )
+    assert removal.reads == 2 and swapped, removal.reads  # positive control: the swap ran
+    assert removal.unlinks == 1, removal.unlinks
+    assert dest.read_bytes() == swapped[0]
+    assert any(str(dest) in m and "another restore" in m for m in errors), errors
+    assert "before deleting anything there" in err, err
+
+
+def test_a_staged_copy_spared_beside_a_swapped_destination_is_emptied(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, review of the repair. Where the staged name of a linked placement could not
+    # be removed and --to then read as another file, the staged copy is unspared as for a removed
+    # store: it is this restore's only copy, so the teardown empties it rather than keep it full
+    # under a rollback-failed marker.
+    swapped: list[bytes] = []
+
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        st = read()
+        if n == 1:
+            swapped.append(_swap_in_another_store(dest))
+        return st
+
+    def extra(mp: pytest.MonkeyPatch) -> None:
+        _restore_staging_that_cannot_be_removed(mp)
+        mp.setattr(dr_backup, "_STAGING_REMOVE_DELAYS", (0.0,))
+        _hold(mp, _is_staged_store)
+
+    _, dest, _, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, lambda n: n == 1, extra
+    )
+    assert swapped and dest.read_bytes() == swapped[0]
+    (staging,) = dest.parent.glob("mefor-restore-*")
+    (staged,) = staging.glob("extracted_store.db")  # positive control: the name was kept
+    assert staged.stat().st_size == 0, staged
+    for marker in staging.glob("*.mefor-spared"):
+        assert marker.read_text() != "rollback-failed", marker
+    assert not any("rollback-failed" in m or "delete both by hand" in m for m in errors), errors
+    shutil.rmtree(staging)
 
 
 def test_an_inode_zero_name_that_goes_later_counts_as_removed(tmp_path, key_b64, capsys) -> None:
