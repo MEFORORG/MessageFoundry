@@ -872,8 +872,22 @@ def test_an_empty_pem_block_refuses_wherever_it_sits(
     success. ``cafile=`` refuses the file in every position, and so does the check, naming it.
     Behind a certificate the read-to-end check finds the stop
     (:func:`~messagefoundry.auth.trust_anchors._reads_to_the_end`, BACKLOG #5229). In front of
-    every certificate ``cadata=`` itself raises, and the check refuses with OpenSSL's reason. Both
-    fixture CAs stand for legitimate anchors here. The controls are in the next test."""
+    every certificate ``cadata=`` itself raises, and the check refuses with the error's text. That
+    text is CPython's, not OpenSSL's: ``_ssl.c`` raises ``no start line: cadata does not contain a
+    certificate`` whenever a PEM ``cadata=`` load adds no certificate, with no OpenSSL library or
+    reason on the error (measured on CPython 3.14.7 with OpenSSL 3.5.7, where an empty block, a
+    block of bad base64 and text with no PEM block at all each raise that same text). Both fixture
+    CAs stand for legitimate anchors here. The controls are in the next test.
+
+    Not marked :data:`_MEASURED_MARK_RULE`, unlike the byte-order-mark rows. That mark exists
+    because :func:`~messagefoundry.auth.trust_anchors.anchor_cadata` itself refuses a dropped mark
+    below the OpenSSL version it names, so those rows load on one version and refuse on another.
+    This refusal has no version branch: the read-to-end probe runs on every OpenSSL version.
+    What is version-bound here is what this test records of the libraries: the gap, that
+    ``cadata=`` stops without an error, measured on OpenSSL 3.5.7, and in the ``before`` rows
+    CPython's message text, measured on 3.14.7. If a later OpenSSL raises instead, or a later
+    CPython rewords the message, this test fails rather than skips, so the refusal's text and the
+    docs that describe the gap are read again."""
     first, second = cas
     data = {"between": first.pem + empty + second.pem, "after": first.pem + second.pem + empty}
     data["before"] = empty + first.pem + second.pem

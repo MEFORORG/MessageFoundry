@@ -582,9 +582,12 @@ INVENTORY: dict[str, frozenset[str]] = {
     "messagefoundry/store/sealed_cache.py": frozenset({"messagefoundry.store.crypto"}),
     # BACKLOG #2592: row integrity seals. hmac = HMAC-SHA256 over a typed row encoding under a key
     # derived (HKDF, through the store.crypto seam) from the store key's authorization root; hashlib =
-    # the SHA-256 the HMAC runs over; compare_digest for the constant-time verify.
+    # the SHA-256 the HMAC runs over; compare_digest for the constant-time verify. Vault BACKLOG
+    # #8202: to tell a Transit seal Outage that met a gateway or server timeout reply (HTTP 408 or
+    # 504) from one Vault answered, it reads the error with keyprovider_vault's timeout-reply test;
+    # it makes no Vault call through that module.
     "messagefoundry/store/row_seal.py": frozenset(
-        {"hashlib", "hmac", "messagefoundry.store.crypto"}
+        {"hashlib", "hmac", "messagefoundry.store.crypto", "messagefoundry.store.keyprovider_vault"}
     ),
     # BACKLOG #2593: builds the AES-GCM associated data a queue payload cell is sealed under (the
     # row's routing fields) and opens the cell through the store cipher seam. No key of its own.
@@ -1826,14 +1829,13 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "sign_verify:.verify()",
         }
     ),
-    # Vault BACKLOG #2484: the broker dials through rest.py's shared verifying opener, which it now
-    # obtains by calling rest._shared_no_redirect_opener() rather than reading a module constant, so
-    # the operation arm sees the hop. Before this it was IMPORT_ONLY. BACKLOG #5527: where the [tls]
-    # anchor narrows, the broker dials an anchored opener from rest._no_redirect_opener, whose
-    # context loads [tls].internal_ca_file under augment or pinned, and [tls].crl_file in any mode
-    # where it is set.
-    # Either way the context is built in rest.py through tls_policy, so the arms below are
-    # unchanged.
+    # Vault BACKLOG #2484: the broker dials through rest.py's shared verifying opener, which it
+    # obtains by a call rather than by reading a module constant, so the operation arm sees the
+    # hop. Before this it was IMPORT_ONLY. BACKLOG #5527: where the [tls] anchor narrows, the
+    # broker dials an anchored opener instead, whose context loads [tls].internal_ca_file under
+    # augment or pinned, and [tls].crl_file in any mode where it is set. BACKLOG #8413 item 8:
+    # rest._verifying_opener makes that choice. Either way the context is built in rest.py through
+    # tls_policy, so the arms below are unchanged.
     "messagefoundry/transports/ai_broker.py": frozenset(
         {
             "key_cert:via messagefoundry.transports.rest",

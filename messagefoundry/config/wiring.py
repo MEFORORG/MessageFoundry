@@ -145,7 +145,11 @@ from messagefoundry.connection_names import (
     is_connection_name,
     reference_record_name,
 )
-from messagefoundry.controlchars import scrub_control_chars, scrub_log_argument
+from messagefoundry.controlchars import (
+    has_lone_surrogate,
+    scrub_control_chars,
+    scrub_log_argument,
+)
 from messagefoundry.credential import QUALIFIED_CERT_NAME, unmatchable_san_reason
 from messagefoundry.exception_origin import (
     exception_chain,
@@ -3692,7 +3696,7 @@ def Http(
     | None = None,  # mtls_subject allow-list: issuing CA's DN -> QUALIFIED "CN:<v>" / "SAN:DNS:<v>"
     intake_auth_health: Literal[
         "require", "allow"
-    ] = "require",  # whether GET/HEAD probes need the credential too
+    ] = "require",  # whether GET/HEAD probes need the credential too ('allow' refused under mtls_subject)
     intake_auth_rate_limit: int
     | None = INTAKE_AUTH_RATE_LIMIT_DEFAULT,  # FAILED intake-auth attempts per minute per peer (0/None disables)
     intake_auth_rate_limit_global: int
@@ -3787,7 +3791,9 @@ def Http(
 
     Health probes are **inside** the gate by default; ``intake_auth_health="allow"`` exempts ``GET``/
     ``HEAD`` for a load-balancer check, at the cost of an unauthenticated "is MessageFoundry up, and
-    where" oracle on a PHI intake socket.
+    where" oracle on a PHI intake socket. Under ``api_key`` and ``bearer`` only: under
+    ``mtls_subject`` it is refused, since the certificate is checked before the method is read
+    (BACKLOG #6979).
 
     ``trusted_proxies`` (BACKLOG #5525) names the HTTP reverse proxies in front of the listener
     that append the client's address to ``X-Forwarded-For``, under ``api_key`` and ``bearer``
@@ -4115,6 +4121,9 @@ def _validate_sync_reply(settings: Mapping[str, Any]) -> None:
 
 #: The intake-auth modes that carry a shared-secret credential (as opposed to a client certificate).
 _INTAKE_KEY_MODES = ("api_key", "bearer")
+#: Every intake-auth mode ``Http()`` accepts. The HTTP listener keeps its own copy, the modes it
+#: enforces, and refuses any other value too; a test pins the two equal (BACKLOG #6979).
+INTAKE_AUTH_MODES = ("none", *_INTAKE_KEY_MODES, "mtls_subject")
 
 
 def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
@@ -4134,15 +4143,27 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
     * a credential configured while ``intake_auth="none"`` — nothing would ever check it, and an
       operator reading that config would reasonably believe the listener was protected;
     * ``intake_client_subjects`` under ``api_key`` or ``bearer`` — the same reason: only
-      ``mtls_subject`` reads a client certificate (vault BACKLOG #2287).
+      ``mtls_subject`` reads a client certificate (vault BACKLOG #2287);
+    * ``intake_auth_health="allow"`` under ``mtls_subject`` — the certificate is checked before the
+      method is read, so the exemption would exempt nothing (BACKLOG #6979);
+    * an ``intake_auth`` that is not a plain ``str``, such as an enum member equal to a mode: the
+      listener refuses it at build, so this refuses it at load (BACKLOG #6979).
 
     The secret itself must be an ``env()`` reference with no default and no cast, mirroring
     ``File(credential_password=...)`` (ADR 0132): a fallback credential is a silent credential.
     """
     mode = settings["intake_auth"]
-    if mode not in ("none", *_INTAKE_KEY_MODES, "mtls_subject"):
+    # A plain str only, as the listener requires (BACKLOG #6979): a str subclass, such as a
+    # (str, Enum) member equal to "api_key", passes membership yet str() may render it as another
+    # string, so refusing it here reports at load what the listener would refuse at build.
+    if type(mode) is not str or mode not in INTAKE_AUTH_MODES:
+        hint = (
+            ", as a plain str: pass the string itself, such as an enum member's .value"
+            if isinstance(mode, str) and type(mode) is not str
+            else ""
+        )
         raise WiringError(
-            "Http intake_auth must be one of none/api_key/bearer/mtls_subject (value withheld)"
+            f"Http intake_auth must be one of {'/'.join(INTAKE_AUTH_MODES)}{hint} (value withheld)"
         )
     if settings["intake_auth_health"] not in ("require", "allow"):
         raise WiringError("Http intake_auth_health must be 'require' or 'allow' (value withheld)")
@@ -4222,6 +4243,17 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
             "matched as 'CN:<value>' and 'SAN:DNS:<value>' so a spoofed commonName cannot collide "
             "with a pinned SAN; any other name matches nothing and would 403 every request from the "
             "partner it names"
+        )
+    # Last, so a configuration missing TLS or its subjects hears that first, and the reason
+    # given below, a certificate checked at accept, is then always true.
+    if settings["intake_auth_health"] == "allow":
+        # BACKLOG #6979: the certificate is required at the handshake and checked at accept, before
+        # the method is read, so no probe could be exempted; honouring it would mean an optional
+        # certificate at the handshake for every request, which is not done.
+        raise WiringError(
+            "Http intake_auth_health='allow' cannot apply under intake_auth='mtls_subject': the "
+            "client certificate is checked before the request method is read, so a GET/HEAD probe "
+            "still needs a listed certificate; remove intake_auth_health"
         )
 
 
@@ -6001,8 +6033,9 @@ class SetState:
             if "\x00" in text:
                 raise StateKeyError(f"SetState {name} must not contain U+0000 (NUL)")
             # NVARCHAR counts UTF-16 code units. ASCII is one unit per char, so the usual MRN-style
-            # key skips the encode. A strict encode refuses a lone surrogate (U+D800..U+DFFF): no
-            # backend stores one, and the backend's bind would raise it inside the handoff, a
+            # key skips the encode. A strict encode refuses any surrogate code point (U+D800..U+DFFF),
+            # a lone one or half of a pair held as two code points: no backend stores either, and
+            # the backend's bind would raise it inside the handoff, a
             # store error the runner retries rather than a content fault it dead-letters. A key
             # already over the limit in code points is refused unencoded: each is at least a unit,
             # so a huge content-derived key costs no copy.
@@ -6012,16 +6045,17 @@ class SetState:
             elif len(text) > STATE_KEY_MAX_UNITS:
                 field_units, at_least = len(text), "at least "
             else:
-                lone_surrogate = False
+                surrogate = False
                 try:
                     field_units = len(text.encode("utf-16-le")) // 2
                 except UnicodeEncodeError:
                     # Raised outside the handler: the encode error's `.object` is the whole key, so
                     # it must not ride the chain as __context__ (nor would `from None` stop that).
-                    lone_surrogate = True
-                if lone_surrogate:
+                    surrogate = True
+                if surrogate:
                     raise StateKeyError(
-                        f"SetState {name} must not contain a lone surrogate (U+D800..U+DFFF)"
+                        f"SetState {name} must not contain a surrogate code point (U+D800..U+DFFF);"
+                        " write a character beyond U+FFFF as one code point"
                     )
             if field_units > STATE_KEY_MAX_UNITS:
                 raise StateKeyError(
@@ -7592,6 +7626,27 @@ class Registry:
             self.handler_accepts[name] = accepts
 
     def add_reference(self, spec: ReferenceSpec) -> None:
+        # BACKLOG #6613: SQL Server pads a trailing space when it compares a set name (the `state`
+        # comment in store/sqlserver.py's _SCHEMA says why), so a set renamed from `npi` to `npi `
+        # across a reload would share the old set's stored rows there, where SQLite and Postgres
+        # keep them apart. This refusal comes first, so case_twins' trailing-space fold no longer
+        # sees a reference set name. Postgres text cannot hold U+0000, and no backend stores a
+        # surrogate code point. Refused on every backend, as SetState refuses such a key. A name
+        # that is not a string is left to graph_problems, as before.
+        if isinstance(spec.name, str):
+            if spec.name.endswith(" "):
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not end with a space"
+                )
+            if "\x00" in spec.name:
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not contain U+0000 (NUL)"
+                )
+            if has_lone_surrogate(spec.name):
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not contain a surrogate code"
+                    " point (U+D800..U+DFFF)"
+                )
         self._add(self.references, spec.name, spec, "reference set")
 
     def add_lookup(self, spec: DatabaseLookupSpec) -> None:

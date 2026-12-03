@@ -17,7 +17,8 @@
     Test-PresentOrThrow, Get-EntriesOrThrow (both moved here from remove.ps1, which dot-sources this file
     for them), Get-ReflogLastEntry, Get-WorktreeActivity (occupancy signal 2; prune-merged.ps1's header
     says what it can and cannot see), Test-WorktreeClean, Get-HiddenWorkReasons, Get-SetGitRedirects, Get-TipHolders, Test-ClaudeManagedPath,
-    Get-FlaggedFileCount, Get-WorkingTreeActivity, Get-WorktreeOnlyCommitCount, Read-CoordRecord,
+    Get-FlaggedFileCount, Get-WorkingTreeActivity, $WORKING_TREE_ACTIVITY_CACHE_CAP, Get-TreeActivity
+    (moved here from prune-merged.ps1, #8251 item 44), Get-WorktreeOnlyCommitCount, Read-CoordRecord,
     Get-ClaimedWorktreeIndex, Test-RegistryPresentOrThrow, Get-AllocationRefusal, Get-TreeClaimsDirs
     and Get-OwnershipHolds (moved here from finished-worktree-removal.ps1, so hygiene-report.ps1 reads
     them too), Get-FlaggedFiles,
@@ -78,8 +79,17 @@ $ACTIVITY_MTIME_FILES = @('index', 'HEAD', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_ED
 
 #: The caches a test, lint or type-check run rewrites in place, whose files the working-tree activity
 #: reads date: Get-WorkingTreeActivity here, and remove.ps1's twin of it. One list, so the two read the
-#: same caches; how they read them still differs (the cap, folders, links), so the list is all they share.
+#: same caches; how they read them still differs (folders, links), so the list and the cap below are
+#: all they share.
 $WORKING_TREE_ACTIVITY_CACHES = @('.pytest_cache', '.ruff_cache', '.mypy_cache')
+
+#: The most one of those caches may hold and still be dated. Past it a cache is not sampled, so its
+#: tree cannot be dated: Get-WorkingTreeActivity returns $null and remove.ps1 refuses. The two count
+#: differently: Get-WorkingTreeActivity counts files, and remove.ps1 counts files and folders, so a
+#: cache Get-WorkingTreeActivity cannot date remove.ps1 cannot date either, and remove.ps1 alone may
+#: refuse a cache of many folders. #8251 item 45: remove.ps1 capped at 5000, so it dated and removed
+#: trees whose caches held 2001 to 5000 files, which the other removals cannot date.
+$WORKING_TREE_ACTIVITY_CACHE_CAP = 2000
 
 #: The ignored entries a removal may delete without asking: a `git status --porcelain --ignored` line
 #: for an IGNORED DIRECTORY named node_modules, __pycache__, .pytest_cache, .mypy_cache or .ruff_cache
@@ -375,15 +385,16 @@ function Get-FlaggedFiles([string]$Path) {
 # session that edits files and runs no git command is invisible to it. Not every write moves one of
 # these: a file edited in place two levels down moves none. Since Get-NestedHazard passes mypy's cache
 # files, this read is what holds a tree a mypy run wrote to.
-# Callers, at least: finished-worktree-removal.ps1 (Get-ContentRefusal) and prune-merged.ps1
-# (Get-TreeActivity, its occupancy signal 2, in the decision, report, venv and -Apply re-check passes,
-# where -IdleHours 0 and -Name lift a recent reading but not an unreadable one, as for the git
-# reading). remove.ps1 makes its own twin. Only caches at the tree's root are read, and a run that
-# writes nothing to its cache (ruff, with no file changed) moves none of this.
+# Callers, at least: Get-TreeActivity below, which finished-worktree-removal.ps1 (Get-ContentRefusal)
+# and prune-merged.ps1 (its occupancy signal 2, in the decision, report, venv and -Apply re-check
+# passes, where -IdleHours 0 and -Name lift a recent reading but not an unreadable one, as for the git
+# reading) call. remove.ps1 makes its own twin, with the same cache list and cap. Only caches at the
+# tree's root are read, and a run that writes nothing to its cache (ruff, with no file changed) moves
+# none of this.
 # $null when it cannot be read, when the cache list is unset, and when a cache holds more than
 # -CacheCap files, which it does not sample: a cache too big to read to the end cannot be dated.
 function Get-WorkingTreeActivity {
-    param([string]$Path, [int]$CacheCap = 2000)
+    param([string]$Path, [int]$CacheCap = $WORKING_TREE_ACTIVITY_CACHE_CAP)
     # A lost list would read no cache at all, so a tree a test run just wrote to would read idle.
     if (-not $WORKING_TREE_ACTIVITY_CACHES) { return $null }
     try {
@@ -401,6 +412,26 @@ function Get-WorkingTreeActivity {
         return $null
     }
     return ($items | Measure-Object -Property LastWriteTime -Maximum).Maximum
+}
+
+# The newer of the private git metadata (Get-WorktreeActivity) and the working tree
+# (Get-WorkingTreeActivity), with which reading it was. The working tree is what sees a test, lint or
+# mypy run that touched no git metadata (BACKLOG #5603). When is $null, and What names the reading,
+# when either cannot be read: an unreadable tree is never idle. ONE definition, here, so
+# prune-merged.ps1 and finished-worktree-removal.ps1 hold a tree to the same reading (#8251 item 44:
+# it lived only in prune-merged.ps1, and the nightly removal combined the two readings by hand).
+# -RecentAfter skips the working-tree walk when the git reading is already newer than it, for a
+# caller that only asks whether a tree is inside a window; the answer to that question is the same.
+function Get-TreeActivity([string]$Path, [Nullable[datetime]]$RecentAfter = $null) {
+    $git = Get-WorktreeActivity -Path $Path
+    if ($null -eq $git) { return [pscustomobject]@{ When = $null; What = 'git metadata unreadable' } }
+    if ($null -ne $RecentAfter -and $git -gt $RecentAfter) {
+        return [pscustomobject]@{ When = $git; What = 'git metadata was touched' }
+    }
+    $tree = Get-WorkingTreeActivity -Path $Path
+    if ($null -eq $tree) { return [pscustomobject]@{ When = $null; What = 'working tree unreadable, or a cache too big to date' } }
+    if ($tree -gt $git) { return [pscustomobject]@{ When = $tree; What = 'the working tree was written' } }
+    return [pscustomobject]@{ When = $git; What = 'git metadata was touched' }
 }
 
 # Commits that only this worktree's own state holds: its HEAD reflog and its per-worktree refs

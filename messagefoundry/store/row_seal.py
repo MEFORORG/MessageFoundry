@@ -80,6 +80,7 @@ from messagefoundry.store.crypto import (
 from messagefoundry.store.crypto import (
     TransitSealRefused as TransitSealRefused,
 )
+from messagefoundry.store.keyprovider_vault import is_vault_timeout_reply
 from messagefoundry.subject_checksum import shorten_with_checksum
 
 log = logging.getLogger(__name__)
@@ -485,10 +486,39 @@ class TransitSealUnavailableError(Exception):
     :class:`RowSealError` (ADR 0217 (c) step 2), so no ``except CipherError`` and no forged-row
     fallback catches it. Raised outside any handler, so it chains nothing, and its text is fixed:
     never row data, a token hash or Vault's text. Its ``args`` are empty, so copy and pickle
-    rebuild it."""
+    rebuild it.
+
+    :attr:`unreachable` is True when the failed call met a connection error, a timeout, or a
+    gateway or server timeout reply (HTTP 408 or 504): the backend's error chains an ``OSError``,
+    as the Transit client's connection errors and timeouts are, or an error
+    :func:`~messagefoundry.store.keyprovider_vault.is_vault_timeout_reply` reads as one of those
+    replies. A caller that would make another Transit call only to record the refusal reads it to
+    skip that call rather than wait out the same timeout again (vault BACKLOG #8202)."""
+
+    #: Whether the call met a connection error, a timeout, or a gateway or server timeout reply
+    #: (HTTP 408 or 504); set per instance by the sealer, False by default, so an instance built
+    #: anywhere else claims nothing.
+    unreachable: bool = False
 
     def __str__(self) -> str:
         return "a row seal could not be made or checked through Vault transit"
+
+
+def _vault_gave_no_reply(error: BaseException) -> bool:
+    """Whether ``error``'s cause chain holds a connection error, a timeout, or a gateway or server
+    timeout reply (HTTP 408 or 504): an ``OSError`` (``requests``' connection errors and timeouts
+    are ``OSError``), or an error
+    :func:`~messagefoundry.store.keyprovider_vault.is_vault_timeout_reply` reads as one of those
+    replies (a gateway in front of a hung Vault answers so). Not one Vault answered with any other
+    failure. Walks ``__cause__`` then ``__context__``, each link once."""
+    seen: set[int] = set()
+    link: BaseException | None = error
+    while link is not None and id(link) not in seen:
+        if isinstance(link, OSError) or is_vault_timeout_reply(link):
+            return True
+        seen.add(id(link))
+        link = link.__cause__ if link.__cause__ is not None else link.__context__
+    return False
 
 
 class TransitSealUnverifiableError(Exception):
@@ -1050,7 +1080,9 @@ class TransitRowSealer:
                 " not a seal failure",
                 cause,
             )
-        return TransitSealUnavailableError()
+        outage = TransitSealUnavailableError()
+        outage.unreachable = _vault_gave_no_reply(exc)
+        return outage
 
     @staticmethod
     def _parse(stored: object) -> tuple[str, str, int] | None:

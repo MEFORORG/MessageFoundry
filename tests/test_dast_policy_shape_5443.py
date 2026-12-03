@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import sys
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -230,6 +231,121 @@ def test_a_reporting_crash_still_writes_the_receipt(
     assert written["gated_http_rows"] == 99
 
 
+def test_no_verdict_is_reported_before_the_receipt_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BACKLOG #8278: a clean sweep whose receipt cannot be written printed and summarised PASS,
+    then exited 2. The receipt is written first now, so a failed write reports the measured lines
+    under a verdict that says the receipt is missing, never a bare PASS."""
+    policy = _policy()
+    _stub_sweep(monkeypatch, _receipt(policy))
+    summary = tmp_path / "summary.md"
+    unwritable = tmp_path / "a-directory"
+    unwritable.mkdir()
+    assert _main(tmp_path, policy, "--receipt", str(unwritable), "--summary", str(summary)) == 2
+    captured = capsys.readouterr()
+    assert "could not write" in captured.err
+    shown = sweep.unwritten_verdict("PASS")
+    assert shown.startswith("COULD NOT MEASURE")
+    assert f"{sweep._PREFIX}: {shown}" in captured.out.splitlines()
+    assert f"{sweep._PREFIX}: PASS" not in captured.out.splitlines()
+    text = summary.read_text(encoding="utf-8")
+    assert f"- {shown}" in text.splitlines() and "- PASS" not in text.splitlines()
+
+
+def test_a_failed_rewrite_removes_the_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the COULD NOT MEASURE rewrite fails too, the PASS receipt is removed rather than left
+    beside exit 2."""
+    out = tmp_path / "receipt.json"
+    out.write_text('{"verdict": "PASS"}\n', encoding="utf-8")
+    monkeypatch.setattr(sweep, "write_receipt", lambda *_, **__: False)
+    sweep.withdraw_verdict(out, {"verdict": "PASS"}, sweep._PREFIX)
+    assert not out.exists()
+
+
+def test_control_a_written_receipt_is_reported_and_says_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Control: with the receipt written, the same run reports PASS, and the receipt agrees."""
+    policy = _policy()
+    _stub_sweep(monkeypatch, _receipt(policy))
+    summary = tmp_path / "summary.md"
+    out = tmp_path / "receipt.json"
+    assert _main(tmp_path, policy, "--receipt", str(out), "--summary", str(summary)) == 0
+    assert "PASS" in capsys.readouterr().out
+    assert "PASS" in summary.read_text(encoding="utf-8")
+    assert json.loads(out.read_text(encoding="utf-8"))["verdict"] == "PASS"
+
+
+def test_a_reporting_crash_after_the_receipt_marks_it_could_not_measure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A raise while reporting, after the receipt is on disk, exits 2, and the receipt on disk is
+    rewritten to agree rather than left saying PASS."""
+    policy = _policy()
+    _stub_sweep(monkeypatch, _receipt(policy))
+
+    def broken(*_: object) -> None:
+        raise OSError("synthetic stdout failure")
+
+    monkeypatch.setattr(sweep, "_emit", broken)
+    out = tmp_path / "receipt.json"
+    assert _main(tmp_path, policy, "--receipt", str(out)) == 2
+    assert "fail closed" in capsys.readouterr().err
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written["verdict"] == "COULD NOT MEASURE (fail closed)"
+
+
+class _RaisingStream:
+    """A stderr whose every write raises ``error`` (OSError by default), in process. It has no
+    buffer, so it shows only what ``main`` returns, not how a real broken pipe ends the process."""
+
+    def __init__(self, error: type[Exception] = OSError) -> None:
+        self.error = error
+
+    def write(self, text: str) -> int:
+        raise self.error("synthetic stderr failure")
+
+
+#: What a raising stderr may raise: a broken stream's OSError, and any other Exception, which the
+#: reporting ``try`` in ``main`` catches too and so must not escape the stderr print.
+_STDERR_ERRORS = pytest.mark.parametrize("error", [OSError, RuntimeError], ids=lambda e: e.__name__)
+
+
+@_STDERR_ERRORS
+@pytest.mark.parametrize("detecting", [False, True], ids=["blind", "detecting"])
+def test_a_raising_stderr_with_a_canary_exits_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detecting: bool, error: type[Exception]
+) -> None:
+    """BACKLOG #8278: a stderr that raises while the sweep reports must not turn the canary's exit
+    into CPython's 1 beside a receipt, which the canary loop accepts as a detection. The run exits
+    2 and leaves a COULD NOT MEASURE receipt or none; a detecting canary's FINDINGS receipt is
+    rewritten."""
+    policy = _policy()
+    receipt = _receipt(policy)
+    receipt.update(canary="bfla")  # no violations: the canary's detectors saw nothing
+    if detecting:
+        receipt.update(bfla_violations=19, write_bfla_violations=52)
+        receipt["findings"] = [
+            {
+                "pass_name": "bfla",
+                "method": "GET",
+                "path": "/synthetic",
+                "observed_status": 200,
+                "expected": "403",
+            }
+        ]
+    _stub_sweep(monkeypatch, receipt)
+    monkeypatch.setattr(sys, "stderr", _RaisingStream(error))
+    out = tmp_path / "receipt.json"
+    assert _main(tmp_path, policy, "--canary", "bfla", "--receipt", str(out)) == 2
+    if detecting or out.exists():
+        written = json.loads(out.read_text(encoding="utf-8"))
+        assert written["verdict"] == "COULD NOT MEASURE (fail closed)"
+
+
 def test_a_policy_that_is_not_utf8_cannot_measure(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -242,8 +358,7 @@ def test_a_policy_that_is_not_utf8_cannot_measure(
 
 def test_load_policy_does_not_claim_its_readers_run_outside_a_handler() -> None:
     """load_policy's comments said its readers ran outside a handler and would crash to exit 1.
-    main's catch-alls now cover every later reader, as the reporting-crash tests above exercise,
-    so neither stale reason may stand. Only the withdrawn claims are pinned, not new wording."""
+    Neither stale reason may stand. Only the withdrawn claims are pinned, not new wording."""
     # One line of prose, so a claim wrapped across two comment lines still matches.
     lines = inspect.getsource(sweep.load_policy).splitlines()
     source = " ".join(line.strip().lstrip("#").strip() for line in lines)

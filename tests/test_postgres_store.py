@@ -2057,7 +2057,7 @@ async def test_mark_done_writes_reply_dropped_with_the_delivery(store, verbosity
     rides the DONE flip beside ``delivered``. Controls: a vanished row writes nothing and returns
     False, and a plain ``mark_done`` writes no ``reply_dropped``. Events are read through
     ``events_for``, which decrypts ``detail``. Parametrized over the event verbosity as the
-    SQLite test is (BACKLOG #4917): ``delivered`` is thinned below ``all`` and ``reply_dropped``
+    SQLite test is (BACKLOG #3462): ``delivered`` is thinned below ``all`` and ``reply_dropped``
     is not. Set on the fixture's store, since each backend reads it at write time."""
     store._message_events = verbosity
     delivered = [("delivered", "OB1", None)] if verbosity == "all" else []

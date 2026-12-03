@@ -1282,11 +1282,12 @@ async def _validate_strictly(ic: InboundConnection, text: str) -> ValidationResu
     timeout = _strict_validate_timeout(ic)
     # The same expression wait_for's own timer is set from, read just before it, so the run's deadline
     # is the timer's or earlier. On asyncio's own loops loop.time() IS time.monotonic(), the clock the
-    # worker reads. On uvloop (CPython outside Windows) it is libuv's loop time, in milliseconds and
-    # updated by the loop rather than read fresh, so it can read behind time.monotonic(), and the
-    # timer is set from it; time.monotonic() + timeout there could be later than the timer. That the
-    # two share a base on uvloop, and libuv's sub-millisecond timer rounding, are read from the
-    # libraries' design, not measured: no uvloop runs on the Windows machine this was built on.
+    # worker reads. On uvloop (which serve's uvicorn runs the engine on wherever uvloop is installed;
+    # see mllp._upgrades_tls_itself) it is libuv's loop time, in milliseconds and updated by the
+    # loop rather than read fresh, so it can read behind time.monotonic(), and the timer is set from
+    # it; time.monotonic() + timeout there could be later than the timer. That the two share a base on uvloop, and libuv's
+    # sub-millisecond timer rounding, are read from the libraries' design, not measured: no uvloop
+    # runs on the Windows machine this was built on.
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     run = _StrictValidateRun(deadline)
     try:
@@ -17151,7 +17152,10 @@ def _allowlist_weighed(settings: Mapping[str, Any]) -> bool:
     ``intake_auth`` value but a mode judged alone, ``none`` or one ``Http()`` would have refused.
     One reading, so :func:`check_http_intake_auth` names the list's shortfall exactly when
     :func:`_has_effective_peer_control` weighed the list."""
-    return str(settings.get("intake_auth") or "none") not in _INTAKE_MODES_JUDGED_ALONE
+    mode = settings.get("intake_auth") or "none"
+    # Only a plain str is judged alone, as only a plain str passes Http() and the listener
+    # (BACKLOG #6979); str() of an enum member equal to a mode may read as that mode.
+    return type(mode) is not str or mode not in _INTAKE_MODES_JUDGED_ALONE
 
 
 def _has_effective_peer_control(settings: Mapping[str, Any]) -> bool:

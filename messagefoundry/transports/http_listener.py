@@ -159,6 +159,14 @@ DEFAULT_MAX_INFLIGHT_BODY_BYTES = 256 * 1024 * 1024
 #: The most body bytes one read takes while the budget is charged, so a share grows with the bytes
 #: actually received rather than with what a peer declared.
 _BODY_CHUNK_BYTES = 64 * 1024
+#: The intake_auth modes this listener enforces: ``_authorize_head`` checks the two key modes and
+#: ``_authorize_peer_cert`` the certificate one. Any other value is refused when the source is built
+#: (BACKLOG #6979). Written here rather than read from the config layer, so a mode added there and
+#: not enforced here is refused rather than served unauthenticated; a test pins the two equal.
+_INTAKE_AUTH_MODES = ("none", "api_key", "bearer", "mtls_subject")
+#: Added to the unknown-mode refusal when the value is a ``str`` subclass, such as an enum member,
+#: which is refused for its type alone; it names the remedy without naming the value.
+_PLAIN_STR_HINT = ", as a plain str: pass the string itself, such as an enum member's .value"
 #: The ``Retry-After`` seconds on the ``503`` refusing a body the in-flight budget has no room for.
 #: The budget frees as soon as the bodies ahead of it are committed, so a short wait is enough.
 BODY_BUDGET_RETRY_AFTER_SECONDS = 5
@@ -1106,6 +1114,31 @@ class HttpSource(SourceConnector):
         self.port: int = port_setting(s["port"], transport="HTTP source")
         #: How this source names itself in a log line.
         self._log_name: str = config.name or f"{self.host}:{self.port}"
+        intake_auth = s.get("intake_auth", "none")
+        if type(intake_auth) is not str or intake_auth not in _INTAKE_AUTH_MODES:
+            # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way:
+            # every check below reads a mode it does not know as no authentication, so a typo
+            # would check no credential. Only an absent key reads as "none"; an explicit None,
+            # an empty value, a False or a 0 is refused, as the factory refuses it. Only a plain
+            # str passes: a str subclass, such as a (str, Enum) member equal to "api_key", is
+            # equal to a mode yet str() may render it as another string, so the value checked
+            # here is exactly the value stored and enforced below, with no str() between them.
+            # The value is withheld, as the factory withholds it.
+            subclass = isinstance(intake_auth, str) and type(intake_auth) is not str
+            hint = _PLAIN_STR_HINT if subclass else ""
+            raise ValueError(
+                f"HTTP source {self._log_name}: intake_auth must be one of "
+                f"{'/'.join(_INTAKE_AUTH_MODES)}{hint} (value withheld)"
+            )
+        if intake_auth == "mtls_subject" and s.get("intake_auth_health") == "allow":
+            # BACKLOG #6979, as the Http() factory refuses it, for a Source built any other way, and
+            # before the TLS build below can log or refuse first. `_authorize_peer_cert` runs at
+            # accept, before the request method is read, so no probe could be exempted.
+            raise ValueError(
+                f"HTTP source {self._log_name}: intake_auth_health='allow' cannot apply under "
+                "intake_auth='mtls_subject', because the client certificate is checked before the "
+                "request method is read; remove intake_auth_health"
+            )
         # Caps below: key absent → secure default; None/0 in any spelling (including the string "0"
         # an uncast env() yields) → disabled where allowed; a negative or NaN → refused at build
         # (BACKLOG #1872).
@@ -1200,7 +1233,7 @@ class HttpSource(SourceConnector):
         # this inbound, mints no identity and opens no session. Defaults to "none", which makes every
         # path below a no-op and every shipped configuration byte-identical. The env() refs are already
         # resolved to strings by the time a Source reaches here (_source_config → resolve_env_settings).
-        self.intake_auth: str = str(s.get("intake_auth") or "none")
+        self.intake_auth: str = intake_auth
         self._intake_keys: tuple[str | None, str | None] = (
             s.get("intake_api_key"),
             s.get("intake_api_key_next"),

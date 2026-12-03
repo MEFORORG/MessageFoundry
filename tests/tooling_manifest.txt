@@ -178,6 +178,7 @@ tests/test_dpapi_spike_judge.py
 tests/test_failure_signal.py
 tests/test_feature_map_claims.py
 tests/test_find_emptied_worktrees.py
+tests/test_flake_census.py
 tests/test_freethread_smoke_liveness.py
 tests/test_gate_installed_parity.py
 tests/test_gate_liveness.py
@@ -210,6 +211,7 @@ tests/test_pr_state.py
 tests/test_precompact_reprime_hook.py
 tests/test_private_paths_stay_ignored.py
 tests/test_push_guard.py
+tests/test_pwsh_startup_cache_isolation.py
 tests/test_quality_advisory_invariants.py
 tests/test_quality_record_scope_claims.py
 tests/test_reap_orphans.py
