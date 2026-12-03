@@ -6474,10 +6474,8 @@ jobs:
           # so loopback + in-container traffic is the correct posture for this smoke — no insecure
           # override.
           # GIVEN 1 (ADR 0148): `dev` now derives PHI, so `serve --env dev` runs the secure PHI posture.
-          # This smoke is written to validate PHI+enforce green (not a synthetic opt-out), but since
-          # vault BACKLOG #8390 item 31 it would refuse at start on its overlay root, so no CI job
-          # exercises an enforcing container start until the follow-up in docker/README.md,
-          # "Residuals / gotchas", lands. It provisions a runtime-minted
+          # This smoke validates PHI+enforce green (not a synthetic opt-out), on an overlay root whose
+          # forwarding CA is on a mount of its own (BACKLOG #8509). It provisions a runtime-minted
           # store key (never a committed literal — gitleaks), bounded PHI-body retention windows, and a
           # locked-down egress allowlisting the smoke config's File archive dir (/var/lib/mefor/out/adt).
           storeKey="$(python3 -c 'import base64, os; print(base64.b64encode(os.urandom(32)).decode())')"
@@ -6499,8 +6497,8 @@ jobs:
           # wrong. docker/README.md gives these two commands for a read-only config mount, and the
           # same owner rule applies here: everyone may read, and only root may write. The mode
           # change runs first, while the runner still owns the files. The last line prints the
-          # owner and mode the engine will see. Then read the overlay note in docker/README.md,
-          # "Residuals / gotchas" (vault BACKLOG #8390 item 31), and its "CI" section.
+          # owner and mode the engine will see. The CA must also stay on this bind mount: the
+          # overlay note in docker/README.md, "Residuals / gotchas", says why (BACKLOG #8509).
           chmod -R a+rX,go-w "$RUNNER_TEMP/syslog-ca"
           sudo chown -R root:root "$RUNNER_TEMP/syslog-ca"
           stat -c '%u:%g %a %n' "$RUNNER_TEMP/syslog-ca" "$RUNNER_TEMP/syslog-ca"/*
@@ -6527,9 +6525,9 @@ jobs:
             -e MEFOR_RIG_ADMIN_PASSWORD \
             -e MEFOR_STORE_ENCRYPTION_KEY="$storeKey" \
             --entrypoint python messagefoundry:smoke /rig/rigadmin.py provision
-          docker run -d --name mefor \
+          # One set of options for the refused start and the real one: `engine <docker subcommand> ...`.
+          engine() { docker "$1" \
             -v "$RUNNER_TEMP/syslog-ca:/syslog-ca:ro" \
-            -v mefor-data:/var/lib/mefor -v "$rig_mount" \
             -e MEFOR_SECURITY_REQUIRE_MFA=false \
             -e MEFOR_ALERTS_EMAIL_SMTP_HOST=127.0.0.1 \
             -e MEFOR_ALERTS_EMAIL_SMTP_PORT=2525 \
@@ -6547,6 +6545,28 @@ jobs:
             -e MEFOR_LOGGING_FORWARD_TLS_CRL_FILE=/syslog-ca/syslog_ca_and_crl.pem \
             -e MEFOR_SECURITY_BLOCK_UNLISTED_OUTBOUND=true \
             -e MEFOR_EGRESS_ALLOWED_FILE_DIRS=/var/lib/mefor \
+            "${@:2}"; }
+          # THE OVERLAY CONTROL (BACKLOG #8509). First what the kernel says of `/` and of the CA's
+          # mount. Then the same start with the CA copied onto the overlay, which must be refused,
+          # naming that mount. The start after it, with the CA on its mount, is the pass.
+          engine run --rm --entrypoint sh messagefoundry:smoke -c \
+            "stat -f -c '%n %T 0x%t' / /syslog-ca; grep -E ' (/|/syslog-ca) r[ow],' /proc/self/mountinfo"
+          engine create --name mefor-refused -e MEFOR_LOGGING_FORWARD_TLS_CA_FILE=/overlay-ca.pem \
+            messagefoundry:smoke \
+            serve --config /config --env dev --host 127.0.0.1 --port 8765
+          docker cp "$RUNNER_TEMP/syslog-ca/syslog_ca_and_crl.pem" mefor-refused:/overlay-ca.pem
+          refused_rc=0
+          timeout 120 docker start -a mefor-refused > "$RUNNER_TEMP/overlay-ca.log" 2>&1 || refused_rc=$?
+          docker rm -f mefor-refused
+          # 124 is `timeout` ending a start that did not exit by itself.
+          if [ "$refused_rc" -eq 0 ] || [ "$refused_rc" -eq 124 ] || \
+              ! grep -q "TrustAnchorError.*directory '/': it is an* overlay mount" "$RUNNER_TEMP/overlay-ca.log"; then
+            echo "FAIL: a CA on the overlay was not refused as one (exit $refused_rc)"
+            tail -30 "$RUNNER_TEMP/overlay-ca.log"
+            exit 1
+          fi
+          engine run -d --name mefor \
+            -v mefor-data:/var/lib/mefor -v "$rig_mount" \
             messagefoundry:smoke \
             serve --config /config --env dev --host 127.0.0.1 --port 8765
           # THESE PROBES SPEAK https AND PIN THE ENGINE'S OWN CERTIFICATE (BACKLOG #1276 part A, ADR
