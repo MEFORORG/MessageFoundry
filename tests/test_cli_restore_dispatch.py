@@ -3987,25 +3987,45 @@ def test_a_staged_copy_spared_beside_a_swapped_destination_is_emptied(
     shutil.rmtree(staging)
 
 
-def test_an_inode_zero_name_that_goes_later_counts_as_removed(tmp_path, key_b64, capsys) -> None:
+def _logged_refused_before_gone(warned: list[str], dest: Path) -> bool:
+    """Whether ``_log_refused_before_gone`` logged the loop's refused unlink of ``dest``. Its
+    phrase "after an earlier removal was refused" is in no other line, so another line naming the
+    same refusal, such as a removal by path refused the same way, cannot meet this."""
+    return any(
+        str(dest) in m
+        and "after an earlier removal was refused" in m
+        and "held open by a scanner" in m
+        for m in warned
+    )
+
+
+def test_an_inode_zero_name_that_goes_later_is_not_reported_left(tmp_path, key_b64, capsys) -> None:
     # BACKLOG #8251, review of the repair. Windows reads a delete-pending file as inode 0 and
     # device 0 on any volume, and its name goes once its holder closes. An unknown identity is
     # never unlinked again, but the name is still read on the retry schedule, so a store that goes
-    # on its own counts as removed rather than kept.
+    # on its own is checked again after the teardown, found gone, and not reported left.
+    outside: list[None] = []
+
     def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
         if n == 1:
             return _zero_identity(read())
         os.unlink(dest)  # the holder closed, and the delete-pending name went
         return read()
 
+    def refuse(n: int | None) -> bool:
+        if n is None:
+            outside.append(None)
+        return True
+
     removal, dest, err, warned, errors = _rollback_failure(
-        tmp_path, key_b64, capsys, answer, lambda n: True
+        tmp_path, key_b64, capsys, answer, refuse
     )
     assert removal.reads == 2 and removal.unlinks == 1, (removal.reads, removal.unlinks)
     assert not dest.exists()
+    assert not outside, "a vanished read is never followed by an unlink of --to by path"
     assert not any("left a store behind" in m for m in errors), errors
     assert dr_backup._kept_at_dest(dest) not in err, err
-    assert any(str(dest) in m and "held open by a scanner" in m for m in warned), warned
+    assert _logged_refused_before_gone(warned, dest), warned
 
 
 @pytest.mark.parametrize("read_fails", ["vanished", "unreadable"])
@@ -4027,7 +4047,10 @@ def test_a_failed_first_read_after_a_refusal_logs_that_refusal(
     )
     assert removal.reads == 1 and removal.unlinks == 1, (removal.reads, removal.unlinks)
     # The unlink's own refusal, not the read's error, is what the line names.
-    assert any(str(dest) in m and "held open by a scanner" in m for m in warned), warned
+    if read_fails == "vanished":
+        assert _logged_refused_before_gone(warned, dest), warned
+    else:
+        assert any(str(dest) in m and "held open by a scanner" in m for m in warned), warned
     if read_fails == "vanished":
         assert not dest.exists()
         assert not any("left a store behind" in m for m in errors), errors
@@ -4036,31 +4059,116 @@ def test_a_failed_first_read_after_a_refusal_logs_that_refusal(
         assert dr_backup._kept_at_dest(dest) in err, err
 
 
+def _never_by_path(outside: list[None]) -> Callable[[int | None], bool]:
+    """A ``refuse`` that refuses every unlink inside the loop and records, without refusing, any
+    unlink of --to outside it, so an unlink by path would succeed and be seen."""
+
+    def refuse(n: int | None) -> bool:
+        if n is None:
+            outside.append(None)
+            return False
+        return True
+
+    return refuse
+
+
+def _assert_reported_unremoved(
+    dest: Path, err: str, errors: list[str], outside: list[None]
+) -> None:
+    """--to is still there, was never unlinked by path, is logged left behind at ERROR, and the
+    refusal names it with the check-before-deleting wording."""
+    assert not outside, "a vanished read is never followed by an unlink of --to by path"
+    assert dest.exists()
+    assert any("left a store behind" in m and str(dest) in m for m in errors), errors
+    assert dr_backup._kept_at_dest(dest) in err, err
+
+
 @pytest.mark.parametrize("vanished_read", [1, 2], ids=["first-read", "retry-read"])
-@pytest.mark.parametrize("by_path", ["refused", "removes"])
-def test_a_vanished_read_of_a_store_still_there_is_retried_by_path_and_named(
-    tmp_path, key_b64, capsys, vanished_read, by_path
+def test_a_vanished_read_of_a_store_still_there_is_reported_and_never_unlinked_by_path(
+    tmp_path, key_b64, capsys, vanished_read
 ) -> None:
     # BACKLOG #8251, the Lander's hold. A read of --to that raised FileNotFoundError while the
     # store was still there, as a share blip on Windows can, counted the store removed, so the
-    # rollback skipped its later removal by path and the refusal did not name --to. The rest of
-    # the rollback now checks --to again after such a read, as main's did after a refused unlink.
+    # refusal did not name --to. The rest of the rollback now checks --to after such a read and
+    # reports a file still there, but never unlinks it by path: by then the name may have gone and
+    # come back as another restore's store, which the loop cannot tell from this one's.
+    outside: list[None] = []
+
     def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
         if n == vanished_read:
             raise FileNotFoundError(2, "the share blinked", str(dest))
         return read()
 
-    # Every unlink inside the loop is refused; the later removal by path is refused or not.
     removal, dest, err, _, errors = _rollback_failure(
-        tmp_path, key_b64, capsys, answer, lambda n: n is not None or by_path == "refused"
+        tmp_path, key_b64, capsys, answer, _never_by_path(outside)
     )
     assert removal.reads == vanished_read, removal.reads  # positive control: that read vanished
-    if by_path == "refused":
-        assert dest.exists()
-        assert any("left a store behind" in m and str(dest) in m for m in errors), errors
-        assert dr_backup._kept_at_dest(dest) in err, err
-    else:
-        assert not dest.exists()
+    _assert_reported_unremoved(dest, err, errors, outside)
+
+
+def test_a_vanished_unlink_of_a_store_still_there_is_reported_and_never_unlinked_by_path(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, the Lander's hold. The loop's own unlink passed missing_ok, so a share blip
+    # answering FileNotFoundError while the store was still there counted it removed, and the
+    # refusal did not name --to. That answer is now a vanished read like any other.
+    outside: list[None] = []
+    blinked: list[None] = []
+    real_unlink = os.unlink
+
+    def extra(mp: pytest.MonkeyPatch) -> None:
+        def unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            if not blinked and Path(os.fspath(path)).name == "msg.db":
+                blinked.append(None)
+                raise FileNotFoundError(2, "the share blinked", os.fspath(path))
+            real_unlink(path, *args, **kwargs)
+
+        mp.setattr(os, "unlink", unlink)
+
+    def allow_and_record(n: int | None) -> bool:
+        # No unlink is refused, so the loop's reaches the blip; one outside the loop is recorded.
+        if n is None:
+            outside.append(None)
+        return False
+
+    removal, dest, err, _, errors = _rollback_failure(
+        tmp_path,
+        key_b64,
+        capsys,
+        lambda n, read, dest: read(),
+        allow_and_record,
+        extra,
+    )
+    assert blinked and removal.unlinks == 1, removal.unlinks  # positive control: it blinked
+    _assert_reported_unremoved(dest, err, errors, outside)
+
+
+def test_a_staged_copy_stays_spared_and_named_after_a_vanished_read(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, the Lander's hold. A vanished read unspared the staged copy at once, so where
+    # the store was in fact still at --to the line naming it left out the staged copy, a second
+    # name for that store. The copy now stays spared until --to reads gone, and is named.
+    outside: list[None] = []
+
+    def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
+        raise FileNotFoundError(2, "the share blinked", str(dest))
+
+    def extra(mp: pytest.MonkeyPatch) -> None:
+        _hold(mp, _is_staged_store)  # the placement's own unlink of the staged name is refused
+
+    _, dest, err, _, errors = _rollback_failure(
+        tmp_path, key_b64, capsys, answer, _never_by_path(outside), extra
+    )
+    _assert_reported_unremoved(dest, err, errors, outside)
+    (staging,) = dest.parent.glob("mefor-restore-*")
+    staged = staging / "extracted_store.db"
+    assert staged.stat().st_size > 0, staged
+    (line,) = [m for m in errors if "left a store behind" in m]
+    assert f"the staged copy {staged}" in line, line
+    assert f"check what is at {dest} before deleting anything there" in line, line
+    assert "delete both by hand" not in line, line
+    shutil.rmtree(staging)
 
 
 def _identity_read(
