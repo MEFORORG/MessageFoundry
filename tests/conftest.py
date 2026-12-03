@@ -18,6 +18,7 @@ import atexit
 import functools
 import gc
 import inspect
+import itertools
 import logging
 import os
 import shutil
@@ -544,6 +545,61 @@ def _no_libpq_root_certificate_read() -> Iterator[None]:
             os.environ.pop("PGSSLROOTCERT", None)
         else:
             os.environ["PGSSLROOTCERT"] = before
+
+
+#: Numbers each test's private cache folder. Per process, and each xdist worker has its own base
+#: temporary folder, so two workers never draw the same path.
+_XDG_CACHE_SERIAL = itertools.count()
+
+
+@pytest.fixture(autouse=True)
+def _private_pwsh_startup_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Give each test its own pwsh startup cache, off Windows.
+
+    On Linux every non-interactive pwsh reads one file at start and rewrites it at exit, with no
+    lock: ``$XDG_CACHE_HOME/powershell/StartupProfileData-NonInteractive``. By default it lives
+    under ``~/.cache``. It is the .NET multicore-JIT startup profile. When several pwsh start at
+    once, one can read it half-written. That is a likely cause of the pwsh host crashes at startup
+    on the ubuntu leg of ``repo harness tests``. It is NOT an established one. The crashes are
+    ``System.IO.FileLoadException: The given assembly name was invalid.`` with a truncated name, or
+    exit -6 with ``Stack overflow.`` (runs 46899641437 and 46866766708). Four processes on two
+    workers once crashed in the same second with the same truncated name. tests/_spawn_lock.py's
+    native-crash retry still records its crashes as unexplained.
+
+    This fixture points ``XDG_CACHE_HOME`` at a fresh, empty folder for each test. That removes the
+    sharing across tests and across workers. A torn profile can no longer outlive its test. It does
+    not remove the crash itself. At least these launches still share one file:
+
+    - pwsh launches that overlap inside ONE test, such as a ``spawn_burst``;
+    - a child given a hand-built environment that does not start from ``os.environ``, or one copied
+      from it at import;
+    - pwsh spawned at collection time;
+    - pwsh spawned by a session-, module- or class-scoped fixture, which is set up before this one.
+
+    ``XDG_CACHE_HOME`` wins over ``HOME``. So a test that gives pwsh its own ``HOME`` now uses this
+    folder instead, which is just as private to the test.
+
+    The cost: every pwsh in the suite now starts with no startup profile and no module analysis
+    cache, so each start is slower. That is unmeasured on Linux. The summed durations of
+    the ubuntu test shards of ``repo harness tests`` are not comparable with those of the old
+    single ubuntu leg. The pytest process and every other child that reads
+    ``XDG_CACHE_HOME`` (at least pip, uv and pre-commit) also start each test with an empty cache.
+    A test that runs a real installer would fetch afresh.
+
+    ITS OWN ``MonkeyPatch``, NOT THE ``monkeypatch`` FIXTURE, for the teardown-order reason
+    ``_provision_admin_enrols_a_synthetic_authenticator`` gives. A test's ``monkeypatch.undo()``
+    therefore leaves this variable alone. On Windows it creates nothing, because pwsh there does
+    not read ``XDG_CACHE_HOME`` for that file. tests/test_pwsh_startup_cache_isolation.py pins that
+    pwsh honours the variable."""
+    if sys.platform == "win32":
+        yield
+        return
+    cache = tmp_path_factory.getbasetemp() / "xdg-cache" / str(next(_XDG_CACHE_SERIAL))
+    # exist_ok=False: a folder that already exists is not fresh, so reusing one must be loud.
+    cache.mkdir(parents=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("XDG_CACHE_HOME", str(cache))
+        yield
 
 
 @pytest.fixture(scope="module", autouse=True)

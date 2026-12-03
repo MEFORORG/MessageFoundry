@@ -30,12 +30,13 @@ from __future__ import annotations
 import json
 import math
 import random
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -802,6 +803,310 @@ REFINED_READING_DENY = [
 @pytest.mark.parametrize("command", REFINED_READING_DENY)
 def test_a_walk_the_refined_view_finds_inside_double_quotes_is_denied(command: str) -> None:
     assert_denied(run_guard(bash(command)))
+
+
+# A `((` GLUED TO A RESERVED WORD IS ARITHMETIC (#8251 item 50). Bash reads `if((x << y))` as
+# `if ((x << y))`, but the refined view opened arithmetic only at a word start, so the spaced shift
+# opened a heredoc whose body blanked the walk on the next line. Each row but the last was allowed
+# on origin/main; the first is the deny row of the unmerged w1-482-5607-fsscan branch that still
+# failed there. The last is denied on both, and pins that the subshell re-read still runs.
+KEYWORD_ARITHMETIC_DENY = [
+    pytest.param('echo "$(if((x << y)); then :; fi\nfind /proc)"', id="glued-to-if"),
+    pytest.param('echo "$(while((x << y)); do :; done\nfind /proc)"', id="glued-to-while"),
+    pytest.param('echo "$(until((x << y)); do :; done\nfind /proc)"', id="glued-to-until"),
+    pytest.param('echo "$(for i in 1; do((x << y)); done\nfind /proc)"', id="glued-to-do"),
+    pytest.param('echo "$(if true; then((x << y)); fi\nfind /proc)"', id="glued-to-then"),
+    pytest.param('echo "$(if :; then :; else((x << y)); fi\nfind /proc)"', id="glued-to-else"),
+    pytest.param(
+        'echo "$(if :; then :; elif((x << y)); then :; fi\nfind /proc)"', id="glued-to-elif"
+    ),
+    # With no quote in the command, which Get-SiteTexts reads rather than the refined view.
+    pytest.param("if((x << y)); then :; fi\nfind /proc", id="glued-to-if-with-no-quote"),
+    pytest.param("while((x << y)); do :; done\nfind /proc", id="glued-to-while-with-no-quote"),
+    # A keyword after a `)`, `{` and `!`, and a function body glued to its `()`.
+    pytest.param(
+        'echo "$(for((i=0;i<1;i++))do((x << y)); done\nfind /proc)"', id="do-glued-after-a-paren"
+    ),
+    pytest.param("for((i=0;i<1;i++))do((x << y)); done\nfind /proc", id="do-after-paren-no-quote"),
+    pytest.param('echo "$({((x << y)); }\nfind /proc)"', id="glued-to-a-brace"),
+    pytest.param('echo "$(!((x << y))\nfind /proc)"', id="glued-to-a-bang"),
+    pytest.param('echo "$(f()((x << y))\nfind /proc)"', id="function-body-glued-to-its-parens"),
+    # A subshell glued to a keyword is still read again as one, so its walk stays visible.
+    pytest.param('echo "$(if((find /proc) ); then :; fi)"', id="subshell-glued-to-if"),
+]
+
+
+@pytest.mark.parametrize("command", KEYWORD_ARITHMETIC_DENY)
+def test_a_walk_after_arithmetic_glued_to_a_keyword_is_denied(command: str) -> None:
+    assert_denied(run_guard(bash(command)))
+
+
+# THE CONTROLS: the same commands with the walk only named, as an argument to echo. Each holds
+# `find`, so the guard's substring pre-check does not end the run before any view is read.
+KEYWORD_ARITHMETIC_CONTROL_ALLOW = [
+    pytest.param(
+        'echo "$(if((x << y)); then :; fi\necho find /proc)"',
+        id="named-walk-after-keyword-arithmetic",
+    ),
+    pytest.param("if((x << y)); then :; fi\necho find /proc", id="named-walk-with-no-quote"),
+]
+
+
+# EACH ROW IS DENIED ON origin/main, and an in-place keyword reading allowed it (review
+# round-8628aed6a1): a `((` nested in a keyword-glued subshell stopped being a site of its own, so its
+# shift opened a heredoc or its single-quoted substitution was dropped; and nested `!((` subshells
+# spent the refined view's budget. The keyword reading is now an added view, so main's views still
+# deny each.
+KEYWORD_ARITHMETIC_FLOOR_DENY = [
+    pytest.param(
+        "if((true; (( a << b )); echo x) ); then :; fi\nfind /proc",
+        id="nested-arithmetic-in-a-keyword-subshell",
+    ),
+    pytest.param(
+        "if((true; (( '$(find /proc)' )); echo x) ); then :; fi",
+        id="quoted-substitution-in-nested-arithmetic",
+    ),
+    pytest.param(
+        'echo "$('
+        + "!((" * 60
+        + "echo a"
+        + ") )" * 60
+        + ")\"; echo \"$(cat<<'EOF'\ndon't\nEOF\n) $(find /proc)\"",
+        id="deep-keyword-subshells-before-a-glued-heredoc",
+    ),
+]
+
+
+@pytest.mark.parametrize("command", KEYWORD_ARITHMETIC_FLOOR_DENY)
+def test_a_walk_main_denies_beside_keyword_arithmetic_stays_denied(command: str) -> None:
+    assert_denied(run_guard(bash(command)))
+
+
+@pytest.mark.parametrize("command", KEYWORD_ARITHMETIC_CONTROL_ALLOW)
+def test_what_keyword_arithmetic_reads_as_data_is_allowed(command: str) -> None:
+    assert_allowed(run_guard(bash(command)))
+
+
+# THE KEYWORD PASSES SHARE ONE WALL-CLOCK BUDGET (PR 3557's Lander hold); $KEYWORD_BUDGET_MS in the
+# guard says why. The tests read the guard's own clock, which starts when the first keyword pass
+# starts, so main's share of the run, whose time varies by seconds between runs, does not enter the
+# reading.
+_KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (\d+)$", re.MULTILINE)
+
+#: The guard's last allow. The instrumented copy prints the keyword clock just before it.
+_GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
+
+#: The LEAST room past the budget for the one text, or the one view's bounds, a pass is reading when it
+#: expires. Measured locally on 2026-12-02 at a 2000 ms budget, the clock read 2029 to 2060 ms on the
+#: quoted shape below and 2023 on the other; with no budget, 13361 to 13689 and 4291. A hosted
+#: ubuntu runner read about 440 ms with no budget on the second, under the real budget, so the
+#: control arm scales its own budget to what the runner measures rather than using the real one.
+_KEYWORD_OVERRUN_MS = 500
+
+#: The most room a slow runner gets. Hosted runs read 2519 to 2661 ms on 2026-12-02, on both shapes,
+#: on changes nowhere near the guard. The unit being read at expiry takes longer on a slower runner,
+#: which likely explains them, so the room follows the no-budget control. The cap keeps an absolute
+#: bound however slow the runner is.
+_KEYWORD_OVERRUN_CAP_MS = 1000
+
+
+def _keyword_room_ms(control: int) -> int:
+    """Room past the budget on a runner whose no-budget run spent ``control`` ms: a tenth of it, no
+    less than the floor and no more than the cap."""
+    return min(_KEYWORD_OVERRUN_CAP_MS, max(_KEYWORD_OVERRUN_MS, control // 10))
+
+
+def test_the_keyword_line_is_under_any_control_over_2500_ms() -> None:
+    """The room leaves its floor only once the control is past 5000 ms. From there the line, at the
+    2000 ms budget ceiling, is at most six tenths of the control, which is what a budget that does
+    nothing would read. With a control at or below 2500 ms the line does not catch such a budget,
+    and the scaled arm is what fails it."""
+    for control in range(200, 5001, 100):
+        assert _keyword_room_ms(control) == 500
+    for control in range(5010, 60_000, 10):
+        assert 500 < _keyword_room_ms(control) <= 1000
+        assert 2000 + _keyword_room_ms(control) <= control * 6 // 10
+    assert _keyword_room_ms(60_000) == 1000
+
+
+#: The fewest milliseconds the no-budget copy must spend before a budget a fifth of it can be told
+#: apart from noise. Under it the command is too small for this runner, and the test fails rather
+#: than passing on a reading that proves nothing.
+_KEYWORD_CONTROL_FLOOR_MS = 200
+
+#: The two shapes, each the largest that fits in 65,536 characters, the most
+#: block-blanket-git-stage.ps1 lets through. Each holds `find` and no walk, so every pass runs and
+#: the guard allows it. With a quote, the keyword refined view spends the budget; with none, that
+#: view returns at once and Get-SiteTexts spends it. Neither shape leaves a keyword bound for the
+#: judging loop to drop, so neither tests that drop.
+_KEYWORD_GLUED_SHAPES = {
+    "quoted": ('echo "find"; ', "if((x << y)); then :; fi; "),
+    "no-quote": ("find_x=1; ", "while((0)); do((1)); done; "),
+}
+
+
+def _keyword_glued_command(shape: str, limit: int = 65_536) -> str:
+    lead, unit = _KEYWORD_GLUED_SHAPES[shape]
+    return lead + unit * ((limit - len(lead)) // len(unit))
+
+
+def _keyword_clock_ms(source: str, command: str) -> int:
+    """Run ``source``, a copy of the guard that prints its keyword clock before its last allow, on
+    ``command``, and return the milliseconds that clock read."""
+    assert source.count(_GUARD_ALLOW_EXIT) == 1, "the guard's last allow moved; re-anchor it"
+    printing = source.replace(
+        _GUARD_ALLOW_EXIT,
+        '\n    [Console]::Out.Write("keyword-ms=$($KeywordClock.ElapsedMilliseconds)")'
+        + _GUARD_ALLOW_EXIT,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "guard.ps1"
+        copy.write_text(printing, encoding="utf-8")
+        proc = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(copy)],
+            input=json.dumps(bash(command)),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    assert proc.returncode == 0, proc.stderr
+    match = re.fullmatch(r"keyword-ms=(\d+)", proc.stdout.strip())
+    assert match, f"the copy did not reach its last allow: {proc.stdout[:300]!r}"
+    return int(match.group(1))
+
+
+def _with_keyword_budget(source: str, budget: int, replacement: str) -> str:
+    """Return ``source`` with its keyword budget line set to ``replacement``."""
+    changed = source.replace(
+        f"$KEYWORD_BUDGET_MS = {budget}\n", f"$KEYWORD_BUDGET_MS = {replacement}\n"
+    )
+    assert changed != source, "the keyword budget's line did not change; re-anchor it"
+    return changed
+
+
+# Five runs of at most 180 s each, under a cap the marker sets above CI's --timeout.
+@pytest.mark.timeout(960)
+@pytest.mark.parametrize("shape", sorted(_KEYWORD_GLUED_SHAPES))
+def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
+    shape: str, record_property: Callable[[str, object], None]
+) -> None:
+    """The keyword passes must stop within their budget, and the room ``_keyword_room_ms`` gives, on
+    a 64K keyword-glued command. The least of up to three readings is judged.
+
+    The real budget's reading alone proves nothing on a runner fast enough to finish under it, so
+    the control is scaled to the runner. A copy with no budget measures what the passes spend here;
+    a copy whose budget is a fifth of that must then stop well short of it. A budget that does
+    nothing leaves that copy near the control, and the test fails."""
+    source = GUARD.read_text(encoding="utf-8")
+    budgets = _KEYWORD_BUDGET_LINE.findall(source)
+    assert len(budgets) == 1, "the keyword budget's line moved; re-anchor it"
+    budget = int(budgets[0])
+    assert budget <= 2000, f"the keyword budget is {budget} ms, over the hold's ceiling"
+    command = _keyword_glued_command(shape)
+    assert 65_000 < len(command) <= 65_536
+    control = _keyword_clock_ms(_with_keyword_budget(source, budget, "[long]::MaxValue"), command)
+    record_property("keyword_control_ms", control)
+    assert control >= _KEYWORD_CONTROL_FLOOR_MS, (
+        f"with no budget the keyword passes ran only {control} ms, under the "
+        f"{_KEYWORD_CONTROL_FLOOR_MS} ms floor, so the command does not test the budget here"
+    )
+    # Judge the least of up to three readings, since a stall after the budget expires only adds
+    # time. A guard that ignored its budget reads near the control every time, so it fails here where
+    # the control is well over the line, and the scaled arm below is what fails it elsewhere. An
+    # overrun on only some runs can pass.
+    room = _keyword_room_ms(control)
+    line = budget + room
+    readings: list[int] = []
+    for _ in range(3):
+        readings.append(_keyword_clock_ms(source, command))
+        if readings[-1] < line:
+            break
+    record_property("keyword_budget_readings_ms", readings)
+    record_property("keyword_line_ms", line)
+    assert min(readings) < line, (
+        f"the keyword passes ran {readings} ms, each past {budget} ms and {room} ms of room, "
+        f"against {control} ms with no budget"
+    )
+    scaled = control // 5
+    scaled_spent = _keyword_clock_ms(_with_keyword_budget(source, budget, str(scaled)), command)
+    assert scaled_spent < control // 2, (
+        f"at a {scaled} ms budget the keyword passes ran {scaled_spent} ms, against {control} ms "
+        "with none, so the budget did not stop them"
+    )
+
+
+#: Signed, unlike ``_KEYWORD_BUDGET_LINE``, so a negative shipped budget fails the check below by
+#: name rather than as a moved line.
+_SIGNED_KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (-?\d+)$", re.MULTILINE)
+
+
+def _shipped_keyword_budget(source: str) -> int:
+    budgets = _SIGNED_KEYWORD_BUDGET_LINE.findall(source)
+    assert len(budgets) == 1, "the keyword budget's line moved; re-anchor it"
+    return int(budgets[0])
+
+
+def test_the_shipped_keyword_budget_is_above_zero() -> None:
+    assert _shipped_keyword_budget(GUARD.read_text(encoding="utf-8")) > 0
+
+
+# A BUDGET OF 0 OR BELOW, OR A CLOCK NO KEYWORD PASS STARTED, MUST NEVER CUT MAIN'S JUDGING. The
+# loop's break read the clock alone, so at a budget of 0 or below it broke on main's first bound
+# and allowed every command (PR 3557's Lander hold, item 2). The deny rows are walks main's views
+# deny; the glued one would be allowed by a copy that started the clock before main's views were
+# judged, since a budget of 0 is then spent at once. The allow rows are controls: a copy that denied
+# everything would pass the deny rows, and the glued one starts the clock, which is spent at once,
+# so the keyword passes add nothing and the verdict is main's allow. The copy prints whether the
+# clock ran just before its last allow, so each row is one spawn.
+@pytest.mark.parametrize(
+    ("budget", "command", "clock"),
+    [
+        pytest.param("0", "find /proc", None, id="zero-budget-deny"),
+        pytest.param("-1", "find /proc", None, id="negative-budget-deny"),
+        pytest.param("0", "if((1)); then :; fi; find /proc", None, id="zero-budget-glued-deny"),
+        pytest.param("0", "find ./src", "False", id="zero-budget-allow-control"),
+        pytest.param(
+            "0", "if((1)); then :; fi; find ./src", "True", id="zero-budget-clock-started"
+        ),
+    ],
+)
+def test_a_non_positive_keyword_budget_keeps_main_s_verdict(
+    budget: str, command: str, clock: str | None
+) -> None:
+    source = GUARD.read_text(encoding="utf-8")
+    assert source.count(_GUARD_ALLOW_EXIT) == 1, "the guard's last allow moved; re-anchor it"
+    copy_source = _with_keyword_budget(source, _shipped_keyword_budget(source), budget).replace(
+        _GUARD_ALLOW_EXIT,
+        '\n    [Console]::Out.Write("clock-running=$($KeywordClock.IsRunning)")'
+        + _GUARD_ALLOW_EXIT,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "guard.ps1"
+        copy.write_text(copy_source, encoding="utf-8")
+        proc = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(copy)],
+            input=json.dumps(bash(command)),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout.strip()
+    if clock is None:
+        assert not out.startswith("clock-running="), f"a budget of {budget} allowed {command!r}"
+        assert_denied(json.loads(out))
+    else:
+        assert out == f"clock-running={clock}", f"a budget of {budget} gave {out[:300]!r}"
+
+
+def test_a_walk_main_denies_after_a_64k_keyword_glued_command_stays_denied() -> None:
+    """Main's views deny this walk before any keyword pass runs. A budget that also cut their
+    judging would allow it, but only on a machine where they take longer than the budget to reach
+    it, which they did here (about 3 s, measured 2026-12-02); nothing here checks that they do.
+    That the budget never cuts main's judging, on a short keyword-glued command at a budget of 0,
+    is pinned without timing by test_a_non_positive_keyword_budget_keeps_main_s_verdict."""
+    walk = "find /proc"
+    assert_denied(run_guard(bash(_keyword_glued_command("quoted", 65_536 - len(walk)) + walk)))
 
 
 # EACH ROW IS DENIED ON origin/main BY THE VIEWS JUDGED BEFORE THE REFINED ONE, so they pin that
@@ -2186,6 +2491,9 @@ EXPECTED_ROW_COUNTS = {
     "REFINED_FLOOR_DENY": 3,
     "REFINED_CONTROL_ALLOW": 2,
     "REFINED_FALSE_DENY_ALLOW": 14,
+    "KEYWORD_ARITHMETIC_DENY": 15,
+    "KEYWORD_ARITHMETIC_CONTROL_ALLOW": 2,
+    "KEYWORD_ARITHMETIC_FLOOR_DENY": 3,
     "SITE_TEXT_DENY": 16,
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,

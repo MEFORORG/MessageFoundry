@@ -402,12 +402,21 @@ def test_every_twin_table_pairs_a_rename_kind_with_its_own_registry_table() -> N
 
 
 @pytest.mark.parametrize(
-    ("first", "second"),
-    [("EPIC", "EPIC "), ("EPIC", "\uff25\uff30\uff29\uff23")],  # a trailing space; full width
+    ("first", "second", "refusal"),
+    [
+        # Since BACKLOG #6613 a set name ending in a space is refused on its own, at registration,
+        # before the twin check sees the pair.
+        ("EPIC", "EPIC ", "reference set 'EPIC ': a set name must not end with a space"),
+        (
+            "EPIC",
+            "\uff25\uff30\uff29\uff23",
+            "duplicate reference set name: .*differs only in case",
+        ),
+    ],
     ids=["trailing_space", "full_width"],
 )
 def test_a_reference_twin_by_width_or_trailing_space_is_refused(
-    tmp_path: Path, first: str, second: str
+    tmp_path: Path, first: str, second: str, refusal: str
 ) -> None:
     # A reference set name is not bound by the name rule, and SQL Server's `=` ignores a trailing
     # space and a _CI_AS collation ignores width, so casefold alone would let these load.
@@ -417,7 +426,20 @@ def test_a_reference_twin_by_width_or_trailing_space_is_refused(
         + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(WiringError, match="duplicate reference set name: .*differs only in case"):
+    with pytest.raises(WiringError, match=refusal):
+        load_config(tmp_path, allow_empty=True)
+
+
+def test_a_database_lookup_twin_by_a_trailing_space_is_refused(tmp_path: Path) -> None:
+    # A reference set name ending in a space is now refused on its own (BACKLOG #6613), so the
+    # trailing-space fold in case_twins is exercised here, by a database lookup name.
+    (tmp_path / "lookups.py").write_text(
+        "from messagefoundry import DatabaseLookup\n"
+        + "\n".join(_LOOKUP_CALL.format(name=name) for name in ("EPIC", "EPIC "))
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(WiringError, match="duplicate database lookup name: .*differs only in case"):
         load_config(tmp_path, allow_empty=True)
 
 

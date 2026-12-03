@@ -115,6 +115,7 @@ __all__ = [
     "custody_engine_problem",
     "custody_non_local_account_problem",
     "delete_through_handle",
+    "handle_access_problem",
     "handoff_grantee_problem",
     "key_directory_volume_problem",
     "key_file_handle_problem",
@@ -124,11 +125,14 @@ __all__ = [
     "local_account_domain_sid",
     "lookup_account_name",
     "lookup_sid_kind",
+    "names_another_path",
+    "open_unfollowed_for_read",
     "posix_access_acl",
     "replace_generated",
     "resolve_sid",
     "ride_out_a_held_file",
     "unlink_generated",
+    "windows_reparse_problem",
     "write_restricted_file",
 ]
 
@@ -1606,6 +1610,139 @@ def linux_file_system_type(fd: int) -> int:
     return field.from_buffer(buffer).value & 0xFFFFFFFF
 
 
+#: ``IsReparseTagNameSurrogate``'s bit: a reparse tag with it stands for another name. A symbolic
+#: link (``IO_REPARSE_TAG_SYMLINK``) and a junction or volume mount point
+#: (``IO_REPARSE_TAG_MOUNT_POINT``) carry it, and so do other links, such as a WSL one.
+_REPARSE_TAG_NAME_SURROGATE: Final = 0x20000000
+
+
+def names_another_path(status: os.stat_result | Any) -> bool:
+    """Whether ``status``, read without following a link (``os.lstat``), is of a link: a POSIX or
+    Windows symbolic link, or a Windows reparse point whose tag names another path, such as a
+    junction (:data:`_REPARSE_TAG_NAME_SURROGATE`, as ``transports/file.py`` reads it). A Windows
+    reparse point of another kind, such as a deduplicated, cloud-backed or tiered file, is not a
+    link (vault BACKLOG #4708)."""
+    if stat.S_ISLNK(status.st_mode):
+        return True
+    attributes = getattr(status, "st_file_attributes", 0)
+    tag = getattr(status, "st_reparse_tag", 0)
+    return bool(
+        attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and tag & _REPARSE_TAG_NAME_SURROGATE
+    )
+
+
+def windows_reparse_problem(status: os.stat_result | Any) -> str | None:
+    """Why the Windows path ``status`` was read from (``os.lstat``) is not judged by its own access
+    list, or ``None`` when it is no reparse point. A link (:func:`names_another_path`) is refused
+    as one. Any other reparse point is refused too, as every reparse point was before its tag was
+    read, and named by its tag rather than as a link (vault BACKLOG #4708). Kept free of I/O so the
+    decision is testable everywhere."""
+    if not getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    if names_another_path(status):
+        return "it is a link, so the access list of the file behind it was not read"
+    # Python's lstat follows a reparse point whose tag names no other path, and may then answer no
+    # tag at all, so a tag of 0 is not printed as though it were read.
+    tag = getattr(status, "st_reparse_tag", 0)
+    shown = f" (tag {tag:#010x})" if tag else ""
+    return (
+        f"it is a reparse point that is not a link{shown}, such as a deduplicated, cloud-backed "
+        "or tiered file or folder, which this check does not pass; keep it as a plain file or "
+        "folder"
+    )
+
+
+def handle_access_problem(handle: int) -> str | None:
+    """Windows: why a known broad group or an application package can read or change the file
+    open as ``handle``, or ``None`` (:func:`_windows_access_problem`, the rule
+    :func:`broad_access_problem` applies to a file). The owner and access list are read through
+    the handle (:func:`_read_handle_security`), so what is judged is the file that was opened,
+    whatever its name reaches now (vault BACKLOG #4708). Windows only."""
+    from messagefoundry.config.wiring import _WinPathSecurity
+
+    read = _read_handle_security(handle)
+    if read.error is not None:
+        return f"its owner and access list could not be read ({read.error})"
+    security = _WinPathSecurity(
+        dacl_present=read.dacl_present,
+        owner_sid=read.owner_sid,
+        aces=tuple((ace_type, mask, sid) for ace_type, _flags, mask, sid in read.aces),
+    )
+    return _windows_access_problem(security, _REACH_MASK)
+
+
+def open_unfollowed_for_read(path: Path) -> int:
+    """A read-only descriptor for ``path``, opened without following a link there, so a link
+    swapped in after an access check is opened as itself, or refused by the open, and never
+    followed (vault BACKLOG #4708). The caller judges what was opened through the descriptor and
+    closes it. Raises ``OSError``.
+
+    POSIX: ``O_NOFOLLOW``, which refuses a link with ``ELOOP``, and ``O_NONBLOCK``, so a FIFO does
+    not hold the open; ``O_NONBLOCK`` is cleared once the file is open, so the read blocks as a
+    plain read does and is not refused with ``EAGAIN``. The open itself is still non-blocking, so
+    on Linux a conflicting lease another process holds fails it with ``EWOULDBLOCK`` where a
+    blocking open would wait for the lease to break. A caller still refuses a FIFO by an
+    ``lstat`` before the open and an ``fstat`` after it. Windows: ``CreateFileW`` with
+    ``FILE_FLAG_OPEN_REPARSE_POINT``, sharing read and write but not delete, so while the
+    descriptor is open the name cannot be renamed, replaced or deleted, and it keeps naming the
+    file that was opened."""
+    if sys.platform != "win32":
+        import fcntl
+
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | nonblock
+            | getattr(os, "O_NOCTTY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = os.open(path, flags)
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~nonblock)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    generic_read, share_read_write, open_existing = 0x80000000, 0x1 | 0x2, 3
+    # FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself.
+    flags_and_attributes = 0x00000080 | 0x00200000
+    handle = create(
+        os.fspath(path),
+        generic_read,
+        share_read_write,
+        None,
+        open_existing,
+        flags_and_attributes,
+        None,
+    )
+    if handle is None or handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise
+
+
 def broad_access_problem(
     path: Path, *, directory: bool = False, holder_judged: bool = False, engine_owned: bool = False
 ) -> str | None:
@@ -1648,8 +1785,9 @@ def broad_access_problem(
     :func:`messagefoundry.engine_secrets._check` and
     :func:`messagefoundry.store.custody_host._own_directory_refusal` refuse whatever the
     ``[security].enforcement`` setting, and
-    :func:`messagefoundry.secrets_dpapi.load_protected_key`, on Windows only, warns and does not
-    test the type.
+    :func:`messagefoundry.secrets_dpapi.load_protected_key` warns, before it reads the key file
+    and so off Windows too, where the unprotect then refuses for want of DPAPI; it tests the type
+    only to give no warning of this answer off Windows, right before that refusal.
 
     On both, the folders above ``path`` are walked too (vault BACKLOG #5656, #5657). A junction or
     link among them is refused when an account the check does not trust can change it: on
@@ -1671,8 +1809,9 @@ def broad_access_problem(
     if sys.platform == "win32":
         from messagefoundry.config.wiring import _win32_config_source_probes
 
-        if status.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            return "it is a link, so the access list of the file behind it was not read"
+        reparse = windows_reparse_problem(status)
+        if reparse is not None:
+            return reparse
         security = _win32_config_source_probes().read_path(path)
         problem = _windows_access_problem(
             security, _DIRECTORY_REACH_MASK if directory else _REACH_MASK
