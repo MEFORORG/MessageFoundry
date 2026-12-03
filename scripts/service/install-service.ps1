@@ -842,9 +842,12 @@ function Set-DataDirTreeAcl {
       file (LinkType says so, fsutil lists other than one name for it, or fsutil cannot be run),
       each named, with the entries it carries itself left as they were and nothing entered. An
       entry an item only inherits is judged, and changed, where it comes from. On an item carrying a
-      broad entry of its own, $Account (SYSTEM when empty) is first granted Modify on that item
-      only, with no inherit flags, so removing the entry never takes its only write; if that grant
-      fails the item is named and left as it was. Nothing else changes. Never throws.
+      broad entry of its own, $Account (SYSTEM when empty) is first granted Modify: on a file, or a
+      folder whose removed entries are not inheritable, on that item only, with no inherit flags;
+      on a folder losing an inheritable broad entry, inherited by what it holds, a skipped
+      hard-linked file included. If that grant fails the item is named and left as it was. If it
+      succeeds and the removal then fails, the grant stays and the removal failure is named.
+      Nothing else changes. Never throws.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account)
     $broad = Get-WellKnownBroadSids
@@ -897,10 +900,15 @@ function Set-DataDirTreeAcl {
         if ($removable) {
             # The service account's own write first: an item whose inheritance is off may give it
             # write only through a broad entry removed below, and the engine's log capture would
-            # then fail. Granted on this item only, with no inherit flags, so it never reaches a
-            # child, such as a hard-linked file the walk skips. If that grant fails, nothing on the
-            # item is removed.
-            & icacls $item /L /grant "${writer}:M" | Out-Null
+            # then fail. On a file, and on a folder whose removed entries none of its children
+            # inherit, it is granted on this item only, with no inherit flags. On a folder losing an
+            # inheritable broad entry, the files and folders below may have written only through
+            # that entry, so the grant is (OI)(CI) and reaches them, a hard-linked file the walk
+            # skips included. If that grant fails, nothing on the item is removed.
+            $inherits = $Entry.PSIsContainer -and @($removable | Where-Object {
+                    $_.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None }).Count -gt 0
+            $grant = if ($inherits) { "${writer}:(OI)(CI)M" } else { "${writer}:M" }
+            & icacls $item /L /grant $grant | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 return "the service account's own write on '$item' could not be granted (icacls exit $LASTEXITCODE), so its broad entries were not removed"
             }

@@ -214,9 +214,12 @@ holds `-NssmDir` or `-Config`. The lockdown reads the path again before it grant
 grants nothing, with a warning, when it has become a junction since. Point it at another folder, such as the default. The lockdown also removes the
 broad principals from the entries the `logs` folder and each file and folder already in it carry
 themselves, and names in a warning anything else it leaves there. On each item that carries a broad
-entry itself it first grants the service account (SYSTEM under `-AllowLocalSystem`) Modify on that
-item only, not inherited by what it holds, so a removal never takes the account's only write; an
-item where that grant fails is named and left as it was. It skips and names a link, and a file with
+entry itself it first grants the service account (SYSTEM under `-AllowLocalSystem`) Modify, so the
+removal does not take the account's write on that item: on a file, or a folder whose removed entries
+are not inherited, on that item only; on a folder losing an inheritable broad entry, inherited by
+everything in the folder, a skipped hard-linked file included. An item where that grant fails is
+named and left as it was; where the grant is made and the removal then fails, the grant stays and the
+failure is named. It skips and names a link, and a file with
 more than one name or whose names `fsutil hardlink list` cannot list or cannot be run to list, so a
 log directory on a volume `fsutil` cannot read is named file by file and left as it was. It changes
 nothing else already in the data directory: the engine sets some of

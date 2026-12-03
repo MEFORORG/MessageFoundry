@@ -215,12 +215,57 @@ _HAS_ENTRY = r"""
 
 
 @_windows_only
+def test_a_protected_folder_losing_an_inheritable_broad_entry_keeps_the_accounts_write_below(
+    tmp_path: Path,
+) -> None:
+    """A log folder with inheritance off whose files reach the account's write only through an
+    inheritable BUILTIN\\Users entry: when that entry is removed, the account is granted Modify
+    on the folder, inherited by what it holds, so a file inside that carries no entry of its own
+    keeps a write for the account. The control read is taken before: the file inherits Users and
+    holds no entry for the account."""
+    logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
+    shut = logs / "archive"
+    shut.mkdir(parents=True)
+    inner = shut / "service.out.log"
+    inner.write_text("x", encoding="utf-8")
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+{_HAS_ENTRY}
+  $shut = {_psq(str(shut))}
+  $inner = {_psq(str(inner))}
+  $write = {{ param($p) [bool]@(& $anyEntry $p 'S-1-5-20' | Where-Object {{
+    ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData) -and
+    $_.AccessControlType -eq 'Allow' }}).Count }}
+  try {{
+    & icacls $shut /inheritance:r /grant "${{me}}:(OI)(CI)F" '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    $before = [ordered]@{{
+      users = [bool]@(& $anyEntry $inner 'S-1-5-32-545').Count; account = (& $write $inner)
+    }}
+    $problems = @(Set-DataDirTreeAcl -Path {_psq(str(logs))} -Account 'NT AUTHORITY\NETWORK SERVICE')
+    [pscustomobject]@{{
+      before = $before; users = [bool]@(& $anyEntry $inner 'S-1-5-32-545').Count
+      account = (& $write $inner); problems = @($problems)
+    }} | ConvertTo-Json -Compress -Depth 4
+  }} finally {{
+    & icacls $shut /inheritance:e /grant "${{me}}:(OI)(CI)F" | Out-Null
+  }}
+"""
+    got = _json(_DATA_ACL_FNS, body, tmp_path)
+    assert got["before"]["users"] is True and got["before"]["account"] is False, (
+        f"CONTROL FAILED: {got}"
+    )
+    assert got["users"] is False, f"the inherited broad entry was not removed: {got}"
+    assert got["account"] is True, f"a file inside the folder lost the account's write: {got}"
+
+
+@_windows_only
 def test_the_account_grant_is_per_item_and_only_where_a_broad_entry_goes(tmp_path: Path) -> None:
-    """The account's grant is made only on an item whose broad entry is removed, with no inherit
-    flags, so it never spreads to a child. A file in that folder, hard-linked to a name outside
-    the log directory, gains no entry for the account. A folder with entries of its own but no
-    broad entry gets no grant. The skip text for the linked file does not claim that entries it
-    inherits were left unchanged. The control read is taken before."""
+    """Where the broad entry removed from a folder is not inheritable, the account's grant is on
+    that folder only, with no inherit flags, so it does not spread to a child. A file in that
+    folder, hard-linked to a name outside the log directory, gains no entry for the account. A
+    folder with entries of its own but no broad entry gets no grant. The skip text for the linked
+    file does not claim that entries it inherits were left unchanged. The control read is taken
+    before."""
     logs = tmp_path / f"logs-{uuid.uuid4().hex[:8]}"
     shut = logs / "archive"
     plain = logs / "kept"
@@ -240,7 +285,7 @@ def test_the_account_grant_is_per_item_and_only_where_a_broad_entry_goes(tmp_pat
   $plain = {_psq(str(plain))}
   $outside = {_psq(str(outside))}
   try {{
-    & icacls $shut /inheritance:r /grant "${{me}}:(OI)(CI)F" '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    & icacls $shut /inheritance:r /grant "${{me}}:(OI)(CI)F" '*S-1-5-32-545:RX' | Out-Null
     & icacls $plain /inheritance:r /grant "${{me}}:(OI)(CI)F" | Out-Null
     $before = [ordered]@{{
       shutUsers = [bool]@(& $entry $shut 'S-1-5-32-545').Count
