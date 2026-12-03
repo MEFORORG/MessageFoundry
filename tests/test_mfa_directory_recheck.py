@@ -205,28 +205,8 @@ async def test_a_directory_the_account_is_not_confirmed_in_refuses_the_renewal(
             "misconfigured",
         ),
         (LdapUnansweredError("synthetic: busy", code=51, code_name="busy"), "unavailable"),
-        # BACKLOG #8161: a service-account bind the directory refused, invalidCredentials included,
-        # points at the configuration too.
-        (
-            LdapUnansweredError(
-                "synthetic: service bind refused",
-                code=49,
-                code_name="invalidCredentials",
-                operation="service-account bind",
-                refused_bind=True,
-            ),
-            "misconfigured",
-        ),
     ],
-    ids=[
-        "referral",
-        "key-error",
-        "value-error",
-        "timeout",
-        "no-such-object",
-        "busy",
-        "service-bind-49",
-    ],
+    ids=["referral", "key-error", "value-error", "timeout", "no-such-object", "busy"],
 )
 async def test_a_lookup_that_raises_refuses_the_renewal_rather_than_failing(
     store: MessageStore,

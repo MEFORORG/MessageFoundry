@@ -44,7 +44,6 @@ from messagefoundry.auth.ldap import (
     LdapAuthenticator,
     LdapError,
     LdapReferralError,
-    LdapUnansweredError,
 )
 from messagefoundry.auth.service import AuthService
 from messagefoundry.store.store import MessageStore
@@ -316,55 +315,7 @@ def test_any_other_service_bind_refusal_names_its_result_code() -> None:
     assert dc.searches == []
 
 
-def test_a_service_bind_refused_with_invalid_credentials_reads_as_misconfigured() -> None:
-    """RED when: a service-account bind refused with invalidCredentials (49) reads as an outage
-    (vault BACKLOG #8161 item 1, owner ruling 2026-11-07). The engine's own service password or DN
-    is wrong, which recurs on every pass until the setting is fixed, so the session reconciler must
-    read it as misconfigured, which alerts, and not as unavailable, which pages only once an outage
-    has lasted ``[auth].ad_reconcile_outage_passes`` passes."""
-    refused = _done(49, tag=_BIND_RESPONSE)
-    with (
-        _scripted_dc(lambda _raw: [], bind_reply=lambda _raw: refused) as (_dc, authenticator),
-        pytest.raises(LdapUnansweredError) as err,
-    ):
-        authenticator.probe_principal("alice")
-    assert err.value.code == 49 and err.value.operation == "service-account bind"
-    assert err.value.configuration
-    assert "the engine reads it as a fault in the configuration" in str(err.value)
-
-
-@pytest.mark.parametrize(
-    ("operation", "code", "bind", "configuration"),
-    [
-        pytest.param("service-account bind", 49, True, True, id="service-bind-49"),
-        pytest.param("service-account bind", 52, True, False, id="service-bind-52-outage"),
-        pytest.param("service-account bind", 8, True, False, id="service-bind-8-judged-nothing"),
-        # The caller's flag decides, never the label.
-        pytest.param("service-account bind", 49, False, False, id="label-without-flag-49"),
-        pytest.param("user search", 49, False, False, id="search-49"),
-        pytest.param("user search", 32, False, True, id="search-32"),
-    ],
-)
-def test_only_a_refused_service_bind_adds_invalid_credentials_to_the_configuration_codes(
-    operation: str, code: int, bind: bool, configuration: bool
-) -> None:
-    """Item 1 widens the misconfigured reading for a refused service bind only: an outage code
-    still reads as unavailable, and a code 49 the caller did not name a bind is no refusal."""
-    assert ldap_module._unanswered(operation, code, bind=bind).configuration is configuration
-
-
-def test_a_refused_service_bind_keeps_its_reading_through_a_copy_and_a_pickle() -> None:
-    """``refused_bind`` is restored from ``__dict__``, so a copied or pickled refusal still reads
-    as misconfigured rather than falling back to unavailable (BACKLOG #8161)."""
-    import copy
-    import pickle
-
-    refused = ldap_module._unanswered("service-account bind", 49, bind=True)
-    for again in (copy.copy(refused), pickle.loads(pickle.dumps(refused))):  # noqa: S301
-        assert isinstance(again, LdapUnansweredError)
-        assert again.refused_bind and again.configuration and again.code == 49
-
-
+_REFUSED = "which refused the bind; the engine reads the directory as unavailable until it is fixed"
 _CONFIGURATION = "which refused the bind; the engine reads it as a fault in the configuration"
 _NO_ANSWER = "which is not an answer; the engine reads it as the directory not answering"
 
@@ -372,7 +323,7 @@ _NO_ANSWER = "which is not an answer; the engine reads it as the directory not a
 @pytest.mark.parametrize(
     ("operation", "code", "bind", "verdict"),
     [
-        pytest.param("service-account bind", 49, True, _CONFIGURATION, id="bind-49"),
+        pytest.param("service-account bind", 49, True, _REFUSED, id="bind-49"),
         pytest.param("service-account bind", 34, True, _CONFIGURATION, id="bind-34"),
         pytest.param("service-account bind", 8, True, _NO_ANSWER, id="bind-8-judged-nothing"),
         pytest.param("service-account bind", 52, True, _NO_ANSWER, id="bind-52-outage"),
