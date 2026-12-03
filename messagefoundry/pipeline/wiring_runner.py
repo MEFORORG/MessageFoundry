@@ -3061,8 +3061,9 @@ class RegistryRunner:
         What this bounds is the label values, and nothing about the store write that follows, which
         can still fail for its own reasons. A value is dropped to ``None`` when it is wider than
         SQL Server's ``NVARCHAR(256)`` control id or ``NVARCHAR(64)`` type, counted in UTF-16 units
-        as it counts them; when it holds a NUL, which a hex escape can decode into a summary after
-        the guard's NUL check and Postgres refuses; or when a summary is over
+        as it counts them; when it holds a NUL, which Postgres refuses (a summary no longer can,
+        since ``summarize`` escapes each control character a hex escape decodes, vault BACKLOG
+        #2823, so the check stays only as a backstop there); or when a summary is over
         :attr:`_INJECT_SUMMARY_MAX_CHARS`. The widths apply on every backend, so an inject can store
         ``None`` where a listener on SQLite or Postgres would keep a longer value.
 

@@ -30,6 +30,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable, Mapping
+from typing import Any
 
 from messagefoundry.config.models import (
     ConnectorType,
@@ -81,7 +82,7 @@ from messagefoundry.transports.mllp import (
     _peer_host,
 )
 
-__all__ = ["TcpSource", "TcpDestination"]
+__all__ = ["TcpSource", "TcpDestination", "check_tcp_frame"]
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ _CLIENT_SHUTDOWN_GRACE = 5.0
 _REPLY_DRAIN_GRACE = _CLIENT_SHUTDOWN_GRACE
 
 
-def _codec_from_settings(settings: dict[str, object]) -> FrameCodec:
+def _codec_from_settings(settings: Mapping[str, object]) -> FrameCodec:
     """Resolve the connection's :class:`FrameCodec` from its settings (preset OR explicit bytes).
 
     Validates at construction so a bad preset/byte fails when the connector is built (caught in
@@ -127,7 +128,7 @@ def _codec_from_settings(settings: dict[str, object]) -> FrameCodec:
         raise ValueError(f"TCP framing misconfigured: {exc}") from exc
 
 
-def _opt_byte(settings: dict[str, object], knob: str) -> int | None:
+def _opt_byte(settings: Mapping[str, object], knob: str) -> int | None:
     """Read an optional delimiter setting (``None`` passes through) by the rule in
     :func:`~messagefoundry.transports.base.count_setting`, so a mistyped delimiter fails loud at
     construction with the value withheld. The range is checked here too, because the codec's own
@@ -139,6 +140,15 @@ def _opt_byte(settings: dict[str, object], knob: str) -> int | None:
     if not 0 <= byte <= 255:
         raise ValueError(f"TCP {knob} must be a byte value in 0..255 (value withheld)")
     return byte
+
+
+def check_tcp_frame(settings: Mapping[str, Any], payload: str) -> None:
+    """:meth:`TcpDestination.check_frame` for an outbound no connector was built for, read from its
+    resolved ``settings``: the dry run, which ``messagefoundry check`` and the Test Bench preview
+    through, builds none (vault BACKLOG #2824). The codec and the ``encoding`` are read as the
+    constructor reads them, and a misconfigured codec raises the constructor's ``ValueError``."""
+    codec = _codec_from_settings(settings)
+    check_frame_bytes(codec, payload, settings.get("encoding", "utf-8"), transport="TCP")
 
 
 # --- destination -------------------------------------------------------------

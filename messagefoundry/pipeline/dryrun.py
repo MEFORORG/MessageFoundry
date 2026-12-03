@@ -18,7 +18,7 @@ import logging
 import os
 import time
 from collections.abc import Collection, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol, cast
 
@@ -29,6 +29,7 @@ from messagefoundry.config.run_context import RunContext, run_contexts
 from messagefoundry.config.wiring import (
     META_MAX_BYTES,
     META_MAX_KEYS,
+    EnvRef,
     HandlerAccepts,
     HandlerFn,
     HandlerResult,
@@ -991,6 +992,87 @@ def disposition_for(outcome: RouteOutcome) -> MessageStatus:
     return MessageStatus.NOT_DEPLOYED if outcome.declined else MessageStatus.FILTERED
 
 
+#: The settings each framing outbound's delivery check reads (vault BACKLOG #2824). A pure preview
+#: has no environment values, so where one of them is an ``env()`` reference the check is skipped:
+#: the codec, charset or rewrite it would use is unknown here, and a guess could refuse a payload
+#: the live send delivers.
+_FRAME_CHECK_SETTINGS: dict[ConnectorType, tuple[str, ...]] = {
+    ConnectorType.MLLP: ("encoding", "encoding_characters", "hl7_raw_separators"),
+    ConnectorType.TCP: ("encoding", "framing", "start", "end", "trailer"),
+}
+
+
+def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
+    """The refusal a live MLLP or TCP send would raise for ``delivery`` before any dial, or ``None``
+    (vault BACKLOG #2824): a payload holding its frame's own start or end byte (ADR 0205 rule 1),
+    more than one ``MSH`` segment (ADR 0209), a character its charset cannot encode, or, on MLLP, a
+    payload its delimiter rewrite refuses (ADR 0206). The live destination raises each as a
+    permanent :class:`~messagefoundry.transports.base.NegativeAckError`, and the delivery worker
+    dead-letters the row.
+
+    No connector is built: the check reads the outbound's settings as its constructor does
+    (:func:`~messagefoundry.transports.mllp.check_mllp_frame`,
+    :func:`~messagefoundry.transports.tcp.check_tcp_frame`). A batched MLLP outbound checks the
+    member as it sits in the envelope, with no rewrite, as the live batch path does. A pass-through
+    target, a non-framing outbound, an ``env()``-set framing setting and a setting the constructor
+    would refuse are not checked; the last fails ``check``'s connector build instead, so it is logged
+    here at DEBUG, by class only. The refusal's text names the byte, its position or the rule,
+    never the content, except a rewrite refusal, which can quote the payload as the live one does;
+    :attr:`DryRunResult.error` is PHI for that reason."""
+    if delivery.is_passthrough:
+        return None
+    oc = registry.outbound.get(delivery.to)
+    if oc is None:
+        return None
+    keys = _FRAME_CHECK_SETTINGS.get(oc.spec.type)
+    if keys is None:
+        return None
+    settings = oc.spec.settings
+    if any(isinstance(settings.get(key), EnvRef) for key in keys):
+        return None
+    # Imported here: the transports pull in the listener stack, which a preview of a graph with no
+    # framing outbound never needs.
+    from messagefoundry.transports.base import NegativeAckError
+    from messagefoundry.transports.mllp import check_mllp_frame
+    from messagefoundry.transports.tcp import check_tcp_frame
+
+    try:
+        if oc.spec.type is ConnectorType.MLLP:
+            check_mllp_frame(settings, delivery.payload, rewrite=oc.batch is None)
+        else:
+            check_tcp_frame(settings, delivery.payload)
+    except NegativeAckError as exc:
+        return f"delivery to {delivery.to!r} refused: {exc}"
+    except ValueError as exc:
+        log.debug(
+            "dry-run: frame check of outbound %r skipped, its settings did not read (%s)",
+            delivery.to,
+            type(exc).__name__,
+        )
+    return None
+
+
+def _apply_frame_checks(
+    registry: Registry, outcome: RouteOutcome
+) -> tuple[RouteOutcome, MessageStatus, str | None]:
+    """``outcome`` less each delivery a live MLLP or TCP send would refuse (:func:`_frame_refusal`),
+    its preview disposition, and the refusals joined, or ``None`` when there are none (vault BACKLOG
+    #2824). Live, a refused row dead-letters while its siblings still deliver, and the message ends
+    ``ERROR``; so the siblings stay in the preview, and a refusal makes the disposition ``ERROR``
+    with this text as the result's ``error``."""
+    kept: list[DeliveryPreview] = []
+    refusals: list[str] = []
+    for delivery in outcome.deliveries:
+        refusal = _frame_refusal(registry, delivery)
+        if refusal is None:
+            kept.append(delivery)
+        else:
+            refusals.append(refusal)
+    if not refusals:
+        return outcome, disposition_for(outcome), None
+    return replace(outcome, deliveries=kept), MessageStatus.ERROR, "; ".join(refusals)
+
+
 @dataclass(frozen=True)
 class DryRunResult:
     """Outcome of dry-running one message against an inbound connection."""
@@ -1014,9 +1096,11 @@ class DryRunResult:
     # `messagefoundry.redaction.safe_error` first** (BACKLOG #1668). It is built unredacted on purpose:
     # a consumer that holds a `--show-phi` opt-in has to still have the raw text to honor it, so
     # scrubbing here would close the leak by deleting the feature. Producers below include
-    # `exc.reason`, `parse error:`, the joined strict-validation errors, the strict-validation timeout
-    # and `router/handler error:`, and at least the last quotes a Router/Handler's own `raise` — `raise ValueError(f"bad MRN
-    # {msg['PID-3']}")` is the commonest debugging idiom. The obligation lives here rather than in each
+    # `exc.reason`, `parse error:`, the joined strict-validation errors, the strict-validation timeout,
+    # `router/handler error:` and `delivery to ... refused:` (vault BACKLOG #2824). `router/handler
+    # error:` quotes a Router/Handler's own `raise` — `raise ValueError(f"bad MRN
+    # {msg['PID-3']}")` is the commonest debugging idiom — and an MLLP rewrite refusal in the last
+    # can quote the payload. The obligation lives here rather than in each
     # consumer's comment because a consumer added later reads the field, not the other consumers.
     error: str | None = None
     # True only when ``error`` is the strict-validation timeout, so a caller can tell that refusal
@@ -1130,9 +1214,10 @@ def _dry_run_raw(
             message_type=ct,
             error=f"router/handler error: {exc}",
         )
+    outcome, disposition, frame_refused = _apply_frame_checks(registry, outcome)
     return DryRunResult(
         inbound=ic.name,
-        disposition=disposition_for(outcome),
+        disposition=disposition,
         raw=body,
         message_type=ct,
         handlers=outcome.handlers,
@@ -1140,6 +1225,7 @@ def _dry_run_raw(
         state_ops=outcome.state_ops,
         meta_ops=outcome.meta_ops,
         declined=outcome.declined,
+        error=frame_refused,
     )
 
 
@@ -1251,6 +1337,10 @@ def dry_run(
     **document detach** (``async`` and side-effecting, so there is no honest pure mirror) and the
     **declared-type magic-byte sniff** on a non-HL7 body (``check`` sends each fixture to every
     inbound); the rationale for both is in :mod:`messagefoundry.pipeline.ingress_guards`.
+
+    The delivery checks a live MLLP or TCP send runs before any dial are mirrored (vault BACKLOG
+    #2824, :func:`_frame_refusal`): a payload one would refuse is ``ERROR``, its refusal in
+    ``error``, and it leaves ``deliveries`` while its siblings stay.
 
     ``tracer`` (ADR 0072) is an optional observer threaded to the routing core so the traced dry-run
     (:func:`messagefoundry.pipeline.dryrun_trace.trace_dry_run`) can capture the Router/Handler execution;
@@ -1364,9 +1454,12 @@ def dry_run(
             error=f"router/handler error: {exc}",
         )
 
+    # The live MLLP and TCP delivery checks (vault BACKLOG #2824): a payload a live send would
+    # dead-letter reports ERROR here, rather than previewing as delivered.
+    outcome, disposition, frame_refused = _apply_frame_checks(registry, outcome)
     return DryRunResult(
         inbound=ic.name,
-        disposition=disposition_for(outcome),
+        disposition=disposition,
         raw=text,
         message_type=mt,
         control_id=cid,
@@ -1376,6 +1469,7 @@ def dry_run(
         state_ops=outcome.state_ops,
         meta_ops=outcome.meta_ops,
         declined=outcome.declined,
+        error=frame_refused,
     )
 
 

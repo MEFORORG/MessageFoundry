@@ -25,7 +25,7 @@ action" thesis that its own module had already outgrown: a reader taking that li
 which is how the escape table came to live in ``logging_setup``.)
 
 THE NEUTRALISERS ARE DIFFERENT AND ONE MUST NEVER BE "SIMPLIFIED" INTO ANOTHER. Beside the
-refusals, that makes three actions built on one predicate. QUOTE, a fourth, escapes by an
+refusals, that makes four actions built on one predicate. QUOTE, a fifth, escapes by an
 allowlist rather than by the predicate; its bullet below gives the encoding. The actions:
 
   * REJECT -- six sites. A control character in a value that reaches a URL path, a header, a
@@ -39,6 +39,9 @@ allowlist rather than by the predicate; its bullet below gives the encoding. The
     the toolkit's ``corepoint_import.py`` and the engine's ``uploads.py`` strip too. The upload
     filename is display-only and never locates a file, so the #1238 ruling does not reach it
     either.
+  * ESCAPE, STORED -- :func:`escape_control_chars`, on a value stored as display text, the ingress
+    summary first (vault BACKLOG #2823). Its alphabet is the predicate's, tab included, each
+    character written as ``\\uXXXX``; it never refuses or deletes.
   * ESCAPE -- every log line, :func:`scrub_control_chars`. Neither refuses nor deletes: it renders
     the code point as a readable backslash escape, so one record cannot become two. Its alphabet is
     WIDER than the other two arms' (vault BACKLOG #2815); :func:`_escapes_in_a_log_line` states it.
@@ -163,6 +166,27 @@ def strip_control_chars(text: str) -> str:
     docstring: this is NOT the general remedy and must not be substituted for a rejection.
     """
     return "".join(ch for ch in text if not _is_control_char(ch))
+
+
+#: :func:`escape_control_chars`'s ``str.translate`` table: each C0 control and DEL, tab included,
+#: as its ``\\uXXXX`` spelling. Built from the one predicate, so a widening of it reaches the table.
+_STORED_ESCAPES: dict[int, str] = {
+    cp: f"\\u{cp:04x}" for cp in range(0x80) if _is_control_char(chr(cp))
+}
+
+
+def escape_control_chars(text: str) -> str:
+    """``text`` with each C0 control and DEL, tab included, written as its six-character
+    ``\\uXXXX`` escape, and every other character left as it is.
+
+    The escape arm for a value stored as display text, such as the ingress summary (vault BACKLOG
+    #2823): a hex escape the parser expands can put a raw NUL there, which a PostgreSQL text column
+    refuses. Its alphabet is exactly :func:`has_control_char`'s, so the result never fails that
+    test: unlike :func:`scrub_control_chars` it escapes tab, and leaves C1 and the Unicode
+    separators alone.
+    A backslash in the text is not doubled, so text that spells an escape reads the same as an
+    escaped character, as in the log."""
+    return text.translate(_STORED_ESCAPES)
 
 
 def _escapes_in_a_log_line(ch: str) -> bool:

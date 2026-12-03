@@ -5,10 +5,17 @@
 Computed once at ingest and stored in its own column (outside the serialized body) so the
 search/list view never reparses HL7. PHI-bearing (MRN, patient name) — see the store's audit
 note. Tolerant: any missing field is simply omitted.
+
+The fields are read unescaped, so an HL7 hex escape such as ``\\X00\\`` arrives as a raw control
+character. Each C0 control and DEL is written as its ``\\uXXXX`` escape before it reaches the
+summary (vault BACKLOG #2823): a NUL is refused by a PostgreSQL text column, and the other controls
+have no place in display text. The escape is applied here, before any store sees the value, so it
+holds on every backend and on every caller's path.
 """
 
 from __future__ import annotations
 
+from messagefoundry.controlchars import escape_control_chars
 from messagefoundry.parsing.peek import Peek
 
 __all__ = ["summarize"]
@@ -43,4 +50,4 @@ def summarize(peek: Peek) -> str:
         if accession:
             parts.append(f"Acc {accession}")
 
-    return " · ".join(parts)
+    return escape_control_chars(" · ".join(parts))
