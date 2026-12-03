@@ -8621,18 +8621,18 @@ class RegistryRunner:
         replacement runs at once. With ``NullCoordinator`` this node always leads and keeps no
         epoch, so the re-pend is always sent.
 
-        **Two cases are stated, not closed** (BACKLOG #5723, approval change 5). At
-        :data:`_WORKER_DEATH_LIMIT`, and on the ``may_write()`` false branch, the dead task's rows,
-        an escaped claim's ``refs`` included, are not re-pended and are not kept owed: the
-        replacement runs at once, so on a FIFO lane it can claim and deliver a later row while
-        they stay in flight. On the false branch that includes a node that leads under a later
-        lease, and one whose lease lapsed before any successor advanced the epoch, whose claims
-        the epoch guard still passes until the graph stops. The recovery each relies on: at the death limit, the in-flight watch's
-        page on their claim age (:meth:`_check_inflight_strands`) and ``reset_stale_inflight`` at
-        the next start; on the false branch, the leader that took over, whose promotion recovery
-        or, on Postgres, lease reclaim re-pends another node's in-flight rows, and on a node that
-        regains leadership under a later lease, that watch and that reset again, since Postgres's
-        promotion recovery skips this node's own rows."""
+        **At least these cases are stated, not closed** (BACKLOG #5723, approval change 5). At
+        :data:`_WORKER_DEATH_LIMIT`, on the ``may_write()`` false branch, and when the recovery
+        hold ends ``SUPERSEDED`` or ``ABANDONED``, the dead task's rows still in flight, an escaped
+        claim's ``refs`` included, are not kept owed: the replacement runs at once, so on a FIFO
+        lane it can claim and deliver a later row while they stay in flight. On the false branch
+        that includes a node that leads under a later lease, and one whose lease lapsed before any
+        successor advanced the epoch, whose claims the epoch guard still passes until the graph
+        stops. The recovery each relies on: the in-flight watch's page on their claim age
+        (:meth:`_check_inflight_strands`) and ``reset_stale_inflight`` at the next start; where
+        another node took over, also its promotion recovery or, on Postgres, its lease reclaim,
+        which re-pends another node's in-flight rows. Postgres's promotion recovery skips this
+        node's own rows, so a node that regains leadership relies on the watch and the reset."""
         if dead is not None and (dead.ids or dead.refs):
             if dead.fence is not None and not dead.fence.may_write():
                 log.warning(
@@ -11539,9 +11539,12 @@ class RegistryRunner:
         none of them. Those refs are re-pended in the same hold through ``repend_held``, which puts
         back only a row still in flight under its own ref's stamp. A ``fenced`` ref (still under
         its own stamp, but refused by the lease guard) means another lease now leads, so the hold
-        ends ``SUPERSEDED`` at once, with a WARNING and no retry: this node must deliver nothing,
-        and a retry would send ``reschedule_claimed`` of ``ids`` again, unfenced. An ``unaccounted`` ref (in flight under another claim's stamp) is left
-        to that claim and logged at WARNING by a row-id prefix, as the claim's own set-aside write
+        ends ``SUPERSEDED`` at once, with a WARNING and no retry: this node must send no further
+        write of any kind. Once ``reschedule_claimed`` of ``ids`` lands, the hold drops them, from
+        the caller's list too when it passed one, so neither a retry nor a respawn's recovery sends
+        that unfenced write again. An ``unaccounted`` ref (in flight under another claim's stamp)
+        is left to that claim and logged at WARNING by a row-id prefix, as the claim's own
+        set-aside write
         leaves it (:func:`~messagefoundry.store.queue_tag.set_aside_held`), so ``LANDED`` means
         every row is pending again, settled, or held by another claim or node. ``ids`` go first,
         through ``reschedule_claimed``, because they are the earlier rows: an escaped claim's rows
@@ -11563,15 +11566,18 @@ class RegistryRunner:
             "%s worker %r: the re-pend failed for %d claimed row(s); holding the lane "
             "and retrying, so no later row overtakes them"
         )
-        count = len(rows) + len(held_refs)
         while True:
+            count = len(rows) + len(held_refs)  # what is still held, for this pass's lines
             try:
                 until = time.time() + _WORKER_ERROR_BACKOFF_SECONDS
                 if rows:
                     await self.store.reschedule_claimed(rows, until)
-                    # Landed: a retry resends only the stamp-guarded repend_held, never this
-                    # unfenced write, which a successor's in-flight rows could fall under.
+                    # Landed: a retry or a respawn re-sends only the stamp-guarded repend_held,
+                    # never this unfenced write, which a successor's in-flight rows could fall under.
                     rows = []
+                    if isinstance(ids, list):
+                        ids.clear()  # the holder's record, which a respawn would re-pend
+                    count = len(held_refs)
                 if held_refs:
                     report = await self.store.repend_held(held_refs, until=until)
                     for rid in sorted(report.unaccounted):
@@ -12586,7 +12592,7 @@ class RegistryRunner:
                         "re-pend had not landed (%s); they stay in flight until a store recovery "
                         "path re-pends them, at least the next start",
                         name,
-                        len(extras),
+                        len(extras) + len(window_refs),  # extras that landed are dropped
                         held.name.lower(),
                     )
             raise
@@ -13704,7 +13710,9 @@ class RegistryRunner:
         alert (approval change 6). On the leader only, as the response worker checks (BACKLOG
         #5727). A diagnostic: a failed read never escapes into the worker's fault arm. An outbound
         lane runs :meth:`_delivery_failure_alert_checks`; any other lane
-        :meth:`_stage_buildup_check`. It pages only where the lane's build-up threshold is on."""
+        :meth:`_stage_buildup_check`. What it can page: ``queue_buildup`` on the lane's build-up
+        threshold (the global default on a router or transform lane), the opt-in saturation check,
+        and on an outbound lane ``message_stall`` on its stall threshold."""
         key = f"{stage.value}:{name}"
         now = time.monotonic()
         last = self._lane_page_checked_at.get(key)

@@ -87,7 +87,8 @@ All notable changes to MessageFoundry are documented here. The format follows
   or a lease reclaim; that is replaced by the same set-aside. The per-lane router, transform and
   delivery workers now run a rate-limited build-up check when a claim returns fewer rows than it
   claimed, and after a landed re-pend, so a lane whose claims keep setting a row aside pages
-  `queue_buildup` where its build-up threshold is on. No retry cap applies. (`BACKLOG #5723`)
+  `queue_buildup` where its build-up threshold is on: an outbound lane's own, and the global
+  default for a router or transform lane. No retry cap applies. (`BACKLOG #5723`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

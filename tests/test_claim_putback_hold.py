@@ -150,9 +150,9 @@ async def test_a_fenced_ref_ends_the_hold_superseded_with_no_retry(
     store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Round-3 finding 1: a ``fenced`` ref means another lease refused this node's write, so this
-    node is a superseded leader and must deliver nothing. The hold ends ``SUPERSEDED`` at once: it
-    neither sleeps to retry nor sends the unfenced ``reschedule_claimed`` of ``ids`` again, which
-    could re-pend a row a successor already took over."""
+    node is a superseded leader and must send no further write. The hold ends ``SUPERSEDED`` at
+    once, with no sleep and no retry, and drops the ``ids`` whose ``reschedule_claimed`` landed from
+    the caller's list, so no later write re-sends that unfenced re-pend."""
     _fast_backoffs(monkeypatch)
     await store.enqueue_ingress(channel_id="IB", raw=RAW, now=1.0)
     await store.enqueue_ingress(channel_id="IB2", raw=RAW_B, now=1.0)
@@ -181,12 +181,15 @@ async def test_a_fenced_ref_ends_the_hold_superseded_with_no_retry(
         return True  # a stop, so a retrying hold cannot spin this test forever
 
     monkeypatch.setattr(runner, "_stop_or_sleep", no_sleep)
+    ids = [b.id]
     held = await asyncio.wait_for(
-        runner._repend_claimed_on_fault("router", "IB", [b.id], refs=[(a.id, a.claim_stamp)]),
+        runner._repend_claimed_on_fault("router", "IB", ids, refs=[(a.id, a.claim_stamp)]),
         timeout=5.0,
     )
     assert held is HoldResult.SUPERSEDED
     assert calls == {"reschedule_claimed": 1, "repend_held": 1, "sleep": 0}
+    assert ids == []  # landed, so a respawn's recovery would not re-send it
+    assert await _statuses(store, Stage.INGRESS) == ["inflight", "pending"]  # a held, b put back
 
 
 def _paging_registry(tmp_path: Path, *, unordered: bool) -> Registry:
