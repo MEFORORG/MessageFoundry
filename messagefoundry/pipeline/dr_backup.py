@@ -3077,9 +3077,6 @@ _SPARE_RESTORED = "restored-store"
 _SPARE_ROLLBACK_FAILED = "rollback-failed"
 #: The file is the only decrypted copy of a store a failed restore placed and then removed.
 _SPARE_ROLLED_BACK = "rolled-back"
-#: The file was a name for a store a failed restore placed, whose name its rollback read as gone,
-#: which a share blip can also answer, so it may still be a second name for that store.
-_SPARE_VANISHED = "vanished-store"
 #: The file is spared no longer: written where the marker itself will not go, so the decision lasts
 #: past this run. A marker that reads so spares nothing, and is never emptied, since an empty marker
 #: reads as a spare for a reason that could not be read.
@@ -3095,11 +3092,6 @@ _SPARE_NOTES = {
     _SPARE_ROLLED_BACK: (
         "the only decrypted copy of the store the failed restore rolled back, not truncated: "
         "delete it by hand"
-    ),
-    _SPARE_VANISHED: (
-        "may be a second name for the store the failed restore placed, whose name its rollback "
-        "read as gone, not truncated: check what is at that restore's destination before "
-        "deleting anything"
     ),
 }
 _SPARE_NOTE_UNREAD = "spared by a restore for a reason that could not be read, not truncated"
@@ -6212,8 +6204,7 @@ def _restore_blocking(
     # The retry read --to with a known identity other than the one it refused, or, after a first
     # read of inode 0, with any known identity (`_remove_placed_store`), so the rollback leaves it.
     # A read of inode 0 is not such an identity: it ends `store_unknown`, and the rollback then
-    # unlinks --to by path. Where the name read as gone (`store_vanished`), the rollback only reads
-    # --to again and reports a file there, never unlinking it.
+    # unlinks --to by path, as it does where the name read as gone (`store_vanished`).
     store_replaced = False
     store_vanished = False
     store_unknown = False
@@ -6597,33 +6588,24 @@ def _restore_blocking(
                 removal = _remove_placed_store(dest_store_path)
                 store_removed = removal == "removed"
                 # A name read as gone is not counted removed: a share blip can answer that while
-                # the store is still there, so the rest of the rollback checks --to again and
-                # reports a file there, but never unlinks it by path, since by then it may be
-                # another restore's store, which won the exclusive create once the name went.
+                # the store is still there, so the rest of the rollback tries --to by path and
+                # checks it again, as main's rollback did after a refused unlink.
                 store_vanished = removal == "vanished"
                 store_unknown = removal == "unknown"
                 store_replaced = removal == "replaced"
             if spared_item is None or not spared_reason:
                 pass  # nothing spared, or already unspared above
-            elif store_removed or store_replaced:
+            elif store_removed or store_vanished or store_replaced:
                 # Once the placed store is gone the staged copy is the only one, so it is unspared,
                 # on disk too, and the teardown removes or empties it on its own retry schedule. A
                 # marker that will not say so is overridden for this run by an empty reason. Where
                 # --to read as another file, emptying the staged copy is safe either way: if the
                 # read was right it is this restore's only copy, and if this restore's store is
                 # still there the copy is a second name for it, a store the rollback meant to
-                # remove anyway.
+                # remove anyway. The same holds where the name read as gone.
                 spared_item, spared_reason = _unspare(spared_item)
             elif _drop_staged_name(spared_item):
                 spared_item = None
-            elif store_vanished:
-                # The name read as gone and the staged name would not go, so the copy may still
-                # be a second name for a store at --to, and stays spared: the teardown never
-                # truncates or removes it. Relabelled where the write lands; the rest of the
-                # rollback reads --to again, and names the copy beside a file there, or relabels
-                # it the only copy once the name reads gone.
-                spared_reason = _SPARE_VANISHED
-                _record_spare(spared_item, spared_reason)
             elif not published:
                 # The placement raised before its link or copy landed, and whether the staged name
                 # is a name for the file at --to, which is not this restore's, could not be told:
@@ -6672,13 +6654,7 @@ def _restore_blocking(
                     spared_reason,
                     replaced=store_replaced,
                     unknown=store_unknown,
-                    vanished=store_vanished,
                 )
-                if leftover is not None:
-                    # The teardown worded its leftover before this rollback, which can remove a
-                    # staged copy it spared there, so the directory is asked for only if it is
-                    # still there.
-                    leftover = _if_still_there(leftover)
             # A file the retry read as another one is named even where it has gone since.
             if left_at_dest or store_replaced:
                 kept = _kept_at_dest(dest_store_path, replaced=store_replaced)
@@ -6761,7 +6737,6 @@ def _restore_blocking(
                     spared_reason,
                     replaced=store_replaced,
                     unknown=store_unknown,
-                    vanished=store_vanished,
                 )
                 or store_replaced
             ):
@@ -6779,13 +6754,6 @@ def _restore_blocking(
 
     # Only a completed restore gets here, and the completion set the result.
     return result
-
-
-def _if_still_there(leftover: str) -> str:
-    """``leftover``, a staging teardown's sentence, with its last instruction to delete the
-    directory made conditional on the directory still being there."""
-    head, sep, tail = leftover.rpartition("; delete it ")
-    return f"{head}; if it is still there, delete it {tail}" if sep else leftover
 
 
 def _staging_refusal(parent: Path, anchor: Path, exc: OSError) -> str:
@@ -6983,8 +6951,8 @@ def _unspare_before_copy(item: Path) -> None:
 
 
 #: What :func:`_remove_placed_store` found: the placed store unlinked; its name read as gone,
-#: which the rest of the rollback reads again and never unlinks; every attempt refused, or the
-#: name still there after reads of inode 0, an unknown identity, which then ends ``"unknown"``; or ``--to`` read with
+#: which the rest of the rollback checks again; every attempt refused, or the name still there
+#: after reads of inode 0, an unknown identity, which then ends ``"unknown"``; or ``--to`` read with
 #: a known identity that did not match the one the first refused attempt found there, or, where
 #: that first read was inode 0, with any known identity, which could not be compared with it. A
 #: read of inode 0 is not such an identity: it ends ``"unknown"``, and the rollback then unlinks
@@ -6996,11 +6964,10 @@ def _remove_placed_store(dest_store_path: Path) -> _PlacedRemoval:
     """Unlink the store a failed restore placed, retried on the staging teardown's schedule.
 
     ``"removed"`` where an unlink succeeded, and ``"vanished"`` where the name was gone when read
-    or unlinked, which a share blip can also answer, so the rest of the rollback reads ``--to``
-    again and reports a file there, but never unlinks it; a refused attempt before either is
-    logged. ``"kept"``, logged, where every attempt was refused,
-    or the name is still there after the loop stopped unlinking it because its identity could not
-    be read. ``"unknown"``, logged the same way, where it read inode 0, as some volumes report for
+    or unlinked, which a share blip can also answer, so the rest of the rollback tries ``--to``
+    by path and checks it again; a refused attempt before either is logged. ``"kept"``, logged,
+    where every attempt was refused, or the name is still there after the loop stopped unlinking
+    it because its identity could not be read. ``"unknown"``, logged the same way, where it read inode 0, as some volumes report for
     every file and Windows reports for a delete-pending one, so it is unknown and never retried
     on, only read again in case the name goes. After an inode-0 read, a later read that gives back
     the identity the first refused attempt found is only read again too, and ends as
@@ -7129,8 +7096,8 @@ def _log_refused_before_gone(
     elif vanished:
         log.warning(
             "the partially restored store at %s read as gone, which does not prove it removed, "
-            "after an earlier removal was refused, so the rollback checks it again after the "
-            "staging teardown: %s",
+            "after an earlier removal was refused, so the rollback tries it again by path after "
+            "the staging teardown: %s",
             dest_store_path,
             safe_exc(refused),
         )
@@ -7210,7 +7177,6 @@ def _finish_rollback(
     *,
     replaced: bool = False,
     unknown: bool = False,
-    vanished: bool = False,
 ) -> bool:
     """The rest of a failed :func:`_restore_blocking`'s rollback, run once after its staging
     teardown: :func:`_discard_partial_restore`, never on a placed store the rollback already
@@ -7218,12 +7184,8 @@ def _finish_rollback(
     Returns whether a file is still at ``dest_store_path``. Where ``replaced``, the retry read
     that file as another than the store this restore placed, so it may be another restore's: it
     is not unlinked here, and the line naming it says so. Where ``unknown``, the retry read inode
-    0, so whether the file there is still that store is not known, and the line says to check.
-    Where ``vanished``, the name read as gone, so a file there now may be this restore's store
-    or another restore's: it is only read, never unlinked here, and the line says to check."""
-    _discard_partial_restore(
-        None if store_removed or replaced or vanished else dest_store_path, written
-    )
+    0, so whether the file there is still that store is not known, and the line says to check."""
+    _discard_partial_restore(None if store_removed or replaced else dest_store_path, written)
     left = dest_store_path is not None and not store_removed and _still_there(dest_store_path)
     if left and spared_reason != _SPARE_ROLLBACK_FAILED:
         # At ERROR on every caller's path, since a note on the failure is not printed (BACKLOG
@@ -7237,7 +7199,7 @@ def _finish_rollback(
                 f"; the staged copy {spared_item} is kept, and holds the decrypted store: delete "
                 "the staged copy by hand"
             )
-        elif unknown or vanished:
+        elif unknown:
             beside = (
                 f"; the staged copy {spared_item} is kept beside it, may be a second name for "
                 "that file, and holds the decrypted store: delete the staged copy by hand, and "
@@ -7266,14 +7228,10 @@ def _finish_rollback(
         or left
     ):
         return left
-    # Where the name read as gone, the rollback did not remove the store; it found it gone.
-    gone = "found the placed store at %s gone" if vanished else "removed the placed store at %s"
     if _drop_staged_name(spared_item):
         log.warning(
-            "the failed restore's rollback "
-            + gone
-            + (" and removed" if vanished else " and")
-            + " its staged copy %s on a later attempt: neither is left to delete by hand",
+            "the failed restore's rollback removed the placed store at %s and its staged copy %s "
+            "on a later attempt: neither is left to delete by hand",
             dest_store_path,
             spared_item,
         )
@@ -7283,10 +7241,9 @@ def _finish_rollback(
     # (`_record_spare`).
     relabelled = _record_spare(spared_item, _SPARE_ROLLED_BACK)
     log.error(
-        "the failed restore's rollback "
-        + gone
-        + " only after its staging teardown, so the staged copy %s is the only decrypted copy of "
-        "it, kept unemptied%s: delete it by hand",
+        "the failed restore's rollback removed the placed store at %s only after its staging "
+        "teardown, so the staged copy %s is the only decrypted copy of it, kept unemptied%s: "
+        "delete it by hand",
         dest_store_path,
         spared_item,
         "" if relabelled else ", and its marker could not be relabelled",

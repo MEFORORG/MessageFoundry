@@ -13,16 +13,13 @@
   read again too, and where the name stays the rollback's later removal unlinks it by path.
   Where a read of `--to`, or the loop's own unlink of it, answers that the name is not there,
   which a share blip can answer while the store is still there, the store is not counted
-  removed: the rollback reads `--to` again after the staging teardown and never unlinks it by
-  path, and where a file is there it logs it at ERROR, at least where the failure is reported
-  as a refusal names it and asks the operator to check what is there before deleting anything.
-  A staged copy still spared after such a read has its name dropped before the staging teardown,
-  since dropping a name never empties the store it shares. Where that drop is refused, the copy
-  stays spared, so the teardown never truncates or removes it, under a `vanished-store` marker
-  saying it may be a second name for a store still at `--to` and is to be checked before anything
-  is deleted, and the ERROR line and the refusal name it. Where the refusal follows a rollback of
-  a placed store, which can remove a staged copy after the teardown spared it, it asks for the
-  staging directory with "if it is still there, delete it". Where `--to` reads with a known identity other than the one the first
+  removed: as after a refused unlink, the rollback unlinks `--to` by path after the staging
+  teardown and reads it again, and where a file is still there it logs it at ERROR, and at least
+  where the failure is reported as a refusal, the refusal names it and asks the operator to check
+  what is there before deleting anything. A staged copy still spared after such a read is
+  unspared, as after a removal, so the teardown removes or empties it where it can; one it cannot
+  remove that is still a second name for a store at `--to` it never truncates, and the refusal
+  names it. Where `--to` reads with a known identity other than the one the first
   refused attempt found, or, where that first read was inode 0, with any known identity, which
   then could not be compared, neither the loop nor the rest of the rollback unlinks it, and the
   store is not counted removed: the restore logs it at ERROR, and at least where the failure is
