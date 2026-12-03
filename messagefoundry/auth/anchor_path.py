@@ -12,12 +12,18 @@ anchor, from the volume root down, with each link spliced in and each link objec
 
 On a directory it counts only the rights that remove or rename an entry. Adding files is not one of
 them. That distinction is what lets ``C:\\`` and ``C:\\ProgramData`` pass as Windows ships them,
-while a directory granting delete-child to an untrusted principal refuses.
+while a directory granting delete-child to an untrusted principal refuses. On POSIX at least one
+case refuses on a write bit that may let another account add a name: the missing-entry rule
+:func:`posix_path_verdict` states, which is the one statement of that rule (vault BACKLOG #6063).
 
 The verdict is tri-state, like the file arm's:
 
 * ``True`` -- every object in the chain was read, and only trusted principals can replace anything.
-* ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain.
+* ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain,
+  or the walk found a condition it refuses without confirming that: at least, on POSIX, the
+  missing-entry rule, and a file the path continues past that is not a regular file or carries a
+  group or other write bit. Such a finding is marked ``unconfirmed`` (:class:`ChainFinding`). An
+  owner finding on a file the path continues past stays confirmed.
 * ``None`` -- nothing was found insecure, but something could not be read or described.
 
 A definite ``False`` anywhere beats ``None``: the walk evaluates every object it reached, even
@@ -77,7 +83,12 @@ class ChainFinding:
     ``mount`` marks a POSIX finding that a mount's type is outside :data:`POSIX_TRUSTED_FS`, or
     could not be read, so the fix text can say that no location below it passes. A type that could
     not be read names the first object the walk reached, ``/`` on a host with no mount table, where
-    no path's type can be read. ``fstype`` is the mount's type, empty where it could not be read."""
+    no path's type can be read. ``fstype`` is the mount's type, empty where it could not be read.
+    ``unconfirmed`` marks a definite finding the check refuses without confirming that anyone can
+    replace the anchor through it (vault BACKLOG #6063): the missing-entry rule
+    :func:`posix_path_verdict` states, and the type and write-bit findings on a file the path
+    continues past, which the open does not reach as the anchor. The owner finding on such a file
+    is not marked. A message shows a marked finding apart from the replaceable ones."""
 
     path: str
     kind: str
@@ -88,6 +99,7 @@ class ChainFinding:
     writable: bool = False
     mount: bool = False
     fstype: str = ""
+    unconfirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,8 +109,10 @@ class PathVerdict:
     ``engine`` names the account the check trusted as the engine's own, for the message: the
     verdict depends on it, so a check run by another account can answer differently.
 
-    ``regular_file`` is the physical path of the regular file the POSIX walk reached, with links
-    and ``..`` resolved as the kernel resolves them, or ``None`` where it reached none."""
+    ``regular_file`` is the physical path of the regular file the POSIX path names, with links
+    and ``..`` resolved as the kernel resolves them, or ``None`` where it names none. That
+    includes a path that continues past a regular file, a trailing ``/`` or ``/.`` included: the
+    walk reached that file, but the open does not, so this is ``None`` there."""
 
     ok: bool | None
     findings: tuple[ChainFinding, ...] = ()
@@ -1101,7 +1115,8 @@ def _posix_owner_finding(
 def _posix_folder_write_finding(obj: str, st: PosixStat) -> ChainFinding | None:
     """The chain rule's write finding for one folder: no group or other write bit, unless it is
     sticky. In a sticky folder only an entry's owner can replace it, so the rule then judges the
-    entry below by its own owner instead (:func:`posix_path_verdict`)."""
+    entry below by its own owner instead, and a missing entry below by the missing-entry rule
+    :func:`posix_path_verdict` states."""
     if st.mode & 0o022 and not st.mode & stat.S_ISVTX:
         return ChainFinding(obj, DIRECTORY, True, "group or others can write to it", writable=True)
     return None
@@ -1111,8 +1126,9 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
     """The chain rule's findings for ``path`` judged as one folder in a chain, from its own
     ``lstat`` result ``st``: it must be a directory, not a link, owned by root or the engine (only
     root when the engine runs as root), and carry no group or other write bit unless it is sticky.
-    The rule's other parts are left to the caller: the file system type check, and the owner of the
-    entry below a sticky folder, which the caller vets as an object in its own right. An empty list
+    The rule's other parts are left to the caller, at least the file system type check, the owner
+    of the entry below a sticky folder, which the caller vets as an object in its own right, and
+    the missing-entry rule :func:`posix_path_verdict` states (vault BACKLOG #6063). An empty list
     means the folder passes. :func:`posix_path_verdict` applies the same owner and write tests."""
     if not stat.S_ISDIR(st.mode):
         return [ChainFinding(path, DIRECTORY, True, "it is not a directory")]
@@ -1122,6 +1138,29 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
         _posix_folder_write_finding(path, st),
     )
     return [finding for finding in found if finding is not None]
+
+
+#: The reason a POSIX finding gives where a path continues past a file. Every such reason starts
+#: with it, so a message can find each one (vault BACKLOG #6063).
+PAST_A_FILE = "the path continues past a file"
+#: The reason where only ``.`` names follow the file, which a trailing ``/`` or ``/.`` gives, in
+#: the path or in a link target on it. The walk cannot tell which of those it was.
+TRAILING_AFTER_A_FILE = f"{PAST_A_FILE}: a '/' or '/.' follows it"
+#: The reason of the missing-entry rule's finding (:func:`posix_path_verdict`). It says what the
+#: check saw, and that it did not confirm anyone can add the name.
+MISSING_ENTRY = (
+    "it does not exist, and the folder that would hold it is sticky and carries a group or other "
+    "write bit, so another account may be able to create it there; the check did not confirm that "
+    "any can"
+)
+
+
+def _posix_names(text: str) -> list[str]:
+    """The names in a POSIX path or link target, with a trailing ``/`` read as a trailing ``.``:
+    the kernel opens no file through ``file/``, as through ``file/.``, so the walk must not drop
+    it (vault BACKLOG #6063)."""
+    names = [c for c in text.split("/") if c]
+    return [*names, "."] if names and text.endswith("/") else names
 
 
 def posix_path_verdict(
@@ -1142,6 +1181,25 @@ def posix_path_verdict(
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
     in the chain is owned by a trusted uid. The anchor must be a regular file with no group or other
     write bit. A link's own mode means nothing, and its owner counts only through the sticky rule.
+
+    **The missing-entry rule** (vault BACKLOG #6063). This is its one statement; other text links
+    here. A named entry is a definite finding when all of these hold: the folder that would hold it
+    is sticky and carries a group or other write bit, this walk's own ``lstat`` of that entry
+    raised ``FileNotFoundError`` (``ENOENT``), and a name other than ``.`` follows it in the path,
+    or none does. Where only ``.`` names follow it (``name/`` or ``name/.``), nothing created there
+    opens as a file, so it stays indeterminate: the ``.`` exception. Every other read that fails,
+    at least a failed re-read of the parent after ``..``, and an entry missing from a folder the
+    rule does not name, stays indeterminate. The rule covers only what this walk's read saw: an
+    entry removed after the walk read it is not refused by it. The finding is ``unconfirmed``: the
+    write bit stands in for the right to add a name, which also needs search, and at least a mode
+    such as ``1722`` or a read-only mount can leave no account able to add one. Its unread finding
+    follows it too, for a caller that keeps only that.
+
+    A path that continues past a file is indeterminate (:data:`PAST_A_FILE`), a trailing ``/`` or
+    ``/.`` included (:data:`TRAILING_AFTER_A_FILE`), and the file's own findings are still made.
+    Those made after the file, that it is not a regular file or has a write bit, are
+    ``unconfirmed``, since the open does not reach that file as the anchor. The owner finding, made
+    when the file is visited, stays confirmed.
 
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
@@ -1184,7 +1242,7 @@ def posix_path_verdict(
                 )
             )
 
-    todo = [c for c in path.split("/") if c]
+    todo = _posix_names(path)
     cur = "/"
     hops = 0
     regular: str | None = None
@@ -1216,25 +1274,31 @@ def posix_path_verdict(
         writable = _posix_folder_write_finding(cur, cur_st)
         if writable is not None:
             findings.append(writable)
-        elif (
-            cur_st.mode & 0o022
-            and child_st is not None
-            and child_st.uid not in trusted
-            and stat.S_ISLNK(child_st.mode)
-        ):
-            # In a sticky folder the entry's owner decides who can replace it, so the finding
-            # names the entry, never the shared folder: the fix belongs on the entry. A folder or
-            # file entry gets the same finding from its own owner test when it is visited.
-            findings.append(
-                ChainFinding(
-                    child,
-                    LINK,
-                    True,
-                    f"it is owned by uid {child_st.uid}, not root or the engine, and sits in "
-                    f"{cur!r}, which others can write to",
-                    owner=True,
+        elif cur_st.mode & 0o022:
+            # A sticky folder others can write. The entry's owner decides who can replace it, so
+            # each finding names the entry, never the shared folder: the fix belongs on the entry.
+            if isinstance(missing, FileNotFoundError) and (not todo or any(c != "." for c in todo)):
+                # The missing-entry rule this function's docstring states.
+                findings.append(
+                    ChainFinding(
+                        child, DIRECTORY if todo else FILE, True, MISSING_ENTRY, unconfirmed=True
+                    )
                 )
-            )
+            elif (
+                child_st is not None and child_st.uid not in trusted and stat.S_ISLNK(child_st.mode)
+            ):
+                # A folder or file entry gets the same finding from its own owner test when it is
+                # visited.
+                findings.append(
+                    ChainFinding(
+                        child,
+                        LINK,
+                        True,
+                        f"it is owned by uid {child_st.uid}, not root or the engine, and sits in "
+                        f"{cur!r}, which others can write to",
+                        owner=True,
+                    )
+                )
         if child_st is None:
             # Checked after the directory, so a writable directory is still reported.
             findings.append(ChainFinding(child, PATH, False, f"it could not be read: {missing}"))
@@ -1257,25 +1321,39 @@ def posix_path_verdict(
                     ChainFinding(child, LINK, False, f"the link could not be read: {exc}")
                 )
                 break
-            todo = [c for c in target.split("/") if c] + todo
+            todo = _posix_names(target) + todo
             continue
         if stat.S_ISDIR(child_st.mode):
             visit(child, child_st, DIRECTORY)
             cur, cur_st = child, child_st
             continue
         visit(child, child_st, FILE)
-        if any(c != "." for c in todo):
-            findings.append(ChainFinding(child, FILE, False, "the path continues past a file"))
-        elif not stat.S_ISREG(child_st.mode):
-            findings.append(ChainFinding(child, FILE, True, "it is not a regular file"))
+        # Independent tests, so an indeterminate finding never hides a definite one. Any name
+        # left, ``.`` included, continues past the file: the kernel opens no file through
+        # ``file/.``. A finding made here on such a path is unconfirmed (the docstring says why).
+        past = bool(todo)
+        if past:
+            trailing = all(c == "." for c in todo)
+            reason = TRAILING_AFTER_A_FILE if trailing else PAST_A_FILE
+            findings.append(ChainFinding(child, FILE, False, reason))
+        if not stat.S_ISREG(child_st.mode):
+            findings.append(
+                ChainFinding(child, FILE, True, "it is not a regular file", unconfirmed=past)
+            )
         else:
-            regular = child
             if child_st.mode & 0o022:
                 findings.append(
                     ChainFinding(
-                        child, FILE, True, "group or others can write to it", writable=True
+                        child,
+                        FILE,
+                        True,
+                        "group or others can write to it",
+                        writable=True,
+                        unconfirmed=past,
                     )
                 )
+            if not past:
+                regular = child
         break
     else:
         # The components ran out on a directory: the anchor is not a file.

@@ -81,7 +81,15 @@ from messagefoundry.parsing.x12.interchange import X12FrameReader  # noqa: E402
 from messagefoundry.store import MessageStatus  # noqa: E402
 from messagefoundry.transports.framing import STX_ETX_CODEC, FrameDecoder, FrameError  # noqa: E402
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT  # noqa: E402
-from scripts.security.dast_auth_sweep import _run, annotation_level  # noqa: E402
+from scripts.security.dast_auth_sweep import (  # noqa: E402
+    COULD_NOT_MEASURE,
+    _run,
+    annotation_level,
+    fail_closed,
+    unwritten_verdict,
+    withdraw_verdict,
+    write_receipt,
+)
 from scripts.security.dast_ingress_target import (  # noqa: E402
     CANARY_DETECTOR,
     PLANES,
@@ -1297,32 +1305,45 @@ def main(argv: list[str] | None = None) -> int:
     receipt["profile"] = args.profile
     try:
         code, messages = evaluate(receipt, policy)
-        verdict = {0: "PASS", 1: "FINDINGS", 2: "COULD NOT MEASURE (fail closed)"}[code]
-        receipt["verdict"] = verdict
-        lines = receipt_lines(receipt, verdict)
-    except (KeyError, TypeError, ValueError) as exc:
+        receipt["verdict"] = {0: "PASS", 1: "FINDINGS", 2: COULD_NOT_MEASURE}[code]
+        lines = receipt_lines(receipt, receipt["verdict"])
+    except Exception as exc:  # noqa: BLE001 - every could-not-measure path must be 2, never 1
         # A policy missing a nested key must not escape as a traceback: that exits 1, the FINDINGS
         # code, and the CI canary loop would read it as a detection.
         print(
             f"::error::{_PREFIX}: cannot evaluate the run: {exc!r} (fail closed)", file=sys.stderr
         )
         return 2
-    print("\n".join(lines))
-    if args.summary is not None:
-        try:
-            with args.summary.open("a", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-        except OSError as exc:
-            print(f"::warning::{_PREFIX}: could not write the step summary: {exc}", file=sys.stderr)
-    level = annotation_level(canary=args.canary, code=code)
-    for message in messages:
-        print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
-    if args.receipt is not None:
-        try:
-            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        except OSError as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            return 2
+    # The receipt is written BEFORE any verdict is reported, as dast_auth_sweep's receipt-first
+    # note says (BACKLOG #8278). ASCII JSON, so a lone surrogate in the receipt
+    # is escaped and cannot fail the write on encoding.
+    written = args.receipt is None or write_receipt(
+        args.receipt, receipt, _PREFIX, ensure_ascii=True
+    )
+    if not written:
+        code = 2
+        lines = receipt_lines(receipt, unwritten_verdict(receipt["verdict"]))
+    try:
+        print("\n".join(lines))
+        if args.summary is not None:
+            try:
+                with args.summary.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+            except OSError as exc:
+                print(
+                    f"::warning::{_PREFIX}: could not write the step summary: {exc}",
+                    file=sys.stderr,
+                )
+        level = annotation_level(canary=args.canary, code=code)
+        for message in messages:
+            print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - a raise here, after the receipt, must be 2, not 1
+        # Exit 1 with a receipt on disk is what the canary loop accepts as a detection.
+        # The receipt first: the annotation is best effort, and must not be able to skip it.
+        if args.receipt is not None and written:
+            withdraw_verdict(args.receipt, receipt, _PREFIX, ensure_ascii=True)
+        fail_closed(_PREFIX, "reporting the run failed", exc)
+        return 2
     return code
 
 

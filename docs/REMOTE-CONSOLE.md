@@ -32,6 +32,17 @@ configure TLS. (`[api].host` was the old spelling; [ADR
 0118](adr/0118-secure-by-default-security-configuration-section.md) moved the bind/console/origin
 switches to `[security]` and setting them in `[api]` is now **refused at config load**.)
 
+**On a Windows service, the address and port it binds are the installer's `-ListenHost` and
+`-Port`.** `install-service.ps1` registers the service with `serve --host <ListenHost> --port
+<Port>`, defaults `127.0.0.1` and `8765`, and those flags override `[security].listen_address` and
+`[api].port`, so editing the TOML does not move the bind. Re-run `install-service.ps1` with the
+arguments you installed with, plus `-ListenHost` set to the bind address, such as
+`-ListenHost 10.0.0.12` ([`SERVICE.md`](SERVICE.md#install)). The re-run stops the service and
+does not start it again, but if the stop times out it only warns and reconfigures the service while
+it runs, and the running engine keeps its old bind. So restart the service afterwards and confirm
+it binds the new address. Every TLS rule below applies to an off-box
+`--host` as it does to `listen_address`.
+
 ### How hard is the TLS requirement?
 
 **For the browser console, absolute.** An off-loopback `/ui` bind without an operator certificate is refused at
@@ -369,7 +380,7 @@ mTLS here is **transport authentication only** unless you also populate
 | Engine won't start: `refusing to serve a PLAINTEXT proxy-to-engine hop on the non-loopback API bind host …` | Option B with no `tls_cert_file` on a bind that is not loopback. The refusal names both ways out; [SECURITY.md, Plaintext proxy hop](SECURITY.md#plaintext-proxy-hop) explains them. |
 | Engine won't start: `refusing to serve the browser ops dashboard … without an operator certificate` | An off-loopback `/ui` bind without one. The engine would still encrypt the hop on its generated self-signed placeholder, but no trust store vouches for that certificate, so the browser surface refuses it. Configure `tls_cert_file` (Option A), or Option B with the engine kept on loopback behind a proxy on the same machine. `--allow-insecure-bind` does **not** cover `/ui`. |
 | Engine won't start: `…serve_web_console=true needs the web console package` | Install `messagefoundry-webconsole` (or set `serve_web_console = false` for a JSON-only engine). |
-| Engine won't start: `refusing to serve … on non-loopback host` | An off-loopback `[security].listen_address` without an operator certificate on the JSON API. The engine would serve the placeholder there too, and refuses it for the same reason. Same fix as above. |
+| Engine won't start: `refusing to serve … on non-loopback host` | An off-loopback bind (`[security].listen_address`, or on a service the installer's `-ListenHost`) without an operator certificate on the JSON API. The engine would serve the placeholder there too, and refuses it for the same reason. Same fix as above. |
 | Engine won't start: `refusing to serve the API with in-process TLS on non-loopback host … performs NO certificate revocation check` | The [API revocation gate](SECURITY.md#api-revocation-gate). Set `MEFOR_TLS_REVOCATION_ATTESTED=1` in the **service environment** (not the TOML), or move to Option B with the engine on loopback and let the proxy do revocation. |
 | Engine won't start: `refusing to serve on a … PHI instance … behind an upstream TLS terminator … without: [api].proxy_intra_service_auth …` | The Posture-B attestation gate on Option B. Declare **both** `[api].proxy_intra_service_auth` (`mtls`/`network`/`shared_secret`) and `[api].proxy_tls_min_version` (`1.2`/`1.3`) — see Option B's block. It fires on a PHI instance under `enforcement = enforce` with an off-loopback bind; the loopback-behind-a-proxy variant warns instead. |
 | Signed in, but every route returns `403` with `X-MFA-Required: 1` | `[security].require_mfa` is on (the default) and this account hasn't enrolled a factor. Enrol a factor at `/ui/account`: TOTP first, or a passkey the browser stores as discoverable. A local account the requirement covers cannot change its password until it holds one of those: the engine answers `enrol an authenticator app first`. A directory account may enrol either ([the order](SECURITY.md#webauthn-passkeys-wp-14b-adr-0068)). Until then, the console answers most pages with a redirect, usually to `/ui/mfa`. That page sends an account with no factor on to `/ui/account` to enrol. The account and enrolment pages serve the session meanwhile. |

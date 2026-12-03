@@ -512,10 +512,22 @@ async def test_a_server_claim_that_opens_every_row_releases_nothing(
     assert released == []
 
 
-@_SERVER
+def _bare_server_store(backend: str) -> Any:
+    """A server store built with no pool, settings or cipher: any statement the claim tried to run
+    would fail on a missing attribute, so only a refusal made first raises ``ValueError``."""
+    if backend == "postgres":
+        from messagefoundry.store.postgres import PostgresStore  # noqa: PLC0415
+
+        return PostgresStore.__new__(PostgresStore)
+    from messagefoundry.store.sqlserver import SqlServerStore  # noqa: PLC0415
+
+    return SqlServerStore.__new__(SqlServerStore)
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
 async def test_a_server_claim_refuses_a_negative_limit(backend: str) -> None:
     """The server claims refuse a negative limit before any statement runs, as SQLite does."""
-    store = _server_store(backend, [])
+    store = _bare_server_store(backend)
     with pytest.raises(ValueError, match="limit"):
         await store.claim_ready(-1, stage="ingress", channel_id=_LANE)
     with pytest.raises(ValueError, match="limit"):

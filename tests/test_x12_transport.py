@@ -17,6 +17,7 @@ import pytest
 
 from messagefoundry.config.models import ConnectorType, ContentType, Destination, Source
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.tls_policy import HopPosture
 from messagefoundry.config.wiring import (
     X12,
     ConnectionSpec,
@@ -459,7 +460,14 @@ async def test_x12_inbound_listener_not_connect_gated(tmp_path: Path) -> None:
                 "OB_X12", ConnectionSpec(ConnectorType.X12, {"host": "ok.org", "port": 5000})
             )
         )
-        runner = RegistryRunner(reg, store, egress=EgressSettings(allowed_tcp=["ok.org:5000"]))
+        # A non-enforcing posture, as serve stamps at [security].enforcement = warn: unstamped, the
+        # cleartext off-box outbound is refused (BACKLOG #4527), which this test is not about.
+        runner = RegistryRunner(
+            reg,
+            store,
+            egress=EgressSettings(allowed_tcp=["ok.org:5000"]),
+            hop_posture=HopPosture(enforcing=False),
+        )
         runner.build_check(runner.registry)  # no raise — listener not gated, dest allowed
     finally:
         await store.close()

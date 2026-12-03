@@ -509,7 +509,9 @@ class AiBroker:
                 "no escape. Use an https endpoint."
             )
         if scheme != "https":
-            raise AiBrokerError(f"[ai].endpoint must be https, got scheme {scheme!r}")
+            from messagefoundry.urlscreen import setting_must_be  # BACKLOG #5111
+
+            raise AiBrokerError(setting_must_be("[ai].endpoint", "https"))
         refuse_url_credentials(endpoint, "[ai].endpoint", use="[ai].api_key", error=AiBrokerError)
         if not api_key:
             raise AiBrokerError(

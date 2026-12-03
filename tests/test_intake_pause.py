@@ -577,7 +577,9 @@ async def test_a_paused_database_source_does_not_poll(monkeypatch: pytest.Monkey
             name="IB_DB",
             type=ConnectorType.DATABASE,
             settings={
-                "server": "db.example",
+                # Loopback: unstamped, an off-box generic-ODBC hop with no TLS keyword is refused
+                # at construction (BACKLOG #4527), which is not this test's subject.
+                "server": "127.0.0.1",
                 "dialect": "generic",
                 "odbc_driver": "PostgreSQL Unicode",
                 "poll_statement": "SELECT 1",

@@ -1325,7 +1325,8 @@ class _GenesisPgConn:
         self.inserted.append(args)
         return 1
 
-    def transaction(self) -> Any:
+    def transaction(self, *, isolation: str | None = None) -> Any:
+        # The append's transaction names its isolation (BACKLOG #5737 item 1); this fake runs none.
         return contextlib.nullcontext()
 
 

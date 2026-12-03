@@ -17,6 +17,7 @@ import importlib.util
 import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -941,3 +942,25 @@ def test_the_only_by_path_load_is_pr_state() -> None:
     loads = call_sites(ast.parse(source), "_load", bare_only=True)
     assert len(loads) == 1 and ast.unparse(loads[0].args[1]) == "_HERE / 'pr_state.py'"
     assert source.count("exec_module(") == 1 and source.count("spec_from_file_location(") == 1
+
+
+def test_claim_adjudicates_glyph_vocabulary_is_this_scripts_own() -> None:
+    """``claim-adjudicate.ps1`` restates this banner grammar rather than load it (BACKLOG #5480 item
+    9: sharing it would make a PowerShell tool load a Python module), so its status and decoration
+    sets are held equal to these. Here, not beside the script's own tests, because it needs neither
+    pwsh nor Windows."""
+    text = (_ROOT / "scripts" / "coord" / "claim-adjudicate.ps1").read_text(encoding="utf-8")
+
+    def points(pattern: str) -> set[str]:
+        return {chr(int(h, 16)) for h in re.findall(pattern, text)}
+
+    assert points(r"\$CLOSED_GLYPH\[\[char\]::ConvertFromUtf32\((0x[0-9A-Fa-f]+)\)\]") == set(
+        oa._CLOSED_GLYPHS
+    )
+    assert points(r"\$OPEN_GLYPH\[\[char\]::ConvertFromUtf32\((0x[0-9A-Fa-f]+)\)\]") == set(
+        oa._OPEN_GLYPHS
+    )
+    decoration = re.search(r"(?m)^\$DECORATION_CODEPOINTS = @\(([^)]*)\)", text)
+    assert decoration is not None, "claim-adjudicate.ps1 has no $DECORATION_CODEPOINTS list"
+    listed = {chr(int(h, 16)) for h in re.findall(r"0x[0-9A-Fa-f]+", decoration.group(1))}
+    assert listed == set(oa._DECORATION)
