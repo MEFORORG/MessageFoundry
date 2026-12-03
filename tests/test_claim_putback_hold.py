@@ -22,7 +22,14 @@ from typing import Any
 
 import pytest
 
+from messagefoundry.config.models import BuildupThreshold, ConnectorType, OrderingMode
 from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.wiring import (
+    ConnectionSpec,
+    InboundConnection,
+    OutboundConnection,
+    Registry,
+)
 from messagefoundry.pipeline.stage_dispatcher import HoldResult
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore, Stage
@@ -33,6 +40,7 @@ from tests.test_backlog1611_inflight_watch import (
     _fast_backoffs,
     _inflight_at,
     _record_handoffs,
+    _RecordingSink,
     _registry,
     _until,
 )
@@ -179,6 +187,98 @@ async def test_a_fenced_ref_ends_the_hold_superseded_with_no_retry(
     )
     assert held is HoldResult.SUPERSEDED
     assert calls == {"reschedule_claimed": 1, "repend_held": 1, "sleep": 0}
+
+
+def _paging_registry(tmp_path: Path, *, unordered: bool) -> Registry:
+    """``_registry``'s graph, with outbound ``OB`` unordered when asked, and every lane paged at a
+    pending depth of one, so the check's outcome needs no clock."""
+    inbox, outdir = tmp_path / "in", tmp_path / "out"
+    inbox.mkdir(exist_ok=True)
+    outdir.mkdir(exist_ok=True)
+    reg = Registry()
+    reg.add_inbound(
+        InboundConnection(
+            "IB",
+            ConnectionSpec(
+                ConnectorType.FILE,
+                {"directory": str(inbox), "pattern": "*.hl7", "poll_seconds": 0.05},
+            ),
+            router="r",
+        )
+    )
+    reg.add_outbound(
+        OutboundConnection(
+            "OB",
+            ConnectionSpec(ConnectorType.FILE, {"directory": str(outdir)}),
+            ordering=OrderingMode.UNORDERED if unordered else None,
+            buildup=_DEPTH_ONE,
+        )
+    )
+    reg.add_router("r", lambda m: ["h"])
+    reg.add_handler("h", lambda m: [])
+    return reg
+
+
+_DEPTH_ONE = BuildupThreshold(max_depth=1, max_oldest_seconds=None)
+
+
+@pytest.mark.parametrize("error", [TypeError, OSError], ids=["engine_route_c", "store_route_b"])
+@pytest.mark.parametrize(
+    ("path", "stage", "lane"),
+    [
+        ("router", Stage.INGRESS, "IB"),
+        ("transform", Stage.ROUTED, "IB"),
+        ("delivery_fifo", Stage.OUTBOUND, "OB"),
+        ("delivery_unordered", Stage.OUTBOUND, "OB"),
+    ],
+)
+async def test_an_always_failing_row_pages_on_every_claim_path(
+    store: MessageStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    stage: Stage,
+    lane: str,
+    error: type[Exception],
+) -> None:
+    """Design item 4 (decision C4's condition): a row whose open step always fails with an engine
+    error (route c) or a store read error (route b) is set aside by every per-lane claim, which then
+    returns nothing. The worker's empty-claim branch is the only place it reaches, so the
+    rate-limited build-up check runs there too, and the lane pages ``queue_buildup``. The row is
+    never dead-lettered. The fault is injected at ``_outbox_item_from_row`` for ``stage`` only."""
+    _fast_backoffs(monkeypatch)
+    real = store._outbox_item_from_row
+
+    async def failing(row: Any) -> Any:
+        if row["stage"] == stage.value:
+            raise error("simulated open failure")
+        return await real(row)
+
+    monkeypatch.setattr(store, "_outbox_item_from_row", failing)
+    sink = _RecordingSink()
+    runner = RegistryRunner(
+        _paging_registry(tmp_path, unordered=path == "delivery_unordered"),
+        store,
+        claim_mode="per_lane",
+        alert_sink=sink,
+        buildup_default=_DEPTH_ONE,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    if stage is Stage.OUTBOUND:
+        await store.enqueue_message(channel_id="IB", raw=RAW, deliveries=[("OB", "MSH|one")])
+    else:
+        await store.enqueue_ingress(channel_id="IB", raw=RAW)
+    await runner.start()
+    try:
+        runner.notify_work()
+
+        async def paged() -> bool:
+            return any(name == lane for name, _depth, _age in sink.buildup)
+
+        await _until(paged)
+        assert "dead" not in await _statuses(store, stage)
+    finally:
+        await runner.stop()
 
 
 def test_every_engine_per_lane_claim_passes_a_held_out_list() -> None:

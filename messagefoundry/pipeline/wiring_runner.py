@@ -2671,6 +2671,9 @@ class RegistryRunner:
         self._pooled_buildup_at: dict[str, float] = {}
         # Vault BACKLOG #2770: the log backoff for a failing delivery alert check, per check and lane.
         self._delivery_alert_check_runs: dict[str, FailureRun] = {}
+        # BACKLOG #5723 item 4: when each per-lane worker's held-lane page check last read its
+        # (stage, lane), so the check gates the pending_depth read itself (approval change 6).
+        self._lane_page_checked_at: dict[str, float] = {}
         # Vault BACKLOG #2756: the log backoff for a pre-send store read fault, per lane.
         self._store_read_fault_runs: dict[str, FailureRun] = {}
         self._singleton_for_stage: dict[Stage, asyncio.Event] = {
@@ -11861,6 +11864,8 @@ class RegistryRunner:
                 if not items:
                     faults.healthy()
                     self._empty_claims.record_empty(woken=woken)  # B11 wall #3
+                    # #5723 item 4: a claim that set its rows aside returns nothing, so page here.
+                    await self._held_lane_page_check("delivery", name, Stage.OUTBOUND)
                     woken = await self._wait_for_work(wait_ev)
                     continue
                 for i, item in enumerate(items):
@@ -11904,6 +11909,9 @@ class RegistryRunner:
                         await self._release_tail_on_stop("delivery", name, claimed[i + 1 :])
                         return
                 claimed.clear()  # #1844: resolved, before anything else in the pass can raise
+                # #5723 item 4: every pass, since an unordered claim can set one row aside each pass
+                # while its other rows deliver, and so never reach a failed send's check.
+                await self._held_lane_page_check("delivery", name, Stage.OUTBOUND)
                 faults.healthy()
             except asyncio.CancelledError:
                 raise
@@ -11927,6 +11935,8 @@ class RegistryRunner:
                     return  # stopped while holding them: they stay INFLIGHT for the next start
                 claimed.clear()
                 holding.refs.clear()
+                if held is HoldResult.LANDED:  # #5723 item 4: the rows count as pending now
+                    await self._held_lane_page_check("delivery", name, Stage.OUTBOUND)
                 if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                     return
 
@@ -13138,6 +13148,8 @@ class RegistryRunner:
                 if not items:
                     faults.healthy()
                     self._empty_claims.record_empty(woken=woken)  # B11 wall #3
+                    # #5723 item 4: a claim that set its rows aside returns nothing, so page here.
+                    await self._held_lane_page_check("router", name, Stage.INGRESS)
                     woken = await self._wait_for_work(wait_ev)
                     continue
                 gate = await self._log_gate_after_claim("router", name, claimed, faults, fence)
@@ -13182,6 +13194,8 @@ class RegistryRunner:
                     return  # stopped while holding them: they stay INFLIGHT for the next start
                 claimed.clear()
                 holding.refs.clear()
+                if held is HoldResult.LANDED:  # #5723 item 4: the rows count as pending now
+                    await self._held_lane_page_check("router", name, Stage.INGRESS)
                 if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                     return
 
@@ -13655,6 +13669,50 @@ class RegistryRunner:
                     log, "response build-up check for loopback %r", name, level=logging.WARNING
                 )
 
+    async def _held_lane_page_check(self, worker: str, name: str, stage: Stage) -> None:
+        """Page a per-lane FIFO or unordered lane whose rows a claim keeps setting aside (BACKLOG
+        #5723 item 4, decision C4's condition). A row whose open step always fails with a fault that
+        is not the row's (route b) or an engine error (route c) is set aside by the claim, which then
+        returns nothing, so the worker reaches only its empty-claim branch, or its except arm once
+        a re-pend lands, and never the success path's own check. The router, transform and delivery
+        workers call this from both places, and the delivery worker at the end of every pass too,
+        since an unordered lane can set one row aside each pass while its others deliver.
+
+        Rate-limited per ``(stage, lane)`` to :data:`_BUILDUP_CHECK_INTERVAL` before any store read,
+        so the ``pending_depth`` read itself is bounded, not only the alert (approval change 6). On
+        the leader only, as the response worker checks (BACKLOG #5727): a fenced claim on a node
+        that no longer leads returns nothing too. A diagnostic: a failed read never escapes into the
+        worker's fault arm. An outbound lane runs :meth:`_delivery_failure_alert_checks` (buildup and
+        stall); any other lane its build-up check against the global default, logged through a
+        per-lane :class:`~messagefoundry.log_backoff.FailureRun` as the response worker's is."""
+        key = f"{stage.value}:{name}"
+        now = time.time()
+        if now - self._lane_page_checked_at.get(key, 0.0) < _BUILDUP_CHECK_INTERVAL:
+            return
+        if not self._coordinator.is_leader():
+            return
+        self._lane_page_checked_at[key] = now
+        if stage is Stage.OUTBOUND:
+            await self._delivery_failure_alert_checks(name)
+            return
+        run_key = f"{worker}-buildup:{name}"
+        try:
+            await self._maybe_alert_buildup(
+                name, stage=stage.value, threshold=self._buildup_default
+            )
+        except Exception as exc:  # noqa: BLE001 -- a diagnostic; see the docstring
+            stand_in = _RedactedFault(safe_exc(exc)).with_traceback(exc.__traceback__)
+            failures = self._delivery_alert_check_runs.get(run_key, FailureRun())
+            self._delivery_alert_check_runs[run_key] = failures.record(
+                log, stand_in, "%s build-up check failed for lane %r", worker, name
+            )
+        else:
+            open_run = self._delivery_alert_check_runs.pop(run_key, None)
+            if open_run is not None:
+                open_run.clear(
+                    log, "%s build-up check for lane %r", worker, name, level=logging.WARNING
+                )
+
     @_records_worker_death("response")
     @_reply_step_boundary
     async def _process_response_item(
@@ -13884,6 +13942,8 @@ class RegistryRunner:
                 if not items:
                     faults.healthy()
                     self._empty_claims.record_empty(woken=woken)  # B11 wall #3
+                    # #5723 item 4: a claim that set its rows aside returns nothing, so page here.
+                    await self._held_lane_page_check("transform", name, Stage.ROUTED)
                     woken = await self._wait_for_work(wait_ev)
                     continue
                 gate = await self._log_gate_after_claim("transform", name, claimed, faults, fence)
@@ -13952,6 +14012,8 @@ class RegistryRunner:
                     return  # stopped while holding them: they stay INFLIGHT for the next start
                 claimed.clear()
                 holding.refs.clear()
+                if held is HoldResult.LANDED:  # #5723 item 4: the rows count as pending now
+                    await self._held_lane_page_check("transform", name, Stage.ROUTED)
                 if await self._stop_or_sleep(_WORKER_ERROR_BACKOFF_SECONDS):
                     return
 
