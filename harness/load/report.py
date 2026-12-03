@@ -672,8 +672,8 @@ def _reconcile(
     # rows also lowers them, so final - baseline is no longer a run total: it can go negative (read
     # as a huge intake "loss") or, once the counters regrow past the baseline, look plausible while
     # undercounting. No intake or delivery verdict rests on it (BACKLOG #5574). The whole sample run
-    # is read, not only its two ends, so a reset hidden by regrowth is still seen. At least this
-    # misses a restart of one shard of a cluster whose summed counters and max uptime kept rising.
+    # is read, not only its two ends, so a reset hidden by regrowth is still seen. `_counter_reset`
+    # names what it still misses.
     # The dead-ACK-path signature computed above still proves a loss here.
     reset = _counter_reset(poller)
     if reset is not None:
@@ -914,13 +914,35 @@ def _reconcile(
 
 def _counter_reset(poller: EnginePoller) -> str | None:
     """Name the first step between consecutive samples (the baseline is the first, the final the
-    last) where ``read`` or ``written`` went backwards, or where the engine's uptime is shorter than
-    the harness's own monotonic time since the previous sample -- it started after that sample.
+    last) where an engine's process id changed, where ``read`` or ``written`` went backwards, or
+    where the engine's uptime is shorter than the time since the previous sample -- it started
+    after that sample.
 
-    Uptime is compared to the elapsed gap rather than to the previous uptime because the engine
-    derives uptime from the wall clock, so a clock step back is not a restart. At least a restart
-    of one shard whose summed counters and max uptime kept rising is missed here."""
+    The process id is the direct restart signal: a restart is a new process. The uptime test is
+    kept beside it for a restarted process that drew the same id again.
+
+    The uptime test reads only the time the ``/status`` reads bound. The engine takes its uptime
+    at some instant inside the request, and a reply can arrive long after it, so the time between
+    two sample STAMPS overstates what uptime must have grown by. Seen on windows-2025 CI (run
+    47196070802): a connscale step's engine, one ``serve`` process that nothing respawns, read
+    0.9 s of uptime 2.2 s after the previous stamp, counters intact. So uptime is compared with the
+    time from the previous sample's last ``/status`` reply to this sample's first request. That
+    window is taken on the monotonic clock and on this process's wall clock, and the smaller is
+    used, because the engine derives uptime from the wall clock
+    (:class:`messagefoundry.api.models.EngineInfo`): on a shared clock, a step back between the two
+    reads shrinks both alike. A fake sample without those stamps falls back to the stamp gap.
+
+    At least these are still missed or misread: a restart that drew its old id again with an
+    uptime past that window, or straddling two samples whose reads overlapped; a restart of one
+    engine shard that drew its old id again while the summed counters and max uptime kept rising;
+    a clock step that lands inside a ``/status`` request and is larger than the engine's age; and
+    any step on a remote engine's own host larger than its age."""
     for prev, cur in pairwise(poller.samples):
+        if prev.pids and cur.pids and prev.pids != cur.pids:
+            return (
+                f"the engine restarted mid-run (process id {_pids(prev.pids)} -> "
+                f"{_pids(cur.pids)} between two samples)"
+            )
         # A counter step back is a restart, a stats reset or a purge of counted rows; this cannot
         # tell which, so it says so.
         if cur.read < prev.read or cur.written < prev.written:
@@ -929,14 +951,28 @@ def _counter_reset(poller: EnginePoller) -> str | None:
                 f"{prev.written} -> {cur.written}): an engine restart, a stats reset or a purge"
             )
         # The engine clamps a negative wall-clock uptime to 0.0, so 0.0 is a large clock step back
-        # on a running engine rather than evidence of a restart, and is not read as one.
-        gap = cur.elapsed_s - prev.elapsed_s
+        # on a running engine rather than evidence of a restart. It is not read as one, and nor is
+        # the regrowth from it at the next sample.
+        if prev.uptime_s == 0.0:
+            continue
+        if prev.status_received_s is not None and cur.status_sent_s is not None:
+            gap = cur.status_sent_s - prev.status_received_s
+            since = "between the previous sample's /status reply and this one's request"
+            if prev.status_received_wall_s is not None and cur.status_sent_wall_s is not None:
+                gap = min(gap, cur.status_sent_wall_s - prev.status_received_wall_s)
+        else:
+            gap = cur.elapsed_s - prev.elapsed_s
+            since = "since the previous sample"
         if 0.0 < cur.uptime_s < gap:
             return (
                 f"the engine restarted mid-run (uptime {cur.uptime_s:.1f}s is shorter than the "
-                f"{gap:.1f}s since the previous sample)"
+                f"{gap:.1f}s {since})"
             )
     return None
+
+
+def _pids(pids: tuple[int, ...]) -> str:
+    return str(pids[0]) if len(pids) == 1 else str(list(pids))
 
 
 def _engine_summary(

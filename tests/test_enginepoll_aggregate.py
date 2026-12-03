@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -270,6 +271,84 @@ def test_sample_shard_reads_claim_lock_timeouts_off_the_stats_body() -> None:
         "control: the shard read is working generally, so the assertion above is about THIS field"
     )
     assert (sample.pending, sample.inflight, sample.done, sample.dead) == (3, 2, 40, 1)
+
+
+def test_sample_shard_reads_the_process_id_and_brackets_the_status_read() -> None:
+    """The restart detector's readings reach the sample from the real ``_sample_shard``: the
+    engine's own ``/status`` pid, and when that read was in flight, on the ``elapsed_s`` clock."""
+    poller = EnginePoller(["http://shard-a"], None, origin=time.perf_counter())
+    stats = _stats(claim_lock_timeouts=0, in_pipeline=0, committed_txns=0)
+    poller._clients = [_StatsClient(stats)]  # type: ignore[list-item]
+
+    sample = asyncio.run(poller.sample_once())
+
+    assert sample is not None
+    assert sample.pids == (1,)  # `_status()` reports pid 1
+    assert sample.status_sent_s is not None and sample.status_received_s is not None
+    assert 0.0 <= sample.status_sent_s <= sample.status_received_s <= sample.elapsed_s
+    assert sample.uptime_s == 12.5, "control: the same /status read supplied the uptime"
+
+
+def test_a_cluster_sample_carries_every_engine_shards_process_id_and_the_widest_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every engine shard's id, in URL order, so a restart of any one changes the tuple. The window
+    # is the earliest request to the latest reply, so it holds every engine shard's uptime read.
+    shards = [
+        replace(_shard(uptime_s=5.0), pid=11, status_sent_s=1.0, status_received_s=1.2),
+        replace(_shard(uptime_s=9.0), pid=22, status_sent_s=1.3, status_received_s=1.9),
+        replace(_shard(uptime_s=7.0), pid=33, status_sent_s=2.0, status_received_s=2.1),
+    ]
+    poller = _poller_over([[s] for s in shards], monkeypatch)
+    sample = asyncio.run(poller.sample_once())
+    assert sample is not None
+    assert sample.pids == (11, 22, 33)
+    assert (sample.status_sent_s, sample.status_received_s) == (1.0, 2.1)
+    assert sample.uptime_s == 9.0
+
+
+class _TimedStatusClient(_StatsClient):
+    """Notes the instant ``/status`` ran, on the poller's own clock, so a test can place it
+    inside the window the poller stamped around it."""
+
+    def __init__(self, stats: StatsResponse) -> None:
+        super().__init__(stats)
+        self.status_at: float | None = None
+
+    def status(self) -> SystemStatus:
+        time.sleep(0.01)
+        self.status_at = time.perf_counter()
+        time.sleep(0.01)
+        return _status()
+
+
+def test_the_status_window_brackets_the_status_request() -> None:
+    # The restart detector relies on the engine's uptime read falling inside the window. A stamp
+    # taken after the request instead of before it would make the window reply-to-reply, the stamp
+    # gap that read a slow reply as a restart. Mutation: move the sent stamp below the request.
+    origin = time.perf_counter()
+    poller = EnginePoller(["http://shard-a"], None, origin=origin)
+    client = _TimedStatusClient(_stats(claim_lock_timeouts=0, in_pipeline=0, committed_txns=0))
+    poller._clients = [client]  # type: ignore[list-item]
+
+    sample = asyncio.run(poller.sample_once())
+
+    assert sample is not None and client.status_at is not None
+    assert sample.status_sent_s is not None and sample.status_received_s is not None
+    assert sample.status_sent_s < client.status_at - origin < sample.status_received_s
+    assert sample.status_sent_wall_s is not None and sample.status_received_wall_s is not None
+
+
+def test_a_cluster_sample_with_an_engine_shard_reporting_no_pid_carries_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A partial tuple would compare unequal to a full one and read as a restart, so none at all.
+    poller = _poller_over(
+        [[replace(_shard(), pid=11)], [_shard()], [replace(_shard(), pid=33)]], monkeypatch
+    )
+    sample = asyncio.run(poller.sample_once())
+    assert sample is not None
+    assert sample.pids == ()
 
 
 def test_one_unreachable_shard_skips_the_whole_sample(monkeypatch: pytest.MonkeyPatch) -> None:

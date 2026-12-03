@@ -91,6 +91,7 @@ from harness.load.metrics import Counters, Histogram
 from harness.load.profile import Phase, Slo
 from harness.load.report import (
     _RATE_SLO_MIN_SENT,
+    NoLoss,
     PhaseRecord,
     _phase_slos,
 )
@@ -1095,12 +1096,22 @@ def _staged(
     in_pipeline: int = 0,
     uptime_s: float = 1.0,
     elapsed_s: float = 1.0,
+    status_sent_s: float | None = None,
+    status_received_s: float | None = None,
+    status_sent_wall_s: float | None = None,
+    status_received_wall_s: float | None = None,
+    pids: tuple[int, ...] = (),
 ) -> EngineSample:
     return replace(
         _sample(read=read, written=written),
         in_pipeline=in_pipeline,
         uptime_s=uptime_s,
         elapsed_s=elapsed_s,
+        status_sent_s=status_sent_s,
+        status_received_s=status_received_s,
+        status_sent_wall_s=status_sent_wall_s,
+        status_received_wall_s=status_received_wall_s,
+        pids=pids,
     )
 
 
@@ -1215,6 +1226,165 @@ def test_load_reconcile_a_large_clock_step_back_reading_zero_uptime_is_not_a_res
     result = load_reconcile(
         _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
     )
+    assert result.ok, result.detail
+
+
+def _reconcile_pair(base: EngineSample, final: EngineSample) -> NoLoss:
+    """A clean run's reconcile over exactly two samples, so only the restart detector decides."""
+    return load_reconcile(
+        _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
+    )
+
+
+def test_load_reconcile_a_slow_status_reply_on_a_young_engine_is_not_a_restart() -> None:
+    # The windows-2025 CI shape (run 47196070802), on the sample clock. The engine started at 9.3.
+    # The baseline's /status read its uptime at 9.9 (0.6 s) and replied at 9.95. The next /status
+    # went out at 10.15, read its uptime at 10.2 (0.9 s), then waited on the store and replied at
+    # 12.15. The sample stamps are 2.2 s apart, but the engine cannot have started after 9.95, and
+    # 0.9 s is longer than the 0.2 s from that reply to the next request. One process throughout.
+    # Mutation: compare uptime with the stamp gap. Red: "restarted mid-run (uptime 0.9s ... 2.2s".
+    base = _staged(
+        read=0,
+        written=0,
+        uptime_s=0.6,
+        elapsed_s=10.0,
+        status_sent_s=9.88,
+        status_received_s=9.95,
+        pids=(7,),
+    )
+    final = _staged(
+        read=90,
+        written=90,
+        uptime_s=0.9,
+        elapsed_s=12.2,
+        status_sent_s=10.15,
+        status_received_s=12.15,
+        pids=(7,),
+    )
+    result = _reconcile_pair(base, final)
+    assert result.ok, result.detail
+
+
+def test_load_reconcile_a_restart_reusing_its_pid_is_still_caught_by_uptime() -> None:
+    # The control for the test above: the same process id (a restart that drew its old id again)
+    # and an uptime shorter than the 1.0 s from the previous reply to the next request.
+    # Mutation: drop the uptime arm. Red: ok.
+    base = _staged(
+        read=0,
+        written=0,
+        uptime_s=100.0,
+        elapsed_s=10.0,
+        status_sent_s=9.8,
+        status_received_s=9.9,
+        pids=(7,),
+    )
+    final = _staged(
+        read=90,
+        written=90,
+        uptime_s=0.5,
+        elapsed_s=11.0,
+        status_sent_s=10.9,
+        status_received_s=10.95,
+        pids=(7,),
+    )
+    result = _reconcile_pair(base, final)
+    assert not result.ok and result.inconclusive, result.detail
+    assert "uptime 0.5s is shorter than the 1.0s" in result.detail
+
+
+def test_load_reconcile_a_clock_step_back_between_two_reads_is_not_a_restart() -> None:
+    # The engine was 1.5 s old at the previous read. The shared wall clock then stepped back
+    # 1.7 s, so the next read, 0.35 s later, reported 0.15 s of uptime against a 0.3 s monotonic
+    # window. This process's own wall clock stepped back with it, so its window is negative.
+    # Mutation: use the monotonic window alone. Red: "restarted mid-run (uptime 0.1s ...".
+    base = _staged(
+        read=0,
+        written=0,
+        uptime_s=1.5,
+        elapsed_s=10.0,
+        status_sent_s=9.9,
+        status_received_s=9.95,
+        status_sent_wall_s=5009.9,
+        status_received_wall_s=5009.95,
+        pids=(7,),
+    )
+    final = _staged(
+        read=90,
+        written=90,
+        uptime_s=0.15,
+        elapsed_s=10.4,
+        status_sent_s=10.25,
+        status_received_s=10.3,
+        status_sent_wall_s=5008.55,
+        status_received_wall_s=5008.6,
+        pids=(7,),
+    )
+    result = _reconcile_pair(base, final)
+    assert result.ok, result.detail
+
+
+def test_load_reconcile_the_regrowth_after_a_clamped_uptime_is_not_a_restart() -> None:
+    # A step back larger than the engine's age reads 0.0 (the engine clamps it), and the next
+    # sample's uptime has regrown from there, below the window. Same process throughout.
+    # Mutation: drop the clamped-previous skip. Red: "restarted mid-run (uptime 0.1s ...".
+    base = _staged(
+        read=0,
+        written=0,
+        uptime_s=0.0,
+        elapsed_s=10.0,
+        status_sent_s=9.9,
+        status_received_s=9.95,
+        pids=(7,),
+    )
+    final = _staged(
+        read=90,
+        written=90,
+        uptime_s=0.1,
+        elapsed_s=10.4,
+        status_sent_s=10.25,
+        status_received_s=10.3,
+        pids=(7,),
+    )
+    result = _reconcile_pair(base, final)
+    assert result.ok, result.detail
+
+
+def test_load_reconcile_a_new_process_id_is_a_restart_whatever_the_uptime_says() -> None:
+    # Uptime and counters both kept rising (a forward clock step can hide a young restart's
+    # uptime), but the engine is a different process. Mutation: drop the process-id arm. Red: ok.
+    base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0, pids=(7,))
+    final = _staged(read=90, written=90, uptime_s=500.0, elapsed_s=11.0, pids=(8,))
+    result = _reconcile_pair(base, final)
+    assert not result.ok and result.inconclusive, result.detail
+    assert "restarted mid-run (process id 7 -> 8" in result.detail
+
+
+def test_load_reconcile_a_restart_that_also_reset_the_counters_is_named_a_restart() -> None:
+    # The counters went backwards too, which alone could be a stats reset or a purge; the new
+    # process id settles it, so the detail says restart rather than offering all three.
+    base = _staged(read=50, written=50, uptime_s=100.0, elapsed_s=10.0, pids=(7,))
+    final = _staged(read=2, written=2, uptime_s=500.0, elapsed_s=11.0, pids=(8,))
+    result = _reconcile_pair(base, final)
+    assert not result.ok and result.inconclusive, result.detail
+    assert "restarted mid-run (process id 7 -> 8" in result.detail
+
+
+def test_load_reconcile_one_restarted_engine_shard_is_caught_by_its_process_id() -> None:
+    # The oldest engine shard's uptime and the summed counters kept rising, so before process ids
+    # this restart was missed. One engine shard of three has a new process.
+    base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0, pids=(7, 8, 9))
+    final = _staged(read=90, written=90, uptime_s=101.0, elapsed_s=11.0, pids=(7, 18, 9))
+    result = _reconcile_pair(base, final)
+    assert not result.ok and result.inconclusive, result.detail
+    assert "process id [7, 8, 9] -> [7, 18, 9]" in result.detail
+
+
+def test_load_reconcile_a_sample_without_process_ids_is_not_compared_by_id() -> None:
+    # A fake sample carries no ids, so it has no identity to compare: a missing side is not a
+    # change.
+    base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0, pids=(7,))
+    final = _staged(read=90, written=90, uptime_s=101.0, elapsed_s=11.0)
+    result = _reconcile_pair(base, final)
     assert result.ok, result.detail
 
 

@@ -214,6 +214,19 @@ class EngineSample:
     #: the listener refused and NAKed. Like ``read`` it is cumulative and offset by a per-inbound
     #: stats reset, and a replay of an errored message lowers it. Default 0 for a fake sample.
     in_errored: int = 0
+    #: The engine process id each polled engine shard's ``/status`` reported, in URL order. A
+    #: restart is a new process, so a change between two samples is a restart. Empty for a fake
+    #: sample, or when any engine shard reported none, so there is no identity to compare.
+    pids: tuple[int, ...] = ()
+    #: When this sample's ``/status`` reads were in flight: the earliest request sent and the
+    #: latest reply received across the polled engine shards, on the ``elapsed_s`` clock and
+    #: again on this process's wall clock (``time.time()``). The engine reads ``uptime_seconds``
+    #: somewhere inside that window, so only these bound when it did (see
+    #: ``harness.load.report._counter_reset``). ``None`` for a fake sample.
+    status_sent_s: float | None = None
+    status_received_s: float | None = None
+    status_sent_wall_s: float | None = None
+    status_received_wall_s: float | None = None
 
     @property
     def outbound_backlog(self) -> int:
@@ -304,6 +317,11 @@ class _ShardSample:
     pool_max_size: int | None = None
     poller_requests: int = 0  # this shard's poller request count at its /stats read (#2794)
     in_errored: int = 0  # Σ this engine shard's inbound `errored` (BACKLOG #5436)
+    pid: int | None = None  # this engine shard's /status pid; see EngineSample.pids
+    status_sent_s: float | None = None  # see EngineSample.status_sent_s
+    status_received_s: float | None = None
+    status_sent_wall_s: float | None = None
+    status_received_wall_s: float | None = None
 
 
 #: The pool ``acquire_wait`` MEAN measured on the STEP-2 rig at the ~16 msg/s broadcast plateau, where the
@@ -542,7 +560,7 @@ class PoolStats:
 EMPTY_POOL_STATS = PoolStats()
 
 
-def _min_not_none(values: Iterable[int | None]) -> int | None:
+def _min_not_none[N: (int, float)](values: Iterable[N | None]) -> N | None:
     """The MIN over the non-``None`` values (``None`` if all are ``None``). Used for pool IDLE: taking the
     FIRST shard's reading (as the legacy fields do) masks a bind on any other shard."""
     seen = [v for v in values if v is not None]
@@ -1113,6 +1131,16 @@ class EnginePoller:
             poller_renewals=self._renewals,  # #2794
             # Per engine shard, like `read`: /connections carries only that engine's own inbounds.
             in_errored=sum(s.in_errored for s in shard_samples),  # BACKLOG #5436
+            # A partial tuple would compare unequal to a full one and read as a restart.
+            pids=(
+                ()
+                if any(s.pid is None for s in shard_samples)
+                else tuple(s.pid for s in shard_samples if s.pid is not None)
+            ),
+            status_sent_s=_min_not_none(s.status_sent_s for s in shard_samples),
+            status_received_s=_max_not_none(s.status_received_s for s in shard_samples),
+            status_sent_wall_s=_min_not_none(s.status_sent_wall_s for s in shard_samples),
+            status_received_wall_s=_max_not_none(s.status_received_wall_s for s in shard_samples),
         )
 
     def _renew_if_signed_out(self, index: int, client: EngineClient, url: str) -> None:
@@ -1146,7 +1174,11 @@ class EnginePoller:
             # its handler reads the counter.
             requests_at_stats = self._requests[index]
             conns = self._counted(index, client.connections)
+            status_sent_wall_s = time.time()
+            status_sent_s = time.perf_counter() - self._origin
             status = self._counted(index, client.status)
+            status_received_s = time.perf_counter() - self._origin
+            status_received_wall_s = time.time()
         except ApiError:
             return None  # transient unreachability — caller skips the whole sample
         ob = stats.outbox_by_status
@@ -1201,4 +1233,9 @@ class EnginePoller:
             pool_acquire_wait_mean_ms=float(_pool_wait_attr(status, "mean_ms") or 0.0),
             poller_requests=requests_at_stats,
             in_errored=in_errored,
+            pid=status.engine.pid,
+            status_sent_s=status_sent_s,
+            status_received_s=status_received_s,
+            status_sent_wall_s=status_sent_wall_s,
+            status_received_wall_s=status_received_wall_s,
         )
