@@ -1539,13 +1539,17 @@ amendment changes each.
 **A stop that keeps failing no longer keeps `start()` from building the graph (N1).** `start()`'s
 residual-state teardown holds out each inbound whose stop failed again
 (`_teardown_holding_out_failed_stops`). The teardown then runs to its end over the rest, and the
-held-out inbounds are put back, still registered, because a listener that did not stop may still
-be live. They are not rebound: a second listener or poller over one would take the same port or
-resource twice. Each is recorded failed (ADR 0031) with its `connection_stopped` alert, and the
-next `stop()`, or an operator stop or restart of that inbound, retries its stop. Only a failure of
-the source phase is held out; the source phase names those inbounds, so a failure of any later
-phase still raises. A message such a listener takes in meanwhile is committed at ingress before
-its ACK and drained by the workers this start builds for every declared inbound.
+held-out inbounds are kept apart from the running sources (`_held_out_sources`), because a
+listener that did not stop may still be live. Nothing binds over one: `start()`, a reload and a
+per-connection start skip or refuse it, since a second listener or poller over it would take the
+same port or resource twice. It does not read as running. Each is recorded failed (ADR 0031) with
+its `connection_stopped` alert. A per-connection stop or restart of that inbound retries its stop
+and releases it only once the stop succeeds, and every later teardown takes it back into its
+source phase. Only a failure of the source phase is held out; the source phase names those
+inbounds, so a failure of any later phase still raises. A message such a listener takes in
+meanwhile is committed at ingress before its ACK and drained by the workers this start builds for
+every declared inbound. Such a listener keeps the intake settings of the graph it was built
+under, while routing follows the served graph, as on residual state before this amendment.
 
 **`stop()` and `start()` both settle a prior demotion's abandoned stops (N2).** `stop()` settles
 them even when its teardown raises, though not on a cancel, which must not wait out the settle

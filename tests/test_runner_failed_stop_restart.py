@@ -106,8 +106,10 @@ async def test_a_stop_that_keeps_failing_does_not_keep_start_from_building(
             await runner.start()
         assert runner.running
         assert "OB1" in runner._destinations  # the graph was built
-        # Not rebound over a listener that may still be live, and recorded failed so it shows.
-        assert runner._sources["IB"] is stuck  # type: ignore[comparison-overlap]
+        # Not rebound over a listener that may still be live, not read as running, and recorded
+        # failed so it shows.
+        assert runner._held_out_sources == {"IB": stuck}  # type: ignore[comparison-overlap]
+        assert "IB" not in runner._sources and not runner.inbound_running("IB")
         reason = runner.inbound_failed("IB")
         assert reason is not None and "not rebound" in reason
         # The stop's own error is logged by name, never carried into the status line or alert.
@@ -117,7 +119,30 @@ async def test_a_stop_that_keeps_failing_does_not_keep_start_from_building(
     finally:
         stuck.fail = False
         await runner.stop()
-    assert runner._sources == {}
+    assert runner._sources == {} and runner._held_out_sources == {}
+
+
+async def test_a_held_out_inbound_is_retried_by_its_own_stop_and_never_bound_over(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    runner = _runner(store, tmp_path)
+    stuck = _FailingSource()
+    runner._sources["IB"] = stuck  # type: ignore[assignment]
+    await runner.start()
+    try:
+        with pytest.raises(RuntimeError, match="earlier stop"):
+            await runner.start_inbound("IB")
+        with pytest.raises(OSError, match="port release failed"):
+            await runner.stop_inbound("IB")
+        assert runner._held_out_sources == {"IB": stuck}  # type: ignore[comparison-overlap]
+        stuck.fail = False
+        await runner.stop_inbound("IB")
+        assert runner._held_out_sources == {}
+        await runner.start_inbound("IB")  # the stop went through, so a fresh bind is allowed
+        assert runner.inbound_running("IB") and runner._sources["IB"] is not stuck  # type: ignore[comparison-overlap]
+    finally:
+        stuck.fail = False
+        await runner.stop()
 
 
 class _FailingDestination:
@@ -215,7 +240,9 @@ async def test_a_start_failure_survives_a_failing_unwind_stop(
         assert not runner.running
         # The rest of what the start built is still released; only the stuck inbound stays.
         assert runner._destinations == {}
-        assert runner._sources == {"IB": stuck}  # type: ignore[comparison-overlap]
+        assert runner._sources == {}
+        assert runner._held_out_sources == {"IB": stuck}  # type: ignore[comparison-overlap]
+        assert runner.has_residual_state  # so the next start() takes it back into its teardown
     finally:
         stuck.fail = False
         await runner.stop()
