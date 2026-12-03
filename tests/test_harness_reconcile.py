@@ -73,10 +73,11 @@ counters so the split cannot be mistaken for drift.
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -84,7 +85,7 @@ from harness.load.connscale import batchbox as bb
 from harness.load.connscale import report as connscale_report
 from harness.load.connscale.runner import ConnScaleError, _ReloadAccount
 from harness.load.connscale.runner import _reconcile as _connscale_reconcile
-from harness.load.enginepoll import EnginePoller, EngineSample
+from harness.load.enginepoll import EnginePoller, EngineSample, _ShardSample
 from harness.load.estate import report as estate_report
 from harness.load.estate.runner import _reconcile as _estate_reconcile
 from harness.load.metrics import Counters, Histogram
@@ -1095,12 +1096,14 @@ def _staged(
     in_pipeline: int = 0,
     uptime_s: float = 1.0,
     elapsed_s: float = 1.0,
+    started_s: float | None = None,
 ) -> EngineSample:
     return replace(
         _sample(read=read, written=written),
         in_pipeline=in_pipeline,
         uptime_s=uptime_s,
         elapsed_s=elapsed_s,
+        started_s=started_s,
     )
 
 
@@ -1216,6 +1219,83 @@ def test_load_reconcile_a_large_clock_step_back_reading_zero_uptime_is_not_a_res
         _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
     )
     assert result.ok, result.detail
+
+
+# BACKLOG #4773. The first connscale in-hold sample of a fresh engine: the engine read 1.8 s of
+# uptime 0.1 s after the baseline, and the reply reached the harness 2.7 s after the baseline's.
+# Those are the numbers windows-2025 merge-group run 45590117542 printed, every message delivered.
+_FRESH_BASE = _staged(read=0, written=0, uptime_s=1.7, elapsed_s=10.0)
+_LATE_REPLY = _staged(read=90, written=90, uptime_s=1.8, elapsed_s=12.7, started_s=10.05)
+
+
+def test_load_reconcile_a_late_reply_from_a_fresh_engine_is_not_a_restart() -> None:
+    result = load_reconcile(
+        _CLEAN,
+        _poller(_LATE_REPLY, samples=[_FRESH_BASE, _LATE_REPLY]),
+        1.0,
+        tolerance=0,
+        unconfirmed_budget=4,
+    )
+    assert result.ok, result.detail
+
+
+def test_the_late_reply_reads_as_a_restart_without_the_sample_start() -> None:
+    # The control: the same two samples with no start stamp fall back to the end-to-end gap and
+    # print the CI signature, so the case above passes because of the bracket and nothing else.
+    late = replace(_LATE_REPLY, started_s=None)
+    result = load_reconcile(
+        _CLEAN, _poller(late, samples=[_FRESH_BASE, late]), 1.0, tolerance=0, unconfirmed_budget=4
+    )
+    assert not result.ok and result.inconclusive, result.detail
+    assert "uptime 1.8s is shorter than the 2.7s since the previous sample" in result.detail
+
+
+def test_load_reconcile_a_restart_between_bracketed_samples_is_still_caught() -> None:
+    # The engine started 0.5 s before this sample's uptime read, which began a second after the
+    # previous sample ended, so it started after that sample: a restart, whatever the reply cost.
+    base = _staged(read=0, written=0, uptime_s=100.0, elapsed_s=10.0)
+    final = _staged(read=90, written=90, uptime_s=0.5, elapsed_s=13.0, started_s=11.0)
+    result = load_reconcile(
+        _CLEAN, _poller(final, samples=[base, final]), 1.0, tolerance=0, unconfirmed_budget=4
+    )
+    assert not result.ok and result.inconclusive, result.detail
+    assert "uptime 0.5s is shorter than the 1.0s since the previous sample" in result.detail
+
+
+def test_the_poller_stamps_the_sample_start_before_its_first_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The bracket is only sound if `started_s` precedes every read the uptime can come from and
+    # `elapsed_s` follows them, on one origin.
+    origin = time.perf_counter()
+    reads: list[float] = []
+    poller = EnginePoller(["http://shard-a", "http://shard-b"], None, origin=origin)
+    fakes: list[Any] = [object(), object()]  # never read: `_sample_shard` is faked below
+    poller._clients = fakes
+
+    def fake_sample_shard(self: EnginePoller, index: int, client: object) -> _ShardSample:
+        reads.append(time.perf_counter() - origin)
+        return _ShardSample(
+            pending=0,
+            inflight=0,
+            done=0,
+            dead=0,
+            read=0,
+            written=0,
+            out_dead=0,
+            queue_depth=0,
+            in_pipeline=0,
+            db_size_bytes=0,
+            uptime_s=1.0,
+            journal_mode="wal",
+            synchronous="normal",
+        )
+
+    monkeypatch.setattr(EnginePoller, "_sample_shard", fake_sample_shard)
+    sample = poller._sample_sync()
+    assert sample is not None and sample.started_s is not None
+    assert len(reads) == 2
+    assert sample.started_s <= min(reads) and max(reads) <= sample.elapsed_s
 
 
 def test_load_reconcile_a_dead_ack_path_stays_loss_across_a_counter_reset() -> None:

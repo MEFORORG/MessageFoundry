@@ -127,6 +127,7 @@ class EngineSample:
     the per-process executor gauges (the busiest engine shard's), the pool snapshot and the uptime
     are not; :meth:`EnginePoller._sample_sync` names the rule per field."""
 
+    #: Harness monotonic time (``origin``-relative) once every request of the sample is answered.
     elapsed_s: float
     pending: int  # outbound stage, status=pending
     inflight: int  # outbound stage, status=inflight
@@ -214,6 +215,11 @@ class EngineSample:
     #: the listener refused and NAKed. Like ``read`` it is cumulative and offset by a per-inbound
     #: stats reset, and a replay of an errored message lowers it. Default 0 for a fake sample.
     in_errored: int = 0
+    #: Harness monotonic time, on ``elapsed_s``'s origin, taken before the sample's FIRST request
+    #: (BACKLOG #4773). The engine reads ``uptime_s`` somewhere between this and ``elapsed_s``, so
+    #: the pair brackets that instant and a slow reply cannot make the engine look younger than it
+    #: is. ``None`` on a sample built without it, a test fake for instance.
+    started_s: float | None = None
 
     @property
     def outbound_backlog(self) -> int:
@@ -1040,6 +1046,7 @@ class EnginePoller:
         silently reporting a too-low aggregate that would poison the baseline/final no-loss math."""
         if not self._clients:
             return None
+        started = time.perf_counter()
         shard_samples: list[_ShardSample] = []
         for index, (client, url) in enumerate(zip(self._clients, self._urls, strict=True)):
             shard = self._sample_shard(index, client)
@@ -1113,6 +1120,7 @@ class EnginePoller:
             poller_renewals=self._renewals,  # #2794
             # Per engine shard, like `read`: /connections carries only that engine's own inbounds.
             in_errored=sum(s.in_errored for s in shard_samples),  # BACKLOG #5436
+            started_s=started - self._origin,  # BACKLOG #4773
         )
 
     def _renew_if_signed_out(self, index: int, client: EngineClient, url: str) -> None:

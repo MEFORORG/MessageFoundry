@@ -919,7 +919,14 @@ def _counter_reset(poller: EnginePoller) -> str | None:
 
     Uptime is compared to the elapsed gap rather than to the previous uptime because the engine
     derives uptime from the wall clock, so a clock step back is not a restart. At least a restart
-    of one shard whose summed counters and max uptime kept rising is missed here."""
+    of one shard whose summed counters and max uptime kept rising is missed here.
+
+    THE GAP RUNS FROM THE END OF THE PREVIOUS SAMPLE TO THE START OF THIS ONE (BACKLOG #4773). The
+    engine reads its uptime part way through a sample, so it read the previous one no later than
+    ``prev.elapsed_s`` and this one no earlier than ``cur.started_s``. Only an uptime shorter than
+    that gap puts the engine's start after the previous sample; an end-to-end gap also counts the
+    time this sample's replies took to arrive, so a late reply read as a restart. A sample without
+    ``started_s`` falls back to its ``elapsed_s``."""
     for prev, cur in pairwise(poller.samples):
         # A counter step back is a restart, a stats reset or a purge of counted rows; this cannot
         # tell which, so it says so.
@@ -930,7 +937,8 @@ def _counter_reset(poller: EnginePoller) -> str | None:
             )
         # The engine clamps a negative wall-clock uptime to 0.0, so 0.0 is a large clock step back
         # on a running engine rather than evidence of a restart, and is not read as one.
-        gap = cur.elapsed_s - prev.elapsed_s
+        cur_start = cur.elapsed_s if cur.started_s is None else cur.started_s
+        gap = cur_start - prev.elapsed_s
         if 0.0 < cur.uptime_s < gap:
             return (
                 f"the engine restarted mid-run (uptime {cur.uptime_s:.1f}s is shorter than the "
