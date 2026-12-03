@@ -686,6 +686,13 @@ class _ConnectorRetired(Exception):
     back runs after the ``try``, where a store fault cannot reach the internal-error arm."""
 
 
+class _ShadowEnded(Exception):
+    """Raised inside the single-row shadow path's ``try`` when a reload turned ``simulate`` off
+    during its awaits and kept the connector (vault BACKLOG #2829). The lane is live now, so the row
+    is handed back un-charged for it, as after :class:`_ConnectorRetired`, rather than completed
+    unsent."""
+
+
 class _SendGated(Exception):
     """Raised inside the single-row send path's ``try`` when the lane gate
     (:meth:`RegistryRunner._may_send`) refuses the send after the awaits before it: a pause, the
@@ -12079,6 +12086,7 @@ class RegistryRunner:
         # dead-letters the row at the retry cap. None until a live send is attempted.
         sent: str | None = None
         retired = False  # a reload retired `connector` before the send (_connector_retired)
+        shadow_ended = False  # a reload turned simulate off during a shadow row (_ShadowEnded)
         gated = False  # the lane gate refused the send (_may_send, BACKLOG #5906)
         try:
             if self._simulate.get(name, False):
@@ -12153,8 +12161,10 @@ class RegistryRunner:
                             )
                         if lane_closed:
                             raise _SendGated
-                        if handed_back:
+                        if self._connector_retired(name, connector):
                             raise _ConnectorRetired
+                        if handed_back:
+                            raise _ShadowEnded
                         if held is not None:
                             raise held
                     except NegativeAckError:
@@ -12165,10 +12175,16 @@ class RegistryRunner:
                             name,
                             type(exc).__name__,
                         )
-                    # The same gate again, for a hydrate fault the arm above logged: its await ran
-                    # too, and the row is marked done below.
+                    # The same reads again, for a hydrate fault the arm above logged: its await ran
+                    # too, and the row is marked done below. A reload in that await that retired
+                    # the connector, or turned simulate off and left the lane live, hands the row
+                    # back un-charged rather than completing it unsent.
                     if not self._may_send(name):
                         raise _SendGated
+                    if self._connector_retired(name, connector):
+                        raise _ConnectorRetired
+                    if not self._simulate.get(name, False):
+                        raise _ShadowEnded
                 response = None
             else:
                 # PHASE (a): the connector send->ACK round-trip. On a real cross-box outbound this is
@@ -12207,6 +12223,8 @@ class RegistryRunner:
                     self._delivery_phase_stats.record_send_ack(time.perf_counter_ns() - _send_t0)
         except _ConnectorRetired:
             retired = True
+        except _ShadowEnded:
+            shadow_ended = True
         except _SendGated:
             gated = True
         except NegativeAckError as exc:
@@ -12444,8 +12462,8 @@ class RegistryRunner:
                 self._delivery_phase_stats.maybe_emit(stage="outbound")
         if gated:
             return await self._refuse_claimed(name, [item.id])
-        if retired:
-            return await self._release_retired(name, [item.id])
+        if retired or shadow_ended:
+            return await self._release_retired(name, [item.id], shadow_ended=shadow_ended)
         return _ItemOutcome.PROCESSED, retry_until
 
     async def _process_delivery_batch(
@@ -15232,7 +15250,7 @@ class RegistryRunner:
         return self._destinations.get(name) is not connector
 
     async def _release_retired(
-        self, name: str, ids: list[str]
+        self, name: str, ids: list[str], *, shadow_ended: bool = False
     ) -> tuple[_ItemOutcome, float | None]:
         """Hand claimed rows of ``name`` back un-errored, with no attempt spent and their due time
         kept, because a reload retired the connector they were meant for
@@ -15240,11 +15258,14 @@ class RegistryRunner:
         if one did, at once: the pooled dispatcher gets a retry due now, not a park. Under a halt or
         on a demoted node they resolve as :meth:`_refuse_claimed` resolves gated rows. The partner
         may have received a send that failed late, so this can deliver one twice, which
-        at-least-once allows."""
+        at-least-once allows. ``shadow_ended`` says the reload instead turned ``simulate`` off and
+        kept the connector (:class:`_ShadowEnded`), and the line says so."""
+        cause = "a reload turned simulate off" if shadow_ended else "a reload retired the connector"
         log.info(
-            "delivery worker %r: a reload retired the connector under %d claimed row(s); handed "
-            "back un-errored (no attempt spent)",
+            "delivery worker %r: %s under %d claimed row(s); handed back un-errored (no attempt "
+            "spent)",
             name,
+            cause,
             len(ids),
         )
         if self._delivery_halted or not self._coordinator.is_leader():

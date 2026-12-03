@@ -28,7 +28,7 @@ from messagefoundry.config.wiring import FHIR, DICOMweb, Registry, Rest, Sftp, S
 from messagefoundry.pipeline import wiring_runner
 from messagefoundry.store import MessageStatus, MessageStore, OutboxStatus
 from messagefoundry.transports import build_destination, remotefile
-from messagefoundry.transports.base import DestinationConnector, NegativeAckError
+from messagefoundry.transports.base import DeliveryError, DestinationConnector, NegativeAckError
 from messagefoundry.transports.database import DatabaseDestination
 from messagefoundry.transports.dicom import DicomScuDestination
 from messagefoundry.transports.direct import DirectDestination
@@ -324,6 +324,32 @@ async def test_a_reload_that_ends_shadow_during_the_check_does_not_complete_the_
     try:
         await runner._process_delivery_item(DEST, item)
         (row,) = await store.outbox_for(mid)
+        assert row["status"] == "pending" and row["attempts"] == 0 and not row["last_error"]
+    finally:
+        await runner.stop()
+
+
+async def test_a_reload_that_ends_shadow_during_a_failed_reattach_does_not_complete_the_row(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A re-attach that fails retryably is not a refusal, so a shadow row skips the check and
+    # completes. But the hydrate is an await: a reload that turned simulate off during it left the
+    # lane live with the same connector, and completing the row then would lose the message. It
+    # goes back un-charged instead, for the live lane to send.
+    checked: list[bool] = []
+    runner, mid, item = await _shadow_runner(
+        store, _ShadowDouble(lambda: checked.append(True), ValueError("unused"))
+    )
+
+    async def _hydrate_while_shadow_ends(payload: str, message_id: str) -> str:
+        runner._simulate[DEST] = False
+        raise DeliveryError("attachment missing")
+
+    monkeypatch.setattr(runner, "_hydrate_payload", _hydrate_while_shadow_ends)
+    try:
+        await runner._process_delivery_item(DEST, item)
+        (row,) = await store.outbox_for(mid)
+        assert not checked
         assert row["status"] == "pending" and row["attempts"] == 0 and not row["last_error"]
     finally:
         await runner.stop()
