@@ -12273,8 +12273,8 @@ class AuthService:
         refusal's text, and writes an ``auth.ad_reconcile_misconfigured`` row, and the lifespan
         task raises it as ``ad_reconcile_aborted`` with reason ``directory_misconfigured`` under its
         own source label, for the reasons :meth:`_record_reconcile_fault` gives. Like the fault's,
-        **nothing resolves that instance automatically**, and the latched message follows the
-        fault's rule.
+        **nothing resolves a refused search's instance automatically**; a refused service bind's
+        has an inverse (:meth:`_note_service_bind`). The latched message follows the fault's rule.
 
         Called on every pass but an outage. The message, the row and the alert count over the
         probes ASKED (BACKLOG #3170). They carry counts and no username; the refusal's text names

@@ -6797,7 +6797,7 @@ unreachable. So is at least an operating-system error saying the network or host
 down or reset. Another network-class error can still read as a probe fault and page.
 **The cost:** while a fault repeats, that account's sessions are never revoked by the
 reconciler, so they run to the absolute cap. That cap is the only bound; the alert makes the gap
-visible and limits nothing. A pass with a fault marks no alert clear. When it resolves is stated once, in
+visible and limits nothing. A pass with a fault marks no clear of the breaker, the hold or the referral. When it resolves is stated once, in
 [CONFIGURATION.md](CONFIGURATION.md#when-the-reconcilers-alerts-resolve-themselves). Step-up
 refuses the account with outcome `probe_fault`.
 

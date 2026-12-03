@@ -291,6 +291,45 @@ async def test_a_suspended_refused_service_bind_pages_again_after_the_bind_recov
 
 
 @pytest.mark.parametrize(
+    ("paged", "outcomes", "cleared"),
+    [
+        pytest.param(True, [ProbeOutcome.PRESENT], True, id="paged-then-judged"),
+        # THE CONTROLS: a process that never paged, a pass that judged nothing, a pass whose only
+        # rows are id-less, and a pass that judged an account beside a refused bind.
+        pytest.param(False, [ProbeOutcome.PRESENT], False, id="never-paged"),
+        pytest.param(True, [ProbeOutcome.REFERRED], False, id="referred-only"),
+        pytest.param(True, ["search"], False, id="refused-search-only"),
+        pytest.param(True, [ProbeOutcome.UNAVAILABLE], False, id="unavailable-only"),
+        pytest.param(True, [ProbeOutcome.UNKEYED], False, id="unkeyed-only"),
+        pytest.param(True, ["bind", ProbeOutcome.PRESENT], False, id="bind-beside-an-answer"),
+    ],
+)
+async def test_the_service_bind_clear_needs_a_page_and_a_judged_account_and_no_refused_bind(
+    monkeypatch: pytest.MonkeyPatch, paged: bool, outcomes: list[Any], cleared: bool
+) -> None:
+    """``service_bind_clear`` is set only once this process has paged a refused bind, and then
+    only on a pass with no refused bind that judged an account."""
+    probes = [
+        Probe(f"u{n}", f"user{n}", ProbeOutcome.MISCONFIGURED, refused_bind=o == "bind")
+        if o in ("bind", "search")
+        else Probe(f"u{n}", f"user{n}", o)
+        for n, o in enumerate(outcomes)
+    ]
+    plan = plan_pass(
+        probes,
+        prior_strikes={},
+        current_roles={},
+        target_roles={},
+        strike_threshold=3,
+        max_absolute=10,
+        max_fraction=0.5,
+    )
+    async with _signed_in_estate(monkeypatch, ["user00"]) as (_directory, service, _s, _t):
+        service._reconcile_service_bind_paged = paged
+        assert service._note_service_bind(plan).service_bind_clear is cleared
+
+
+@pytest.mark.parametrize(
     ("bind", "search", "sources"),
     [
         pytest.param(True, False, ["directory-reconciler-service-bind"], id="bind"),
