@@ -5330,12 +5330,43 @@ empty string, are refused by the store itself, which logs a WARNING and writes t
 key reads is refused too, as a cell the store's keys cannot open: a 423, with no store row or
 alert. The route tries to write its refusal row, and it is written only where the audit chain
 accepts it, for example on a store that was always keyless. On a store a key wrote and that is
-reopened with no key, the keyed audit chain refuses that row, so the only records are the
-route's rate-limited ERROR lines: the refusal and that it could not audit it. The store rate-limits its WARNING, alert and
-`integrity.preset_tag_failed` row for a repeated refusal, and the route rate-limits some of its
-refusal logs, including the failed-write ERROR. These limits are best effort and held in memory per
-engine process, and the AlertSink's per-subject re-alert cooldown applies on top, so the operator
-may see fewer notifications than refusals.
+reopened with no key, the keyed audit chain refuses that row, so the engine's only records of the
+cause are the route's rate-limited ERROR lines: the refusal and that it could not audit it. The
+API server's access log, where it is kept, also records the 423, without the cause. The store
+rate-limits its WARNING, alert and `integrity.preset_tag_failed` row for a repeated refusal, and
+the route rate-limits some of its refusal logs, including the failed-write ERROR. These limits are
+best effort and held in memory per engine process, and the AlertSink's per-subject re-alert
+cooldown applies on top, so the operator may see fewer notifications than refusals.
+
+Once every preset has opened, `GET /search/layered` scans the messages, and a cipher error the
+store raises there is a refusal, not a 500 (BACKLOG #5523). On a keyed store the scan leaves out,
+rather than raising, at least a message with a cell that fails its tag, is unmarked or is not text,
+one corrupt under an in-process key the store holds, and one refused only for a key or key version
+the store does not hold. So a 200 does not mean every scanned message opened. With
+`[store].allow_unmarked_ciphertext` set, an unmarked cell is scanned instead, with no audit row or
+alert. Without that setting,
+an unmarked cell is audited as `integrity.message_tag_failed` and raises the cipher's own alert. A
+failed tag and a non-text cell are audited so either way, as on any scan, and also raise the
+`integrity_drift` alert. A keyless store does not refuse a sealed message cell; it scans the
+ciphertext as text.
+
+A cipher error on which the key service gave no verdict answers 503 with `Retry-After`, logged at
+WARNING. Its causes include at least a `CipherUnavailableError`, a key-service outage, and a plain
+cipher error raised from an `OSError`, such as a TLS failure, or from an `hvac` error other than
+Vault's 400, such as a 403. Not every one clears on a retry: a refused certificate or a revoked
+policy stays until the key service is fixed. Any other cipher error
+answers 423, logged at ERROR; its causes include at least a Vault Transit 400 that is neither the
+value's tag nor a key version the store does not hold, which a value written outside the store can
+raise. Both log lines give the error's class and its cause's class only, never the error's text,
+and each is rate-limited to about one an hour per pair of those classes. The refusal itself writes
+no integrity row and raises no alert. The route tries to write its `preset.layered_search` refusal
+row for each, best effort as above, with `scan` where a preset id would be and the channel the
+presets named. Neither log line names the message. To find the cause, check the key service first,
+then run `messagefoundry cipher-audit` with the service's own key settings: it reads back,
+read-only, at least the sealed values its login can see in the store's cipher-covered tables, the
+messages table's among them, and reports the first failing row of each table column, never a
+value. That row may be one the scan leaves out. A key-service failure, or a 413 for an oversize
+cell, stops it without naming the row.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested
