@@ -62,8 +62,7 @@
     guard has run.
 
     EVERY NON-DENY GUARD'S CONTEXT IS PASSED THROUGH. A guard's hookSpecificOutput.additionalContext
-    (scripts/hooks/afk-tripwire.ps1 returns that for an act it only records, ADR 0211, and a deny
-    for one it stops, BACKLOG #4408) would have been read when the guard
+    (scripts/hooks/afk-tripwire.ps1 returns only that, ADR 0211) would have been read when the guard
     was its own process, so it is kept here too: the kept decision's own context comes first, then
     every other non-deny guard's in guard order, or they are written alone when nothing decided.
     The kept decision is re-serialised to carry them, so its bytes then differ from the guard's

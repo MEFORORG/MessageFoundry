@@ -109,7 +109,8 @@
         is not seen. Each such Class C file's content goes into the commit's approval code.
         A COMMIT IN A MOVED REPOSITORY IS STOPPED, whatever it touches, at least in these forms:
         one after GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR is GIVEN A VALUE (in
-        front of the command, quoted or not, exported or declared with a value, a bare assignment,
+        front of the command, quoted or not, except a value holding an unquoted `$(` or `${`, which
+        hides the commit, exported or declared with a value, a bare assignment,
         `read`, `printf -v`, `$env:X = <not $null>` at a segment's head, `Set-Item env:X` and its
         kin, `Copy-Item`, `Move-Item` or `Rename-Item` and their `cpi`, `mi` and `rni` aliases with
         such a destination (Move-Item cannot write the env: drive, so its stop is an over-stop), or
@@ -265,7 +266,8 @@
         hook, one retried with different text, and a subagent's own denials if the payload names
         neither its transcript nor its agent id (not measured). Its match ignores everything from a
         `# MEFOR-CLASS-C-OWNER-OK` to the end of a line, inside quotes too, so two commands that
-        differ only there count as one (an over-stop).
+        differ only there count as one (an over-stop), and a repeat with the marker before its last
+        line is never stopped.
       * The red-main stop is inert (above), and would miss a merge through GraphQL, `GH_REPO`, a
         `{owner}/{repo}` placeholder, or a remote other than `origin`.
       * An app notice with no origin field reads as an owner turn, so it resets the denial count
@@ -1579,6 +1581,7 @@ function Get-RepeatedDenialCount($Tail, [string]$Tool, [string]$Command) {
     $want = Remove-OwnerMarker $Command
     $lines = $Tail.Text.Split("`n")
     $ids = [System.Collections.Generic.HashSet[string]]::new()
+    $counted = [System.Collections.Generic.HashSet[string]]::new()
     $count = 0
     for ($i = $Tail.First; $i -lt $lines.Count; $i++) {
         $l = $lines[$i]
@@ -1586,14 +1589,15 @@ function Get-RepeatedDenialCount($Tail, [string]$Tool, [string]$Command) {
             $a = ConvertFrom-TranscriptLine $l
             foreach ($use in @(@(Get-TripwireKey (Get-TripwireKey $a 'message') 'content') | Where-Object { (Get-TripwireKey $_ 'type') -eq 'tool_use' })) {
                 if ((Get-TripwireKey $use 'name') -ceq $Tool -and
-                    (Remove-OwnerMarker ([string](Get-TripwireKey (Get-TripwireKey $use 'input') 'command'))) -ceq $want) {
+                    [string]::Equals((Remove-OwnerMarker ([string](Get-TripwireKey (Get-TripwireKey $use 'input') 'command'))), $want, [StringComparison]::Ordinal)) {
                     $null = $ids.Add([string](Get-TripwireKey $use 'id'))
                 }
             }
         } elseif ($ids.Count -and $l.Contains('"tool_use_id"')) {
             $o = ConvertFrom-TranscriptLine $l
             foreach ($res in @(@(Get-TripwireKey (Get-TripwireKey $o 'message') 'content') | Where-Object { (Get-TripwireKey $_ 'type') -eq 'tool_result' })) {
-                if (-not $ids.Contains([string](Get-TripwireKey $res 'tool_use_id'))) { continue }
+                $id = [string](Get-TripwireKey $res 'tool_use_id')
+                if (-not $ids.Contains($id) -or -not $counted.Add($id)) { continue }
                 $decision = Get-TripwireKey $o 'permissionDecision'
                 if ((Get-TripwireKey $decision 'decision') -ne 'reject') { $count = 0 }
                 elseif ((Get-TripwireKey $decision 'source') -ne 'hook') { $count++ }
@@ -1646,7 +1650,7 @@ function Remove-OwnerMarker([string]$Command) {
 function Test-StopsDeny {
     # The deny mode's one switch, in this process's own environment. Any other value, none, or an
     # error reading it is record-only.
-    try { return [Environment]::GetEnvironmentVariable('MEFOR_AFK_TRIPWIRE_STOPS') -ceq 'deny' } catch { return $false }
+    try { return [string]::Equals([Environment]::GetEnvironmentVariable('MEFOR_AFK_TRIPWIRE_STOPS'), 'deny', [StringComparison]::Ordinal) } catch { return $false }
 }
 
 function Invoke-StopJudge {

@@ -1205,6 +1205,8 @@ def _transcript(tmp_path: Path, *lines: str) -> Path:
 
 
 CMD = "npm run build"
+# A soft hyphen and a zero-width space: a comparison by culture ignores both.
+SOFT, ZERO = "\u00ad", "\u200b"
 
 
 def test_the_third_attempt_after_two_identical_denials_is_stopped(
@@ -1331,6 +1333,18 @@ def test_the_agent_transcript_is_read_before_the_session_one(sb: Sandbox, tmp_pa
         pytest.param(
             [_use(1, CMD + " -v"), _result(1), _use(2, CMD + " -v"), _result(2)],
             id="text-differs",
+        ),
+        pytest.param(
+            [_use(1, CMD + SOFT), _result(1), _use(2, CMD + SOFT), _result(2)],
+            id="text-differs-by-a-soft-hyphen",
+        ),
+        pytest.param(
+            [_use(1, CMD + ZERO), _result(1), _use(2, CMD + ZERO), _result(2)],
+            id="text-differs-by-a-zero-width-space",
+        ),
+        pytest.param(
+            [_use(1, CMD), _result(1), _use(1, CMD), _result(1)],
+            id="one-denial-written-twice",
         ),
         pytest.param(
             [_use(1, CMD), _result(1, source="hook"), _use(2, CMD), _result(2, source="hook")],
@@ -2446,8 +2460,23 @@ def test_the_dispatcher_passes_a_tripwire_deny_through(sb: Sandbox) -> None:
 
 # What a record-only answer or note may never say, in any case.
 BLOCK_WORDS = ("stopped", "did not run", "take it to the owner", "approval code")
-# A missing switch, and every spelling but the exact one.
-NOT_DENY = [None, "", "1", "true", "on", "DENY", "Deny", " deny", "deny ", "denied", "deny,deny"]
+# A missing switch, and spellings other than the exact one. The last two hold a character that a
+# comparison by culture ignores.
+NOT_DENY = [
+    None,
+    "",
+    "1",
+    "true",
+    "on",
+    "DENY",
+    "Deny",
+    " deny",
+    "deny ",
+    "denied",
+    "deny,deny",
+    "de\u00adny",
+    "deny\u200b",
+]
 
 
 def _recorded_only(out: dict[str, Any] | None) -> str:
