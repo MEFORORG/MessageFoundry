@@ -34,6 +34,7 @@ from typing import Any
 import pytest
 
 from tests._fake_gh import ROOT, Sandbox, make_sandbox
+from tests.test_claude_settings_contract import _hook_handlers, _load
 
 HOOK = ROOT / "scripts" / "hooks" / "afk-tripwire.ps1"
 # The stop pass, which HOOK runs after its own detector has recorded.
@@ -2284,6 +2285,7 @@ def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, tmp_path: Pat
     command = f"git -C '{first.as_posix()}' commit -m x; {many}"
     out = _run(sb, command, cwd=other, cloud=False)
     assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
+    assert "FAILED OR RAN OUT OF TIME" in _reason(out)
     assert [r["outcome"] for r in _records(sb)] == ["stopped"]
 
 
@@ -2301,11 +2303,9 @@ def test_the_stop_pass_s_deadlines_are_inside_the_hook_s_and_the_dispatcher_s() 
     share = [float(n) for n in re.findall(r"\$Started\.AddSeconds\(([\d.]+)\)", text)]
     age = [float(n) for n in re.findall(r"\$born\.AddSeconds\(([\d.]+)\)", text)]
     assert len(share) == 2 and len(age) == 2
-    settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
     (limit,) = [
         hook["timeout"]
-        for entry in settings["hooks"]["PreToolUse"]
-        for hook in entry["hooks"]
+        for _, hook in _hook_handlers(_load())
         if any("shell-guard-dispatch.ps1" in a for a in hook.get("args", []))
     ]
     # ADR 0211 added the tripwire's 15 seconds to the dispatcher's timeout when it joined.

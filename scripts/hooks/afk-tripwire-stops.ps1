@@ -13,16 +13,17 @@
     pass's own context when it is not. With nothing to add it returns nothing.
 
     IT HAS ITS OWN DEADLINE. A cheap look decides whether anything here could be stopped: a command
-    naming git or gh, with `commit` or `merge` in it once quotes, escapes and line ends are dropped,
-    or a transcript tail holding a denial of this very command. Only then are the acts judged, in a
+    naming git with `commit` in it, or gh with `merge`, once quotes, escapes and line ends are
+    dropped, or else a transcript tail holding two denials and this command twice. Only then are the acts judged, in a
     child process with a deadline (-Judge), killed when it passes. The deadline is the earliest of 8
     seconds, 10.5 seconds after the hook started, and 68 seconds after its process did; the record
     of a stop then has until 14.5 and 72. So the hook's 15-second share, and the dispatcher's 75
     seconds in .claude/settings.json, hold unless the detector alone used them up, and then this
     pass is skipped. What bounds the scans: a command over 65,536 characters (the cap
     block-blanket-git-stage.ps1 denies past) is not judged, the transcript is read from its last 4
-    MiB, git calls share the child's time, and a file over 16 MiB gets no approval code. Opening the
-    transcript and reading its tail happens in this process and has no deadline of its own.
+    MiB, git calls share the child's time, and a file over 16 MiB gets no approval code. For a
+    command that is neither, opening the transcript and reading its tail happens in this process and
+    has no deadline of its own.
     A judge that fails or runs out of time keeps each stop it had already found, stops nothing more,
     and the session is told so in the answer.
 
@@ -191,8 +192,8 @@
     HOW IT READS A COMMAND. It splits the text into segments at shell separators, honouring quotes,
     so a flag inside a quoted message (`git commit -m "never --no-verify"`) is a mention, not a use.
     Heredoc bodies and PowerShell here-strings are dropped first for the same reason. The body of
-    `bash -c`, `pwsh -Command` and `cmd /c` is read as a command of its own, and `pwsh -File <x>`
-    reads <x> as the program; a `cmd /c` body is read with the most-text comment rule, though cmd
+    `bash -c`, `pwsh -Command` and `cmd /c` is read as a command of its own, and what
+    `pwsh -File` runs is not read; a `cmd /c` body is read with the most-text comment rule, though cmd
     has no `#` comment (bypass 4), and a body identical to one already read is skipped (bypass 9).
     A command substitution in an argument is not read as a command (bypass 2).
 
@@ -338,10 +339,6 @@ $script:OwnerMarker = 'MEFOR-CLASS-C-OWNER-OK'
 $script:TranscriptTailBytes = 4MB
 $script:MaxCommandLength = 65536
 $script:MaxHashedFileBytes = 16MB
-# The judge's git calls end a little before the judge is killed, so one that runs long fails open by
-# itself and the acts after it are still judged. A call past this is not made.
-$script:GitBudgetEnds = [datetime]::new($JudgeEnds, [System.DateTimeKind]::Utc).AddMilliseconds($(if ($JudgeEnds) { -500 } else { 0 }))
-$script:GitTimeRanOut = $false
 # The root CLAUDE.md sections plan section 3's Class C row names; Test-ClassCPath holds its paths.
 $script:ClassCClaudeMdSections = @('0', '5', '9', '11')
 
@@ -612,11 +609,8 @@ function Find-StopActs([string]$Command, [int]$Depth, [string]$Shell, [string]$C
                             if ($scannedBodies.Add($seen)) { Find-StopActs $body ($Depth + 1) $inner $segDir $collect ([bool]$segMoved) }
                             break
                         }
-                        if ($prog -in @('pwsh', 'powershell') -and $t -match '^-(f|fi|fil|file)$' -and $a + 1 -lt $argv.Count) {
-                            $prog = Get-ProgramLeaf $argv[$a + 1].T
-                            $argv = @($argv | Select-Object -Skip ($a + 2))
-                            break
-                        }
+                        # What follows -File is the script's, so a `-c` there is not -Command.
+                        if ($prog -in @('pwsh', 'powershell') -and $t -match '^-(f|fi|fil|file)$') { break }
                     }
                 }
                 if ($prog -eq 'git') {
@@ -825,8 +819,7 @@ function Invoke-TripwireProcess([string]$File, [string[]]$ArgList, [datetime]$De
         # A child that exits early breaks the pipe, and one that never reads fills it: neither may
         # throw or hold this past the deadline.
         try {
-            if ($In -and -not $proc.StandardInput.WriteAsync($In).Wait((& $left))) { throw 'the child did not read its input' }
-            $proc.StandardInput.Close()
+            if (-not $In -or $proc.StandardInput.WriteAsync($In).Wait((& $left))) { $proc.StandardInput.Close() }
         } catch { $null = $_ }
         $ended = $proc.WaitForExit((& $left))
         if (-not $ended) {
@@ -1457,14 +1450,16 @@ function Get-TripwireTranscript($Payload) {
 }
 
 function Test-DeniedCommandInTail($Tail, [string]$Command) {
-    # The cheap look: the tail holds some denial and this command's text. Most transcripts hold no
-    # denial, or not of this call. The command is looked for as JSON spells it, without its closing
-    # quote, so a copy that ends in the marker or white space still passes; the parse decides.
-    if (-not $Tail -or $Tail.Text -notmatch '"decision"\s*:\s*"reject"') { return $false }
+    # The cheap look: the tail holds two denials and this command's text twice, which the stop needs
+    # at least. The command is looked for as JSON spells it, without its closing quote, so a copy
+    # that ends in the marker or white space still passes; the parse decides.
+    if (-not $Tail -or [regex]::Matches($Tail.Text, '"decision"\s*:\s*"reject"').Count -lt 2) { return $false }
     $want = Remove-OwnerMarker $Command
     if (-not $want) { return $false }
     $spelled = ($want | ConvertTo-Json -Compress)
-    return $Tail.Text.Contains($spelled.Substring(0, $spelled.Length - 1))
+    $spelled = $spelled.Substring(0, $spelled.Length - 1)
+    $first = $Tail.Text.IndexOf($spelled, [StringComparison]::Ordinal)
+    return ($first -ge 0 -and $Tail.Text.IndexOf($spelled, $first + 1, [StringComparison]::Ordinal) -ge 0)
 }
 
 function Get-RepeatedDenialCount($Tail, [string]$Tool, [string]$Command) {
@@ -1522,10 +1517,11 @@ function Add-StopContext([string]$Detected, [string]$Context) {
 }
 
 function Test-MayCommitOrMerge([string]$Command) {
-    # The cheap look: every commit and merge act needs `git` or `gh`, and `commit` or `merge` once
-    # quotes, escape characters and line ends are dropped, which is all Split-TripwireSegments
-    # drops inside a word. Most shell calls stop here.
-    return ($Command -match '\bgit\b|\bgh\b' -and ($Command -replace '[\\`''"\r\n]', '') -match 'commit|merge')
+    # The cheap look: an act is a `git` with `commit`, or a `gh` with `merge`, once quotes, escape
+    # characters and line ends are dropped, which is all Split-TripwireSegments drops inside a word.
+    # Most shell calls stop here.
+    $bare = $Command -replace '[\\`''"\r\n]', ''
+    return (($Command -match '\bgit\b' -and $bare -match 'commit') -or ($Command -match '\bgh\b' -and $bare -match 'merge'))
 }
 
 function Remove-TrailingOwnerMarker([string]$Command) {
@@ -1544,6 +1540,9 @@ function Invoke-StopJudge {
     # The judge, in its own process: the payload on stdin, and on stdout one JSON line per stopped
     # act, written the moment it is found so that a judge killed at its deadline loses none of them,
     # then a closing line with the owner's approvals. Nothing else goes to stdout.
+    # Its git calls end a little before it is killed, so it can still write the closing lines.
+    $script:GitBudgetEnds = [datetime]::new($JudgeEnds, [System.DateTimeKind]::Utc).AddMilliseconds(-500)
+    $script:GitTimeRanOut = $false
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     $writer = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8)
     $writer.AutoFlush = $true
@@ -1673,7 +1672,8 @@ function Invoke-StopJudge {
             [Console]::Error.WriteLine("afk-tripwire: the transcript could not be read, so no owner approval was found and every stopped act stays stopped: $($_.Exception.Message)")
         }
     }
-    $writer.WriteLine((@{ Done = (-not $script:GitTimeRanOut); Approved = @($approved) } | ConvertTo-Json -Compress))
+    # No closing line means not finished: a git call that did not answer left an act unjudged.
+    if (-not $script:GitTimeRanOut) { $writer.WriteLine((@{ Done = $true; Approved = @($approved) } | ConvertTo-Json -Compress)) }
 }
 
 function Write-StopRecord($Stops, [bool]$Released, $Payload, [datetime]$Deadline) {
@@ -1715,11 +1715,13 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
         [Console]::Error.WriteLine("afk-tripwire: the stop pass does not judge a command over $($script:MaxCommandLength) characters, so it stopped nothing")
         return
     }
-    $denied = $false
-    try { $denied = Test-DeniedCommandInTail (Read-TranscriptTail $j) $command } catch {
-        [Console]::Error.WriteLine("afk-tripwire: the same-denial tripwire could not read the transcript, so it stopped nothing: $($_.Exception.Message)")
+    if (-not (Test-MayCommitOrMerge $command)) {
+        # The judge reads the tail itself, and reports one it cannot read, when it runs.
+        try { if (-not (Test-DeniedCommandInTail (Read-TranscriptTail $j) $command)) { return } } catch {
+            [Console]::Error.WriteLine("afk-tripwire: the same-denial tripwire could not read the transcript, so it stopped nothing: $($_.Exception.Message)")
+            return
+        }
     }
-    if (-not $denied -and -not (Test-MayCommitOrMerge $command)) { return }
 
     $born = [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
     $now = [DateTime]::UtcNow
@@ -1729,19 +1731,17 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
         '-Judge', '-JudgeEnds', [string]$judgeEnds.Ticks) $judgeEnds $Raw -Partial
     if ($run -and $run.Err) { [Console]::Error.Write($run.Err) }
     $stops = [System.Collections.Generic.List[object]]::new()
-    $approved = @()
-    $done = $false
+    $closing = $null
     foreach ($line in @(if ($run) { $run.Out -split "\r?\n" })) {
         # A line cut short by the kill does not parse; the act it named is then lost to this pass.
         try { $o = $line | ConvertFrom-Json } catch { continue }
-        if (Get-TripwireProp $o 'Done') { $done = $true; $approved = @($o.Approved) }
-        elseif (Get-TripwireProp $o 'Text') { $stops.Add($o) }
+        if (Get-TripwireProp $o 'Done') { $closing = $o } elseif (Get-TripwireProp $o 'Text') { $stops.Add($o) }
     }
-    if ($run -and $run.Code -ne 0) { $done = $false }
+    $finished = $closing -and $run.Code -eq 0
+    $approved = @(if ($finished) { $closing.Approved })
     $unfinished = ''
-    if (-not $done) {
-        # No closing line: nothing it found was approved, and acts it did not reach are not stopped.
-        $approved = @()
+    if (-not $finished) {
+        # Nothing an unfinished judge found is approved, and acts it did not reach are not stopped.
         $unfinished = 'AFK TRIPWIRE (ADR 0211): the stop pass FAILED OR RAN OUT OF TIME on this call, so it did not ' +
             'judge all of it. An act it would have stopped is still Class C: do not run it on your own judgment.'
         [Console]::Error.WriteLine('afk-tripwire: the stop pass failed or ran out of time, so it did not judge all of this call')
@@ -1757,6 +1757,7 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
         # What the detector told the session is kept, because a deny carries no context of its own.
         $also = Get-DetectorContext $Detected
         if ($also) { $also = " The detector's own message for this call: $also" }
+        if ($unfinished) { $also = " $unfinished$also" }
         $each = @($open | ForEach-Object {
                 if ($_.Code) { "$($_.Text) (approval code $($_.Code))" }
                 else { "$($_.Text) (no approval code: $($_.NoCode))" }

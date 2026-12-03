@@ -713,5 +713,5 @@ stops nothing more; the detector's answer stands. Generic read failures and dial
 disagreement can let a stoppable act run, at least: a git call that fails or runs past its time
 budget, a transcript the same-denial stop cannot read or a cache that cannot be read, a stop that
 only a reading other than the running shell's own would see, and an unexpected error. The
-transcript tail is read on every shell call. A call naming `git` or `gh` with `commit` or `merge`, or
-one whose text the tail holds beside a denial, also starts the judge's process.
+transcript tail is read on every shell call. A call naming `git` with `commit` or `gh` with `merge`,
+or one whose text the tail holds twice beside two denials, also starts the judge's process.
