@@ -2237,11 +2237,11 @@ def test_the_detector_records_when_the_stop_pass_throws(sb: Sandbox) -> None:
     assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="a file another process holds exclusively")
 def test_the_detector_records_when_the_stop_pass_cannot_read_its_input(
     sb: Sandbox, tmp_path: Path
 ) -> None:
-    assert sys.platform == "win32"  # mypy reads msvcrt on its own platform only
+    if sys.platform != "win32":
+        pytest.skip("a file another process holds exclusively")
     repo = _plain(sb)
     command = "git commit --no-verify -m x"
     alone = _detector_alone(sb, command, repo)
