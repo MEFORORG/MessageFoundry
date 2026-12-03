@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""install-service.ps1's access-list lockdowns read the list back from the raw security descriptor
+(vault BACKLOG #8387 items 1, 2, 26, 32 and 33).
+
+Get-Acl's ``.Access`` leaves an object entry out, so a read-back that walks it calls a directory
+clean while an object entry still grants what it says. Each lockdown that reads back through
+Get-BroadAclResidue (at least the secrets, custody, data and config directories) must remove such
+an entry or refuse it, and the same for a conditional (callback) entry, the service account's own
+included. An APPLICATION PACKAGE AUTHORITY entry, which icacls refuses by name, is removed by SID.
+The secrets directory's read-back refuses a deny entry that would keep the service from its files.
+
+Each arm plants a list with one Win32 call, checks that the entry is there (the control), runs the
+script's own function, extracted by AST, through ``pwsh``, and reads the raw list back. Unelevated,
+every lockdown also refuses or warns for the owner it could not set, so the arms assert on what the
+text names, never on its absence alone.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import uuid
+from pathlib import Path
+
+import pytest
+
+import messagefoundry.service as svc
+from messagefoundry.store.store import _set_security_from_sddl
+from tests.test_service_install_manifest import _extract, _ok, _psq, _script_text, _windows_only
+
+_SCRIPT = svc.install_script_path()
+
+pytestmark = [
+    pytest.mark.skipif(
+        _SCRIPT is None,
+        reason="install-service.ps1 not locatable (off-repo / non-editable install)",
+    ),
+    _windows_only,
+]
+
+_FNS = [
+    "Set-SecretsDirAcl",
+    "Set-CustodyDirAcl",
+    "Set-SecureDataDirAcl",
+    "Set-SecureConfigAcl",
+    "Reset-ConfigTreeAcl",
+    "Get-CustodyGrantProblem",
+    "Get-WellKnownBroadSids",
+    "Get-BroadAclResidue",
+    "Get-ReparsePointAncestor",
+    "Get-DaclEntry",
+]
+
+#: An object allow entry for Power Users, a group outside the well-known removal set, so no
+#: removal step targets it by name and only the read-back can find it.
+_OBJECT_ALLOW = "(OA;;FA;00000000-0000-0000-0000-000000000001;;PU)"
+_POWER_USERS = "S-1-5-32-547"
+#: ALL APPLICATION PACKAGES.
+_PACKAGES = "S-1-15-2-1"
+
+
+def _defined() -> list[str]:
+    """The functions of _FNS the script defines: a helper the fix adds is not on an older head."""
+    text = _script_text()
+    return [n for n in _FNS if re.search(rf"(?mi)^function {re.escape(n)}\b", text)]
+
+
+def _my_sid() -> str:
+    out = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    return out.split(",")[-1].strip('"')
+
+
+def _plant(path: Path, extra: str) -> None:
+    """Give ``path`` a protected list: this account, SYSTEM and Administrators full control, then
+    ``extra``. This account keeps full control so the test can put the folder back."""
+    sid = _my_sid()
+    written = _set_security_from_sddl(
+        path, f"D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){extra}", protected=True
+    )
+    assert written.failure is None and written.dacl_status == 0, written
+
+
+def _restore(path: Path) -> None:
+    _set_security_from_sddl(path, f"D:(A;OICI;FA;;;{_my_sid()})", protected=False)
+
+
+def _run_lock(tmp_path: Path, path: Path, call: str, host: str = "pwsh") -> dict[str, str]:
+    """Read the raw list of ``path``, run ``call`` (with ``$dir`` and ``$me`` set), and read it
+    again. ``said`` is the refusal, the warnings, or the problems the call returned."""
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $dir = {_psq(str(path))}
+  function Read-Raw {{
+    $a = Get-Acl -LiteralPath $dir
+    [System.Security.AccessControl.RawSecurityDescriptor]::new(
+      $a.GetSecurityDescriptorBinaryForm(), 0).GetSddlForm('Access')
+  }}
+  $before = Read-Raw
+  $said = @()
+  try {{
+    $emitted = & {{ {call} }} 3>&1
+    foreach ($o in @($emitted)) {{ if ($null -ne $o) {{ $said += "$o" }} }}
+  }} catch {{ $said += $_.Exception.Message }}
+  [pscustomobject]@{{ before = $before; after = (Read-Raw); said = ($said -join ' | ') }} |
+    ConvertTo-Json -Compress
+"""
+    out = _ok(_extract(_SCRIPT, _defined(), body), tmp_path, host)  # type: ignore[arg-type]
+    got: dict[str, str] = json.loads(out.strip().splitlines()[-1])
+    return got
+
+
+def _lock(tmp_path: Path, extra: str, call: str, host: str = "pwsh") -> dict[str, str]:
+    folder = tmp_path / f"d-{uuid.uuid4().hex[:8]}"
+    folder.mkdir()
+    _plant(folder, extra)
+    try:
+        return _run_lock(tmp_path, folder, call, host)
+    finally:
+        _restore(folder)
+
+
+_SECRETS = "Set-SecretsDirAcl -Path $dir -Account $me"
+_CUSTODY = "Set-CustodyDirAcl -Path $dir -Account $me"
+_DATA = "Set-SecureDataDirAcl -Path $dir -Account $me"
+_CONFIG = "Set-SecureConfigAcl -Path $dir -Account $me"
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize("call", [_SECRETS, _CUSTODY, _DATA, _CONFIG])
+def test_an_object_allow_entry_is_removed_or_named(tmp_path: Path, call: str, host: str) -> None:
+    """#8387 items 1 and 2: an object allow entry is not in Get-Acl's ``.Access``. Each lockdown
+    that reads back through Get-BroadAclResidue removes it or names it in its refusal, warning or
+    returned problems, on PowerShell 7 and on Windows PowerShell 5.1, which CI runs the installer
+    on."""
+    got = _lock(tmp_path, _OBJECT_ALLOW, call, host)
+    assert _POWER_USERS in got["before"] or ";PU)" in got["before"], (
+        f"CONTROL FAILED: the object entry was not planted: {got}"
+    )
+    survived = ";PU)" in got["after"] or f";{_POWER_USERS})" in got["after"]
+    # By SID: a localized host names the group in its own language.
+    assert not survived or _POWER_USERS in got["said"], (
+        f"an object allow entry survived the lockdown and nothing named it: {got}"
+    )
+
+
+def test_the_service_accounts_own_conditional_allow_on_the_secrets_directory_is_refused(
+    tmp_path: Path,
+) -> None:
+    """#8387 item 32: a conditional (callback) allow entry for the service account itself grants
+    under a condition nothing here judges, so it is refused like anyone else's."""
+    sid = _my_sid()
+    got = _lock(tmp_path, f"(XA;OI;FR;;;{sid};(@User.x == 1))", _SECRETS)
+    assert "XA;" in got["before"], f"CONTROL FAILED: the conditional entry was not planted: {got}"
+    assert "XA;" not in got["after"] or "callback" in got["said"], (
+        f"the service account's own conditional allow survived unrefused: {got}"
+    )
+
+
+def test_the_service_accounts_own_conditional_allow_on_the_custody_directory_is_refused(
+    tmp_path: Path,
+) -> None:
+    """#8387 item 32 on the custody directory, whose grant rule read only ``.Access`` entries."""
+    sid = _my_sid()
+    got = _lock(tmp_path, f"(XA;;FR;;;{sid};(@User.x == 1))", _CUSTODY)
+    assert "XA;" in got["before"], f"CONTROL FAILED: the conditional entry was not planted: {got}"
+    assert "XA;" not in got["after"] or "callback" in got["said"], (
+        f"the service account's own conditional allow survived unrefused: {got}"
+    )
+
+
+def test_an_application_package_allow_on_the_secrets_directory_is_removed_by_sid(
+    tmp_path: Path,
+) -> None:
+    """#8387 item 2: icacls refuses the APPLICATION PACKAGE AUTHORITY name the script passed, so the
+    entry survived and the install was refused. Spelled by SID it is removed."""
+    got = _lock(tmp_path, "(A;OI;FR;;;AC)", _SECRETS)
+    assert ";AC)" in got["before"], f"CONTROL FAILED: the entry was not planted: {got}"
+    assert ";AC)" not in got["after"], f"the APPLICATION PACKAGE AUTHORITY entry survived: {got}"
+    assert _PACKAGES not in got["said"] and "grants access" not in got["said"], got
+
+
+def test_an_application_package_deny_on_the_custody_directory_is_removed_by_sid(
+    tmp_path: Path,
+) -> None:
+    """#8387 item 33's class on the custody directory: its deny removal passed the name too."""
+    got = _lock(tmp_path, "(D;;CC;;;AC)", _CUSTODY)
+    assert "(D;;" in got["before"] and ";AC)" in got["before"], (
+        f"CONTROL FAILED: the deny was not planted: {got}"
+    )
+    assert ";AC)" not in got["after"], f"the APPLICATION PACKAGE AUTHORITY deny survived: {got}"
+    assert "a deny entry" not in got["said"], got
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize("holder", ["me", "AC", "BU"])
+def test_a_deny_on_the_secrets_directory_is_refused(tmp_path: Path, holder: str, host: str) -> None:
+    """#8387 items 26 and 33: a deny entry that applies to the secrets directory or the files in it
+    can keep the service from its secrets, so the read-back refuses it, whoever it names: the
+    account, a group it is in (not read here), or APPLICATION PACKAGE AUTHORITY. CC is list or
+    read-data, so the test keeps the right to read the list itself."""
+    who = _my_sid() if holder == "me" else holder
+    got = _lock(tmp_path, f"(D;OI;CC;;;{who})", _SECRETS, host)
+    assert "(D;OI;CC;;;" in got["before"], f"CONTROL FAILED: the deny was not planted: {got}"
+    # The account's own grant step was measured to drop a deny for the account itself, which leaves
+    # nothing to refuse; any deny left must be refused.
+    assert "(D;OI;CC;;;" not in got["after"] or "a deny entry" in got["said"], (
+        f"a deny on the secrets directory passed the read-back: {got}"
+    )
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_a_deny_of_write_alone_on_the_secrets_directory_is_not_refused(
+    tmp_path: Path, host: str
+) -> None:
+    """Positive control for the deny rule's rights: a deny of write and delete takes no right the
+    service reads with, so it is left alone (0x10006 is write-data, append-data and delete)."""
+    got = _lock(tmp_path, "(D;OI;0x10006;;;BU)", _SECRETS, host)
+    assert "(D;OI;" in got["before"], f"CONTROL FAILED: not planted: {got}"
+    assert "a deny entry" not in got["said"], got
+
+
+def test_an_object_entry_on_a_config_file_is_removed_or_named(tmp_path: Path) -> None:
+    """#8387 item 1 below the config root: Reset-ConfigTreeAcl skipped a child whose .Access held
+    no explicit entry, and an object entry is never in .Access. The child is reset, then read back
+    from the descriptor's binary form."""
+    cfg = tmp_path / f"c-{uuid.uuid4().hex[:8]}"
+    cfg.mkdir()
+    mod = cfg / "mod.py"
+    mod.write_text("X = 1\n", encoding="utf-8")
+    sid = _my_sid()
+    _plant(cfg, "")
+    written = _set_security_from_sddl(mod, f"D:AI(A;;FA;;;{sid}){_OBJECT_ALLOW}", protected=False)
+    assert written.failure is None and written.dacl_status == 0, written
+    try:
+        got = _run_lock(tmp_path, mod, f"Set-SecureConfigAcl -Path {_psq(str(cfg))} -Account $me")
+    finally:
+        _restore(mod)
+        _restore(cfg)
+    assert ";PU)" in got["before"], f"CONTROL FAILED: not planted: {got}"
+    assert ";PU)" not in got["after"] or _POWER_USERS in got["said"], (
+        f"an object entry on a config file survived the walk and nothing named it: {got}"
+    )
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_an_inherit_only_deny_for_folders_alone_is_not_refused(tmp_path: Path, host: str) -> None:
+    """Positive control for the deny rule: an inherit-only deny that only folders inherit reaches
+    neither the directory nor the files the service reads, and the secrets directory holds no
+    folder, so it is not refused."""
+    got = _lock(tmp_path, "(D;CIIO;CC;;;BU)", _SECRETS, host)
+    assert "(D;CIIO;CC;;;BU)" in got["before"], f"CONTROL FAILED: not planted: {got}"
+    assert "a deny entry" not in got["said"], got
