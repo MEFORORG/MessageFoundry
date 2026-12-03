@@ -993,9 +993,9 @@ def disposition_for(outcome: RouteOutcome) -> MessageStatus:
 
 
 #: The settings each framing outbound's delivery check reads (vault BACKLOG #2824). A pure preview
-#: has no environment values, so where one of them is an ``env()`` reference the check is skipped:
-#: the codec, charset or rewrite it would use is unknown here, and a guess could refuse a payload
-#: the live send delivers.
+#: has no environment values, so where one of them is an ``env()`` reference only the check that
+#: reads none of them runs: the codec, charset or rewrite the rest would use is unknown here, and
+#: a guess could refuse a payload the live send delivers.
 _FRAME_CHECK_SETTINGS: dict[ConnectorType, tuple[str, ...]] = {
     ConnectorType.MLLP: ("encoding", "encoding_characters", "hl7_raw_separators"),
     ConnectorType.TCP: ("encoding", "framing", "start", "end", "trailer"),
@@ -1013,9 +1013,11 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
     No connector is built: the check reads the outbound's settings as its constructor does
     (:func:`~messagefoundry.transports.mllp.check_mllp_frame`,
     :func:`~messagefoundry.transports.tcp.check_tcp_frame`). A batched MLLP outbound checks the
-    member as it sits in the envelope, with no rewrite, as the live batch path does. A pass-through
-    target, a non-framing outbound, an ``env()``-set framing setting and a setting the constructor
-    would refuse are not checked; the last fails ``check``'s connector build instead, so it is logged
+    member twice, as the live batch path refuses it: as it sits in the envelope, with no rewrite,
+    then after the delimiter rewrite the send applies to the whole envelope. Where a framing setting
+    is an ``env()`` reference, only the more-than-one-``MSH`` refusal runs, since it reads no
+    setting. A pass-through target, a non-framing outbound and a setting the constructor would
+    refuse are not checked; the last fails ``check``'s connector build instead, so it is logged
     here at DEBUG, by class only. The refusal's text names the byte, its position or the rule,
     never the content, except a rewrite refusal, which can quote the payload as the live one does;
     :attr:`DryRunResult.error` is PHI for that reason."""
@@ -1028,22 +1030,26 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
     if keys is None:
         return None
     settings = oc.spec.settings
-    if any(isinstance(settings.get(key), EnvRef) for key in keys):
-        return None
     # Imported here: the transports pull in the listener stack, which a preview of a graph with no
     # framing outbound never needs.
     from messagefoundry.transports.base import NegativeAckError
+    from messagefoundry.transports.framing import _refuse_more_than_one_message
     from messagefoundry.transports.mllp import check_mllp_frame
     from messagefoundry.transports.tcp import check_tcp_frame
 
     try:
-        if oc.spec.type is ConnectorType.MLLP:
-            check_mllp_frame(settings, delivery.payload, rewrite=oc.batch is None)
+        if any(isinstance(settings.get(key), EnvRef) for key in keys):
+            _refuse_more_than_one_message(delivery.payload, oc.spec.type.value.upper())
+        elif oc.spec.type is ConnectorType.MLLP:
+            if oc.batch is not None:
+                check_mllp_frame(settings, delivery.payload, rewrite=False)
+            check_mllp_frame(settings, delivery.payload, rewrite=True)
         else:
             check_tcp_frame(settings, delivery.payload)
     except NegativeAckError as exc:
         return f"delivery to {delivery.to!r} refused: {exc}"
-    except ValueError as exc:
+    except (ValueError, LookupError, TypeError) as exc:
+        # LookupError and TypeError: an unusable `encoding` in a registry no load validated.
         log.debug(
             "dry-run: frame check of outbound %r skipped, its settings did not read (%s)",
             delivery.to,

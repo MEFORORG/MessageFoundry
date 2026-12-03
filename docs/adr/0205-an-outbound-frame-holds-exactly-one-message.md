@@ -346,7 +346,10 @@ cannot hold is now a content-free permanent failure on MLLP and TCP too.
   `hl7v2` inbound toward an MLLP outbound that sends the parsed message previews correctly. The gap
   is a non-HL7 payload, another codec's bytes toward a TCP outbound, and (*qualified 2026-10-02, in
   review*) a Handler that sends a `str` or a `RawMessage` it built holding a raw `0x0B` or `0x1C`:
-  that previews clean and dead-letters live. Filed as vault #2824.
+  that previews clean and dead-letters live. Filed as vault #2824. *Closed by vault #2824:* the dry
+  run now runs the same checks on each MLLP and TCP delivery, from the outbound's settings, and
+  reports a refusal as `ERROR`. Where a framing setting is an `env()` reference it runs only the
+  ADR 0209 more-than-one-`MSH` refusal, since a pure preview has no environment values.
 - *2026-10-02, in review:* a shadow (simulate) outbound and each member of an MLLP batch now run
   rule 1's check too, through the destination's `check_frame` hook, so neither previews
   or batches what a live single send would refuse. That is the delivery stage, not the dry-run, so

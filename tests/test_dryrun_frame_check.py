@@ -171,15 +171,21 @@ def test_mllp_encoding_character_rewrite_refusal_is_reported() -> None:
     assert "encoding-character override" in result.error
 
 
-def test_a_batched_mllp_outbound_checks_the_member_without_the_rewrite() -> None:
-    """Live, a batch member is checked as it sits in the envelope, with no rewrite, so the rewrite
-    refusal above does not apply; the frame byte still does."""
+def test_a_batched_mllp_outbound_checks_the_member_and_the_envelope_rewrite() -> None:
+    """Live, a batch member is checked as it sits in the envelope, with no rewrite, and the send
+    then rewrites the whole envelope, so both the frame byte and the rewrite refusal apply."""
     settings = {"host": "127.0.0.1", "port": 2600, "encoding_characters": "|^~\\&"}
     batch = BatchConfig(max_count=10, max_wait_ms=100)
-    batched = _registry("not an HL7 message at all", out_settings=settings, batch=batch)
-    assert dry_run(batched, ADT_A01).disposition is MessageStatus.RECEIVED
+    rewrite = dry_run(
+        _registry("not an HL7 message at all", out_settings=settings, batch=batch), ADT_A01
+    )
+    assert rewrite.disposition is MessageStatus.ERROR
+    assert rewrite.error is not None
+    assert "encoding-character override" in rewrite.error
     framed = _registry(FS_PAYLOAD, out_settings=settings, batch=batch)
     assert dry_run(framed, ADT_A01).disposition is MessageStatus.ERROR
+    clean = _registry(ADT_A01, out_settings=settings, batch=batch)
+    assert dry_run(clean, ADT_A01).disposition is MessageStatus.RECEIVED
 
 
 def test_a_setting_the_constructor_refuses_skips_the_check() -> None:
@@ -202,3 +208,23 @@ def test_an_env_reference_on_a_framing_setting_skips_the_check() -> None:
     )
     result = dry_run(reg, ADT_A01)
     assert result.disposition is MessageStatus.RECEIVED
+
+
+def test_an_env_reference_still_leaves_the_more_than_one_msh_refusal() -> None:
+    """That refusal reads no setting, so an env()-set charset does not skip it."""
+    reg = _registry(
+        TWO_MSH_PAYLOAD,
+        out_settings={"host": "127.0.0.1", "port": 2600, "encoding": EnvRef("OUT_CHARSET")},
+    )
+    result = dry_run(reg, ADT_A01)
+    assert result.disposition is MessageStatus.ERROR
+    assert result.error is not None
+    assert "more than one MSH" in result.error
+
+
+def test_an_unusable_encoding_in_an_unvalidated_registry_does_not_raise() -> None:
+    """A hand-built registry skips the load-time charset check; the preview still returns."""
+    reg = _registry(
+        FS_PAYLOAD, out_settings={"host": "127.0.0.1", "port": 2600, "encoding": "x-no"}
+    )
+    assert dry_run(reg, ADT_A01).disposition is MessageStatus.RECEIVED

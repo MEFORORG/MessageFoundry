@@ -980,16 +980,18 @@ async def test_inject_drops_a_label_too_wide_for_the_narrowest_store_column(
     assert (stored_control, stored_type) == expected
 
 
-async def test_inject_drops_a_summary_an_escape_decoded_to_nul(
+async def test_inject_stores_a_summary_an_escape_decoded_to_nul_escaped(
     engine: Engine, tmp_path: Path
 ) -> None:
-    # The body holds no NUL, so the guard admits it; the summary's unescape makes one, which a
-    # keyless Postgres store would refuse at bind.
+    # The body holds no NUL, so the guard admits it; the unescape makes one, which a keyless
+    # Postgres store would refuse at bind. summarize writes it as its \u0000 escape (vault BACKLOG
+    # #2823), so the summary is stored rather than dropped.
     body = "MSH|^~\\&|S|F|R|RF|20260101||ADT^A01|MSG1|P|2.5.1\rPID|1||AB\\X00\\CD^^^H^MR\r"
-    assert "\x00" in summarize(Peek.parse(body))
+    summary = summarize(Peek.parse(body))
+    assert "\x00" not in summary
     engine.add_registry(_running_registry(tmp_path))
     await engine.start()
-    assert await _inject_fields(engine, body) == ("MSG1", "ADT^A01", None)
+    assert await _inject_fields(engine, body) == ("MSG1", "ADT^A01", summary)
 
 
 async def test_inject_drops_a_summary_escapes_expanded_and_keeps_the_other_labels(
