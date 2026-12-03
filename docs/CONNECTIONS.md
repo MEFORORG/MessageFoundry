@@ -814,9 +814,13 @@ it declares `tls_revocation_attested` with its reason (the second bullet below).
   read.** TLS 1.3 lets the peer refuse the client's certificate after the client's side of the
   handshake has finished, so a send with `expect_reply = false` (and, on `X12(...)`, no
   `capture_response` or `ta1_required`) can count as delivered although the peer took nothing.
-  `test_connection` does detect it: it waits for the peer's verdict and fails when the peer closes
-  without accepting the session. Run it after any certificate change, and set `expect_reply` where
-  a delivery has to be confirmed.
+  `test_connection` detects it only when the peer refuses within `min(connect_timeout, 1.0 s)`:
+  it waits that long for the peer's verdict and fails when the peer closes without accepting the
+  session. It misses at least a slower verdict (a peer that checks the certificate's revocation
+  online, or a long WAN path), a certificate the peer's application checks after TLS has accepted
+  it, and trust that changes after the test last ran. It can also blame the certificate falsely:
+  a peer that issues no session tickets and closes the test's connection before accepting it
+  reads the same. Set `expect_reply` where a delivery has to be confirmed.
 - **The inbound listeners have no TLS.** At least the client TLS settings the factories take
   (`tls`, `tls_cert_file`, `tls_key_file`, `tls_key_password`, `tls_ca_file`, `tls_ca_pin`,
   `tls_verify`, `tls_check_hostname`, `tls_allow_expired`, `tls_ciphers`), set off their defaults on
