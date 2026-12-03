@@ -633,20 +633,16 @@ class FileDestination(DestinationConnector):
         """The payload refusals :meth:`send` makes before it writes a byte (vault BACKLOG #2829): a
         rendered name that is not one path component, and a body its ``encoding`` cannot carry.
         It touches no directory and creates nothing."""
-        _refuse_compound_name(self._render_name(payload))
-        encode_wire_body(payload, self.encoding, transport="file")
-
-    def _render_name(self, payload: str) -> str:
-        """The output name :meth:`_write` renders for ``payload``. The ``.gz`` suffix signals the
-        on-disk format to a downstream reader (or a gunzip source). It is passed in, not appended
-        after, so the length cap sees the final name (ADR 0204)."""
-        return render_filename(
+        # The same render, with the same arguments, as _write's; keep the two calls in step.
+        name = render_filename(
             self.filename_template,
             payload,
             fallback=_FALLBACK_NAME,
             suffix=self._suffix,
             max_bytes=self._name_max_bytes,
         )
+        _refuse_compound_name(name)
+        encode_wire_body(payload, self.encoding, transport="file")
 
     async def validate_startup(self) -> None:
         """Opt-in at-start directory validation (#114) — the outbound mirror of
@@ -742,7 +738,15 @@ class FileDestination(DestinationConnector):
 
     def _write(self, payload: str) -> None:
         self._ensure_directory()
-        name = self._render_name(payload)
+        # The `.gz` suffix signals the on-disk format to a downstream reader (or a gunzip source). It
+        # is passed in, not appended after, so the length cap sees the final name (ADR 0204).
+        name = render_filename(
+            self.filename_template,
+            payload,
+            fallback=_FALLBACK_NAME,
+            suffix=self._suffix,
+            max_bytes=self._name_max_bytes,
+        )
         target = self.directory / name
         try:
             self._write_as(name, target, payload)
