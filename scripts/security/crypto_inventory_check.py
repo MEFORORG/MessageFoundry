@@ -689,6 +689,12 @@ INVENTORY: dict[str, frozenset[str]] = {
     # build its per-connection HTTPS server identity (+ opt-in mTLS) — the same MLLP inbound-TLS posture.
     "messagefoundry/transports/http_listener.py": frozenset({"ssl"}),
     "messagefoundry/transports/mllp.py": frozenset({"messagefoundry.config.tls_policy", "ssl"}),
+    # BACKLOG #311: the raw-TCP and X12 DESTINATIONS build their client context with mllp's
+    # _mllp_ssl_context (server=False), the MLLP outbound posture, and hand it to
+    # asyncio.open_connection. ssl types the context attribute; tls_policy supplies the revocation
+    # guard. Neither module builds or loosens a context itself. Their listeners have no TLS.
+    "messagefoundry/transports/tcp.py": frozenset({"messagefoundry.config.tls_policy", "ssl"}),
+    "messagefoundry/transports/x12.py": frozenset({"messagefoundry.config.tls_policy", "ssl"}),
     # SEC-001 (CWE-295): FTPS (ftplib.FTP_TLS) builds a verifying ssl.create_default_context() for the
     # remote-file connector's TLS control/data channel; CERT_NONE only under the insecure_tls_allowed()
     # escape, mirroring mllp.py's outbound posture. ADR 0129 (#142): hashlib = sha256 of a remote file's
@@ -1965,6 +1971,26 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "tls_context:via messagefoundry.auth.trust_anchors",
             "tls_context:via messagefoundry.config.tls_policy",
             "tls_context:via messagefoundry.keywrap",
+        }
+    ),
+    # BACKLOG #311: the destination's client context comes from mllp's builder, as the HTTP
+    # listener's server context does; the CA pin compare and hash are that builder's.
+    "messagefoundry/transports/tcp.py": frozenset(
+        {
+            "compare:via messagefoundry.transports.mllp",
+            "hash:via messagefoundry.transports.mllp",
+            "key_cert:via messagefoundry.transports.mllp",
+            "sign_verify:via messagefoundry.transports.mllp",
+            "tls_context:via messagefoundry.transports.mllp",
+        }
+    ),
+    "messagefoundry/transports/x12.py": frozenset(
+        {
+            "compare:via messagefoundry.transports.mllp",
+            "hash:via messagefoundry.transports.mllp",
+            "key_cert:via messagefoundry.transports.mllp",
+            "sign_verify:via messagefoundry.transports.mllp",
+            "tls_context:via messagefoundry.transports.mllp",
         }
     ),
     "messagefoundry/transports/remotefile.py": frozenset(

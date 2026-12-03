@@ -85,7 +85,8 @@ PHI at rest is protected in **two layers**, and the engine layer is **fail-close
 - **MLLP data plane:** **MLLP-over-TLS** (`tls=True` per connection). A non-loopback MLLP listener without
   TLS is **refused at wiring time** (`check_mllp_tls_exposure`). For partners that cross a WAN, prefer the
   **edge-relay** topology ([`CLOUD-DEPLOYMENT.md`](CLOUD-DEPLOYMENT.md) §5).
-- **raw-TCP / X12:** **plaintext-only** (no TLS option), and **exposed-gated** since PR #558 —
+- **raw-TCP / X12:** the listeners are **plaintext-only** (no TLS option; since BACKLOG #311 only the
+  outbounds take `tls = true`), and **exposed-gated** since PR #558 —
   `check_tcp_tls_exposure` **refuses** a non-loopback raw-TCP/X12 bind at startup, parity with the
   MLLP/DICOM/HTTP guards. Keep them loopback-bound, OS-firewalled/segmented, or behind a TLS-terminating
   TCP proxy. **Do not** publish them publicly.
