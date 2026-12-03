@@ -6797,7 +6797,7 @@ unreachable. So is at least an operating-system error saying the network or host
 down or reset. Another network-class error can still read as a probe fault and page.
 **The cost:** while a fault repeats, that account's sessions are never revoked by the
 reconciler, so they run to the absolute cap. That cap is the only bound; the alert makes the gap
-visible and limits nothing. A pass with a fault marks no alert clear. When it resolves is stated once, in
+visible and limits nothing. A pass with a fault marks no clear of the breaker, the hold or the referral. When it resolves is stated once, in
 [CONFIGURATION.md](CONFIGURATION.md#when-the-reconcilers-alerts-resolve-themselves). Step-up
 refuses the account with outcome `probe_fault`.
 
@@ -6812,12 +6812,24 @@ revocation. A pass with any such refusal logs one ERROR naming the code and no a
 probe is refused, faulted or fails, at least one refused and none referred, the pass aborts as
 `directory_misconfigured`: it judges no account it asked about and revokes nothing, but it pages.
 Like the fault's, that alert has no inverse; an operator resolves it, and a pass with such a
-refusal marks no alert clear. A service-account bind the directory refuses with one of those codes
-takes the same path, as a malformed `ad_bind_dn` does. **The cost:** while the
+refusal marks no clear of the breaker, the hold or the referral. A service-account bind the directory refuses with one of those codes
+takes the same path, as a malformed `ad_bind_dn` does. One it refuses with invalidCredentials, as
+a wrong or expired service password or a locked service account does, reads as an outage, so it
+counts toward the lasting outage's page and each account's unreached window. On top of either,
+every pass that meets a refused service bind raises `ad_reconcile_aborted` with reason
+`directory_misconfigured` under a source of its own, `directory-reconciler-service-bind`, so one
+fault can page twice, and a suspend of the other page does not mute it. That alert can resolve
+itself, because a service bind can recover without a restart, as when a lockout ends. When it
+resolves, and where it never does, is stated once, in
+[CONFIGURATION.md](CONFIGURATION.md#when-the-reconcilers-alerts-resolve-themselves).
+Each probe still sends its own service bind, so a refused password is sent again for every
+account a pass probes, and each try with a wrong password counts toward the service account's
+lockout. **The cost:** while the
 refusal lasts, the refused accounts' sessions are never revoked by the reconciler, so they run to
 the absolute cap. Other result codes that are not an answer, such as busy or unavailable, are an
 outage. A second-factor step-up and a passkey assertion, which probe the directory before they
-grant, refuse the account with outcome `misconfigured`. At least two other step-up legs refuse it
+grant, refuse the account with outcome `misconfigured` for one of those codes, and as for an
+outage for a service bind refused with invalidCredentials. At least two other step-up legs refuse it
 as `directory_unavailable`, the reason each gives for any directory error: the password step-up, a
 live re-bind, and the federated step-up's directory lookup.
 
