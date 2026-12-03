@@ -896,38 +896,18 @@ _KEYWORD_BUDGET_LINE = re.compile(r"^\$KEYWORD_BUDGET_MS = (\d+)$", re.MULTILINE
 #: The guard's last allow. The instrumented copy prints the keyword clock just before it.
 _GUARD_ALLOW_EXIT = "\n    exit 0\n} catch {"
 
-#: Room past the budget for noise near expiry, on top of the measured unit below. Measured locally
-#: on 2026-12-02 at a 2000 ms budget, the clock read 2029 to 2060 ms on the quoted shape below and
-#: 2023 on the other; with no budget, 13361 to 13689 and 4291.
-_KEYWORD_OVERRUN_MS = 500
-
-#: THE OVERRUN IS ONE UNIT, MEASURED ON THIS RUNNER. The guard reads its keyword clock only between
-#: units (a mask, a text, a view's bounds), so past the budget the passes run on for at most the unit
-#: being read at expiry, plus the room above. A room fixed in milliseconds failed (run 47171882525:
-#: room max(500, min(1000, control // 10)) = 500, readings 2750 to 2847 ms at the 2000 ms budget
-#: against a 4540 ms control on a hosted ubuntu runner), because the unit at expiry is a different
-#: size on each runner and platform. So the no-budget copy, a gauged copy of the guard run in its
-#: own process just before the judged ones, also prints the longest interval between two clock
-#: reads, the largest unit on this runner, and the line is the budget plus that unit plus the room.
-#: That is the largest unit anywhere in the passes, not the one in progress at expiry, so the line
-#: can allow more than the overrun the guard has at the real budget. Measured 2026-12-03 on Windows,
-#: quoted shape: the longest interval was 1153 ms of an 18665 ms control, and 2008 of 38214 under
-#: load; a sweep of budgets across one 19966 ms control overran by at most 729 ms. Hosted runs on
-#: 2026-12-02 and 2026-12-03 overran the 2000 ms budget by 519 to 946 ms on windows-2025 and ubuntu.
-#:
-#: THE UNIT ITSELF IS BOUNDED AS A SHARE OF THE CONTROL: at most four tenths. The one ubuntu control
-#: on record puts its unit at 17 percent or more (an overrun of up to 847 ms against 4540 ms), so a
-#: tighter share risks the flake this replaces. Passes whose clock reads were coarsened into two or
-#: three large units fail that bound; dropping a single read, which merges two units, may not. The
-#: scaled arm's line, a fifth of the control as budget plus this share, must stay well under the
-#: control, which is what a budget that does nothing reads.
-_KEYWORD_UNIT_TENTHS = 4
-
-
-def test_the_scaled_line_stays_under_a_budget_that_does_nothing() -> None:
-    """A budget of two tenths of the control plus the unit share must leave at least four tenths of
-    the control between the scaled arm's line and what a budget that does nothing reads."""
-    assert 2 + _KEYWORD_UNIT_TENTHS <= 6
+#: THE ROOM PAST THE BUDGET, IN MILLISECONDS, AND THE LONGEST UNIT THE PASSES MAY READ UNCHECKED. The
+#: guard reads its keyword clock only between units: at least the steps of a mask (every 1024), the
+#: views of one text and the bounds each view adds. Past the budget the passes run on for the unit in
+#: progress, so the overrun is at most one unit. Before the guard read its clock between the views of
+#: a keyword site text, one unit, the bash mask of the whole-command text, took about 1450 ms of a
+#: 13 to 19 s control locally, and hosted runs on 2026-12-02 and 2026-12-03 overran the 2000 ms budget
+#: by 519 to 946 ms on windows-2025 and ubuntu (run 47171882525 among them). Measured 2026-12-03 on
+#: Windows after it: the longest interval between two clock reads was about 100 to 200 ms on both
+#: shapes. A second of room is about five times that, and a hosted runner's units have been no longer
+#: than this machine's. The line is the budget plus this room, so at the 2000 ms ceiling the passes
+#: stop within 3000 ms however slow the runner.
+_KEYWORD_OVERRUN_MS = 1000
 
 
 #: The reads in the guard that decide whether the budget is spent: the function every pass calls,
@@ -944,15 +924,17 @@ _KEYWORD_SPENT_INLINE = (
 _KEYWORD_SPENT_GAUGED = (
     "$script:KeywordGapLast = 0; $script:KeywordGapMax = 0\n"
     "function Test-KeywordBudgetSpent {\n"
-    "    if ($KeywordClock.IsRunning) {\n"
-    "        $e = $KeywordClock.ElapsedMilliseconds\n"
-    "        if ($e - $script:KeywordGapLast -gt $script:KeywordGapMax) {"
+    "    if (-not $KeywordClock.IsRunning) { return $false }\n"
+    "    $e = $KeywordClock.ElapsedMilliseconds\n"
+    "    if ($e - $script:KeywordGapLast -gt $script:KeywordGapMax) {"
     " $script:KeywordGapMax = $e - $script:KeywordGapLast }\n"
-    "        $script:KeywordGapLast = $e\n"
-    "    }\n"
-    "    return $KeywordClock.IsRunning -and $KeywordClock.ElapsedMilliseconds -ge $KEYWORD_BUDGET_MS\n"
+    "    $script:KeywordGapLast = $e\n"
+    "    return $e -ge $KEYWORD_BUDGET_MS\n"
     "}"
 )
+
+
+_KEYWORD_CLOCK_READ = re.compile(r"\$KeywordClock\.Elapsed", re.IGNORECASE)
 
 
 def _with_unit_gauge(source: str) -> str:
@@ -964,8 +946,9 @@ def _with_unit_gauge(source: str) -> str:
     assert source.count(_KEYWORD_SPENT_INLINE) == 1, (
         "the loop's spent-budget read moved; re-anchor it"
     )
-    # Every read of the clock is one of the two above, so the gauge sees every interval.
-    assert source.count("$KeywordClock.ElapsedMilliseconds") == 2, (
+    # Every read of the clock is one of the two above, so the gauge sees every interval. PowerShell
+    # names are case-blind, and Elapsed, ElapsedTicks and ElapsedMilliseconds all read the clock.
+    assert len(_KEYWORD_CLOCK_READ.findall(source)) == 2, (
         "the guard reads its keyword clock somewhere the gauge does not; re-anchor it"
     )
     return (
@@ -1059,15 +1042,14 @@ def _least_readings(source: str, command: str, line: int) -> list[int]:
 def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
     shape: str, record_property: Callable[[str, object], None]
 ) -> None:
-    """The keyword passes must stop within their budget on a 64K keyword-glued command, past it by
-    no more than the largest unit they read between two clock reads, measured on this runner by a
-    gauged no-budget copy, and ``_KEYWORD_OVERRUN_MS`` of room. That unit must be at most
-    ``_KEYWORD_UNIT_TENTHS`` tenths of their work.
+    """The keyword passes must stop within their budget and ``_KEYWORD_OVERRUN_MS`` on a 64K
+    keyword-glued command, and read their clock at least once every ``_KEYWORD_OVERRUN_MS`` of
+    work, measured on this runner by a gauged no-budget copy.
 
     The real budget's reading alone proves nothing on a runner fast enough to finish under it, so
-    the control is scaled to the runner. A copy with no budget measures what the passes spend here
-    and their largest unit; a copy whose budget is a fifth of that must then stop well short of it.
-    A budget that does nothing leaves that copy near the control, and the test fails."""
+    the control is scaled to the runner. A copy with no budget measures what the passes spend here;
+    a copy whose budget is a fifth of that must then stop well short of it. A budget that does
+    nothing leaves that copy near the control, and the test fails."""
     source = GUARD.read_text(encoding="utf-8")
     budgets = _KEYWORD_BUDGET_LINE.findall(source)
     assert len(budgets) == 1, "the keyword budget's line moved; re-anchor it"
@@ -1085,28 +1067,26 @@ def test_the_keyword_passes_stop_within_their_budget_on_a_64k_command(
         f"with no budget the keyword passes ran only {control} ms, under the "
         f"{_KEYWORD_CONTROL_FLOOR_MS} ms floor, so the command does not test the budget here"
     )
-    assert unit <= control * _KEYWORD_UNIT_TENTHS // 10, (
-        f"the keyword passes read for {unit} ms between two clock reads, over "
-        f"{_KEYWORD_UNIT_TENTHS} tenths of the {control} ms they ran with no budget"
+    # The overrun is at most one unit, so a unit longer than the room is an overrun the line below
+    # would catch only where the budget happens to expire in it.
+    assert unit <= _KEYWORD_OVERRUN_MS, (
+        f"the keyword passes read for {unit} ms between two clock reads, over the "
+        f"{_KEYWORD_OVERRUN_MS} ms room past the budget, against {control} ms with no budget"
     )
-    line = budget + unit + _KEYWORD_OVERRUN_MS
+    line = budget + _KEYWORD_OVERRUN_MS
     readings = _least_readings(source, command, line)
     record_property("keyword_budget_readings_ms", readings)
     record_property("keyword_line_ms", line)
     assert min(readings) < line, (
-        f"the keyword passes ran {readings} ms, each past {budget} ms, a {unit} ms unit and "
+        f"the keyword passes ran {readings} ms, each past {budget} ms and "
         f"{_KEYWORD_OVERRUN_MS} ms of room, against {control} ms with no budget"
     )
-    # A fifth of the control as budget, plus the share the unit bound above allows, with no floor,
-    # so a budget that does nothing, which reads near the control, fails here however small the
-    # control is (test_the_scaled_line_stays_under_a_budget_that_does_nothing pins the margin).
     scaled = control // 5
-    scaled_line = scaled + control * _KEYWORD_UNIT_TENTHS // 10
     scaled_readings = _least_readings(
-        _with_keyword_budget(source, budget, str(scaled)), command, scaled_line
+        _with_keyword_budget(source, budget, str(scaled)), command, control // 2
     )
     record_property("keyword_scaled_readings_ms", scaled_readings)
-    assert min(scaled_readings) < scaled_line, (
+    assert min(scaled_readings) < control // 2, (
         f"at a {scaled} ms budget the keyword passes ran {scaled_readings} ms, against {control} "
         "ms with none, so the budget did not stop them"
     )
