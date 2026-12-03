@@ -12580,7 +12580,10 @@ class AuthService:
         to the row (ADR 0217 (b)). The retry without the row is a second revoke, or more, so they
         all run in one :func:`~messagefoundry.store.store.deferred_revoke_reports` scope, and a
         seal refusal the committing attempt met is reported once, by it (decision
-        d20261110T063908944-857965, item 4).
+        d20261110T063908944-857965, item 4). When that scope's report fails after the revoke
+        returned, the failure comes back as ``held`` (vault BACKLOG #8221 item 3), so the caller
+        sends whatever notice it sends for any revoke that returned, then raises it. A report
+        task that ends cancelled is not held, and still raises out of here.
 
         The retry without the row goes through :meth:`_revoke_after_commit` (vault BACKLOG #3023),
         so a store refusal of it is run again within that method's attempts and budget, counting
@@ -12654,15 +12657,29 @@ class AuthService:
             alone = row(count)
             await self._audit(AD_SESSION_REVOKED_ACTION, actor=alone.actor, detail=alone.detail)
 
-        async with deferred_revoke_reports():
-            return await self._write_with_row(
-                revoke,
-                write_row,
-                action=AD_SESSION_REVOKED_ACTION,
-                actor=revocation.username,
-                where="directory reconcile",
-                on_refused=self._note_refused_reconciler_row,
+        outcome: _RowWrite[int] | None = None
+        try:
+            async with deferred_revoke_reports():
+                outcome = await self._write_with_row(
+                    revoke,
+                    write_row,
+                    action=AD_SESSION_REVOKED_ACTION,
+                    actor=revocation.username,
+                    where="directory reconcile",
+                    on_refused=self._note_refused_reconciler_row,
+                )
+        except Exception as exc:  # noqa: BLE001 -- the docstring says why it is held
+            if outcome is None:
+                raise
+            _log.error(
+                "directory reconcile: the report of the revoke for %s raised %s after the revoke "
+                "returned; it is raised once the user is told",
+                scrub_log_argument(revocation.username),
+                type(exc).__name__,
+                exc_info=exc,
             )
+            return replace(outcome, held=_hold(outcome.held, exc))
+        return outcome
 
     async def _write_reconciled_roles(
         self,
@@ -13014,8 +13031,9 @@ class AuthService:
                 detail={"reason": revocation.reason, "source": "directory", **notice_evidence},
             )
         if pending is not None:
-            # A held error of the role write or the revoke, raised only once the change was
-            # reported, the sessions ended and the user told (BACKLOG #3018 step 4).
+            # A held error of the role write or the revoke (:meth:`_revoke_with_row` says what
+            # it holds), raised only once the change was reported, the sessions ended and the
+            # user told (BACKLOG #3018 step 4).
             raise pending
         return "reported"
 

@@ -91,6 +91,7 @@ from messagefoundry.store.store import (
     UnknownRoleError,
     UserRecord,
     VerifiedUser,
+    _RevokeCarry,
     audit_row_hash,
     no_audit_row,
 )
@@ -7974,6 +7975,68 @@ async def test_the_rowless_revoke_retry_shares_one_deferred_seal_report_scope(
             "the two revoke attempts did not share one deferred report scope"
         )
         assert _REVOKE_CARRY.get() is None, "the scope outlived the revoke"
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    ("reason", "signed_in", "told"),
+    [("directory_disabled", True, [ACCOUNT_DISABLED]), ("roles_changed", False, [])],
+    ids=["reported", "quiet"],
+)
+async def test_a_failed_report_after_a_retried_revoke_is_held_until_the_user_is_told(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reason: str,
+    signed_in: bool,
+    told: list[str],
+) -> None:
+    """Vault BACKLOG #8221 item 3. The revoke with the row is refused, the rowless retry returns,
+    and the ``deferred_revoke_reports`` scope's flush then hands back a failure, as it does when
+    the report of a held attempt fails; the flush is replaced, so no real report runs. The
+    failure is held: logged at ERROR naming the account, then raised after the caller's own
+    steps. A reported revocation ends the session, writes its row once and tells the user first,
+    with the retry's count; a quiet one, which ended nothing and changed no role, still sends no
+    notice. RED on ``main`` for the reported case, which sent none."""
+    store, _, service, tokens = await _scoped_service(_GRP_A)
+    try:
+        notifier = _CapturingNotifier()
+        service._security_notifier = notifier
+        user = await store.get_user_by_username("jdoe")
+        assert user is not None
+        if not signed_in:
+            await _signed_out(store, "jdoe")
+        real = store.revoke_user_sessions
+        calls = [0]
+
+        async def first_refused(user_id: str, **kwargs: Any) -> RevokeResult:
+            calls[0] += 1
+            if calls[0] == 1:
+                raise sqlite3.OperationalError("synthetic: disk I/O error")
+            return await real(user_id, **kwargs)
+
+        async def flush_fails(self: _RevokeCarry) -> tuple[bool, BaseException | None]:
+            self.closed = True
+            return False, RuntimeError("synthetic: the held attempt's report failed")
+
+        monkeypatch.setattr(store, "revoke_user_sessions", first_refused)
+        monkeypatch.setattr(_RevokeCarry, "flush", flush_fails)
+        revocation = reconcile.SessionRevocation(user.id, user.username, reason=reason)
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(RuntimeError, match="held attempt's report failed"),
+        ):
+            await service._apply_reconcile_revocation(
+                revocation, watermark=await service._audit_watermark(), maps_held=True
+            )
+        assert calls[0] == 2, "the rowless retry did not run"
+        assert _logged_at_error(caplog, "report", "jdoe"), "the held failure was not logged"
+        assert await service.identity_for_token(tokens["jdoe"]) is None
+        ended = 1 if signed_in else 0
+        assert [r["sessions"] for r in _revoked_rows(await store.list_audit())] == [ended]
+        assert [e.event_type for e in notifier.sent] == told
+        if told:
+            assert notifier.sent[0].detail["sessions_revoked"] == ended
     finally:
         await store.close()
 
