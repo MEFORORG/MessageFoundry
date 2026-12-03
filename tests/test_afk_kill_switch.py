@@ -14,13 +14,19 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from tests._fake_gh import COORD, ROOT, Sandbox, make_sandbox
+from tests._fake_gh import COORD, ROOT, Sandbox, make_sandbox, with_default
 
 KILL = COORD / "afk-kill.ps1"
+
+# The script's longest allowed read timeout. On a loaded runner the fake gh can need longer than the
+# default to answer, and that read is then ON whatever the variable holds. A test about what an
+# answered read gives passes this, so its answer comes from the value and not from the load.
+PATIENT = ("-TimeoutSeconds", "60")
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not on PATH")
 
@@ -31,7 +37,7 @@ def sb(tmp_path: Path) -> Sandbox:
 
 
 def _status(sb: Sandbox, *args: str) -> tuple[str, str]:
-    proc = sb.run(KILL, "-Status", *args)
+    proc = sb.run(KILL, "-Status", *with_default(args, *PATIENT))
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     return proc.stdout.strip(), proc.stderr
 
@@ -73,13 +79,45 @@ def test_no_gh_on_path_reads_on(sb: Sandbox, tmp_path: Path) -> None:
     assert proc.stdout.strip() == "ON"
 
 
-def test_a_hung_read_reads_on_inside_its_timeout(sb: Sandbox) -> None:
-    sb.set_state(hang=6, variables={"MEFOR_AFK_KILL": "off"})
+# The hung fake gh answers only after this long, far past any bound below.
+HANG_S = 30
+# The most a hung read under a 1 s timeout may take beyond an answered one. It stays well below the
+# script's default timeout, so a script that ignored -TimeoutSeconds would miss it.
+HUNG_READ_EXTRA_S = 5.0
+
+
+def _hung_read_extra(sb: Sandbox, attempt: int, timeout: str) -> float:
+    """How much longer a hung read took than an answered one, having read ON before gh answered."""
+    # A state file per run: a hung gh left running rewrites its own file when it wakes.
+    answered = replace(sb, state_path=sb.state_path.with_name(f"answered-{attempt}.json"))
+    answered.set_state(variables={"MEFOR_AFK_KILL": "off"})
     start = time.monotonic()
-    out, err = _status(sb, "-TimeoutSeconds", "1")
+    assert _status(answered)[0] == "OFF"
+    fixed = time.monotonic() - start
+
+    hung = replace(sb, state_path=sb.state_path.with_name(f"hung-{attempt}.json"))
+    hung.set_state(hang=HANG_S, variables={"MEFOR_AFK_KILL": "off"})
+    start = time.monotonic()
+    out, err = _status(hung, "-TimeoutSeconds", timeout)
+    elapsed = time.monotonic() - start
     assert out == "ON"
     assert "did not finish" in err
-    assert time.monotonic() - start < 6
+    # The fake gh records a call only once its hang is over, so the script did not wait it out.
+    assert hung.calls == []
+    return elapsed - fixed
+
+
+@pytest.mark.timeout(240)  # up to six pwsh runs, each slow on a loaded runner
+def test_a_hung_read_reads_on_inside_its_timeout(sb: Sandbox) -> None:
+    # The answered run measures the pwsh start and gh launch at the same load. A load spike can still
+    # land on the hung run alone, so a slow pair is measured again; a script that waits too long is
+    # slow in every pair. Only the timing is retried: each hung read must read ON.
+    extras: list[float] = []
+    for attempt in range(3):
+        extras.append(_hung_read_extra(sb, attempt, "1"))
+        if extras[-1] < HUNG_READ_EXTRA_S:
+            return
+    pytest.fail(f"a hung read outlasted its 1 s timeout in every pair: {extras}")
 
 
 def test_the_banner_is_loud_when_on_and_silent_when_off_with_no_hook_input(sb: Sandbox) -> None:
@@ -93,7 +131,7 @@ def test_the_banner_is_loud_when_on_and_silent_when_off_with_no_hook_input(sb: S
     assert hook["hookSpecificOutput"]["hookEventName"] == "SessionStart"
     assert "ask-mode" in hook["hookSpecificOutput"]["additionalContext"]
     sb.set_state(variables={"MEFOR_AFK_KILL": "off"})
-    off = sb.run(KILL, "-Banner")
+    off = sb.run(KILL, "-Banner", *PATIENT)
     assert off.returncode == 0 and off.stdout == "", (off.stdout, off.stderr)
 
 
@@ -149,9 +187,8 @@ def _seat_run(
     if seat is not None:
         _mark(sb.repo, seat)
     payload = {"hook_event_name": "SessionStart", "source": source, "cwd": str(cwd or sb.repo)}
-    proc = sb.run(
-        KILL, "-Banner", stdin=json.dumps(payload), **{"KORUS_SEAT": "", "KORUS_AGENT": "", **env}
-    )
+    seat_env = {"KORUS_SEAT": "", "KORUS_AGENT": "", **env}
+    proc = sb.run(KILL, "-Banner", *PATIENT, stdin=json.dumps(payload), **seat_env)
     assert proc.returncode == 0, proc.stderr
     return proc
 
@@ -515,7 +552,7 @@ def test_a_worktree_of_this_repository_spelled_through_a_link_names_its_seat(
     roles.mkdir(parents=True, exist_ok=True)
     shutil.copy(ROOT / "docs" / "roles" / "seats.json", roles / "seats.json")
     payload = {"hook_event_name": "SessionStart", "source": "compact", "cwd": str(wt)}
-    argv = sb.argv(KILL, "-Banner")
+    argv = sb.argv(KILL, "-Banner", *PATIENT)
     argv[argv.index("-File") + 1] = str(link / KILL.relative_to(ROOT))
     proc = subprocess.run(
         argv,
@@ -550,7 +587,7 @@ def test_an_unusable_payload_gives_no_skill_instruction(sb: Sandbox, stdin: str)
     sb.set_state(variables={"MEFOR_AFK_KILL": "off"})
     if stdin == "MISSING":
         stdin = json.dumps({"cwd": str(sb.repo / "no-such-dir")})
-    proc = sb.run(KILL, "-Banner", stdin=stdin, KORUS_SEAT="", KORUS_AGENT="")
+    proc = sb.run(KILL, "-Banner", *PATIENT, stdin=stdin, KORUS_SEAT="", KORUS_AGENT="")
     assert proc.returncode == 0 and proc.stdout == "", (proc.stdout, proc.stderr)
 
 
@@ -562,7 +599,9 @@ def test_an_array_holding_one_usable_payload_gives_no_skill_instruction(sb: Sand
     assert _instruction(_seat_banner(sb, "off", None))
     sb.set_state(variables={"MEFOR_AFK_KILL": "off"})
     payload = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(sb.repo)}
-    proc = sb.run(KILL, "-Banner", stdin=json.dumps([payload]), KORUS_SEAT="", KORUS_AGENT="")
+    proc = sb.run(
+        KILL, "-Banner", *PATIENT, stdin=json.dumps([payload]), KORUS_SEAT="", KORUS_AGENT=""
+    )
     assert proc.returncode == 0 and proc.stdout == "", (proc.stdout, proc.stderr)
     # Refused for being an array, not for some other fault further on.
     assert "no skill instruction, because the hook input is not a JSON object" in proc.stderr, (
@@ -577,7 +616,7 @@ def test_a_roster_with_no_alias_map_gives_no_instruction_and_says_so(sb: Sandbox
     _mark(sb.repo, "builder")
     sb.set_state(variables={"MEFOR_AFK_KILL": "off"})
     payload = json.dumps({"hook_event_name": "SessionStart", "cwd": str(sb.repo)})
-    proc = sb.run(KILL, "-Banner", stdin=payload, KORUS_SEAT="", KORUS_AGENT="")
+    proc = sb.run(KILL, "-Banner", *PATIENT, stdin=payload, KORUS_SEAT="", KORUS_AGENT="")
     assert proc.stdout == "" and "no skill instruction" in proc.stderr, proc.stderr
 
 
