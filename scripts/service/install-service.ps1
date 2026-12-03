@@ -763,6 +763,17 @@ function Set-SecureDataDirAcl {
       to a silent exposure.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account)
+    # Read again here, not only at preflight (Get-DataDirProblem; BACKLOG #6309): a folder can become
+    # a junction in between, and icacls below would grant the account on wherever it points.
+    $self = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    $moved = if (-not $self) { "it could not be read" }
+             elseif ($self.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { "it is now a junction, a link or a mounted volume" }
+             else { Get-ReparsePointAncestor -Path $Path }
+    if ($moved) {
+        Write-Warning ("'$Path' was not locked down: $moved. Nothing was granted on it. Check what " +
+            "changed, point -DataDir at a plain folder and re-run - the captured logs are a PHI sink (docs/PHI.md).")
+        return
+    }
     # *S-1-5-18 = NT AUTHORITY\SYSTEM, *S-1-5-32-544 = BUILTIN\Administrators. (OI)(CI)F is inherited
     # by the files/dirs beneath $Path (the logs, db, and bin).
     $grants = @("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
@@ -2943,8 +2954,11 @@ function Test-PathAtOrInside {
             $tail = @()
             $head = $p
             while ($head) {
+                # Only "not found" walks up. A folder that exists and cannot be read cannot be
+                # spelled in full, so the outer catch makes the answer $null.
                 $item = $null
-                try { $item = Get-Item -LiteralPath $head -Force -ErrorAction Stop } catch { }
+                try { $item = Get-Item -LiteralPath $head -Force -ErrorAction Stop }
+                catch [System.Management.Automation.ItemNotFoundException] { }
                 if ($item) { $head = $item.FullName; break }
                 $parent = Split-Path -Parent $head
                 if (-not $parent) { break }
@@ -2973,9 +2987,10 @@ function Get-DataDirProblem {
           (BACKLOG #4594). The service account could then change the code the service runs.
         - It is $NssmDir, the folder of the nssm.exe the service runs, or a folder above it, for
           the same reason (Resolve-Nssm moved nssm.exe out of the data directory for it).
+        - It is $Config, whose modules the service runs, or a folder above it, for the same reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$InstallRoot,
-        [string]$NssmDir)
+        [string]$NssmDir, [string]$Config)
     $item = $null
     try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
     catch [System.Management.Automation.ItemNotFoundException] { }
@@ -2991,6 +3006,9 @@ function Get-DataDirProblem {
     }
     if ($NssmDir -and (Test-PathAtOrInside -Path $NssmDir -Root $Path) -ne $false) {
         return "it is or holds -NssmDir '$NssmDir', or cannot be compared with it"
+    }
+    if ($Config -and (Test-PathAtOrInside -Path $Config -Root $Path) -ne $false) {
+        return "it is or holds -Config '$Config', or cannot be compared with it"
     }
     return ""
 }
@@ -3263,10 +3281,10 @@ if ($BuildsInstall -and ((Test-PathAtOrInside -Path $NssmDir -Root $DefaultInsta
 }
 # The data directory gets the service account's Modify grant, so it must not reach the install, or
 # be moved by a junction (Get-DataDirProblem; BACKLOG #6309, #4594). Judged before anything acts.
-$dataDirProblem = Get-DataDirProblem -Path $DataDir -InstallRoot $AppDirectory -NssmDir $NssmDir
+$dataDirProblem = Get-DataDirProblem -Path $DataDir -InstallRoot $AppDirectory -NssmDir $NssmDir -Config $Config
 if ($dataDirProblem) {
     throw ("-DataDir '$DataDir' cannot be the data directory: $dataDirProblem. Point -DataDir at a " +
-        "folder of its own outside the install and -NssmDir, such as the default " +
+        "folder of its own outside the install, -NssmDir and -Config, such as the default " +
         "'C:\ProgramData\MessageFoundry'.")
 }
 # A REINSTALL KEEPS THE SERVICE'S ENVIRONMENT, and nothing below rewrites it (BACKLOG #6310). An

@@ -204,6 +204,40 @@ def test_the_log_dir_and_old_logs_lose_their_broad_entries_and_a_link_is_not_fol
     assert str(link) in warnings and "junction" in warnings, warnings
 
 
+@_windows_only
+def test_a_data_dir_that_became_a_junction_is_not_locked(tmp_path: Path) -> None:
+    """Set-SecureDataDirAcl reads the path again before it grants anything. A data directory that
+    is now a junction is named in a warning, and the folder it points at keeps its entries."""
+    target = tmp_path / f"target-{uuid.uuid4().hex[:8]}"
+    target.mkdir()
+    link = tmp_path / "data"
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True
+    )
+    assert made.returncode == 0, made.stderr
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $target = {_psq(str(target))}
+  & icacls $target /grant '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+  $users = {{ [bool]@((Get-Acl -LiteralPath $target).Access | Where-Object {{
+    -not $_.IsInherited -and $(try {{ $_.IdentityReference.Translate(
+      [Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' }} catch {{ $false }}) }}).Count }}
+  $before = & $users
+  $warnings = @()
+  $emitted = & {{ Set-SecureDataDirAcl -Path {_psq(str(link))} -Account $me }} 3>&1
+  foreach ($o in @($emitted)) {{
+    if ($o -is [System.Management.Automation.WarningRecord]) {{ $warnings += "$o" }}
+  }}
+  [pscustomobject]@{{ before = $before; after = (& $users); warnings = @($warnings) }} |
+    ConvertTo-Json -Compress
+"""
+    got = _json(_DATA_ACL_FNS, body, tmp_path)
+    assert got["before"] is True, f"CONTROL FAILED: {got}"
+    assert got["after"] is True, f"the lockdown went through the junction: {got}"
+    warnings = " ".join(w for w in (got.get("warnings") or []) if w)
+    assert "was not locked down" in warnings, warnings
+
+
 # --- BACKLOG #6309 and #4594: what -DataDir may be -------------------------------------------------
 
 
@@ -231,15 +265,17 @@ def test_a_data_dir_through_a_junction_or_in_the_install_root_is_refused(tmp_pat
         "plain": tmp_path / "data",
         "sibling": pf / "engine2",
         "holds_nssm": tmp_path / "pd",
+        "holds_config": tmp_path / "hl7",
     }
     rows = "\n".join(
         f"  $res[{_psq(k)}] = [string](Get-DataDirProblem -Path {_psq(str(v))} -InstallRoot $root"
-        " -NssmDir $nssm)"
+        " -NssmDir $nssm -Config $config)"
         for k, v in cases.items()
     )
     body = f"""
   $root = {_psq(str(root))}
   $nssm = {_psq(str(tmp_path / "pd" / "bin"))}
+  $config = {_psq(str(tmp_path / "hl7" / "config"))}
   $res = [ordered]@{{}}
 {rows}
   $res | ConvertTo-Json -Compress
@@ -252,6 +288,7 @@ def test_a_data_dir_through_a_junction_or_in_the_install_root_is_refused(tmp_pat
     for case in ("root", "above_root", "in_root"):
         assert "install root" in got[case], f"{case}: {got}"
     assert "-NssmDir" in got["holds_nssm"], got
+    assert "-Config" in got["holds_config"], got
     assert got["plain"] == "" and got["sibling"] == "", f"CONTROL FAILED: {got}"
 
 
@@ -259,8 +296,9 @@ def test_the_data_dir_is_judged_before_anything_acts() -> None:
     text = _text()
     check = text.index(
         "$dataDirProblem = Get-DataDirProblem -Path $DataDir -InstallRoot $AppDirectory "
-        "-NssmDir $NssmDir"
+        "-NssmDir $NssmDir -Config $Config"
     )
+    assert text.index("$Config = Resolve-AbsolutePath $Config") < check
     assert text.index("$AppDirectory = Get-EngineInstallRoot") < check
     assert "throw" in text[check : check + 400]
     assert check < text.index("$NssmPath = Resolve-Nssm")

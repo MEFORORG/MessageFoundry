@@ -201,13 +201,17 @@ Override any of them, e.g.:
     -Config D:\hl7\config -ServiceConfig D:\hl7\messagefoundry.toml -DataDir D:\MessageFoundry
 ```
 
-The install script is idempotent — re-running it reconfigures the existing service.
+The install script is idempotent — re-running it reconfigures the existing service, except that it
+refuses while the service's environment holds a variable it does not write
+([Reinstall over an existing service](#reinstall-over-an-existing-service)).
+`messagefoundry service install` cannot pass `-KeepServiceEnvironment`; run the script for that.
 
 **`-DataDir` must be a folder of its own** (BACKLOG #6309, #4594). The lockdown grants the service
 account Modify on it, inherited by everything below, so the installer refuses, before it changes
 anything, a `-DataDir` that is a junction, a link or a mounted volume, or sits below one, and a
 `-DataDir` that is the engine's install root, a folder above it or a folder inside it, or that is or
-holds `-NssmDir`. Point it at another folder, such as the default. The lockdown also removes the
+holds `-NssmDir` or `-Config`. The lockdown reads the path again before it grants anything, and
+grants nothing, with a warning, when it has become a junction since. Point it at another folder, such as the default. The lockdown also removes the
 broad principals from the entries the `logs` folder and each file and folder already in it carry
 themselves, and names in a warning anything else it leaves there. It skips and names a link or a
 hard-linked file. It changes nothing else already in the data directory: the engine sets some of
@@ -221,10 +225,11 @@ write** (BACKLOG #6310). A reinstall rewrites the program and its arguments, but
 environment: NSSM's `AppEnvironment` and `AppEnvironmentExtra` under `Parameters` in the service's
 registry key, and the service's own `Environment` value on that key. So an override set there by
 hand would outlive a reinstall. The installer names each such variable, never its value, and
-changes nothing. It does not count the two it writes, `MEFOR_SECRETS_DIRECTORY` and
-`MEFOR_CUSTODY_DIRECTORY`, or `MEFOR_STORE_KEY_PROVIDER`, which it reads as an input. Either remove
-the ones you no longer want, editing the value in the registry as
-[Start / stop / status](#start--stop--status) shows and keeping those three, or re-run with `-KeepServiceEnvironment` to keep them as they
+changes nothing. It does not count, in `AppEnvironmentExtra` only, the two it writes,
+`MEFOR_SECRETS_DIRECTORY` and `MEFOR_CUSTODY_DIRECTORY`, or `MEFOR_STORE_KEY_PROVIDER`, which it
+reads as an input; in the other two values it counts every variable. Either remove the ones you no
+longer want, editing the value in the registry as [Start / stop / status](#start--stop--status)
+shows and keeping those three in `AppEnvironmentExtra`, or re-run with `-KeepServiceEnvironment` to keep them as they
 are; the installer then names each one it kept in a warning.
 
 ### Configure off-box log forwarding before the first start

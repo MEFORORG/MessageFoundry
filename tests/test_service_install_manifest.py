@@ -1383,6 +1383,7 @@ _ACL_FNS = [
     "Set-DataDirTreeAcl",
     "Get-WellKnownBroadSids",
     "Get-BroadAclResidue",
+    "Get-ReparsePointAncestor",
 ]
 
 _windows_only = pytest.mark.skipif(
