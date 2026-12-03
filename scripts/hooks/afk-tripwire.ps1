@@ -8,8 +8,9 @@
 .DESCRIPTION
     THE STOP PASS IS ANOTHER FILE, AND IT RUNS LAST (BACKLOG #4408). Once the detector below has
     written its record and its answer, the `finally` at the end of this file runs
-    afk-tripwire-stops.ps1 beside it, which can deny the call for some forms of three other section
-    4.4 tripwires. That file's header is the record of what it stops and misses. It may only add: it
+    afk-tripwire-stops.ps1 beside it, which reads some forms of three other section 4.4 tripwires. It
+    records by default, and denies a repeated denial alone unless its deny mode is on. That file's
+    header is the record of both, and of what it stops and misses. It may only add: it
     has its own deadline, and when it fails, throws or runs out of time the detector's answer goes
     out as it was. The rest of this header is about the detector alone.
 

@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""BACKLOG #4408: scripts/hooks/afk-tripwire.ps1 STOPS three of plan section 4.4's tripwires.
+"""BACKLOG #4408: the stop pass of scripts/hooks/afk-tripwire.ps1 records by default.
 
-Plan section 4.4 says each tripwire "stops the act". The hook's stop pass, in
-scripts/hooks/afk-tripwire-stops.ps1, denies the shell call, so the command does not run, for:
+The stop pass, scripts/hooks/afk-tripwire-stops.ps1, reads three of plan section 4.4's tripwires:
 
 * a ``git commit`` whose diff touches a Class C path;
 * a call whose exact command text was denied twice since the last owner turn;
 * a merge onto a repository whose ``main`` the PR-state cache says has been red for over two hours.
 
-Every positive case below asserts a ``deny``, which the hook never wrote before this change, so each
-fails on origin/main. A false positive blocks real work in every fleet session, so each tripwire has
-a negative arm at least as wide as its positive one, and unreadable input must stop nothing.
+It denies the second in either mode. It only records the first and third, unless the hook's own
+process environment holds ``SWITCH`` with the exact value ``deny``. ``_run`` sets that value in the
+child it starts, and nowhere else, so most tests here read what the deny mode does; the section
+"record-only, the default" runs without it.
+
+Every positive deny-mode case asserts a ``deny``, which the hook on origin/main never writes, so
+each fails there. Each tripwire has a negative arm at least as wide as its positive one, and
+unreadable input must stop nothing.
 
 Every test drives the real hook as a subprocess with a real PreToolUse payload, from a sandbox git
 repository (tests/_fake_gh.py), as tests/test_afk_tripwire.py does.
@@ -43,6 +47,9 @@ DISPATCHER = ROOT / "scripts" / "hooks" / "shell-guard-dispatch.ps1"
 MARKER = "# MEFOR-CLASS-C-OWNER-OK"
 # What the session is told when the judge did not finish.
 UNFINISHED = "FAILED OR RAN OUT OF TIME"
+# The deny mode's switch, and the one value that turns it on.
+SWITCH = "MEFOR_AFK_TRIPWIRE_STOPS"
+DENY = {SWITCH: "deny"}
 ENGINE = "https://github.com/MEFORORG/MessageFoundry.git"
 KORUS = "https://github.com/MEFORORG/korus.git"
 VAULT = "https://github.com/MEFORORG/MessageFoundry-vault.git"
@@ -76,7 +83,9 @@ CLAUDE_MD = "\n".join(
 
 
 @pytest.fixture
-def sb(tmp_path: Path) -> Sandbox:
+def sb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sandbox:
+    # A child inherits this process's environment, so a value set outside the tests may not reach it.
+    monkeypatch.delenv(SWITCH, raising=False)
     return make_sandbox(tmp_path)
 
 
@@ -139,9 +148,12 @@ def _run(
     tool: str = "Bash",
     cwd: Path | None = None,
     cloud: bool = True,
+    switch: str | None = "deny",
     **extra: str,
 ) -> dict[str, Any] | None:
     env = {"CLAUDE_CODE_REMOTE": "true"} if cloud else {}
+    if switch is not None:
+        env[SWITCH] = switch
     proc = sb.run(HOOK, stdin=_payload(command, tool, cwd, **extra), **env)
     # A starved box can use up the pass's fixed time, and then it judged nothing: neither a stop nor
     # a pass would say anything. A cloud run writes no record, so it can be repeated, and one that
@@ -1696,7 +1708,7 @@ def test_a_subagent_s_stopped_act_is_never_approved_by_the_parent_s_turn(
     session = _transcript(tmp_path, _owner(_approval(code)))
     assert not _denied(_run(sb, "git commit -m x", cwd=repo, transcript_path=str(session)))
     payload = _payload("git commit -m x", "Bash", repo, transcript_path=str(session), **extra)
-    proc = sb.run(HOOK, stdin=payload, CLAUDE_CODE_REMOTE="true")
+    proc = sb.run(HOOK, stdin=payload, CLAUDE_CODE_REMOTE="true", **DENY)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)["hookSpecificOutput"]
     assert _denied(out), extra
@@ -1744,6 +1756,7 @@ def test_an_unreadable_transcript_approves_nothing_and_says_so(sb: Sandbox, path
         HOOK,
         stdin=_payload("git commit -m x", "Bash", repo, transcript_path=path),
         CLAUDE_CODE_REMOTE="true",
+        **DENY,
     )
     assert proc.returncode == 0, proc.stderr
     assert _denied(json.loads(proc.stdout)["hookSpecificOutput"])
@@ -2420,8 +2433,329 @@ def test_the_dispatcher_passes_a_tripwire_deny_through(sb: Sandbox) -> None:
         str(local),
         stdin=_payload("git commit -m x", "Bash", repo),
         CLAUDE_CODE_REMOTE="true",
+        **DENY,
     )
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     out = json.loads(proc.stdout)["hookSpecificOutput"]
     assert out["permissionDecision"] == "deny"
     assert "STOPPED THIS CALL" in out["permissionDecisionReason"]
+
+
+# ------------------------------------------------------------------ record-only, the default
+
+
+# What a record-only answer or note may never say, in any case.
+BLOCK_WORDS = ("stopped", "did not run", "take it to the owner", "approval code")
+# A missing switch, and every spelling but the exact one.
+NOT_DENY = [None, "", "1", "true", "on", "DENY", "Deny", " deny", "deny ", "denied", "deny,deny"]
+
+
+def _recorded_only(out: dict[str, Any] | None) -> str:
+    """The context of an answer that adds a record and decides nothing."""
+    assert out is not None and "permissionDecision" not in out, out
+    context: str = out["additionalContext"]
+    assert "RECORDED ONLY" in context
+    for words in BLOCK_WORDS:
+        assert words not in context.lower(), context
+    return context
+
+
+@pytest.mark.parametrize("value", NOT_DENY)
+def test_a_class_c_commit_is_only_recorded_unless_the_switch_holds_the_exact_value(
+    sb: Sandbox, value: str | None
+) -> None:
+    repo = _staged(sb)
+    context = _recorded_only(_run(sb, "git commit -m x", cwd=repo, switch=value))
+    assert ".github/workflows/ci.yml" in context
+
+
+def test_the_exact_switch_value_denies_the_same_commit(sb: Sandbox) -> None:
+    assert _denied(_run(sb, "git commit -m x", cwd=_staged(sb), switch="deny"))
+
+
+def test_the_moved_repository_and_red_main_acts_are_only_recorded_by_default(sb: Sandbox) -> None:
+    _cache(sb, red_for=timedelta(hours=3))
+    repo = _plain(sb)
+    moved = "GIT_INDEX_FILE=.git/alt git commit -m x"
+    assert MOVED in _recorded_only(_run(sb, moved, cwd=repo, switch=None))
+    assert "red since" in _recorded_only(_run(sb, MERGE, cwd=repo, switch=None))
+    assert _denied(_run(sb, moved, cwd=repo)) and _denied(_run(sb, MERGE, cwd=repo))
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        pytest.param(f"{SWITCH}=deny git commit -m x", "Bash", id="prefix"),
+        pytest.param(f"export {SWITCH}=deny; git commit -m x", "Bash", id="export"),
+        pytest.param(f"$env:{SWITCH} = 'deny'; git commit -m x", "PowerShell", id="pwsh"),
+        pytest.param(
+            f"[Environment]::SetEnvironmentVariable('{SWITCH}', 'deny'); git commit -m x",
+            "PowerShell",
+            id="set-environment-variable",
+        ),
+    ],
+)
+def test_the_judged_command_cannot_set_the_switch(sb: Sandbox, command: str, tool: str) -> None:
+    _recorded_only(_run(sb, command, tool=tool, cwd=_staged(sb), switch=None))
+
+
+@pytest.mark.parametrize("command", [f"unset {SWITCH}; git commit -m x", f"{SWITCH}= git commit"])
+def test_the_judged_command_cannot_clear_the_switch(sb: Sandbox, command: str) -> None:
+    assert _denied(_run(sb, command, cwd=_staged(sb)))
+
+
+def test_a_record_only_commit_s_record_says_so_without_the_command_text(sb: Sandbox) -> None:
+    repo = _staged(sb)
+    out = _run(sb, "git commit -m 'SECRET-WORD s'", cwd=repo, cloud=False, switch=None)
+    assert "Recorded as tripwire d" in _recorded_only(out)
+    assert sb.calls == [], "the tripwire hook reached gh"
+    (rec,) = _records(sb)
+    assert (rec["kind"], rec["class"], rec["outcome"]) == ("tripwire", "C", "detected")
+    assert rec["note"].startswith("RECORDED ONLY")
+    assert ".github/workflows/ci.yml" in rec["note"] and "SECRET-WORD" not in rec["note"]
+    for words in (*BLOCK_WORDS, "approv"):
+        assert words not in rec["note"].lower(), rec["note"]
+
+
+def test_a_record_only_call_keeps_the_detector_s_record_and_message_first(sb: Sandbox) -> None:
+    repo = _plain(sb)
+    command = "git commit --no-verify -m x"
+    alone = _detector_alone(sb, command, repo)
+    _write(repo, ".github/workflows/ci.yml", "changed\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    out = _run(sb, command, cwd=repo, cloud=False, switch=None)
+    assert out is not None and "permissionDecision" not in out
+    own, added = out["additionalContext"].split("\n\n", 1)
+    assert "this command carries git commit --no-verify" in own
+    assert "RECORDED ONLY" in added
+    first, second = sorted(_records(sb), key=lambda r: str(r["id"]))
+    assert _what_is_recorded(first) == alone
+    assert second["note"].startswith("RECORDED ONLY")
+
+
+@pytest.mark.parametrize("value", [None, "DENY", "deny"])
+def test_a_subagent_s_commit_is_denied_only_in_the_deny_mode(
+    sb: Sandbox, tmp_path: Path, value: str | None
+) -> None:
+    repo = _staged(sb)
+    t = _transcript(tmp_path, _owner())
+    out = _run(
+        sb, "git commit -m x", cwd=repo, switch=value, transcript_path=str(t), agent_id="a1b2"
+    )
+    if value == "deny":
+        assert _denied(out) and "nothing approves a subagent's stopped act" in _reason(out)
+    else:
+        assert "subagent" not in _recorded_only(out)
+
+
+@pytest.mark.parametrize("value", [None, "DENY", "deny"])
+def test_the_same_denial_twice_is_denied_in_either_mode(
+    sb: Sandbox, tmp_path: Path, value: str | None
+) -> None:
+    t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2))
+    out = _run(sb, CMD, cloud=False, switch=value, transcript_path=str(t))
+    assert _denied(out) and "denied 2 times" in _reason(out)
+    assert "STOPPED THIS CALL" in _reason(out) and "RECORDED ONLY" not in _reason(out)
+    (rec,) = _records(sb)
+    assert rec["outcome"] == "stopped" and rec["note"].startswith("STOPPED")
+
+
+def test_a_repeated_denial_of_a_class_c_commit_is_denied_for_the_repeat_alone(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    repo = _staged(sb)
+    command = "git commit -m x"
+    t = _transcript(tmp_path, _use(1, command), _result(1), _use(2, command), _result(2))
+    out = _run(sb, command, cwd=repo, cloud=False, switch=None, transcript_path=str(t))
+    assert _denied(out) and "denied 2 times" in _reason(out) and _codes(out) == []
+    # The commit is named as recorded, not as a reason for the deny.
+    stop, _, also = _reason(out).partition("RECORDED ONLY")
+    assert ".github/workflows/ci.yml" not in stop and ".github/workflows/ci.yml" in also
+    (rec,) = _records(sb)
+    assert rec["outcome"] == "stopped" and "recorded only: git commit touching" in rec["note"]
+
+
+def test_an_unreadable_transcript_says_nothing_of_approval_in_record_only_mode(
+    sb: Sandbox,
+) -> None:
+    payload = _payload("git commit -m x", "Bash", _staged(sb), transcript_path="Z:/no/such.jsonl")
+    proc = sb.run(HOOK, stdin=payload, CLAUDE_CODE_REMOTE="true")
+    _recorded_only(json.loads(proc.stdout)["hookSpecificOutput"])
+    assert "approval" not in proc.stderr and "stays stopped" not in proc.stderr
+
+
+@pytest.mark.timeout(180)
+def test_a_record_only_pass_that_runs_out_of_time_claims_no_stop(sb: Sandbox) -> None:
+    repo = _plain(sb)
+    many = "; ".join(f"git commit -m {n}" for n in range(1500))
+    out = _run(sb, many, cwd=repo, cloud=False, switch=None)
+    assert out is not None and "permissionDecision" not in out
+    assert UNFINISHED in out["additionalContext"]
+    for words in (*BLOCK_WORDS, "would have stopped"):
+        assert words not in out["additionalContext"].lower(), out
+
+
+def test_the_header_and_the_adr_say_it_records_by_default_and_4_4_is_not_met() -> None:
+    adr = ROOT / "docs" / "adr"
+    (own,) = adr.glob("0211-*.md")
+    (row,) = [
+        line
+        for line in (adr / "README.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("| [0211]")
+    ]
+    header = STOPS.read_text(encoding="utf-8").split("\n#>", 1)[0]
+    for text in (header, own.read_text(encoding="utf-8"), row):
+        flat = " ".join(text.split()).lower()
+        assert "records by default" in flat
+        assert "autonomy-plan 4.4 is not met by this change" in flat
+        assert SWITCH.lower() in flat
+
+
+# ------------------------------------------------------------------ the hold's five findings
+
+
+def test_a_message_split_into_many_words_is_still_judged_in_time(sb: Sandbox) -> None:
+    # Finding 2: each word that names nothing on disk started a git process of its own.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    words = " ".join(f"word{n}" for n in range(600))
+    assert _denied(_run(sb, f'git commit -m "$(printf "fix: {words}")"', cwd=repo))
+
+
+def test_one_known_word_among_the_paths_does_not_widen_or_narrow_the_rest(sb: Sandbox) -> None:
+    # The one call that replaces them answers for every word: a deleted file and a deleted directory
+    # are known, and one unknown word beside them still has the index read.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    (repo / "README.md").unlink()
+    shutil.rmtree(repo / "docs")
+    assert not _denied(_run(sb, "git commit -m x README.md docs docs/a.md", cwd=repo))
+    assert _denied(_run(sb, "git commit -m x README.md docs nowhere", cwd=repo))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git commit -F - -- docs/a.md <<'EOF'\nmsg\nEOF", id="quoted-heredoc"),
+        pytest.param('git commit -F - -- docs/a.md <<-"EOF"\nmsg\nEOF', id="quoted-dash-heredoc"),
+        pytest.param("git commit -m x -- docs/a.md >'out file'", id="quoted-target"),
+        pytest.param('git commit -m x -- docs/a.md 2>"$log" | cat', id="quoted-stderr-target"),
+    ],
+)
+def test_a_redirection_with_a_quoted_target_after_dashes_is_no_path(
+    sb: Sandbox, command: str
+) -> None:
+    # Finding 5: it became a path no one knows, and had the whole index judged.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    _write(repo, "docs/a.md", "b\n")
+    assert not _denied(_run(sb, command, cwd=repo)), command
+
+
+@pytest.mark.parametrize("word", ["'>odd'", "'2>odd'", "\\>odd"])
+def test_a_quoted_operator_after_dashes_is_still_a_path(sb: Sandbox, word: str) -> None:
+    # Nothing is named so, so the index is read as well.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, f"git commit -m x -- {word}", cwd=repo)), word
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("try { git commit -m x -- docs/a.md } catch { 'no' }", id="catch"),
+        pytest.param(
+            "try { git commit -m x docs/a.md } catch [System.Exception] { 'no' }", id="catch-type"
+        ),
+        pytest.param("try { git commit -m x docs/a.md } finally { 'z' }", id="finally"),
+        pytest.param("if ($a) { git commit -m x docs/a.md } else { 'no' }", id="else"),
+        pytest.param("if ($a) { git commit -m x docs/a.md } ElseIf ($b) { 'no' }", id="elseif"),
+        pytest.param("do { git commit -m x docs/a.md } while ($false)", id="while"),
+        pytest.param("do { git commit -m x docs/a.md } until ($true)", id="until"),
+    ],
+)
+def test_a_powershell_keyword_after_a_block_is_no_path(sb: Sandbox, command: str) -> None:
+    # Finding 7: the keyword became a path no one knows, and had the whole index judged.
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    _write(repo, "docs/a.md", "b\n")
+    assert not _denied(_run(sb, command, tool="PowerShell", cwd=repo)), command
+
+
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        pytest.param("try { git commit -m x } catch { 'no' }", "PowerShell", id="try"),
+        pytest.param(
+            "try { 'a' } catch { git commit -m x } finally { 'z' }", "PowerShell", id="in-catch"
+        ),
+        pytest.param("git commit -m x docs/a.md catch", "PowerShell", id="no-block-before"),
+        pytest.param("{ git commit -m x docs/a.md } catch", "Bash", id="bash-word"),
+    ],
+)
+def test_a_block_keyword_hides_no_commit(sb: Sandbox, command: str, tool: str) -> None:
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    _write(repo, "docs/a.md", "b\n")
+    assert _denied(_run(sb, command, tool=tool, cwd=repo)), command
+
+
+def _record_line(code: str, out: str) -> str:
+    """What Get-StopRecordLine, taken from the hook's own text, says of a decision.ps1 run."""
+    script = (
+        "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
+        f"'{STOPS}', [ref]$null, [ref]$null); "
+        "$f = $ast.Find({ $args[0] -is "
+        "[System.Management.Automation.Language.FunctionDefinitionAst] -and "
+        "$args[0].Name -eq 'Get-StopRecordLine' }, $true); "
+        ". ([scriptblock]::Create($f.Extent.Text)); "
+        f"Get-StopRecordLine ([pscustomobject]@{{ Code = {code}; Out = '{out}'; Err = '' }})"
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def test_a_record_child_killed_at_the_deadline_is_not_called_unrecorded() -> None:
+    # Finding 11: decision.ps1 can have spooled its record when the deadline ends it.
+    known = "Recorded as tripwire d20260101T000000000-abcdef in the decision log."
+    assert _record_line("$null", "LOGGED d20260101T000000000-abcdef spooled") == known
+    assert _record_line("0", "LOGGED d20260101T000000000-abcdef spooled") == known
+    killed = _record_line("$null", "")
+    assert "may or may not be recorded" in killed and "Not recorded" not in killed
+    assert _record_line("1", "") == "Not recorded: decision.ps1 wrote no record."
+    body = STOPS.read_text(encoding="utf-8").split("function Write-StopRecord", 1)[1]
+    call = body.split("\nfunction ", 1)[0]
+    # The child's output is read even when the deadline ends it, and inside the record's deadline.
+    assert "-Partial" in call and "AddMilliseconds(-500)" in call
+
+
+def test_a_record_s_note_names_every_code_however_long_the_path_list(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    # Finding 12: the note was cut before the code, which followed the path list.
+    repo = _seed(sb)
+    for n in range(60):
+        _write(repo, f".github/workflows/{n:03d}-{'x' * 70}.yml", "name: x\n")
+    _git(repo, "add", ".github")
+    command = "git commit -m x; git commit --amend -m y"
+    out = _run(sb, command, cwd=repo, cloud=False)
+    codes = _codes(out)
+    assert len(codes) == 2
+    (rec,) = _records(sb)
+    assert all(c in rec["note"] for c in codes) and rec["note"].endswith("(cut)")
+    sb.spool()[0].unlink()
+    t = _transcript(tmp_path, _owner(_approval(*codes)))
+    assert not _denied(_run(sb, command, cwd=repo, cloud=False, transcript_path=str(t)))
+    (rec,) = _records(sb)
+    assert rec["outcome"] == "owner-approved" and all(c in rec["note"] for c in codes)
+
+
+def test_the_header_and_the_adr_name_the_variable_path_over_stop(sb: Sandbox) -> None:
+    # Finding 10: a path the text does not expand has every tracked change judged.
+    (adr,) = (ROOT / "docs" / "adr").glob("0211-*.md")
+    for path in (STOPS, adr):
+        flat = " ".join(path.read_text(encoding="utf-8").split())
+        assert "a path word holding `$`, `%` or a backtick" in flat, path.name
+    repo = _staged(sb, "scripts/hooks/g.ps1")
+    assert _denied(_run(sb, 'git commit -m x -- "$only"', cwd=repo))

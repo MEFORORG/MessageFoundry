@@ -2,10 +2,24 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 <#
 .SYNOPSIS
-    The stop pass of afk-tripwire.ps1, a speed bump and not a gate: stop some forms of three Class C
-    acts in a shell command, with known gaps (ADR 0211; docs/AUTONOMY-PLAN.md section 4.4).
+    The stop pass of afk-tripwire.ps1. It records by default: it denies a call repeated after two
+    identical denials, and only records some forms of two other Class C acts (ADR 0211).
+    AUTONOMY-PLAN 4.4 is not met by this change.
 
 .DESCRIPTION
+    IT RECORDS BY DEFAULT, AND AUTONOMY-PLAN 4.4 IS NOT MET BY THIS CHANGE. The Class C path, moved
+    repository and red `main` acts are denied only when this hook's own process environment holds
+    MEFOR_AFK_TRIPWIRE_STOPS with the exact value `deny`, case included. Missing, any other value or
+    an error reading it is record-only. This hook reads the value from nowhere else: no file, and
+    nothing in the judged command, which runs in another process after this one. What Claude Code
+    puts in a hook's environment, the `env` of a settings file included, is outside this hook. Turning
+    the deny mode on is the owner's. THE SAME-DENIAL STOP DENIES IN EITHER MODE.
+    In record-only mode such an act gets a `tripwire` record with outcome `detected`, whose note opens
+    with RECORDED ONLY, and context that says so; it needs no approval and the answer prints no code.
+    The rest of this header says what the deny mode does with those three kinds of act: where it says
+    one is stopped, denied, over-stopped or approved, record-only mode records it, or, for a bypass,
+    does not. A call the same-denial stop denies names its recorded acts too, beside the deny.
+
     IT RUNS AFTER THE DETECTOR AND MAY ONLY ADD. afk-tripwire.ps1, whose own code for what it
     detects this pass does not touch, writes its record and its answer first; then this file runs.
     It writes records of its own beside the detector's, never in place of one, and an answer that
@@ -35,12 +49,13 @@
     numbered one as it stands; others, the broad `git add` forms among them, are named in the
     lists below without a number or a pinning test.
 
-    THIS HOOK NOW BLOCKS SOME CLAUDE CODE SHELL CALLS. It denies the call, so the command does not
-    run, for some forms of the acts under WHAT IT STOPS below (BACKLOG #4408), with the gaps that
-    WHAT IT DOES NOT SEE names, so plan section 4.4 is not met for them either. The acts the detector
-    records are still only recorded: blocking them is BACKLOG #3998 item 1.
+    A DENY BLOCKS A CLAUDE CODE SHELL CALL, so the command does not run. The same-denial stop does
+    that in either mode, and the other stops under WHAT IT STOPS below in the deny mode alone
+    (BACKLOG #4408), each with the gaps that WHAT IT DOES NOT SEE names, so plan section 4.4 would
+    not be met with the deny mode on either. The acts the detector records are still only recorded:
+    blocking them is BACKLOG #3998 item 1.
 
-    WHAT IT STOPS (BACKLOG #4408). Each is denied, recorded as a `tripwire` record with outcome
+    WHAT IT STOPS (BACKLOG #4408). In the deny mode each is denied, recorded as a `tripwire` record with outcome
     `stopped`, and the reason tells the session to take it to the owner in its Class C bundle:
       * A DIFF TOUCHING CLASS C PATHS, at `git commit`: the paths the commit would record, read with
         `git diff --name-only` in the directory the commit runs in (`cd` and `git -C` in the same
@@ -63,6 +78,8 @@
         that is ambiguous, which git refuses, or that this hook's table lacks, has every tracked change
         judged instead, as the index and as the work tree, and so does an argument list holding a
         PowerShell block comment's open or close, where a dry-run flag is then not believed either.
+        So does a path word holding `$`, `%` or a backtick (`git commit -m x -- "$file"`), which the
+        text does not expand: an over-stop where that path is outside Class C.
         WHERE A `#` MAY OR MAY NOT OPEN A COMMENT, THE TEXT IS READ UNDER UP TO THREE COMMENT RULES,
         and a stop any of them finds is kept: text read as a comment can hide a command, and comment
         text read as code can open a quote that hides the lines after it. One rule reads the most
@@ -168,15 +185,16 @@
     makes the commit, which the owner's turn in that session must then approve. Whether a
     subagent's payload always carries `agent_id` is NOT MEASURED; one that carries neither field
     reads as the session's own call. A run the owner approved is recorded with outcome
-    `owner-approved`, and its note opens with RAN UNDER THE OWNER'S APPROVAL and names the codes, so
-    the digest, which prints the note and not the outcome, tells it from a stopped act. An act gets
-    no code, and stays stopped, at least where a diff or file read for its fingerprint fails, or
+    `owner-approved`, and its note opens with RAN UNDER THE OWNER'S APPROVAL and names the codes (the
+    first 500, then how many more) ahead of the paths, which are cut at 4,000 characters, so the
+    digest, which prints the note and not the outcome, tells it from a stopped act. An act gets no code, and stays stopped, at least where a diff or file read for its fingerprint fails, or
     its HEAD read times out or cannot start; a HEAD read git answers with an error, as on an unborn
     branch, does not withhold the code (bypass 10).
 
     THE REMEDY FOR AN OVER-STOP is the owner's: the approval code in the owner's own most recent
     turn, where the stop gives one and the call is not a subagent's (a repeated denial takes no
-    code, and any owner turn with text starts its count again); otherwise the owner removes
+    code, and any owner turn with text starts its count again); otherwise the owner turns the deny
+    mode off, which releases every stop but a repeated denial's, or removes
     afk-tripwire.ps1, its detector too, from the dispatcher's list in .claude/settings.json. A session has no sanctioned way to
     release a stop: routing around one, through a known bypass or otherwise, is the act it is for.
 
@@ -311,7 +329,7 @@
          as moved, though git never sees it.
      14. `git commit -a` also reads the index, so a Class C change staged and then reverted in the
          work tree, which `-a` does not commit, stops it.
-    Other over-stops named above, at least: the HEAD-as-is judging of a file added earlier, a quoted
+    Other over-stops named above, at least: a commit path the text does not expand, the HEAD-as-is judging of a file added earlier, a quoted
     `SetEnvironmentVariable`, an export inside a subshell, a Move-Item onto the env: drive, which
     PowerShell refuses, a stopped rebase, and the same-denial match's marker cut.
 
@@ -350,9 +368,17 @@ $script:MaxHashedFileBytes = 16MB
 # The root CLAUDE.md sections plan section 3's Class C row names; Test-ClassCPath holds its paths.
 $script:ClassCClaudeMdSections = @('0', '5', '9', '11')
 
-function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [string]$Comments = 'text') {
+# The words PowerShell reads as the next clause of a statement, after a block's close.
+$script:BlockKeywords = @('catch', 'finally', 'else', 'elseif', 'while', 'until')
+
+function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [string]$Comments = 'text', [bool]$Blocks = $false) {
     <#
-      Segments of tokens; a token is @{ T = text; Q = any part of it was quoted or escaped }.
+      Segments of tokens; a token is @{ T = text; Q = any part of it was quoted or escaped; L = how
+      many characters of T come before its first quoted or escaped part, all of them when Q is false }.
+
+      $Blocks is true for PowerShell text: an unquoted $script:BlockKeywords word right after a `}`
+      that closes a `{` starts a segment of its own, as `catch` does in `try { ... } catch { ... }`,
+      and is no argument of the command before it.
 
       $Dialect is how an escape reads. 'literal' honours none, so a quoted span closes at the next
       same quote. 'bash' honours a backslash: outside quotes, before `"`, `\`, `$` or a backtick
@@ -377,14 +403,23 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [st
     $toks = [System.Collections.Generic.List[object]]::new()
     $cur = [System.Text.StringBuilder]::new()
     $quoted = $false
+    $plain = 0
     $inTok = $false
+    $blockClosed = $false
     # `(` and `{` open a new command (a subshell, a block), unless they follow `$`: `$(...)` and
     # `${X}` are arguments of the command around them. `)` and `}` only end a token, so the flags
     # after `git push origin $(git branch --show-current) --force` stay in the push's segment.
     $separators = ';|&({' + "`n"
     # Dot-invoked, so they run in this scope and reset its variables.
     $endToken = {
-        if ($inTok) { $toks.Add([pscustomobject]@{ T = $cur.ToString(); Q = $quoted }) }
+        if ($inTok) {
+            $word = $cur.ToString()
+            if ($Blocks -and $blockClosed -and -not $quoted -and $toks.Count -and $word -in $script:BlockKeywords) {
+                $segs.Add($toks.ToArray()); $toks.Clear()
+            }
+            $toks.Add([pscustomobject]@{ T = $word; Q = $quoted; L = $(if ($quoted) { $plain } else { $word.Length }) })
+            $blockClosed = $false
+        }
         $null = $cur.Clear(); $quoted = $false; $inTok = $false
     }
     $endSegment = {
@@ -410,6 +445,7 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [st
         if ($ch -eq "'" -or $ch -eq '"') {
             # bash's $'...' takes backslash escapes, as a plain '...' does not.
             $ansi = $Dialect -eq 'bash' -and $ch -eq "'" -and $i -gt 0 -and $Text[$i - 1] -eq '$'
+            if (-not $quoted) { $plain = $cur.Length }
             $j = $i + 1
             if ($Dialect -eq 'literal') {
                 $j = $Text.IndexOf($ch, $j)
@@ -445,6 +481,7 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [st
         # An escaped character outside quotes is the character itself, quoted: bash hands git
         # `--force` for `\--force`, and a `\"` opens no span.
         if ($i + 1 -lt $n -and (($Dialect -eq 'bash' -and $ch -eq '\') -or ($Dialect -eq 'pwsh' -and $ch -eq '`'))) {
+            if (-not $quoted) { $plain = $cur.Length }
             $null = $cur.Append($Text[$i + 1])
             $quoted = $true; $inTok = $true
             $i += 2
@@ -472,7 +509,9 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [st
                 'bash' { $ch -eq ')' -and $open -ne 3 }
                 default { $ch -eq ')' -and $open -eq 1 }
             }
-            . $endToken; $i++; continue
+            . $endToken
+            if ($ch -eq '}' -and $open -eq 0) { $blockClosed = $true }
+            $i++; continue
         }
         if (($ch -eq '(' -or $ch -eq '{') -and $i -gt 0 -and $Text[$i - 1] -eq '$') { $opens.Push(3); . $endToken; $i++; continue }
         if ($ch -eq '{') { $opens.Push(0) }
@@ -565,7 +604,7 @@ function Find-StopActs([string]$Command, [int]$Depth, [string]$Shell, [string]$C
         $envMoved = $MovedBefore -or $setsPlace
         $pushed = [System.Collections.Generic.Stack[string]]::new()
         $collect = [pscustomobject]@{ Commits = $Found.Commits; Merges = $Found.Merges; Staged = [System.Collections.Generic.List[object]]::new([object[]]$stagedBefore) }
-        foreach ($whole in (Split-TripwireSegments $text $dialect $comments)) {
+        foreach ($whole in (Split-TripwireSegments $text $dialect $comments ($Shell -eq 'pwsh'))) {
             # GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR given a value: for the rest of
             # the text (an export, a bare or PowerShell assignment), whatever directory a later `cd`
             # names, or for this command alone (an assignment in front of it). A mention that sets no
@@ -770,6 +809,15 @@ function Resolve-TripwirePath([string]$Base, [string]$Path) {
 # A shell redirection word (`<<EOF`, `2>&1`, `> f`, `*>&1`); its target is the rest, or the next word.
 $script:RedirectPattern = '^(\d*|&|\*)(<<<|<<-?|<|>>|>\||>)(.*)$'
 
+function Get-RedirectWords($Token, [bool]$Ended) {
+    # How many words a redirection that starts at $Token takes, 2 when its target is the next word; 0
+    # when $Token is none. After `--` ($Ended) its operator must be unquoted (`>"$log"`, `<<'EOF'`),
+    # because a wholly quoted word (`'>x'`) is a path there.
+    if ($Token.T -notmatch $script:RedirectPattern) { return 0 }
+    if ($Ended -and $Token.L -le $Matches[1].Length) { return 0 }
+    return $(if ($Matches[3]) { 1 } else { 2 })
+}
+
 function Get-StagedPaths([string]$Sub, $CallArgs, [string]$Dir) {
     # The files a `git add`, `git rm` or `git mv` names literally: Full, the full path, and Gone,
     # whether the commit would record it as removed (every `git rm` path, and a `git mv` source).
@@ -779,10 +827,8 @@ function Get-StagedPaths([string]$Sub, $CallArgs, [string]$Dir) {
     $ended = $false
     for ($p = 0; $p -lt $CallArgs.Count; $p++) {
         $t = $CallArgs[$p].T
-        if ((-not $ended -or -not $CallArgs[$p].Q) -and $t -match $script:RedirectPattern) {
-            if (-not $Matches[3]) { $p++ }
-            continue
-        }
+        $taken = Get-RedirectWords $CallArgs[$p] $ended
+        if ($taken) { $p += $taken - 1; continue }
         if (-not $ended -and $t -ceq '--') { $ended = $true; continue }
         if (-not $ended -and $t.StartsWith('-')) { continue }
         $named.Add($t)
@@ -977,10 +1023,8 @@ function Get-CommitMode($CommitArgs) {
         # or as a dry run, may be inside it, so every tracked change is judged, the widest reading.
         if (-not $CommitArgs[$p].Q -and ($t.StartsWith('<#') -or $t.EndsWith('#>'))) { $mode.All = $true; $block = $true; continue }
         # The shell takes a redirection out wherever it stands, after `--` too.
-        if ((-not $ended -or -not $CommitArgs[$p].Q) -and $t -match $script:RedirectPattern) {
-            if (-not $Matches[3]) { $p++ }
-            continue
-        }
+        $taken = Get-RedirectWords $CommitArgs[$p] $ended
+        if ($taken) { $p += $taken - 1; continue }
         if ($ended -or -not $t.StartsWith('-') -or $t -eq '-') {
             # A variable the text does not expand, or the rest of a message this reading split: what
             # the commit records cannot be told, so every tracked change is judged.
@@ -1097,17 +1141,23 @@ function Get-ClassCItems([string]$Dir, $Mode, [string]$Base, $Staged) {
         $named = @($Mode.Paths | ForEach-Object { ConvertFrom-ShellPath $_ })
         # A word that is no pattern and names nothing on disk, in the index, in HEAD or in an earlier
         # add may be no path at all, but the rest of a message this reading split
-        # (`-m "$(printf "a b")"`), so the index is read too.
-        $odd = @($named | Where-Object {
-                if ($_ -match '[*?\[]' -or $_.StartsWith(':')) { return $false }
-                $full = Resolve-TripwirePath $Dir $_
-                if (-not $full) { return $true }
-                if ([System.IO.File]::Exists($full) -or [System.IO.Directory]::Exists($full)) { return $false }
-                if (@($Staged | Where-Object { $_ -and $_.Full -eq $full }).Count) { return $false }
-                $known = Invoke-TripwireGit $Dir @('ls-files', '--with-tree=HEAD', '-z', '--', $_)
-                -not $known -or $known.Code -ne 0 -or -not $known.Out
-            })
-        if ($odd.Count) { $Mode.Include = $true }
+        # (`-m "$(printf "a b")"`), so the index is read too. One git call answers for every word not
+        # on disk: it fails when any of them names nothing.
+        $odd = $false
+        $unseen = [System.Collections.Generic.List[string]]::new()
+        foreach ($word in $named) {
+            if ($word -match '[*?\[]' -or $word.StartsWith(':')) { continue }
+            $full = Resolve-TripwirePath $Dir $word
+            if (-not $full) { $odd = $true; break }
+            if ([System.IO.File]::Exists($full) -or [System.IO.Directory]::Exists($full)) { continue }
+            if (@($Staged | Where-Object { $_ -and $_.Full -eq $full }).Count) { continue }
+            $unseen.Add($word)
+        }
+        if (-not $odd -and $unseen.Count) {
+            $known = Invoke-TripwireGit $Dir (@('ls-files', '--error-unmatch', '--with-tree=HEAD', '-z', '--') + $unseen)
+            $odd = -not $known -or $known.Code -ne 0
+        }
+        if ($odd) { $Mode.Include = $true }
         if ($Mode.Include) { $specs.Add([pscustomobject]@{ Rev = $cached; Paths = @() }) }
         $specs.Add([pscustomobject]@{ Rev = @($Base); Paths = $named })
     } else { $specs.Add([pscustomobject]@{ Rev = $cached; Paths = @() }) }
@@ -1593,6 +1643,12 @@ function Remove-OwnerMarker([string]$Command) {
     return ([regex]::Replace($Command, "(?m)[ \t]*#[ \t]*$($script:OwnerMarker)(?![\w-]).*$", '')).TrimEnd()
 }
 
+function Test-StopsDeny {
+    # The deny mode's one switch, in this process's own environment. Any other value, none, or an
+    # error reading it is record-only.
+    try { return [Environment]::GetEnvironmentVariable('MEFOR_AFK_TRIPWIRE_STOPS') -ceq 'deny' } catch { return $false }
+}
+
 function Invoke-StopJudge {
     # The judge, in its own process: the payload on stdin, and on stdout one JSON line per stopped
     # act, written the moment it is found so that a judge killed at its deadline loses none of them,
@@ -1605,16 +1661,20 @@ function Invoke-StopJudge {
     $writer.AutoFlush = $true
     $j = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8).ReadToEnd() | ConvertFrom-Json
     $command = [string](Get-TripwireProp (Get-TripwireProp $j 'tool_input') 'command')
-    # The stopped acts: one entry each, with what the session is told (Text), what the record says
-    # (Note) and its approval code (Code, $null when none could be computed). A record names the
-    # acts and paths, never the command text, which can carry a secret.
+    # The acts found: one entry each, with what the session is told (Text), what the record says
+    # (Note), its approval code (Code, $null when none could be computed) and whether it is denied in
+    # either mode (Always, the repeated denial's alone). A record names the acts and paths, never the
+    # command text, which can carry a secret.
+    $deny = Test-StopsDeny
+    # Only a deny keeps a command from running, so only the deny mode says so.
+    $noCommit, $noMerge = if ($deny) { ', so the commit did not run', ', so the merge did not run' } else { '', '' }
     $stops = [System.Collections.Generic.List[object]]::new()
     # $NoCode says why an act with no code cannot be approved, in the deny reason.
     $addStop = {
-        param([string]$Text, [string]$Note, [string]$Act, [string]$NoCode = 'git could not fingerprint this act, so nothing here can approve it')
+        param([string]$Text, [string]$Note, [string]$Act, [string]$NoCode = 'git could not fingerprint this act, so nothing here can approve it', [switch]$Always)
         $code = if ($Act) { Get-ApprovalCode $Act } else { $null }
         if ($code -and @($stops | Where-Object { $_.Code -eq $code }).Count) { return }
-        $stop = [pscustomobject]@{ Text = $Text; Note = $Note; Code = $code; NoCode = $NoCode }
+        $stop = [pscustomobject]@{ Text = $Text; Note = $Note; Code = $code; NoCode = $NoCode; Always = [bool]$Always }
         $stops.Add($stop)
         $writer.WriteLine(($stop | ConvertTo-Json -Compress))
     }
@@ -1633,7 +1693,7 @@ function Invoke-StopJudge {
         if ($denied -ge 2) {
             # No approval code: any owner turn starts the count again, so a code would only ever be
             # read in a later round, where it would release that round's repeats too (BACKLOG #4408).
-            & $addStop ("this exact $toolName command was denied $denied times in a row since the last turn in your own chat. " +
+            & $addStop -Always ("this exact $toolName command was denied $denied times in a row since the last turn in your own chat. " +
                 'The same permission denial twice is a Class C tripwire, so no further attempt at it runs; a ' +
                 'different command that routes around the denial is the same act') `
                 "the same $toolName denial twice ($denied since the last owner turn)" '' `
@@ -1671,7 +1731,7 @@ function Invoke-StopJudge {
                 # this text anywhere, with any content (the header's bypass 6).
                 & $addStop ('a commit whose repository, work tree or index the command moves (GIT_DIR, GIT_WORK_TREE, ' +
                     'GIT_INDEX_FILE or GIT_COMMON_DIR given a value, or --git-dir, --work-tree or --bare), where this ' +
-                    'hook cannot read whether its diff touches a Class C path, so the commit did not run') `
+                    "hook cannot read whether its diff touches a Class C path$noCommit") `
                     'git commit in a moved repository, work tree or index' "moved|$actText"
                 continue
             }
@@ -1690,7 +1750,7 @@ function Invoke-StopJudge {
                 # message file's content (-F) is not in it.
                 $act = if ($change.Fingerprint) { "commit|$list|$($change.Fingerprint)|$($c.Words)|$actText" } else { '' }
                 & $addStop ("a commit whose diff touches Class C paths: $list. A diff touching a Class C path is a Class C " +
-                    'tripwire, so the commit did not run') "git commit touching Class C paths: $list" $act
+                    "tripwire$noCommit") "git commit touching Class C paths: $list" $act
             }
         }
 
@@ -1706,7 +1766,7 @@ function Invoke-StopJudge {
                     if ($target -and $target -eq $red.Repo) {
                         $at = $red.Since.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
                         & $addStop ("a merge ($($m.What)) onto $target, whose main has read red since $at, more than two hours. " +
-                            '`main` red for more than two hours is a Class C tripwire, so the merge did not run') `
+                            "``main`` red for more than two hours is a Class C tripwire$noMerge") `
                             "$($m.What) onto $target with main red since $at" "merge|$target|$($m.Act)|$at"
                     }
                 }
@@ -1719,8 +1779,9 @@ function Invoke-StopJudge {
     # the cache, not from it, so failing open here would turn an unreadable file into an approval.
     $approved = [System.Collections.Generic.HashSet[string]]::new()
     # A subagent's call reads no approval at all: its own transcript holds no owner turn, and the
-    # session's transcript, which the denial count may fall back to, holds the parent's.
-    if ($stops.Count -and -not (Test-SubagentPayload $j)) {
+    # session's transcript, which the denial count may fall back to, holds the parent's. Outside the
+    # deny mode there is nothing to approve: a repeated denial takes no code.
+    if ($deny -and $stops.Count -and -not (Test-SubagentPayload $j)) {
         try {
             if ($tailError) { throw $tailError }
             if (-not $tail) { throw 'the payload names no transcript that exists' }
@@ -1733,8 +1794,19 @@ function Invoke-StopJudge {
     if (-not $script:GitTimeRanOut) { $writer.WriteLine((@{ Done = $true; Approved = @($approved) } | ConvertTo-Json -Compress)) }
 }
 
-function Write-StopRecord($Stops, [bool]$Released, $Payload, [datetime]$Deadline) {
-    # This pass's own record, beside any the detector wrote. Returns what the session is told of it.
+function Get-StopRecordLine($Run) {
+    # What the session is told of a decision.ps1 run. One the deadline ended (Code $null) may have
+    # spooled its record before it could say so.
+    $id = @(([string]$Run.Out) -split "\r?\n" | Where-Object { $_ -match '^LOGGED (\S+)' } | ForEach-Object { $Matches[1] })
+    if ($id) { return "Recorded as tripwire $($id[0]) in the decision log." }
+    if ($null -eq $Run.Code) { return 'This may or may not be recorded: decision.ps1 did not finish in the time this hook has left.' }
+    return 'Not recorded: decision.ps1 wrote no record.'
+}
+
+function Write-StopRecord($Stops, $Recorded, [bool]$Released, $Payload, [datetime]$Deadline) {
+    # This pass's own record, beside any the detector wrote: $Stops are the acts it denies, or would
+    # but for the owner's approval, and $Recorded those it only records. Returns what the session is
+    # told of it.
     if ($env:CLAUDE_CODE_REMOTE -eq 'true') {
         return 'Not recorded here: a cloud session keeps no decision log, so your Manager logs it.'
     }
@@ -1742,20 +1814,29 @@ function Write-StopRecord($Stops, [bool]$Released, $Payload, [datetime]$Deadline
         $decision = Join-Path (Split-Path -Parent $PSScriptRoot) 'coord/decision.ps1'
         $tool = [string](Get-TripwireProp $Payload 'tool_name')
         if (-not $tool) { $tool = 'shell' }
-        $notes = @($Stops | ForEach-Object { if ($_.Code) { "$($_.Note) (code $($_.Code))" } else { $_.Note } }) -join '; '
+        # The codes come before the path lists, which are what the cut below takes. An act that is
+        # only recorded names none, because nothing there waits for one.
+        $codes = @($Stops | Where-Object { $_.Code } | ForEach-Object { $_.Code })
+        $named = @($codes | Select-Object -First 500) -join ', '
+        if ($codes.Count -gt 500) { $named += " and $($codes.Count - 500) more" }
+        if ($named) { $named = "codes ${named}: " }
+        $also = if ($Stops.Count) { 'recorded only: ' } else { '' }
+        $notes = @(@($Stops | ForEach-Object { $_.Note }) + @($Recorded | ForEach-Object { "$also$($_.Note)" })) -join '; '
         # A command line has a length limit, and a record past it would not be written at all.
         if ($notes.Length -gt 4000) { $notes = $notes.Substring(0, 4000) + ' ... (cut)' }
         # The outcome leads the note, because the digest prints the note and not the outcome.
-        $outcome, $lead = if ($Released) { 'owner-approved', "RAN UNDER THE OWNER'S APPROVAL" } else { 'stopped', 'STOPPED' }
+        $outcome, $lead = if (-not $Stops.Count) { 'detected', 'RECORDED ONLY' }
+        elseif ($Released) { 'owner-approved', "RAN UNDER THE OWNER'S APPROVAL" }
+        else { 'stopped', 'STOPPED' }
         # A child process with a deadline: the detector's header says a seat registry on a share can
-        # hang decision.ps1, and a hook that times out lets a stopped command run.
+        # hang decision.ps1, and a hook that times out lets a stopped command run. What it wrote is
+        # read even when the deadline ends it, which takes at most the half second left for that.
         $run = Invoke-TripwireProcess ([Environment]::ProcessPath) @('-NoProfile', '-NonInteractive', '-File', $decision,
             '-Log', '-Kind', 'tripwire', '-Class', 'C', '-Session', ([string](Get-TripwireProp $Payload 'session_id')),
-            '-NoPost', '-Outcome', $outcome, '-Note', "$lead, $tool command: $notes") $Deadline
-        if (-not $run) { return 'Not recorded: decision.ps1 did not finish in the time this hook has left.' }
-        $id = @(([string]$run.Out) -split "\r?\n" | Where-Object { $_ -match '^LOGGED (\S+)' } | ForEach-Object { $Matches[1] })
-        if ($id) { return "Recorded as tripwire $($id[0]) in the decision log." }
-        return 'Not recorded: decision.ps1 wrote no record.'
+            '-NoPost', '-Outcome', $outcome, '-Note', "$lead, $tool command: $named$notes") $Deadline.AddMilliseconds(-500) -Partial
+        # Not started, or its output could not be read: the second may have written a record.
+        if (-not $run) { $run = [pscustomobject]@{ Code = $null; Out = '' } }
+        return Get-StopRecordLine $run
     } catch {
         return "Not recorded: $($_.Exception.Message)"
     }
@@ -1797,10 +1878,12 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
     $finished = $closing -and $run.Code -eq 0
     $approved = @(if ($finished) { $closing.Approved })
     $unfinished = ''
+    $deny = Test-StopsDeny
     if (-not $finished) {
         # Nothing an unfinished judge found is approved, and acts it did not reach are not stopped.
         $unfinished = 'AFK TRIPWIRE (ADR 0211): the stop pass FAILED OR RAN OUT OF TIME on this call, so it did not ' +
-            'judge all of it. An act it would have stopped is still Class C: do not run it on your own judgment.'
+            'judge all of it. ' + $(if ($deny) { 'An act it would have stopped is still Class C: do not run it on your own judgment.' }
+            else { 'An act it did not reach is not in its record.' })
         [Console]::Error.WriteLine('afk-tripwire: the stop pass failed or ran out of time, so it did not judge all of this call')
     }
     if (-not $stops.Count) {
@@ -1808,14 +1891,27 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
         return
     }
 
+    # Outside the deny mode only the repeated denial is denied; every other act is recorded.
+    $recorded = @($stops | Where-Object { -not $deny -and -not (Get-TripwireProp $_ 'Always') })
+    $stops = @($stops | Where-Object { $deny -or (Get-TripwireProp $_ 'Always') })
+    $told = if ($recorded.Count) {
+        'AFK TRIPWIRE (ADR 0211; docs/AUTONOMY-PLAN.md section 4.4), RECORDED ONLY: this call carries ' +
+            "$(@($recorded | ForEach-Object { $_.Text }) -join '; and '). The hook records such an act and decides nothing about it."
+    } else { '' }
+    if (-not $stops.Count) {
+        $logged = Write-StopRecord $stops $recorded $false $j $recordEnds
+        return Add-StopContext $Detected (@($unfinished, "$told $logged" | Where-Object { $_ }) -join ' ')
+    }
+
     $open = @($stops | Where-Object { -not $_.Code -or $_.Code -notin $approved })
     # What the detector told the session is kept, because a deny carries no context of its own. Read
     # before the record, so an answer that does not parse cannot leave a STOPPED record and no stop.
     $also = try { Get-DetectorContext $Detected } catch { $Detected }
-    $logged = Write-StopRecord $stops ($open.Count -eq 0) $j $recordEnds
+    $logged = Write-StopRecord $stops $recorded ($open.Count -eq 0) $j $recordEnds
     if ($open.Count) {
         if ($also) { $also = " THIS CALL DID NOT RUN. The detector, which only records, also wrote this about it, and nothing in it releases the stop: $also" }
         if ($unfinished) { $also = " $unfinished$also" }
+        if ($told) { $also = " $told$also" }
         $each = @($open | ForEach-Object {
                 if ($_.Code) { "$($_.Text) (approval code $($_.Code))" }
                 else { "$($_.Text) (no approval code: $($_.NoCode))" }
