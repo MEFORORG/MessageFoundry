@@ -1249,7 +1249,9 @@ and then re-raised; the Lander held it on exactly this, 2026-10-27.) `_stop` is 
 teardown, so the worker and dispatcher loops have already stopped claiming, as they had under the
 serial loop. A message the still-live listener takes in that window is committed at the ingress
 stage before its ACK, so it is durable, and the next `start()` drains it: `start()` first re-runs
-teardown on the residual state, then builds fresh workers that claim it.
+teardown on the residual state, then builds fresh workers that claim it. *(Amended 2026-12-03,
+BACKLOG #4684: an inbound whose stop fails again in that teardown is held out of it rather than
+blocking the start. See Amendment E.)*
 
 ### What an outer cancel does now
 
@@ -1327,8 +1329,8 @@ At least these, read 2026-10-26:
   `_stop_sources_demote` therefore stops waiting on its row step at once. The cut ends the task's
   awaits only: a store commit or a mark `UPDATE` already running on a driver thread still
   completes there. A DEMOTE stop still abandoned at engine shutdown is cancelled by
-  `_settle_pending_source_stops`, the only caller of which is the SHUTDOWN `stop()`; it gets the
-  grace only if the node leads then.
+  `_settle_pending_source_stops`, called by the SHUTDOWN `stop()` and, since Amendment E, by
+  `start()` before it binds; it gets the grace only if the node leads then.
 
   **Every wait after the cancel is bounded.** The cut task is joined for at most
   `_CUT_JOIN_TIMEOUT_S`, again through an `asyncio.wait`, so a further cancel is not forwarded into
@@ -1528,3 +1530,34 @@ carry no epoch fence, so an empty result there has one meaning, and C2 and C3 ar
 **Tests.** The SQLite cases are in `tests/test_mark_failed_status_term.py`. The Postgres and SQL
 Server cases run against fake connections in `tests/test_dead_letter_resolved_server_offline.py`;
 they prove the statement order and the branch taken, not real locking.
+
+## Amendment E (2026-12-03): a stop that keeps failing no longer blocks start(), and start() settles abandoned stops (BACKLOG #4684)
+
+Amendment B left three behaviours on the failed-stop path unchanged from the serial loop. This
+amendment changes each.
+
+**A stop that keeps failing no longer keeps `start()` from building the graph (N1).** `start()`'s
+residual-state teardown holds out each inbound whose stop failed again
+(`_teardown_holding_out_failed_stops`). The teardown then runs to its end over the rest, and the
+held-out inbounds are put back, still registered, because a listener that did not stop may still
+be live. They are not rebound: a second listener or poller over one would take the same port or
+resource twice. Each is recorded failed (ADR 0031) with its `connection_stopped` alert, and the
+next `stop()`, or an operator stop or restart of that inbound, retries its stop. Only a failure of
+the source phase is held out; the source phase names those inbounds, so a failure of any later
+phase still raises. A message such a listener takes in meanwhile is committed at ingress before
+its ACK and drained by the workers this start builds for every declared inbound.
+
+**`stop()` and `start()` both settle a prior demotion's abandoned stops (N2).** `stop()` settles
+them even when its teardown raises, though not on a cancel, which must not wait out the settle
+bound. `start()` settles them before it binds anything, so a listener still releasing its port is
+not raced by its own rebind. This adds up to `_PENDING_STOP_SETTLE_SECONDS` to a re-promotion
+that follows a demotion with a stop still running, under `_reload_lock`; on the bound the stops
+are cancelled and the start goes on. A cancel during the settle leaves the stops tracked, so the
+next `stop()` settles them.
+
+**A start failure stays the raised error when the unwind's stop also fails (N4).** The
+failed-start unwind holds out a failing stop the same way, so the rest of what the start built is
+released, and logs it; the start failure is raised.
+
+The plain SHUTDOWN `stop()` is unchanged: a failed stop still ends its teardown before the drain
+side, as Amendment B states. Tests: `tests/test_runner_failed_stop_restart.py`.

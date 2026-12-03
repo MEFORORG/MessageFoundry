@@ -2389,6 +2389,9 @@ class RegistryRunner:
         # EMPTY unless a demotion abandoned one, which is why every consumer sits behind a falsy-list
         # guard and single-node never touches this list.
         self._pending_source_stops: list[asyncio.Task[None]] = []
+        # The inbounds whose stop() the last SHUTDOWN source phase raised for, set just before that
+        # raise and read by :meth:`_teardown_holding_out_failed_stops` (BACKLOG #4684).
+        self._failed_stop_names: list[str] = []
         self._destinations: dict[str, DestinationConnector] = {}
         # One delivery worker per outbound connection, addressable by name so a reload can
         # gracefully stop/swap a single connection's worker without touching its siblings.
@@ -7320,6 +7323,12 @@ class RegistryRunner:
         async with self._reload_lock:
             if self._running:
                 return
+            # A prior demotion's abandoned stops (ADR 0157 D6) are joined, bounded, before anything
+            # binds, so a listener still releasing its port is not raced by its own rebind. On the
+            # bound they are cancelled and the start goes on: a failed rebind is isolated per
+            # connection (ADR 0031), and refusing to start would strand the whole graph.
+            await self._settle_pending_source_stops()
+            stuck: dict[str, BaseException] = {}
             if self._sources or self._workers or self._destinations or self._dispatchers:
                 # ADR 0157 D7: a prior teardown raised or was cancelled from outside, so _running is
                 # False (the finally) but the built state survives. Building on top of it would leave
@@ -7327,8 +7336,9 @@ class RegistryRunner:
                 # return` would silently skip EVERY rebind — plus two dispatchers per stage claiming one
                 # lane, the per-lane FIFO hazard the single-consumer invariant exists to close.
                 # Idempotent, and structurally unreachable after a clean stop, so single-node never
-                # enters it.
-                await self._teardown_unsafe(TeardownReason.SHUTDOWN)
+                # enters it. An inbound whose stop fails again is held out of this start rather than
+                # blocking it (:meth:`_teardown_residual_for_start`).
+                stuck = await self._teardown_residual_for_start()
             self._stop.clear()
             self._uncharged_deaths.clear()  # counted per start, as main retried such a row
             if self._dr_threshold is None:
@@ -7480,6 +7490,11 @@ class RegistryRunner:
                     # read too (vault BACKLOG #3063 item 12). Nothing was listening before a start.
                     # Start binds a listener outside its schedule window; the scheduler's first tick
                     # parks it.
+                    if ic.name in stuck:
+                        # Its stop failed again on the residual teardown above, so it stays
+                        # registered and is not rebound; recorded failed, so it shows and alerts.
+                        self._record_failed(ic.name, stuck[ic.name], kind="inbound")
+                        continue
                     skip = self._listener_skip(ic, (), binding_now=True)
                     if skip is not None and skip is not _ListenerSkip.OUT_OF_WINDOW:
                         continue
@@ -7538,7 +7553,26 @@ class RegistryRunner:
                     )
                 # Explicitly SHUTDOWN (ADR 0157): a partial start is not a demotion — there is no lease
                 # being handed over, so there is nothing to bound and no reason to abandon a listener.
-                await self._teardown_unsafe(TeardownReason.SHUTDOWN)
+                # A stop that fails in this unwind is logged, not raised: the start failure is the
+                # error the caller must see, and a raise here would replace it. The inbound whose
+                # stop failed is held out and stays registered, so the rest of what this start
+                # built is still released, and the next stop() or start() retries it.
+                try:
+                    held = await self._teardown_holding_out_failed_stops()
+                    if held:
+                        log.error(
+                            "the unwind of the failed start could not stop %d inbound(s), which "
+                            "stay registered: %s; the start failure is raised",
+                            len(held),
+                            ", ".join(repr(name) for name in held),
+                        )
+                except Exception as unwind_exc:
+                    log.error(
+                        "the unwind of the failed start also failed: %s; the start failure is "
+                        "raised",
+                        safe_exc(unwind_exc),
+                        exc_info=unwind_exc,
+                    )
                 raise
             self._running = True
             # Release the per-lane workers this start spawned (:meth:`_after_start`). After
@@ -7876,11 +7910,20 @@ class RegistryRunner:
         :meth:`_teardown_unsafe` states what else that changed."""
         async with self._reload_lock:  # serialize against an in-flight reload (no torn-down state)
             had_state = self._running or bool(self._sources or self._workers or self._destinations)
-            await self._teardown_unsafe(reason, budget_seconds=budget_seconds)
+            try:
+                await self._teardown_unsafe(reason, budget_seconds=budget_seconds)
+            except Exception:
+                # A failed inbound stop re-raises out of the teardown (BACKLOG #1620). The prior
+                # demotion's abandoned stops are settled all the same, bounded, so a failed stop
+                # does not orphan them at loop close. Not on a cancel: that must not wait out the
+                # settle bound.
+                if reason is TeardownReason.SHUTDOWN:
+                    await self._settle_pending_source_stops()
+                raise
             if reason is TeardownReason.SHUTDOWN and self._pending_source_stops:
                 # Never orphan a task at loop close. Under DEMOTE we deliberately leave them running —
-                # the next demotion cancels them (_stop_sources_demote); start() does not settle
-                # them.
+                # the next demotion cancels them (_stop_sources_demote), or start() settles them
+                # before it binds.
                 await self._settle_pending_source_stops()
             if had_state:
                 log.info("wiring stopped")  # UNCHANGED string on the SHUTDOWN path
@@ -8030,7 +8073,13 @@ class RegistryRunner:
         self._pending_source_stops = []
         if not pending:
             return
-        _done, still = await asyncio.wait(pending, timeout=_PENDING_STOP_SETTLE_SECONDS)
+        try:
+            _done, still = await asyncio.wait(pending, timeout=_PENDING_STOP_SETTLE_SECONDS)
+        except asyncio.CancelledError:
+            # asyncio.wait never cancels its awaitables, so the stops still run: keep tracking
+            # them, so the next stop() settles them rather than leave them orphaned at loop close.
+            self._pending_source_stops = [task for task in pending if not task.done()]
+            raise
         for task in still:
             task.cancel()
         if still:
@@ -8126,6 +8175,67 @@ class RegistryRunner:
         for name, task in zip(names, tasks, strict=True):
             if task.done() and not task.cancelled() and task.exception() is None:
                 self._sources.pop(name, None)
+
+    async def _teardown_residual_for_start(self) -> dict[str, BaseException]:
+        """``start()``'s teardown of a prior run's residual state (ADR 0157 D7). Returns, by name,
+        each inbound whose stop failed again, which this start must not rebind.
+
+        A failed stop raises out of the teardown before its drain side is torn down (BACKLOG
+        #1620), so a stop that fails on every attempt used to keep every later ``start()`` from
+        building the graph. :meth:`_teardown_holding_out_failed_stops` holds those inbounds out
+        instead. They stay registered, since a listener that did not stop may still be live: the
+        next ``stop()`` retries them, and binding a second listener or poller over one would take
+        the same port or resource twice. ``start()`` records each failed (ADR 0031), with its
+        connection_stopped alert, which is the operator's signal. The text names only the
+        inbound, never the stop's own error, which went to the log by name and may quote a
+        partner's file name."""
+        stuck = await self._teardown_holding_out_failed_stops()
+        failures: dict[str, BaseException] = {}
+        for name, raised in stuck.items():
+            failure = RuntimeError(
+                f"inbound {name!r}: its stop() failed again when start() tore down the earlier "
+                "run, so its listener may still be live and was not rebound; stop or restart it "
+                "to retry"
+            )
+            failure.__cause__ = raised
+            failures[name] = failure
+        if stuck:
+            log.error(
+                "start: %d inbound(s) whose stop() failed again are held out of this start and "
+                "stay registered: %s",
+                len(stuck),
+                ", ".join(repr(name) for name in stuck),
+            )
+        return failures
+
+    async def _teardown_holding_out_failed_stops(self) -> dict[str, BaseException | None]:
+        """A SHUTDOWN teardown that completes even when an inbound's stop() fails (BACKLOG #4684).
+        Returns, by name, each inbound whose stop failed, with the raised failure on the first
+        (each was logged by name); empty when the teardown succeeded.
+
+        Those inbounds are held out of the teardown, which then runs to its end over the rest, so
+        the destinations, executors and sandbox children are released, and are put back
+        afterwards, still registered. Only a failure of the source phase is held out: it names
+        its inbounds in ``_failed_stop_names``. A failure of any later phase, or of the second
+        pass, raises as before."""
+        self._failed_stop_names = []
+        try:
+            await self._teardown_unsafe(TeardownReason.SHUTDOWN)
+            return {}
+        except Exception as exc:
+            names = [n for n in self._failed_stop_names if n in self._sources]
+            if not names:
+                raise
+            stuck = {name: self._sources[name] for name in names}
+            failures: dict[str, BaseException | None] = dict.fromkeys(names)
+            failures[names[0]] = exc
+        for name in stuck:
+            del self._sources[name]
+        try:
+            await self._teardown_unsafe(TeardownReason.SHUTDOWN)
+        finally:
+            self._sources.update(stuck)
+        return failures
 
     async def _teardown_unsafe(
         self,
@@ -8243,6 +8353,9 @@ class RegistryRunner:
             failed_stops = self._log_failed_source_stops(names, tasks)
             if failed_stops:
                 self._forget_stopped_sources(names, tasks)
+                # Named for start()'s hold-out (:meth:`_teardown_holding_out_failed_stops`), which
+                # must not read a failure from a later phase as a failed stop.
+                self._failed_stop_names = [n for n in names if n in self._sources]
                 raise failed_stops[0]
             # ADR 0066 D3 ordering: stop the pooled dispatchers AFTER the sources are stopped — so a
             # listener can no longer mark_ready an already-cleared dispatcher — NOT right after
@@ -14432,20 +14545,28 @@ class RegistryRunner:
     ) -> _FusedRouteResult:
         """Fuse ``route_only`` + ``route_handoff_sync`` for one ingress row into a single dispatch to
         the dedicated route executor (ADR 0071 B5). Builds the router-phase RunContext ON THE LOOP (its
-        views read the live store/registry, mirroring :meth:`_process_ingress_item`), then runs the CPU
+        views read the live store, mirroring :meth:`_process_ingress_item`), then runs the CPU
         + handoff off-loop and returns the :class:`_FusedRouteResult`. Wired into the dispatch path in
-        PR3 (gated on ``_fusion_active`` in :meth:`_process_ingress_item`)."""
+        PR3 (gated on ``_fusion_active`` in :meth:`_process_ingress_item`).
+
+        The graph is read ONCE, here on the loop, with no await between this read and the
+        caller's read of ``ic`` (:meth:`_process_ingress_item`), and handed to the executor body:
+        the code sets and the Router come from that one graph. A reload can swap
+        ``self.registry`` while the body waits for a thread, and reading it again there would
+        route with another graph's Router (BACKLOG #6471)."""
         assert self._fuse_route_executor is not None, "fusion inactive: no route executor"
         loop = asyncio.get_running_loop()
+        graph = self.registry
         rc = RunContext(
-            code_sets=self.registry.code_sets,
+            code_sets=graph.code_sets,
             reference_view=self.store.reference_view(),
             active_environment=self._active_environment,
             ingest_time=item.created_at,
             message_id=item.message_id,  # #162: key the unmapped-capture drain per message
         )
         return await loop.run_in_executor(
-            self._fuse_route_executor, self._run_fused_route, name, ic, item, rc, now
+            self._fuse_route_executor,
+            functools.partial(self._run_fused_route, name, ic, item, rc, now, registry=graph),
         )
 
     def _run_fused_route(
@@ -14455,15 +14576,21 @@ class RegistryRunner:
         item: OutboxItem,
         rc: RunContext,
         now: float | None,
+        *,
+        registry: Registry,
     ) -> _FusedRouteResult:
         """The synchronous route-fusion body (runs on ``_fuse_route_executor``). Re-establishes
         run_contexts itself (run_in_executor does not copy contextvars), runs ``route_only`` (CONTENT
         boundary — a raise here is ``route_exc``), then acquires a fresh ``routed`` sync connection and
         runs ``route_handoff_sync`` in its own committed txn (INFRA boundary — a raise here is
-        ``handoff_exc``). Never both."""
+        ``handoff_exc``). Never both.
+
+        ``registry`` is the graph the loop read, required and never defaulted to the live
+        ``self.registry``, which a reload can swap while this body waits for a thread (BACKLOG
+        #6471), as :meth:`_run_fused_transform` takes its own."""
         try:
             with run_contexts(rc, phase="router"):
-                names = route_only(self.registry, ic, item.payload)
+                names = route_only(registry, ic, item.payload)
         # CONTENT: route_only raise → PR3 re-raises inside internal_error try. SystemExit too: a
         # Router's sys.exit() is a content fault here, not an engine stop (UserCodeCalledSysExit, #3134).
         except (Exception, SystemExit) as exc:
