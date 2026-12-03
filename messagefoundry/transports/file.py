@@ -3148,6 +3148,36 @@ class _Replaced(OSError):
     for the same reason as :class:`_Unconfined`, and its message never carries a file name."""
 
 
+class _StepFailed(OSError):
+    """A step of the confined open, opted in through ``unverified``, that failed with ``error``
+    (vault BACKLOG #6573), raised as its own class so a caller can say which step it was. It keeps
+    ``error``'s errno, Windows code and text. Its message never carries a path."""
+
+    error: OSError
+
+    @classmethod
+    def from_error(cls, exc: OSError) -> Self:
+        winerror = getattr(exc, "winerror", None)
+        if isinstance(winerror, int):
+            made = cls(exc.errno, exc.strerror, None, winerror)
+        else:
+            made = cls(exc.errno, exc.strerror)
+        made.error = exc
+        return made
+
+
+class _RootUnheld(_StepFailed):
+    """The confined open, opted in, could not hold the root as itself for a reason other than
+    finding it a link, such as another process holding the root open for delete, so a caller can
+    name the root rather than the file."""
+
+
+class _FinalPathUnread(_StepFailed):
+    """The confined open, opted in, opened a regular file whose final path Windows could not
+    report, with a code that does not say the volume cannot report one, such as the
+    ERROR_PATH_NOT_FOUND at least a volume with no drive letter gives."""
+
+
 class _OverCap(Exception):
     """The file read from the handle is larger than ``max_file_bytes`` (BACKLOG #2507). Its message is
     a size ("<n> bytes" or "more than <cap> bytes"), never a name. ``file_id`` is the identity of the
@@ -3226,7 +3256,12 @@ class _AttributeTag(ctypes.Structure):
 
 
 def _open_confined(
-    path: Path, directory: Path, root_real: Path, *, for_move: bool = False
+    path: Path,
+    directory: Path,
+    root_real: Path,
+    *,
+    for_move: bool = False,
+    unverified: list[OSError] | None = None,
 ) -> tuple[int, os.stat_result]:
     """Open ``path`` to read only if it is a regular file inside the watch root reached through no link
     (BACKLOG #2507). Returns the descriptor and its ``fstat``; the caller closes the descriptor.
@@ -3241,10 +3276,24 @@ def _open_confined(
     junction below the root is followed, not even to be refused (BACKLOG #2535). The handle's final
     path, every link and junction resolved, must then still equal the root joined with the listed
     name. A volume that cannot report a normalized final path fails that check, which leaves the file
-    in place.
+    in place, unless the caller opts in through ``unverified``, below.
 
     ``for_move`` asks Windows for a handle that can also rename and delete the file, which the move and
     the delete then act on. POSIX ignores it: there they act relative to the parent's descriptor.
+
+    ``unverified``, where given, opts in to trusting a handle whose final path cannot be read (vault
+    BACKLOG #6573); the file connector never passes it. On Windows the root is then held and refused
+    if it names another path too, as each folder below it is (:func:`_win_hold_dirs`); a root that
+    cannot be held for any other reason raises :class:`_RootUnheld`, keeping the hold's codes, so a
+    caller can tell a code in ``_WIN_UNSUPPORTED`` apart. Once the file is open, each held folder,
+    the root included, is checked again by its handle before it is released, and the file is refused
+    if any of them now names another path (:func:`_win_open_confined_rechecked`). That re-check sees
+    one instant, so at least these go undetected: a folder swapped for a link and back between the
+    open and the re-check, and a folder above the root. When the query for the final path then fails
+    with a code in ``_WIN_UNSUPPORTED``, after the regular-file check passed, the descriptor is
+    returned all the same and the query's error appended to ``unverified``; any other failure of
+    that query raises :class:`_FinalPathUnread`. A final path that is read and names another path is
+    still refused.
 
     Either way a link that stays inside the root is refused too. A hard link is not: see
     :func:`_pin_confined` for why."""
@@ -3256,7 +3305,25 @@ def _open_confined(
         finally:
             os.close(parent)
     elif sys.platform == "win32":
-        fd = _win_open_confined(root_real, parts, _GENERIC_READ | (_DELETE if for_move else 0))
+        access = _GENERIC_READ | (_DELETE if for_move else 0)
+        if unverified is None:
+            fd = _win_open_confined(root_real, parts, access)
+        else:
+            try:
+                root_held = _win_hold_dirs(root_real, (), hold_root=True)
+            except _Unconfined:
+                raise
+            except OSError as exc:
+                raise _RootUnheld.from_error(exc) from exc
+            try:
+                fd = _win_open_confined_rechecked(root_real, parts, access)
+                try:
+                    _win_recheck_held(root_held)
+                except BaseException:
+                    os.close(fd)
+                    raise
+            finally:
+                _win_release(root_held)
     else:  # pragma: no cover - no supported platform lands here, and failing closed is the safe arm
         raise _Unconfined("this platform cannot confine a read to the watch root")
     try:
@@ -3265,8 +3332,18 @@ def _open_confined(
             raise _Unconfined("not a regular file")
         if not _WALK_BY_DIR_FD:
             expected = os.path.normcase(_plain(str(root_real.joinpath(*parts))))
-            if os.path.normcase(_plain(_final_path(fd))) != expected:
-                raise _Unconfined("reached through a link or a junction")
+            handle = _os_handle(fd)
+            try:
+                final = _handle_final_path(handle)
+            except OSError as exc:
+                if unverified is None:
+                    raise
+                if getattr(exc, "winerror", None) not in _WIN_UNSUPPORTED:
+                    raise _FinalPathUnread.from_error(exc) from exc
+                unverified.append(exc)
+            else:
+                if os.path.normcase(_plain(final)) != expected:
+                    raise _Unconfined("reached through a link or a junction")
     except OSError:
         os.close(fd)
         raise
@@ -3604,18 +3681,56 @@ def _win_open_confined(root_real: Path, parts: tuple[str, ...], access: int) -> 
         _win_release(held)
 
 
-def _win_hold_dirs(root: Path, dirs: tuple[str, ...]) -> list[int]:
+def _win_open_confined_rechecked(root_real: Path, parts: tuple[str, ...], access: int) -> int:
+    """Windows: :func:`_win_open_confined`, then each held folder checked again by its handle once
+    the file is open and before it is released (vault BACKLOG #6573), and the file refused if any
+    now names another path. Only the backup's config walk opens this way.
+
+    A held folder cannot be renamed, but an empty one can still be made a junction in place, which
+    the open by name then follows. The re-check catches a folder still converted when it runs. It
+    sees one instant, so at least a folder converted and reverted between the open and the re-check
+    is not detected."""
+    held = _win_hold_dirs(root_real, parts[:-1])
+    try:
+        fd = _win_open_file(root_real.joinpath(*parts), access)
+        try:
+            _win_recheck_held(held)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    finally:
+        _win_release(held)
+
+
+def _win_recheck_held(held: list[int]) -> None:
+    """Windows: refuse if any of the folder handles ``held`` is no longer a plain directory or is
+    now a reparse point that names another path (vault BACKLOG #6573). The tag is read only where
+    the reparse attribute is set, since Windows leaves it undefined otherwise."""
+    for handle in held:
+        attributes, tag = _attribute_tag(handle)
+        if not attributes & stat.FILE_ATTRIBUTE_DIRECTORY or (
+            attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and tag & _NAME_SURROGATE
+        ):
+            raise _Unconfined("a held folder became a link or a junction")
+
+
+def _win_hold_dirs(root: Path, dirs: tuple[str, ...], *, hold_root: bool = False) -> list[int]:
     """Windows: open each directory ``root/dirs...`` as itself, refuse one that is not a plain
     directory, and return their handles, held so that none can be renamed (BACKLOG #2535). The caller
-    passes them to :func:`_win_release`.
+    passes them to :func:`_win_release`. ``hold_root`` holds and checks ``root`` itself first, the
+    same way (vault BACKLOG #6573).
 
     The DR staging truncate fail-safe holds its directories with this too (BACKLOG #4992), so one
     Windows walk serves both modules rather than two that drift apart."""
+    targets = [root] if hold_root else []
+    where = root
+    for part in dirs:
+        where = where / part
+        targets.append(where)
     held: list[int] = []
     try:
-        where = root
-        for part in dirs:
-            where = where / part
+        for where in targets:
             handle = _win_create(
                 where,
                 _FILE_LIST_DIRECTORY,
@@ -3746,6 +3861,30 @@ def _attribute_tag(handle: int) -> tuple[int, int]:
     return int(info.attributes), int(info.tag)
 
 
+#: ``FILE_SUPPORTS_REPARSE_POINTS``, a volume flag ``GetVolumeInformationByHandleW`` reports.
+_FILE_SUPPORTS_REPARSE_POINTS = 0x00000080
+
+
+def _win_volume_flags(path: Path) -> int:
+    """Windows: the file-system flags of the volume holding ``path``, read from a handle on
+    ``path`` opened as itself (``GetVolumeInformationByHandleW``). The DR backup's config walk asks
+    this whether a volume can hold a link at all (vault BACKLOG #6573). Its error carries the
+    Windows code and text, never the path."""
+    k32 = _kernel32()
+    handle = _win_create(
+        path, _FILE_READ_ATTRIBUTES, _SHARE_ALL, _FLAG_OPEN_REPARSE_POINT | _FLAG_BACKUP_SEMANTICS
+    )
+    try:
+        flags = ctypes.c_ulong()  # a DWORD on Windows, which the declared LPDWORD requires
+        if not k32.GetVolumeInformationByHandleW(
+            handle, None, 0, None, None, ctypes.byref(flags), None, 0
+        ):
+            raise _win_error()
+        return int(flags.value)
+    finally:
+        k32.CloseHandle(handle)
+
+
 def _rename_by_handle(fd: int, target: Path) -> None:
     """Windows: rename the file open on ``fd`` to ``target``, refusing an existing name with
     ``FileExistsError``. ``SetFileInformationByHandle(FileRenameInfo)``, which is what ``MoveFileExW``
@@ -3848,14 +3987,10 @@ def _open_no_link(name: str, flags: int, dir_fd: int) -> int:
     raise OSError(code, text)
 
 
-def _final_path(fd: int) -> str:
-    """Windows: the final path of the file open on ``fd``, every link and junction resolved."""
-    return _handle_final_path(_os_handle(fd))
-
-
 def _handle_final_path(handle: int) -> str:
     """Windows: the final path of the object open on the OS ``handle``, every link and junction
-    resolved. The DR staging fail-safe reads its held directories' paths with this (BACKLOG #4992)."""
+    resolved. :func:`_open_confined` checks each file it opens with this, and the DR staging
+    fail-safe reads its held directories' paths with it (BACKLOG #4992)."""
     query = _kernel32().GetFinalPathNameByHandleW
     size = 512
     while True:
@@ -3900,6 +4035,17 @@ def _kernel32() -> Any:
         wintypes.DWORD,
     )
     k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k32.GetVolumeInformationByHandleW.argtypes = (
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+    )
+    k32.GetVolumeInformationByHandleW.restype = wintypes.BOOL
     return k32
 
 

@@ -5209,8 +5209,8 @@ def create_app(
     # read. On a direct create_app it is the embedder's to pass, and it should be the policy its
     # engine's connections were built with. create_managed_app's lifespan stashes its own at start.
     app.state.tls_settings = tls_settings
-    # BACKLOG #5527 items 3 to 5: where POST /ai/chat holds its anchored opener, so the opener
-    # lives as long as this app, and another app in the same process holds its own.
+    # BACKLOG #5527 items 3 to 5: where POST /ai/chat holds its anchored opener. AiOpenerSlot's
+    # docstring says why each app has its own.
     app.state.ai_opener_slot = AiOpenerSlot()
     # Store settings back the M5 GET /security/posture view (backend, key_provider source,
     # require_encryption / allow_unencrypted_phi). The managed-app lifespan sets the live value once the

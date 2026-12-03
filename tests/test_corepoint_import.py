@@ -1730,6 +1730,315 @@ def _root_copy(
     return line.replace("<Line ", '<Line Disabled="1" ', 1) if disabled else line
 
 
+# --- the scan names the tree each copy and MsgCreate replaces (BACKLOG #313 items 1, 2) ---------
+
+
+def _scan(body: str) -> tuple[frozenset[str], frozenset[str]]:
+    return _message_handles(_hardened_fromstring(_package(body))[0])
+
+
+def _copy_line(*operands: str) -> str:
+    """A role-marked ``MsgTreeCopy`` holding exactly ``operands``, joined by ``to``."""
+    return _role_line(_span("keyword", "MsgTreeCopy") + " " + " to ".join(operands))
+
+
+def test_a_msgcreate_into_the_input_holds_nothing() -> None:
+    """Item 1: a MsgCreate into the input replaces it with a new message, so a send of the input
+    delivers that message, not msg. The scan holds nothing, and the render refuses the send."""
+    body = _create("%ADT", handle_class="input-handle") + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    handler = _handler_body(_handler_source(body))
+    assert 'set_field(msg, "MSH-6", "X")' not in handler
+    assert "Send(" not in handler
+    assert "raise NotImplementedError" in handler
+    # The control: without the MsgCreate the input is held, and its send is live.
+    assert _scan(_WRITE_INPUT + _SEND_INPUT) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+
+
+def test_a_msgcreate_into_a_case_variant_of_the_input_holds_nothing() -> None:
+    """Item 1: whether Corepoint folds case is unverified, so ``%adt`` may be the input."""
+    assert _scan(_create("%adt") + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
+
+
+def test_a_msgcreate_into_a_case_variant_of_a_clone_drops_the_clone() -> None:
+    """Item 1: the same unverified case folding, on a clone. ``%out`` may be ``%OUT``, so the
+    clone's send is refused rather than rendered as a send of msg."""
+    body = _CLONE_LINE + _create("%out") + _SEND_COPY
+    assert _scan(body) == (frozenset(), frozenset({"%ADT"}))
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
+def test_a_markup_free_copy_beside_role_lines_holds_nothing() -> None:
+    """Item 2: a markup-free copy into the input replaces it from a source the scan does not read,
+    so nothing is held, under any spelling of the input that differs only in case."""
+    for dst in ("%ADT/", "%adt/", "%ADT"):
+        body = f'<Line Data="MsgTreeCopy %NEW/ to {dst}"/>' + _WRITE_INPUT + _SEND_INPUT
+        assert _scan(body) == (frozenset(), frozenset()), dst
+        assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
+def test_a_markup_free_copy_between_two_other_trees_leaves_the_input_held() -> None:
+    """Item 2's control, as on main: a markup-free copy between two trees neither of which is the
+    input replaces neither the input nor a clone of it, so the input stays held and its send
+    stays live."""
+    body = '<Line Data="MsgTreeCopy %NEW/ to %SCRATCH/"/>' + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+    handler = _handler_body(_handler_source(body))
+    assert 'set_field(msg, "MSH-6", "X")' in handler
+    assert "raise NotImplementedError" not in handler
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param("MsgTreeCopy %NEW/ to %SCRATCH/PID", id="into-a-node"),
+        pytest.param("MsgTreeCopy %NEW/ to %SCRATCH/ (mode)", id="extra-token"),
+        pytest.param("MsgTreeCopy %NEW/ to %SCRATCH//", id="double-slash"),
+        pytest.param("MsgTreeCopy %NEW/ into %SCRATCH/", id="no-to"),
+        pytest.param("&lt;b&gt;MsgTreeCopy&lt;/b&gt; %NEW/ to %SCRATCH/", id="unread-markup"),
+    ],
+)
+def test_a_markup_free_copy_into_no_bare_handle_holds_nothing(data: str) -> None:
+    """Item 2: only ``MsgTreeCopy <source> to <handle>[/]``, markup-free, names the tree it
+    replaces. Any other copy without role markup may replace the input, so nothing is held."""
+    body = f'<Line Data="{data}"/>' + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
+def test_a_markup_free_copy_over_a_clone_drops_the_clone() -> None:
+    """Item 2: a markup-free copy into a clone replaces it from a source the scan does not read,
+    so the clone's send is refused."""
+    body = _CLONE_LINE + '<Line Data="MsgTreeCopy %NEW/ to %out/"/>' + _SEND_COPY
+    assert _scan(body) == (frozenset(), frozenset({"%ADT"}))
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
+def test_a_markup_free_msgcreate_beside_role_lines_holds_nothing() -> None:
+    """Item 1: a markup-free MsgCreate names no tree the scan reads, so it may be the input."""
+    create = '<Line Data="MsgCreate %ADT as &quot;ADT^A04&quot; version &quot;2.5&quot;"/>'
+    body = create + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param("MsgCreate %NEW as &quot;ADT^A04&quot;", id="msgcreate"),
+        pytest.param("MsgTreeCopy %NEW/PID to %SCRATCH/PID", id="copy-into-a-node"),
+        pytest.param("MsgTreeCopy %NEW/ to %ADT/", id="copy-into-the-input"),
+    ],
+)
+def test_a_markup_free_send_keeps_the_write_it_carries(data: str) -> None:
+    """A markup-free send is not gated by ``held``, so beside one the subject is the reading
+    without the #313 overwrites: narrowing it would leave the role-parsed write a TODO while that
+    send still goes, without it. The write maps and the send is live, as on main; where the
+    statement replaced the input, that is still the #313 gap the ADR names, not a correct render.
+    ``held`` keeps the #313 rules, so a role-parsed send in the same list is still refused."""
+    send = '<Line Data="MsgSend %ADT to connection &quot;OB_IN&quot;"/>'
+    body = f'<Line Data="{data}"/>' + _WRITE_INPUT + send
+    assert _scan(body) == (frozenset({"%ADT"}), frozenset())
+    handler = _handler_body(_handler_source(body))
+    assert 'set_field(msg, "MSH-6", "X")' in handler
+    assert 'sends.append(Send("OB_IN", msg.copy()))' in handler
+    both = _handler_body(_handler_source(body + _SEND_INPUT))
+    assert both.count("Send(") == 1
+    assert "raise NotImplementedError" in both
+    # The control: with the send role-parsed alone, the same statement empties the set, and the
+    # send is refused.
+    refused = _handler_body(_handler_source(f'<Line Data="{data}"/>' + _WRITE_INPUT + _SEND_INPUT))
+    assert "Send(" not in refused
+    assert "raise NotImplementedError" in refused
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param("MsgTreeCopy %NEW/ to %SCRATCH-2/", id="copy-into-no-bare-handle"),
+        pytest.param("MsgCreate %OUT as &quot;ADT^A04&quot;", id="msgcreate"),
+    ],
+)
+def test_a_send_refused_where_an_unnamed_tree_empties_the_set_names_no_cause(data: str) -> None:
+    """Where the scan holds nothing because it cannot name the tree a statement replaces, the
+    refusal does not say the list has no single input handle or an overwritten input: it names
+    no cause, since the scan established none."""
+    body = f'<Line Data="{data}"/>' + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    handler = _handler_body(_handler_source(body))
+    assert "MsgSend delivers %ADT, and no handle in this action-list is known to be msg;" in handler
+    assert "single input handle" not in handler
+    assert "overwrites its input" not in handler
+
+
+def test_a_msgcreate_into_a_clone_drops_the_clone() -> None:
+    """Item 1, on a clone: a MsgCreate into ``%OUT`` replaces the copy of the input it held, so
+    ``%OUT`` is no longer held, while the input still is."""
+    assert _scan(_CLONE_LINE + _SEND_COPY)[0] == frozenset({"%OUT"})
+    assert _scan(_CLONE_LINE + _create("%OUT") + _SEND_COPY) == (frozenset(), frozenset({"%ADT"}))
+
+
+def test_a_msgcreate_naming_no_handle_holds_nothing() -> None:
+    """Item 1: a MsgCreate whose tree the scan cannot name may have replaced the input."""
+    create = _role_line(_span("keyword", "MsgCreate") + _ADT_A04)
+    assert _scan(create + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
+
+
+def test_a_msgcreate_in_unread_markup_holds_nothing() -> None:
+    """Item 1: a MsgCreate in markup the role layer does not read names no tree the scan knows."""
+    create = _role_line('<b>MsgCreate</b> %ADT as "ADT^A04" version "2.5"')
+    assert _scan(create + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
+
+
+@pytest.mark.parametrize(
+    "operands",
+    [
+        pytest.param(
+            (
+                _span("other-handle", "%NEW") + _span("path", "/"),
+                _span("input-handle", "%ADT") + _span("path", "/"),
+                _span("other-handle", "%OUT") + _span("path", "/"),
+            ),
+            id="three",
+        ),
+        pytest.param((_span("other-handle", "%NEW") + _span("path", "/"),), id="one"),
+    ],
+)
+def test_a_copy_without_two_operands_holds_nothing(operands: tuple[str, ...]) -> None:
+    """Item 2: which operand a copy without exactly two overwrites is not known, so it may be the
+    input. main skipped such a copy and held the input; one :func:`_copies_into_a_node` passes is
+    still skipped."""
+    body = _copy_line(*operands) + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset(), frozenset())
+    assert "raise NotImplementedError" in _handler_body(_handler_source(body))
+
+
+def test_a_copy_into_a_path_in_no_handle_holds_nothing() -> None:
+    """Item 2: a copy into a path that names no handle overwrites a tree the scan cannot name."""
+    copy = _copy_line(_span("other-handle", "%NEW") + _span("path", "/"), _span("path", "/"))
+    assert _scan(copy + _WRITE_INPUT + _SEND_INPUT) == (frozenset(), frozenset())
+
+
+def test_a_copy_into_a_variable_replaces_no_tree() -> None:
+    """Item 2's control: a copy into a ``$variable`` leaves every message tree as it was, so the
+    input stays held and its write still maps."""
+    copy = _copy_line(_span("input-handle", "%ADT") + _span("path", "/"), _span("variable", "$V"))
+    body = copy + _WRITE_INPUT + _SEND_INPUT
+    assert _scan(body) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+    assert 'set_field(msg, "MSH-6", "X")' in _handler_body(_handler_source(body))
+
+
+def test_a_copy_into_a_node_of_a_handle_is_not_a_replacement() -> None:
+    """Item 2's control: a copy into a node INSIDE the input writes into it rather than replacing
+    it. The render leaves the copy a TODO, as it leaves any write it does not map, and the input
+    stays held."""
+    copy = _copy_line(
+        _span("other-handle", "%NEW") + _span("path", "/PID"),
+        _span("input-handle", "%ADT") + _span("path", "/PID"),
+    )
+    body = copy + _SEND_INPUT
+    assert _scan(body) == (frozenset({"%ADT"}), frozenset({"%ADT"}))
+    assert "# TODO: Corepoint MsgTreeCopy" in _handler_body(_handler_source(body))
+
+
+def _indexed(handle_class: str, handle: str, *, nested: bool) -> str:
+    """``<handle>/OBX[$i]``, the index a ``variable`` span the role layer reads as its own operand,
+    nested in the path span or beside it."""
+    if nested:
+        path = _span("path", "/OBX[" + _span("variable", "$i") + "]")
+    else:
+        path = _span("path", "/OBX[") + _span("variable", "$i") + _span("path", "]")
+    return _span(handle_class, handle) + path
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["beside", "nested"])
+def test_an_indexed_copy_into_a_node_of_a_handle_is_not_a_replacement(nested: bool) -> None:
+    """Item 2's control, as on main: the role layer splits ``%ADT/OBX[$i] to %OUT/OBX[$i]`` into
+    more than two operands, but it still reads as one copy into a node INSIDE ``%OUT``, so the
+    clone stays held and its send stays live."""
+    source = _indexed("input-handle", "%ADT", nested=nested)
+    target = _indexed("other-handle", "%OUT", nested=nested)
+    markup = _span("keyword", "MsgTreeCopy") + " " + source + " to " + target
+    assert len(_operands_from_roles(parse_roles(markup))) > 2
+    copy = _copy_line(source, target)
+    body = _CLONE_LINE + copy + _SEND_COPY
+    assert _scan(body) == (frozenset({"%OUT"}), frozenset({"%ADT", "%OUT"}))
+    handler = _handler_body(_handler_source(body))
+    assert "# TODO: Corepoint MsgTreeCopy" in handler
+    assert "raise NotImplementedError" not in handler
+    # The same copy with a second ``to`` names no single destination, and still holds nothing.
+    three = _copy_line(source, target, _indexed("other-handle", "%NEW", nested=nested))
+    assert _scan(_CLONE_LINE + three + _SEND_COPY) == (frozenset(), frozenset())
+
+
+def test_a_split_copy_naming_a_second_destination_holds_nothing() -> None:
+    """Item 2: a split copy into a node that also names a whole tree after it, or carries a second
+    ``to`` styled as a keyword, does not read as one copy into a node, so it may replace the input."""
+    node = _indexed("other-handle", "%OUT", nested=False)
+    root = _span("input-handle", "%ADT") + _span("path", "/")
+    for markup in (
+        _span("keyword", "MsgTreeCopy")
+        + " "
+        + _span("other-handle", "%NEW")
+        + _span("path", "/")
+        + " to "
+        + node
+        + " "
+        + root,
+        _span("keyword", "MsgTreeCopy")
+        + " "
+        + _span("other-handle", "%NEW")
+        + _span("path", "/")
+        + " to "
+        + node
+        + " "
+        + _span("keyword", "to")
+        + " "
+        + root,
+    ):
+        body = _role_line(markup) + _WRITE_INPUT + _SEND_INPUT
+        assert _scan(body) == (frozenset(), frozenset()), markup
+
+
+def test_a_markup_free_overwrite_matches_a_handle_spelled_with_its_root() -> None:
+    """Item 2: a role-parsed input handle spelled ``%ADT/`` is the tree a markup-free
+    ``MsgTreeCopy %NEW/ to %ADT`` replaces, so nothing is held."""
+    copy = '<Line Data="MsgTreeCopy %NEW/ to %ADT"/>'
+    write = _role_line(
+        _span("keyword", "ItemCopy")
+        + " "
+        + _span("literal", '"X"')
+        + " to "
+        + _span("input-handle", "%ADT/")
+        + _span("path", "MSH-6")
+    )
+    assert _scan(write)[1] == frozenset({"%ADT/"})
+    assert _scan(copy + write) == (frozenset(), frozenset())
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param(_span("other-handle", "%OUT") + _span("path", "/"), id="root"),
+        pytest.param(
+            _span("other-handle", "%OUT")
+            + _span("path", "/[")
+            + _span("variable", "$i")
+            + _span("path", "]"),
+            id="indexed-root",
+        ),
+    ],
+)
+def test_an_indexed_copy_onto_a_root_holds_nothing(target: str) -> None:
+    """Item 2: a copy split past two operands whose destination is a ROOT, indexed or not, may
+    replace that tree with one node, so the scan cannot name what it holds."""
+    copy = _copy_line(_indexed("input-handle", "%ADT", nested=False), target)
+    assert _scan(_CLONE_LINE + copy + _SEND_COPY) == (frozenset(), frozenset())
+    assert "raise NotImplementedError" in _handler_body(
+        _handler_source(_CLONE_LINE + copy + _SEND_COPY)
+    )
+
+
 def _run_handler(tmp_path: Path, body: str) -> object:
     """Import a one-list package, load it through the real loader, and call its handler once."""
     from messagefoundry.config.wiring import load_config
@@ -2034,10 +2343,8 @@ def _write(handle_class: str, handle: str, value: str, path: str = "/MSH-6") -> 
     )
 
 
-def _create(handle: str, operands: str = _ADT_A04) -> str:
-    return _role_line(
-        _span("keyword", "MsgCreate") + " " + _span("other-handle", handle) + operands
-    )
+def _create(handle: str, operands: str = _ADT_A04, handle_class: str = "other-handle") -> str:
+    return _role_line(_span("keyword", "MsgCreate") + " " + _span(handle_class, handle) + operands)
 
 
 def _run_with(tmp_path: Path, body: str) -> tuple[object, Message]:

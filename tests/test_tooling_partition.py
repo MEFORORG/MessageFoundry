@@ -27,13 +27,20 @@ honest, and let the mechanism stay boring.
 from __future__ import annotations
 
 import ast
+import functools
+import json
+import os
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests import _tooling_manifest as tooling_manifest
+from tests._bash_resolver import explain_returncode, probe_env, require_bash
+from tests._ci_paths import plant_lists
 
 _ROOT = Path(__file__).resolve().parents[1]
 _TESTS = _ROOT / "tests"
@@ -752,6 +759,25 @@ def test_marker_is_registered() -> None:
     )
 
 
+#: How the `tooling` job uses the matrix. Pinned here because the tests that read these steps run
+#: inside the tier, and a leg that ran the wrong test shard could drop them.
+_TOOLING_JOB_WIRING = [
+    ("TOOLING_SHARD: ${{ matrix.shard }}", "each leg must run its own test shard"),
+    (
+        '--suite tooling --shard "$TOOLING_SHARD"',
+        "the selector must be given the leg's own test shard",
+    ),
+    (
+        "matrix: ${{ fromJSON(needs.changes.outputs.tooling_matrix) }}",
+        "the job must take its legs from the `changes` job",
+    ),
+]
+
+
+def _assert_wired(ci_text: str, needle: str, why: str) -> None:
+    assert needle in ci_text, f"{needle!r} missing from ci.yml: {why}"
+
+
 @pytest.mark.parametrize(
     ("needle", "why"),
     [
@@ -766,11 +792,158 @@ def test_marker_is_registered() -> None:
             "-m tooling",
             "the tooling job must SELECT it -- without it the tier stops running anywhere",
         ),
+        *_TOOLING_JOB_WIRING,
     ],
 )
 def test_ci_wires_both_halves(needle: str, why: str) -> None:
-    """Both spellings must appear. Either one alone is a silent half-failure."""
-    assert needle in _CI.read_text(encoding="utf-8"), f"{needle!r} missing from ci.yml: {why}"
+    """Every spelling must appear. One missing is a silent half-failure."""
+    _assert_wired(_CI.read_text(encoding="utf-8"), needle, why)
+
+
+@pytest.mark.parametrize(("needle", "why"), _TOOLING_JOB_WIRING)
+def test_removed_tooling_job_wiring_is_seen(needle: str, why: str) -> None:
+    """The control: cut the text once from an in-memory ci.yml, and the check above must red."""
+    text = _CI.read_text(encoding="utf-8").replace(needle, "", 1)
+    with pytest.raises(AssertionError, match="missing from ci.yml"):
+        _assert_wired(text, needle, why)
+
+
+# ---------------------------------------------------------------------------------------------------
+# THE TIER'S LEGS, CHECKED FROM OUTSIDE THE TIER. ci.yml's `changes` job builds `tooling_matrix` from
+# the ubuntu list `TU`, and derives the windows list `TW` from it, so a test shard dropped from `TU`
+# is dropped on both systems. tests/test_ci_tooling_gate.py checks the legs too, but that file runs
+# in one test shard of the tier, so an edit that drops that test shard drops the check. These run on
+# the engine legs, which a ci.yml edit always sets `code=true` for. They check the matrix the step
+# emits, and not the `tooling` output or how the `tooling` job uses the matrix.
+#
+# THE LEGS ARE SPELLED OUT HERE, not imported from that file, so one edit cannot move both.
+# ---------------------------------------------------------------------------------------------------
+
+_UBUNTU_LEGS = [("ubuntu-latest", shard, "3") for shard in ("1", "2", "3")]
+_WINDOWS_LEGS = [("windows-2025", shard, "3") for shard in ("1", "2", "3")]
+_SOURCE_REPO = "MEFORORG/MessageFoundry"
+
+
+@pytest.fixture(scope="module")
+def bash_path(tmp_path_factory: pytest.TempPathFactory) -> str:
+    return require_bash(tmp_path_factory.mktemp("resolve-bash"))
+
+
+@functools.cache
+def _changes_step() -> str:
+    """The `changes` job's detector step, read from the workflow once per process."""
+    steps = yaml.safe_load(_CI.read_text(encoding="utf-8"))["jobs"]["changes"]["steps"]
+    found = [str(step["run"]) for step in steps if step.get("id") == "f"]
+    assert len(found) == 1, f"expected one `changes` step with id `f`, found {len(found)}"
+    return found[0]
+
+
+def _assert_legs(legs: list[tuple[str, str, str]], expected: list[tuple[str, str, str]]) -> None:
+    """The check itself, shared with its control so that the control cannot pass without it."""
+    assert legs == expected, (
+        f"ci.yml's `tooling_matrix` is not the legs the tier needs: {legs}, expected {expected}. If "
+        "the test shard count moved on purpose, move the legs in this file with it"
+    )
+
+
+def _tooling_legs(
+    bash: str, cwd: Path, script: str, *, event: str, repo: str = _SOURCE_REPO, changed: str = ""
+) -> list[tuple[str, str, str]]:
+    """Run the step and return its `tooling_matrix` legs as sorted (os, shard, of).
+
+    ``git`` is a shell function that answers the step's one diff with ``changed`` and fails on any
+    other call.
+    """
+    path = cwd / "changes.sh"
+    stub = (
+        'git() { [ "$*" = "diff --name-only --no-renames base...HEAD" ] || '
+        '{ echo "unexpected: git $*" >&2; return 1; }; printf \'%s\\n\' "$CHANGED_PATH"; }\n'
+    )
+    path.write_text(stub + script, encoding="utf-8", newline="\n")
+    plant_lists(cwd)
+    out = cwd / "gh_output"
+    env = probe_env(Path(bash), dict(os.environ))
+    env.update(
+        EVENT_NAME=event,
+        BASE_SHA="base",
+        CHANGED_PATH=changed,
+        GITHUB_REPOSITORY=repo,
+        GITHUB_OUTPUT=str(out),
+    )
+    proc = subprocess.run(  # noqa: S603  # nosec B603 - resolved interpreter, fixed argv, tmp paths
+        [bash, "-e", str(path)],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        # A hang backstop. A leg whose per-test cap is lower (60 seconds on ubuntu) ends first.
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        explain_returncode(proc.returncode, "the `changes` step")
+        + "\n"
+        + proc.stderr.decode("utf-8", "replace")
+    )
+    lines = out.read_text(encoding="utf-8").splitlines()
+    found = [line.partition("=")[2] for line in lines if line.startswith("tooling_matrix=")]
+    assert len(found) == 1, f"expected one tooling_matrix line, found {found}"
+    matrix = json.loads(found[0])
+    # Another key (`exclude`, an axis) would change the legs without changing `include`.
+    assert list(matrix) == ["include"], matrix
+    return sorted((leg["os"], leg["shard"], leg["of"]) for leg in matrix["include"])
+
+
+@pytest.mark.parametrize(
+    ("event", "repo", "changed", "expected"),
+    [
+        ("push", _SOURCE_REPO, "", _UBUNTU_LEGS + _WINDOWS_LEGS),
+        ("workflow_dispatch", _SOURCE_REPO, "", _UBUNTU_LEGS + _WINDOWS_LEGS),
+        ("pull_request", _SOURCE_REPO, "scripts/x.py", _UBUNTU_LEGS + _WINDOWS_LEGS),
+        ("pull_request", _SOURCE_REPO, "docs/ARCHITECTURE.md", _UBUNTU_LEGS),
+        ("push", "someone/fork", "", _UBUNTU_LEGS),
+    ],
+    ids=["push", "dispatch", "code-pr", "docs-only-pr", "fork"],
+)
+def test_the_tooling_matrix_has_every_leg(
+    event: str,
+    repo: str,
+    changed: str,
+    expected: list[tuple[str, str, str]],
+    tmp_path: Path,
+    bash_path: str,
+) -> None:
+    """A missing leg drops a third of the tier on that system, with every leg that did run green."""
+    legs = _tooling_legs(
+        bash_path, tmp_path, _changes_step(), event=event, repo=repo, changed=changed
+    )
+    _assert_legs(legs, expected)
+
+
+@pytest.mark.parametrize("leg", _UBUNTU_LEGS + _WINDOWS_LEGS, ids=lambda leg: f"{leg[0]}-{leg[1]}")
+def test_a_dropped_tooling_leg_is_seen(
+    leg: tuple[str, str, str], tmp_path: Path, bash_path: str
+) -> None:
+    """The control: drop one leg from an in-memory copy of the step, and the check above must red.
+
+    An ubuntu leg is cut out of ``TU`` before ``TW`` is derived, so it goes on both systems.
+    """
+    system, shard, of = leg
+    name = "TU" if system == "ubuntu-latest" else "TW"
+    text = json.dumps({"os": system, "of": of, "shard": shard}, separators=(",", ":"))
+    cut = f",{text}" if shard == "3" else f"{text},"
+    script, count = re.subn(
+        rf'^{name}="\$.*$',
+        lambda m: f"{m[0]}\n{name}=${{{name}/'{cut}'/}}",
+        _changes_step(),
+        flags=re.M,
+    )
+    assert count == 1, f"expected one line building {name} in the `changes` step, found {count}"
+    legs = _tooling_legs(bash_path, tmp_path, script, event="push")
+    gone = {leg, ("windows-2025", shard, of)}
+    whole = _UBUNTU_LEGS + _WINDOWS_LEGS
+    assert legs == [kept for kept in whole if kept not in gone], "the cut did not take as planted"
+    with pytest.raises(AssertionError, match="is not the legs the tier needs"):
+        _assert_legs(legs, whole)
 
 
 # ---------------------------------------------------------------------------------------------------
