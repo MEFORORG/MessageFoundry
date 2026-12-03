@@ -14,7 +14,6 @@ own page is added on top of these and must take none of them away.
 
 from __future__ import annotations
 
-import contextlib
 import time
 from collections.abc import Callable
 from typing import Any
@@ -33,7 +32,13 @@ from messagefoundry.auth.ldap import LdapReferralError
 from messagefoundry.auth.service import AuthService
 from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
 from messagefoundry.store.store import AuditAppend, MessageStore
-from tests.test_ad_user_account_control import _pass, _settings, _settle, _signed_in_estate
+from tests.test_ad_user_account_control import (
+    _open_alerts,
+    _pass,
+    _settings,
+    _settle,
+    _signed_in_estate,
+)
 from tests.test_alert_sinks import _drain, _RecordingTransport
 
 K = 3
@@ -229,10 +234,13 @@ async def test_a_long_cooldown_does_not_hold_back_the_outage_page(
 class _RaisingOnServiceBindSink(NotifierAlertSink):
     """A sink that breaks its never-raise contract on the refused service bind's page only. The
     source is spelled out rather than imported, so this file still runs on the engine from before
-    BACKLOG #8161, where nothing pages under it."""
+    BACKLOG #8161, where nothing pages under it, so there the test below fails on its floor."""
+
+    raised = 0
 
     def ad_reconcile_aborted(self, name: str, *, reason: str, probed: int, detail: str) -> None:
         if name == "directory-reconciler-service-bind":
+            self.raised += 1
             raise RuntimeError("synthetic sink fault")
         super().ad_reconcile_aborted(name, reason=reason, probed=probed, detail=detail)
 
@@ -250,28 +258,33 @@ async def test_a_sink_raising_on_the_service_bind_page_still_clears_the_outage(
         transport = _RecordingTransport("t")
         sink = _RaisingOnServiceBindSink([transport], store=store, realert_seconds=0.0)
 
+        escaped: list[RuntimeError] = []
+
         async def lifespan_pass() -> Any:
-            # As the API lifespan task runs a pass: a sink fault is logged, never raised out.
+            # The lifespan loop catches what the alerting raises; record it rather than hide it.
             plan = await service.reconcile_directory_sessions()
-            with contextlib.suppress(RuntimeError):
+            try:
                 _alert_reconcile_plan(plan, service, sink)
+            except RuntimeError as exc:
+                escaped.append(exc)
             return plan
 
+        outage = ("ad_reconcile_aborted", _OUTAGE)
         try:
             directory.everyone = _refused_bind
             for _ in range(K):
                 await lifespan_pass()
             await _settle(sink)
+            assert outage in await _open_alerts(store), "the outage never opened"
             directory.everyone = None
             directory.refusal["user00"] = _refused_bind
+            raised_before = sink.raised
             back = await lifespan_pass()
             assert back.outage_clear
+            assert sink.raised > raised_before, "the back pass never raised on the service bind"
         finally:
             await _settle(sink)
         await _drain(sink)
         assert len(_pages(transport, _OUTAGE)) == 1
-        open_now = {
-            (i.event_type, i.connection)
-            for i in await store.list_active_alert_instances(allowed_channels=None)
-        }
-        assert ("ad_reconcile_aborted", _OUTAGE) not in open_now, "the outage's clear was lost"
+        assert outage not in await _open_alerts(store), "the outage's clear was lost"
+        assert escaped == [], "a sink fault on the service bind's page escaped the alerting"
