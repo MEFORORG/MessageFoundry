@@ -19,6 +19,8 @@ case refuses on a write bit that may let another account add a name: the missing
 The verdict is tri-state, like the file arm's:
 
 * ``True`` -- every object in the chain was read, and only trusted principals can replace anything.
+  Below an overlay ``/`` this can rest on the overlay root rule :func:`posix_path_verdict` states,
+  which passes over that one mount without vouching for its layers.
 * ``False`` -- some object lets an untrusted principal remove, rename or rewrite part of the chain,
   or the walk found a condition it refuses without confirming that: at least, on POSIX, the
   missing-entry rule, and a file the path continues past that is not a regular file or carries a
@@ -120,13 +122,17 @@ class PathVerdict:
     ``regular_file`` is the physical path of the regular file the POSIX path names, with links
     and ``..`` resolved as the kernel resolves them, or ``None`` where it names none. That
     includes a path that continues past a regular file, a trailing ``/`` or ``/.`` included: the
-    walk reached that file, but the open does not, so this is ``None`` there."""
+    walk reached that file, but the open does not, so this is ``None`` there.
+
+    ``overlay_passed`` is whether the overlay root rule :func:`posix_path_verdict` states dropped
+    the finding on ``/``, so a fix never suggests a folder on that overlay."""
 
     ok: bool | None
     findings: tuple[ChainFinding, ...] = ()
     platform: str = "posix"
     engine: str | None = field(default=None, compare=False)
     regular_file: str | None = field(default=None, compare=False)
+    overlay_passed: bool = field(default=False, compare=False)
 
 
 def _combine(findings: Iterable[ChainFinding]) -> bool | None:
@@ -1150,6 +1156,8 @@ OVERLAY_TABLE_CHANGED = (
     "the mount table changed, or could not be read again, while the path was checked; check again "
     "once no mount is being made or removed"
 )
+#: The reasons that stand though the anchor's file is already on another mount the check trusts.
+OVERLAY_NOT_THE_ANCHOR = (OVERLAY_HOLDS_AN_ENTRY, OVERLAY_MOUNT_DISAGREES, OVERLAY_TABLE_CHANGED)
 
 
 def _overlay_root_stands(
@@ -1287,7 +1295,8 @@ def posix_path_verdict(
     (d) every object the walk read on the overlay is a directory, so no link is on it;
     (e) the kernel agrees with the mount table: with the file opened, its mount id is that of the
         row :func:`mount_of` picked, and its ``statfs`` magic is the one
-        :data:`POSIX_TRUSTED_FS_MAGIC` gives that row's type. Anything unreadable disagrees;
+        :data:`POSIX_TRUSTED_FS_MAGIC` gives that row's type. Anything unreadable disagrees. Only
+        the file's own mount is read so; a mount between it and ``/`` is typed from the table;
     (f) the mount table read after that equals the one read before the walk.
 
     It drops that one finding and nothing else: every owner, write-bit, sticky, link and
@@ -1468,6 +1477,7 @@ def posix_path_verdict(
         findings.append(
             ChainFinding(cur, DIRECTORY, True, "the path names a directory, not a file")
         )
+    overlay_passed = False
     if regular is not None:
         for i, finding in enumerate(findings):
             if finding.overlay_root:
@@ -1475,11 +1485,12 @@ def posix_path_verdict(
                 why = _overlay_root_stands(regular, non_folders, fstype_fn, opened_fn)
                 if why is None:
                     del findings[i]
+                    overlay_passed = True
                 else:
                     findings[i] = replace(finding, reason=f"{finding.reason}; {why}")
                 break  # one mount point makes one finding
     found = _dedupe(findings, fold_case=False)
-    return PathVerdict(_combine(found), found, "posix", engine, regular)
+    return PathVerdict(_combine(found), found, "posix", engine, regular, overlay_passed)
 
 
 # =================================================================================================

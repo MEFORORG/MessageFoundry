@@ -6547,8 +6547,9 @@ jobs:
             -e MEFOR_EGRESS_ALLOWED_FILE_DIRS=/var/lib/mefor \
             "${@:2}"; }
           # THE OVERLAY CONTROL (BACKLOG #8509). First what the kernel says of `/` and of the CA's
-          # mount. Then the same start with the CA copied onto the overlay, which must be refused,
-          # naming that mount. The start after it, with the CA on its mount, is the pass.
+          # mount. Then a start with the CA copied onto the overlay, which must be refused, naming that
+          # mount. It has no store volume or rig mount, so a refusal that names anything else may be
+          # its empty store. The start after it, with the CA on its mount, is the pass.
           engine run --rm --entrypoint sh messagefoundry:smoke -c \
             "stat -f -c '%n %T 0x%t' / /syslog-ca; grep -E ' (/|/syslog-ca) r[ow],' /proc/self/mountinfo"
           engine create --name mefor-refused -e MEFOR_LOGGING_FORWARD_TLS_CA_FILE=/overlay-ca.pem \

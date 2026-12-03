@@ -278,7 +278,11 @@ spec:
             items:
               - { key: api.crt, path: api.crt }
               - { key: api.key, path: api.key }
-        # The trust files the enforcing block names: syslog-ca.pem and syslog-crl.pem.
+        # The trust files the enforcing block names: syslog-ca.pem and syslog-crl.pem. Put
+        # every other CA the config names in it too, such as a connection's tls_ca_file: this mount
+        # hides anything the image holds under /config/pki. Create it beside mefor-secrets, as:
+        #   kubectl create secret generic REPLACE-mefor-pki \
+        #     --from-file=syslog-ca.pem --from-file=syslog-crl.pem
         # - name: pki
         #   secret: { secretName: REPLACE-mefor-pki }   # a Secret volume is a tmpfs, a type the check trusts
         - name: tmp

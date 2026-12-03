@@ -373,7 +373,9 @@ and the engine's at-rest encryption does not cover them ([`PHI.md`](PHI.md) §2,
    ([`docker/README.md`](../docker/README.md), "Image variants"): the slim default carries no `asyncpg`,
    so the Postgres store cannot open on it. Do not bake the syslog CA and CRL or the store CRL
    into it: put them in a Secret and mount that at `/config/pki/` through the manifest's commented
-   `pki` volume. A baked CA is on the container's overlay `/`, where the engine refuses it
+   `pki` volume, whose comment gives the command that creates that Secret. Put every other CA the
+   config names in it too, such as a connection's `tls_ca_file`, since the mount hides anything baked
+   under `/config/pki/`. A baked CA is on the container's overlay `/`, where the engine refuses it
    ([`docker/README.md`](../docker/README.md#residuals--gotchas), the overlay note).
 3. **Create the Secret** ([`docker/k8s/secret.example.yaml`](../docker/k8s/secret.example.yaml)) with
    `store-encryption-key`, `store-password`, `tls-revocation-attested`, and the API TLS cert/key (and

@@ -1406,10 +1406,11 @@ def test_the_missing_entry_fix_under_an_untrusted_root_says_no_location_passes(
     fstype: dict[str, str] | None, by_path: bool
 ) -> None:
     """Lander hold item 3: with ``/`` on a type the check cannot vouch for, or no mount table, no
-    location passes; an overlay ``/`` is the one exception, and the next test's. Restoring the file in a safe folder clears the missing entry but not the mount finding; then a pin made
-    from the verified CA helps only an anchor that loads the checked bytes and whose permission
-    check does not refuse it, and an anchor read again by path cannot pass at enforce there. It
-    does not call the path replaceable. Red under "The path is also replaceable"."""
+    location passes; an overlay ``/`` is the one exception, and the next test's. Restoring the file
+    in a safe folder clears the missing entry but not the mount finding; then a pin made from the
+    verified CA helps only an anchor that loads the checked bytes and whose permission check does
+    not refuse it, and an anchor read again by path cannot pass at enforce there. It does not call
+    the path replaceable. Red under "The path is also replaceable"."""
     v = _missing_under(fstype)
     text = _path_text(v, "/tmp/ca.pem", pin_setting="[x].pin", loads_verified_bytes=not by_path)
     low = text.lower()
@@ -1441,6 +1442,19 @@ def test_the_missing_entry_fix_under_an_overlay_root_names_where_a_copy_can_pass
     assert "the path is also replaceable" not in low, text
     assert "can be replaced through its path" not in text, text
     assert "chmod" not in text and "chown" not in text, text
+
+
+def test_the_missing_entry_fix_under_nfs_below_an_overlay_root_names_both() -> None:
+    """An NFS ``/tmp`` below an overlay ``/``: the fix names the NFS mount as the one to leave, and
+    never asks for a whole path on trusted mounts, which no path below the overlay has."""
+    v = _missing_under({"/": "overlay", "/tmp": "nfs"})
+    assert [f.path for f in v.findings if f.mount] == ["/", "/tmp"]
+    text = _path_text(v, "/tmp/ca.pem", pin_setting="[x].pin")
+    low = text.lower()
+    assert "cannot vouch for the mount at '/tmp' (nfs)" in low, text
+    assert "a copy left under '/tmp' clears the missing entry" in low, text
+    assert "a copy on another mount can pass" in low and _S5_OVERLAY_ROOT.lower() in low, text
+    assert "whole path is on mounts" not in low and "no location passes" not in low, text
 
 
 def test_the_missing_entry_fix_under_an_untrusted_mount_below_root_names_where_it_can_pass() -> (
@@ -1990,8 +2004,9 @@ def test_the_fix_under_an_untrusted_mount_is_the_template(
 ) -> None:
     """An anchor that could not be settled because of a mount: S1, the pin only for an anchor whose
     consumer loads the verified bytes, S4, S5 only for a read mount other than '/', its overlay form
-    only for an overlay '/', and the README pointer only for an overlay. Nothing about moving. An unread mount table (``fstype`` None)
-    makes every path answer indeterminate, and its finding names '/'. Red under the earlier text,
+    only for an overlay '/', and the README pointer only for an overlay. Nothing about moving. An
+    unread mount table (``fstype`` None) makes every path answer indeterminate, and its finding
+    names '/'. Red under the earlier text,
     which said moving did or did not help."""
     v = _no_mountinfo(anchor) if fstype is None else _posix(anchor, _MOUNT_TABLE, fstype=fstype)
     assert v.ok is None and [(f.path, f.mount) for f in v.findings] == [(mount, True)]

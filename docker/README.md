@@ -161,8 +161,10 @@ against one case that matters, described under
   An enforcing start needs more than the bind, and the manifest's block *what an enforcing start
   needs* names at least the alert channel, verified-TLS log forwarding and the retention bounds as
   commented entries. As shipped the engine refuses to start; uncomment each entry with your value. **Mount** the syslog CA and CRL it names at `/config/pki/`,
-  through the manifest's commented `pki` Secret volume; a CA baked into the image is refused
-  ([the overlay note under Residuals / gotchas](#residuals--gotchas) says why). And
+  through the manifest's commented `pki` Secret volume, and with them every other trust anchor you
+  would have baked, such as a connection's `tls_ca_file`: a CA baked into the image is refused
+  ([the overlay note under Residuals / gotchas](#residuals--gotchas) says why), and that mount hides
+  anything baked under `/config/pki/`. And
   add the Secret's `tls-revocation-attested` key, without which the pod does not start: the kubelet
   refuses the pod with `CreateContainerConfigError`, at the first container that reads it. The HA manifest below,
   `k8s/ha-postgres.yaml`, requires the same key. Set it only
@@ -339,13 +341,19 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
     open-egress and single-factor-at-exposure ones, and honours `--allow-insecure-bind` and
     `MEFOR_ALLOW_INSECURE_TLS` again (`security_loosenings()`, and `enforcement = warn` in
     [SECURITY-LOOSENING.md](../docs/SECURITY-LOOSENING.md)).
-  - **What the overlay root rule does not judge.** It trusts whoever supplies the container's root
-    file system, because that party supplies the engine's own code too. So a lower layer of that
-    overlay on a network or FUSE file system is not judged. The kernel claims behind the rule are
-    not measured, at least what a mount detached from another namespace, or a lower layer changed
-    while mounted, would show the check.
-  - **What was measured.** The `docker-smoke` CI leg (below) starts the engine both ways on Docker.
-    The Kubernetes shapes are derived from the code, not measured on a cluster.
+  - **What the overlay root rule does not judge.** It trusts whoever supplies the root file
+    system, because that party supplies the engine's own code too. So a lower layer of that overlay
+    on a network or FUSE file system is not judged. The rule covers any host whose `/` is overlay,
+    not only a container. Where the engine's code comes from somewhere else, such as a volume, or
+    another disk on a live or `overlayroot` host, that reason does not hold, so use the rule there
+    only if you trust every layer of `/`. The kernel is asked about the anchor's own mount alone;
+    each mount between it and `/` is typed from the mount table. The kernel claims behind the rule
+    are not measured, at least what a mount detached from another namespace, or a lower layer
+    changed while mounted, would show the check.
+  - **What was measured.** On a local Docker container, the check passed an anchor on an ext4
+    volume, on a tmpfs and on a single-file mount, and refused one on the overlay and one reached by
+    a link on it. The `docker-smoke` CI leg (below) starts the engine both ways. The Kubernetes
+    shapes are derived from the code, not measured on a cluster.
 - **Cert-expiry monitor skips `env()`-referenced cert paths.** Use literal paths for any cert you want the
   built-in expiry alert to watch (the `[api]` cert is always literal and covered).
 - **In-engine TLS revocation is delegated** (ADR 0002). For enforced revocation use Topology B with an
@@ -358,5 +366,5 @@ and a baked test image ([`smoke/`](smoke/)), serves it loopback + signed in, sen
 over MLLP, asserts it finalizes to **PROCESSED** (not merely RECEIVED), and verifies a graceful
 `docker stop`. It is the engine's first non-Windows runtime gate. Its container's `/` is an
 overlay mount and it starts at `enforce`, with the forwarding CA on a bind mount. Before that start
-it makes the same one with the CA copied onto the overlay, which must be refused, naming the
+it makes one on an empty store with the CA copied onto the overlay, which must be refused, naming the
 overlay mount ([the overlay note under Residuals / gotchas](#residuals--gotchas)).

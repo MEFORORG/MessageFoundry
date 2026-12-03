@@ -1580,12 +1580,8 @@ def linux_file_system_refusal(fd: int, allowed: Mapping[int, str], what: str) ->
 
 
 def linux_file_system_type(fd: int) -> int:
-    """The ``statfs`` magic of the file system that holds the open file ``fd`` (``fstatfs``).
-
-    Read through the descriptor, so it is the file system of the file that was opened, not of
-    whatever a name points to now. Linux only; raises :class:`RestrictedFileError` elsewhere, and
-    ``OSError`` when the call fails or the C library offers no ``fstatfs``, chained from the error
-    that said so."""
+    """:func:`~messagefoundry.auth.anchor_path.linux_fstatfs_magic`, which says what it reads and
+    raises, except that off Linux this raises :class:`RestrictedFileError`."""
     if sys.platform != "linux":
         raise RestrictedFileError("a file system type is read on Linux only")
     return linux_fstatfs_magic(fd)

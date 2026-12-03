@@ -397,6 +397,7 @@ from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth.anchor_path import (
     LINK,
     MISSING_ENTRY,
+    OVERLAY_NOT_THE_ANCHOR,
     PAST_A_FILE,
     PATH,
     POSIX_TRUSTED_FS,
@@ -1868,6 +1869,18 @@ def _untrusted_mount(verdict: AnchorVerdict) -> ChainFinding | None:
     return next((f for f in found if not f.overlay_root), found[0] if found else None)
 
 
+def _safe_posix_folder(verdict: AnchorVerdict) -> str:
+    """The folder a POSIX fix suggests moving an anchor into where no mount finding stands. Where
+    the overlay root rule passed over ``/``, a folder such as :data:`_POSIX_FOLDER` is on that
+    overlay, where no anchor passes, so none is named."""
+    check = verdict.path_check
+    if check is not None and check.overlay_passed:
+        return (
+            "a root-owned 755 folder on another mount the check trusts, not on the overlay at '/'"
+        )
+    return f"a root-owned 755 folder like {_POSIX_FOLDER} on a file system the check trusts"
+
+
 def _below_overlay_root(verdict: AnchorVerdict) -> bool:
     """Whether the finding on an overlay ``/`` stands (``anchor_path.posix_path_verdict``)."""
     return any(f.overlay_root for f in _findings(verdict, insecure=False))
@@ -1929,7 +1942,15 @@ def _mount_fix(
     lines.append(
         "As it stands, at warn the anchor is used with a warning; at enforce it is refused."
     )
-    if _below_overlay_root(verdict):
+    if any(
+        f.overlay_root and f.reason.endswith(OVERLAY_NOT_THE_ANCHOR)
+        for f in _findings(verdict, insecure=False)
+    ):
+        lines.append(
+            "The anchor's file is already on another mount the check trusts, so do not move it for "
+            "this: deal with what the finding on '/' says."
+        )
+    elif _below_overlay_root(verdict):
         lines.append(_OVERLAY_ROOT_PASS)
     elif mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
@@ -2035,10 +2056,7 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
         lead = "The path is also replaceable; fix that first"
         fixes = [lead + ":", *cmds] if cmds else [lead + "."]
         return _mount_fix(spec, verdict, mount, fixes)
-    lead = (
-        move + f"can change, such as a root-owned 755 folder like {_POSIX_FOLDER} on a file system "
-        "the check trusts."
-    )
+    lead = move + f"can change, such as {_safe_posix_folder(verdict)}."
     return [lead + " Or, to fix it in place:", *cmds] if cmds else [lead]
 
 
@@ -2138,9 +2156,7 @@ def _indeterminate_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> str:
         # path's own move and respell, with no pin offer (vault BACKLOG #5197).
         return "\n".join(pointer + _path_fix(spec, verdict))
     folder = (
-        "the engine's data folder under C:\\ProgramData"
-        if windows
-        else f"a root-owned 755 folder like {_POSIX_FOLDER} on a file system the check trusts"
+        "the engine's data folder under C:\\ProgramData" if windows else _safe_posix_folder(verdict)
     )
     if not spec.loads_verified_bytes:
         return (

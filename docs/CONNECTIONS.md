@@ -4788,8 +4788,9 @@ lane it builds or keeps running; the table under
 says which, and a lane its CA refused is checked again only at a config change, an operator start
 or a restart.
 
-**Not measured.** This section is derived from the code and its unit tests, not measured on a
-running host or container.
+**Mostly not measured.** This section is derived from the code and its unit tests, not measured on a
+running host or container, except the overlay `/` row:
+[docker/README.md](../docker/README.md#residuals--gotchas) says what was measured for it.
 
 ### The engine checks the file at every start and reload (`tls_ca_pin`)
 

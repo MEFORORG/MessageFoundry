@@ -141,8 +141,9 @@ x-ha-engine-env: &ha-engine-env
   # before serve's preflight checks its owner, and `store provision-schema` never checks it. A
   # managed Postgres whose certificate the system trust store already verifies needs no pin:
   # remove this line.
-  # The ./config bind mount is what lets this pin pass below the container's overlay `/`: the
-  # overlay note in README.md, "Residuals / gotchas", says which mounts do (BACKLOG #8509).
+  # On a Linux host whose disk is a type the check trusts, the ./config bind mount is what lets this
+  # pin pass below the container's overlay `/`. A Docker Desktop bind mount does not: use a named
+  # volume there. The overlay note in README.md, "Residuals / gotchas", says why (BACKLOG #8509).
   MEFOR_STORE_SSL_ROOT_CERT: "/config/pki/store-ca.pem"
   # DEV-ONLY: the local Postgres image makes POSTGRES_USER a SUPERUSER, and the engines log in as it.
   # Under the shipped enforce dial an over-granted store login refuses to start (ADR 0199), so this
@@ -164,8 +165,8 @@ x-ha-engine-env: &ha-engine-env
   # Off-box log forwarding: verified TLS to a collector that is not this host (ADR 0200), on
   # the egress allowlist block_unlisted_outbound requires. Put the CA and CRL under
   # ./config/pki/, owned as ./config is, because the engine refuses a CA another account could
-  # replace, and one that is not on a mount of its own, such as the ./config bind mount (the
-  # overlay note in README.md, "Residuals / gotchas"). Replace the CRL before its nextUpdate.
+  # replace, and one that is not on a mount the check trusts, as the store pin above says.
+  # Replace the CRL before its nextUpdate.
   # MEFOR_LOGGING_FORWARD_HOST: "REPLACE-siem.example.org"
   # MEFOR_LOGGING_FORWARD_PORT: "6514"
   # MEFOR_LOGGING_FORWARD_PROTOCOL: "tls"
@@ -236,8 +237,8 @@ services:
       # MEFOR_LOGGING_FORWARD_HOST: "REPLACE-siem.example.org"
       # MEFOR_LOGGING_FORWARD_PORT: "6514"
       # MEFOR_LOGGING_FORWARD_PROTOCOL: "tls"
-      # The forwarding CA: keep it on the ./config mount, never baked into the image (the overlay
-      # note in README.md, "Residuals / gotchas").
+      # The forwarding CA: never baked into the image, and on a mount the check trusts. The overlay
+      # note in README.md, "Residuals / gotchas", says when the ./config mount is one.
       # MEFOR_LOGGING_FORWARD_TLS_CA_FILE: "/config/pki/syslog-ca.pem"
       # MEFOR_LOGGING_FORWARD_TLS_CRL_FILE: "/config/pki/syslog-crl.pem"
       # MEFOR_EGRESS_ALLOWED_SYSLOG: "REPLACE-siem.example.org"

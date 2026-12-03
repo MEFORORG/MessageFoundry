@@ -328,6 +328,35 @@ def test_an_unsafe_overlay_folder_above_the_mount_is_still_refused(
     assert found.insecure and found.path == "/srv" and words in found.reason
 
 
+@pytest.mark.parametrize("acl_unread", [False, True], ids=["path", "unread-acl"])
+def test_a_fix_never_suggests_a_folder_on_the_overlay_the_rule_passed_over(
+    monkeypatch: pytest.MonkeyPatch, acl_unread: bool
+) -> None:
+    """With the ``/`` finding dropped, no mount finding is left, and the general fix named
+    ``/etc/messagefoundry/``, which is on the overlay here. Its control: the same finding on a host
+    whose ``/`` is ext4 still names that folder."""
+    for root, named in (("overlay", False), ("ext4", True)):
+        table = {} if acl_unread else {_ANCHOR: (2000, F644)}
+        v = _host_verdict(monkeypatch, [("/", root), ("/srv", "ext4")], table=table)
+        assert v.ok is acl_unread and v.overlay_passed is (root == "overlay") and not _mounts(v)
+        spec = AnchorSpec("t", "[x]", _ANCHOR, None, None, loads_verified_bytes=False)
+        found = ta.AnchorVerdict("ab" * 32, None if acl_unread else True, None, v.ok, v)
+        text = ta._indeterminate_fix(spec, found) if acl_unread else ta._path_message(spec, found)
+        assert (ta._POSIX_FOLDER in text) is named, text
+        assert ("not on the overlay at '/'" in text) is not named, text
+
+
+def test_a_fix_does_not_move_an_anchor_that_is_already_on_a_trusted_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Where the finding on ``/`` stands for another condition, the fix points at that reason."""
+    v = _host_verdict(monkeypatch, [("/", "overlay"), ("/srv", "ext4")], table_after="")
+    spec = AnchorSpec("t", "[x]", _ANCHOR, None, None, loads_verified_bytes=False)
+    fix = ta._indeterminate_fix(spec, ta.AnchorVerdict("ab" * 32, True, None, v.ok, v))
+    assert "already on another mount the check trusts" in fix, fix
+    assert ta._OVERLAY_ROOT_PASS not in fix, fix
+
+
 def test_a_foreign_link_in_a_sticky_folder_below_an_overlay_root_is_still_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
