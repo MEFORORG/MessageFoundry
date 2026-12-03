@@ -358,6 +358,9 @@ class _PoisonRowStore:
     async def reschedule_claimed(self, ids: Any, next_attempt_at: float, now: Any = None) -> None:
         return None
 
+    async def pending_depth(self, *args: Any, **kwargs: Any) -> tuple[int, float | None]:
+        return 0, None  # the build-up check a landed re-pend runs (#5723 item 4): an empty lane
+
 
 @pytest.mark.parametrize(
     ("worker_attr", "body_attr", "stage"),
@@ -420,6 +423,9 @@ class _UnorderedLaneStore:
 
     async def reschedule_claimed(self, ids: Any, next_attempt_at: float, now: Any = None) -> None:
         return None
+
+    async def pending_depth(self, *args: Any, **kwargs: Any) -> tuple[int, float | None]:
+        return 0, None  # the build-up check a landed re-pend runs (#5723 item 4): an empty lane
 
 
 async def _drive_unordered_lane(

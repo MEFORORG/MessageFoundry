@@ -173,7 +173,7 @@ def set_aside_deadline(claim_now: float | None) -> float:
 #: The set-aside backoff (:data:`TRANSIENT_OPEN_BACKOFF_SECONDS`) bounds how often: a FIFO lane
 #: writes one record per backoff, and an unordered ``claim_ready`` one per failing row per backoff.
 #: T17's backoff bounds the pooled claim's. The page is the per-lane workers' rate-limited build-up
-#: check, run on an empty claim, after a landed re-pend and, for delivery, every pass (BACKLOG
+#: check, run when a claim returns fewer rows than it claimed and after a landed re-pend (BACKLOG
 #: #5723 item 4, the runner's ``_held_lane_page_check``); a pooled lane pages through T17's
 #: ``lane_stuck`` or ``connection_stopped``. Any other ``Exception``
 #: that is neither a :class:`CipherError` nor a store read error takes the same route

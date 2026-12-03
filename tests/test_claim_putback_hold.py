@@ -255,6 +255,14 @@ async def test_an_always_failing_row_pages_on_every_claim_path(
         return await real(row)
 
     monkeypatch.setattr(store, "_outbox_item_from_row", failing)
+    reads: list[tuple[str, str]] = []
+    real_depth = store.pending_depth
+
+    async def recording_depth(lane_name: str, *a: Any, **k: Any) -> Any:
+        reads.append((lane_name, k.get("stage", Stage.OUTBOUND.value)))
+        return await real_depth(lane_name, *a, **k)
+
+    monkeypatch.setattr(store, "pending_depth", recording_depth)
     sink = _RecordingSink()
     runner = RegistryRunner(
         _paging_registry(tmp_path, unordered=path == "delivery_unordered"),
@@ -276,6 +284,7 @@ async def test_an_always_failing_row_pages_on_every_claim_path(
             return any(name == lane for name, _depth, _age in sink.buildup)
 
         await _until(paged)
+        assert (lane, stage.value) in reads  # the page read this stage's lane, not another's
         assert "dead" not in await _statuses(store, stage)
     finally:
         await runner.stop()
