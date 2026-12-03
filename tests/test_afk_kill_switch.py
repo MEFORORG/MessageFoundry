@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._fake_gh import COORD, ROOT, Sandbox, make_sandbox, with_default
+from tests._fake_gh import COORD, GUARDED_TIMEOUT_S, ROOT, Sandbox, make_sandbox, with_default
 
 KILL = COORD / "afk-kill.ps1"
 
@@ -28,7 +28,12 @@ KILL = COORD / "afk-kill.ps1"
 # answered read gives passes this, so its answer comes from the value and not from the load.
 PATIENT = ("-TimeoutSeconds", "60")
 
-pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not on PATH")
+pytestmark = [
+    pytest.mark.skipif(shutil.which("pwsh") is None, reason="pwsh not on PATH"),
+    # Above PATIENT, so a starved read fails as an assertion. The suite's own 60 s watchdog would end
+    # the xdist worker first, with no message.
+    pytest.mark.timeout(GUARDED_TIMEOUT_S),
+]
 
 
 @pytest.fixture
@@ -53,7 +58,9 @@ def test_off_reads_off(sb: Sandbox, value: str) -> None:
 @pytest.mark.parametrize("value", ["on", "ON", "", "of", "false", "0"])
 def test_any_value_but_off_reads_on(sb: Sandbox, value: str) -> None:
     sb.set_state(variables={"MEFOR_AFK_KILL": value})
-    assert _status(sb)[0] == "ON"
+    out, err = _status(sb)
+    assert out == "ON"
+    assert "only 'off' is OFF" in err  # the value decided it, not a failed or slow read
 
 
 def test_a_missing_variable_reads_on(sb: Sandbox) -> None:
@@ -64,7 +71,9 @@ def test_a_missing_variable_reads_on(sb: Sandbox) -> None:
 
 def test_a_failed_read_reads_on(sb: Sandbox) -> None:
     sb.set_state(fail=True, variables={"MEFOR_AFK_KILL": "off"})
-    assert _status(sb)[0] == "ON"
+    out, err = _status(sb)
+    assert out == "ON"
+    assert "error connecting" in err
 
 
 def test_no_gh_on_path_reads_on(sb: Sandbox, tmp_path: Path) -> None:
@@ -82,49 +91,72 @@ def test_no_gh_on_path_reads_on(sb: Sandbox, tmp_path: Path) -> None:
 # The hung fake gh answers only after this long, far past any bound below.
 HANG_S = 30
 # The most a hung read under a 1 s timeout may take beyond an answered one. It stays well below the
-# script's default timeout, so a script that ignored -TimeoutSeconds would miss it.
+# script's default timeout, so a script that waited the default instead would miss it.
 HUNG_READ_EXTRA_S = 5.0
 
 
-def _hung_read_extra(sb: Sandbox, attempt: int, timeout: str) -> float:
-    """How much longer a hung read took than an answered one, having read ON before gh answered."""
-    # A state file per run: a hung gh left running rewrites its own file when it wakes.
-    answered = replace(sb, state_path=sb.state_path.with_name(f"answered-{attempt}.json"))
+def _answered_read_s(sb: Sandbox, name: str) -> float:
+    """What an answered read takes now: the pwsh start and the gh launch, with no wait."""
+    answered = replace(sb, state_path=sb.state_path.with_name(f"answered-{name}.json"))
     answered.set_state(variables={"MEFOR_AFK_KILL": "off"})
     start = time.monotonic()
     assert _status(answered)[0] == "OFF"
-    fixed = time.monotonic() - start
+    return time.monotonic() - start
 
-    hung = replace(sb, state_path=sb.state_path.with_name(f"hung-{attempt}.json"))
+
+def _hung_read_s(sb: Sandbox, name: str) -> float:
+    """What a hung read under a 1 s timeout takes, having read ON with no answer from gh."""
+    # A state file per run: a hung gh left running rewrites its own file when it wakes.
+    hung = replace(sb, state_path=sb.state_path.with_name(f"hung-{name}.json"))
     hung.set_state(hang=HANG_S, variables={"MEFOR_AFK_KILL": "off"})
     start = time.monotonic()
-    out, err = _status(hung, "-TimeoutSeconds", timeout)
+    out, err = _status(hung, "-TimeoutSeconds", "1")
     elapsed = time.monotonic() - start
     assert out == "ON"
-    assert "did not finish" in err
-    # The fake gh records a call only once its hang is over, so the script did not wait it out.
+    assert "did not finish within 1 s" in err
+    # The fake gh records a call only once its hang is over, so a script that waited the hang out
+    # shows one here at any load. A shorter wait leaves this empty; the caller's bound is for that.
     assert hung.calls == []
-    return elapsed - fixed
+    return elapsed
 
 
-@pytest.mark.timeout(240)  # up to six pwsh runs, each slow on a loaded runner
 def test_a_hung_read_reads_on_inside_its_timeout(sb: Sandbox) -> None:
-    # The answered run measures the pwsh start and gh launch at the same load. A load spike can still
-    # land on the hung run alone, so a slow pair is measured again; a script that waits too long is
-    # slow in every pair. Only the timing is retried: each hung read must read ON.
-    extras: list[float] = []
+    # Load only ever adds time, so the bound compares the fastest hung read with the fastest answered
+    # one. The hung read is bracketed by two answered ones, so a load spike on one of them cannot
+    # hide a long wait. A slow round is measured again. Only the timing is retried: every hung read
+    # must read ON.
+    answered: list[float] = [_answered_read_s(sb, "first")]
+    hung: list[float] = []
     for attempt in range(3):
-        extras.append(_hung_read_extra(sb, attempt, "1"))
-        if extras[-1] < HUNG_READ_EXTRA_S:
+        hung.append(_hung_read_s(sb, str(attempt)))
+        answered.append(_answered_read_s(sb, str(attempt)))
+        if min(hung) - min(answered) < HUNG_READ_EXTRA_S:
             return
-    pytest.fail(f"a hung read outlasted its 1 s timeout in every pair: {extras}")
+    pytest.fail(f"a hung read outlasted its 1 s timeout: hung {hung}, answered {answered}")
+
+
+def test_the_default_timeout_fits_inside_the_hook_timeout() -> None:
+    # The tests above and below pass their own timeout, so the default the hook ships is pinned here.
+    # Below the hook's timeout, or a hung read is killed before the banner prints, which fails OPEN.
+    # Above the bound the hung-read test uses, or that test could not tell the default from 1 s.
+    declared = re.search(r"\[int\]\$TimeoutSeconds = (\d+)", KILL.read_text(encoding="utf-8"))
+    assert declared is not None
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    hook_timeouts = [
+        h["timeout"]
+        for group in settings["hooks"]["SessionStart"]
+        for h in group["hooks"]
+        if any(str(a).endswith("scripts/coord/afk-kill.ps1") for a in h.get("args", []))
+    ]
+    assert len(hook_timeouts) == 1
+    assert HUNG_READ_EXTRA_S + 1 < int(declared[1]) < hook_timeouts[0]
 
 
 def test_the_banner_is_loud_when_on_and_silent_when_off_with_no_hook_input(sb: Sandbox) -> None:
     # With no hook input there is no worktree to name a seat, so OFF prints nothing. With one, OFF
     # prints the skill instruction; the tests below cover that.
     sb.set_state(variables={"MEFOR_AFK_KILL": "on"})
-    on = sb.run(KILL, "-Banner")
+    on = sb.run(KILL, "-Banner", *PATIENT)
     assert on.returncode == 0, on.stderr
     hook = json.loads(on.stdout)
     assert "AFK KILL SWITCH IS ON" in hook["systemMessage"]
