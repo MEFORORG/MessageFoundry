@@ -107,10 +107,10 @@
         CLAUDE.md in the engine is judged as all of its sections, and an added one by the sections
         its work-tree diff changes when the hook runs, so a write to it earlier in the same command
         is not seen. Each such Class C file's content goes into the commit's approval code.
-        A COMMIT IN A MOVED REPOSITORY IS STOPPED, whatever it touches, at least in these forms:
+        A COMMIT IN A MOVED REPOSITORY IS STOPPED, whatever it touches, in forms that include these,
+        where the splitter reads the words as the shell does (WHAT IT CAN MISS, below):
         one after GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or GIT_COMMON_DIR is GIVEN A VALUE (in
-        front of the command, quoted or not, except a value holding an unquoted `$(` or `${`, which
-        hides the commit, exported or declared with a value, a bare assignment,
+        front of the command, quoted or not, exported or declared with a value, a bare assignment,
         `read`, `printf -v`, `$env:X = <not $null>` at a segment's head, `Set-Item env:X` and its
         kin, `Copy-Item`, `Move-Item` or `Rename-Item` and their `cpi`, `mi` and `rni` aliases with
         such a destination (Move-Item cannot write the env: drive, so its stop is an over-stop), or
@@ -129,7 +129,8 @@
         A run of the same call that went ahead starts the count again. A hook is left out because
         the guards here deny on state that changes, such as a time budget or another session's
         files. Trailing white space and a trailing `# MEFOR-CLASS-C-OWNER-OK` comment are ignored
-        when the text is matched; any other change makes it another call. An owner turn is a user
+        when the text is matched; other changes usually make it another call, but a marker
+        elsewhere may not (WHAT IT CAN MISS, below). An owner turn is a user
         entry that holds text and that the transcript marks human, or one with no origin whose text
         does not open with a tag; at least an app notice with no origin passes that test too, and
         an owner turn holding only an image fails it, so it starts no count again. The two denials
@@ -226,6 +227,18 @@
     A script file that runs one of these acts, an alias or variable that spells the command, and
     every non-shell tool.
     THE STOPS ARE BYPASSED BY, AT LEAST, these known gaps, each still open:
+      * WHAT IT CAN MISS. The splitter reads some shapes otherwise than the shell does. The pass
+        may then not see an act, or may judge it wrongly. At least: an assignment in front of a
+        command whose value holds an unquoted `$(`, `${`, backtick substitution or `<(` may hide
+        the commit from every stop (`FOO=$(date) git commit`, `GIT_INDEX_FILE=$(mktemp) git
+        commit`). So may a global option or `-c` value of that shape (`git --git-dir=${X}
+        commit`). A place variable given such a value and exported may leave the commit judged
+        against the wrong repository. The same-denial match cuts a `# MEFOR-CLASS-C-OWNER-OK`
+        marker and the rest of its line wherever it stands, quotes included. A marker anywhere but
+        the end of a command can therefore make two texts count as one, or the same text count as
+        two, so a repeat is not stopped. A string comparison by culture may also treat texts that
+        differ only by an invisible character as equal. These are examples: a shape named nowhere
+        may be missed too.
       * The Class C commit stop reads the index and work tree as they are BEFORE the call runs, so
         it misses a Class C change that an earlier command in the same call stages or writes, except
         a file an earlier `git add`, `git rm` or `git mv` names literally (above). `git add <paths>
@@ -264,10 +277,8 @@
         approved is stopped again (finding 10; an over-stop, not a bypass).
       * The same-denial stop misses a denial of any tool but Bash and PowerShell, a denial by a
         hook, one retried with different text, and a subagent's own denials if the payload names
-        neither its transcript nor its agent id (not measured). Its match ignores everything from a
-        `# MEFOR-CLASS-C-OWNER-OK` to the end of a line, inside quotes too, so two commands that
-        differ only there count as one (an over-stop), and a repeat with the marker before its last
-        line is never stopped.
+        neither its transcript nor its agent id (not measured). Its marker handling is under WHAT IT
+        CAN MISS.
       * The red-main stop is inert (above), and would miss a merge through GraphQL, `GH_REPO`, a
         `{owner}/{repo}` placeholder, or a remote other than `origin`.
       * An app notice with no origin field reads as an owner turn, so it resets the denial count
