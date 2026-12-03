@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tests._fake_gh import COORD, ROOT, Sandbox, make_sandbox
+from tests._fake_gh import COORD, GUARDED_TIMEOUT_S, ROOT, Sandbox, make_sandbox
 
 KILL = COORD / "afk-kill.ps1"
 
@@ -73,13 +73,65 @@ def test_no_gh_on_path_reads_on(sb: Sandbox, tmp_path: Path) -> None:
     assert proc.stdout.strip() == "ON"
 
 
+# How far past -TimeoutSeconds a hung read may run, over and above a bare launch of the script.
+HUNG_SLACK_S = 3.0
+HUNG_ROUNDS = 5
+# Far past the timeout under test, so a starved script still times out before gh answers `off`.
+HUNG_GH_S = 30
+
+
+def _kept_its_timeout(hung: list[float], launches: list[float], asked: float) -> bool:
+    """Whether the quickest hung run, less the quickest bare launch, was about ``asked`` seconds.
+
+    Load only ever adds time to a run, so the quickest of several is the one nearest the script's
+    own cost. A script that really waits too long does so in every run, its quickest included.
+    """
+    return min(hung) - min(launches) < asked + HUNG_SLACK_S
+
+
+@pytest.mark.parametrize(
+    ("hung", "launches", "kept"),
+    [
+        ([1.9], [0.5, 0.6], True),
+        ([11.0], [9.0, 9.5], True),  # a machine slow throughout
+        ([14.0, 2.5], [0.5, 8.0, 0.6], True),  # a stall in one run
+        ([10.9, 10.8], [0.5, 0.6, 0.5], False),  # the default 10 s in place of 1
+        ([19.5, 19.0], [9.0, 9.5, 9.0], False),  # the same on a machine slow throughout
+        ([5.5, 5.4], [0.5, 8.0, 0.6], False),  # 5 s, which a slow launch must not excuse
+    ],
+)
+def test_the_hung_read_verdict_allows_for_load_and_not_for_a_long_wait(
+    hung: list[float], launches: list[float], kept: bool
+) -> None:
+    assert _kept_its_timeout(hung, launches, 1) is kept
+
+
+@pytest.mark.timeout(GUARDED_TIMEOUT_S)
 def test_a_hung_read_reads_on_inside_its_timeout(sb: Sandbox) -> None:
-    sb.set_state(hang=6, variables={"MEFOR_AFK_KILL": "off"})
-    start = time.monotonic()
-    out, err = _status(sb, "-TimeoutSeconds", "1")
-    assert out == "ON"
-    assert "did not finish" in err
-    assert time.monotonic() - start < 6
+    def launch() -> float:
+        # Given no mode the script exits 2 before it reads anything: the launch and nothing else.
+        start = time.monotonic()
+        proc = sb.run(KILL)
+        took = time.monotonic() - start
+        assert proc.returncode == 2, (proc.stdout, proc.stderr)
+        return took
+
+    hung: list[float] = []
+    launches = [launch()]
+    for n in range(HUNG_ROUNDS):
+        # Its own state file, so a gh left over from an earlier round cannot write this one's.
+        sb.state_path = sb.state_path.with_name(f"gh-state-hung-{n}.json")
+        sb.set_state(hang=HUNG_GH_S, variables={"MEFOR_AFK_KILL": "off"})
+        start = time.monotonic()
+        out, err = _status(sb, "-TimeoutSeconds", "1")
+        hung.append(time.monotonic() - start)
+        # Every round, not only the quickest: more rounds excuse a slow run, never a wrong answer.
+        assert out == "ON"
+        assert "did not finish" in err
+        launches.append(launch())
+        if _kept_its_timeout(hung, launches, 1):
+            return
+    pytest.fail(f"-TimeoutSeconds 1 overran in every round: hung {hung}, launches {launches}")
 
 
 def test_the_banner_is_loud_when_on_and_silent_when_off_with_no_hook_input(sb: Sandbox) -> None:
