@@ -9,7 +9,7 @@ LocalSystem, so who can write there, and what reaches nssm, decide what runs as 
    the shared ``Get-BroadWriteHolders`` took any owner whose last group was 500, 512, 518 or 519,
    whatever came before it: an AppContainer SID, a cloud SID, a malformed one, or the owner's
    untranslated NAME when ``GetOwner`` threw. ``messagefoundry/config/wiring.py``'s
-   ``_is_admin_sid`` takes the RID only under ``S-1-5-21-<three sub-authorities>``, and so does the
+   ``_is_well_known_admin_sid`` takes the RID only under ``S-1-5-21-<three sub-authorities>``, and so does the
    script now. The function is lifted out by AST and run against a stubbed ``Get-Acl``.
 2. **A file the install overwrites is checked as the folder is (#6308).** Copying over a file keeps
    the file's own DACL, so a stale binary or .conf that others can write stays writable after a
@@ -28,6 +28,7 @@ Every refusal has a positive control beside it.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,7 @@ pytestmark = pytest.mark.skipif(
 
 _FUNCTIONS = (
     "Get-BroadWriteHolders",
+    "Get-NssmHomeProblem",
     "Get-InstallWriteHolders",
     "Assert-NoNssmExpansion",
     "Test-LegacyNativeArgumentPassing",
@@ -133,11 +135,17 @@ def _run(host: str, lines: list[str], tmp_path: Path) -> dict[str, Any]:
     script = tmp_path / f"harness-{uuid.uuid4().hex}.ps1"
     # A BOM, so Windows PowerShell 5.1 reads the file as UTF-8 and not as the ANSI code page.
     script.write_text("\n".join(lines), encoding="utf-8-sig")
+    env = dict(os.environ)
+    if host == "powershell":
+        # A module path inherited from PowerShell 7 points 5.1 at 7's modules, and its built-in
+        # modules then fail to load; test_service_install_manifest._run drops it for the same reason.
+        env.pop("PSModulePath", None)
     proc = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
         capture_output=True,
         text=True,
         timeout=180,
+        env=env,
     )
     assert proc.returncode == 0, f"harness failed:\n{(proc.stderr + proc.stdout)[:3000]}"
     parsed = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -156,6 +164,9 @@ def report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     targets = [folder / name for name in _TARGETS]
     for target in targets:
         target.write_bytes(b"stand-in\n")
+    # Left by an earlier install: not a file this install writes, but one the helper would load.
+    dll = folder / "version.dll"
+    dll.write_bytes(b"stand-in\n")
     absent = folder / "absent.exe"
 
     owner_rows = "\n".join(
@@ -195,6 +206,8 @@ def report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         f"  $folder = {_psq(str(folder))}",
         "  $files = @(" + ", ".join(_psq(str(t)) for t in targets) + ")",
         f"  $absent = {_psq(str(absent))}",
+        f"  $dll = {_psq(str(dll))}",
+        f"  $parent = {_psq(str(root))}",
         "  function Invoke-FileCase([string]$Key, [hashtable]$Broad) {",
         "    $broadFor = $Broad",
         "    $res['files'][$Key] = try {",
@@ -208,6 +221,8 @@ def report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
         "  Invoke-FileCase 'nssm' @{ $files[1] = @('DOMAIN\\op (FullControl)') }",
         "  Invoke-FileCase 'conf' @{ $files[2] = @('Everyone (Write)') }",
         "  Invoke-FileCase 'absent' @{ $absent = @('Everyone (Write)') }",
+        "  Invoke-FileCase 'dll' @{ $dll = @('BUILTIN\\Users (Modify)') }",
+        "  Invoke-FileCase 'parent' @{ $parent = @('BUILTIN\\Users (DeleteSubdirectoriesAndFiles)') }",
         # --- the top level, read from the AST.
         "  $commands = @($tree.FindAll({",
         "      $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true) |",
@@ -229,6 +244,8 @@ def report(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
     ]
     out = _run("pwsh", lines, root)
     out["_files"] = [str(t) for t in targets]
+    out["_dll"] = str(dll)
+    out["_parent"] = str(root)
     return out
 
 
@@ -240,6 +257,9 @@ def _missing(report: dict[str, Any], *names: str) -> None:
 # ------------------------------------------------------------------ #6184: the owner arm
 
 
+# Windows only: the real Get-BroadWriteHolders evaluates [Security.AccessControl.FileSystemRights],
+# and the repository's other real-ACL tests are limited to win32 too.
+@pytest.mark.skipif(sys.platform != "win32", reason="the folder check runs on Windows only")
 @pytest.mark.parametrize(("key", "sid", "text", "refused"), _OWNER_CASES)
 def test_an_admin_rid_counts_only_inside_a_machine_or_domain_sid(
     report: dict[str, Any], key: str, sid: str | None, text: str, refused: bool
@@ -250,7 +270,8 @@ def test_an_admin_rid_counts_only_inside_a_machine_or_domain_sid(
     if refused:
         assert "(owner, so implicitly WRITE_DAC)" in got, (
             f"{key}: an owner {sid or text!r} was taken as an administrator. Only S-1-5-21 with "
-            "three sub-authorities, then 500, 512, 518 or 519, is one (wiring.py _is_admin_sid)."
+            "three sub-authorities, then 500, 512, 518 or 519, is one (wiring.py "
+            "_is_well_known_admin_sid)."
         )
         assert text in got, f"{key}: the refusal does not name the owner: {got}"
     else:
@@ -277,6 +298,12 @@ def test_a_file_the_install_overwrites_is_checked_as_the_folder_is(
         assert report["_files"][index] in got, f"{key}: the report does not name the file: {got}"
     # A file that is not there yet is created under the folder's ACL, so it is not read.
     assert files["absent"] == "", f"a file that does not exist was reported: {files['absent']}"
+    # Every existing item counts, not only the three this install writes.
+    assert "BUILTIN\\Users (Modify)" in str(files["dll"]), files["dll"]
+    assert report["_dll"] in str(files["dll"]), files["dll"]
+    # And every folder above: whoever can rename one can swap the install folder whole.
+    assert "DeleteSubdirectoriesAndFiles" in str(files["parent"]), files["parent"]
+    assert report["_parent"] in str(files["parent"]), files["parent"]
 
 
 def _top(report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -334,7 +361,12 @@ def test_a_percent_in_the_install_folder_is_refused_before_anything_acts(
     guard = _first(top, "Assert-NoNssmExpansion", "$InstallDir")
     assert guard < _first(top, "Stop-Service"), "a '%' is refused only after the helper is stopped"
     assert guard < _first(top, "Invoke-HelperNssm"), "a '%' reaches nssm before it is refused"
-    assert guard < _first(top, "Get-InstallWriteHolders"), "the folder is made before the refusal"
+    # The folder is made by a .NET member call, which is not a command, so it is found in the text.
+    # PowerShell's extent offsets count characters as read, CRLF included, so the file is read
+    # with newline="" to keep the two counts the same.
+    text = _path("install-net-helper.ps1").read_text(encoding="utf-8", newline="")
+    make = text.index("[IO.Directory]::CreateDirectory($InstallDir)")
+    assert guard < make, "the folder is made before a '%' in its path is refused"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the legacy host is Windows PowerShell")

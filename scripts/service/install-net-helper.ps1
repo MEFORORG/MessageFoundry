@@ -220,7 +220,9 @@ function Get-BroadWriteHolders {
     # folder. A string compare answers the only question being asked and cannot overflow.
     #
     # ONLY INSIDE A MACHINE OR DOMAIN SID (BACKLOG #6184): S-1-5-21, exactly three sub-authorities,
-    # then the RID, as wiring.py's _is_admin_sid takes it. A match on the last group alone also took
+    # then the RID, as wiring.py's _is_well_known_admin_sid takes it, with the limit that function's
+    # docstring records: any machine's authority passes, not only this one's or a trusted domain's.
+    # A match on the last group alone also took
     # an AppContainer or cloud SID that happens to end in 500, and, when GetOwner threw, the owner's
     # untranslated NAME, such as 'CONTOSO\svc-500'. [0-9], not \d, which matches other scripts'
     # digits; -cmatch, because a SID's 'S' is upper case; \z, not $, which also matches before a
@@ -407,6 +409,40 @@ function Disable-RefusedService {
     }
 }
 
+function Get-NssmHomeProblem {
+    <#
+      Who, other than administrators, could replace $File: through the file itself, its folder, or
+      any folder above that up to, not including, the drive root. "" when nobody.
+
+      $File may name several files, as the engine install check does (vault BACKLOG #2626) and the
+      helper install check does (BACKLOG #6308). Each folder is then read once, however many of the
+      files sit below it, and a holder of a file itself is named with that file's path.
+
+      THE PARENTS COUNT. Whoever can delete or rename a folder's child can move the checked folder
+      aside and put their own in its place. The drive root is left out because Windows lets
+      Authenticated Users create folders there by default, which moves nothing that already exists.
+    #>
+    param([Parameter(Mandatory)][string[]]$File)
+    $found = @()
+    # Case-insensitive keys, as Windows paths are.
+    $read = @{}
+    foreach ($one in $File) {
+        if (Test-Path -LiteralPath $one) {
+            $found += @(Get-BroadWriteHolders -Path $one | ForEach-Object {
+                if ($File.Count -gt 1) { "$_ on '$one'" } else { $_ } })
+        }
+        $dir = Split-Path -Parent $one
+        while ($dir -and (Split-Path -Parent $dir)) {
+            if (-not $read.ContainsKey($dir)) {
+                $read[$dir] = $true
+                $found += @(Get-BroadWriteHolders -Path $dir | ForEach-Object { "$_ on '$dir'" })
+            }
+            $dir = Split-Path -Parent $dir
+        }
+    }
+    return ($found -join "; ")
+}
+
 function Assert-NoNssmExpansion {
     <#
       Throw when $Path holds '%'. nssm stores at least the service's arguments, interpreter path,
@@ -438,7 +474,8 @@ function ConvertTo-NativeArgument {
       holds white space, the host adds quotes around it, so its trailing backslashes are doubled
       as well. Without -Legacy the host escapes, so $Value goes as it is.
 
-      Invoke-Nssm and Invoke-HelperNssm send every argument through this (BACKLOG #6308). Measured
+      At least Invoke-Nssm, Invoke-EngineBuildStep and Invoke-HelperNssm send every argument through
+      this (BACKLOG #6308). Measured
       2026-10-11 on Windows PowerShell 5.1.26100: without it, nssm received --config
       "D:\hl7 cfg\config" as two words with no quotes.
     #>
@@ -541,21 +578,29 @@ function Resolve-HelperNssm {
 
 function Get-InstallWriteHolders {
     <#
-      Get-BroadWriteHolders for $Folder and for each of $Files that already exists, each file's
-      findings naming the file.
+      Who, other than administrators, could replace what this install starts as SYSTEM, as one
+      line, or "" when nobody: Get-NssmHomeProblem over $Files and over everything already in
+      $Folder, so each existing file, $Folder and every folder above it is read.
 
       THE FILES COUNT AS WELL AS THE FOLDER (BACKLOG #6308). Copying over a file keeps that file's own
       DACL, so a binary or .conf from an earlier install that others can write stays writable after
-      a reinstall, under a folder that is administrator-only. A file not there yet is created with
-      the folder's inherited ACL, which the folder's own reading already covers.
+      a reinstall, under a folder that is administrator-only. Every existing item counts, not only
+      the three this install writes: a DLL left beside the helper loads before the system's copy.
+      A file not there yet is created with the folder's inherited ACL, which the folder's own
+      reading covers. A folder whose contents cannot be listed is a finding, never a pass.
     #>
     param([Parameter(Mandatory)][string]$Folder, [Parameter(Mandatory)][string[]]$Files)
-    $found = @(Get-BroadWriteHolders -Path $Folder)
-    foreach ($file in $Files) {
-        if (-not (Test-Path -LiteralPath $file)) { continue }
-        $found += @(Get-BroadWriteHolders -Path $file | ForEach-Object { "$_ on '$file'" })
+    try {
+        $present = @(Get-ChildItem -LiteralPath $Folder -Recurse -Force -ErrorAction Stop |
+            ForEach-Object { $_.FullName })
+    } catch {
+        return ("the contents of '$Folder' could not be listed ($($_.Exception.Message)), so " +
+            "nothing established who can write them")
     }
-    return $found
+    # Case-insensitive keys, as Windows paths are, so a target already in the folder is read once.
+    $all = @{}
+    foreach ($one in @($Files) + $present) { $all[$one] = $true }
+    return (Get-NssmHomeProblem -File @($all.Keys))
 }
 
 function Get-VipSettings {
@@ -759,13 +804,14 @@ $TargetNssm = Join-Path $InstallDir "nssm.exe"
 $ConfPath = Join-Path $InstallDir "mefor-net-helper.conf"
 $LogPath = Join-Path $InstallDir "net-helper.log"
 
-$broad = @(Get-InstallWriteHolders -Folder $InstallDir -Files @($TargetExe, $TargetNssm, $ConfPath))
-if ($broad.Count -gt 0) {
-    $message = ("'$InstallDir', or a file in it this install overwrites, did not come back " +
-        "administrator-only: $($broad -join '; '). Whoever can write there can replace " +
-        "mefor-net-helper.exe, its .conf or nssm.exe - each of which then runs as SYSTEM, and a " +
+$broad = Get-InstallWriteHolders -Folder $InstallDir -Files @($TargetExe, $TargetNssm, $ConfPath)
+if ($broad) {
+    $message = ("'$InstallDir', a folder above it, or a file already in it did not come back " +
+        "administrator-only: $broad. Whoever can write there can replace mefor-net-helper.exe, its " +
+        ".conf or nssm.exe, or plant a DLL beside them - each of which then runs as SYSTEM - and a " +
         "file copied over keeps its own permissions. Use a folder under Program Files, or fix the " +
-        "permissions or delete the old file, and re-run. Pass -AllowBroadAcl to install anyway.")
+        "permissions, or stop '$ServiceName' and delete the old file, and re-run. Pass " +
+        "-AllowBroadAcl to install anyway.")
     if (-not $AllowBroadAcl) { throw $message }
     Write-Warning $message
 }

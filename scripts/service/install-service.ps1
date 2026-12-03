@@ -280,7 +280,9 @@ function Get-BroadWriteHolders {
     # folder. A string compare answers the only question being asked and cannot overflow.
     #
     # ONLY INSIDE A MACHINE OR DOMAIN SID (BACKLOG #6184): S-1-5-21, exactly three sub-authorities,
-    # then the RID, as wiring.py's _is_admin_sid takes it. A match on the last group alone also took
+    # then the RID, as wiring.py's _is_well_known_admin_sid takes it, with the limit that function's
+    # docstring records: any machine's authority passes, not only this one's or a trusted domain's.
+    # A match on the last group alone also took
     # an AppContainer or cloud SID that happens to end in 500, and, when GetOwner threw, the owner's
     # untranslated NAME, such as 'CONTOSO\svc-500'. [0-9], not \d, which matches other scripts'
     # digits; -cmatch, because a SID's 'S' is upper case; \z, not $, which also matches before a
@@ -467,6 +469,40 @@ function Disable-RefusedService {
     }
 }
 
+function Get-NssmHomeProblem {
+    <#
+      Who, other than administrators, could replace $File: through the file itself, its folder, or
+      any folder above that up to, not including, the drive root. "" when nobody.
+
+      $File may name several files, as the engine install check does (vault BACKLOG #2626) and the
+      helper install check does (BACKLOG #6308). Each folder is then read once, however many of the
+      files sit below it, and a holder of a file itself is named with that file's path.
+
+      THE PARENTS COUNT. Whoever can delete or rename a folder's child can move the checked folder
+      aside and put their own in its place. The drive root is left out because Windows lets
+      Authenticated Users create folders there by default, which moves nothing that already exists.
+    #>
+    param([Parameter(Mandatory)][string[]]$File)
+    $found = @()
+    # Case-insensitive keys, as Windows paths are.
+    $read = @{}
+    foreach ($one in $File) {
+        if (Test-Path -LiteralPath $one) {
+            $found += @(Get-BroadWriteHolders -Path $one | ForEach-Object {
+                if ($File.Count -gt 1) { "$_ on '$one'" } else { $_ } })
+        }
+        $dir = Split-Path -Parent $one
+        while ($dir -and (Split-Path -Parent $dir)) {
+            if (-not $read.ContainsKey($dir)) {
+                $read[$dir] = $true
+                $found += @(Get-BroadWriteHolders -Path $dir | ForEach-Object { "$_ on '$dir'" })
+            }
+            $dir = Split-Path -Parent $dir
+        }
+    }
+    return ($found -join "; ")
+}
+
 function Assert-NoNssmExpansion {
     <#
       Throw when $Path holds '%'. nssm stores at least the service's arguments, interpreter path,
@@ -498,7 +534,8 @@ function ConvertTo-NativeArgument {
       holds white space, the host adds quotes around it, so its trailing backslashes are doubled
       as well. Without -Legacy the host escapes, so $Value goes as it is.
 
-      Invoke-Nssm and Invoke-HelperNssm send every argument through this (BACKLOG #6308). Measured
+      At least Invoke-Nssm, Invoke-EngineBuildStep and Invoke-HelperNssm send every argument through
+      this (BACKLOG #6308). Measured
       2026-10-11 on Windows PowerShell 5.1.26100: without it, nssm received --config
       "D:\hl7 cfg\config" as two words with no quotes.
     #>
@@ -549,40 +586,6 @@ function New-AdminOnlyFolder {
     }
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
     foreach ($dir in $missing) { Set-AdminOnlyAcl -Path $dir }
-}
-
-function Get-NssmHomeProblem {
-    <#
-      Who, other than administrators, could replace $File: through the file itself, its folder, or
-      any folder above that up to, not including, the drive root. "" when nobody.
-
-      $File may name several files, as the engine install check does (vault BACKLOG #2626). Each
-      folder is then read once, however many of the files sit below it, and a holder of a file
-      itself is named with that file's path.
-
-      THE PARENTS COUNT. Whoever can delete or rename a folder's child can move the checked folder
-      aside and put their own in its place. The drive root is left out because Windows lets
-      Authenticated Users create folders there by default, which moves nothing that already exists.
-    #>
-    param([Parameter(Mandatory)][string[]]$File)
-    $found = @()
-    # Case-insensitive keys, as Windows paths are.
-    $read = @{}
-    foreach ($one in $File) {
-        if (Test-Path -LiteralPath $one) {
-            $found += @(Get-BroadWriteHolders -Path $one | ForEach-Object {
-                if ($File.Count -gt 1) { "$_ on '$one'" } else { $_ } })
-        }
-        $dir = Split-Path -Parent $one
-        while ($dir -and (Split-Path -Parent $dir)) {
-            if (-not $read.ContainsKey($dir)) {
-                $read[$dir] = $true
-                $found += @(Get-BroadWriteHolders -Path $dir | ForEach-Object { "$_ on '$dir'" })
-            }
-            $dir = Split-Path -Parent $dir
-        }
-    }
-    return ($found -join "; ")
 }
 
 function Resolve-Nssm {
