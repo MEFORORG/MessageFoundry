@@ -1095,7 +1095,8 @@ class PosixStat:
 #: chain while the server lets others replace the file, so they answer indeterminate. So does
 #: ``overlay`` (vault BACKLOG #8390 item 31): this check reads only a mount's type, not the lower
 #: layers an overlay's mount options list, and a lower layer on NFS or CIFS keeps that server's
-#: owners and modes. docker/README.md says what that means for a container whose root is overlay.
+#: owners and modes. An overlay that only holds the way down to a trusted mount of the anchor's own
+#: is judged by :func:`posix_path_verdict`'s mount-boundary rule instead.
 POSIX_TRUSTED_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs"})
 
 
@@ -1203,13 +1204,48 @@ def posix_path_verdict(
 
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
-    is called only for a relative path."""
+    is called only for a relative path.
+
+    **The mount-boundary rule** (follow-up to vault BACKLOG #8390 item 31). An overlay mount's
+    finding is dropped when every object the walk read on that overlay, each folder it entered and
+    each link it followed, is an ancestor of a mount point the walk then crossed into, of a type
+    in :data:`POSIX_TRUSTED_FS`, itself sitting on an overlay. That is a container's bind mount or
+    volume under an overlay ``/``. The kernel refuses to rename, unlink or remove a mount point in
+    the mount namespace that holds the mount (``EBUSY``), and the mount pins the dentry it sits on
+    and every ancestor's. Another namespace can still rename or remove it, which detaches the
+    mount, but only with write on the folder that holds it, and the owner and write tests above
+    still judge every one of those folders. Overlay's own revalidation never answers that a
+    dentry is stale, so a change to a lower layer, even one on NFS, does not detach the mount
+    either; NFS and CIFS can, so their findings are never dropped. A link on the overlay, or a
+    folder there off the way down to the mount point, is not pinned, so it keeps the finding.
+    Each object below the mount point is judged on its own mount as before."""
     trusted = frozenset({0} if euid == 0 else {0, euid})
     engine = f"uid {euid}"
     if not path.startswith("/"):
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
     findings: list[ChainFinding] = []
     fs_seen: set[str] = set()
+    # Per overlay mount point: its finding, and each object the walk read on it (the
+    # mount-boundary rule in the docstring).
+    overlays: dict[str, tuple[ChainFinding, set[str]]] = {}
+
+    def note_overlay(obj: str, mounted: tuple[str, str] | None) -> None:
+        if mounted is not None and mounted[0] in overlays:
+            overlays[mounted[0]][1].add(obj)
+
+    def cross(obj: str, parent: str) -> None:
+        """Drop each overlay finding the mount-boundary rule clears at ``obj``."""
+        mounted = fstype_fn(obj) if overlays else None
+        if mounted is None or mounted[0] != obj or mounted[1] not in POSIX_TRUSTED_FS:
+            return
+        under = fstype_fn(parent)
+        if under is None or under[1] != "overlay":
+            return
+        for point, (finding, read) in list(overlays.items()):
+            if all(o == "/" or obj.startswith(o.rstrip("/") + "/") for o in read):
+                findings.remove(finding)
+                fs_seen.discard(point)
+                del overlays[point]
 
     def visit(obj: str, st: PosixStat, kind: str) -> None:
         owned = _posix_owner_finding(obj, st, kind, trusted)
@@ -1230,17 +1266,18 @@ def posix_path_verdict(
                 )
         elif mounted[1] not in POSIX_TRUSTED_FS and mounted[0] not in fs_seen:
             fs_seen.add(mounted[0])
-            findings.append(
-                ChainFinding(
-                    mounted[0],
-                    DIRECTORY,
-                    False,
-                    f"it is a {mounted[1]} mount, whose owners and mode bits this check cannot vouch "
-                    "for",
-                    mount=True,
-                    fstype=mounted[1],
-                )
+            finding = ChainFinding(
+                mounted[0],
+                DIRECTORY,
+                False,
+                f"it is a {mounted[1]} mount, whose owners and mode bits this check cannot vouch for",
+                mount=True,
+                fstype=mounted[1],
             )
+            findings.append(finding)
+            if mounted[1] == "overlay":
+                overlays[mounted[0]] = (finding, set())
+        note_overlay(obj, mounted)
 
     todo = _posix_names(path)
     cur = "/"
@@ -1304,6 +1341,8 @@ def posix_path_verdict(
             findings.append(ChainFinding(child, PATH, False, f"it could not be read: {missing}"))
             break
         if stat.S_ISLNK(child_st.mode):
+            # A link sits on its folder's mount, and nothing pins it there.
+            note_overlay(child, fstype_fn(cur))
             hops += 1
             if hops > MAX_LINK_HOPS:
                 findings.append(
@@ -1323,6 +1362,7 @@ def posix_path_verdict(
                 break
             todo = _posix_names(target) + todo
             continue
+        cross(child, cur)
         if stat.S_ISDIR(child_st.mode):
             visit(child, child_st, DIRECTORY)
             cur, cur_st = child, child_st

@@ -1814,6 +1814,13 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
             f"such as a root-owned 755 folder like {_POSIX_FOLDER}, whose whole path is on mounts "
             "the check trusts. That location must still pass every other check."
         )
+    elif mount.fstype == "overlay":
+        lines += [
+            f"A copy on {_OVERLAY_MOUNT_PASSES}, and if it passes every other check.",
+            "A copy left on the overlay clears the missing entry but not the mount finding, and "
+            "an anchor read again by path cannot pass at enforce there.",
+            f"For a copy left on the overlay, {pin}.",
+        ]
     elif mount.path == "/":
         kind = mount.fstype or "unread mount table"
         lines += [
@@ -1843,6 +1850,13 @@ def _ps_quote(text: str) -> str:
 _POSIX_FOLDER = "/etc/messagefoundry/"
 _OVERLAY_NOTE = (
     "the overlay note under 'Residuals / gotchas' in docker/README.md, in the MessageFoundry source"
+)
+#: Where an anchor can pass under an overlay: ``anchor_path.posix_path_verdict``'s mount-boundary
+#: rule (follow-up to vault BACKLOG #8390 item 31).
+_OVERLAY_MOUNT_PASSES = (
+    "a mount of its own that the check trusts, mounted on the overlay, such as a container's "
+    "volume or host-folder mount, can pass, if its path reaches that mount through folders alone, "
+    "with no link or '..' on the overlay, and those folders pass"
 )
 
 
@@ -1894,9 +1908,10 @@ def _mount_fix(
     no definite finding (``path_ok`` is not ``False``), and not where ``offer_pin`` is off, as for
     a path that continues past a file."""
     kind = mount.fstype or "unread mount table"
+    reach = "an anchor on that overlay" if kind == "overlay" else "any anchor below that mount"
     lines = [
         f"The check cannot vouch for the mount at {mount.path!r} ({kind}), so it cannot settle "
-        "any anchor below that mount.",
+        f"{reach}.",
         *fixes,
     ]
     if offer_pin and verdict.path_ok is not False and spec.loads_verified_bytes:
@@ -1910,6 +1925,7 @@ def _mount_fix(
     if mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
     if mount.fstype == "overlay":
+        lines.append(f"An anchor on {_OVERLAY_MOUNT_PASSES}.")
         lines.append(f"For an overlay mount, {_OVERLAY_NOTE}, says more.")
     return lines
 
@@ -3520,8 +3536,10 @@ def _transient_read_fault(exc: OSError | ValueError) -> bool:
     open whatever the network does. On POSIX a share can read as either, depending on the owners
     and mode bits along its path (:func:`~messagefoundry.auth.anchor_path.anchor_path_verdict`),
     and so can at least a local disk of a type outside
-    :data:`~messagefoundry.auth.anchor_path.POSIX_TRUSTED_FS`, such as ZFS, vfat or exfat, any
-    overlay mount, whatever its layers (vault BACKLOG #8390 item 31), and any host without
+    :data:`~messagefoundry.auth.anchor_path.POSIX_TRUSTED_FS`, such as ZFS, vfat or exfat, a
+    path on an overlay mount, whatever its layers (vault BACKLOG #8390 item 31), unless the
+    mount-boundary rule in :func:`~messagefoundry.auth.anchor_path.posix_path_verdict` clears
+    it, and any host without
     ``/proc/self/mountinfo``. On Windows a path that reaches a share or a mapped
     network drive reads as indeterminate, unless the walk already found an object others can
     write, which reads as insecure; so does at least a local volume that is not NTFS or ReFS.

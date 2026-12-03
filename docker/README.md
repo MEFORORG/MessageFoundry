@@ -86,9 +86,7 @@ Two things undo this, and the engine refuses or reports each:
   reports `startup_directory_writable` when its account can write there.
 
 `GET /security/posture` carries the reading in its `interpreter` block. The `docker-smoke` CI leg
-is written to read it off a running container and try the write, but until the follow-up in
-[the overlay note under Residuals / gotchas](#residuals--gotchas) lands its engine would refuse at
-start, so no CI job makes either check, and no CI job exercises an enforcing container start. What each entry means is in
+is written to read it off a running container and try the write. What each entry means is in
 [`docs/SECURITY-LOOSENING.md`](../docs/SECURITY-LOOSENING.md#interpreter_not_isolated-startup_code_unexpected-and-startup_directory_writable-what-runs-in-the-interpreter-before-the-engine-does).
 
 ## Configuration — bake it in (recommended) or mount it carefully
@@ -307,34 +305,39 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
 - **Never bake `MEFOR_ALLOW_INSECURE_TLS`.** It is a dev / trusted-lab switch;
   [the escape hatch](../docs/DEPLOYMENT.md#the-mefor_allow_insecure_tls-escape-hatch) says what it
   means.
-- **An enforcing PHI start would refuse on first deployment where `/` is
-  an overlay mount** (vault BACKLOG #8390 item 31), as it is in nearly every Docker or Kubernetes
-  container, and on any other host whose `/` mounts as overlay. That holds until a follow-up
-  lands: a follow-up ledger row for judging overlay only above a mount boundary when the anchor's
-  own mount is trusted, not yet numbered. At `[security].enforcement = warn` the engine starts, but that
-  dial is not scoped to this check: it downgrades the serve-gate refusals to warnings, at least
-  the cleartext off-box bind, open-egress and single-factor-at-exposure ones, and honours
-  `--allow-insecure-bind` and `MEFOR_ALLOW_INSECURE_TLS` again (`security_loosenings()`, and
-  `enforcement = warn` in [SECURITY-LOOSENING.md](../docs/SECURITY-LOOSENING.md)), so it is no
-  substitute for the follow-up. The rest of this bullet is why. The Linux path check reads the file system type of every
-  directory from `/` down, and does not vouch for overlay (the `POSIX_TRUSTED_FS` comment in
-  `messagefoundry/auth/anchor_path.py` says why). So no anchor there can pass. A file the
-  engine cannot read is refused first, in either mode. Of the files it reads, at least these have
-  a definite finding: one where another account owns the file or a folder on its path, one whose
-  path others can write, an entry missing from a shared sticky folder such as `/tmp`, and a type
-  or write-bit finding on a file the path continues past. At `enforce` each of those is refused
-  whatever the pin; at `warn` each only warns.
+- **Keep trust anchors on a mount of their own, not baked into an overlay `/`** (vault BACKLOG
+  #8390 item 31 and its follow-up). The Linux path check does not vouch for an overlay mount (the
+  `POSIX_TRUSTED_FS` comment in `messagefoundry/auth/anchor_path.py` says why), and `/` is one in
+  nearly every Docker or Kubernetes container, so a file the image itself carries, such as a trust
+  file baked under `/config/pki/` in a config-baked image, answers *could not settle*, and moving
+  it elsewhere on the overlay does not clear that. An anchor on a mount of its own whose type the
+  check trusts, such as a Docker bind mount or volume on an ext4 or xfs host disk, or a Kubernetes
+  Secret volume (tmpfs), can pass: inside the container's mount namespace the kernel refuses to
+  rename or remove a mount point, so the overlay folders above it only hold the way down, and the
+  check judges them by owner and mode bits alone (the mount-boundary rule in `posix_path_verdict`).
+  The path must reach that mount through folders alone, with no link or `..` on the overlay, and
+  every folder from `/` down must still pass the check's owner and write-bit tests. A config-baked image's `/config/pki/` is on the overlay, so the deployment steps
+  above that bake trust files there meet the refusal at `enforce`; mount those files instead.
+  `./config` in [`compose.yaml`](compose.yaml) is already a bind mount. At
+  `[security].enforcement = warn` the engine starts, but that dial is not scoped to this check: it
+  downgrades the serve-gate refusals to warnings, at least the cleartext off-box bind, open-egress
+  and single-factor-at-exposure ones, and honours `--allow-insecure-bind` and
+  `MEFOR_ALLOW_INSECURE_TLS` again (`security_loosenings()`, and `enforcement = warn` in
+  [SECURITY-LOOSENING.md](../docs/SECURITY-LOOSENING.md)), so it is no substitute for mounting the
+  anchors. A file the engine cannot read is refused first, in either mode. Of the files it reads, at
+  least these have a definite finding: one where another account owns the file or a folder on its
+  path, one whose path others can write, an entry missing from a shared sticky folder such as
+  `/tmp`, and a type or write-bit finding on a file the path continues past. At `enforce` each of
+  those is refused whatever the pin; at `warn` each only warns.
   [How the trust-anchor path check judges a POSIX path](../docs/CONNECTIONS.md#how-the-trust-anchor-path-check-judges-a-posix-path)
-  states the last two, with the fix for each and where no location passes. A file it reads with
-  no definite finding still answers *could not settle*, even one on a bind-mounted ext4 volume,
-  and moving the file does not clear it. For that uncertain result only, `enforce`
-  refuses it, unless the refusal offers a pin, naming the setting and the file's digest, and you
-  set that pin; check the digest against the CA first. An anchor the engine reads again by path
-  (`loads_verified_bytes=False` in `messagefoundry/auth/trust_anchors.py`) takes no pin escape, so
-  at `enforce` it cannot be used there. That includes `[logging].forward_tls_ca_file`, and an
-  enforcing PHI start needs verified-TLS log forwarding, which needs that file. The deployment
-  steps above that put trust files under `/config/pki/` meet this refusal. Derived from the code,
-  not measured on a running container.
+  states the last two, with the fix for each and where no location passes. For a file left on the
+  overlay, `enforce` refuses the *could not settle* answer unless the refusal offers a pin, naming
+  the setting and the file's digest, and you set that pin; check the digest against the CA first. An
+  anchor the engine reads again by path (`loads_verified_bytes=False` in
+  `messagefoundry/auth/trust_anchors.py`) takes no pin escape, so at `enforce` it must be on a
+  mount of its own. That includes `[logging].forward_tls_ca_file`, which an enforcing PHI start
+  needs for verified-TLS log forwarding. The `docker-smoke` CI leg starts at `enforce` with that
+  file on a bind mount.
 - **Cert-expiry monitor skips `env()`-referenced cert paths.** Use literal paths for any cert you want the
   built-in expiry alert to watch (the `[api]` cert is always literal and covered).
 - **In-engine TLS revocation is delegated** (ADR 0002). For enforced revocation use Topology B with an
@@ -346,6 +349,5 @@ The `docker-smoke` job in [`.github/workflows/ci.yml`](../.github/workflows/ci.y
 and a baked test image ([`smoke/`](smoke/)), serves it loopback + signed in, sends one synthetic ADT^A01
 over MLLP, asserts it finalizes to **PROCESSED** (not merely RECEIVED), and verifies a graceful
 `docker stop`. It is the engine's first non-Windows runtime gate. Its container's `/` is an
-overlay mount and it starts at `enforce`, so it would read red at the start until the follow-up
-in [the overlay note under Residuals / gotchas](#residuals--gotchas) lands, and its later steps
-check nothing until then.
+overlay mount and it starts at `enforce`, with its log-forwarding CA on a bind mount, as
+[the overlay note under Residuals / gotchas](#residuals--gotchas) says an enforcing start needs.
