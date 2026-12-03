@@ -454,6 +454,13 @@ def test_an_unavailable_probe_never_claims_a_live_session(repo: Path, tmp_path: 
 # --------------------------------------------------------------------------------------------------
 
 
+def plant_live_session(tmp_path: Path, cwd: Path) -> None:
+    """A session placed in ``cwd``: this test process, whose pid is running, with no ``startedAt``."""
+    record = {"cwd": str(cwd), "pid": os.getpid(), "sessionId": "planted-live-session"}
+    sessions = tmp_path / "fakehome" / ".claude" / "sessions"
+    (sessions / f"{os.getpid()}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
 def other_repo_holding(repo: Path, tmp_path: Path, key: str) -> Path:
     """A checkout of a DIFFERENT repository holding ``key``, with a session placed in it.
 
@@ -471,9 +478,7 @@ def other_repo_holding(repo: Path, tmp_path: Path, key: str) -> Path:
     # The route by which one registry holds another repository's worktree: without this key the
     # claim would be written to the other repository's own registry and never listed here.
     git(other, "config", "mefor.claimsRoot", str(repo))
-    record = {"cwd": str(other), "pid": os.getpid(), "sessionId": "planted-live-session"}
-    sessions = tmp_path / "fakehome" / ".claude" / "sessions"
-    (sessions / f"{os.getpid()}.json").write_text(json.dumps(record), encoding="utf-8")
+    plant_live_session(tmp_path, other)
     assert claim(repo, "-Take", key, "-AsWorktree", str(other), "-Note", "n").returncode == 0
     return other
 
@@ -513,13 +518,13 @@ def test_a_probe_answering_for_the_wrong_repository_reads_present_never_unoccupi
     assert "A DIRECTORY, NOT A SESSION" not in proc.stdout
 
 
-def test_an_answer_listing_the_holder_only_by_another_case_reads_present(
+def test_an_answer_listing_the_holder_by_another_case_of_the_same_directory_counts(
     repo_with_occupancy: Path, tmp_path: Path
 ) -> None:
-    """On a case-sensitive filesystem that spelling is another repository's directory.
+    """BACKLOG #5870: a case-only rename leaves git's listing and the claim spelled differently.
 
-    The stub stands in for that volume: the listing differs from the holder by case alone, which is
-    all the comparison sees.
+    This file runs only on Windows, whose temporary directories are case-insensitive, so the
+    upper-cased listing names the holder's own directory and its answer counts.
     """
     peer_holding(repo_with_occupancy, tmp_path, "k")
     append_to_probe(
@@ -528,6 +533,86 @@ def test_an_answer_listing_the_holder_only_by_another_case_reads_present(
         "  [pscustomobject]@{ Available = $true; Sessions = @();\n"
         "    Worktrees = @([pscustomobject]@{ Path = $Repo.ToUpperInvariant() }) } }",
     )
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "DIRECTORY ONLY" in out, out
+    assert "OCCUPANCY UNKNOWN" not in out, out
+
+
+def test_a_live_session_in_a_holder_listed_by_another_case_reads_occupied(
+    repo_with_occupancy: Path, tmp_path: Path
+) -> None:
+    """The row's own case: a session in that directory must read as a session, not as unknown."""
+    plant_live_session(tmp_path, peer_holding(repo_with_occupancy, tmp_path, "k"))
+    append_to_probe(
+        repo_with_occupancy,
+        "$script:RealProbe = ${function:Get-WorktreeOccupancy}\n"
+        "function Get-WorktreeOccupancy { param([string]$Repo)\n"
+        "  $o = & $script:RealProbe -Repo $Repo\n"
+        "  foreach ($w in @($o.Worktrees)) { $w.Path = $w.Path.ToUpperInvariant() }\n"
+        "  $o }",
+    )
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "LIVE SESSION in the holder" in out, out
+    assert "OCCUPANCY UNKNOWN" not in out, out
+    proc = claim(repo_with_occupancy, "-Take", "k", "-Note", "mine now")
+    assert proc.returncode != 0, "an occupied holder must still block a take"
+
+
+def test_a_listing_equal_to_the_holder_only_by_culture_is_not_the_holder(
+    repo_with_occupancy: Path, tmp_path: Path
+) -> None:
+    """THE POLARITY RULE. A name with a soft hyphen in it is another directory on disk.
+
+    PowerShell's culture comparison calls the two names equal; only an ordinal one tells them apart.
+    The other directory is made, so the listing names one that exists and only the comparison can
+    keep the two apart.
+    """
+    peer_holding(repo_with_occupancy, tmp_path, "k")
+    (tmp_path / "peer-w\u00adt").mkdir()
+    append_to_probe(
+        repo_with_occupancy,
+        "function Get-WorktreeOccupancy { param([string]$Repo)\n"
+        "  $p = $Repo.TrimEnd('/', '\\').Insert($Repo.TrimEnd('/', '\\').Length - 1, [string][char]0xAD)\n"
+        "  [pscustomobject]@{ Available = $true; Sessions = @();\n"
+        "    Worktrees = @([pscustomobject]@{ Path = $p }) } }",
+    )
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "DIRECTORY ONLY" not in out, out
+    assert "OCCUPANCY UNKNOWN" in out, out
+
+
+def test_a_listing_in_another_case_on_a_case_sensitive_directory_is_not_the_holder(
+    repo_with_occupancy: Path, tmp_path: Path
+) -> None:
+    """THE POLARITY RULE on a case-sensitive directory, where the two spellings are two directories.
+
+    Skipped where this host cannot mark a directory case-sensitive. Both the stale spelling and a
+    different directory under it must read `present`.
+    """
+    cs = tmp_path / "cs"
+    cs.mkdir()
+    marked = subprocess.run(
+        ["fsutil.exe", "file", "setCaseSensitiveInfo", str(cs), "enable"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if marked.returncode != 0:
+        pytest.skip("this host cannot mark a directory case-sensitive")
+    holder = cs / "peer-wt"
+    git(repo_with_occupancy, "worktree", "add", "-q", "-b", "cs-branch", str(holder))
+    assert claim(holder, "-Take", "k", "-Note", "n").returncode == 0
+    append_to_probe(
+        repo_with_occupancy,
+        "function Get-WorktreeOccupancy { param([string]$Repo)\n"
+        "  $p = (Split-Path $Repo -Parent) + '/PEER-WT'\n"
+        "  [pscustomobject]@{ Available = $true; Sessions = @();\n"
+        "    Worktrees = @([pscustomobject]@{ Path = $p }) } }",
+    )
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "DIRECTORY ONLY" not in out, out
+    assert "OCCUPANCY UNKNOWN" in out, out
+    (cs / "PEER-WT").mkdir()
     out = claim(repo_with_occupancy, "-List").stdout
     assert "DIRECTORY ONLY" not in out, out
     assert "OCCUPANCY UNKNOWN" in out, out

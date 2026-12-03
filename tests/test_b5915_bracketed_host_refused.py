@@ -21,6 +21,7 @@ from pydantic import ValidationError
 
 from messagefoundry.config.models import ConnectorType, Destination, Source
 from messagefoundry.config.settings import EgressSettings, InboundSettings, LoggingSettings
+from messagefoundry.config.tls_policy import HopPosture
 from messagefoundry.config.wiring import WiringError, load_config
 from messagefoundry.hostlist import host_is_bracketed
 from messagefoundry.pipeline.wiring_runner import build_check_registry
@@ -123,8 +124,13 @@ outbound("OB_V6", MLLP(host={host}, port=2575))
 def _build_check(tmp_path: Path, host_expr: str, env_values: dict[str, Any]) -> None:
     (tmp_path / "ob_v6.py").write_text(_MODULE.format(host=host_expr), encoding="utf-8")
     registry = load_config(tmp_path, allow_empty=True)
+    # A non-enforcing posture, as serve stamps at [security].enforcement = warn: unstamped, an off-box cleartext hop is refused at construction (BACKLOG #4527).
     build_check_registry(
-        registry, inbound_bind_host="127.0.0.1", env_values=env_values, egress=_OPEN
+        registry,
+        inbound_bind_host="127.0.0.1",
+        env_values=env_values,
+        egress=_OPEN,
+        posture=HopPosture(enforcing=False),
     )
 
 

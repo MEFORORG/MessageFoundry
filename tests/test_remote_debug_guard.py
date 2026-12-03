@@ -18,7 +18,6 @@ Every other arm has a control too, named in its test.
 from __future__ import annotations
 
 import ast
-import inspect
 import io
 import json
 import logging
@@ -718,9 +717,9 @@ def _quiet_wrappers() -> int:
     """How many of the install's quiet wrappers stand on ``sys.unraisablehook``, one inside the
     next."""
     count, hook = 0, sys.unraisablehook
-    while getattr(hook, "__qualname__", "") == "_without_own_refusals.<locals>.hook":
+    while isinstance(hook, remotedebug.QuietUnraisableHook):
         count += 1
-        hook = inspect.getclosurevars(hook).nonlocals["previous"]
+        hook = hook.__wrapped__
     return count
 
 
@@ -1554,9 +1553,9 @@ for _ in range(builds):
 read_while_cut = remotedebug.remote_debug_posture().guard_installed
 
 wrappers, hook = 0, sys.unraisablehook
-while getattr(hook, "__qualname__", "") == "_without_own_refusals.<locals>.hook":
+while isinstance(hook, remotedebug.QuietUnraisableHook):
     wrappers += 1
-    hook = hook.__closure__[hook.__code__.co_freevars.index("previous")].cell_contents
+    hook = hook.__wrapped__
 
 
 class Unraisable:

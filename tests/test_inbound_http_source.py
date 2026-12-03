@@ -1269,9 +1269,10 @@ def test_build_response_carries_the_browser_safety_baseline() -> None:
     echoes a downstream partner's Content-Type verbatim beside partner-supplied bytes — so it can
     serve a partner-derived `text/html` document over this listener's own TLS.
 
-    Driven through the chokepoint every one of the twelve call sites feeds, with the negative control
+    Driven through the chokepoint the listener's final answers feed, with the negative control
     beside it: a name NOT in the baseline is absent from the same bytes, so this is evidence about the
-    baseline rather than about the instrument."""
+    baseline rather than about the instrument. The interim 100 Continue does not pass through it;
+    tests/test_inbound_http_expect_continue.py pins its baseline."""
     out = build_response(200, "<p>hi</p>", content_type="text/html")
     for name, value in _BASELINE_RESPONSE_HEADERS:
         assert f"\r\n{name}: {value}\r\n".encode() in out, name

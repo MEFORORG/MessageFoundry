@@ -1591,8 +1591,9 @@ time validating. When every worker is busy for the whole timeout, the validate n
 `pipeline/wiring_runner.py`. "Began" is decided when the timeout fires, not when the listener gets
 round to handling it. The run carries the timeout's deadline, read from the event loop's own clock
 (`loop.time()`) just before the timeout's timer is set from the same expression, so on asyncio's own
-loops, where that clock is `time.monotonic()`, the deadline is never the later of the two. On uvloop,
-which runs the engine on CPython outside Windows, the loop's clock is libuv's millisecond loop time;
+loops, where that clock is `time.monotonic()`, the deadline is never the later of the two. On uvloop
+(which `serve`'s uvicorn runs the engine on wherever uvloop is installed; the `uvloop` marker in
+[`pyproject.toml`](../../pyproject.toml) says where that is), the loop's clock is libuv's millisecond loop time;
 that it shares `time.monotonic()`'s base, and that libuv rounds the timer by under a millisecond, are
 read from the libraries' design and were not measured. The worker, as its first act and under the run's lock, checks the deadline and whether the
 listener abandoned the run: if either holds, it records the run as not begun and returns without
@@ -1742,6 +1743,11 @@ decoded-text, streaming-detach and strict-timeout arms. The parse and strict-fai
   as `undefined`, to the same row; it used to raise there, before the hand-off, so no row was
   written and the file was retried on every scan. What each source does is listed once in
   [`docs/CONNECTIONS.md`](../CONNECTIONS.md#an-inbound-encoding-follows-one-rule-on-every-source).
+  Since BACKLOG #6400 the remote-file source fails to build on a value that is not a string or a
+  string naming no usable text codec, so this bullet's account of it predates that change. A `str`
+  subclass whose `str()` names no codec, such as a `(str, Enum)` member, still builds: on a text
+  content type the source refuses it at start, and on a binary or `dicom` type it runs.
+  `messagefoundry check` does not run that start-time step.
 
 **MLLP's split for a streaming-detach budget is settled.** A body alone over the whole in-flight
 budget is over-size, answered `413` on the receipt path and `AR` on MLLP, and only a budget held by

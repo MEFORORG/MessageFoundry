@@ -34,6 +34,7 @@ import csv
 import io
 import sys
 import types
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -290,8 +291,54 @@ _SKIP_DIRS = {
 }
 
 
+#: Every module name ``_parsed_writer_site_in`` can fire on. It returns True only after an
+#: ``import`` or ``from ... import`` of ``csv`` or of a root in ``_SPREADSHEET_LIBS``, so a module
+#: whose source never spells one of these names cannot be a site. A trigger added to the parse that
+#: is NOT such an import (a string argument, a method call such as ``to_excel``) must widen
+#: ``_could_be_a_writer_site`` too, or the skip hides it.
+_WRITER_MODULE_NAMES = frozenset({"csv"} | _SPREADSHEET_LIBS)
+
+
+def _could_be_a_writer_site(source: str) -> bool:
+    """False only when ``_parsed_writer_site_in(source)`` is certain to be False, so the gate can
+    skip parsing that module.
+
+    WHY: before this skip the gate's walk parsed every one of about 2,900 modules, and took 25 to
+    45 s on the CI test legs (``--durations`` in the merge-queue logs of 2026-12-02). On a loaded
+    ubuntu runner that crossed the leg's per-test ``--timeout`` (ci.yml's ``pytest_timeout``
+    matrix), and the thread-method timeout ends the worker with ``os._exit``, which xdist reports
+    as a crashed worker and the merge queue as a red entry.
+
+    Sound for at least these reasons. An import names its module by identifiers, never by a string
+    or an escape, so an ASCII spelling of the name appears in the source as written. The one other
+    way to write the name is a character the parser folds under NFKC (identifiers are
+    NFKC-normalized) to ASCII identifier characters, such as a fullwidth letter, and any such
+    character sends the module to the parser. A character whose NFKC form is not all ASCII cannot
+    be part of an identifier that folds to one of these all-ASCII names, and a pure-ASCII source
+    holds no character that folds."""
+    if any(name in source for name in _WRITER_MODULE_NAMES):
+        return True
+    if source.isascii():
+        return False
+    for ch in set(source):
+        if ch.isascii():
+            continue
+        folded = unicodedata.normalize("NFKC", ch)
+        if folded.isascii() and any(c.isalnum() or c == "_" for c in folded):
+            return True
+    return False
+
+
 def _spreadsheet_writer_sites_in(source: str) -> bool:
-    """Whether ``source`` constructs a ``csv`` writer or imports a spreadsheet library (AST, not grep).
+    """Whether ``source`` constructs a ``csv`` writer or imports a spreadsheet library.
+
+    The answer is the parse's (``_parsed_writer_site_in``, AST, not grep). A text check
+    (``_could_be_a_writer_site``) only skips parsing a module the parse could never flag."""
+    return _could_be_a_writer_site(source) and _parsed_writer_site_in(source)
+
+
+def _parsed_writer_site_in(source: str) -> bool:
+    """``_spreadsheet_writer_sites_in``'s answer from the parse alone, with no skip.
 
     The ``csv`` binding is resolved **per module** first. Matching only ``ast.Attribute`` on the
     literal name ``csv`` — as this gate first did — walks straight past ``import csv as _csv`` (a
@@ -414,27 +461,63 @@ def test_the_runbook_hook_recorded_as_read_only_writes_no_workbook() -> None:
     assert "load_workbook(io.BytesIO(data), read_only=True, data_only=True)" in source, rel
 
 
+#: Sources the gate must flag, one vector per bypass the attribute-only matcher had.
+_FLAGGED_SOURCES = (
+    "import csv\ncsv.writer(f)\n",
+    "import csv as _csv\n_csv.writer(f)\n",
+    "import csv as _csv\n_csv.DictWriter(f, fieldnames=[])\n",
+    "from csv import writer\nwriter(f)\n",
+    "from csv import DictWriter as DW\nDW(f, fieldnames=[])\n",
+    "import openpyxl\nopenpyxl.Workbook()\n",
+    "from openpyxl import load_workbook\nload_workbook(p)\n",
+    "def f():\n    import xlsxwriter\n    return xlsxwriter\n",
+)
+
+#: Sources the gate must flag although no name in ``_WRITER_MODULE_NAMES`` appears in them as
+#: written: each spells its module name with one character the parser folds to ASCII under NFKC
+#: (a fullwidth c or o), so only the NFKC branch of the skip keeps them.
+_NFKC_FLAGGED_SOURCES = (
+    "import \N{FULLWIDTH LATIN SMALL LETTER C}sv as w\nw.writer(f)\n",
+    "from \N{FULLWIDTH LATIN SMALL LETTER C}sv import writer\nwriter(f)\n",
+    "import \N{FULLWIDTH LATIN SMALL LETTER O}penpyxl\n",
+)
+
+
 def test_the_writer_gate_sees_every_binding_of_the_csv_module() -> None:
-    # Anti-vacuity for the gate above, one vector per bypass the attribute-only matcher had. The
-    # aliased-import form is not hypothetical: it is already used in tests/test_acceptance_framework.py.
-    for source in (
-        "import csv\ncsv.writer(f)\n",
-        "import csv as _csv\n_csv.writer(f)\n",
-        "import csv as _csv\n_csv.DictWriter(f, fieldnames=[])\n",
-        "from csv import writer\nwriter(f)\n",
-        "from csv import DictWriter as DW\nDW(f, fieldnames=[])\n",
-        "import openpyxl\nopenpyxl.Workbook()\n",
-        "from openpyxl import load_workbook\nload_workbook(p)\n",
-        "def f():\n    import xlsxwriter\n    return xlsxwriter\n",
-    ):
+    # Anti-vacuity for the gate above. The aliased-import form is not hypothetical: it is already
+    # used in tests/test_acceptance_framework.py.
+    for source in _FLAGGED_SOURCES + _NFKC_FLAGGED_SOURCES:
         assert _spreadsheet_writer_sites_in(source), source
     # ...and does not fire on a csv READER, a same-named attribute on something else, or a shadow.
+    # The parse is asked directly as well: the pre-parse skip alone already drops the last two, so
+    # without it they would not test the parse's binding logic.
     for source in (
         "import csv\ncsv.reader(f)\n",
         "import shapefile\nshapefile.writer(f)\n",
         "from mymod import writer\nwriter(f)\n",
     ):
         assert not _spreadsheet_writer_sites_in(source), source
+        assert not _parsed_writer_site_in(source), source
+
+
+def test_the_pre_parse_skip_keeps_every_module_the_parse_flags() -> None:
+    # The skip must keep every module the parse alone flags, so it never hides a writer.
+    for source in _FLAGGED_SOURCES + _NFKC_FLAGGED_SOURCES:
+        assert _parsed_writer_site_in(source), source  # the control: the parse flags it
+        assert _could_be_a_writer_site(source), source
+    # The NFKC vectors reach the NFKC branch: the ASCII names are absent from them.
+    for source in _NFKC_FLAGGED_SOURCES:
+        assert not any(name in source for name in _WRITER_MODULE_NAMES), source
+    # ...and it does skip a module that names no writer library, including one whose only non-ASCII
+    # characters fold to no identifier character (an em dash, and an ellipsis that folds to three
+    # full stops), so the skip is not vacuous.
+    for source in (
+        "import json\njson.dumps(x)\n",
+        "# a comment \N{EM DASH} with a dash\nimport os\n",
+        "x = 1  # wait\N{HORIZONTAL ELLIPSIS}\n",
+    ):
+        assert not _parsed_writer_site_in(source), source
+        assert not _could_be_a_writer_site(source), source
 
 
 # --- the XLSX half ("or other spreadsheet formats") --------------------------

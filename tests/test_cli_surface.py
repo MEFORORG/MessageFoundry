@@ -268,6 +268,8 @@ def test_building_the_parser_installs_nothing(monkeypatch: pytest.MonkeyPatch) -
         (cli_common, "harden_console_streams"),
         (last_resort, "install_excepthook"),
         (last_resort, "install_thread_excepthook"),
+        (last_resort, "install_unraisablehook"),
+        (last_resort, "install_process_hooks"),
         (logging_setup, "configure_stderr_logging"),
         (cli_common, "configure_stderr_logging"),
     ):

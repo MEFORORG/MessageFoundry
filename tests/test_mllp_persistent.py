@@ -857,7 +857,7 @@ def test_factory_carries_persistence_knobs_and_defaults() -> None:
             name="o",
             type=ConnectorType.MLLP,
             settings=MLLP(
-                host="h",
+                host="127.0.0.1",  # an unstamped off-box cleartext hop is refused (BACKLOG #4527)
                 port=1,
                 persistent=False,
                 idle_timeout_seconds=0,

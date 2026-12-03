@@ -98,8 +98,9 @@ def test_an_empty_reply_from_is_refused() -> None:
 def test_a_non_positive_budget_is_refused(knob: str, bad: float) -> None:
     # Both bound a BLOCKED HTTP turn. Zero or negative is not "no timeout", it is a turn that cannot
     # succeed — and an operator writing 0 almost certainly means "unbounded", which is worse.
+    kwargs: dict[str, Any] = {knob: bad}
     with pytest.raises(WiringError, match="positive number of seconds"):
-        Http(port=8080, reply_from="OB_PARTNER", **{knob: bad})
+        Http(port=8080, reply_from="OB_PARTNER", **kwargs)
 
 
 def test_the_status_choices_are_closed() -> None:

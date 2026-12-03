@@ -547,8 +547,8 @@ async def test_a_seal_refused_row_is_a_423_on_the_route(
     async def refused(_uid: str) -> Any:
         raise UserSealRefused(USER_SEAL_REFUSED)
 
-    # Only change_password reads through checked_user on this route; the gate and the
-    # current-password check read through _load_user, so they still pass.
+    # The gate reads through _load_user, so it still passes; the current-password check's first
+    # read is checked_user, so the refusal is answered there, with nothing set (BACKLOG #8262).
     monkeypatch.setattr(service, "checked_user", refused)
     try:
         r = await _post_change(c, headers)
@@ -567,6 +567,8 @@ async def test_an_outage_is_a_503_on_the_route(
     async def outage(_uid: str) -> Any:
         raise TransitSealUnavailableError()
 
+    # As above, answered at the current-password check's first read (BACKLOG #8262); the change's
+    # own write refusals are answered on the route in tests/test_b8262_password_change_seal_reads.py.
     monkeypatch.setattr(service, "checked_user", outage)
     try:
         r = await _post_change(c, headers)

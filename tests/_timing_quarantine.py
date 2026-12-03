@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""The one Python reader of ``tests/timing_quarantine.txt`` (ci.yml's job also reads it in shell).
+"""The Python reader of ``tests/timing_quarantine.txt`` that decides which tests CI runs.
+
+At least ci.yml's job, ``py314-latest-canary.yml`` and ``py315-canary.yml`` also read the file in
+shell. ``scripts/ci/flake_census.py`` has a second, looser
+Python reader, ``fallback_quarantine_ids``, used only where pytest is absent and only for its report:
+it does not check the format strictly and has no effect on which tests CI runs.
 
 ``tests/conftest.py`` applies the ``timing_quarantine`` marker from it, and
 ``tests/test_timing_quarantine.py`` pins it against the tree and against ci.yml. Both import this

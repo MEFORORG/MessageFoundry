@@ -118,10 +118,36 @@ def test_assert_delivery_classifies_the_refusal() -> None:
     assert f"{REMOTE}:5000" in str(refused.value)
 
 
+def test_assert_delivery_classifies_an_unstamped_refusal_too() -> None:
+    """An unstamped guard refuses since BACKLOG #4527, and that refusal is the same lane-stopping
+    configuration fault, carrying the missing-posture cause, not an internal error that would
+    dead-letter row by row (BACKLOG #5719)."""
+    unstamped = InsecureHopGuard(
+        host=REMOTE,
+        port=5000,
+        cell="test outbound",
+        description="cleartext egress",
+        attested=False,
+        attested_reason=None,
+        posture=None,
+        connection="OB_X",
+    )
+    with pytest.raises(NegativeAckError) as refused:
+        unstamped.assert_delivery(connector="MLLP")
+    _assert_config_fault(refused.value, "MLLP")
+    assert "no hop posture was stamped" in str(refused.value)
+
+
 @pytest.mark.parametrize(
     ("host", "posture"),
-    [(REMOTE, None), (LOOPBACK, HopPosture(enforcing=True))],
-    ids=["unstamped", "loopback"],
+    # An unstamped posture refuses since BACKLOG #4527, so the silent remote arm is a non-enforcing
+    # instance's, which warns at construction and crosses at send.
+    [
+        (REMOTE, HopPosture(enforcing=False)),
+        (LOOPBACK, HopPosture(enforcing=True)),
+        (LOOPBACK, None),
+    ],
+    ids=["non_enforcing", "loopback", "unstamped_loopback"],
 )
 def test_assert_delivery_is_silent_where_assert_send_is(
     host: str, posture: HopPosture | None

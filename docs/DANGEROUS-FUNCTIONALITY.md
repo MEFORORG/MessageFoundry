@@ -55,9 +55,9 @@ on its own.
 |---|---|---|---|
 | 1 | Executing your Python | Routers and Handlers | In-process, no isolation |
 | 2 | Loading config by file path | Config loader | Loads every non-`_` module it finds |
-| 3 | Loading a module by name or path | Two provider seams, the publish guard's scanner, the child-process bootstrap | Seams: off unless you name an external provider. Bootstrap, engine: only with `[sandbox].mode = "subprocess"` or under `messagefoundry supervise`. Bootstrap, tray: each time autostart starts the tray from a checkout, and each time the tray can build its branded launcher |
+| 3 | Loading a module by name or path | Two provider seams, the publish guard's scanner, the child-process bootstrap | Seams: off unless you name an external provider. Bootstrap, engine: only with `[sandbox].mode` set to `"subprocess"` or `"isolated"` (corrected 2026-12-01: this named `"subprocess"` alone), or under `messagefoundry supervise`. Bootstrap, tray: each time autostart starts the tray from a checkout, and each time the tray can build its branded launcher |
 | 4 | Starting processes | 13 modules | Varies, see below |
-| 5 | Calling native libraries | 24 modules, mostly Windows-only paths | On where the platform needs it |
+| 5 | Calling native libraries | 25 modules, mostly Windows-only paths | On where the platform needs it |
 | 6 | Changing thread identity | Windows alternate credentials | Off unless configured |
 | 7 | Parsing hostile input | Message payloads, partner replies, uploads, browser requests, archives, the VS Code extension | On -- this is the product |
 | 8 | Changing machine security settings | Windows service scripts | Only when an administrator runs one |
@@ -91,6 +91,9 @@ Read the trade before you flip it. The sanctioned live lookups -- `db_lookup` an
 the read-only enrichment carve-out in ADR 0010 and ADR 0043 -- do not cross the isolation boundary.
 A Handler that needs live enrichment runs with the sandbox off today. Turning isolation on would
 break that Handler rather than protect it.
+*Corrected 2026-12-01 (vault BACKLOG #6595):* that holds for `"subprocess"` only. Since engine PR
+2620, `[sandbox].mode = "isolated"` runs the same worker with the parent brokering both lookups,
+within the limits [CONFIGURATION.md](CONFIGURATION.md#sandbox) states under `mode="isolated"`.
 
 ---
 
@@ -325,7 +328,7 @@ debugging on, because a launcher passes no interpreter option.
 
 | Module | What it runs | When | Form |
 |---|---|---|---|
-| `pipeline/sandbox.py` | The sandbox worker | Only when `[sandbox].mode = "subprocess"` | argument list |
+| `pipeline/sandbox.py` | The sandbox worker | Only when `[sandbox].mode` is `"subprocess"` or `"isolated"` (corrected 2026-12-01: this named `"subprocess"` alone) | argument list |
 | `pipeline/supervisor.py` | Engine-shard children, and one child that loads the config before any shard starts | Only under `messagefoundry supervise` | argument list |
 | `pipeline/dr.py` | The operator's disaster-recovery hook | A DR takeover or fail-back, when `[dr].takeover_hook` or `[dr].release_hook` is set | shell string |
 | `service.py` | `sc.exe`, and elevated `cmd.exe` and `powershell.exe` | Service status, start, stop, restart and install | argument list, ShellExecute |
@@ -463,6 +466,11 @@ written. Its own docstring says why: the command comes from `[dr]` in the servic
 never from a message, so it is trusted the same way the backup destination path is. That reasoning
 holds only while that configuration file is as well protected as the config directory in section 1.
 On a first deployment, whoever can edit it can run a shell command as the engine.
+*Corrected 2026-12-01 (vault BACKLOG #6595):* the file is not the only source. Like every `[dr]`
+key, the two hooks can also be set from the engine's environment, as `MEFOR_DR_TAKEOVER_HOOK` and
+`MEFOR_DR_RELEASE_HOOK`, and nothing refuses that source. So the reasoning holds only while at
+least the settings file and the service's environment, for example an NSSM `AppEnvironmentExtra`
+entry, are as well protected as the config directory.
 
 **Service control builds an elevated command line.** `service.py` starts, stops and restarts the
 service through `cmd.exe /s /c` running `net.exe`, raised through the Windows UAC prompt with
@@ -514,7 +522,7 @@ reach one:
 
 ## 5. Native library calls
 
-24 modules import `ctypes` to call into C libraries. Most are Windows platform work that has no
+25 modules import `ctypes` to call into C libraries. Most are Windows platform work that has no
 pure-Python equivalent:
 
 - Credential and key storage: `secrets_dpapi.py`, and `store/crypto.py`, which tries to pin key
@@ -569,7 +577,14 @@ pure-Python equivalent:
   best-effort remote-path check on a generic ODBC file keyword (BACKLOG #2705). And
   `restricted_file.py`, which on Windows asks `kernel32`'s `GetDriveTypeW` whether a volume the
   walk of a key file's path reaches is a mapped network drive, and may load `mpr` to ask
-  `WNetGetConnectionW` which share such a drive is mapped to (vault BACKLOG #5657)
+  `WNetGetConnectionW` which share such a drive is mapped to (vault BACKLOG #5657). And
+  `engine_secrets.py`, which on Windows asks `kernel32`'s `QueryDosDeviceW`, through the loader
+  `auth/anchor_path.py` holds, what the drive letter of the secrets directory stands for, so at
+  least a `subst` drive, and a drive defined by a raw NT target with a folder past its device, are
+  refused. A target in the form of a network redirector's answer for that same drive letter is
+  read as a share and passed, at any folder depth
+  ([ADR 0214](adr/0214-a-secrets-directory-and-one-accessor-for-the-engine-s-secret-class-settings.md),
+  vault BACKLOG #4708)
 - Process and job control: `proctree.py`, which kills a child together with every process it
   started. Where it cannot set up the job or signal the group, its callers fall back to killing
   only the child, and a failed job setup or group signal logs a WARNING. The sandbox worker and

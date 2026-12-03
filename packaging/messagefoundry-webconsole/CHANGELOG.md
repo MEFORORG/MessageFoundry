@@ -39,6 +39,23 @@ this line.**
   field; a failed proof read answers as the confirm page does with no proof held, the Continue, or
   the code form under the `require_action_step_up` opt-out. (`BACKLOG #5931`)
 
+### Security
+
+- **A step-up refusal on a route with no mapped continuation continues to the path it was routed
+  on.** A step-up route with no mapped continuation built its `next` from `request.url.path`, which
+  keeps a decoded `%`. An id sent as
+  `A%252FB` therefore came back from the re-auth as `A%2FB`, which the server decoded again: the
+  continuation named the replay of connection `A`'s destination `B`, not the action refused. The
+  continuation is now the routed path, encoded once, so it decodes to that path and no other.
+  Only a request path built by hand reaches the defect: no id the console generates holds a `%`.
+  A path holding `..`, or a `.` segment, which the browser would remove before following the
+  redirect, or one past the re-auth page's 512-character cap on `next`, continues to the account
+  page instead. A route that maps its own continuation is unchanged, so this fix does not reach
+  it: at least the mappings in `routes/admin.py` and `routes/uploaded_logs.py` that strip a suffix
+  from `request.url.path`, and the edit-resend continuation in `routes/core.py`, still build from
+  that path, and the role-edit mapping in `routes/admin.py` inserts the decoded role id unencoded.
+  A seam change. (`BACKLOG #3771`)
+
 ### Changed
 
 - **A refused account read on a user page answers a console page, not raw JSON.** Where the page
@@ -53,6 +70,18 @@ this line.**
   they answered 400. The console reads the refusal-versus-defect rule through
   `api.security.is_account_read_refusal`, which replaces `account_read_errors`. A seam change.
   (`BACKLOG #5559`)
+
+### Security
+
+- **A channel-scoped caller's bad flag name is the audited 403 too.** `POST
+  /ui/connections/{name}/flag` took its name as an annotated path parameter, so a name that failed
+  the connection-name rule answered 422 before the scope refusal and wrote no `auth.channel_denied`
+  row. The route now calls the engine's one flag refusal, `CoreHandlers.refuse_connection_flag`, on
+  the raw name and direction before it validates either, in place of the copy it carried. Such a
+  caller gets the 403 and a row naming no channel, marked `"malformed_name": true`. An all-channels
+  caller still gets the 422 for a bad name and the 404 for a bad direction. The console no longer
+  imports `CONNECTION_DENIED_DETAIL`. The new seam field moves the seam digest, so the handshake
+  refuses an engine without it. (BACKLOG #6638)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
@@ -321,7 +350,9 @@ it 0.6.0 before it was published; no console 0.6.0 was ever published.
   has `CONNECTION_DENIED_DETAIL` and whose `audit_channel_denied` takes
   `flag_direction_not_inbound`, engine 0.5.3 or later. As for BACKLOG #1624 above, this release's
   `messagefoundry>=0.5.3` floor requires them: the seam digest covers neither a module constant nor
-  that callback's signature, so the handshake will not catch an older engine. (BACKLOG #3378)
+  that callback's signature, so the handshake does not catch this skew by itself. It does refuse
+  every engine published before this release, whose seam digest differs for other reasons
+  (corrected under BACKLOG #6638; this read "will not catch an older engine"). (BACKLOG #3378)
 - **On a GET, the same-origin check reads `Origin` when `Sec-Fetch-Site` is empty or unknown.**
   Such a value now counts as absent there, so a foreign `Origin` beside it is refused. Before, any
   present value settled a GET and `Origin` was never read. A value an intermediary folded from two

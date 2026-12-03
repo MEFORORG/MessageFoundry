@@ -104,7 +104,7 @@ def _hostile_detail() -> str:
     return (unit * (_HOSTILE_DETAIL_CHARS // len(unit) + 1))[:_HOSTILE_DETAIL_CHARS]
 
 
-def _hostile_control_id() -> str:
+def _hostile_control_id(size: int = _HOSTILE_DETAIL_CHARS) -> str:
     """The same hostile field, shaped for **MSA-2**, which means it may hold no ``|``.
 
     **A field separator inside a field ENDS it, and that is how the MSA-2 arm went vacuous.** Built
@@ -116,10 +116,10 @@ def _hostile_control_id() -> str:
 
     Everything else that makes the fixture hostile is kept: the same identifiers as
     :data:`_IDENTIFIERS`, whitespace so the clamp has real boundaries to cut at rather than dropping
-    the field whole, and the same size."""
+    the field whole, and the same size unless ``size`` asks for another."""
     unit = "PID^1^^Z9998887^^^H^MR^^DOE^JANE^Q^^19800101^F patient DOE JANE rejected "
     assert "|" not in unit, "a field separator would end MSA-2 and make every arm below vacuous"
-    return (unit * (_HOSTILE_DETAIL_CHARS // len(unit) + 1))[:_HOSTILE_DETAIL_CHARS]
+    return (unit * (size // len(unit) + 1))[:size]
 
 
 def _dest(port: int, **overrides: object) -> MLLPDestination:
@@ -403,6 +403,116 @@ async def test_a_hostile_ack_control_id_is_bounded_too() -> None:
     )
     for identifier in _IDENTIFIERS:
         assert identifier not in safe_exc(raised.value)
+
+
+def _sent_control_id_spy(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """Record the ``sent_control_id`` every ``_check_ack`` call receives, so an arm can show the
+    correlation saw the whole sent MSH-10 rather than read it off its own payload."""
+    seen: list[str | None] = []
+    real = MLLPDestination._check_ack
+
+    def spy(self: MLLPDestination, ack_bytes: bytes, sent_control_id: str | None = None) -> object:
+        seen.append(sent_control_id)
+        return real(self, ack_bytes, sent_control_id)
+
+    monkeypatch.setattr(MLLPDestination, "_check_ack", spy)
+    return seen
+
+
+#: A sent MSH-10 far past the bound, and no bigger than that needs: the sent side has no frame-cap
+#: claim to prove, so the 4 MiB fixture would only buy test time.
+_HOSTILE_SENT_CONTROL_ID_CHARS = _MAX_NAK_DETAIL_CHARS * 128
+
+
+async def test_an_oversized_sent_control_id_is_bounded_in_the_mismatch_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The OTHER side of the mismatch message is bounded as well (BACKLOG #5991).
+
+    The mismatch raise names two control ids: the peer's MSA-2, bounded above, and the sent MSH-10.
+    The sent one is the engine's own outbound header, but a Handler may carry an inbound MSH-10 into
+    it, and that one was sized by the inbound sender up to its own frame cap. Before #5991 it went into
+    the exception text whole, so that text grew with it.
+
+    The peer here answers a short, well-formed MSA-2 that does not match, so only the sent side can
+    make the message long."""
+    hostile = _hostile_control_id(_HOSTILE_SENT_CONTROL_ID_CHARS)
+    seen = _sent_control_id_spy(monkeypatch)
+    peer = _NakPeer("", raw_ack=_ack_with_control_id("AA", "OTHER"))
+    await peer.start()
+    dest = _dest(peer.port, verify_ack_control_id=True)
+    try:
+        with pytest.raises(DeliveryError) as raised:
+            await dest.send(_msg(hostile))
+    finally:
+        await dest.aclose()
+        await peer.stop()
+
+    message = str(raised.value)
+    assert "ACK control-id mismatch" in message
+    # THE NON-VACUITY CONTROL: the correlation really received the whole hostile MSH-10, so a short
+    # message below is the bound's doing and not a field the read cut short.
+    assert len(peer.received) == 1, "the frame must have reached the peer"
+    assert seen == [hostile], "the correlation must see the whole sent MSH-10"
+    assert len(hostile) > _MAX_NAK_DETAIL_CHARS * 100, (
+        f"the hostile control id is only {len(hostile)} characters, which the bound would not have "
+        f"had to cut -- this arm no longer measures a bound"
+    )
+    assert len(message) < _MAX_NAK_DETAIL_CHARS + 300, (
+        f"the mismatch message is {len(message)} characters; the sent MSH-10 reached it unbounded"
+    )
+
+
+async def test_control_an_oversized_sent_control_id_still_correlates_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """THE CONTROL for the arm above: the bound is on the TEXT only. A peer that echoes the same
+    oversized control id in MSA-2 must still be an accepted delivery, or the bound would have been
+    applied before the comparison and every long control id would be a mismatch forever."""
+    hostile = _hostile_control_id(_HOSTILE_SENT_CONTROL_ID_CHARS)
+    seen = _sent_control_id_spy(monkeypatch)
+    peer = _NakPeer("", raw_ack=_ack_with_control_id("AA", hostile))
+    await peer.start()
+    dest = _dest(peer.port, verify_ack_control_id=True)
+    try:
+        assert await dest.send(_msg(hostile)) is None  # delivered, no raise
+    finally:
+        await dest.aclose()
+        await peer.stop()
+    assert seen == [hostile]
+
+
+async def test_control_oversized_control_ids_that_differ_past_the_bound_still_mismatch() -> None:
+    """The negative half of the control above: two oversized control ids of one length that differ
+    only past the bound must still be a mismatch. A clamp moved ahead of the comparison would make
+    both sides the same clamped text and accept another message's ACK as this one's."""
+    hostile = _hostile_control_id(_HOSTILE_SENT_CONTROL_ID_CHARS)
+    other = hostile[:-1] + ("X" if hostile[-1] != "X" else "Y")
+    assert len(other) == len(hostile) and other != hostile
+    peer = _NakPeer("", raw_ack=_ack_with_control_id("AA", other))
+    await peer.start()
+    dest = _dest(peer.port, verify_ack_control_id=True)
+    try:
+        with pytest.raises(DeliveryError, match="ACK control-id mismatch"):
+            await dest.send(_msg(hostile))
+    finally:
+        await dest.aclose()
+        await peer.stop()
+
+
+async def test_control_a_short_sent_control_id_still_reaches_the_mismatch_intact() -> None:
+    """The other control: a sent MSH-10 under the bound is named in the mismatch text unchanged, so
+    the bound has not blanked or replaced the field an operator reads."""
+    peer = _NakPeer("", raw_ack=_ack_with_control_id("AA", "OTHER"))
+    await peer.start()
+    dest = _dest(peer.port, verify_ack_control_id=True)
+    try:
+        with pytest.raises(DeliveryError) as raised:
+            await dest.send(_msg("M1"))
+    finally:
+        await dest.aclose()
+        await peer.stop()
+    assert "MSA-2='OTHER' != sent MSH-10='M1'" in str(raised.value)
 
 
 async def test_a_hostile_ack_code_is_bounded_too() -> None:
