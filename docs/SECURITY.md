@@ -3135,7 +3135,9 @@ An operator start of such a lane that was paused would leave it paused with its 
 **A lane the store stopped from building would charge no row an attempt, whichever door resumed it
 (vault BACKLOG #5147).** The rule is at the claim: while the lane has no connector and its line is a
 store fault, each row it claims goes back with its attempts and its place in the lane kept, due
-again after a delay that starts at 1 second and doubles to 60 seconds. That delay is the engine's,
+again after a delay that starts at 1 second and doubles each time it passes, to 60 seconds. Rows
+taken back before it passes share that deadline, and once a start builds the connector they may
+wait out the rest of it, up to 60 seconds, before they are sent. That delay is the engine's,
 not the lane's retry policy, and nothing is charged against it. It covers at least a lane that
 failed at boot on the fault and was never paused, a schedule's window open, an alert rule's restart,
 the calendar's resume and an operator start. A lane whose CA was checked and refused is not covered,
@@ -3143,12 +3145,14 @@ nor is a lane a reload dropped from the graph, which no start can build; the row
 charged as any connector-less lane's are. A start that builds the connector ends it.
 
 **The pause the operator route leaves a lane in ends at the lane's next start**, which at least an
-operator, a schedule or a rule can make. The route makes no pause of its own: it leaves a lane that
-was already paused, by `auto_start = false`, an earlier stop or a restart's stop half, as it was.
-While that hold lasts, the lane still pages its buildup and stall, as a lane held after a failed DR
-build does (vault BACKLOG #5148). An operator stop or restart after it makes the pause the stop's,
-and the lane is then silent as any paused lane is. A #122 halt or a schedule's window close does not:
-the lane keeps paging through either.
+operator, a schedule or a rule can make. The route's start makes no pause of its own: it leaves a
+lane that was already paused, by `auto_start = false` or an earlier stop, as it was. Its restart's
+stop half pauses the lane before the check. While that hold lasts, the lane still pages its buildup
+and stall, as a lane held after a failed DR build does (vault BACKLOG #5148). An operator stop
+after it makes the pause the stop's, and the lane is then silent as any paused lane is; the route's
+restart, while the store still stops the check, holds the lane again and it keeps paging. A #122
+halt or a schedule's window close does not silence it either. A lane the DR run-profile parks is
+silent, as that park is by design.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row
 the route writes to `audit_log.detail` would carry that line and the same `reason`. The

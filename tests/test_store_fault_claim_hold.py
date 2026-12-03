@@ -16,10 +16,7 @@ claimed row back one backoff ahead with no attempt spent, whichever door resumed
 and stall checks page, as a lane held after a failed DR build already did (vault BACKLOG #3263).
 An operator stop makes the pause the operator's, and then it is silent as any paused lane is.
 
-The door tests and the two #5148 tests went red on the code before this change: the row was
-dead-lettered on its first claim, or no page arrived. The refused-CA test is a control that passes
-on both. The tests after the first review round (the delay, the dropped lane and the teardown) were
-written once the fix was in the tree, so they have no failing-first result.
+The refused-CA test is a control: a lane whose CA was checked and refused is charged as before.
 """
 
 from __future__ import annotations
@@ -197,6 +194,14 @@ async def test_a_start_that_finds_the_store_back_builds_the_lane(
     await runner.start()
     try:
         assert "OUT" not in runner._destinations
+        later = time.time() + 3600.0
+        await store.enqueue_message(
+            channel_id="IB_X", raw=_ADT, deliveries=[("OUT", _ADT)], now=later
+        )
+        head = await store.claim_next_fifo("OUT", now=later + 1.0)
+        assert head is not None
+        await runner._hold_store_fault_claim("OUT", [head.id])
+        assert "OUT" in runner._store_fault_hold_delay  # the hold the build must end
         faulty.fail = None
         await runner.restart_outbound("OUT")
         assert "OUT" in runner._destinations and runner.outbound_running("OUT")
@@ -213,9 +218,10 @@ async def test_each_hold_doubles_the_delay_to_its_cap(
     backoff and doubles to the cap, and the row's attempts never move."""
     monkeypatch.setattr(wiring_runner, "_WORKER_ERROR_BACKOFF_SECONDS", 10.0)
     monkeypatch.setattr(wiring_runner, "_STORE_FAULT_HOLD_MAX_SECONDS", 40.0)
-    runner, _faulty = _store_stopped(store, tmp_path, connection={"auto_start": False})
+    runner, _faulty = _store_stopped(store, tmp_path)
     await runner.start()
     try:
+        assert runner.failed_on_store_fault("outbound", "OUT")
         later = time.time() + 3600.0
         mid = await store.enqueue_message(
             channel_id="IB_X", raw=_ADT, deliveries=[("OUT", _ADT)], now=later
@@ -229,6 +235,13 @@ async def test_each_hold_doubles_the_delay_to_its_cap(
             delays.append(round(deadline - before))
             status, attempts, _due = await _out_row(store, mid)
             assert (status, attempts) == ("pending", 0)
+            # A second hold before the deadline passes shares it and does not double.
+            again = await store.claim_next_fifo("OUT", now=later + 10_000.0)
+            assert again is not None
+            assert await runner._hold_store_fault_claim("OUT", [again.id]) == deadline
+            # Let the deadline pass, so the next hold doubles.
+            line, step, _deadline = runner._store_fault_hold_delay["OUT"]
+            runner._store_fault_hold_delay["OUT"] = (line, step, 0.0)
         assert delays == [10, 20, 40, 40]
     finally:
         await runner.stop()
@@ -254,6 +267,24 @@ async def test_a_lane_a_reload_dropped_is_not_held(
         await runner.stop()
 
 
+async def test_a_held_lane_the_dr_profile_then_parks_is_silent(
+    store: MessageStore, tmp_path: Path, judged: None
+) -> None:
+    """A box that goes passive parks the lane by design, and an operator cannot stop or start a
+    DR-parked lane to silence it, so the hold must not page there."""
+    runner, _faulty = _store_stopped(store, tmp_path, connection={"auto_start": False})
+    await runner.start()
+    try:
+        with pytest.raises(TrustAnchorError, match="could not be checked"):
+            await runner.start_outbound("OUT", hold_on_store_fault=True)
+        assert not runner._pages_suppressed("OUT")
+        runner._filtered[("outbound", "OUT")] = "parked by the DR run-profile"
+        assert runner._pages_suppressed("OUT")
+    finally:
+        runner._filtered.pop(("outbound", "OUT"), None)
+        await runner.stop()
+
+
 async def test_a_teardown_ends_the_hold(store: MessageStore, tmp_path: Path, judged: None) -> None:
     """Neither the operator hold's page nor the claim hold's delay outlives a teardown, as no
     other pause does."""
@@ -262,7 +293,7 @@ async def test_a_teardown_ends_the_hold(store: MessageStore, tmp_path: Path, jud
     try:
         with pytest.raises(TrustAnchorError, match="could not be checked"):
             await runner.start_outbound("OUT", hold_on_store_fault=True)
-        runner._store_fault_hold_delay["OUT"] = 4.0
+        runner._store_fault_hold_delay["OUT"] = (runner._failed[("outbound", "OUT")], 4.0, 0.0)
         assert "OUT" in runner._store_fault_held
     finally:
         await runner.stop()
