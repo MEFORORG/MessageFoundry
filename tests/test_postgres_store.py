@@ -3339,13 +3339,29 @@ async def test_db_coordinator_cluster_members_freshness_filters_stale_leader(sto
         await _drop_nodes(store)
 
 
-async def test_db_coordinator_cluster_members_failover_overlap_single_live_leader(store) -> None:
+@pytest.mark.parametrize(
+    ("live_id", "crashed_id"),
+    [
+        # A naive "first flagged row in ORDER BY" pick names the dead node.
+        pytest.param("node-new", "node-crashed", id="dead-sorts-first"),
+        # A naive "last flagged row wins" pick (dropping the last_seen comparison) names it.
+        pytest.param("node-a-live", "node-z-crashed", id="dead-sorts-last"),
+    ],
+)
+async def test_db_coordinator_cluster_members_failover_overlap_single_live_leader(
+    store, live_id: str, crashed_id: str
+) -> None:
     """Track B Step 7: the failover window. A just-crashed ex-leader's row is STILL fresh (recent but
     frozen last_seen) and still carries is_leader=true, while a newly-promoted node has already folded
     is_leader=true into its own (advancing) heartbeat. Both rows are fresh-and-flagged, so a
-    freshness-filter-only derivation would report TWO leaders — and could name the dead node if it sorts
-    first. cluster_members() must instead report EXACTLY ONE leader, the live (freshest) one."""
-    import asyncio
+    freshness-filter-only derivation would report TWO leaders, and an ORDER BY pick could name the dead
+    node. cluster_members() must instead report EXACTLY ONE leader, the live (freshest) one. An
+    unflagged standby that heartbeated even more recently pins the flag half: a flag-blind "freshest
+    fresh row" pick would name the standby.
+
+    The coordinator is driven by hand (no start(), so no background loop), as
+    tests/test_cluster_failover_postgres.py does: with the loop running, the flag reaches the row only
+    on a heartbeat pass issued after promotion, and a slow runner read the row before that pass landed."""
     import time as _time
 
     from messagefoundry.pipeline.cluster import DbCoordinator
@@ -3353,33 +3369,53 @@ async def test_db_coordinator_cluster_members_failover_overlap_single_live_leade
     await _drop_nodes(store)
     # Generous node_timeout so the injected ex-leader's slightly-old last_seen still counts as fresh
     # (this is the overlap window, not the stale-discard case the previous test covers).
-    coord = DbCoordinator(
-        store._pool, "node-new", heartbeat_seconds=0.05, node_timeout_seconds=30.0
-    )
+    coord = DbCoordinator(store._pool, live_id, node_timeout_seconds=30.0)
     try:
-        await coord.start()
-        await _wait_leader(coord, want=True)  # the live node wins the lock and folds the flag in
+        if coord._run_schema_ddl:  # as start() gates it
+            await coord._ensure_nodes_table()
+        await coord._register()
+        await coord._maintain_leadership()  # the live node takes the free lease
+        assert coord.is_leader() is True
         # Inject a crashed ex-leader whose flag is still set and whose last_seen is recent enough to be
-        # "fresh" but a little BEHIND the live node's still-advancing heartbeat. 'node-crashed' sorts
-        # before 'node-new', so a naive ORDER BY pick would wrongly name the dead node.
+        # "fresh" but BEHIND the live node's next heartbeat.
+        crashed_last_seen = _time.time() - 5.0  # within the 30s freshness window
         async with store._pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO nodes (node_id, host, pid, started_at, last_seen, status, is_leader) "
                 "VALUES ($1,$2,$3,$4,$5,$6,TRUE)",
-                "node-crashed",
+                crashed_id,
                 "h",
                 999,
-                _time.time(),
-                _time.time() - 5.0,  # recent → still within the 30s freshness window
+                crashed_last_seen - 60.0,
+                crashed_last_seen,
                 "active",
             )
-        # Give the live node a couple of beats so its last_seen is unambiguously newer than the frozen
-        # ex-leader's, then derive membership.
-        await asyncio.sleep(0.2)
+        # Fold the live node's leadership into its row; its last_seen is now newer than the crash.
+        await coord.heartbeat_once()
+        live_row = await _node_row(store, live_id)
+        assert live_row is not None and live_row["last_seen"] > crashed_last_seen
+        async with store._pool.acquire() as conn:
+            live_flag = await conn.fetchval("SELECT is_leader FROM nodes WHERE node_id=$1", live_id)
+            assert live_flag is True, (
+                "the heartbeat must fold the live node's leadership into its row"
+            )
+            await conn.execute(
+                "INSERT INTO nodes (node_id, host, pid, started_at, last_seen, status, is_leader) "
+                "VALUES ($1,$2,$3,$4,$5,$6,FALSE)",
+                "node-m-standby",
+                "h",
+                998,
+                crashed_last_seen - 60.0,
+                live_row["last_seen"] + 1.0,  # the freshest row of all, but not flagged
+                "active",
+            )
         members = {m.node_id: m for m in await coord.cluster_members()}
-        assert set(members) == {"node-new", "node-crashed"}
+        assert set(members) == {live_id, crashed_id, "node-m-standby"}
+        # Both rows fresh-and-flagged is the overlap this test exists for; without this the pick could
+        # pass vacuously because the ex-leader had already aged out of the freshness filter.
+        assert members[crashed_id].fresh is True
         leaders = [n for n, m in members.items() if m.is_leader]
-        assert leaders == ["node-new"], (
+        assert leaders == [live_id], (
             "exactly one derived leader, the live (freshest) node — not the still-fresh crashed ex-leader"
         )
     finally:
