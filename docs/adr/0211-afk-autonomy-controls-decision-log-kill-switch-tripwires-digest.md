@@ -640,11 +640,21 @@ cached; the cache that Consequences names for the digest would cut both.
 
 **This amendment adds blocking controls on Claude Code sessions.** `afk-tripwire.ps1` now denies a
 Bash or PowerShell call, so its command does not run, for some forms of two plan section 4.4
-tripwires, and is built for a third that nothing yet feeds. **It does not meet section 4.4's "stops
-the act" for any of the four:** each stop below has known gaps, and the fourth tripwire is not built.
+tripwires, and is built for a third that nothing yet feeds. The code is a second file,
+`scripts/hooks/afk-tripwire-stops.ps1`, the **stop pass**.
+
+**The stop pass may only add.** The detector's own code is unchanged and runs first, record
+included; the stop pass then runs from the end of `afk-tripwire.ps1`. It writes its own records
+beside the detector's and keeps the detector's message in its answer. When it throws, fails or runs
+out of time, the detector's record and message stand, and the session is told, at least when the
+judge did not finish. The acts are judged in a child process killed at a deadline inside the hook's
+15-second share and the dispatcher's 75 seconds; the file's header states the deadlines and what
+bounds each scan. It widens nothing the detector records.
+
+**It does not meet section 4.4's "stops the act" for any of the four:** each stop below has known gaps, and the fourth tripwire is not built.
 **The hook is a speed bump, not a gate:** it stops the command shapes it reads, and an act written
 in a shape it does not read runs. Every list here of what it misses, over-stops or fails to approve
-is an "at least" list. The hook's header is the record of what each one reads and of the gaps
+is an "at least" list. The stop pass's header is the record of what each one reads and of the gaps
 known when it was written; it numbers some of them, at least bypasses 1 to 10 and over-stops 11
 to 14, names others without a number, and a test in `tests/test_afk_tripwire_stops.py` pins each
 numbered gap as it stands, so closing one
@@ -698,9 +708,10 @@ every commit touching one is stopped, and goes to the owner.
 **Unreadable input fails open**, as the rest of the hook does, **except, at least in part, for the
 approval**: a transcript that is missing or cannot be read at all approves nothing, so a stop
 decided from git or the cache stays, and the hook says so on stderr. A transcript line that does
-not parse is passed over (the header says what that lets approve). An unexpected error anywhere
-still ends the hook with no answer, which lets the call run. Generic read failures and dialect
+not parse is passed over (the header says what that lets approve). An unexpected error in the stop pass
+stops nothing more; the detector's answer stands. Generic read failures and dialect
 disagreement can let a stoppable act run, at least: a git call that fails or runs past its time
 budget, a transcript the same-denial stop cannot read or a cache that cannot be read, a stop that
-only a reading other than the running shell's own would see, and an unexpected error. Reading the transcript tail runs on every shell call; it cost about 140 ms in
-a fresh process over a 4.5 MB transcript holding denials.
+only a reading other than the running shell's own would see, and an unexpected error. The
+transcript tail is read on every shell call. A call naming `git` or `gh` with `commit` or `merge`, or
+one whose text the tail holds beside a denial, also starts the judge's process.

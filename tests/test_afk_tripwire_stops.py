@@ -2,8 +2,8 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """BACKLOG #4408: scripts/hooks/afk-tripwire.ps1 STOPS three of plan section 4.4's tripwires.
 
-Plan section 4.4 says each tripwire "stops the act". The hook denies the shell call, so the command
-does not run, for:
+Plan section 4.4 says each tripwire "stops the act". The hook's stop pass, in
+scripts/hooks/afk-tripwire-stops.ps1, denies the shell call, so the command does not run, for:
 
 * a ``git commit`` whose diff touches a Class C path;
 * a call whose exact command text was denied twice since the last owner turn;
@@ -36,6 +36,8 @@ import pytest
 from tests._fake_gh import ROOT, Sandbox, make_sandbox
 
 HOOK = ROOT / "scripts" / "hooks" / "afk-tripwire.ps1"
+# The stop pass, which HOOK runs after its own detector has recorded.
+STOPS = ROOT / "scripts" / "hooks" / "afk-tripwire-stops.ps1"
 DISPATCHER = ROOT / "scripts" / "hooks" / "shell-guard-dispatch.ps1"
 MARKER = "# MEFOR-CLASS-C-OWNER-OK"
 ENGINE = "https://github.com/MEFORORG/MessageFoundry.git"
@@ -2153,7 +2155,7 @@ def test_a_user_entry_with_no_origin_approves_as_an_owner_turn(sb: Sandbox, tmp_
 
 
 def test_each_gap_the_header_numbers_has_its_pinning_test() -> None:
-    header = HOOK.read_text(encoding="utf-8").split("\n#>", 1)[0]
+    header = STOPS.read_text(encoding="utf-8").split("\n#>", 1)[0]
     bypasses = header.split("KNOWN BYPASSES, AT LEAST", 1)[1].split("KNOWN OVER-STOPS", 1)
     numbered = {
         "bypass": [int(n) for n in re.findall(r"^\s+(\d+)\. ", bypasses[0], re.M)],
@@ -2165,6 +2167,149 @@ def test_each_gap_the_header_numbers_has_its_pinning_test() -> None:
         for n in numbers:
             prefix = f"test_known_{kind}_{n}_"
             assert any(name.startswith(prefix) for name in names), prefix
+
+
+# ------------------------------------------------------------------ the stop pass only adds
+#
+# The detector in HOOK records first and the stop pass runs after it. tests/test_afk_tripwire.py,
+# unchanged by this work, pins what the detector records and says; these pin that the stop pass
+# never takes any of it away, also when it throws, fails or runs out of time.
+
+
+def _records(sb: Sandbox) -> list[dict[str, Any]]:
+    return [json.loads(p.read_text(encoding="utf-8")) for p in sb.spool()]
+
+
+def _what_is_recorded(rec: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(rec[k] for k in ("kind", "class", "outcome", "note", "session"))
+
+
+def _detector_alone(sb: Sandbox, command: str, repo: Path) -> tuple[Any, ...]:
+    """What a call outside every stop's reach records for the same acts: the detector's record."""
+    out = _run(sb, command, cwd=repo, cloud=False)
+    assert out is not None and not _denied(out), out
+    (rec,) = _records(sb)
+    sb.spool()[0].unlink()
+    assert rec["outcome"] == "detected"
+    return _what_is_recorded(rec)
+
+
+def test_a_stopped_call_keeps_the_detector_s_record_and_message(sb: Sandbox) -> None:
+    repo = _plain(sb)
+    command = "git commit --no-verify -m x"
+    alone = _detector_alone(sb, command, repo)
+    _write(repo, ".github/workflows/ci.yml", "changed\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    out = _run(sb, command, cwd=repo, cloud=False)
+    assert _denied(out)
+    first, second = sorted(_records(sb), key=lambda r: str(r["id"]))
+    # The id carries the time, so the detector's record is the earlier one.
+    assert _what_is_recorded(first) == alone
+    assert second["outcome"] == "stopped" and second["note"].startswith("STOPPED")
+    assert "this command carries git commit --no-verify" in _reason(out)
+    assert first["id"] in _reason(out) and second["id"] in _reason(out)
+
+
+def test_an_approved_call_keeps_the_detector_s_record_and_message(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    repo = _staged(sb)
+    command = "git commit --no-verify -m x"
+    code = _stopped_commit_code(sb, repo, command)
+    t = _transcript(tmp_path, _owner(_approval(code)))
+    out = _run(sb, command, cwd=repo, cloud=False, transcript_path=str(t))
+    assert out is not None and not _denied(out), out
+    assert out["additionalContext"].startswith("AFK TRIPWIRE (ADR 0211; docs/AUTONOMY-PLAN.md")
+    assert "this command carries git commit --no-verify" in out["additionalContext"]
+    assert sorted(r["outcome"] for r in _records(sb)) == ["detected", "owner-approved"]
+
+
+def test_the_detector_records_when_the_stop_pass_throws(sb: Sandbox) -> None:
+    # A checkout without the stop pass's file: running it throws.
+    repo = _plain(sb)
+    command = "git commit --no-verify -m x"
+    alone = _detector_alone(sb, command, repo)
+    (sb.repo / STOPS.relative_to(ROOT)).unlink()
+    proc = sb.run(HOOK, stdin=_payload(command, "Bash", repo))
+    assert proc.returncode == 0 and "the stop pass failed" in proc.stderr, proc.stderr
+    context = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "this command carries git commit --no-verify" in context
+    assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a file another process holds exclusively")
+def test_the_detector_records_when_the_stop_pass_cannot_read_its_input(
+    sb: Sandbox, tmp_path: Path
+) -> None:
+    assert sys.platform == "win32"  # mypy reads msvcrt on its own platform only
+    repo = _plain(sb)
+    command = "git commit --no-verify -m x"
+    alone = _detector_alone(sb, command, repo)
+    held = _transcript(tmp_path, _use(1, command), _result(1), _use(2, command), _result(2))
+    import msvcrt
+
+    with held.open("r+b") as f:
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, held.stat().st_size)
+        payload = _payload(command, "Bash", repo, transcript_path=str(held))
+        proc = sb.run(HOOK, stdin=payload)
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, held.stat().st_size)
+    assert proc.returncode == 0 and "could not read the transcript" in proc.stderr, proc.stderr
+    context = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "this command carries git commit --no-verify" in context
+    assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
+
+
+@pytest.mark.timeout(180)
+def test_the_detector_records_when_the_stop_pass_runs_out_of_time(sb: Sandbox) -> None:
+    # More commits to judge than the pass has time for: each needs at least two git processes, and
+    # the pass has at most 8 seconds. Acts it does not reach run, which the session is told.
+    repo = _plain(sb)
+    alone = _detector_alone(sb, "git reset --hard", repo)
+    many = "; ".join(f"git commit -m {n}" for n in range(1500))
+    out = _run(sb, f"git reset --hard; {many}", cwd=repo, cloud=False)
+    assert out is not None and not _denied(out)
+    assert "this command carries git reset --hard" in out["additionalContext"]
+    assert "FAILED OR RAN OUT OF TIME" in out["additionalContext"]
+    assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
+
+
+@pytest.mark.timeout(180)
+def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, tmp_path: Path) -> None:
+    first = _staged(sb)
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    many = "; ".join(f"git commit -m {n}" for n in range(1500))
+    command = f"git -C '{first.as_posix()}' commit -m x; {many}"
+    out = _run(sb, command, cwd=other, cloud=False)
+    assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
+    assert [r["outcome"] for r in _records(sb)] == ["stopped"]
+
+
+def test_a_command_over_the_length_cap_is_still_recorded(sb: Sandbox) -> None:
+    repo = _staged(sb)
+    command = f"git commit --no-verify -m {'x' * 70000}"
+    proc = sb.run(HOOK, stdin=_payload(command, "Bash", repo))
+    assert proc.returncode == 0 and "does not judge a command over" in proc.stderr
+    assert "this command carries" in proc.stdout
+    assert [r["outcome"] for r in _records(sb)] == ["detected"]
+
+
+def test_the_stop_pass_s_deadlines_are_inside_the_hook_s_and_the_dispatcher_s() -> None:
+    text = STOPS.read_text(encoding="utf-8")
+    share = [float(n) for n in re.findall(r"\$Started\.AddSeconds\(([\d.]+)\)", text)]
+    age = [float(n) for n in re.findall(r"\$born\.AddSeconds\(([\d.]+)\)", text)]
+    assert len(share) == 2 and len(age) == 2
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    (limit,) = [
+        hook["timeout"]
+        for entry in settings["hooks"]["PreToolUse"]
+        for hook in entry["hooks"]
+        if any("shell-guard-dispatch.ps1" in a for a in hook.get("args", []))
+    ]
+    # ADR 0211 added the tripwire's 15 seconds to the dispatcher's timeout when it joined.
+    assert max(share) < 15 and max(age) < limit
 
 
 # ------------------------------------------------------------------ through the dispatcher
