@@ -9472,9 +9472,9 @@ class PostgresStore(ServerCipherWalk):
 
         Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560),
         and so are pass-through completion markers (:data:`_NOT_PT_MARKER`, BACKLOG #1580);
-        ``tests/test_replay_erased_body_scope.py`` pins both on the UPDATE. As on SQL Server (whose
-        UPDATE reports through ``OUTPUT``) and unlike SQLite, the affected message set is the
-        UPDATE's own ``RETURNING message_id`` rather than a separate read, so it is exactly the messages whose rows were re-pended, at
+        ``tests/test_replay_erased_body_scope.py`` pins both on the UPDATE. As on SQL Server
+        (whose UPDATE reports through ``OUTPUT``) and unlike SQLite, the affected message set is
+        the UPDATE's own ``RETURNING message_id`` rather than a separate read, so it is exactly the messages whose rows were re-pended, at
         any isolation level. ``audit``'s row commits with the replay, zero included (BACKLOG
         #2624)."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
