@@ -179,6 +179,7 @@ tests/test_failure_signal.py
 tests/test_feature_map_claims.py
 tests/test_find_emptied_worktrees.py
 tests/test_flake_census.py
+tests/test_queue_evictions.py
 tests/test_freethread_smoke_liveness.py
 tests/test_gate_installed_parity.py
 tests/test_gate_liveness.py

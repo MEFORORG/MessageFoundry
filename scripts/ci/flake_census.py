@@ -5,7 +5,8 @@
 
 #4773 asks for the merge-queue flake RATE to be measured before any one test is fixed, and its
 2026-11-25 re-score records that no instrument counted it. This script counts red runs and lists
-leads; it does NOT measure #4773's merge-queue flake rate. It only REPORTS: it never edits
+leads; it does NOT measure #4773's merge-queue flake rate. ``queue_evictions.py`` beside it counts
+the queue's own removals, and reuses this file's readers. This script only REPORTS: it never edits
 ``tests/timing_quarantine.txt``, a label, or anything remote.
 
 WHAT IT READS. The ``CI`` workflow (``ci.yml``) runs created in the window (default 7 days,
@@ -150,6 +151,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -199,6 +201,12 @@ PAGE = 100
 #: The commits and compare APIs list at most this many files on their first page. A list this long
 #: may be cut off, so it is not trusted to say a file was NOT touched.
 FILES_PAGE_CAP = 300
+#: A gateway error that GitHub answers now and then; the same read usually works a moment later. One
+#: such reply used to end a whole census with no report. The second form is GraphQL's, which gh prints
+#: with no status code.
+_GATEWAY_ERROR = re.compile(r"\bHTTP 50[234]\b|Something went wrong while executing your query")
+#: Seconds to wait before each repeat of a read that met a gateway error.
+RETRY_WAITS: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0)
 
 #: Jobs that cannot fail a run: ci.yml's ``timing-quarantine`` job is ``continue-on-error``, so its
 #: failure says nothing about why the run went red. Matched on the name up to its matrix suffix.
@@ -242,7 +250,9 @@ _TIMESTAMP = re.compile(r"\A\d{4}-\d\d-\d\dT[0-9:.]+Z ")
 _SUMMARY_START = "short test summary info"
 #: A summary line. The node id is ``<file>.py::<test>``, or the bare ``<file>.py`` pytest prints for
 #: a collection error (``ERROR tests/test_x.py - ImportError: ...``).
-_SUMMARY_LINE = re.compile(r"\A(?:FAILED|ERROR) (?P<node>\S+\.py(?:::.+?)?)(?: - .*)?\Z")
+_SUMMARY_LINE = re.compile(
+    r"\A(?:FAILED|ERROR) (?P<node>\S+\.py(?:::.+?)?)(?: - (?P<message>.*))?\Z"
+)
 #: A summary-block line SHAPED like a failure entry: the parser's positive floor (see
 #: :class:`ParsedLog`).
 _SUMMARY_SHAPED = re.compile(r"\A(?:FAILED|ERROR)\b")
@@ -279,6 +289,8 @@ class ParsedLog:
 
     ids: tuple[str, ...]
     reported: bool
+    #: The failure text beside each id, where the log printed one. Untrusted log text.
+    messages: Mapping[str, str] = field(default_factory=dict)
 
 
 def parse_log(log: str) -> ParsedLog:
@@ -290,7 +302,7 @@ def parse_log(log: str) -> ParsedLog:
     indents what it quotes. Once per job, because ``scripts/ci/retry-native-crash.sh`` can run the
     suite twice in one step and a test that failed in both passes is still one failure of that job.
     """
-    seen: dict[str, None] = {}
+    seen: dict[str, str] = {}
     in_summary = reported = False
     for raw in log.splitlines():
         line = _TIMESTAMP.sub("", _ANSI.sub("", raw)).rstrip()
@@ -304,8 +316,10 @@ def parse_log(log: str) -> ParsedLog:
             reported = True
         found = (_SUMMARY_LINE.match(line) if in_summary else None) or _CRASHED.match(line)
         if found:
-            seen.setdefault(normalise_node(found.group("node").strip()), None)
-    return ParsedLog(tuple(seen), reported)
+            message = found.groupdict(default="").get("message", "worker crashed")
+            node = normalise_node(found.group("node").strip())
+            seen[node] = seen.get(node) or message
+    return ParsedLog(tuple(seen), reported, {node: text for node, text in seen.items() if text})
 
 
 def parse_failed_ids(log: str) -> list[str]:
@@ -661,11 +675,31 @@ class Gh:
         self._files: dict[str, frozenset[str] | None] = {}
 
     def _call(self, path: str, *, raw: bool = False) -> object:
-        cmd = ["gh", "api", path]
-        if raw:
-            # A job log carries ANSI colour codes, which gh refuses to print without this flag.
-            cmd.insert(2, "--allow-escape-sequences")
-        # Fixed argv, no shell; the only variable part is the operator-supplied --repo. UTF-8 is
+        # A job log carries ANSI colour codes, which gh refuses to print without this flag.
+        out = self._gh(["--allow-escape-sequences", path] if raw else [path], path)
+        return out if raw else json.loads(out)
+
+    def _gh(self, args: Sequence[str], what: str) -> str:
+        """``gh api <args>``'s output, repeating the read after a gateway error or a call that never
+        ended. ``what`` names the read in an error."""
+        hung = False
+        for wait in RETRY_WAITS:
+            try:
+                return self._gh_once(args, what)
+            except RuntimeError as exc:
+                if not _GATEWAY_ERROR.search(str(exc)):
+                    raise
+            except subprocess.TimeoutExpired:
+                # Once only: each hang costs minutes, and one that repeats is likely to keep hanging.
+                if hung:
+                    raise
+                hung = True
+            time.sleep(wait)
+        return self._gh_once(args, what)
+
+    def _gh_once(self, args: Sequence[str], what: str) -> str:
+        cmd = ["gh", "api", *args]
+        # Fixed argv, no shell; the variable parts are the operator's options and ids GitHub returned. UTF-8 is
         # explicit because the locale codec on Windows is cp1252, which garbles step names that
         # carry an em dash and raises on some bytes.
         out = subprocess.run(  # noqa: S603  # nosec B603
@@ -673,18 +707,21 @@ class Gh:
         )
         if out.returncode != 0:
             raise RuntimeError(
-                f"gh api {path} failed ({out.returncode}): {out.stderr.strip()[:300]}"
+                f"gh api {what} failed ({out.returncode}): {out.stderr.strip()[:300]}"
             )
-        return out.stdout if raw else json.loads(out.stdout)
+        return out.stdout
 
-    def runs(self, event: str, since: str) -> tuple[list[dict[str, object]], int]:
+    def runs(
+        self, event: str, since: str, until: str | None = None
+    ) -> tuple[list[dict[str, object]], int]:
         found: dict[object, dict[str, object]] = {}
         total = 0
         branch = f"&branch={PUSH_BRANCH}" if event == "push" else ""
+        created = f"{since}..{until}" if until else f"%3E%3D{since}"
         for page in range(1, API_RESULT_CAP // PAGE + 1):
             path = (
                 f"repos/{self.slug}/actions/workflows/{WORKFLOW}/runs?event={event}{branch}"
-                f"&created=%3E%3D{since}&per_page={PAGE}&page={page}"
+                f"&created={created}&per_page={PAGE}&page={page}"
             )
             runs, count = _page(self._call(path), "workflow_runs", path)
             if page == 1:
