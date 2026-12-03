@@ -344,6 +344,56 @@ ConvertTo-Json -Compress -InputObject $out
     assert r["unrelated"] == "ok", r
 
 
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_data_dir_check_sees_through_another_spelling(tmp_path: Path, host: str) -> None:
+    """An 8.3 short name or a junction names the same folder, so it is refused the same way.
+
+    Real folders under tmp_path: the check reads each folder's file ID, not its spelling.
+    """
+    if sys.platform != "win32":
+        pytest.skip("SKIP (nothing run): junctions and 8.3 names are Windows features")
+    base = tmp_path / "Data Folder With A Long Name"
+    config = base / "w0-store-access-config"
+    config.mkdir(parents=True)
+    work = base / "w0-store-access-ProvisionFirst"  # not created yet, as at preflight
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    junction = tmp_path / "jn"
+    script = _lift(["Assert-DataDirClear"]) + (
+        f"""
+$base = {_psq(str(base))}
+$junction = {_psq(str(junction))}
+New-Item -ItemType Junction -Path $junction -Target $base | Out-Null
+# Empty where the volume makes no 8.3 names; that case then reports 'skipped'.
+$short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($base).ShortPath
+$keep = @({_psq(str(work))}, {_psq(str(config))})
+function Try-Clear([string]$d, [string[]]$k) {{
+    try {{ Assert-DataDirClear $d $k; 'ok' }} catch {{ $_.Exception.Message }}
+}}
+$out = @{{
+    junction_data = (Try-Clear $junction $keep)
+    junction_keep = (Try-Clear $base @((Join-Path $junction 'w0-store-access-ProvisionFirst'), (Join-Path $junction 'w0-store-access-config')))
+    unrelated = (Try-Clear {_psq(str(other))} $keep)
+    not_yet = (Try-Clear (Join-Path $base 'w0-store-access-ProvisionFirst') $keep)
+    sibling = (Try-Clear (Join-Path $base 'w0-store') $keep)
+    unresolvable = (Try-Clear 'Q:\\no\\such\\drive' $keep)
+    short = 'skipped'
+}}
+if ($short -and $short -ne $base) {{ $out.short = (Try-Clear $short $keep) }}
+ConvertTo-Json -Compress -InputObject $out
+"""
+    )
+    r = _run(host, tmp_path, script)
+    for name in ("junction_data", "junction_keep", "not_yet", "unresolvable"):
+        message = str(r[name])
+        assert "equals or contains" in message, (name, r)
+        assert "Pick a -DataDir outside both." in message, (name, r)
+    if r["short"] != "skipped":
+        assert "equals or contains" in str(r["short"]), r
+    assert r["unrelated"] == "ok", r
+    assert r["sibling"] == "ok", r
+
+
 def test_the_data_dir_check_runs_before_anything_is_deleted(tmp_path: Path) -> None:
     script = (
         _PARSE

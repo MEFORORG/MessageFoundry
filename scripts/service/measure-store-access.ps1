@@ -542,15 +542,90 @@ function Assert-DataDirClear([string]$Path, [string[]]$Keep) {
       $Work (the probe) or $ConfigDir (the config module). -DataDir is deleted right before the
       install, so it would take those with it and the install and every later step would fail.
       Called at preflight, before anything is deleted.
+
+      Folders are compared by FILE ID (volume serial and file index, read through a handle that
+      follows junctions and links), not by spelling, so an 8.3 short name, a junction, a link, a
+      subst drive or another spelling of the same folder is caught. A path that does not exist yet
+      is compared as its deepest existing folder, by ID, plus the rest of its components as text.
+      A side that cannot be resolved this way is refused with the same message, never passed.
     #>
-    $root = $Path.TrimEnd('\', '/')
+    if (-not ('MeforStoreAccessDirId' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class MeforStoreAccessDirId {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Info {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+        public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFileW(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
+    // FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (opens a folder,
+    // and follows a junction or link to its target). Null when it cannot be read.
+    public static string Get(string path) {
+        using (SafeFileHandle h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (h.IsInvalid) { return null; }
+            Info i;
+            if (!GetFileInformationByHandle(h, out i)) { return null; }
+            return i.VolumeSerial.ToString("x8") + ":" + i.IndexHigh.ToString("x8") + i.IndexLow.ToString("x8");
+        }
+    }
+}
+'@
+    }
+    # Every existing folder on the path, deepest first, with its ID and the components after it.
+    $resolve = {
+        param([string]$Spelled)
+        $full = [IO.Path]::GetFullPath($Spelled)
+        if ($full.Length -gt [IO.Path]::GetPathRoot($full).Length) { $full = $full.TrimEnd('\', '/') }
+        $out = @()
+        $p = $full
+        while ($p) {
+            if (Test-Path -LiteralPath $p -PathType Container) {
+                $id = [MeforStoreAccessDirId]::Get($p)
+                if ($id) {
+                    # [char[]] explicitly: PowerShell 7 would bind a plain array to Split(string, ...).
+                    $rest = @($full.Substring($p.Length).Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries))
+                    $out += New-Object PSObject -Property @{ Id = $id; Rest = $rest }
+                }
+            }
+            $p = [IO.Path]::GetDirectoryName($p)
+        }
+        return $out
+    }
+    $refuse = {
+        param([string]$Which)
+        throw ("-DataDir '$Path' equals or contains '$Which', which this run writes before it deletes " +
+            "-DataDir (working folder: '$($Keep[0])'; config folder: '$($Keep[1])'). Nothing was " +
+            "deleted. Pick a -DataDir outside both.")
+    }
+    $mine = $null
+    try { $mine = @(& $resolve $Path) } catch { $mine = @() }
     foreach ($k in $Keep) {
         $p = $k.TrimEnd('\', '/')
-        if ($p.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or
-            $p.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            throw ("-DataDir '$Path' equals or contains '$p', which this run writes before it deletes " +
-                "-DataDir (working folder: '$($Keep[0])'; config folder: '$($Keep[1])'). Nothing was " +
-                "deleted. Pick a -DataDir outside both.")
+        if ($mine.Count -eq 0) { & $refuse $p }
+        $theirs = @()
+        try { $theirs = @(& $resolve $k) } catch { $theirs = @() }
+        if ($theirs.Count -eq 0) { & $refuse $p }
+        # -DataDir is its deepest existing folder ($mine[0]) plus $mine[0].Rest. It equals or contains
+        # the kept folder when one of the kept folder's existing ancestors is that same folder and
+        # the kept folder's remaining components begin with -DataDir's.
+        $tail = @($mine[0].Rest)
+        foreach ($a in $theirs) {
+            if ($a.Id -ne $mine[0].Id) { continue }
+            $rest = @($a.Rest)
+            if ($rest.Count -lt $tail.Count) { continue }
+            $same = $true
+            for ($i = 0; $i -lt $tail.Count; $i++) {
+                if (-not $rest[$i].Equals($tail[$i], [StringComparison]::OrdinalIgnoreCase)) { $same = $false; break }
+            }
+            if ($same) { & $refuse $p }
         }
     }
 }
