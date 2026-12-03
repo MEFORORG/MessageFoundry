@@ -4176,14 +4176,14 @@ def test_a_vanished_unlink_of_a_store_still_there_is_reported_and_never_unlinked
     _assert_reported_unremoved(dest, err, errors, outside)
 
 
-def test_a_staged_copy_beside_a_vanished_store_is_unspared_and_never_marked_rollback_failed(
+def test_a_staged_copy_beside_a_vanished_store_stays_spared_and_named(
     tmp_path, key_b64, capsys
 ) -> None:
-    # BACKLOG #8251, the Lander's fifth hold, items 1 and 3. A vanished read kept the staged copy
-    # spared under its `restored-store` marker, while docs/PHI.md says a rollback that leaves a
-    # store at --to marks the copy `rollback-failed`. A vanished read now tries to drop the staged
-    # name before the teardown, and where that is refused unspares the copy, so no marker is left
-    # to say it is a name for a store; the store still at --to is reported and never touched.
+    # BACKLOG #8251, the Lander's sixth hold, items 1 and 4. Where the staged name will not go
+    # after a vanished read, the copy was unspared, so the teardown's fail-safe was handed a name
+    # that may still be a second name for the store at --to. It now stays spared under a marker
+    # of its own, whose note says it may be such a name and asks for a check before deleting
+    # anything, and the refusal names it with that note; the store at --to is never touched.
     outside: list[None] = []
 
     def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
@@ -4200,11 +4200,15 @@ def test_a_staged_copy_beside_a_vanished_store_is_unspared_and_never_marked_roll
     _assert_reported_unremoved(dest, err, errors, outside)
     assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
     (staging,) = dest.parent.glob("mefor-restore-*")
-    assert (staging / "extracted_store.db").exists()  # positive control: the name was kept
+    staged = staging / "extracted_store.db"
+    assert staged.stat().st_size > 0, staged  # kept whole, never truncated
     marker = staging / "extracted_store.db.mefor-spared"
-    assert not marker.exists() or marker.read_bytes() == b"released", marker.read_bytes()
-    assert not any("rollback-failed" in m for m in errors), errors
+    assert marker.read_bytes() == b"vanished-store", marker.read_bytes()
+    note = dr_backup._SPARE_NOTES["vanished-store"]
+    assert "may be a second name" in note and "before deleting anything" in note, note
+    assert f"extracted_store.db ({note})" in err, err
     (line,) = [m for m in errors if "left a store behind" in m]
+    assert f"the staged copy {staged}" in line, line
     assert f"check what is at {dest} before deleting anything there" in line, line
     assert "delete both by hand" not in line, line
     shutil.rmtree(staging)
@@ -4241,11 +4245,13 @@ def test_a_staged_name_is_dropped_before_the_teardown_after_a_vanished_read(
     assert not list(dest.parent.glob("mefor-restore-*"))
 
 
-def test_a_staged_copy_is_emptied_where_a_vanished_name_is_gone(tmp_path, key_b64, capsys) -> None:
-    # BACKLOG #8251, the Lander's fifth hold, item 1. Where the name truly went and the staged
-    # name stayed held, a vanished read kept the copy spared, unemptied, and marked it
-    # `rolled-back`. The rollback now unspares it once its drop is refused, so the teardown
-    # empties it as it does any other only copy.
+def test_a_staged_copy_spared_after_a_vanished_read_is_the_lone_copy_once_the_name_is_gone(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, the Lander's sixth hold, item 1. Where the name truly went and the staged
+    # name stayed held, the copy is never unspared after a vanished read, so the teardown never
+    # truncates it; once the rollback reads --to gone, the copy is relabelled the only decrypted
+    # copy and reported, as after any other late removal.
     outside: list[None] = []
 
     def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
@@ -4263,20 +4269,20 @@ def test_a_staged_copy_is_emptied_where_a_vanished_name_is_gone(tmp_path, key_b6
     assert not outside and not dest.exists()
     (staging,) = dest.parent.glob("mefor-restore-*")
     staged = staging / "extracted_store.db"
-    assert staged.stat().st_size == 0, staged.stat().st_size  # the name was kept, and emptied
-    for marker in staging.glob("*.mefor-spared"):
-        assert marker.read_bytes() not in (b"rolled-back", b"rollback-failed"), marker
-    assert not any("only decrypted copy" in m for m in errors), errors
+    assert staged.stat().st_size > 0, staged  # kept whole, never truncated
+    assert (staging / "extracted_store.db.mefor-spared").read_bytes() == b"rolled-back"
+    assert any("only decrypted copy" in m and str(staged) in m for m in errors), errors
     shutil.rmtree(staging)
 
 
-def test_a_refusal_never_names_a_staged_copy_its_own_rollback_then_removes(
+def test_a_refusal_asks_for_its_staging_directory_only_if_it_is_still_there(
     tmp_path, key_b64, capsys
 ) -> None:
-    # BACKLOG #8251, the Lander's fifth hold, item 2. The staged copy spared at the teardown was
+    # BACKLOG #8251, the Lander's sixth hold, item 2. The staged copy spared at the teardown was
     # removed later by the same rollback, which logged that neither was left, while the refusal,
-    # worded from the teardown's leftover before that, still asked for its staging directory to be
-    # deleted. The refusal now states what the rollback left.
+    # worded from the teardown's leftover before that, still told the operator to delete its
+    # staging directory. Where the rollback ran after the teardown, the refusal now asks for the
+    # directory to be deleted only if it is still there.
     released: list[None] = []
     real_release = dr_backup._Staging.release
 
@@ -4299,8 +4305,11 @@ def test_a_refusal_never_names_a_staged_copy_its_own_rollback_then_removes(
     # Positive control: the rollback removed the staged copy after the teardown spared it.
     assert any("neither is left to delete by hand" in m for m in warned), warned
     (refusal,) = [line for line in err.splitlines() if line.startswith("error: restore failed")]
-    assert "member-count cap" in refusal and "mefor-restore-" not in refusal, refusal
-    assert not list(dest.parent.glob("mefor-restore-*"))
+    assert "member-count cap" in refusal, refusal
+    assert "; if it is still there, delete it once nothing holds it open" in refusal, refusal
+    assert "; delete it once nothing holds it open" not in refusal, refusal
+    for staging in dest.parent.glob("mefor-restore-*"):
+        shutil.rmtree(staging)
 
 
 def _identity_read(

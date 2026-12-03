@@ -3077,6 +3077,9 @@ _SPARE_RESTORED = "restored-store"
 _SPARE_ROLLBACK_FAILED = "rollback-failed"
 #: The file is the only decrypted copy of a store a failed restore placed and then removed.
 _SPARE_ROLLED_BACK = "rolled-back"
+#: The file was a name for a store a failed restore placed, whose name its rollback read as gone,
+#: which a share blip can also answer, so it may still be a second name for that store.
+_SPARE_VANISHED = "vanished-store"
 #: The file is spared no longer: written where the marker itself will not go, so the decision lasts
 #: past this run. A marker that reads so spares nothing, and is never emptied, since an empty marker
 #: reads as a spare for a reason that could not be read.
@@ -3092,6 +3095,11 @@ _SPARE_NOTES = {
     _SPARE_ROLLED_BACK: (
         "the only decrypted copy of the store the failed restore rolled back, not truncated: "
         "delete it by hand"
+    ),
+    _SPARE_VANISHED: (
+        "may be a second name for the store the failed restore placed, whose name its rollback "
+        "read as gone, not truncated: check what is at that restore's destination before "
+        "deleting anything"
     ),
 }
 _SPARE_NOTE_UNREAD = "spared by a restore for a reason that could not be read, not truncated"
@@ -6609,12 +6617,13 @@ def _restore_blocking(
             elif _drop_staged_name(spared_item):
                 spared_item = None
             elif store_vanished:
-                # The name read as gone and the staged name would not go (dropping a name never
-                # empties a store still at --to), so the copy is unspared as for a removed store
-                # and the teardown removes or empties it where it can: if the name went it is
-                # this restore's only copy, and if this restore's store is still there the copy
-                # is a second name for it, a store the rollback meant to remove anyway.
-                spared_item, spared_reason = _unspare(spared_item)
+                # The name read as gone and the staged name would not go, so the copy may still
+                # be a second name for a store at --to, and stays spared: the teardown never
+                # truncates or removes it. Relabelled where the write lands; the rest of the
+                # rollback reads --to again, and names the copy beside a file there, or relabels
+                # it the only copy once the name reads gone.
+                spared_reason = _SPARE_VANISHED
+                _record_spare(spared_item, spared_reason)
             elif not published:
                 # The placement raised before its link or copy landed, and whether the staged name
                 # is a name for the file at --to, which is not this restore's, could not be told:
@@ -6665,17 +6674,11 @@ def _restore_blocking(
                     unknown=store_unknown,
                     vanished=store_vanished,
                 )
-                if (
-                    leftover is not None
-                    and spared_item is not None
-                    and spared_reason
-                    and not _still_there(spared_item)
-                ):
-                    # The rollback removed the staged copy the teardown spared, so that teardown's
-                    # leftover names a file now gone and a directory it could not remove while the
-                    # copy was there. The directory is torn down again, and the refusal states
-                    # what that leaves.
-                    leftover = _teardown_staging(work.path)
+                if leftover is not None:
+                    # The teardown worded its leftover before this rollback, which can remove a
+                    # staged copy it spared there, so the directory is asked for only if it is
+                    # still there.
+                    leftover = _if_still_there(leftover)
             # A file the retry read as another one is named even where it has gone since.
             if left_at_dest or store_replaced:
                 kept = _kept_at_dest(dest_store_path, replaced=store_replaced)
@@ -6776,6 +6779,13 @@ def _restore_blocking(
 
     # Only a completed restore gets here, and the completion set the result.
     return result
+
+
+def _if_still_there(leftover: str) -> str:
+    """``leftover``, a staging teardown's sentence, with its last instruction to delete the
+    directory made conditional on the directory still being there."""
+    head, sep, tail = leftover.rpartition("; delete it ")
+    return f"{head}; if it is still there, delete it {tail}" if sep else leftover
 
 
 def _staging_refusal(parent: Path, anchor: Path, exc: OSError) -> str:
