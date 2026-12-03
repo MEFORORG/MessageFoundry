@@ -3661,6 +3661,7 @@ def Http(
     | None = 60.0,  # bound the whole-request read (slow-loris guard), seconds
     max_body_bytes: int | None = 16 * 1024 * 1024,  # cap one request body's bytes (OOM guard)
     max_header_bytes: int | None = 64 * 1024,  # cap the request line + headers (header-flood guard)
+    max_inflight_body_bytes: int | None = 256 * 1024 * 1024,  # cap body bytes held by ALL requests
     max_connections_per_host: int
     | None = None,  # cap clients from ONE peer address; OFF by default
     max_handshakes_per_host: int
@@ -3695,7 +3696,7 @@ def Http(
     | None = None,  # mtls_subject allow-list: issuing CA's DN -> QUALIFIED "CN:<v>" / "SAN:DNS:<v>"
     intake_auth_health: Literal[
         "require", "allow"
-    ] = "require",  # whether GET/HEAD probes need the credential too
+    ] = "require",  # whether GET/HEAD probes need the credential too ('allow' refused under mtls_subject)
     intake_auth_rate_limit: int
     | None = INTAKE_AUTH_RATE_LIMIT_DEFAULT,  # FAILED intake-auth attempts per minute per peer (0/None disables)
     intake_auth_rate_limit_global: int
@@ -3737,6 +3738,10 @@ def Http(
     **DoS guards** are HTTP twins of MLLP's: ``max_connections`` (flood), ``receive_timeout`` (slow-loris
     — bounds the whole-request read), ``max_body_bytes`` (the frame-cap twin — refused on the declared
     ``Content-Length`` before a byte is buffered), and ``max_header_bytes`` (header flood).
+    ``max_inflight_body_bytes`` (256 MiB) bounds the body bytes of every request being read
+    or handed to the engine at once, so the bodies in flight are not bounded only by
+    ``max_connections`` times ``max_body_bytes``; a body that does not fit is refused ``503`` with
+    ``Retry-After`` (BACKLOG #6978).
     ``max_connections_per_host`` caps concurrent sockets from one peer address and **ships off** here
     (vault BACKLOG #2606): behind a reverse proxy every partner arrives from one address, so a cap
     would become the listener's whole capacity. Set one only where the listener sees real client
@@ -3786,7 +3791,9 @@ def Http(
 
     Health probes are **inside** the gate by default; ``intake_auth_health="allow"`` exempts ``GET``/
     ``HEAD`` for a load-balancer check, at the cost of an unauthenticated "is MessageFoundry up, and
-    where" oracle on a PHI intake socket.
+    where" oracle on a PHI intake socket. Under ``api_key`` and ``bearer`` only: under
+    ``mtls_subject`` it is refused, since the certificate is checked before the method is read
+    (BACKLOG #6979).
 
     ``trusted_proxies`` (BACKLOG #5525) names the HTTP reverse proxies in front of the listener
     that append the client's address to ``X-Forwarded-For``, under ``api_key`` and ``bearer``
@@ -3834,6 +3841,7 @@ def Http(
         "receive_timeout": receive_timeout,
         "max_body_bytes": max_body_bytes,
         "max_header_bytes": max_header_bytes,
+        "max_inflight_body_bytes": max_inflight_body_bytes,
         "max_connections_per_host": max_connections_per_host,
         "max_handshakes_per_host": max_handshakes_per_host,
         "max_messages_per_second": max_messages_per_second,
@@ -3862,6 +3870,19 @@ def Http(
     }
     _validate_intake_auth(settings)
     _validate_sync_reply(settings)
+    # BACKLOG #6978: a body max_body_bytes admits must fit an idle in-flight budget. Checked here
+    # for two plain numbers, so `validate` and the IDE refuse what the listener would refuse at
+    # build; an env() value or another spelling is left to the listener's own check.
+    inflight = max_inflight_body_bytes
+    if (
+        type(inflight) is int
+        and type(max_body_bytes) is int
+        and inflight > 0
+        and max_body_bytes > inflight
+    ):
+        raise WiringError(
+            "Http max_inflight_body_bytes must be at least max_body_bytes (values withheld)"
+        )
     # BACKLOG #5525, owner ruling 2026-11-10 ("Per-connection proxies"). Read by the listener's own
     # reader, so the factory and the listener cannot disagree on an entry; never [api].trusted_proxies.
     # The list refusal runs first, as its rule requires. A whole-setting env() is read through the
@@ -4100,6 +4121,9 @@ def _validate_sync_reply(settings: Mapping[str, Any]) -> None:
 
 #: The intake-auth modes that carry a shared-secret credential (as opposed to a client certificate).
 _INTAKE_KEY_MODES = ("api_key", "bearer")
+#: Every intake-auth mode ``Http()`` accepts. The HTTP listener keeps its own copy, the modes it
+#: enforces, and refuses any other value too; a test pins the two equal (BACKLOG #6979).
+INTAKE_AUTH_MODES = ("none", *_INTAKE_KEY_MODES, "mtls_subject")
 
 
 def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
@@ -4119,15 +4143,27 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
     * a credential configured while ``intake_auth="none"`` — nothing would ever check it, and an
       operator reading that config would reasonably believe the listener was protected;
     * ``intake_client_subjects`` under ``api_key`` or ``bearer`` — the same reason: only
-      ``mtls_subject`` reads a client certificate (vault BACKLOG #2287).
+      ``mtls_subject`` reads a client certificate (vault BACKLOG #2287);
+    * ``intake_auth_health="allow"`` under ``mtls_subject`` — the certificate is checked before the
+      method is read, so the exemption would exempt nothing (BACKLOG #6979);
+    * an ``intake_auth`` that is not a plain ``str``, such as an enum member equal to a mode: the
+      listener refuses it at build, so this refuses it at load (BACKLOG #6979).
 
     The secret itself must be an ``env()`` reference with no default and no cast, mirroring
     ``File(credential_password=...)`` (ADR 0132): a fallback credential is a silent credential.
     """
     mode = settings["intake_auth"]
-    if mode not in ("none", *_INTAKE_KEY_MODES, "mtls_subject"):
+    # A plain str only, as the listener requires (BACKLOG #6979): a str subclass, such as a
+    # (str, Enum) member equal to "api_key", passes membership yet str() may render it as another
+    # string, so refusing it here reports at load what the listener would refuse at build.
+    if type(mode) is not str or mode not in INTAKE_AUTH_MODES:
+        hint = (
+            ", as a plain str: pass the string itself, such as an enum member's .value"
+            if isinstance(mode, str) and type(mode) is not str
+            else ""
+        )
         raise WiringError(
-            "Http intake_auth must be one of none/api_key/bearer/mtls_subject (value withheld)"
+            f"Http intake_auth must be one of {'/'.join(INTAKE_AUTH_MODES)}{hint} (value withheld)"
         )
     if settings["intake_auth_health"] not in ("require", "allow"):
         raise WiringError("Http intake_auth_health must be 'require' or 'allow' (value withheld)")
@@ -4207,6 +4243,17 @@ def _validate_intake_auth(settings: Mapping[str, Any]) -> None:
             "matched as 'CN:<value>' and 'SAN:DNS:<value>' so a spoofed commonName cannot collide "
             "with a pinned SAN; any other name matches nothing and would 403 every request from the "
             "partner it names"
+        )
+    # Last, so a configuration missing TLS or its subjects hears that first, and the reason
+    # given below, a certificate checked at accept, is then always true.
+    if settings["intake_auth_health"] == "allow":
+        # BACKLOG #6979: the certificate is required at the handshake and checked at accept, before
+        # the method is read, so no probe could be exempted; honouring it would mean an optional
+        # certificate at the handshake for every request, which is not done.
+        raise WiringError(
+            "Http intake_auth_health='allow' cannot apply under intake_auth='mtls_subject': the "
+            "client certificate is checked before the request method is read, so a GET/HEAD probe "
+            "still needs a listed certificate; remove intake_auth_health"
         )
 
 

@@ -6,7 +6,9 @@
 - **Status:** Proposed (2026-08-05) — **but the code IS WIRED AND LIVE** as of 2026-08-25 (BACKLOG
   #1215); the "deliberately not wired" claim this line used to carry was false. Whether the
   disposition should move off `Proposed` is an owner call and is deliberately NOT made here. See
-  §"Status and what gates wiring"
+  §"Status and what gates wiring". That claim is about the default drain (`mail-drain.ps1`). For
+  the urgent tier (`mail-watch.ps1`), see §"Revived 2026-11-29: the urgent tier, opt-in pending a
+  wake measurement"
 - **Date:** 2026-08-05
 - **Related:** [BACKLOG #1028](../BACKLOG.md) · [SESSION-MAIL.md](../SESSION-MAIL.md) (the operator-facing document) · [ADR 0158](0158-silent-controls-green-signals-that-mean-nothing-and-shape-over-detection.md) (silent controls — a green signal that means nothing) · [ADR 0160](0160-public-repo-content-policy-operator-and-security-review-material-only.md) (what belongs in the public repo) · [CLAUDE.md](../../CLAUDE.md) §5 (worktrees, git discipline), §9 (PHI), §11 (state a load-bearing fact once; no glyphs) · [PHI.md](../PHI.md)
 
@@ -69,7 +71,12 @@ some arbitrary worktree. VS Code also records a lowercase drive letter where the
 an uppercase one, so a case-sensitive compare splits one physical worktree into two boxes that never
 see each other's mail.
 
-### A red-team pass found eight defects, and they are why this is not wired
+### A red-team pass found eight defects in the prototype before wiring
+
+**CORRECTED 2026-12-01 (BACKLOG #1215).** This heading read *"and they are why this is not wired"*,
+which described the prototype before wiring. The drain is wired; §"Status and what gates wiring" is
+the record. Finding 8 was answered by D11, which documents the urgent tier's one-shot limit rather
+than removing it.
 
 The prototype was reviewed adversarially before wiring. Eight findings, four of them severe. Written
 in the conditional throughout, per [CLAUDE.md](../../CLAUDE.md) §0 — this is developer tooling in a
@@ -228,8 +235,10 @@ untrusted data whose only authority is that it exists.** In clauses:
 
 ## Acceptance Criteria
 
-> EARS form, each linked to the test that verifies it. The linked module lands with the fix lane; see
-> "To resolve on acceptance".
+> EARS form, each linked to the test that verifies it. The linked module is on `main`; the first box
+> under "To resolve on acceptance" records that every link resolves.
+> **CORRECTED 2026-12-01 (BACKLOG #1215):** this note read *"The linked module lands with the fix
+> lane"*, written before the module existed.
 
 - **AC-1** — WHEN a message file whose JSON body carries an `id` containing path separators or
   `..` segments is drained, THE SYSTEM SHALL write its receipt under the validated on-disk filename
@@ -439,8 +448,12 @@ Two results, and the second is the one that matters:
       Whether the decision still holds is part of the contradiction below, which stays the owner's.
       *(Settled 2026-10-01 by owner ruling: see the RESOLVED note at the end of the contradiction
       quote below. The decision holds, and the "never delivered mail" premise is withdrawn.)*
+      *(Reversed 2026-11-29 by owner ruling: the tier is revived as opt-in. See §"Revived
+      2026-11-29: the urgent tier, opt-in pending a wake measurement" at the end of this ADR.)*
       This note re-checks one detail of the quote and no other. Its `install-coordination.ps1:305`
-      anchor has moved; search that file for `Async = $true` to find the row.
+      anchor has moved; search that file for `Retired = $true` to find the row.
+      **CORRECTED 2026-12-01 (BACKLOG #1215):** this pointer said to search for `Async = $true`,
+      which since 2026-11-29 also matches the two opt-in rows of the revived tier.
   > **THE SHIPPED STATE CONTRADICTS THIS DECISION (measured 2026-08-25, BACKLOG #1215).**
   > `scripts/hooks/mail-watch.ps1` is wired at `Stop` in TWO installed config roots, and
   > `install-coordination.ps1:305` carries a row for it (`Marker = $WAKE_MARKER`, `Async = $true`)
@@ -470,6 +483,13 @@ Two results, and the second is the one that matters:
   >   a copy that is still installed. The row is kept, not deleted, because the installer strips
   >   only rows it knows; deleting it would orphan the installed hooks. The owner re-runs the
   >   installer on each config root to take it off.
+  >
+  > **REVERSED 2026-11-29 by owner ruling (BACKLOG #1215).** The tier is revived as opt-in, and the
+  > two bullets above that say the decision stands and the installer strips the tier no longer
+  > describe it: only this old `Stop` row is still `Retired`. The installer's header and the row's
+  > own comment say which runs strip it. §"Revived 2026-11-29: the
+  > urgent tier, opt-in pending a wake measurement", at the end of this ADR, is the record. The
+  > RESOLVED note above is left as written.
 - [x] Owner approval to wire the drain rows, which places a hook on `SessionStart` and `Stop` for
       every session in this repo. **Given 2026-08-05/06, in two steps:** `Stop` first, then
       `SessionStart` once the show/consume split made a discarded session unable to consume what it
@@ -511,7 +531,10 @@ Two results, and the second is the one that matters:
 >   `-Script mail-watch` names them; the installer's header states which runs keep and strip them.
 >   The rows' comment names what this arming costs, which the measurement must look for.
 > - **The old `Stop` row stays `Retired`**, so a root that still carries the old `Stop` wiring, under
->   the old marker, has it stripped on its next run, and the revived `Stop` row is never stripped by it.
+>   the old marker, has it stripped by its next run that selects that row, and the revived `Stop` row
+>   is never stripped by it. The installer's header says which runs select it; a run filtered to
+>   `-Script mail-drain` does not. *(Corrected 2026-12-01, BACKLOG #1215: this read "stripped on its
+>   next run".)*
 > - **The arming events are both turn boundaries.** `UserPromptSubmit` follows the rebuild path
 >   recorded in [SESSION-MAIL.md](../SESSION-MAIL.md). `Stop` was added by Manager decision
 >   d20261129T044846600-500d24, under the owner's ruling of 2026-11-29 (*Revive it, measure first*), because the ruling's purpose is the idle window and `Stop` is where it opens: it arms

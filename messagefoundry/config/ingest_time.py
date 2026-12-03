@@ -66,11 +66,12 @@ def activated(value: float | None) -> Iterator[None]:
 def current_ingest_time() -> float | None:
     """The message's re-run-stable ingest timestamp (epoch seconds), or ``None`` if unavailable.
 
-    Call it inside a Handler/Router at run time::
+    Call it inside a Handler/Router at run time; the ``meforingesttime`` IDE snippet shows how to write
+    it into a field as an HL7 timestamp in a named zone, with its offset::
 
         ts = current_ingest_time()
         if ts is not None and not msg["OBR-7"]:
-            msg["OBR-7"] = format_hl7_timestamp(ts)
+            ...  # format ts as the snippet does
 
     ``None`` outside a run, or on the SQL Server backend (it runs no transforms). Re-run-stable — the
     same message re-derives the same value (it's the persisted enqueue time, not a live clock read), so

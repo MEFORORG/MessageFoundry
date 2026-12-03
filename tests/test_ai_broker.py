@@ -148,7 +148,7 @@ def test_broker_refuses_http_before_the_allowlist_and_other_schemes_as_not_https
     # whose http endpoint is refused anyway. Any other non-https scheme says https is required.
     with pytest.raises(AiBrokerError, match="cleartext http"):
         AiBroker(endpoint="http://ai.internal/v1/messages", api_key="k", allowed_endpoints=[])
-    with pytest.raises(AiBrokerError, match="must be https, got scheme 'ftp'"):
+    with pytest.raises(AiBrokerError, match=r"^\[ai\]\.endpoint must be https$"):
         AiBroker(endpoint="ftp://ai.internal/x", api_key="k", allowed_endpoints=["ai.internal"])
 
 

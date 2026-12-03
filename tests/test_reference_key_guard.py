@@ -37,6 +37,8 @@ def test_padded_keys_are_refused_naming_both_ordinals_and_no_key() -> None:
             refuse_unstorable_reference_keys("set", rows)
         text = str(exc.value)
         assert f"keys #{first} and #{later} differ" in text
+        # The remedy: a lone padded key is accepted, so keeping it padded would miss every lookup.
+        assert "remove one of the two and strip the trailing spaces from the one kept" in text
         assert "MRN" not in text and "sha256" not in text  # nothing of the key (PHI)
         assert isinstance(exc.value, ReferenceSnapshotRefused)
 
@@ -45,6 +47,7 @@ def test_a_nul_in_a_key_is_refused_naming_its_ordinal_and_no_key() -> None:
     with pytest.raises(ReferenceSnapshotRefused, match=r"key #1 contains U\+0000") as exc:
         refuse_unstorable_reference_keys("set", {"A": 1, "MRN\x00-2": 2})
     assert "MRN" not in str(exc.value)
+    assert "at the source, strip the NUL from that key or remove the key" in str(exc.value)
     assert not isinstance(exc.value, ReferenceKeyCollision)
 
 
@@ -56,6 +59,8 @@ def test_a_surrogate_in_a_key_is_refused_naming_its_ordinal_and_no_key() -> None
         with pytest.raises(ReferenceSnapshotRefused, match="key #1 contains a surrogate") as exc:
             refuse_unstorable_reference_keys("set", {"A": 1, key: 2})
         assert "MRN" not in str(exc.value)
+        assert "at the source, write a surrogate pair as its one character" in str(exc.value)
+        assert "strip a lone surrogate from that key or remove the key" in str(exc.value)
     refuse_unstorable_reference_keys("set", {"MRN-\U0001f600": 1, "café": 2})
 
 

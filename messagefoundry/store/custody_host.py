@@ -191,7 +191,9 @@ def _own_directory_refusal(environ: Mapping[str, str]) -> str | None:
     passes. It is judged by the check a secrets directory gets
     (:func:`~messagefoundry.restricted_file.broad_access_problem` with ``directory``), so a known
     broad group's right to read it, add a file to it or delete one in it is refused, as is a
-    link, and the folder that holds it is read by the holder rule. It reads known broad groups
+    link, and the folder that holds it is read by the holder rule. Not the secrets directory's
+    own refusal of every junction or link above it (vault BACKLOG #4708): a junction or link
+    above the custody directory is judged by who can change it. It reads known broad groups
     only, so an entry for one account, the service's or another's, is not refused. A directory
     ``MEFOR_SECRETS_DIRECTORY`` names is judged where the settings load reads it, and a SQLite
     store's data directory is not judged here.

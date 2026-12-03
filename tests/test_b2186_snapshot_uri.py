@@ -139,7 +139,9 @@ async def test_backup_verify_and_restore_count_the_real_snapshot_under_hazard_pa
     monkeypatch.setattr(tempfile, "tempdir", str(os_temp))
     data_dir = tmp_path / f"data{hazard}store"
     data_dir.mkdir()
-    out_dir = tmp_path / f"b{hazard}out"
+    # No snapshot is staged in the backup destination, and [backup].destination must have a local
+    # path's shape, which refuses a "?" on every platform (BACKLOG #5110); it keeps the others.
+    out_dir = tmp_path / ("bout" if hazard == "?" else f"b{hazard}out")
     restore_dir = tmp_path / f"r{hazard}dest"
 
     key_b64 = generate_key()

@@ -1102,6 +1102,39 @@ def _new_address_continuation(request: Request, *, landing: str) -> str:
     return landing
 
 
+#: The characters :func:`_routed_path` leaves unencoded beside ``quote``'s own unreserved set: the
+#: separator, and RFC 3986's ``pchar`` sub-delimiters, ``:`` and ``@``. ``%`` is not among them.
+_PATH_SEGMENT_SAFE = "/!$&'()*+,;=:@"
+
+
+def _routed_path(request: Request) -> str | None:
+    """This request's own path, as a continuation (vault BACKLOG #3771): the decoded
+    ``scope["path"]``, percent-encoded once, or ``None`` when no continuation can name it.
+
+    Built so the path ``/ui/reauth`` looks up in the registry, and later sends the browser back to,
+    decodes to exactly the path this request was routed on. ``request.url.path`` does not:
+    Starlette 1.10, the locked version, re-encodes a decoded ``?``, ``#`` and ``\\``, earlier
+    releases may not, and no release re-encodes a decoded ``%``, so an id sent as ``a%252Fb``
+    came back as ``a%2Fb`` and was decoded a second time, into ``a/b``. Nor does the
+    path the browser sent: an encoded letter, such as ``/ui/users/%6eew``, matches another
+    registry entry than the ``/ui/users/new`` it was routed to. ``scope["path"]`` carries any ASGI
+    ``root_path``, which routing strips, as ``request.url.path`` did; under a root path no
+    registry pattern matches it either way.
+
+    ``None`` for a path holding ``..`` anywhere, which the registry refuses whole, or a ``.``
+    segment, which the browser would remove before it follows the 303, and for a path past
+    :data:`_REAUTH_NEXT_MAX`, which ``GET /ui/reauth`` would answer with a 422.
+
+    Encoded as little as that takes: what RFC 3986 lets a path segment carry as itself, the
+    sub-delimiters, ``:`` and ``@`` included, stays as it is, as ``request.url.path`` left it, so a
+    role id such as ``custom:x`` keeps the continuation it had."""
+    decoded: str = request.scope["path"]
+    if ".." in decoded or "." in decoded.split("/"):
+        return None
+    path = "".join(ch if not ch.isascii() else quote(ch, safe=_PATH_SEGMENT_SAFE) for ch in decoded)
+    return path if len(path) <= _REAUTH_NEXT_MAX else None
+
+
 def is_safe_ui_action(next_path: str | None) -> bool:
     """Whether ``next_path`` is a same-origin /ui action the re-auth flow may auto-retry.
 
@@ -1590,8 +1623,13 @@ def _reauth_redirect(request: Request, next_path: str | None = None) -> HTTPExce
     page owner ruling 2026-10-13, #3241 R3; see :func:`_issue_continuation`). ``/ui/reauth``
     auto-submits, or mints an unlock page's grant, only for a recorded one. The ``next`` in the URL
     stays what it was, so the record, not the URL, is what authorises it.
+
+    The default is :func:`_routed_path` (vault BACKLOG #3771): the path this request was routed on,
+    encoded once, so the continuation names that route and no other. Where it is ``None`` the
+    re-auth continues to :data:`ACCOUNT_REAUTH_LANDING`, which every signed-in session may load:
+    this function does not know the identity :func:`reauth_landing` reads.
     """
-    target = next_path if next_path is not None else request.url.path
+    target = next_path if next_path is not None else _routed_path(request) or ACCOUNT_REAUTH_LANDING
     _issue_continuation(request, target)
     nxt = quote(target, safe="/")
     return HTTPException(status.HTTP_303_SEE_OTHER, headers={"Location": f"/ui/reauth?next={nxt}"})
@@ -1632,7 +1670,8 @@ def _step_up_continuation(
 ) -> Callable[[Request], str | None]:
     """The one continuation each step-up factory builds; every ``/ui/reauth`` refusal the factory
     raises or hands :func:`require_ui` carries it. ``None`` means the request's own path, as
-    :func:`_reauth_redirect` reads it."""
+    :func:`_reauth_redirect` reads it, or the account page where no continuation can name that
+    path."""
 
     def continuation(request: Request) -> str | None:
         return reauth_next(request) if reauth_next is not None else None
@@ -1667,7 +1706,8 @@ def require_ui_step_up(
     recent password step-up + new-client-IP contextual risk) that ``require_step_up`` does. The only
     difference is the *response*: instead of a 403 with ``X-MFA-Required``/``X-Step-Up-Required`` (which
     a browser can't act on), it **redirects** to the /ui re-auth page carrying ``next=<this action>`` so
-    the browser can re-authenticate and auto-retry.
+    the browser can re-authenticate and auto-retry (``/ui/account`` instead, where
+    :func:`_reauth_redirect` cannot name the action).
 
     ``reauth_next`` overrides *which* continuation the re-auth page is pointed at. A **body-carrying**
     POST (create-user, set-roles) cannot be auto-retried (the re-POST would carry no body) and its POST

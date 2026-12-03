@@ -6,7 +6,9 @@ Shared here rather than imported as a private name from one test module. ``tests
 built it; ``tests/test_logging.py``'s log read-back arm (BACKLOG #1547) uses it too.
 :func:`interleaved_thread_cpu` is the thread-clock sampler ``tests/test_logging.py``'s traceback
 arm reads (BACKLOG #3456); ``tests/test_redaction.py``'s ``_thread_cpu_sample`` is its block-shaped
-sibling, still private to that module."""
+sibling, still private to that module. :func:`lockstep_thread_cpu` is the form that samples every
+arm in every pass, which ``tests/test_redaction_structured_shapes.py``'s cost arms read (BACKLOG
+#4899); its docstring says when it, rather than :func:`interleaved_thread_cpu`, is the one to use."""
 
 from __future__ import annotations
 
@@ -103,3 +105,75 @@ def interleaved_thread_cpu(
             spent[name] += time.thread_time() - start
             calls[name] += 1
     return {name: spent[name] / calls[name] for name in arms}
+
+
+def lockstep_thread_cpu(
+    arms: dict[str, Callable[[], object]],
+    *,
+    spans: dict[str, int] | None = None,
+    floor: float = CPU_SAMPLE_FLOOR_SECONDS,
+    min_passes: int = 1,
+    max_passes: int = 100_000,
+    clock: Callable[[], float] = time.thread_time,
+    least: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """CPU seconds per call of each arm on the CALLING thread, every arm sampled in every pass.
+
+    Each pass runs every arm once, in an order drawn from an unseeded generator, and an arm's run
+    is ``spans[name]`` calls in a row (1 where ``spans`` names none), timed as one stretch of
+    ``clock``. Passes go on until every arm has spent ``floor`` and ``min_passes`` passes have run.
+    The result is each arm's time over its calls. Past ``max_passes`` passes it raises rather than
+    spin, for an arm that accrues no thread CPU. ``clock`` is a parameter so a test can pin the
+    pass arithmetic; every caller times on the default.
+
+    **Every arm in every pass, where :func:`interleaved_thread_cpu` drops an arm once it is done
+    (BACKLOG #4899).** There, a dear arm met its floor in a few calls and the cheap arm then ran
+    alone: a code review counted 12 of 15 yardstick calls after the last call of the redactor
+    window they were set against, so load on the early passes lifted one arm only. A span is how a
+    caller makes the stretches alike: a cheap arm repeated until its run costs about what one run
+    of the dear arm does samples the same stretch of time, pass by pass.
+
+    The thread clock, for the reasons :func:`interleaved_thread_cpu` gives, and so with the same
+    limits: every arm must run synchronously on the calling thread, and on Windows the clock moves
+    in 15.625 ms ticks. A run is timed whole, so its charge is off by about a tick, or a few where
+    the thread is preempted, however many calls it holds.
+
+    ``least``, where a caller passes a dict, is filled with each arm's cheapest run over its span:
+    the least seconds per call any one pass read. It changes nothing in the result. Tick errors do
+    not average out of it as they do out of the result, and a minimum favours a run that read low:
+    by about a tick, or by more where the thread was preempted (a code review read one call 2.31
+    ticks low). A run shorter than a tick can read 0."""
+    if floor <= 0 or min_passes < 1 or max_passes < min_passes:
+        raise ValueError(
+            f"floor {floor} and min_passes {min_passes} must be positive, and max_passes "
+            f"{max_passes} at least min_passes"
+        )
+    unknown = set(spans or {}) - set(arms)
+    if unknown:
+        raise ValueError(f"spans name no arm: {sorted(unknown)}")
+    span = {name: (spans or {}).get(name, 1) for name in arms}
+    if any(count < 1 for count in span.values()):
+        raise ValueError(f"every span must be at least 1, not {span}")
+    spent = dict.fromkeys(arms, 0.0)
+    cheapest = dict.fromkeys(arms, float("inf"))
+    order = random.Random()
+    passes = 0
+    while passes < min_passes or any(spent[name] < floor for name in arms):
+        if passes == max_passes:
+            under = sorted(name for name in arms if spent[name] < floor)
+            raise RuntimeError(
+                f"{under} still under {floor} CPU s after {max_passes} passes: an arm that does "
+                "its work off the calling thread reads as free here"
+            )
+        passes += 1
+        for name in order.sample(list(arms), k=len(arms)):
+            work = arms[name]
+            start = clock()
+            for _ in range(span[name]):
+                work()
+            run = clock() - start
+            spent[name] += run
+            cheapest[name] = min(cheapest[name], run)
+    if least is not None:
+        least.update({name: cheapest[name] / span[name] for name in arms})
+    return {name: spent[name] / (passes * span[name]) for name in arms}

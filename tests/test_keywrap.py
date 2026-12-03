@@ -331,6 +331,110 @@ def test_an_encrypted_key_with_no_passphrase_never_reaches_openssl(
     assert spy_load_cert_chain == []
 
 
+@pytest.mark.parametrize("empty", ["", b""])
+def test_an_empty_passphrase_counts_as_none_given(
+    tmp_path: Path, material: Material, empty: str | bytes, spy_load_cert_chain: list[object]
+) -> None:
+    # BACKLOG #6182: a Secret or env var set to "" means no passphrase. Before the fix "" counted
+    # as given, so an encrypted key went past the refusal into OpenSSL.
+    combined = _write(tmp_path, "both.pem", material.cert_pem + material.wraps["approved"])
+    with pytest.raises(KeyWrapRefused, match="no passphrase is configured"):
+        keywrap.load_checked_cert_chain(
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+            combined,
+            None,
+            empty,
+            cert_setting="cert",
+            key_setting="key",
+            unlock_setting="key password",
+        )
+    assert spy_load_cert_chain == []
+
+
+def test_a_key_wrapped_under_an_empty_passphrase_is_refused_and_says_why(
+    tmp_path: Path, material: Material
+) -> None:
+    # The one input whose outcome #6182 flips: OpenSSL loads this key with "", and before the fix
+    # so did load_checked_cert_chain. Its wrap protects nothing, so it is now refused, and the text
+    # says the setting is empty rather than only "Set it".
+    wrapped = pkcs8_pem(material.key, "", prf="sha256", iterations=600_000)
+    combined = _write(tmp_path, "both.pem", material.cert_pem + wrapped)
+    # Control: the fixture is a real encrypted key OpenSSL opens with the empty passphrase.
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(combined, None, "")
+    with pytest.raises(KeyWrapRefused, match="no passphrase is configured") as caught:
+        keywrap.load_checked_cert_chain(
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+            combined,
+            None,
+            "",
+            cert_setting="cert",
+            key_setting="key",
+            unlock_setting="key password",
+        )
+    assert "is set but empty" in str(caught.value)
+
+
+def test_a_missing_passphrase_refusal_carries_no_empty_setting_note(
+    tmp_path: Path, material: Material, spy_load_cert_chain: list[object]
+) -> None:
+    combined = _write(tmp_path, "both.pem", material.cert_pem + material.wraps["approved"])
+    with pytest.raises(KeyWrapRefused, match="no passphrase is configured") as caught:
+        keywrap.load_checked_cert_chain(
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+            combined,
+            None,
+            None,
+            cert_setting="cert",
+            key_setting="key",
+            unlock_setting="key password",
+        )
+    assert "is set but empty" not in str(caught.value)
+
+
+@pytest.mark.parametrize("site", sorted(_SSL_WITH_PASSPHRASE))
+def test_an_ssl_loader_refuses_an_encrypted_key_with_an_empty_passphrase(
+    tmp_path: Path, material: Material, site: str, spy_load_cert_chain: list[object]
+) -> None:
+    combined = _write(tmp_path, "both.pem", material.cert_pem + material.wraps["approved"])
+    with pytest.raises(KeyWrapRefused, match="no passphrase is configured") as caught:
+        _SSL_WITH_PASSPHRASE[site](combined, None, "")
+    assert spy_load_cert_chain == []
+    assert "is set but empty" in str(caught.value), site
+
+
+def test_a_weak_wrap_with_an_empty_passphrase_names_the_empty_setting(
+    tmp_path: Path, material: Material, spy_load_cert_chain: list[object]
+) -> None:
+    # Re-wrap advice alone would send the operator to a second refusal for the empty setting.
+    combined = _write(tmp_path, "both.pem", material.cert_pem + _legacy_pem(material.key))
+    with pytest.raises(KeyWrapRefused, match="legacy OpenSSL PEM encryption") as caught:
+        keywrap.load_checked_cert_chain(
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+            combined,
+            None,
+            "",
+            cert_setting="cert",
+            key_setting="key",
+            unlock_setting="key password",
+        )
+    assert "key password is set but empty" in str(caught.value)
+    assert spy_load_cert_chain == []
+
+
+@pytest.mark.parametrize("site", sorted(_SSL_WITH_PASSPHRASE))
+def test_an_ssl_loader_still_loads_an_unencrypted_key_with_an_empty_passphrase(
+    tmp_path: Path, material: Material, site: str
+) -> None:
+    plain = material.key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    cert = _write(tmp_path, "cert.pem", material.cert_pem)
+    key = _write(tmp_path, "key.pem", plain)
+    assert _SSL_WITH_PASSPHRASE[site](cert, key, "") is not None
+
+
 @pytest.mark.parametrize("site", sorted(_SSL_WITHOUT_PASSPHRASE))
 def test_a_passphrase_less_loader_refuses_a_weak_wrap(
     tmp_path: Path, material: Material, site: str, spy_load_cert_chain: list[object]

@@ -49,6 +49,7 @@ from messagefoundry.config.settings import (
     weakened_tls_escape_permitted_here,
 )
 from messagefoundry.config.tls_policy import (
+    HOP_ATTESTATION_LEVER,
     HopDisposition,
     HopPosture,
     InsecureHopRefused,
@@ -342,8 +343,9 @@ _TLS_SHUTDOWN_TIMEOUT = _CLIENT_SHUTDOWN_GRACE
 #: (BACKLOG #1576). MSA-3 is *Text Message* — a human-readable reason for the rejection — and the
 #: consumers of it are a log line, a dead-letter row's ``last_error`` and an alert, each of which
 #: redacts and then truncates to :data:`~messagefoundry.redaction._DEFAULT_LIMIT` (200) anyway. Five
-#: times that is room for a peer to name the offending segment and then some. MSA-1 and MSA-2 share
-#: the bound through :func:`_bounded_ack_field`; MSA-3 is the field it was sized for.
+#: times that is room for a peer to name the offending segment and then some. At least MSA-1, MSA-2
+#: and the sent MSH-10 share the bound through :func:`_bounded_ack_field`; MSA-3 is the field it was
+#: sized for.
 #:
 #: **The bound belongs here rather than only downstream because the length is the PEER's to choose.**
 #: ``receive_max_bytes`` caps the ACK frame, not this field inside it, so MSA-3 arrives sized to the
@@ -362,15 +364,27 @@ _NAK_HEADER_SCAN_BYTES = 64 * 1024
 
 
 def _bounded_ack_field(value: str | None) -> str:
-    """A peer-chosen ACK field, bounded for the exception message it is about to be written into
-    (BACKLOG #1576, #1847).
+    """A field another party sizes, bounded for the exception message it is about to be written into
+    (BACKLOG #1576, #1847, #5991).
 
-    One helper for every peer-sized field that reaches a raise (MSA-1, MSA-2 and MSA-3 today), so
-    they cannot drift: adding the bound to MSA-3 and leaving MSA-2 beside it is the shape #1576
-    arrived in, and MSA-1 was the one left after that (#1847).
+    One helper for the fields that reach a raise -- at least MSA-1, MSA-2 and MSA-3, and the sent
+    MSH-10 beside MSA-2, which a Handler may copy from an inbound sender's header -- so they cannot
+    drift: adding the bound to MSA-3 and leaving MSA-2 beside it is the shape #1576 arrived in, MSA-1
+    was the one left after that (#1847), and the sent MSH-10 the one after that (#5991).
     ``clamp_untrusted`` and not a slice -- cutting at an arbitrary offset strands a fragment under the
     redactor's thresholds and walks the identifier into the log downstream."""
     return clamp_untrusted(value or "", window=_MAX_NAK_DETAIL_CHARS)
+
+
+#: What ends a connect-per-send delivery without being a delivery failure: a cancellation (an engine
+#: stop, a reload swap) or an interpreter exit. Such a send closes its socket at once rather than await
+#: the bounded close (BACKLOG #6980). ``GeneratorExit`` is left out: a coroutine closed at loop
+#: teardown usually finds the loop closed, where ``abort`` itself raises.
+_ABANDONED: tuple[type[BaseException], ...] = (
+    asyncio.CancelledError,
+    KeyboardInterrupt,
+    SystemExit,
+)
 
 
 #: The prefix of the retryable DeliveryError a well-formed ACK naming another message's control id
@@ -416,6 +430,20 @@ def _outgoing_control_id(payload: str) -> str | None:
 # imported by dicom.py/remotefile.py too, so the gradient is applied in exactly one place, never re-forked.
 
 
+#: The cause and remedy an :class:`InsecureHopGuard` refusal carries when no hop posture was stamped
+#: for the build (BACKLOG #4527). Not every guarded cell has a TLS setting, so none is named; the
+#: acceptance lever is named for an outbound only, since an inbound cannot declare it.
+_UNSTAMPED_HOP_REFUSAL = (
+    "no hop posture was stamped for this build, so the hop is judged as at "
+    "[security].enforcement = enforce. Pass the instance's posture to the engine (hop_posture= on "
+    "Engine or RegistryRunner, posture= on build_check_registry, ai_settings= on "
+    "create_managed_app), or build the connector directly inside tls_policy.active_hop_posture "
+    "with it. Otherwise, on an outbound whose hop is cleartext, declare cleartext_accepted=true with "
+    "a cleartext_reason; or, where the hop is secure by means the engine cannot see, declare "
+    f"{HOP_ATTESTATION_LEVER} on the connection"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class InsecureHopGuard:
     """A captured cleartext-hop refusal decision for one outbound connector (#200, ADR 0092).
@@ -427,10 +455,10 @@ class InsecureHopGuard:
     live builds when ``serve`` starts the graph, which stamp the same posture (there a refusal fails
     that connection alone, ADR 0031). ``serve`` runs no ``build_check`` pre-flight of its own; the live
     build is the check (vault BACKLOG #3514). :meth:`assert_send` is the zero-I/O send-time backstop at
-    the byte crossing. Both **no-op when the posture is unstamped** (``None``, such as a direct test
-    build or an embedding that stamps none), so such a build crosses a cleartext hop with no refusal
-    and no warning. That is an open path, not a checked one: the runner's live builds are covered
-    only because they stamp."""
+    the byte crossing. **Both fail closed when the posture is unstamped** (``None``, such as a direct
+    test build or an embedding that stamps none): the hop is judged as at ``[security].enforcement =
+    enforce``, so an off-box cleartext hop with no attestation or acceptance is refused, and the
+    refusal names the missing posture and the remedy (BACKLOG #4527)."""
 
     host: str
     port: int
@@ -479,6 +507,20 @@ class InsecureHopGuard:
             posture=current_hop_posture(),
         )
 
+    def _posture(self) -> HopPosture:
+        """The captured posture, or the fail-closed enforcing one when none was stamped (BACKLOG
+        #4527), as the HTTP family's guard and this module's inbound CA check already do. Not every
+        posture-keyed cell here does: the RevocationHopGuard MLLPDestination builds does nothing
+        with no posture."""
+        return HopPosture.fail_closed(enforcing=None) if self.posture is None else self.posture
+
+    def _refusal_detail(self) -> str:
+        """:meth:`_detail`, plus the cause and the remedy where the refusal comes from a missing
+        posture rather than from this instance's own enforcement level (BACKLOG #4527)."""
+        if self.posture is not None:
+            return self._detail()
+        return f"{self._detail()}; {_UNSTAMPED_HOP_REFUSAL}"
+
     def _disposition(self, posture: HopPosture) -> HopDisposition:
         return insecure_hop_disposition(
             enforcing=posture.enforcing,
@@ -497,10 +539,9 @@ class InsecureHopGuard:
         """The ENFORCED construction gate: raise
         :class:`~messagefoundry.config.tls_policy.InsecureHopRefused` on an unattested, unaccepted
         enforcing cleartext hop, loud-log (+ audit the attestation / the acceptance) on a warned hop,
-        allow the rest. No-op when the posture is unstamped (``None``); see the class docstring."""
-        posture = self.posture
-        if posture is None:
-            return
+        allow the rest. An unstamped posture (``None``) is judged as enforcing; see the class
+        docstring."""
+        posture = self._posture()
         disposition = self._disposition(posture)
         # Audit an attestation that SUPPRESSED a would-be enforcing refusal (ADR 0092 decision 3): the
         # disposition is ALLOW only because `tls_hop_attested` fired before the REFUSE arm. The
@@ -523,7 +564,9 @@ class InsecureHopGuard:
             )
         enforce_insecure_hop(
             disposition,
-            message=self._detail(),
+            message=self._refusal_detail()
+            if disposition is HopDisposition.REFUSE
+            else self._detail(),
             cell=self.cell,
             connection=self.connection,
             # ADR 0153 decision 2: an ACCEPTED cleartext hop is recorded at EVERY construction, not just
@@ -541,14 +584,11 @@ class InsecureHopGuard:
         """Zero-I/O send-time backstop: re-assert the captured decision at the byte crossing (defense in
         depth against a reload / per-message routing PHI around the construction-only gate). Raises
         :class:`~messagefoundry.config.tls_policy.InsecureHopRefused` on REFUSE; silent otherwise (the
-        construction gate already logged any WARN, so re-warning per message would flood the log). No-op
-        when the posture is unstamped (``None``)."""
-        posture = self.posture
-        if posture is None:
-            return
-        if self._disposition(posture) is HopDisposition.REFUSE:
+        construction gate already logged any WARN, so re-warning per message would flood the log). An
+        unstamped posture (``None``) is judged as enforcing, as at construction."""
+        if self._disposition(self._posture()) is HopDisposition.REFUSE:
             raise InsecureHopRefused(
-                f"{hop_name_prefix(self.connection)}{self.cell}: {self._detail()}"
+                f"{hop_name_prefix(self.connection)}{self.cell}: {self._refusal_detail()}"
             )
 
     def assert_delivery(self, *, connector: str) -> None:
@@ -1217,8 +1257,10 @@ class MLLPDestination(DestinationConnector):
         closed in a finally, error text unchanged. Two deliberate deltas from the pre-ADR-0067 code,
         both hardening (ADR 0067 §2.1/AC-2): the close is *bounded* (the #55 Proactor-wedge pattern —
         legacy awaited ``wait_closed()`` forever) and the fail-loud serial-``send()`` assert in
-        :meth:`send` applies to both modes."""
+        :meth:`send` applies to both modes. An abandoned send (a cancel) aborts the socket instead of
+        awaiting the close (BACKLOG #6980, :meth:`_abort_abandoned`)."""
         reader, writer = await self._dial()
+        abandoned = False
         try:
             writer.write(wire)
             await asyncio.wait_for(writer.drain(), self.timeout)
@@ -1233,8 +1275,13 @@ class MLLPDestination(DestinationConnector):
             raise DeliveryError("MLLP timed out waiting for ACK") from exc
         except OSError as exc:
             raise DeliveryError(f"MLLP I/O error: {self._describe_error(exc)}") from exc
+        except _ABANDONED:
+            abandoned = True
+            self._abort_abandoned(writer)
+            raise
         finally:
-            await self._close_bounded(writer)
+            if not abandoned:
+                await self._close_bounded(writer)
         return self._check_ack(ack_bytes, sent_control_id)
 
     async def _send_once_no_ack(self, wire: bytes) -> DeliveryResponse | None:
@@ -1245,6 +1292,7 @@ class MLLPDestination(DestinationConnector):
         duplicate — receivers stay idempotent). Returns ``None`` — there is no ACK to capture
         (``capture_response`` is rejected at wiring for a no-ack outbound)."""
         _reader, writer = await self._dial()
+        abandoned = False
         try:
             writer.write(wire)
             await asyncio.wait_for(writer.drain(), self.timeout)
@@ -1252,8 +1300,13 @@ class MLLPDestination(DestinationConnector):
             raise DeliveryError("MLLP timed out draining the write (no-ack)") from exc
         except OSError as exc:
             raise DeliveryError(f"MLLP I/O error (no-ack): {self._describe_error(exc)}") from exc
+        except _ABANDONED:
+            abandoned = True
+            self._abort_abandoned(writer)
+            raise
         finally:
-            await self._close_bounded(writer)
+            if not abandoned:
+                await self._close_bounded(writer)
         return None
 
     async def _send_persistent(
@@ -1528,13 +1581,31 @@ class MLLPDestination(DestinationConnector):
     async def _close_bounded(writer: asyncio.StreamWriter) -> None:
         """Close with a bounded ``wait_closed`` — the #55 pattern the inbound side uses: on the
         Windows Proactor an unbounded ``wait_closed()`` can never return on a pending overlapped op,
-        which would wedge the delivery worker/aclose forever. Abandoning after the grace is safe
-        (the socket is already closed)."""
+        which would wedge the delivery worker/aclose forever.
+
+        Giving up after the grace does not mean the socket is closed: ``close`` keeps it open while
+        the transport still holds unsent bytes. It is left to finish that flush rather than aborted,
+        because the bytes may be the tail of a no-ack frame the send reports as delivered (BACKLOG
+        #6980). An abandoned send does not come here; see :meth:`_abort_abandoned`."""
         writer.close()
         try:  # noqa: SIM105
             await asyncio.wait_for(writer.wait_closed(), timeout=_CLIENT_SHUTDOWN_GRACE)
         except (TimeoutError, OSError):
             pass
+
+    @staticmethod
+    def _abort_abandoned(writer: asyncio.StreamWriter) -> None:
+        """Close a connect-per-send socket whose send was abandoned (an :data:`_ABANDONED`
+        exception), without awaiting (BACKLOG #6980).
+
+        The awaited :meth:`_close_bounded` can take its whole grace: ``wait_closed`` waits while the
+        transport still holds unsent bytes for a peer that stopped reading, or for a TLS peer's
+        ``close_notify``. Awaiting that inside a cancellation stalls the cancel (an engine stop, a
+        reload swap) by the grace per in-flight delivery. ``abort`` closes the socket at once and
+        drops the unsent bytes; the delivery is abandoned and retried. A peer still reading may then
+        receive part of a frame with no end block, which MLLP framing discards. A plain ``close``
+        would leave the socket open for as long as a deaf peer holds the flush."""
+        writer.transport.abort()
 
     async def aclose(self) -> None:
         """Close the cached persistent connection (engine stop / reload swap — the runner calls this
@@ -1641,11 +1712,13 @@ class MLLPDestination(DestinationConnector):
                 # sized too, and it is interpolated into this raise. Clamped HERE and not at the
                 # read above, because the comparison must see the field the peer actually sent --
                 # bounding first would silently correlate a long control id against its own prefix.
+                # The sent MSH-10 takes the same bound, for the reason _bounded_ack_field gives
+                # (BACKLOG #5991).
                 raise DeliveryError(
                     f"{_ACK_MISMATCH}: "
                     f"MSA-1={msa1} "
                     f"MSA-2={_bounded_ack_field(ack_control_id)!r} "
-                    f"!= sent MSH-10={sent_control_id!r}"
+                    f"!= sent MSH-10={_bounded_ack_field(sent_control_id)!r}"
                 )
         if msa1 in ("AA", "CA"):
             if self.capture_response:

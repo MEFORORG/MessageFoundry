@@ -143,7 +143,6 @@ from messagefoundry.store.crypto import (
     CipherInfo,
     IdentityCipher,
     StoreKeylessError,
-    UnauthenticatedCipherError,
     allows_unmarked,
     cell_aad,
     cipher_info,
@@ -195,6 +194,7 @@ from messagefoundry.store.queue_tag import (
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
+    check_claim_limit,
     is_transient_open_failure,
     log_unopenable,
     log_unopenable_write_failed,
@@ -10584,19 +10584,19 @@ class SqlServerStore(ServerCipherWalk):
     async def _load_state_cache(self, *, folded_collation: str | None = None) -> None:
         """Warm the transform-state read-through cache from the ``state`` table at open (ADR 0005).
 
-        A failed AEAD tag (:class:`UnauthenticatedCipherError`) is how a row merged across a case
-        or accent variant shows: its value was sealed to the other spelling. When
-        :meth:`_report_key_collations` found a folding ``folded_collation``, that error carries a
-        note naming it as a possible cause (BACKLOG #4917, #6613). A key not supplied fails the tag
-        too, so it carries the note as well. A plain ``CipherError``, such as a malformed cell,
-        cannot come from a merge and carries none."""
+        A row merged across a case or accent variant may fail to decrypt here, where its value was
+        sealed to the other spelling. When :meth:`_report_key_collations` found a folding
+        ``folded_collation``, any ``CipherError`` carries a note naming it as a possible cause
+        (BACKLOG #4917). The class does not tell a merge apart: the Transit cipher raises a plain
+        ``CipherError`` for a failed tag where it cannot read Vault's reason as one, and a key not
+        supplied or a malformed cell carries the note too."""
         try:
             self._state_cache = await cipher_bulk_call(
                 self._cipher,
                 self._decode_state_rows,
                 await self._fetchall("SELECT namespace, [key], value FROM state"),
             )
-        except UnauthenticatedCipherError as exc:
+        except CipherError as exc:
             if folded_collation is not None:
                 exc.add_note(
                     f"the state table's key columns use collation {folded_collation}, not a"
@@ -11931,7 +11931,8 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised."""
+        containment), not raised. A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
@@ -12275,7 +12276,9 @@ class SqlServerStore(ServerCipherWalk):
         containment); the surviving tail keeps its order. Any other open failure sets that row and
         every later claimed row aside (BACKLOG #5735). The outbound/delivery lane is never batched — callers pass an
         ingress/routed ``stage`` (the H2 skip-and-complete that the single outbound claim runs in-txn is
-        deliberately absent here; ingress/routed rows have ``destination_name`` NULL and never hit it)."""
+        deliberately absent here; ingress/routed rows have ``destination_name`` NULL and never hit it).
+        A negative ``limit`` is refused (BACKLOG #5723)."""
+        check_claim_limit("limit", limit, 0)
         now = time.time() if now is None else now
         lane_col = self._lane_col(stage)  # code-controlled literal
         # H1 FENCING TOKEN — identical to the single claim: gate the UPDATE on the held leader epoch still
@@ -12435,7 +12438,8 @@ class SqlServerStore(ServerCipherWalk):
         ``channel_id`` lanes are unaffected (an uncommitted N implies no committed N+1 exists)."""
         now = time.time() if now is None else now
         lane_col = self._lane_col(stage)  # code-controlled literal
-        assert per_lane_limit >= 1, "per_lane_limit must be >= 1"  # nosec B101 — caller contract
+        # A caller contract, refused explicitly so ``python -O`` cannot strip it (BACKLOG #5723).
+        check_claim_limit("per_lane_limit", per_lane_limit, 1)
         if stage not in (Stage.INGRESS.value, Stage.ROUTED.value):
             # HARD-1 for OUTBOUND/RESPONSE (ADR 0066 §3.2 STEP 6): H2 atomicity + the single-
             # outstanding-head retry semantics — exactly as ADR 0058 excludes them from batching.

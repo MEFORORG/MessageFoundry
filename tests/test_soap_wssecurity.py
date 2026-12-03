@@ -16,6 +16,7 @@ import hashlib
 import ssl
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -25,6 +26,7 @@ from messagefoundry.config.wiring import Soap, WiringError, build_outbound_conne
 from messagefoundry.transports import build_destination
 from messagefoundry.transports import soap as soap_mod
 from messagefoundry.transports.base import NegativeAckError
+from messagefoundry.transports.rest import _NoRedirectHandler, _shared_no_redirect_opener
 from messagefoundry.transports.soap import (
     SoapDestination,
     _assert_well_formed_fragment,
@@ -91,7 +93,7 @@ class _FakeCtx:
     ) -> None:
         self.cert_args = (certfile, keyfile, password)
 
-    def get_ciphers(self) -> list[dict[str, object]]:
+    def get_ciphers(self) -> list[Any]:
         return _REAL_DEFAULT_SUITES
 
     # BACKLOG #300: the opener now narrows to the approved suites before asserting, so the stand-in
@@ -108,12 +110,13 @@ def test_client_cert_opener_loads_chain_and_floors_tls(monkeypatch: pytest.Monke
     # The stub takes the real signature's arguments. #1180 routed this opener's context through
     # `build_verifying_client_context`, which passes the ssl.Purpose positionally the way the stdlib
     # is called everywhere else; a zero-argument stub only ever matched one of the two call shapes.
-    monkeypatch.setattr(soap_mod.ssl, "create_default_context", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(ssl, "create_default_context", lambda *args, **kwargs: fake)
     opener = _client_cert_opener("client.pem", "key.pem", "pw")
     assert fake.cert_args == ("client.pem", "key.pem", "pw")
     assert fake.minimum_version == ssl.TLSVersion.TLSv1_2  # ADR 0002 floor
     # PHI no-redirect defense retained.
-    assert any(isinstance(h, soap_mod._NoRedirectHandler) for h in opener.handlers)
+    # `handlers` is a real instance attribute that typeshed does not declare.
+    assert any(isinstance(h, _NoRedirectHandler) for h in vars(opener)["handlers"])
 
 
 def test_opener_selection_prefers_client_cert(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -126,10 +129,10 @@ def test_opener_selection_prefers_client_cert(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_no_client_cert_uses_shared_opener_unchanged() -> None:
-    before = soap_mod._shared_no_redirect_opener()
+    before = _shared_no_redirect_opener()
     dest = _dest()
-    assert dest._opener is soap_mod._shared_no_redirect_opener()
-    assert soap_mod._shared_no_redirect_opener() is before  # REST's shared singleton never mutated
+    assert dest._opener is _shared_no_redirect_opener()
+    assert _shared_no_redirect_opener() is before  # REST's shared singleton never mutated
 
 
 def test_client_cert_without_key_rejected() -> None:
@@ -365,8 +368,12 @@ def test_factory_client_cert_verify_tls_false() -> None:
 
 
 def test_factory_bad_password_type() -> None:
+    # The value is outside the declared Literal on purpose: the runtime refusal is what is under test.
     with pytest.raises(WiringError, match="ws_password_type"):
-        build_outbound_connection("OB", Soap(url=URL, soap_version="1.2", ws_password_type="md5"))
+        build_outbound_connection(
+            "OB",
+            Soap(url=URL, soap_version="1.2", ws_password_type="md5"),  # type: ignore[arg-type]
+        )
 
 
 def test_factory_refuses_the_retired_digest_by_name() -> None:
@@ -374,5 +381,6 @@ def test_factory_refuses_the_retired_digest_by_name() -> None:
     # gets a refusal naming the retirement and its reason, not "unrecognised value".
     with pytest.raises(WiringError, match="retired"):
         build_outbound_connection(
-            "OB", Soap(url=URL, soap_version="1.2", ws_password_type="digest")
+            "OB",
+            Soap(url=URL, soap_version="1.2", ws_password_type="digest"),  # type: ignore[arg-type]
         )
