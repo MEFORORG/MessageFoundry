@@ -118,6 +118,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import gc
 import re
 import sys
 from collections.abc import Callable, Iterable
@@ -2270,7 +2271,8 @@ def crypto_imports_in(source: str) -> set[str]:
 
 def crypto_imports_in_nodes(nodes: Iterable[ast.AST]) -> set[str]:
     """:func:`crypto_imports_in` over an already-walked module, so the gate parses each file once
-    for both Python arms."""
+    for both Python arms. Only ``Import`` and ``ImportFrom`` nodes are read, so a caller may pass
+    those alone."""
     found: set[str] = set()
     for node in nodes:
         if isinstance(node, ast.Import):
@@ -3601,11 +3603,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         for root in roots:
             files += python_sources(root)
-        # One parse for both Python arms: the import arm reads the same walked nodes the operation
-        # arm does, rather than parsing all ~460 files a second time on every commit.
+        # One parse for both Python arms: the import arm reads the import statements the operation
+        # arm's one walk collected, rather than parsing every file a second time on every commit.
         modules = crypto_operations.parse_files(files, repo)
         for module in modules:
-            tokens = crypto_imports_in_nodes(module.nodes)
+            tokens = crypto_imports_in_nodes(module.imports)
             if tokens:
                 actual[module.path] = frozenset(tokens)
         ide_violations = _assert_ide_is_typescript(repo)
@@ -3676,4 +3678,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # The cyclic garbage collector is off for this process only; a caller that imports main()
+    # keeps its own. The run keeps every parsed tree until it exits, so each older-generation
+    # collection walked every tree parsed so far again, and on this tree that was several seconds
+    # of the hook. The run builds next to no reference cycle (measured on this tree: one default run
+    # and one --non-python-operations run each left 22 cyclic objects, all argparse's), so the
+    # collector would have freed next to nothing before the process exits.
+    # tests/test_crypto_inventory_scanner.py checks that the Python readings build no cycle.
+    gc.disable()
     raise SystemExit(main())
