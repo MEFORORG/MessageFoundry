@@ -364,7 +364,10 @@ cannot hold is now a content-free permanent failure on MLLP and TCP too.
 - The ingress **summary** decoded a hex-escaped NUL, `0x0B` or `0x1C` to the raw character,
   because `summarize` reads unescaped fields. That is a read-side path into the store, not into a
   frame, and none of the five rules reaches it. It was left for its own item, vault #2823, which
-  closed it: `summarize` now writes each C0 control and DEL as its `\uXXXX` escape.
+  closed it: `summarize` now writes each C0 control and DEL as its `\uXXXX` escape. Where that
+  escape would lift the summary past the bound the expansion budget already sets (the raw body plus
+  `DEFAULT_MAX_MESSAGE_BYTES`), each such character is written as the one placeholder U+FFFD
+  instead, so the summary keeps its length and values a control told apart stay distinct.
 - The ACK side on a persistent MLLP connection was not analysed further. Rule 1 means a forged
   second frame never leaves, so it cannot draw a second ACK.
 - A second `MSH` inside one message, and data becoming structure through `copy_field` or the

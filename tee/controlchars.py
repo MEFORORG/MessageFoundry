@@ -41,7 +41,9 @@ allowlist rather than by the predicate; its bullet below gives the encoding. The
     either.
   * ESCAPE, STORED -- :func:`escape_control_chars`, on a value stored as display text, the ingress
     summary first (vault BACKLOG #2823). Its alphabet is the predicate's, tab included, each
-    character written as ``\\uXXXX``; it never refuses or deletes.
+    character written as ``\\uXXXX``; it never refuses or deletes. Past a caller's length limit
+    each such character is written as the one placeholder U+FFFD instead, so the value keeps its
+    length and values a control told apart stay distinct.
   * ESCAPE -- every log line, :func:`scrub_control_chars`. Neither refuses nor deletes: it renders
     the code point as a readable backslash escape, so one record cannot become two. Its alphabet is
     WIDER than the other arms' (vault BACKLOG #2815); :func:`_escapes_in_a_log_line` states it.
@@ -211,8 +213,13 @@ _STORED_ESCAPES: dict[int, str] = {
 
 
 #: The same characters as :data:`_STORED_ESCAPES`, each mapped to deletion, for
-#: :func:`escape_control_chars`'s count and its over-limit fallback.
+#: :func:`escape_control_chars`'s count.
 _STORED_DELETIONS: dict[int, None] = dict.fromkeys(_STORED_ESCAPES)
+
+#: What :func:`escape_control_chars` writes for each such character past its limit: one character,
+#: U+FFFD, so the text keeps its length and two values a control told apart stay distinct.
+_STORED_PLACEHOLDER = "�"
+_STORED_PLACEHOLDERS: dict[int, str] = dict.fromkeys(_STORED_ESCAPES, _STORED_PLACEHOLDER)
 
 #: How many characters each escape in :data:`_STORED_ESCAPES` adds, at most.
 _STORED_ESCAPE_GROWTH = max(len(escape) for escape in _STORED_ESCAPES.values()) - 1
@@ -230,15 +237,16 @@ def escape_control_chars(text: str, *, limit: int | None = None) -> str:
     spells an escape reads the same as an escaped character, as in the log.
 
     ``limit`` bounds the escape's growth: where the escaped text would be longer than ``limit``,
-    each such character is deleted instead, so the result is never longer than ``text`` or
-    ``limit``, whichever is longer. The length is counted before any escaped text is built, in two
-    C-level passes, so an over-limit input never allocates its escaped form."""
-    stripped = text.translate(_STORED_DELETIONS)
-    controls = len(text) - len(stripped)
+    each such character is written as the one placeholder character U+FFFD instead, so the result
+    is never longer than ``text`` or ``limit``, whichever is longer, and two values a control told
+    apart, such as ``10<NUL>01`` and ``1001``, stay distinct. The length is counted before any
+    escaped text is built, in C-level passes, so an over-limit input never allocates its escaped
+    form."""
+    controls = len(text) - len(text.translate(_STORED_DELETIONS))
     if not controls:
         return text
     if limit is not None and len(text) + controls * _STORED_ESCAPE_GROWTH > limit:
-        return stripped
+        return text.translate(_STORED_PLACEHOLDERS)
     return text.translate(_STORED_ESCAPES)
 
 

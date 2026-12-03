@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from messagefoundry.controlchars import has_control_char
+from messagefoundry.controlchars import escape_control_chars, has_control_char
 from messagefoundry.parsing.peek import DEFAULT_MAX_MESSAGE_BYTES, Peek
 from messagefoundry.parsing.summary import summarize
 
@@ -61,6 +61,19 @@ def test_a_control_heavy_summary_stays_within_the_expansion_budget() -> None:
     assert len(summary) <= len(peek.raw) + DEFAULT_MAX_MESSAGE_BYTES
     assert not has_control_char(summary)
     assert "DOE, JANE" in summary
+
+
+def test_over_the_limit_a_control_becomes_a_placeholder_and_values_stay_distinct() -> None:
+    """Past the bound, each control is one placeholder character, so ``10<NUL>01`` never reads as
+    the different identifier ``1001`` (vault BACKLOG #2823)."""
+    count = 4_500_000
+    peek = _peek("PID|1||10\\X00\\01^^^H^MR||\\X" + "00" * count + "\\^JANE")
+    summary = summarize(peek)
+    assert len(summary) <= len(peek.raw) + DEFAULT_MAX_MESSAGE_BYTES
+    assert not has_control_char(summary)
+    assert summary.startswith("MRN 10�01 · ")
+    assert escape_control_chars("10\x0001", limit=4) == "10�01"
+    assert escape_control_chars("10\x0001", limit=4) != escape_control_chars("1001", limit=4)
 
 
 def test_a_clean_summary_is_unchanged() -> None:

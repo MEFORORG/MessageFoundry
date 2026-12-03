@@ -11,8 +11,8 @@ character. Each C0 control and DEL is written as its ``\\uXXXX`` escape before i
 summary (vault BACKLOG #2823): a NUL is refused by a PostgreSQL text column, and the other controls
 have no place in display text. The escape is applied here, before any store sees the value, so it
 holds on every backend and on every caller's path. It never lifts the summary past the bound the
-expansion budget sets (the raw body plus ``DEFAULT_MAX_MESSAGE_BYTES``): where escaping would, the
-controls are deleted instead.
+expansion budget sets (the raw body plus ``DEFAULT_MAX_MESSAGE_BYTES``): where escaping would,
+each control is written as the one placeholder character U+FFFD instead.
 """
 
 from __future__ import annotations
@@ -54,6 +54,6 @@ def summarize(peek: Peek) -> str:
 
     # The escape writes six characters per control, so it is held to the bound the expansion budget
     # already sets on everything unescaped from this body: the raw text plus the fixed growth
-    # allowance (enforce_expansion_budget). Past it the controls are deleted instead of escaped.
+    # allowance (enforce_expansion_budget). Past it each control becomes the placeholder U+FFFD.
     limit = len(peek.raw) + DEFAULT_MAX_MESSAGE_BYTES
     return escape_control_chars(" · ".join(parts), limit=limit)
