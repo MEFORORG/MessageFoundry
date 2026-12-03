@@ -32,6 +32,7 @@ from messagefoundry.config.wiring import (
 )
 from messagefoundry.pipeline import stage_dispatcher
 from messagefoundry.pipeline.alerts import LoggingAlertSink
+from messagefoundry.pipeline.cluster import NullCoordinator
 from messagefoundry.pipeline.stage_dispatcher import HoldResult
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore, Stage
@@ -194,42 +195,81 @@ async def test_a_fenced_ref_ends_the_hold_superseded_with_no_retry(
     assert await _statuses(store, Stage.INGRESS) == ["inflight", "pending"]  # a held, b put back
 
 
-async def test_a_superseded_pooled_batch_guard_sends_no_head_write(
-    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+class _EpochLease(NullCoordinator):
+    """A coordinator that always leads, under an epoch the test moves."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.epoch = 7
+
+    def is_leader(self) -> bool:
+        return True
+
+    def current_epoch(self) -> int | None:
+        return self.epoch
+
+
+@pytest.mark.parametrize("case", ["fenced", "regained"])
+async def test_a_superseded_pooled_batch_guard_sends_no_write_only_when_the_store_fenced_it(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Round-5 finding 1: on the pooled path the batch guard re-pends an escaped window claim's
-    refs itself. A ``fenced`` ref ends that hold ``SUPERSEDED``: another lease leads, so nothing
-    may write for this claim any more. The guard still re-raises, and the dispatcher's T17 arm
-    must then send neither the head's ``reschedule_claimed`` nor a tail release. The head stays in
-    flight for the leader's recovery."""
+    """Round-5 finding 1, and round-6 review findings 1, 2, 4 and 6. On the pooled path the batch
+    guard re-pends the window's extras and an escaped window claim's refs itself.
+
+    ``fenced``: the store's lease guard refused the write, so another lease leads and nothing may
+    write for this claim any more: not the extras (one stamp-guarded write, so no unfenced write
+    of them lands first and leaves them pending ahead of the head), not the head's T17 re-pend and
+    not a tail release. Every row stays in flight for the leader's recovery, and the lane parks
+    without counting the end as an infra fault toward the STOP bound.
+
+    ``regained`` (the control): the write raised, and this node leads again under a newer epoch,
+    so the hold ends ``SUPERSEDED`` with no store refusal. The T17 arm keeps the head's
+    always-sent first write, as a pooled lane without a batch does."""
     _fast_backoffs(monkeypatch)
     await store.enqueue_message(channel_id="IB", raw=RAW, deliveries=[("OB", "MSH|one")])
+    await store.enqueue_message(channel_id="IB", raw=RAW_B, deliveries=[("OB", "MSH|two")])
     head = await store.claim_next_fifo("OB")
-    assert head is not None
-    writes: list[str] = []
+    extra = await store.claim_next_fifo("OB")
+    assert head is not None and extra is not None and extra.claim_stamp is not None
+    writes: list[tuple[str, tuple[str, ...]]] = []
+    repended: list[Any] = []
 
-    async def reschedule(*args: Any, **kwargs: Any) -> None:
-        writes.append("reschedule_claimed")
+    async def reschedule(ids: Any, *args: Any, **kwargs: Any) -> None:
+        writes.append(("reschedule_claimed", tuple(ids)))
 
-    async def release(*args: Any, **kwargs: Any) -> None:
-        writes.append("release_claimed")
+    async def release(ids: Any, *args: Any, **kwargs: Any) -> None:
+        writes.append(("release_claimed", tuple(ids)))
 
     async def repend_held(refs: Any, **kwargs: Any) -> RependReport:
-        writes.append("repend_held")
+        writes.append(("repend_held", tuple(r[0] for r in refs)))
+        repended.extend(refs)
+        if case == "regained":
+            raise RuntimeError("simulated store blip")
         return RependReport(fenced=frozenset(r[0] for r in refs))
 
     monkeypatch.setattr(store, "reschedule_claimed", reschedule)
     monkeypatch.setattr(store, "release_claimed", release)
     monkeypatch.setattr(store, "repend_held", repend_held)
+    lease = _EpochLease()
     runner = RegistryRunner(
-        _registry(tmp_path), store, egress=EgressSettings(deny_by_default=False)
+        _registry(tmp_path),
+        store,
+        coordinator=lease,
+        egress=EgressSettings(deny_by_default=False),
     )
+
+    async def backoff(delay: float) -> bool:
+        lease.epoch = 8  # this node leads again, under a newer lease
+        return False
+
+    monkeypatch.setattr(runner, "_stop_or_sleep", backoff)
 
     async def escaping(
         name: str, cfg: Any, items: list[Any], *, window_refs: list[Any] | None = None
     ) -> Any:
         assert window_refs is not None
-        window_refs.append(("f" * 32, "a-stamp"))  # an extra claim committed, then escaped
+        items.append(extra)  # the window coalesced one row
+        window_refs.append(("f" * 32, 1.0))  # a further claim committed, then escaped
         raise OSError("simulated failed set-aside write")
 
     monkeypatch.setattr(runner, "_deliver_coalesced_batch", escaping)
@@ -248,11 +288,23 @@ async def test_a_superseded_pooled_batch_guard_sends_no_head_write(
         infra_fault_stop_after=3,
         call_later=asyncio.get_running_loop().call_later,
         is_leader=lambda: True,
-        current_epoch=lambda: 7,
+        current_epoch=lambda: lease.epoch,
     )
-    await asyncio.wait_for(d._run_lane("OB", [head]), timeout=5.0)
-    assert writes == ["repend_held"]  # the guard's one write, and nothing after SUPERSEDED
-    assert await _statuses(store, Stage.OUTBOUND) == ["inflight"]
+    d._states["OB"] = stage_dispatcher._LaneState(phase=stage_dispatcher._LanePhase.PROCESSING)
+    try:
+        await asyncio.wait_for(d._run_lane("OB", [head]), timeout=5.0)
+        st = d._states["OB"]
+        assert st.phase is stage_dispatcher._LanePhase.PARKED
+        if case == "fenced":
+            # One stamp-guarded write for the extras and the escaped claim, and nothing after it.
+            assert writes == [("repend_held", (extra.id, "f" * 32))]
+            assert (extra.id, extra.claim_stamp) in repended
+            assert st.infra_error_streak == 0  # a lease change is not an infra fault
+            assert await _statuses(store, Stage.OUTBOUND) == ["inflight", "inflight"]
+        else:
+            assert ("reschedule_claimed", (head.id,)) in writes  # the head's first write
+    finally:
+        d._cancel_timer("OB")
 
 
 def _paging_registry(tmp_path: Path, *, unordered: bool) -> Registry:

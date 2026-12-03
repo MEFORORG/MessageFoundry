@@ -107,10 +107,13 @@ class RependWithoutFault(Exception):  # noqa: N818 - a marker mixin, not an erro
 
 class RependSuperseded(Exception):  # noqa: N818 - a marker, raised from the body's own fault
     """Raised by a per-item body whose own hold on rows of this claim ended ``SUPERSEDED`` (BACKLOG
-    #5723, round-5 finding 1): the lease guard refused its write, so another lease leads and this
-    node may send no further write for the claim. :meth:`StageDispatcher._run_lane` then sends
-    neither the head's re-pend nor the tail's release; the rows stay in flight for the leader's
-    recovery. The body's own fault is its ``__cause__``. Counted and backed off as a T17 fault."""
+    #5723, round-5 finding 1) because the store's lease guard refused its write, so another lease
+    leads and this node may send no further write for the claim. Never raised for a hold that
+    ends ``SUPERSEDED`` with no such refusal (this node leading again under a newer lease).
+    :meth:`StageDispatcher._run_lane` then sends neither the head's re-pend nor the tail's
+    release; the rows stay in flight for the leading node's recovery. The body's own fault is its
+    ``__cause__``. The lane parks on a T17 backoff, but the end is not counted toward the
+    infra-fault STOP bound, since a lease change says nothing about the lane's health."""
 
 
 class HoldResult(Enum):
@@ -134,7 +137,8 @@ class HoldResult(Enum):
 @dataclass(frozen=True)
 class RependFence:
     """The leadership a held re-pend's RETRIES are gated on (BACKLOG #1611). The first write is
-    always sent (ADR 0157 C1); a retry only while this node leads under the lease it claimed the
+    always sent (ADR 0157 C1), except the pooled head's after a body raised
+    :class:`RependSuperseded` (BACKLOG #5723); a retry only while this node leads under the lease it claimed the
     rows under. Callers :meth:`capture` that lease before the claim's work runs, so a flap during
     that work, or during a hung first write, is seen.
 
@@ -1597,12 +1601,12 @@ class StageDispatcher:
         # under the fence. _land_while_holding says the rest.
         head = tail = HoldResult.LANDED
         if outcome.superseded:
-            # BACKLOG #5723 round-5 finding 1: the body's own hold on rows of this claim was refused
-            # by the lease guard, so another lease leads and neither write is sent: not the head's
-            # re-pend, which is the always-sent first write, nor the tail's release.
+            # BACKLOG #5723 round-5 finding 1: the store's lease guard refused the body's own write
+            # for rows of this claim, so another lease leads and neither write is sent: not the
+            # head's re-pend (_drain_lane returns none), the one case without the always-sent first
+            # write, nor the tail's release.
             head = HoldResult.SUPERSEDED
             tail = HoldResult.SUPERSEDED if tail_ids else HoldResult.LANDED
-            head_reschedule = None
         if head_reschedule is not None:
             head_id, when = head_reschedule
             # The head is dated `when`, and _drain_lane parks its RETRY outcome until that same
@@ -1898,8 +1902,9 @@ class StageDispatcher:
             self._park(lane, st, outcome.park_until)  # T15 — retry the head at capped backoff
         else:
             # Forward-progress infra fault (i>0) OR a content (non-infra) body RETRY: reset the streak.
-            # A zero-progress hand-back ran nothing, so it says nothing about the lane's health.
-            if not (outcome.hand_back and not outcome.made_progress):
+            # A zero-progress hand-back ran nothing, so it says nothing about the lane's health;
+            # nor does a superseded end, which is a lease change (BACKLOG #5723).
+            if not ((outcome.hand_back or outcome.superseded) and not outcome.made_progress):
                 st.infra_error_streak = 0
                 st.lane_stuck_alerted = False
             self._park(lane, st, outcome.park_until)  # T15
@@ -2127,9 +2132,11 @@ class StageDispatcher:
         except asyncio.CancelledError:
             raise  # teardown: leave the whole prefix INFLIGHT for reset_stale_inflight (crash-safety)
         except RependSuperseded as exc:
-            # The body's own hold was refused by the lease guard: no write for this claim at all.
-            outcome, tail, head = self._infra_fault_outcome(lane, items, i, exc)
-            return replace(outcome, superseded=True), tail, head
+            # The store's lease guard refused the body's own write: no write for this claim at all,
+            # so no head reschedule is returned. A lease change says nothing about the lane's
+            # health, so it is not counted toward the infra-fault STOP bound either.
+            outcome, tail, _head = self._infra_fault_outcome(lane, items, i, exc)
+            return replace(outcome, superseded=True, is_infra_fault=False), tail, None
         except Exception as exc:  # noqa: BLE001 — T17 machinery fault: re-pend head w/ backoff, release tail
             return self._infra_fault_outcome(lane, items, i, exc)
 
@@ -2157,9 +2164,10 @@ class StageDispatcher:
             )
         elif isinstance(exc, RependSuperseded):
             log.error(
-                "StageDispatcher %s lane %s serializer failed at item %d (T17 infra fault) and "
-                "the lease guard refused its own re-pend, so this node sends no write for the "
-                "claim; its rows stay in flight for the leader's recovery",
+                "StageDispatcher %s lane %s serializer failed at item %d and the store's lease "
+                "guard refused the body's own re-pend, so this node sends no further write for "
+                "the claim, the head's T17 re-pend included; the rows the body did not re-pend "
+                "stay in flight for the leading node's recovery",
                 self._stage.value,
                 lane,
                 i,

@@ -11474,6 +11474,7 @@ class RegistryRunner:
         abandon: Callable[[], bool] | None = None,
         give_up_after: int | None = None,
         refs: Sequence[ClaimRef] = (),
+        fenced_out: list[str] | None = None,
     ) -> HoldResult:
         """Re-pend the rows a per-lane worker was holding when its loop faulted, retrying while it
         holds the lane (BACKLOG #1611 steps 1 and 2) — the per-lane analogue of the pooled T17 head
@@ -11600,6 +11601,8 @@ class RegistryRunner:
                             name,
                             len(report.fenced),
                         )
+                        if fenced_out is not None:  # the store refused it, not only the fence
+                            fenced_out.extend(sorted(report.fenced))
                         return HoldResult.SUPERSEDED
             except Exception as exc:  # noqa: BLE001 — retried while holding the lane; see the docstring
                 failures += 1
@@ -12571,23 +12574,33 @@ class RegistryRunner:
             # land leaves them INFLIGHT. That is the stop path too, not only the landed one: the head
             # is the pooled dispatcher's, whose T17 arm sends its one permitted first write and then
             # reads the same stop, so re-raising ends the pass at once. Returning a result here
-            # instead would tell the dispatcher the head resolved. A SUPERSEDED end is the one
+            # instead would tell the dispatcher the head resolved. A store refusal is the one
             # exception: it raises RependSuperseded, and the T17 arm then sends no write at all,
             # not even that first one (BACKLOG #5723). This hold is the pooled
             # dispatcher's, so it ends as that dispatcher's own holds do: on a pause of the lane,
             # and under infra_fault_policy = stop at infra_fault_stop_after failures, after which
             # the head's hold counts its own failures toward the lane's STOP.
             else:
+                # The stamped extras go with the escaped claim's refs into ONE stamp-guarded
+                # repend_held, so a store refusal leaves every one of them in flight with the
+                # head: an unfenced write of the extras that landed first would leave them pending
+                # ahead of the head the T17 arm then does not re-pend (BACKLOG #5723).
+                stamped = [it.claim_ref for it in members[1:] if it.claim_ref is not None]
+                unstamped = [it.id for it in members[1:] if it.claim_ref is None]
+                held_refs = [*stamped, *window_refs]
+                count = len(unstamped) + len(held_refs)
+                fenced: list[str] = []
                 held = await self._repend_claimed_on_fault(
                     "batch delivery",
                     name,
-                    extras,
+                    unstamped,
                     fence=fence,
                     abandon=lambda: not self._lane_may_deliver(name),
                     give_up_after=(
                         self._infra_fault_stop_after if self._infra_fault_policy == "stop" else None
                     ),
-                    refs=window_refs,
+                    refs=held_refs,
+                    fenced_out=fenced,
                 )
                 if held is not HoldResult.LANDED:
                     log.warning(
@@ -12595,12 +12608,14 @@ class RegistryRunner:
                         "re-pend had not landed (%s); they stay in flight until a store recovery "
                         "path re-pends them, at least the next start",
                         name,
-                        len(extras) + len(window_refs),  # extras that landed are dropped
+                        count,
                         held.name.lower(),
                     )
-                if held is HoldResult.SUPERSEDED:
-                    # BACKLOG #5723 round-5 finding 1: the lease guard refused this claim's write,
-                    # so the dispatcher's T17 arm must not send the head's first write either.
+                if fenced:
+                    # BACKLOG #5723 round-5 finding 1: the store's lease guard refused this claim's
+                    # write, so the dispatcher's T17 arm must not send the head's first write
+                    # either. A SUPERSEDED end with no refusal (this node leading again under a
+                    # newer lease) keeps that first write, as a pooled lane without a batch does.
                     raise RependSuperseded(
                         "the lease guard refused the batch's re-pend; no write for this claim"
                     ) from exc

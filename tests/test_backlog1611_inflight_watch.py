@@ -717,7 +717,8 @@ async def test_a_stop_during_the_batch_extras_hold_ends_the_pass_promptly(
     head = await store.claim_next_fifo("OB", now=2.0)
     assert head is not None
     calls: dict[str, int] = {}
-    _fail_while(monkeypatch, store, "reschedule_claimed", calls)
+    # BACKLOG #5723: the guard re-pends its stamped extras through the stamp-guarded repend_held.
+    _fail_while(monkeypatch, store, "repend_held", calls)
 
     async def coalesce_then_fault(name: str, cfg: Any, items: list[Any], **_k: Any) -> Any:
         for _ in range(2):
@@ -739,7 +740,7 @@ async def test_a_stop_during_the_batch_extras_hold_ends_the_pass_promptly(
     task = asyncio.ensure_future(runner._process_delivery_batch("OB", head, cfg))
 
     async def holding() -> bool:
-        return calls.get("reschedule_claimed", 0) >= 1
+        return calls.get("repend_held", 0) >= 1
 
     await _until(holding)
     runner._stop.set()
@@ -752,7 +753,7 @@ async def test_a_stop_during_the_batch_extras_hold_ends_the_pass_promptly(
         return
     with pytest.raises(RuntimeError, match="simulated store fault after coalescing"):
         await asyncio.wait_for(task, timeout=5.0)
-    assert calls["reschedule_claimed"] == 1  # no retry ran after the stop
+    assert calls["repend_held"] == 1  # no retry ran after the stop
     assert await store.inflight_by_lane(stage=Stage.OUTBOUND.value) == {"OB": (3, 2.0)}
 
 
