@@ -7718,6 +7718,22 @@ class StoreIdPinRefused(KeyProviderError):
     which are not secret, and never a key."""
 
 
+class StoreGenesisRecordRefused(StoreIdPinRefused):
+    """The pin refused the store for the row at the start of its audit chain itself: there is no
+    genesis record there while the log holds rows, the row there is not one, the walk refuses it,
+    it fails its MAC (its action included) under a key the host blob holds, or it names an accepted
+    store id under a key the blob does not hold (vault BACKLOG #3411 added item 20). The row is the
+    evidence, so ``audit-verify`` reports a broken chain for it, not a store that could not start.
+    A record naming another store's id, or none, under a key the blob does not hold is a plain
+    :class:`StoreIdPinRefused`: the blob may be another store's, or the store may have been made
+    under another key provider.
+    Raised by the open's chain load (:func:`load_audit_chain`), which is where a read-only open, the
+    only kind ``audit-verify`` makes, checks the pin. A writable open's earlier pin check refuses
+    such a row as :class:`StoreIdPinRefusedBeforeWrite`, but a writable open whose genesis append
+    lost a race to another process re-reads that process's row here, so it may raise this class
+    after its at-open writes. Every other caller still reads it as a :class:`StoreIdPinRefused`."""
+
+
 class StoreIdPinRefusedBeforeWrite(StoreIdPinRefused):
     """The pin refused the store before the open wrote anything to it: raised by
     :func:`check_open_store_pin`, ahead of the salt bind. Any other :class:`StoreIdPinRefused`
@@ -7819,6 +7835,58 @@ def create_batch_failure(raised: Exception, translated: Exception | None = None)
     return wrapped
 
 
+class _PinRefusal(NamedTuple):
+    """Why the chain does not hold the store to a pin, and whether that is a chain never started
+    (:class:`StoreChainNeverStarted`) or a refusal of the genesis row itself
+    (:class:`StoreGenesisRecordRefused`), each told by a flag rather than by the text."""
+
+    text: str
+    never_started: bool = False
+    record_refused: bool = False
+
+
+def _store_pin_problem(genesis: Mapping[str, Any] | None, pin: StorePin) -> _PinRefusal | None:
+    """:func:`store_pin_problem`'s answer, with ``record_refused`` set where the row itself is
+    refused, whichever host blob judges it: no row there, a row that is not a genesis record, and
+    one the walk refuses. A record that names another store's id, or none, is not flagged here: a
+    host blob of another store, or a store made under another key provider, is refused that way
+    with no row altered. :func:`_store_pin_refusal` replaces it with a flagged refusal once the
+    record fails its MAC under a key the blob holds (vault BACKLOG #3411 added item 20)."""
+    if genesis is None:
+        return _PinRefusal(
+            "the store's audit chain has no genesis record, so the store id the host blob names "
+            "cannot be compared with the store's",
+            record_refused=True,
+        )
+    try:  # a driver row (sqlite3.Row among them) is read by key, and has no .get
+        detail = genesis["detail"]
+    except (KeyError, IndexError):
+        detail = None
+    label = parse_audit_genesis_store_id(detail)
+    if label is None:
+        return _PinRefusal(
+            "the row at the start of the store's audit chain is not a genesis record",
+            record_refused=True,
+        )
+    if label.refused:
+        return _PinRefusal(
+            "the store's audit genesis record is one this engine refuses", record_refused=True
+        )
+    if label.store_id is None:
+        return _PinRefusal(
+            "the store's audit genesis record names no store id, so the store was not created "
+            "under this host blob"
+        )
+    if label.store_id in pin.accepted:
+        return None
+    return _PinRefusal(
+        f"the store's audit genesis record names store id {label.store_id.hex()}, and the host "
+        f"blob names {pin.current.hex()}"
+        + (f" and {len(pin.accepted) - 1} earlier id(s)" if len(pin.accepted) > 1 else "")
+        + ": the host blob belongs to another store"
+    )
+
+
 def store_pin_problem(genesis: Mapping[str, Any] | None, pin: StorePin) -> str | None:
     """Why the audit row at sequence number 1, ``genesis`` (``None`` when there is none), does not
     hold the store to ``pin``, or ``None`` when it names an id the pin accepts.
@@ -7827,33 +7895,8 @@ def store_pin_problem(genesis: Mapping[str, Any] | None, pin: StorePin) -> str |
     that names no store id, and one that names an id the host blob does not. Total over
     attacker-written rows: every answer is a string or ``None``. Whether the row is authentic is
     :func:`_store_pin_refusal`'s question, not this one's."""
-    if genesis is None:
-        return (
-            "the store's audit chain has no genesis record, so the store id the host blob names "
-            "cannot be compared with the store's"
-        )
-    try:  # a driver row (sqlite3.Row among them) is read by key, and has no .get
-        detail = genesis["detail"]
-    except (KeyError, IndexError):
-        detail = None
-    label = parse_audit_genesis_store_id(detail)
-    if label is None:
-        return "the row at the start of the store's audit chain is not a genesis record"
-    if label.refused:
-        return "the store's audit genesis record is one this engine refuses"
-    if label.store_id is None:
-        return (
-            "the store's audit genesis record names no store id, so the store was not created "
-            "under this host blob"
-        )
-    if label.store_id in pin.accepted:
-        return None
-    return (
-        f"the store's audit genesis record names store id {label.store_id.hex()}, and the host "
-        f"blob names {pin.current.hex()}"
-        + (f" and {len(pin.accepted) - 1} earlier id(s)" if len(pin.accepted) > 1 else "")
-        + ": the host blob belongs to another store"
-    )
+    refusal = _store_pin_problem(genesis, pin)
+    return None if refusal is None else refusal.text
 
 
 #: Why a writable open refuses to start an empty chain under a pin that carries no recovery wrap.
@@ -7864,14 +7907,6 @@ _PIN_NEEDS_THE_WRAP: Final = (
     "host blob here is, so keep it and the store: run `messagefoundry provision-admin`, which "
     "names the way on"
 )
-
-
-class _PinRefusal(NamedTuple):
-    """Why the chain does not hold the store to a pin, and whether that is a chain never started
-    (:class:`StoreChainNeverStarted`), told by this flag rather than by the text."""
-
-    text: str
-    never_started: bool = False
 
 
 async def _store_pin_refusal(
@@ -7885,32 +7920,78 @@ async def _store_pin_refusal(
     so no chain under a host blob is ever started without the wrap its recovery key opens. A
     genesis record must name an id the pin accepts AND verify under a key this handle holds, which
     is derived from the host blob, so a database writer without the key cannot name the blob's id
-    on another store's chain."""
+    on another store's chain.
+
+    Every refusal of a record that names a key this handle holds and fails its MAC under it, the
+    action included, is a refusal of the row itself (``record_refused``): the row was altered,
+    whichever store id it names, or none (vault BACKLOG #3411 added item 20). A record that names
+    an accepted store id and a key the handle does not hold is one too, since the id it names
+    cannot be trusted. Only a record naming another store's id, or none, under a key the handle
+    does not hold, stays a plain refusal: the host blob may be another store's."""
     if first is None and not await host._audit_rows(limit=1):
         if writable and not pin.recovery_wrap:
             return _PinRefusal(_PIN_NEEDS_THE_WRAP, never_started=True)
         return None
-    problem = store_pin_problem(first, pin)
-    if problem is not None or first is None:
-        return None if problem is None else _PinRefusal(problem)
-    genesis = _audit_genesis(first)
-    secret = (
-        None
-        if genesis is None
-        else _audit_secret_for(genesis[0], host._audit_mac_keys, host._audit_mac_fn)
-    )
-    expected: str | None = None
-    if secret is not None:
-        with suppress(AuditKeyVersionRefusedError):
-            expected = await cipher_call(secret[1], _audit_row_mac, first, "", secret[0], secret[1])
-    if expected is None or not hmac.compare_digest(
-        audit_mac_bytes(first["row_hash"]), audit_mac_bytes(expected)
-    ):
+    problem = _store_pin_problem(first, pin)
+    if first is None or (problem is not None and problem.record_refused):
+        return problem
+    verified = await _genesis_mac_verifies(host, first)
+    if verified is False:
+        return _PinRefusal(_GENESIS_ALTERED, record_refused=True)
+    if problem is not None:
+        return problem
+    if verified is None:
         return _PinRefusal(
-            "the store's audit genesis record does not verify under the key the host blob "
-            "holds, so the store id it names cannot be trusted"
+            "the store's audit genesis record does not verify: it names a key the host blob does "
+            "not hold, so the store id it names cannot be trusted",
+            record_refused=True,
         )
     return None
+
+
+async def _settled_genesis_row(
+    host: AuditRangeHost, first: Mapping[str, Any] | None
+) -> Mapping[str, Any] | None:
+    """``first``, the row read at sequence number 1, read again when it was ``None`` and the log
+    now holds rows: another process may have committed its genesis row between the two reads, and
+    the pin must not read that as a chain with no genesis record (vault BACKLOG #3411 added item
+    20). The caller judges the chain by the row this returns."""
+    if first is None and await host._audit_rows(limit=1):
+        return await host._audit_genesis_row()
+    return first
+
+
+#: The pin's refusal of a genesis record that fails its MAC under a key the host blob holds.
+_GENESIS_ALTERED: Final = (
+    "the store's audit genesis record does not verify under the key it names, which the host "
+    "blob holds, so the record was altered and the store id it names cannot be trusted"
+)
+
+
+async def _genesis_mac_verifies(host: AuditRangeHost, first: Mapping[str, Any]) -> bool | None:
+    """Whether the row ``first``, whose ``detail`` is a genesis record, verifies as the genesis row
+    under the key that record names: ``None`` when this handle holds no such key, or the key
+    version is refused, so the MAC cannot say either way. A row whose action is not the genesis
+    action, or whose chained columns hold a type no engine writes, is ``False`` under a held key:
+    the walk reads both as a break (vault BACKLOG #3411 added item 20)."""
+    record = parse_audit_genesis_record(first["detail"])
+    secret = (
+        None
+        if record is None
+        else _audit_secret_for(record[0], host._audit_mac_keys, host._audit_mac_fn)
+    )
+    if secret is None:
+        return None
+    if first["action"] != AUDIT_KEY_EPOCH_ACTION:
+        return False
+    expected: str | None = None
+    try:
+        expected = await cipher_call(secret[1], _audit_row_mac, first, "", secret[0], secret[1])
+    except AuditKeyVersionRefusedError:
+        return None
+    if expected is None:  # a chained column of a type no engine build writes
+        return False
+    return hmac.compare_digest(audit_mac_bytes(first["row_hash"]), audit_mac_bytes(expected))
 
 
 async def check_open_store_pin(host: AuditRangeHost) -> None:
@@ -7922,7 +8003,8 @@ async def check_open_store_pin(host: AuditRangeHost) -> None:
     pin = OPEN_STORE_PIN.get()
     if pin is None:
         return
-    refusal = await _store_pin_refusal(host, await host._audit_genesis_row(), pin, writable=True)
+    first = await _settled_genesis_row(host, await host._audit_genesis_row())
+    refusal = await _store_pin_refusal(host, first, pin, writable=True)
     if refusal is None:
         if (check := OPEN_STORE_PIN_CHECK.get()) is not None:
             check.passed = True  # the open may write under the key from here on
@@ -8710,14 +8792,19 @@ async def _load_audit_chain(host: AuditRangeHost, *, read_only: bool) -> None:
                 expect_prev="",
             )
         first = await host._audit_genesis_row()
+    if pin is not None:
+        first = await _settled_genesis_row(host, first)
     if (
         pin is not None
         and (refusal := await _store_pin_refusal(host, first, pin, writable=not read_only))
         is not None
     ):
         # Vault BACKLOG #3411: at EVERY open under the host key provider, the host blob's store id
-        # must be the one the store was created under, or an earlier one of the same blob.
-        raise StoreIdPinRefused(f"refusing to open the store: {refusal.text}")
+        # must be the one the store was created under, or an earlier one of the same blob. A
+        # refusal of the genesis row itself has its own class, which audit-verify reads as a
+        # broken chain (added item 20).
+        refused = StoreGenesisRecordRefused if refusal.record_refused else StoreIdPinRefused
+        raise refused(f"refusing to open the store: {refusal.text}")
     genesis = _audit_genesis(first) if first is not None else None
     if first is None or genesis is None:
         # No genesis row at seq 1. On an empty log that is a chain nobody has started, and a

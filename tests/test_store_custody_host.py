@@ -51,6 +51,7 @@ from messagefoundry.store.custody_host import (
 )
 from messagefoundry.store.keyprovider import KeyProviderError
 from messagefoundry.store.store import (
+    StoreGenesisRecordRefused,
     StoreIdPinRefused,
     StorePin,
     audit_genesis_detail,
@@ -1518,6 +1519,11 @@ async def test_a_host_blob_of_another_store_is_refused_at_open(tmp_path: Path) -
         await open_store(settings, custody=stranger)
     assert isinstance(excinfo.value, KeyProviderError)
     assert not _leaks(str(excinfo.value), blob)
+    # Which store the record names is not a refusal of the row itself (added item 20), on the
+    # read-only open audit-verify makes, the one path where that class is decided.
+    with pytest.raises(StoreIdPinRefused, match="belongs to another store") as excinfo:
+        await open_store(settings, custody=stranger, read_only=True)
+    assert not isinstance(excinfo.value, StoreGenesisRecordRefused)
     # A blob that carries the store's id as an earlier one (a restore under a new id) opens it.
     restored = HostBlob(blob.master_key, StoreId.mint(), (blob.store_id,), blob.recovery_proved_at)
     store = await open_store(settings, custody=restored)
@@ -1540,6 +1546,9 @@ async def test_a_store_created_without_a_store_id_is_refused_under_the_host_prov
     (tmp_path / "aside.key").rename(tmp_path / "master.key")
     with pytest.raises(StoreIdPinRefused, match="names no store id"):
         await open_store(settings)
+    with pytest.raises(StoreIdPinRefused, match="names no store id") as excinfo:
+        await open_store(settings, read_only=True)
+    assert not isinstance(excinfo.value, StoreGenesisRecordRefused)
 
 
 # --- the account ----------------------------------------------------------------------------------
@@ -1828,8 +1837,117 @@ async def test_a_genesis_record_the_blob_key_does_not_verify_is_refused(tmp_path
     await _create(settings, blob)
     # The store's id under another key: the record names the id, and is not this key's.
     impostor = HostBlob(MasterKey.mint(), blob.store_id, (), blob.recovery_proved_at)
-    with pytest.raises(StoreIdPinRefused, match="does not verify"):
+    with pytest.raises(StoreIdPinRefused, match="does not verify") as excinfo:
         await open_store(settings, custody=impostor)
+    # A writable open's pin check refuses it before any write; a read-only one, as audit-verify
+    # opens, refuses the row itself (added item 20).
+    assert not isinstance(excinfo.value, StoreGenesisRecordRefused)
+    with pytest.raises(StoreGenesisRecordRefused, match="does not verify"):
+        await open_store(settings, custody=impostor, read_only=True)
+
+
+@host_file_platforms
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "UPDATE audit_log SET actor = 'someone_else' WHERE seq = 1",
+        "UPDATE audit_log SET action = 'renamed' WHERE seq = 1",
+        'UPDATE audit_log SET detail = \'{"genesis": 1, "key_id": "k", "store_id": "zz"}\' '
+        "WHERE seq = 1",
+        "UPDATE audit_log SET detail = '{}' WHERE seq = 1",
+        "UPDATE audit_log SET seq = 1000 WHERE seq = 1",
+        # A writer who rewrites, or drops, the store id the record names: the record still names
+        # a key the blob holds, and fails its MAC under it.
+        "UPDATE audit_log SET detail = json_set(detail, '$.store_id', "
+        "'00000000000000000000000000000000') WHERE seq = 1",
+        "UPDATE audit_log SET detail = json_remove(detail, '$.store_id', '$.recovery_wrap') "
+        "WHERE seq = 1",
+        # The same, with the action renamed or a chained column of a type no engine writes, so no
+        # MAC is computed as a genesis row's: the key the record names is still held.
+        "UPDATE audit_log SET action = 'x', detail = json_set(detail, '$.store_id', "
+        "'00000000000000000000000000000000') WHERE seq = 1",
+        "UPDATE audit_log SET actor = X'00', detail = json_remove(detail, '$.store_id', "
+        "'$.recovery_wrap') WHERE seq = 1",
+    ],
+    ids=[
+        "altered-row",
+        "renamed-action",
+        "refused-record",
+        "not-a-genesis-record",
+        "no-row-at-seq-1",
+        "rewritten-store-id",
+        "dropped-store-id",
+        "renamed-action-rewritten-store-id",
+        "blob-actor-dropped-store-id",
+    ],
+)
+def test_audit_verify_reads_a_tampered_genesis_record_as_a_broken_chain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tamper: str,
+) -> None:
+    # Vault BACKLOG #3411 added item 20: under the host key provider a tampered genesis record is
+    # refused by the open's store id pin, and audit-verify exited 2 ("could not start") for it. The
+    # row itself is the evidence, so it is a broken chain: exit 1 with a FAIL line.
+    import asyncio
+    import sqlite3
+
+    from messagefoundry.__main__ import main
+
+    settings = _settings(tmp_path)
+    blob = _mint(settings)
+    asyncio.run(_create(settings, blob))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "messagefoundry.toml").write_text('[store]\nkey_provider = "host"\n')
+    # The control: the same store, untampered, verifies.
+    assert main(["audit-verify", "--db", settings.path, "--allow-empty"]) == 0
+    capsys.readouterr()
+    db = sqlite3.connect(settings.path)
+    try:
+        db.execute(tamper)
+        db.commit()
+    finally:
+        db.close()
+    assert main(["audit-verify", "--db", settings.path]) == 1
+    captured = capsys.readouterr()
+    assert captured.out.startswith("FAIL: "), captured
+    assert "genesis record" in captured.out, captured
+    assert "were not checked" in captured.out, captured
+    assert not _leaks(captured.out + captured.err, blob)
+
+
+@host_file_platforms
+def test_audit_verify_still_cannot_start_on_a_store_made_without_a_store_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Added item 20's other side: a store made under another key provider, its rows unaltered, is
+    # refused by the pin for the store id it does not name, and that stays "could not start".
+    import asyncio
+
+    from messagefoundry.__main__ import main
+
+    settings = _settings(tmp_path)
+    blob = _mint(settings)
+    auto = settings.model_copy(
+        update={"key_provider": "auto", "encryption_key": host_store_key(blob)}
+    )
+    (tmp_path / "master.key").rename(tmp_path / "aside.key")
+
+    async def _made_under_auto() -> None:
+        store = await open_store(auto, create=True)
+        await store.close()
+
+    asyncio.run(_made_under_auto())
+    (tmp_path / "aside.key").rename(tmp_path / "master.key")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "messagefoundry.toml").write_text('[store]\nkey_provider = "host"\n')
+    assert main(["audit-verify", "--db", settings.path]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "", captured
+    assert captured.err.startswith("error: ") and "names no store id" in captured.err, captured
 
 
 def test_every_key_resolve_refuses_a_host_blob_beside_another_provider(tmp_path: Path) -> None:
