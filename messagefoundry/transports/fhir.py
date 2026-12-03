@@ -1600,17 +1600,28 @@ class FhirDestination(DestinationConnector):
 
     def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
         """The refusals :meth:`send` makes before it posts (vault BACKLOG #2829): the body's peek
-        and path gates, the per-message headers, a Bundle the entry allow-lists do not cover, and a
-        body, or the transaction wrapping an update, its ``encoding`` cannot carry. No bearer is
-        minted, so the send-time length gate over the minted headers is not here."""
+        and path gates, the per-message headers, a Bundle the entry allow-lists do not cover, a
+        body, or the transaction wrapping an update, its ``encoding`` cannot carry, and the
+        send-time length gate over the message-derived URL and headers. No bearer or signature is
+        minted, so the gate's arm over a minted credential is not here."""
         request, extra_headers = self._request_for(payload, metadata)
         if self._entry_screen is not None:
             _screen_bundle(payload, self.interaction, self._entry_screen)
-        body = payload
         if request.transaction:
+            base = self.base_url.rstrip("/")
             conditionals = {**self._static_conditionals, **extra_headers}
-            _, body = _as_transaction(self.base_url.rstrip("/"), request, conditionals, payload)
+            sent_headers, body = _as_transaction(base, request, conditionals, payload)
+            url = base
+        else:
+            sent_headers, body, url = extra_headers, payload, request.url
         encode_wire_body(body, self.encoding, transport="FHIR")
+        enforce_send_time_length_limits(
+            url,
+            {**self._headers, **sent_headers},
+            connector=f"FHIR {_redact_url(self.base_url)}",
+            url_is_message_derived=True,
+            message_header_names=frozenset(sent_headers) - self._connector_header_names,
+        )
 
     def _exchange(
         self, payload: str, request: _FhirRequest, extra_headers: dict[str, str]

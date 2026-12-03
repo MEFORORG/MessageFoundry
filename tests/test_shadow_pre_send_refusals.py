@@ -9,7 +9,8 @@ general pre-send hook: each connector family puts there the permanent refusals i
 on the payload before any byte leaves the box, and the delivery stage runs it on a shadow row.
 
 One test per connector family shows a refused payload dead-letters in shadow, with ``send()`` never
-called. Synthetic data only. Non-ASCII characters are written as escapes.
+called. Synthetic data only. Non-ASCII characters are built from code points, so the source is
+ASCII.
 """
 
 from __future__ import annotations
@@ -42,8 +43,11 @@ from tests.test_direct_transport import pki  # noqa: F401  # the fixture the DIR
 DEST = "OB_SHADOW"
 DONE = (MessageStatus.PROCESSED.value, OutboxStatus.DONE.value)
 DEAD = (MessageStatus.ERROR.value, OutboxStatus.DEAD.value)
+#: A Latin-1 letter (O with diaeresis) and a CJK one, built from code points so the source stays ASCII.
+LATIN1_LETTER = chr(0xD6)
+CJK_LETTER = chr(0x4E2D)
 #: A body an ``ascii`` connection cannot encode: the live send refuses it permanently.
-UNENCODABLE = "MSH|^~\\&|SND|FAC|RCV|FAC|20260101||ADT^A01|C1|P|2.5\rPID|1||1||DÖE\r"
+UNENCODABLE = f"MSH|^~\\&|SND|FAC|RCV|FAC|20260101||ADT^A01|C1|P|2.5\rPID|1||1||D{LATIN1_LETTER}E\r"
 CLEAN = "MSH|^~\\&|SND|FAC|RCV|FAC|20260101||ADT^A01|C1|P|2.5\rPID|1||1||DOE\r"
 _EGRESS = EgressSettings(deny_by_default=False)
 
@@ -202,7 +206,7 @@ async def test_a_shadow_outbound_dead_letters_what_its_live_send_refuses(
         dispositions, error = await _shadow_deliver(store, dest, refused, monkeypatch)
     assert dispositions == DEAD
     # The stored refusal names no content of the message.
-    assert "DÖE" not in error and "not json" not in error
+    assert f"D{LATIN1_LETTER}E" not in error and "not json" not in error
 
 
 @pytest.mark.parametrize(("build", "refused", "accepted"), FAMILIES)
@@ -241,8 +245,86 @@ async def test_the_rest_hook_refuses_a_message_header_a_send_would_refuse() -> N
     async with aclosing(dest):
         dest.check_send(CLEAN, metadata={"http.header.X-Trace": "ok"})
         with pytest.raises(NegativeAckError) as caught:
-            dest.check_send(CLEAN, metadata={"http.header.X-Trace": "中"})
-    assert caught.value.permanent is True and "中" not in str(caught.value)
+            dest.check_send(CLEAN, metadata={"http.header.X-Trace": CJK_LETTER})
+        assert caught.value.permanent is True and CJK_LETTER not in str(caught.value)
+        # A per-message header over the send-time length gate is refused permanently by the
+        # send, before a byte leaves, and needs no minted credential, so by the hook too.
+        with pytest.raises(NegativeAckError) as long:
+            dest.check_send(CLEAN, metadata={"http.header.X-Trace": "a" * 40_000})
+    assert long.value.permanent is True
+
+
+class _ShadowDouble(DestinationConnector):
+    """A shadow outbound whose pre-send check runs ``on_check`` and then raises ``error``."""
+
+    def __init__(self, on_check: Callable[[], None], error: Exception) -> None:
+        self.on_check = on_check
+        self.error = error
+
+    async def send(self, payload: str, *, metadata: Any = None) -> None:
+        raise AssertionError("a shadow outbound called send()")
+
+    def check_send(self, payload: str, *, metadata: Any = None) -> None:
+        self.on_check()
+        raise self.error
+
+
+async def _shadow_runner(
+    store: MessageStore, dest: DestinationConnector
+) -> tuple[wiring_runner.RegistryRunner, str, Any]:
+    mid = await store.enqueue_message(
+        channel_id="c1", raw=CLEAN, deliveries=[(DEST, CLEAN)], now=100.0
+    )
+    runner = wiring_runner.RegistryRunner(Registry(), store, poll_interval=0.02, egress=_EGRESS)
+    runner._destinations[DEST] = dest
+    runner._retry[DEST] = RetryPolicy()
+    runner._simulate[DEST] = True
+    item = await store.claim_next_fifo(DEST)
+    assert item is not None
+    return runner, mid, item
+
+
+async def test_a_reload_during_the_check_hands_the_row_back_uncharged(store: MessageStore) -> None:
+    # A configuration fault from a connector a reload retired while its check ran is the reload's,
+    # which may be its fix: the row goes back for the new connector, as a live send's does, rather
+    # than stopping the lane the reload just repaired.
+    fault = NegativeAckError("cert expired", code="expired", permanent=True, config_fault=True)
+    holder: dict[str, wiring_runner.RegistryRunner] = {}
+
+    def _reload() -> None:
+        holder["runner"]._destinations[DEST] = _ShadowDouble(lambda: None, fault)
+
+    runner, mid, item = await _shadow_runner(store, _ShadowDouble(_reload, fault))
+    holder["runner"] = runner
+    try:
+        await runner._process_delivery_item(DEST, item)
+        (row,) = await store.outbox_for(mid)
+        msg = await store.get_message(mid)
+        assert row["status"] == "pending" and row["attempts"] == 0 and not row["last_error"]
+        assert msg is not None and msg["status"] != MessageStatus.ERROR.value
+        # The lane was not stopped: a configuration fault's STOP would hold it for an operator.
+        assert ("outbound", DEST) not in runner._stop_held
+    finally:
+        await runner.stop()
+
+
+async def test_an_error_from_the_check_waits_for_the_lane_gate(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Not only a refusal is held: an error for the internal-error arm is acted on only on a node
+    # that may still send. Here the lane closes while the check runs, and the row goes back.
+    checked: list[bool] = []
+    runner, mid, item = await _shadow_runner(
+        store, _ShadowDouble(lambda: checked.append(True), ValueError("not well-formed"))
+    )
+    monkeypatch.setattr(runner, "_may_send", lambda name: not checked)
+    try:
+        await runner._process_delivery_item(DEST, item)
+        (row,) = await store.outbox_for(mid)
+        assert checked and row["status"] == "pending" and row["attempts"] == 0
+        assert not row["last_error"]
+    finally:
+        await runner.stop()
 
 
 async def test_the_default_hook_is_the_frame_check() -> None:

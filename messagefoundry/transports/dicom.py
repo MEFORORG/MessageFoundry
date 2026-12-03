@@ -3060,8 +3060,13 @@ class DicomScuDestination(DestinationConnector):
         """The refusals :meth:`send` makes before it associates (vault BACKLOG #2829): a body that
         is not a carried DICOM object, one over ``max_object_bytes``, a deflate bomb, an object
         that does not parse, and one naming a class or syntax that cannot be proposed. The
-        association's own refusals need the peer, so they are not here."""
-        self._prepare_store(self._object_bytes(payload))
+        association's own refusals need the peer, so they are not here. A refusal's chain is
+        scrubbed of library text, as :meth:`_c_store` scrubs a live one's."""
+        try:
+            self._prepare_store(self._object_bytes(payload))
+        except DeliveryError as exc:
+            _drop_library_text_from_chain(exc)
+            raise
 
     def _object_bytes(self, payload: str) -> bytes:
         """The object :meth:`send` would store, recovered from the carriage and held to the cap."""

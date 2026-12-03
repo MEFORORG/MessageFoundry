@@ -2119,14 +2119,19 @@ class DestinationConnector(abc.ABC):
         """Raise the permanent :class:`NegativeAckError` :meth:`send` would raise for ``payload``
         and this message's ``metadata`` before it sends a byte, without sending it (vault BACKLOG
         #2829). The delivery stage calls it on a simulate (shadow) outbound, where :meth:`send`
-        never runs, so a payload a live send would refuse is refused in shadow too. It runs on a
-        worker thread, so a check that scales with the payload never holds the event loop.
+        never runs, so a payload a live send would refuse is refused in shadow too. An override
+        runs on a worker thread, so a check that scales with the payload never holds the event
+        loop; the default runs inline, as the frame check did before the hook.
 
         The default is :meth:`check_frame`. A connector family overrides it with the refusals its
         :meth:`send` makes on the payload: an encoding the body cannot take, a body its format
         refuses, a request built from the message that the send would refuse. It must do no I/O,
-        mint no credential and change no state, since nothing is sent. The hop guards are not
-        here: they keep a byte from crossing a refused hop, and shadow sends none."""
+        mint no credential and leave the connector's delivery state as it found it, since nothing
+        is sent. The hop guards are not here: they keep a byte from crossing a refused hop, and
+        shadow sends none, so on a hop a live send would stop for, shadow judges the payload
+        instead. A refusal a live send meets only after it dials, such as X12's encode, is here
+        too, since every retry meets it; shadow then refuses at once where live first retries a
+        peer it cannot reach."""
         self.check_frame(payload)
 
     async def forget_payload(self, payload: str) -> None:

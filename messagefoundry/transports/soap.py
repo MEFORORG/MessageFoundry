@@ -1368,13 +1368,12 @@ class SoapDestination(DestinationConnector):
         ``<Body>`` fragment the wrap's gate and lint refuse, a body-secret token that does not
         appear exactly once, and a body its ``encoding`` cannot carry. The gate and the lint raise
         the ``ValueError`` :meth:`send` raises, which the delivery worker's internal-error policy
-        handles, in shadow as live; the other two are permanent refusals. The envelope is not built,
-        so no MessageID, Timestamp or nonce is stamped; its own text is the connection's, not the
-        message's. A secret the substitution writes in is held only in a local and discarded."""
-        if self._ws_mode:
-            _assert_well_formed_fragment(payload)
-            _reject_ws_leak(payload)
-        encode_wire_body(self._apply_body_secrets(payload), self.encoding, transport="SOAP")
+        handles, in shadow as live; the other two are permanent refusals. They run on what the live
+        send judges: in WS-* mode the envelope :meth:`_wrap_envelope` builds, header included, so a
+        token or a character in the stamped header counts as it does live. The envelope and any
+        secret the substitution writes in are held only in locals and discarded."""
+        envelope = self._wrap_envelope(payload) if self._ws_mode else payload
+        encode_wire_body(self._apply_body_secrets(envelope), self.encoding, transport="SOAP")
 
     async def test_connection(self) -> None:
         await asyncio.to_thread(self._probe)

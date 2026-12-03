@@ -3374,10 +3374,18 @@ class RestDestination(DestinationConnector):
 
     def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
         """The refusals :meth:`send` makes before it posts (vault BACKLOG #2829): the per-message
-        headers, and a body its ``encoding`` cannot carry. No bearer or signature is minted, so the
-        send-time length gate over the minted headers is not here."""
-        self._dynamic_headers(metadata)
+        headers, a body its ``encoding`` cannot carry, and the send-time length gate over the
+        per-message headers. No bearer or signature is minted, so the gate's arm over a minted
+        credential is not here. The URL is the configured one, which construction bounded."""
+        dynamic_headers = self._dynamic_headers(metadata)
         encode_wire_body(payload, self.encoding, transport="REST")
+        if dynamic_headers:
+            enforce_send_time_length_limits(
+                self.url,
+                {**self._headers, **dynamic_headers},
+                connector=f"REST {_redact_url(self.url)}",
+                message_header_names=frozenset(dynamic_headers),
+            )
 
     async def test_connection(self) -> None:
         await asyncio.to_thread(self._probe)

@@ -12118,19 +12118,28 @@ class RegistryRunner:
                         # its arm.
                         if not self._may_send(name):
                             raise _SendGated
-                        # The checks scale with the payload (a parse, an encode), so they run on a
-                        # worker thread, as the live send runs them. That is one more await, so a
-                        # refusal is held until the gate has read the lane again: it dead-letters
-                        # the row only on a node that may still send.
-                        refusal: NegativeAckError | None = None
+                        # A family's own checks can scale with the payload (a parse, a screen, an
+                        # encode), so they run on a worker thread rather than hold the loop. The
+                        # frame check alone stays inline, as it ran before the hook. Whatever the
+                        # check raises is held until the lane has been read again after that await:
+                        # a refusal, or an error for the internal-error arm, is acted on only on a
+                        # node that may still send, and only on the connector still in the lane. A
+                        # reload during the check retired it, and the row goes back un-charged for
+                        # the new one, as a live send's does (BACKLOG #5718).
+                        held: Exception | None = None
                         try:
-                            await asyncio.to_thread(_check_send, connector, framed, metadata)
-                        except NegativeAckError as exc:
-                            refusal = exc
+                            if _overrides_check_send(connector):
+                                await asyncio.to_thread(_check_send, connector, framed, metadata)
+                            else:
+                                _check_send(connector, framed, metadata)
+                        except Exception as exc:  # noqa: BLE001 - held, then re-raised below
+                            held = exc
                         if not self._may_send(name):
                             raise _SendGated
-                        if refusal is not None:
-                            raise refusal
+                        if self._connector_retired(name, connector):
+                            raise _ConnectorRetired
+                        if held is not None:
+                            raise held
                     except NegativeAckError:
                         raise
                     except DeliveryError as exc:
@@ -15658,8 +15667,14 @@ def _checks_send(connector: object) -> bool:
     to run (vault BACKLOG #2829). Read off the class, as :func:`_frames` is, so a connector with
     neither costs a shadow row no hydration, and a duck-typed test double that never defined the
     hook counts as having none."""
+    return _frames(connector) or _overrides_check_send(connector)
+
+
+def _overrides_check_send(connector: object) -> bool:
+    """Whether ``connector``'s class carries its own :meth:`DestinationConnector.check_send`,
+    rather than the default that runs only the frame check."""
     hook = getattr(type(connector), "check_send", None)
-    return _frames(connector) or (hook is not None and hook is not DestinationConnector.check_send)
+    return hook is not None and hook is not DestinationConnector.check_send
 
 
 def _check_send(connector: object, payload: str, metadata: Mapping[str, str] | None) -> None:

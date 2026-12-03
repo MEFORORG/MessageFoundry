@@ -478,7 +478,12 @@ dead-lettered in shadow too, at least: a body the outbound's `encoding` cannot c
 that is not a JSON object holding every parameter, a body FHIR's peek or path gates refuse, a body
 that is not a carried DICOM object, a refused per-message REST or FHIR header, a SOAP body-secret
 token that does not appear exactly once, and the MLLP and TCP frame checks. Refusals that need the
-peer, such as a partner's reply or an association's, do not run, since nothing is sent.
+peer, such as a partner's reply or an association's, do not run, since nothing is sent. A refusal
+that is a fault of the connection rather than of the message is handled in shadow as live: a
+DIRECT certificate outside its validity window, or an EMAIL subject, sender or recipient that cannot
+be encoded, stops the shadow lane and keeps its queue under the default `credential_fault_policy`,
+and a SOAP WS-* `<Body>` fragment that is not well-formed goes to the outbound's `internal_error`
+policy, which may also stop the lane. Remedy as for the live lane: fix the connection and start it.
 
 > **TLS** composes with the fail-closed `[egress].allowed_mllp` allowlist (both enforced). A non-loopback
 > MLLP listener **must** set `tls=true` — it is **refused at wiring time** otherwise
