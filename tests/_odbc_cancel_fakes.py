@@ -184,7 +184,8 @@ class RawConn:
         With ``hold_timeout=None`` a call on an executor thread waits for ``release`` however long
         the test takes to set it. A call on the event-loop thread, such as a close run by
         ``AioConn.__del__`` under ``gc.collect()``, keeps the ``WAIT`` bound: while it waits, the
-        loop is parked and nothing can set ``release``."""
+        loop is parked, so the test cannot set ``release``. Only a cancel a connection honours
+        could, from the gate's cancel thread."""
         self.started.set()
         timeout = self.hold_timeout
         if timeout is None and _on_a_loop_thread():

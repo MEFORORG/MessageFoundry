@@ -95,6 +95,21 @@ class _Rig:
         return RawConn(self.log, self.release, self.started, name=name, **kw)
 
 
+async def test_an_unbounded_hold_on_the_loop_thread_keeps_the_wait_bound(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """The rig's negative control: a held close run on the loop thread, as ``AioConn.__del__``
+    runs one under ``gc.collect()``, returns after the fakes' bound rather than parking the loop
+    that alone could release it."""
+    import tests._odbc_cancel_fakes as fakes
+
+    monkeypatch.setattr(fakes, "WAIT", 0.05)
+    raw = rig.raw(block_conn_close=True)
+    raw.close()  # on the loop thread; it would never return without the bound
+    assert rig.log == ["conn.close:start", "conn.close"], rig.log
+    assert not rig.release.is_set()
+
+
 @pytest.fixture
 async def rig() -> AsyncIterator[_Rig]:
     # More than one worker, so a close submitted during a call CAN run beside it.
@@ -287,7 +302,9 @@ async def test_a_cancel_while_the_connection_close_waits_for_a_worker_still_clos
     busy = threading.Event()
     log: list[str] = []
     try:
-        executor.submit(busy.wait, WAIT)  # the one worker is taken, so the close queues
+        # The one worker is taken, so the close queues. No bound: the ``finally`` sets ``busy``,
+        # and a bound let a slow runner free the worker before the vacuity check.
+        executor.submit(busy.wait)
         conn = AioConn(RawConn(log, threading.Event(), threading.Event()), executor)
         install_call_gate(conn)
         task = asyncio.create_task(close_one_shot(conn, None))
