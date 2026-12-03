@@ -63,6 +63,20 @@ def test_fhir_intake_routes_a_bom_led_resource(samples_graph: Registry, body: by
     assert result.handlers == ["fhir_handler"]
 
 
+@pytest.mark.parametrize(
+    "body",
+    [b"\x0c{not json", _BOM + b"\x0c{not json", b"\xc2\xa0{not json"],
+    ids=["form-feed", "bom-then-form-feed", "nbsp"],
+)
+def test_fhir_intake_sends_a_json_like_body_led_by_other_whitespace_to_error(
+    samples_graph: Registry, body: bytes
+) -> None:
+    # The Router's not-JSON test skips every whitespace str.lstrip() skips, so a body that looks like
+    # JSON after a form feed or NBSP reaches FhirPeek.parse and is recorded as ERROR, not UNROUTED.
+    result = dry_run(samples_graph, body, inbound="IB_FHIR_INTAKE")
+    assert result.disposition is MessageStatus.ERROR
+
+
 def test_fhir_intake_still_leaves_a_non_json_body_unrouted(samples_graph: Registry) -> None:
     result = dry_run(samples_graph, _BOM + b"not json", inbound="IB_FHIR_INTAKE")
     assert result.disposition is MessageStatus.UNROUTED
