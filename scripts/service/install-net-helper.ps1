@@ -145,7 +145,8 @@ function Get-BroadWriteHolders {
 
       NOT install-service.ps1's Get-BroadAclResidue, and deliberately not a copy of it. That one
       allows the engine's service account, because the engine has to write its data directory; it
-      takes any Allow entry rather than write-class ones, and it has no owner arm. Here nothing
+      takes any plain Allow entry rather than write-class ones, plus every entry that is not a
+      plain allow or deny, and it has no owner arm. Here nothing
       outside the five may write at all - whoever can write this folder can replace a binary that
       an administrator runs, or that later runs as SYSTEM. Same shape, different question; naming them apart keeps a reader from
       assuming one answers the other's.

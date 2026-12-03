@@ -7,7 +7,8 @@
   directories, other accounts' plain allow entries are removed by SID, so an APPLICATION PACKAGE
   AUTHORITY allow entry is removed rather than refused; the custody directory removes its explicit
   plain deny entries the same way. The data and config lockdowns still remove only the well-known
-  broad groups, and warn about or return what is left. The secrets directory now refuses a plain
-  deny entry that takes read from it or from the files in it, rather than removing it. A
+  broad groups, and warn about or return what is left. The secrets directory's read-back, which
+  did not check deny entries, now refuses a plain deny entry on the directory that takes a right
+  a read of it, or of a file made in it, needs; a file's own list is still not read. A
   reinstall over a directory carrying such an entry is refused where it passed before; the
   refusal names the entry. (`BACKLOG #8387`)

@@ -205,7 +205,8 @@ function Get-BroadWriteHolders {
 
       NOT install-service.ps1's Get-BroadAclResidue, and deliberately not a copy of it. That one
       allows the engine's service account, because the engine has to write its data directory; it
-      takes any Allow entry rather than write-class ones, and it has no owner arm. Here nothing
+      takes any plain Allow entry rather than write-class ones, plus every entry that is not a
+      plain allow or deny, and it has no owner arm. Here nothing
       outside the five may write at all - whoever can write this folder can replace a binary that
       an administrator runs, or that later runs as SYSTEM. Same shape, different question; naming them apart keeps a reader from
       assuming one answers the other's.
@@ -785,7 +786,8 @@ function Set-SecureDataDirAcl {
     }
     $residue = Get-BroadAclResidue -Path $Path -Account $Account
     if ($residue) {
-        Write-Warning ("'$Path' still grants access to: $($residue -join ', '). The engine's logs " +
+        Write-Warning ("'$Path' still grants access to, or carries an entry the installer cannot " +
+            "judge for: $($residue -join ', '). The engine's logs " +
             "under it can contain operational/PHI detail (docs/PHI.md); remove those grants by hand " +
             "or point -DataDir at a directory only SYSTEM and Administrators can reach.")
     }
@@ -861,7 +863,9 @@ function Get-BroadAclResidue {
         }
     }
     try { $entries = @(Get-DaclEntry -Acl $acl) } catch {
-        # Fails closed: a list that cannot be read in full is not a clean one.
+        # Fails closed: a list that cannot be read in full is not a clean one. With -Sid there is
+        # then nothing this can name to remove, so it returns none; every -Sid caller reads the list
+        # back without -Sid afterwards, and that read-back refuses.
         if ($Sid) { return @() }
         return @("an access list this installer could not read in full ($($_.Exception.Message))")
     }
@@ -870,8 +874,8 @@ function Get-BroadAclResidue {
             if (-not $Sid) {
                 $what = if ($entry.Allow) { "allow" } else { "deny" }
                 # The SID too: a localized host prints a group's name in its own language.
-                $found += ("$($entry.Name) [$($entry.Sid)] ($($entry.Kind) $what entry, which " +
-                    "this installer neither removes nor judges)")
+                $found += ("$($entry.Name) [$($entry.Sid)] ($what entry of kind $($entry.Kind), " +
+                    "which this installer cannot remove or judge)")
             }
             continue
         }
@@ -887,7 +891,8 @@ function Get-DaclEntry {
     <#
       The entries of the access list $Acl, read from its security descriptor's binary form, one
       object each: Sid, Name (the account's name, else its SID), Allow ($false for a deny), Kind
-      ("plain", "callback", "object", or "other" for any other type), Mask (the access mask),
+      ("plain", "callback", "object", "other" for any other type, or "null" for a descriptor with
+      no access list, below), Mask (the access mask, unsigned; -1 when it cannot be read),
       Inherited, InheritOnly and FilesInherit.
 
       NOT .Access (vault BACKLOG #8387). .Access holds only the entries .NET turns into a
@@ -1103,9 +1108,10 @@ function Set-SecretsDirAcl {
       folder first under ProgramData. The read-back reads the descriptor's binary form
       (Get-DaclEntry, vault BACKLOG #8387) and refuses every object, conditional (callback) or other
       entry that is not a plain allow or deny, whoever it names, the service account's own
-      included, since none of them is removed. It refuses, too, a plain deny entry that takes read
-      from the directory or from the files in it, whoever it names: one for the account, or for a
-      group it is in, which is not read here, would keep the service from its secrets.
+      included, since none of them is removed. It refuses, too, a plain deny entry on the directory
+      that takes a right a read of it, or of a file made in it, needs, whoever it names: one for the
+      account, or for a group it is in, which is not read here, would keep the service from its
+      secrets. A file's own list is not read here.
 
       THROWS WHEN THE RESULT IS NOT RESTRICTED. Each step runs whatever the one before it did, so one
       failure does not leave a broad entry standing; then the owner and the list are read back, and
@@ -1159,20 +1165,31 @@ function Set-SecretsDirAcl {
         if ($owner -ne "S-1-5-32-544" -and $owner -ne "S-1-5-18") { $problems += "its owner is still $owner" }
         if (-not $acl.AreAccessRulesProtected) { $problems += "it still inherits entries from the folder above" }
         $residue = @(Get-BroadAclResidue -Path $Path -Account $Account -Acl $acl)
-        if ($residue) { $problems += "it still grants access to: $($residue -join ', ')" }
-        # A plain deny that takes a right the service reads with, from the directory or its files
-        # (one that is not plain is in the residue). An inherit-only one that only folders inherit
-        # reaches neither, since the directory holds files only. The read rights are
-        # FILE_GENERIC_READ and execute (0x1200A9), GENERIC_ALL (0x10000000) and GENERIC_READ
-        # (0x80000000); a deny of only write or delete is left alone.
-        $readMask = [int64]0x1200A9 + [int64]0x10000000 + [int64]2147483648
+        if ($residue) {
+            $problems += "it still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
+        }
+        # A plain deny on the directory that takes a right a read open asks for, from the directory
+        # or from the files made in it (one that is not plain is in the residue). An inherit-only
+        # one that only folders inherit reaches neither, since the directory holds files only. A
+        # read open asks for FILE_GENERIC_READ (0x120089: read data, extended attributes and
+        # attributes, READ_CONTROL and SYNCHRONIZE), so a deny of any of those bits blocks it. The
+        # generic bits are mapped as a file maps them first: GENERIC_READ to 0x120089,
+        # GENERIC_WRITE to 0x120116, GENERIC_EXECUTE to 0x1200A0 and GENERIC_ALL to 0x1F01FF, each
+        # of which shares READ_CONTROL and SYNCHRONIZE with a read.
         $denied = @(Get-DaclEntry -Acl $acl | Where-Object {
-                $_.Kind -eq "plain" -and -not $_.Allow -and ($_.Mask -band $readMask) -and
-                (-not $_.InheritOnly -or $_.FilesInherit) } |
+                $_.Kind -eq "plain" -and -not $_.Allow -and (-not $_.InheritOnly -or $_.FilesInherit) } |
+            Where-Object {
+                $m = $_.Mask
+                if ($m -band [int64]2147483648) { $m = $m -bor 0x120089 }
+                if ($m -band [int64]0x40000000) { $m = $m -bor 0x120116 }
+                if ($m -band [int64]0x20000000) { $m = $m -bor 0x1200A0 }
+                if ($m -band [int64]0x10000000) { $m = $m -bor 0x1F01FF }
+                [bool]($m -band 0x120089) } |
             ForEach-Object { "$($_.Name) (access mask 0x$('{0:X}' -f $_.Mask))" } | Select-Object -Unique)
         if ($denied) {
-            $problems += ("a deny entry for $($denied -join ', ') takes read from it or from the " +
-                "files in it, so the service may be unable to read its secrets; remove it")
+            $problems += ("a deny entry on it for $($denied -join ', ') takes a right a read of it, " +
+                "or of a file made in it, needs, so the service may be unable to read its secrets; " +
+                "remove it")
         }
         # The account's own read, read back by SID: a spelling of the account that does not
         # translate would have made its grant look like residue, and the loop above removed it.
@@ -1399,7 +1416,9 @@ function Set-CustodyDirAcl {
         if ($owner -ne "S-1-5-32-544" -and $owner -ne "S-1-5-18") { $problems += "its owner is still $owner" }
         if (-not $acl.AreAccessRulesProtected) { $problems += "it still inherits entries from the folder above" }
         $residue = @(Get-BroadAclResidue -Path $Path -Account $Account -Acl $acl)
-        if ($residue) { $problems += "it still grants access to: $($residue -join ', ')" }
+        if ($residue) {
+            $problems += "it still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
+        }
         $accountSid = $null
         try { $accountSid = ([Security.Principal.NTAccount]$Account).Translate([Security.Principal.SecurityIdentifier]).Value }
         catch [System.Security.Principal.IdentityNotMappedException] {
@@ -1785,7 +1804,9 @@ function Reset-ConfigTreeAcl {
             return
         }
         $residue = @(Get-BroadAclResidue -Path $Item -Account $Account -Acl $acl)
-        if ($residue) { "'$Item' still grants access to: $($residue -join ', ')" }
+        if ($residue) {
+            "'$Item' still grants access to, or carries an entry the installer cannot judge for: $($residue -join ', ')"
+        }
     }
     $problems = @(& $readBack $Path)
     # Stop before the walk when the root itself is not locked: each child is reset to inherit from

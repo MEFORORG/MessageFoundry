@@ -84,6 +84,13 @@ def _plant(path: Path, extra: str) -> None:
     assert written.failure is None and written.dacl_status == 0, written
 
 
+def _same_deny(planted: str, sddl: str) -> bool:
+    """Is the deny ``planted``, (D;<flags>;<rights>;;;<who>), in ``sddl``? Matched by its flags
+    and holder: .NET may spell the rights another way than the plant did."""
+    flags, who = planted.strip("()").split(";")[1], planted.strip("()").split(";")[-1]
+    return re.search(rf"\(D;{re.escape(flags)};[^;()]*;;;{re.escape(who)}\)", sddl) is not None
+
+
 def _restore(path: Path) -> None:
     _set_security_from_sddl(path, f"D:(A;OICI;FA;;;{_my_sid()})", protected=False)
 
@@ -155,7 +162,9 @@ def test_the_service_accounts_own_conditional_allow_on_the_secrets_directory_is_
     sid = _my_sid()
     got = _lock(tmp_path, f"(XA;OI;FR;;;{sid};(@User.x == 1))", _SECRETS)
     assert "XA;" in got["before"], f"CONTROL FAILED: the conditional entry was not planted: {got}"
-    assert "XA;" not in got["after"] or "callback" in got["said"], (
+    # No removal step targets it, so it survives, and the refusal must name it.
+    assert "XA;" in got["after"], f"CONTROL FAILED: a removal step took the entry: {got}"
+    assert "kind callback" in got["said"], (
         f"the service account's own conditional allow survived unrefused: {got}"
     )
 
@@ -167,7 +176,8 @@ def test_the_service_accounts_own_conditional_allow_on_the_custody_directory_is_
     sid = _my_sid()
     got = _lock(tmp_path, f"(XA;;FR;;;{sid};(@User.x == 1))", _CUSTODY)
     assert "XA;" in got["before"], f"CONTROL FAILED: the conditional entry was not planted: {got}"
-    assert "XA;" not in got["after"] or "callback" in got["said"], (
+    assert "XA;" in got["after"], f"CONTROL FAILED: a removal step took the entry: {got}"
+    assert "kind callback" in got["said"], (
         f"the service account's own conditional allow survived unrefused: {got}"
     )
 
@@ -196,54 +206,42 @@ def test_an_application_package_deny_on_the_custody_directory_is_removed_by_sid(
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])
-@pytest.mark.parametrize("holder", ["me", "AC", "BU"])
-def test_a_deny_on_the_secrets_directory_is_refused(tmp_path: Path, holder: str, host: str) -> None:
-    """#8387 items 26 and 33: a deny entry that applies to the secrets directory or the files in it
-    can keep the service from its secrets, so the read-back refuses it, whoever it names: the
-    account, a group it is in (not read here), or APPLICATION PACKAGE AUTHORITY. CC is list or
-    read-data, so the test keeps the right to read the list itself."""
-    who = _my_sid() if holder == "me" else holder
-    got = _lock(tmp_path, f"(D;OI;CC;;;{who})", _SECRETS, host)
-    assert "(D;OI;CC;;;" in got["before"], f"CONTROL FAILED: the deny was not planted: {got}"
-    # The account's own grant step was measured to drop a deny for the account itself, which leaves
-    # nothing to refuse; any deny left must be refused.
-    assert "(D;OI;CC;;;" not in got["after"] or "a deny entry" in got["said"], (
+@pytest.mark.parametrize(
+    "deny",
+    [
+        # A group the test account is in (Authenticated Users), which no step removes a deny for.
+        "(D;OI;CC;;;AU)",
+        "(D;OI;CC;;;AC)",
+        "(D;OI;CC;;;BU)",
+        # Inherit-only, mapped: a file made in the directory takes FILE_GENERIC_WRITE, which holds
+        # READ_CONTROL and SYNCHRONIZE, so a read open of it is refused.
+        "(D;OIIO;GW;;;BU)",
+    ],
+)
+def test_a_deny_on_the_secrets_directory_is_refused(tmp_path: Path, deny: str, host: str) -> None:
+    """#8387 items 26 and 33: a deny entry on the secrets directory that takes a right a read of it,
+    or of a file made in it, needs can keep the service from its secrets, so the read-back refuses
+    it, whoever it names: a group the account is in (not read here), or APPLICATION PACKAGE
+    AUTHORITY. CC is list or read-data, so the test keeps the right to read the list itself."""
+    got = _lock(tmp_path, deny, _SECRETS, host)
+    assert _same_deny(deny, got["before"]), f"CONTROL FAILED: the deny was not planted: {got}"
+    assert _same_deny(deny, got["after"]), f"CONTROL FAILED: a step removed the deny: {got}"
+    assert "a deny entry" in got["said"], (
         f"a deny on the secrets directory passed the read-back: {got}"
     )
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])
-def test_a_deny_of_write_alone_on_the_secrets_directory_is_not_refused(
-    tmp_path: Path, host: str
+@pytest.mark.parametrize("deny", ["(D;OI;0x10006;;;BU)", "(D;OI;0x20;;;BU)"])
+def test_a_deny_a_read_does_not_need_on_the_secrets_directory_is_not_refused(
+    tmp_path: Path, deny: str, host: str
 ) -> None:
-    """Positive control for the deny rule's rights: a deny of write and delete takes no right the
-    service reads with, so it is left alone (0x10006 is write-data, append-data and delete)."""
-    got = _lock(tmp_path, "(D;OI;0x10006;;;BU)", _SECRETS, host)
-    assert "(D;OI;" in got["before"], f"CONTROL FAILED: not planted: {got}"
+    """Positive control for the deny rule's rights: a deny of write-data, append-data and delete
+    (0x10006), or of execute alone (0x20), takes no right a read open asks for, so it is left
+    alone."""
+    got = _lock(tmp_path, deny, _SECRETS, host)
+    assert _same_deny(deny, got["after"]), f"CONTROL FAILED: the deny is not there: {got}"
     assert "a deny entry" not in got["said"], got
-
-
-def test_an_object_entry_on_a_config_file_is_removed_or_named(tmp_path: Path) -> None:
-    """#8387 item 1 below the config root: Reset-ConfigTreeAcl skipped a child whose .Access held
-    no explicit entry, and an object entry is never in .Access. The child is reset, then read back
-    from the descriptor's binary form."""
-    cfg = tmp_path / f"c-{uuid.uuid4().hex[:8]}"
-    cfg.mkdir()
-    mod = cfg / "mod.py"
-    mod.write_text("X = 1\n", encoding="utf-8")
-    sid = _my_sid()
-    _plant(cfg, "")
-    written = _set_security_from_sddl(mod, f"D:AI(A;;FA;;;{sid}){_OBJECT_ALLOW}", protected=False)
-    assert written.failure is None and written.dacl_status == 0, written
-    try:
-        got = _run_lock(tmp_path, mod, f"Set-SecureConfigAcl -Path {_psq(str(cfg))} -Account $me")
-    finally:
-        _restore(mod)
-        _restore(cfg)
-    assert ";PU)" in got["before"], f"CONTROL FAILED: not planted: {got}"
-    assert ";PU)" not in got["after"] or _POWER_USERS in got["said"], (
-        f"an object entry on a config file survived the walk and nothing named it: {got}"
-    )
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])

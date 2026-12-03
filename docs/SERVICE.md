@@ -293,7 +293,8 @@ the list from the security descriptor's binary form, which holds the object entr
 list of rules leaves out, and refuses the install when another account's plain Allow entry
 survives, when any object, conditional (callback) or other entry that is not a plain allow or
 deny is there, whoever it names, the service account's own included, and when a plain Deny entry
-takes read from the directory or from the files in it, whoever it names. **CORRECTED 2026-12-03
+on the directory takes a right a read of it, or of a file made in it, needs, whoever it names; a
+file's own list is not read. **CORRECTED 2026-12-03
 (vault BACKLOG #8387):** this said a plain APPLICATION PACKAGE AUTHORITY entry survives because
 the script passes its name, that an object Allow entry is neither removed nor refused, and that
 the read-back does not check a surviving Deny entry.
