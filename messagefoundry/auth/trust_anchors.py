@@ -1812,11 +1812,14 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
         lines.append(
             "Restore it into a folder only administrators and the engine's account can change, "
             f"such as a root-owned 755 folder like {_POSIX_FOLDER}, whose whole path is on mounts "
-            "the check trusts. That location must still pass every other check."
+            "the check trusts. That location must still pass every other check. Where '/' is an "
+            f"overlay mount, as in most containers, such a folder is on the overlay: restore it on "
+            f"{_OVERLAY_MOUNT}, instead ({_OVERLAY_RULE})."
         )
-    elif mount.fstype == "overlay":
+    elif mount.path == "/" and mount.fstype == "overlay":
         lines += [
-            f"A copy on {_OVERLAY_MOUNT_PASSES}, and if it passes every other check.",
+            f"A copy on {_OVERLAY_MOUNT}, can pass; {_OVERLAY_RULE}. That location must still pass "
+            "every other check.",
             "A copy left on the overlay clears the missing entry but not the mount finding, and "
             "an anchor read again by path cannot pass at enforce there.",
             f"For a copy left on the overlay, {pin}.",
@@ -1839,6 +1842,8 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
             f"an anchor read again by path cannot pass at enforce under {under!r}.",
             f"For a copy left under {under!r}, {pin}.",
         ]
+        if mount.fstype == "overlay":
+            lines.append(f"A copy on {_OVERLAY_MOUNT}, can also pass; {_OVERLAY_RULE}.")
     return lines
 
 
@@ -1851,12 +1856,15 @@ _POSIX_FOLDER = "/etc/messagefoundry/"
 _OVERLAY_NOTE = (
     "the overlay note under 'Residuals / gotchas' in docker/README.md, in the MessageFoundry source"
 )
-#: Where an anchor can pass under an overlay: ``anchor_path.posix_path_verdict``'s mount-boundary
-#: rule (follow-up to vault BACKLOG #8390 item 31).
-_OVERLAY_MOUNT_PASSES = (
-    "a mount of its own that the check trusts, mounted on the overlay, such as a container's "
-    "volume or host-folder mount, can pass, if its path reaches that mount through folders alone, "
-    "with no link or '..' on the overlay, and those folders pass"
+#: Where an anchor can pass under an overlay, and the one statement of when, which the fix text
+#: points to rather than restates (follow-up to vault BACKLOG #8390 item 31).
+_OVERLAY_MOUNT = (
+    "a mount of its own that the check trusts, mounted directly on the overlay, such as a "
+    "container's volume or host-folder mount"
+)
+_OVERLAY_RULE = (
+    "the mount-boundary rule of posix_path_verdict, in messagefoundry/auth/anchor_path.py in the "
+    "MessageFoundry source, says when"
 )
 
 
@@ -1908,7 +1916,9 @@ def _mount_fix(
     no definite finding (``path_ok`` is not ``False``), and not where ``offer_pin`` is off, as for
     a path that continues past a file."""
     kind = mount.fstype or "unread mount table"
-    reach = "an anchor on that overlay" if kind == "overlay" else "any anchor below that mount"
+    # Under an overlay an anchor on a mount of its own can pass, so "any anchor below" is false
+    # there; the line _OVERLAY_RULE builds below says where.
+    reach = "this anchor" if kind == "overlay" else "any anchor below that mount"
     lines = [
         f"The check cannot vouch for the mount at {mount.path!r} ({kind}), so it cannot settle "
         f"{reach}.",
@@ -1925,7 +1935,7 @@ def _mount_fix(
     if mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
     if mount.fstype == "overlay":
-        lines.append(f"An anchor on {_OVERLAY_MOUNT_PASSES}.")
+        lines.append(f"An anchor on {_OVERLAY_MOUNT}, can pass; {_OVERLAY_RULE}.")
         lines.append(f"For an overlay mount, {_OVERLAY_NOTE}, says more.")
     return lines
 

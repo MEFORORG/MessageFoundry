@@ -217,11 +217,11 @@ spec:
             # - { name: MEFOR_ALERTS_EMAIL_FROM, value: "REPLACE-mefor@example.org" }
             # - { name: MEFOR_ALERTS_EMAIL_TO, value: "REPLACE-mefor-ops@example.org" }
             # Off-box log forwarding: verified TLS to a collector that is not this host (ADR 0200),
-            # on the egress allowlist block_unlisted_outbound requires. Bake the CA and CRL into the
-            # config image under /config, root-owned like the config itself, because the engine
-            # refuses a CA another account could replace. Rebuild the image with a fresh CRL before
-            # the baked one's nextUpdate. Then read the overlay note in docker/README.md,
-            # "Residuals / gotchas".
+            # on the egress allowlist block_unlisted_outbound requires. Mount the CA and CRL at
+            # /config/pki/, for example from a Secret volume, root-owned, because the engine refuses
+            # a CA another account could replace, and a file baked into the image sits on the
+            # overlay / an enforcing start refuses (the overlay note in docker/README.md, "Residuals
+            # / gotchas"). Replace the CRL before its nextUpdate.
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }
             # - { name: MEFOR_LOGGING_FORWARD_PROTOCOL, value: "tls" }

@@ -313,11 +313,12 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
   it elsewhere on the overlay does not clear that. An anchor on a mount of its own whose type the
   check trusts, such as a Docker bind mount or volume on an ext4 or xfs host disk, or a Kubernetes
   Secret volume (tmpfs), can pass: inside the container's mount namespace the kernel refuses to
-  rename or remove a mount point, so the overlay folders above it only hold the way down, and the
-  check judges them by owner and mode bits alone (the mount-boundary rule in `posix_path_verdict`).
-  The path must reach that mount through folders alone, with no link or `..` on the overlay, and
-  every folder from `/` down must still pass the check's owner and write-bit tests. A config-baked image's `/config/pki/` is on the overlay, so the deployment steps
-  above that bake trust files there meet the refusal at `enforce`; mount those files instead.
+  rename or remove a mount point, so the overlay folders above it only hold the way down. The
+  mount-boundary rule of `posix_path_verdict` in `messagefoundry/auth/anchor_path.py` states
+  exactly when; at least a link on the overlay, or a folder above the mount point that others can
+  write, still leaves the anchor unsettled. A config-baked image's `/config/pki/` is on the
+  overlay, so the deployment steps above that bake trust files there meet the refusal at
+  `enforce`; mount those files instead.
   `./config` in [`compose.yaml`](compose.yaml) is already a bind mount. At
   `[security].enforcement = warn` the engine starts, but that dial is not scoped to this check: it
   downgrades the serve-gate refusals to warnings, at least the cleartext off-box bind, open-egress

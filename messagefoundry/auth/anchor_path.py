@@ -1172,11 +1172,14 @@ def posix_path_verdict(
     lstat_fn: Callable[[str], PosixStat],
     readlink_fn: Callable[[str], str],
     fstype_fn: Callable[[str], tuple[str, str] | None],
+    mounted_on_fn: Callable[[str, str], bool] | None = None,
 ) -> PathVerdict:
     """Evaluate the POSIX chain. Pure: every input that touches the host is injected.
 
     ``fstype_fn`` answers ``(mount point, type)`` for a link-free path, or ``None`` when the type
-    cannot be read.
+    cannot be read. ``mounted_on_fn(point, parent)`` answers whether the mount at ``point`` is
+    mounted directly on the mount that holds the folder ``parent`` as this process sees it, and not
+    hidden under a later mount; without it the mount-boundary rule below never applies.
 
     Each object must be owned by root or by the engine; when the engine runs as root, only root.
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
@@ -1206,52 +1209,63 @@ def posix_path_verdict(
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
     is called only for a relative path.
 
-    **The mount-boundary rule** (follow-up to vault BACKLOG #8390 item 31). An overlay mount's
-    finding is dropped when every object the walk read on that overlay, each folder it entered and
-    each link it followed, is an ancestor of a mount point the walk then crossed into, of a type
-    in :data:`POSIX_TRUSTED_FS`, itself sitting on an overlay. That is a container's bind mount or
-    volume under an overlay ``/``. The kernel refuses to rename, unlink or remove a mount point in
-    the mount namespace that holds the mount (``EBUSY``), and the mount pins the dentry it sits on
-    and every ancestor's. Another namespace can still rename or remove it, which detaches the
-    mount, but only with write on the folder that holds it, and the owner and write tests above
-    still judge every one of those folders. Overlay's own revalidation never answers that a
-    dentry is stale, so a change to a lower layer, even one on NFS, does not detach the mount
-    either; NFS and CIFS can, so their findings are never dropped. A link on the overlay, or a
-    folder there off the way down to the mount point, is not pinned, so it keeps the finding.
-    Each object below the mount point is judged on its own mount as before."""
+    **The mount-boundary rule** (follow-up to vault BACKLOG #8390 item 31). This is its one
+    statement; other text links here. An overlay mount's finding is dropped when every object the
+    walk read on that overlay, each folder it visited and each link it followed, anywhere in the
+    walk, is the folder holding, or an ancestor of, a mount point the walk crossed into that
+    meets all of these: its type is in :data:`POSIX_TRUSTED_FS`; ``mounted_on_fn`` says it is
+    mounted directly on that overlay; and the folder holding it carries no group or other write
+    bit, sticky or not. That is a container's bind mount or volume under an overlay ``/``. The
+    kernel refuses to rename, unlink or remove a mount point in the mount namespace that holds the
+    mount (``EBUSY``, measured in a container as root), and the mount pins the dentry it sits on
+    and every ancestor's. Another namespace can still rename or remove it, detaching the mount,
+    but only with write on the folder that holds it, which the owner test and the write-bit
+    condition above judge; ``lstat`` of a mount point reads the mounted root, not the entry under
+    it, so a sticky folder's per-entry owner test cannot be made there. Overlay's own revalidation
+    never answers that a dentry is stale, so a change to a lower layer, even one on NFS, does not
+    detach the mount either; NFS and CIFS can, so their findings are never dropped. A link on the
+    overlay, the anchor itself, or a folder there off the way down to the mount point, is not
+    pinned, so it keeps the finding. Each object below the mount point is judged on its own mount
+    as before."""
     trusted = frozenset({0} if euid == 0 else {0, euid})
     engine = f"uid {euid}"
     if not path.startswith("/"):
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
     findings: list[ChainFinding] = []
     fs_seen: set[str] = set()
-    # Per overlay mount point: its finding, and each object the walk read on it (the
-    # mount-boundary rule in the docstring).
-    overlays: dict[str, tuple[ChainFinding, set[str]]] = {}
+    # The mount-boundary rule in the docstring: each overlay object the walk read, by mount point,
+    # and each qualifying mount point crossed, with the folder holding it. Decided after the walk.
+    mount_at: dict[str, tuple[str, str] | None] = {}
+    overlay_reads: dict[str, set[str]] = {}
+    crossed: list[str] = []
 
     def note_overlay(obj: str, mounted: tuple[str, str] | None) -> None:
-        if mounted is not None and mounted[0] in overlays:
-            overlays[mounted[0]][1].add(obj)
+        if mounted is not None and mounted[1] == "overlay":
+            overlay_reads.setdefault(mounted[0], set()).add(obj)
 
-    def cross(obj: str, parent: str) -> None:
-        """Drop each overlay finding the mount-boundary rule clears at ``obj``."""
-        mounted = fstype_fn(obj) if overlays else None
-        if mounted is None or mounted[0] != obj or mounted[1] not in POSIX_TRUSTED_FS:
-            return
-        under = fstype_fn(parent)
-        if under is None or under[1] != "overlay":
-            return
-        for point, (finding, read) in list(overlays.items()):
-            if all(o == "/" or obj.startswith(o.rstrip("/") + "/") for o in read):
-                findings.remove(finding)
-                fs_seen.discard(point)
-                del overlays[point]
+    def cross(obj: str, mounted: tuple[str, str] | None, parent: str, parent_st: PosixStat) -> None:
+        under = mount_at.get(parent)
+        if (
+            mounted_on_fn is not None
+            and mounted is not None
+            and mounted[0] == obj
+            and mounted[1] in POSIX_TRUSTED_FS
+            and under is not None
+            and under[1] == "overlay"
+            and not parent_st.mode & 0o022
+            and mounted_on_fn(obj, parent)
+        ):
+            crossed.append(obj)
 
-    def visit(obj: str, st: PosixStat, kind: str) -> None:
+    def pinned(obj: str) -> bool:
+        """Whether ``obj`` is a crossed mount point's holding folder or one of its ancestors."""
+        return any(obj == "/" or point.startswith(obj.rstrip("/") + "/") for point in crossed)
+
+    def visit(obj: str, st: PosixStat, kind: str, mounted: tuple[str, str] | None) -> None:
         owned = _posix_owner_finding(obj, st, kind, trusted)
         if owned is not None:
             findings.append(owned)
-        mounted = fstype_fn(obj)
+        mount_at[obj] = mounted
         if mounted is None:
             if "?" not in fs_seen:
                 fs_seen.add("?")
@@ -1266,17 +1280,17 @@ def posix_path_verdict(
                 )
         elif mounted[1] not in POSIX_TRUSTED_FS and mounted[0] not in fs_seen:
             fs_seen.add(mounted[0])
-            finding = ChainFinding(
-                mounted[0],
-                DIRECTORY,
-                False,
-                f"it is a {mounted[1]} mount, whose owners and mode bits this check cannot vouch for",
-                mount=True,
-                fstype=mounted[1],
+            findings.append(
+                ChainFinding(
+                    mounted[0],
+                    DIRECTORY,
+                    False,
+                    f"it is a {mounted[1]} mount, whose owners and mode bits this check cannot vouch "
+                    "for",
+                    mount=True,
+                    fstype=mounted[1],
+                )
             )
-            findings.append(finding)
-            if mounted[1] == "overlay":
-                overlays[mounted[0]] = (finding, set())
         note_overlay(obj, mounted)
 
     todo = _posix_names(path)
@@ -1288,7 +1302,7 @@ def posix_path_verdict(
     except OSError as exc:
         unread = ChainFinding("/", DIRECTORY, False, f"it could not be read: {exc}")
         return PathVerdict(None, (unread,), "posix", engine)
-    visit(cur, cur_st, DIRECTORY)
+    visit(cur, cur_st, DIRECTORY, fstype_fn(cur))
     while todo:
         name = todo.pop(0)
         if name == ".":
@@ -1341,8 +1355,10 @@ def posix_path_verdict(
             findings.append(ChainFinding(child, PATH, False, f"it could not be read: {missing}"))
             break
         if stat.S_ISLNK(child_st.mode):
-            # A link sits on its folder's mount, and nothing pins it there.
-            note_overlay(child, fstype_fn(cur))
+            # A link sits on its folder's mount, and nothing pins it there. Every folder the walk
+            # stands in was visited on the way down, so its mount is already read; were one not,
+            # it is read here rather than skipped.
+            note_overlay(child, mount_at[cur] if cur in mount_at else fstype_fn(cur))
             hops += 1
             if hops > MAX_LINK_HOPS:
                 findings.append(
@@ -1362,12 +1378,13 @@ def posix_path_verdict(
                 break
             todo = _posix_names(target) + todo
             continue
-        cross(child, cur)
+        mounted = fstype_fn(child)
+        cross(child, mounted, cur, cur_st)
         if stat.S_ISDIR(child_st.mode):
-            visit(child, child_st, DIRECTORY)
+            visit(child, child_st, DIRECTORY, mounted)
             cur, cur_st = child, child_st
             continue
-        visit(child, child_st, FILE)
+        visit(child, child_st, FILE, mounted)
         # Independent tests, so an indeterminate finding never hides a definite one. Any name
         # left, ``.`` included, continues past the file: the kernel opens no file through
         # ``file/.``. A finding made here on such a path is unconfirmed (the docstring says why).
@@ -1400,6 +1417,11 @@ def posix_path_verdict(
         findings.append(
             ChainFinding(cur, DIRECTORY, True, "the path names a directory, not a file")
         )
+    if crossed:
+        cleared = {point for point, objs in overlay_reads.items() if all(pinned(o) for o in objs)}
+        findings = [
+            f for f in findings if not (f.mount and f.fstype == "overlay" and f.path in cleared)
+        ]
     found = _dedupe(findings, fold_case=False)
     return PathVerdict(_combine(found), found, "posix", engine, regular)
 
@@ -1436,6 +1458,38 @@ def mount_of(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None
     return best
 
 
+def _parse_mount_ids(text: str) -> list[tuple[int, int, str]]:
+    """``(mount id, parent id, mount point)`` per line of ``/proc/self/mountinfo``, in the order
+    :func:`_parse_mountinfo` reads them."""
+    out: list[tuple[int, int, str]] = []
+    for line in text.splitlines():
+        head, sep, tail = line.partition(" - ")
+        fields = head.split()
+        if not sep or len(fields) < 5 or not tail.split():
+            continue
+        try:
+            ids = (int(fields[0]), int(fields[1]))
+        except ValueError:
+            ids = (-1, -2)
+        point = fields[4]
+        for code in ("\\040", "\\011", "\\012", "\\134"):
+            point = point.replace(code, chr(int(code[1:], 8)))
+        out.append((*ids, point))
+    return out
+
+
+def mounted_on(point: str, parent: str, entries: list[tuple[int, int, str]]) -> bool:
+    """Whether the mount :func:`mount_of` places at ``point`` is mounted directly on the mount it
+    places ``parent`` on, by mount id. A mount hidden under a later one on a folder above it fails
+    this, since the mount that holds ``parent`` is then the later one."""
+    table = [(p, str(i)) for i, (_m, _pa, p) in enumerate(entries)]
+    here, below = mount_of(point, table), mount_of(parent, table)
+    if here is None or below is None or here[0] != point:
+        return False
+    mount, holder = entries[int(here[1])], entries[int(below[1])]
+    return mount[0] >= 0 and mount[1] == holder[0]
+
+
 def read_mounts() -> list[tuple[str, str]] | None:
     """This process's mounts as ``(mount point, type)``, from ``/proc/self/mountinfo``, or ``None``
     where that table cannot be read: not Linux, or no ``/proc``."""
@@ -1447,8 +1501,15 @@ def read_mounts() -> list[tuple[str, str]] | None:
 
 
 def _posix_host_verdict(path: str) -> PathVerdict:
-    # No table: every object answers indeterminate for its type.
-    mounts = read_mounts()
+    # No table: every object answers indeterminate for its type. One read serves both parses, so
+    # the mount ids and the types describe the same table.
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            text: str | None = fh.read()
+    except OSError:
+        text = None
+    mounts = _parse_mountinfo(text) if text is not None else None
+    entries = _parse_mount_ids(text) if text is not None else None
 
     def lstat_fn(p: str) -> PosixStat:
         st = os.lstat(p)
@@ -1465,6 +1526,9 @@ def _posix_host_verdict(path: str) -> PathVerdict:
         lstat_fn=lstat_fn,
         readlink_fn=os.readlink,
         fstype_fn=fstype_fn,
+        mounted_on_fn=(lambda point, parent: mounted_on(point, parent, entries))
+        if entries
+        else None,
     )
 
 

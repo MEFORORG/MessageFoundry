@@ -370,9 +370,11 @@ and the engine's at-rest encryption does not cover them ([`PHI.md`](PHI.md) §2,
 2. **Build a config-baked image** (`FROM messagefoundry:postgres; COPY config /config`, root-owned files)
    and push it to your private registry. Base it on the `runtime-postgres` variant
    ([`docker/README.md`](../docker/README.md), "Image variants"): the slim default carries no `asyncpg`,
-   so the Postgres store cannot open on it. Bake the syslog CA and CRL and the store CRL the
-   manifest names under `/config/pki/` into the same image, then read the overlay note under
-   *Residuals / gotchas* in [`docker/README.md`](../docker/README.md#residuals--gotchas).
+   so the Postgres store cannot open on it. Do not bake the syslog CA and CRL and the store CRL the
+   manifest names under `/config/pki/` into the image: a baked file is on the container's overlay
+   `/`, which an enforcing start refuses for them. Mount them there instead, for example from a
+   Secret volume, as the overlay note under *Residuals / gotchas* in
+   [`docker/README.md`](../docker/README.md#residuals--gotchas) says.
 3. **Create the Secret** ([`docker/k8s/secret.example.yaml`](../docker/k8s/secret.example.yaml)) with
    `store-encryption-key`, `store-password`, `tls-revocation-attested`, and the API TLS cert/key (and
    optional `api-tls-key-password`). Load the store key and the passwords with `--from-file`, never

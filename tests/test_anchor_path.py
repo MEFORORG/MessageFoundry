@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -1005,6 +1006,12 @@ def _posix(
     full = {**_ETC, **table}
     all_links = {**_ETC_LINKS, **(links or {})}
     mounts = [("/", "ext4")] + list((fstype or {}).items())
+    # Mount ids in table order, each mounted on the mount that held its folder when it was made,
+    # so a later mount on a folder above hides it, as in /proc/self/mountinfo.
+    entries: list[tuple[int, int, str]] = []
+    for i, (point, _type) in enumerate(mounts):
+        holder = ap.mount_of(posixpath.dirname(point), mounts[:i]) if i else None
+        entries.append((i, mounts.index(holder) if holder else -1, point))
 
     def lstat_fn(p: str) -> PosixStat:
         if p not in full:
@@ -1021,6 +1028,7 @@ def _posix(
         lstat_fn=lstat_fn,
         readlink_fn=readlink_fn,
         fstype_fn=lambda p: ap.mount_of(p, mounts),
+        mounted_on_fn=lambda point, parent: ap.mounted_on(point, parent, entries),
     )
 
 
@@ -1397,8 +1405,10 @@ def test_the_missing_entry_fix_under_an_overlay_root_names_a_mount_on_it(by_path
     text = _path_text(v, "/tmp/ca.pem", pin_setting="[x].pin", loads_verified_bytes=not by_path)
     low = text.lower()
     assert "no location passes" not in low, text
-    assert "a copy on a mount of its own that the check trusts, mounted on the overlay" in low, text
-    assert "with no link or '..' on the overlay" in low, text
+    assert (
+        "a copy on a mount of its own that the check trusts, mounted directly on the overlay" in low
+    )
+    assert "the mount-boundary rule of posix_path_verdict" in low, text
     assert "a copy left on the overlay clears the missing entry but not the mount finding" in low
     assert "read again by path cannot pass at enforce there" in low, text
     assert "chmod" not in text and "chown" not in text, text
@@ -1816,6 +1826,16 @@ def test_posix_a_bind_mounted_anchor_under_an_overlay_root_passes(
         ("/srv/o/a.pem", {}, {"/": "overlay", "/srv": "ext4", "/srv/o": "overlay"}, ["/srv/o"]),
         # A mount point of an untrusted type under the overlay clears nothing.
         ("/srv/a.pem", {}, {"/": "overlay", "/srv": "cifs"}, ["/", "/srv"]),
+        # A link on the overlay read after the walk crossed the mount: still not pinned.
+        ("/srv/../l/a.pem", {"/l": "/srv"}, {"/": "overlay", "/srv": "ext4"}, ["/"]),
+        ("/srv/l", {"/srv/l": "/l/a.pem", "/l": "/srv"}, {"/": "overlay", "/srv": "ext4"}, ["/"]),
+        # A later mount on a folder above hides the trusted one, so it is not crossed.
+        (
+            "/srv/ca/a.pem",
+            {},
+            {"/": "overlay", "/srv/ca": "ext4", "/srv": "overlay"},
+            ["/", "/srv"],
+        ),
     ],
     ids=[
         "on-overlay",
@@ -1826,6 +1846,9 @@ def test_posix_a_bind_mounted_anchor_under_an_overlay_root_passes(
         "nfs-between",
         "overlay-below",
         "cifs-mount",
+        "link-after-crossing",
+        "link-back-to-overlay-link",
+        "hidden-mount",
     ],
 )
 def test_posix_the_mount_boundary_rule_keeps_what_the_mount_does_not_pin(
@@ -1839,6 +1862,8 @@ def test_posix_the_mount_boundary_rule_keeps_what_the_mount_does_not_pin(
         "/srv/l": (0, LNK),
         "/srv/o": (0, D755),
         "/srv/o/a.pem": (0, F644),
+        "/srv/ca": (0, D755),
+        "/srv/ca/a.pem": (0, F644),
         "/l": (0, LNK),
         "/opt": (0, D755),
         "/opt/a.pem": (0, F644),
@@ -1851,13 +1876,42 @@ def test_posix_the_mount_boundary_rule_keeps_what_the_mount_does_not_pin(
     assert sorted(f.path for f in v.findings if f.mount) == named
 
 
-def test_posix_the_mount_boundary_rule_keeps_the_folder_tests() -> None:
-    """The rule drops only the overlay's type finding: an overlay ``/`` others can write is still
-    a definite finding, since from another mount namespace that write renames the mount point."""
-    table = {"/": (0, stat.S_IFDIR | 0o777), "/srv": (0, D755), "/srv/a.pem": (0, F644)}
-    v = _posix("/srv/a.pem", table, fstype={"/": "overlay", "/srv": "ext4"})
-    assert v.ok is False
-    assert [(f.path, f.mount) for f in v.findings] == [("/", False)]
+@pytest.mark.parametrize("mode", [0o777, 0o1777, 0o775], ids=["writable", "sticky", "group"])
+def test_posix_the_mount_boundary_rule_needs_a_folder_only_trusted_accounts_write(
+    mode: int,
+) -> None:
+    """A folder holding the mount point that others can write keeps the overlay finding: from
+    another mount namespace that write renames the mount point, and ``lstat`` of the mount point
+    reads the mounted root, so a sticky folder's per-entry owner test cannot be made there."""
+    table = {"/tmp": (0, stat.S_IFDIR | mode), "/tmp/m": (0, D755), "/tmp/m/a.pem": (0, F644)}
+    v = _posix("/tmp/m/a.pem", table, fstype={"/": "overlay", "/tmp/m": "ext4"})
+    assert any(f.mount and f.fstype == "overlay" for f in v.findings), v.findings
+    assert v.ok is (False if mode == 0o777 or mode == 0o775 else None)
+
+
+def test_posix_a_dotdot_back_to_the_mount_point_stays_pinned() -> None:
+    """``..`` from a mount's root lands on the overlay folder holding it, which the mount pins,
+    and the walk then re-enters the same mount point: nothing unpinned is read."""
+    table = {"/srv": (0, D755), "/srv/a.pem": (0, F644)}
+    v = _posix("/srv/../srv/a.pem", table, fstype={"/": "overlay", "/srv": "ext4"})
+    assert v.ok is True, v.findings
+
+
+def test_mounted_on_reads_the_parent_mount_id() -> None:
+    """The host reader: a mount counts as mounted on the overlay only by its parent mount id, so
+    one a later mount hides is refused."""
+    text = (
+        "100 1 0:50 / / rw - overlay overlay rw\n"
+        "200 100 8:1 /ca /srv/ca ro - ext4 /dev/sda1 rw\n"
+        "300 100 0:60 / /srv rw - overlay overlay rw\n"
+        "400 300 8:1 /x /srv/x\\040y ro - ext4 /dev/sda1 rw\n"
+    )
+    entries = ap._parse_mount_ids(text)
+    assert entries[3] == (400, 300, "/srv/x y")
+    assert ap.mounted_on("/srv/x y", "/srv", entries) is True
+    assert ap.mounted_on("/srv/ca", "/srv", entries) is False
+    assert ap.mounted_on("/srv", "/", entries) is True
+    assert ap.mounted_on("/srv/x y/z", "/srv/x y", entries) is False
 
 
 def test_an_overlay_anchor_refuses_at_enforce_unless_a_pin_matches(
@@ -1952,10 +2006,24 @@ _GONE = (
 
 
 def _s1(mount: str, kind: str) -> str:
-    reach = "an anchor on that overlay" if kind == "overlay" else "any anchor below that mount"
+    if kind == "overlay":
+        # Followed later by _S1_OVERLAY: an anchor on a mount of its own can pass, so the sentence
+        # names this anchor alone (follow-up to vault BACKLOG #8390 item 31).
+        return (
+            f"The check cannot vouch for the mount at {mount!r} (overlay), so it cannot settle "
+            "this anchor."
+        )
     return (
-        f"The check cannot vouch for the mount at {mount!r} ({kind}), so it cannot settle {reach}."
+        f"The check cannot vouch for the mount at {mount!r} ({kind}), so it cannot settle any "
+        "anchor below that mount."
     )
+
+
+_S1_OVERLAY = (
+    "An anchor on a mount of its own that the check trusts, mounted directly on the overlay, such "
+    "as a container's volume or host-folder mount, can pass; the mount-boundary rule of "
+    "posix_path_verdict"
+)
 
 
 def _s5(mount: str) -> str:
@@ -2070,7 +2138,7 @@ def test_an_insecure_path_under_an_untrusted_mount_is_the_template(by_path: bool
     text = _path_text(v, "/srv/a.pem", pin_setting="[x].pin", loads_verified_bytes=not by_path)
     # /srv is the anchor's own folder, so dropping its write bits is the anchor's own fix.
     s2 = [_S2 + ":", "  chmod go-w /srv"]
-    present = [_s1("/", "overlay"), *s2, _S4, _S6]
+    present = [_s1("/", "overlay"), *s2, _S4, _S1_OVERLAY, _S6]
     _assert_template(text, present, [_S3, _FINGERPRINT, _S2_FILE, "pin it to", "outside '/'"])
 
 
@@ -2080,7 +2148,9 @@ def test_a_path_that_is_not_a_regular_file_gets_no_command() -> None:
     overlay = _posix("/srv/a.pem", _MOUNT_TABLE, fstype={"/": "overlay"})
     (root,) = overlay.findings
     text = _path_text(ap.PathVerdict(False, (odd, root), "posix", "uid 7"), "/srv/a.pem")
-    _assert_template(text, [_s1("/", "overlay"), _S2 + ".", _S4, _S6], [_S2_FILE, "chmod"])
+    _assert_template(
+        text, [_s1("/", "overlay"), _S2 + ".", _S4, _S1_OVERLAY, _S6], [_S2_FILE, "chmod"]
+    )
 
 
 def test_a_directory_named_as_the_anchor_gets_no_command() -> None:
@@ -2223,7 +2293,7 @@ def test_a_by_path_anchor_with_a_pin_says_why_the_pin_does_not_help(
         tmp_path, monkeypatch, v, pin_setting="[x].pin", loads_verified_bytes=False, pin=digest
     )
     no_pin = "A pin does not help here: this anchor is read again by path"
-    _assert_template(text, [_s1("/", "overlay"), no_pin, _S4, _S6], [_S3, _S2])
+    _assert_template(text, [_s1("/", "overlay"), no_pin, _S4, _S1_OVERLAY, _S6], [_S3, _S2])
 
 
 def test_a_pin_is_not_offered_for_a_replaceable_path(
