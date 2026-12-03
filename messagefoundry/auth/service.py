@@ -4835,6 +4835,12 @@ class AuthService:
         self._reconcile_outage_passes = 0
         self._reconcile_outage_run_paged = False
         self._reconcile_outage_paged = False
+        #: Whether a pass in THIS process paged a refused service-account bind. In memory, like
+        #: the outage's, so a fresh process marks no clear until it has paged one itself. What
+        #: keeps an instance an earlier run opened open is the lifespan task's inherited-instance
+        #: gate (`_mark_reconcile_clears` states the rule), not this latch.
+        #: `_note_service_bind` reads it and `_latch_service_bind_page` sets it.
+        self._reconcile_service_bind_paged = False
         #: The accounts behind the trip, referral and hold now open, kept only so that a forfeited
         #: standing logs once per new one (BACKLOG #3083). Logging state: no decision reads it.
         #: Not `_reconcile_unconfirmed` or `_reconcile_referred`: those leave id-less rows out and
@@ -10238,7 +10244,11 @@ class AuthService:
                 # naming the operation and the code, never the directory's diagnostic message.
                 _log.debug("directory probe of %s was refused: %s", user.username, exc)
                 return reconcile.Probe(
-                    user.id, user.username, reconcile.ProbeOutcome.MISCONFIGURED, detail=str(exc)
+                    user.id,
+                    user.username,
+                    reconcile.ProbeOutcome.MISCONFIGURED,
+                    detail=str(exc),
+                    refused_bind=exc.refused_bind,
                 )
             # FAIL OPEN, for the reconciler. verify_mfa reads the same UNAVAILABLE as a refusal and
             # fails closed, because it grants rather than revokes (BACKLOG #2023). It writes an audit
@@ -10260,8 +10270,15 @@ class AuthService:
                 if isinstance(exc, LdapUnansweredError)
                 else None
             )
+            # BACKLOG #8161. A service bind refused with invalidCredentials stays UNAVAILABLE, so
+            # it counts toward the outage run and the unreached window as any outage does, and
+            # the pass pages the refused bind on top of that.
             return reconcile.Probe(
-                user.id, user.username, reconcile.ProbeOutcome.UNAVAILABLE, detail=cause
+                user.id,
+                user.username,
+                reconcile.ProbeOutcome.UNAVAILABLE,
+                detail=cause,
+                refused_bind=isinstance(exc, LdapUnansweredError) and exc.refused_bind,
             )
         except Exception as exc:
             if _unreached_directory(exc):
@@ -10582,6 +10599,30 @@ class AuthService:
         self._reconcile_outage_run_paged = False
         return replace(plan, outage_clear=self._reconcile_outage_paged)
 
+    def _note_service_bind(self, plan: reconcile.ReconcilePlan) -> reconcile.ReconcilePlan:
+        """Say on the plan whether a refused service-account bind this process paged has ended,
+        built as :meth:`_note_directory_outage` builds ``outage_clear``.
+
+        Set once a pass here has paged a refused bind (:meth:`_latch_service_bind_page`), on a
+        pass with no refused bind that reached the directory (``plan.reached_directory``), the
+        test the outage's clear reads: every probe sends its own service bind, so a pass that
+        reached the directory and met no refused bind had its binds answered with something other
+        than a refusal. A pass of referrals or search refusals only counts, as it does for the
+        outage. An outage pass, a pass of faults and failures only, and one that asked nothing
+        do not. Raised on every such pass, as the other clears are, so a resolve that failed is
+        retried. The lifespan task's inherited-instance and sole-reconciler gates drop it as they
+        drop every other clear (``_mark_reconcile_clears`` states that rule)."""
+        if not self._reconcile_service_bind_paged or plan.refused_bind:
+            return plan
+        return replace(plan, service_bind_clear=plan.reached_directory)
+
+    def _latch_service_bind_page(self, plan: reconcile.ReconcilePlan) -> None:
+        """Record that this pass paged a refused service-account bind, last in the pass, as the
+        outage's page is latched (:meth:`_latch_outage_page`). The lifespan task pages one on
+        every pass whose plan has ``refused_bind`` set."""
+        if plan.refused_bind:
+            self._reconcile_service_bind_paged = True
+
     def _latch_outage_page(self, plan: reconcile.ReconcilePlan) -> None:
         """Record that this run's outage page is raised, once its pass's rows are written (BACKLOG
         #3709; :meth:`_note_directory_outage` says why it waits for them)."""
@@ -10830,6 +10871,8 @@ class AuthService:
         plan = replace(plan, paging_refused=self._note_paging_refusals(probes, plan.outcomes))
         # BACKLOG #3709. Before any return below, so the outage's skipped row carries the count.
         plan = self._note_directory_outage(plan)
+        # The refused service bind's clear, the same way and for the same reason.
+        plan = self._note_service_bind(plan)
         # BACKLOG #3100 closing step 2. Before any return below too, so an aborted pass pages.
         plan = self._note_unreached_accounts(plan, probes)
         if plan.hold:
@@ -10893,6 +10936,7 @@ class AuthService:
             await self._report_unkeyed_bindings(unkeyed, still_unkeyed=still_unkeyed)
             # BACKLOG #3709. Last, so any pass that raises before it leaves the next one to page.
             self._latch_outage_page(plan)
+            self._latch_service_bind_page(plan)  # for the same reason
             self._latch_unreached_accounts(plan)  # BACKLOG #3100 step 2, for the same reason
             return plan
 
@@ -11007,6 +11051,7 @@ class AuthService:
         # session now, and the account a skipped revocation left signed in still counts toward the
         # evidence.
         marked = self._mark_reconcile_clears(replace(plan, revocations=tuple(applied)), users)
+        self._latch_service_bind_page(marked)  # last, as the outage's is
         self._latch_unreached_accounts(marked)  # BACKLOG #3100 step 2: last, as the outage's is
         return replace(marked, revocations=tuple(reported))
 
@@ -12244,7 +12289,8 @@ class AuthService:
         task raises it as ``ad_reconcile_aborted`` with reason ``directory_misconfigured`` under its
         own source label, for the reasons :meth:`_record_reconcile_fault` gives. Like the fault's,
         **nothing resolves that instance automatically**, and the latched message follows the
-        fault's rule.
+        fault's rule. A service-account bind refused with one of those codes is recorded here too;
+        the lifespan task also pages it under the refused bind's own source (BACKLOG #8161).
 
         Called on every pass but an outage. The message, the row and the alert count over the
         probes ASKED (BACKLOG #3170). They carry counts and no username; the refusal's text names
@@ -15155,7 +15201,8 @@ class AuthService:
         """Log the certificate path's directory refusals without logging one line per request.
 
         An outage is a refusal that says the directory could not be asked: unreachable, referring,
-        refusing the search for its configuration (``misconfigured``, BACKLOG #3010), or the probe
+        refusing the search or the service-account bind for its configuration (``misconfigured``,
+        BACKLOG #3010), or the probe
         cap full. It logs one WARNING per outage and, if that
         WARNING was logged, one INFO on the next answer the directory actually gave, whatever it
         said about the account. WARNINGs are at least :data:`_CERT_OUTAGE_LOG_INTERVAL_SECONDS`
