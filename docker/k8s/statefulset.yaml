@@ -220,8 +220,8 @@ spec:
             # on the egress allowlist block_unlisted_outbound requires. Mount the CA and CRL at
             # /config/pki/, for example from a Secret volume, root-owned, because the engine refuses
             # a CA another account could replace, and a file baked into the image sits on the
-            # overlay / an enforcing start refuses (the overlay note in docker/README.md, "Residuals
-            # / gotchas"). Replace the CRL before its nextUpdate.
+            # container's overlay root, which an enforcing start refuses (the overlay note in
+            # docker/README.md, "Residuals / gotchas"). Replace the CRL before its nextUpdate.
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }
             # - { name: MEFOR_LOGGING_FORWARD_PROTOCOL, value: "tls" }

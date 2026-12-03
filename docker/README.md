@@ -160,8 +160,9 @@ against one case that matters, described under
   `engine`) to your config-baked image.
   An enforcing start needs more than the bind, and the manifest's block *what an enforcing start
   needs* names at least the alert channel, verified-TLS log forwarding and the retention bounds as
-  commented entries. As shipped the engine refuses to start; uncomment each entry with your value. Bake the syslog CA and CRL it names under `/config/pki/`
-  (then read [the overlay note under Residuals / gotchas](#residuals--gotchas)), and
+  commented entries. As shipped the engine refuses to start; uncomment each entry with your value. Mount the syslog CA and CRL it names at `/config/pki/`,
+  for example from a Secret volume, rather than baking them into the image
+  ([the overlay note under Residuals / gotchas](#residuals--gotchas) says why), and
   add the Secret's `tls-revocation-attested` key, without which the pod does not start: the kubelet
   refuses the pod with `CreateContainerConfigError`, at the first container that reads it. The HA manifest below,
   `k8s/ha-postgres.yaml`, requires the same key. Set it only
@@ -315,10 +316,10 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
   Secret volume (tmpfs), can pass: inside the container's mount namespace the kernel refuses to
   rename or remove a mount point, so the overlay folders above it only hold the way down. The
   mount-boundary rule of `posix_path_verdict` in `messagefoundry/auth/anchor_path.py` states
-  exactly when; at least a link on the overlay, or a folder above the mount point that others can
-  write, still leaves the anchor unsettled. A config-baked image's `/config/pki/` is on the
-  overlay, so the deployment steps above that bake trust files there meet the refusal at
-  `enforce`; mount those files instead.
+  exactly when; at least a link on the overlay still leaves the anchor unsettled. A config-baked
+  image's `/config/pki/` is on the overlay, so a trust file baked there meets the refusal at
+  `enforce`; mount those files instead. This is derived from the code and measured only for a
+  Docker named volume under an overlay `/`; a Kubernetes Secret volume is not measured.
   `./config` in [`compose.yaml`](compose.yaml) is already a bind mount. At
   `[security].enforcement = warn` the engine starts, but that dial is not scoped to this check: it
   downgrades the serve-gate refusals to warnings, at least the cleartext off-box bind, open-egress

@@ -1006,12 +1006,15 @@ def _posix(
     full = {**_ETC, **table}
     all_links = {**_ETC_LINKS, **(links or {})}
     mounts = [("/", "ext4")] + list((fstype or {}).items())
-    # Mount ids in table order, each mounted on the mount that held its folder when it was made,
-    # so a later mount on a folder above hides it, as in /proc/self/mountinfo.
-    entries: list[tuple[int, int, str]] = []
-    for i, (point, _type) in enumerate(mounts):
+    # A /proc/self/mountinfo in table order, each mount made on the mount that held its folder
+    # then, so a later mount on a folder above hides it. The host reader reads it, so these tests
+    # run the same fstype_fn and mounted_on_fn a Linux host does.
+    lines: list[str] = []
+    for i, (point, kind) in enumerate(mounts):
         holder = ap.mount_of(posixpath.dirname(point), mounts[:i]) if i else None
-        entries.append((i, mounts.index(holder) if holder else -1, point))
+        parent = 100 + mounts[:i].index(holder) if holder else 1
+        lines.append(f"{100 + i} {parent} 0:{i} / {point} rw - {kind} src rw")
+    fstype_fn, mounted_on_fn = ap.host_mount_readers("\n".join(lines))
 
     def lstat_fn(p: str) -> PosixStat:
         if p not in full:
@@ -1027,8 +1030,8 @@ def _posix(
         euid=euid,
         lstat_fn=lstat_fn,
         readlink_fn=readlink_fn,
-        fstype_fn=lambda p: ap.mount_of(p, mounts),
-        mounted_on_fn=lambda point, parent: ap.mounted_on(point, parent, entries),
+        fstype_fn=fstype_fn,
+        mounted_on_fn=mounted_on_fn,
     )
 
 
@@ -1414,12 +1417,12 @@ def test_the_missing_entry_fix_under_an_overlay_root_names_a_mount_on_it(by_path
     assert "chmod" not in text and "chown" not in text, text
 
 
-@pytest.mark.parametrize("fstype", [None], ids=["unread-mount-table"])
+@pytest.mark.parametrize("fstype", [{"/": "nfs4"}, None], ids=["nfs4-root", "unread-mount-table"])
 @pytest.mark.parametrize("by_path", [False, True], ids=["verified-bytes", "by-path"])
 def test_the_missing_entry_fix_under_an_untrusted_root_says_no_location_passes(
     fstype: dict[str, str] | None, by_path: bool
 ) -> None:
-    """Lander hold item 3: with no mount table, no location passes. Restoring
+    """Lander hold item 3: with ``/`` on NFS, or no mount table, no location passes. Restoring
     the file in a safe folder clears the missing entry but not the mount finding; then a pin made
     from the verified CA helps only an anchor that loads the checked bytes and whose permission
     check does not refuse it, and an anchor read again by path cannot pass at enforce there. It
@@ -1820,22 +1823,31 @@ def test_posix_a_bind_mounted_anchor_under_an_overlay_root_passes(
         ("/srv/l", {"/srv/l": "/opt/a.pem"}, {"/": "overlay", "/srv": "ext4"}, ["/"]),
         # A network mount above the trusted mount can detach it, so its finding stays.
         ("/srv/a.pem", {}, {"/": "nfs4", "/srv": "ext4"}, ["/"]),
-        # The trusted mount sits on NFS, not on the overlay: neither finding is dropped.
-        ("/n/srv/a.pem", {}, {"/": "overlay", "/n": "nfs", "/n/srv": "ext4"}, ["/", "/n"]),
+        # The overlay only holds the way down to the NFS mount, which keeps its own finding.
+        ("/n/srv/a.pem", {}, {"/": "overlay", "/n": "nfs", "/n/srv": "ext4"}, ["/n"]),
         # An overlay mounted below the trusted mount is judged on its own.
         ("/srv/o/a.pem", {}, {"/": "overlay", "/srv": "ext4", "/srv/o": "overlay"}, ["/srv/o"]),
-        # A mount point of an untrusted type under the overlay clears nothing.
-        ("/srv/a.pem", {}, {"/": "overlay", "/srv": "cifs"}, ["/", "/srv"]),
+        # A mount point of an untrusted type under the overlay keeps its own finding.
+        ("/srv/a.pem", {}, {"/": "overlay", "/srv": "cifs"}, ["/srv"]),
         # A link on the overlay read after the walk crossed the mount: still not pinned.
         ("/srv/../l/a.pem", {"/l": "/srv"}, {"/": "overlay", "/srv": "ext4"}, ["/"]),
         ("/srv/l", {"/srv/l": "/l/a.pem", "/l": "/srv"}, {"/": "overlay", "/srv": "ext4"}, ["/"]),
-        # A later mount on a folder above hides the trusted one, so it is not crossed.
+        # A later mount on a folder above hides the trusted one: the anchor is on that overlay.
         (
             "/srv/ca/a.pem",
             {},
             {"/": "overlay", "/srv/ca": "ext4", "/srv": "overlay"},
-            ["/", "/srv"],
+            ["/srv"],
         ),
+        # A link on a trusted mount leads to a path under a hidden one: it lands on the overlay.
+        (
+            "/a/z/ca.pem",
+            {"/a/z/ca.pem": "/a/b/c.pem"},
+            {"/": "overlay", "/a/b": "ext4", "/a": "overlay", "/a/z": "ext4"},
+            ["/a"],
+        ),
+        # An inner overlay mounted in a folder others can write does not pin the outer one.
+        ("/tmp/o/m/a.pem", {}, {"/": "overlay", "/tmp/o": "overlay", "/tmp/o/m": "ext4"}, ["/"]),
     ],
     ids=[
         "on-overlay",
@@ -1849,6 +1861,8 @@ def test_posix_a_bind_mounted_anchor_under_an_overlay_root_passes(
         "link-after-crossing",
         "link-back-to-overlay-link",
         "hidden-mount",
+        "link-into-hidden-mount",
+        "inner-overlay-in-a-shared-folder",
     ],
 )
 def test_posix_the_mount_boundary_rule_keeps_what_the_mount_does_not_pin(
@@ -1864,6 +1878,15 @@ def test_posix_the_mount_boundary_rule_keeps_what_the_mount_does_not_pin(
         "/srv/o/a.pem": (0, F644),
         "/srv/ca": (0, D755),
         "/srv/ca/a.pem": (0, F644),
+        "/a": (0, D755),
+        "/a/b": (0, D755),
+        "/a/b/c.pem": (0, F644),
+        "/a/z": (0, D755),
+        "/a/z/ca.pem": (0, LNK),
+        "/tmp": (0, D1777),
+        "/tmp/o": (0, D755),
+        "/tmp/o/m": (0, D755),
+        "/tmp/o/m/a.pem": (0, F644),
         "/l": (0, LNK),
         "/opt": (0, D755),
         "/opt/a.pem": (0, F644),
@@ -1906,12 +1929,52 @@ def test_mounted_on_reads_the_parent_mount_id() -> None:
         "300 100 0:60 / /srv rw - overlay overlay rw\n"
         "400 300 8:1 /x /srv/x\\040y ro - ext4 /dev/sda1 rw\n"
     )
-    entries = ap._parse_mount_ids(text)
-    assert entries[3] == (400, 300, "/srv/x y")
+    entries = ap._parse_mount_entries(text)
+    assert entries[3] == ap.MountEntry(400, 300, "/srv/x y", "ext4")
     assert ap.mounted_on("/srv/x y", "/srv", entries) is True
     assert ap.mounted_on("/srv/ca", "/srv", entries) is False
     assert ap.mounted_on("/srv", "/", entries) is True
     assert ap.mounted_on("/srv/x y/z", "/srv/x y", entries) is False
+    # A lookup crosses the first mount point on the way down, so the hidden /srv/ca is never the
+    # mount a path lands on, where a longest-prefix match would place it.
+    assert ap.visible_mount("/srv/ca/a.pem", entries) == entries[2]
+    assert ap.mount_of("/srv/ca/a.pem", ap._parse_mountinfo(text)) == ("/srv/ca", "ext4")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x 1 0:50 / / rw - overlay overlay rw\n200 x 8:1 / /srv rw - ext4 /dev/sda1 rw\n",
+        "100 1 0:50 / / rw - overlay overlay rw\n200 7 8:1 / /srv rw - ext4 /dev/sda1 rw\n",
+    ],
+    ids=["unparsed-id", "orphan-mount"],
+)
+def test_a_mount_tree_that_cannot_be_read_drops_no_overlay_finding(
+    text: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Where the ids do not parse, or a mount other than the root hangs from one outside the
+    table, the host reader falls back to path matching with no mounted_on_fn, so the
+    mount-boundary rule does not apply, and it says so in the log."""
+    fstype_fn, mounted_on_fn = ap.host_mount_readers(text)
+    assert mounted_on_fn is None
+    assert fstype_fn("/srv/a.pem") == ("/srv", "ext4")
+    assert "drops no overlay finding" in caplog.text
+
+
+def test_without_mounted_on_fn_the_rule_never_applies() -> None:
+    """The contract restricted_file's walk relies on: no mounted_on_fn, no drop."""
+    table = {"/srv": (0, D755), "/srv/a.pem": (0, F644)}
+    mounts = [("/", "overlay"), ("/srv", "ext4")]
+    v = posix_path_verdict(
+        "/srv/a.pem",
+        cwd="/",
+        euid=10001,
+        lstat_fn=lambda p: PosixStat(*{**_ETC, **table}[p]),
+        readlink_fn=lambda p: "",
+        fstype_fn=lambda p: ap.mount_of(p, mounts),
+    )
+    assert v.ok is None
+    assert [f.path for f in v.findings] == ["/"]
 
 
 def test_an_overlay_anchor_refuses_at_enforce_unless_a_pin_matches(

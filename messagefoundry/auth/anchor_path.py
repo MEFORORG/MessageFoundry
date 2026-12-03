@@ -81,9 +81,9 @@ class ChainFinding:
     marks a finding about who owns the object rather than about a grant. ``writable`` marks a POSIX
     finding about group or other write bits, so its fix is the chmod alone and never a chown.
     ``mount`` marks a POSIX finding that a mount's type is outside :data:`POSIX_TRUSTED_FS`, or
-    could not be read, so the fix text can say that no location below it passes. A type that could
-    not be read names the first object the walk reached, ``/`` on a host with no mount table, where
-    no path's type can be read. ``fstype`` is the mount's type, empty where it could not be read.
+    could not be read, so the fix text can say where a location below it can or cannot pass. A type
+    that could not be read names the first object the walk reached, ``/`` on a host with no mount
+    table, where no path's type can be read. ``fstype`` is the mount's type, empty where it could not be read.
     ``unconfirmed`` marks a definite finding the check refuses without confirming that anyone can
     replace the anchor through it (vault BACKLOG #6063): the missing-entry rule
     :func:`posix_path_verdict` states, and the type and write-bit findings on a file the path
@@ -1211,11 +1211,12 @@ def posix_path_verdict(
 
     **The mount-boundary rule** (follow-up to vault BACKLOG #8390 item 31). This is its one
     statement; other text links here. An overlay mount's finding is dropped when every object the
-    walk read on that overlay, each folder it visited and each link it followed, anywhere in the
-    walk, is the folder holding, or an ancestor of, a mount point the walk crossed into that
-    meets all of these: its type is in :data:`POSIX_TRUSTED_FS`; ``mounted_on_fn`` says it is
-    mounted directly on that overlay; and the folder holding it carries no group or other write
-    bit, sticky or not. That is a container's bind mount or volume under an overlay ``/``. The
+    walk read on that overlay anywhere in the walk, at least each folder and file it visited and
+    each link it followed, is the folder holding, or an ancestor of, a mount point the walk
+    crossed into that ``mounted_on_fn`` says is mounted directly on that overlay, and whose holding
+    folder carries no group or other write bit, sticky or not. The crossed mount's own type does
+    not matter here: it is judged by its own finding, if any. Below a trusted mount of the
+    anchor's own, that is a container's bind mount or volume under an overlay ``/``. The
     kernel refuses to rename, unlink or remove a mount point in the mount namespace that holds the
     mount (``EBUSY``, measured in a container as root), and the mount pins the dentry it sits on
     and every ancestor's. Another namespace can still rename or remove it, detaching the mount,
@@ -1234,10 +1235,10 @@ def posix_path_verdict(
     findings: list[ChainFinding] = []
     fs_seen: set[str] = set()
     # The mount-boundary rule in the docstring: each overlay object the walk read, by mount point,
-    # and each qualifying mount point crossed, with the folder holding it. Decided after the walk.
+    # and each qualifying mount point crossed, by the overlay it sits on. Decided after the walk.
     mount_at: dict[str, tuple[str, str] | None] = {}
     overlay_reads: dict[str, set[str]] = {}
-    crossed: list[str] = []
+    crossed: dict[str, list[str]] = {}
 
     def note_overlay(obj: str, mounted: tuple[str, str] | None) -> None:
         if mounted is not None and mounted[1] == "overlay":
@@ -1249,17 +1250,19 @@ def posix_path_verdict(
             mounted_on_fn is not None
             and mounted is not None
             and mounted[0] == obj
-            and mounted[1] in POSIX_TRUSTED_FS
             and under is not None
             and under[1] == "overlay"
             and not parent_st.mode & 0o022
             and mounted_on_fn(obj, parent)
         ):
-            crossed.append(obj)
+            crossed.setdefault(under[0], []).append(obj)
 
-    def pinned(obj: str) -> bool:
-        """Whether ``obj`` is a crossed mount point's holding folder or one of its ancestors."""
-        return any(obj == "/" or point.startswith(obj.rstrip("/") + "/") for point in crossed)
+    def pinned(obj: str, overlay: str) -> bool:
+        """Whether ``obj`` holds, or is an ancestor of, a mount point crossed on ``overlay``."""
+        return any(
+            obj == "/" or point.startswith(obj.rstrip("/") + "/")
+            for point in crossed.get(overlay, ())
+        )
 
     def visit(obj: str, st: PosixStat, kind: str, mounted: tuple[str, str] | None) -> None:
         owned = _posix_owner_finding(obj, st, kind, trusted)
@@ -1418,7 +1421,11 @@ def posix_path_verdict(
             ChainFinding(cur, DIRECTORY, True, "the path names a directory, not a file")
         )
     if crossed:
-        cleared = {point for point, objs in overlay_reads.items() if all(pinned(o) for o in objs)}
+        cleared = {
+            point
+            for point, objs in overlay_reads.items()
+            if point in crossed and all(pinned(o, point) for o in objs)
+        }
         findings = [
             f for f in findings if not (f.mount and f.fstype == "overlay" and f.path in cleared)
         ]
@@ -1431,9 +1438,19 @@ def posix_path_verdict(
 # =================================================================================================
 
 
-def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
-    """``(mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes decoded."""
-    mounts: list[tuple[str, str]] = []
+@dataclass(frozen=True)
+class MountEntry:
+    """One line of ``/proc/self/mountinfo``. The ids are ``None`` where they do not parse."""
+
+    mount_id: int | None
+    parent_id: int | None
+    point: str
+    fstype: str
+
+
+def _parse_mount_entries(text: str) -> list[MountEntry]:
+    """Each line of ``/proc/self/mountinfo``, octal escapes decoded, in table order."""
+    entries: list[MountEntry] = []
     for line in text.splitlines():
         head, sep, tail = line.partition(" - ")
         fields = head.split()
@@ -1443,8 +1460,22 @@ def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
         point = fields[4]
         for code in ("\\040", "\\011", "\\012", "\\134"):
             point = point.replace(code, chr(int(code[1:], 8)))
-        mounts.append((point, rest[0]))
-    return mounts
+        try:
+            mount_id: int | None = int(fields[0])
+            parent_id: int | None = int(fields[1])
+        except ValueError:
+            mount_id = parent_id = None
+        entries.append(MountEntry(mount_id, parent_id, point, rest[0]))
+    return entries
+
+
+def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
+    """``(mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes decoded."""
+    return [(e.point, e.fstype) for e in _parse_mount_entries(text)]
+
+
+def _inside(path: str, point: str) -> bool:
+    return point == "/" or path == point or path.startswith(point.rstrip("/") + "/")
 
 
 def mount_of(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None:
@@ -1452,84 +1483,131 @@ def mount_of(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None
     last mount at a point wins, as the kernel stacks them."""
     best: tuple[str, str] | None = None
     for point, fstype in mounts:
-        inside = point == "/" or path == point or path.startswith(point.rstrip("/") + "/")
-        if inside and (best is None or len(point) >= len(best[0])):
+        if _inside(path, point) and (best is None or len(point) >= len(best[0])):
             best = (point, fstype)
     return best
 
 
-def _parse_mount_ids(text: str) -> list[tuple[int, int, str]]:
-    """``(mount id, parent id, mount point)`` per line of ``/proc/self/mountinfo``, in the order
-    :func:`_parse_mountinfo` reads them."""
-    out: list[tuple[int, int, str]] = []
-    for line in text.splitlines():
-        head, sep, tail = line.partition(" - ")
-        fields = head.split()
-        if not sep or len(fields) < 5 or not tail.split():
-            continue
-        try:
-            ids = (int(fields[0]), int(fields[1]))
-        except ValueError:
-            ids = (-1, -2)
-        point = fields[4]
-        for code in ("\\040", "\\011", "\\012", "\\134"):
-            point = point.replace(code, chr(int(code[1:], 8)))
-        out.append((*ids, point))
-    return out
+def visible_mount(path: str, entries: list[MountEntry]) -> MountEntry | None:
+    """The mount a lookup of the link-free absolute ``path`` lands on, by the mount tree, as the
+    kernel crosses mount points one component at a time: from the namespace's root mount, into the
+    child mount whose point is the shortest prefix of what is left, the last of any at one point.
+    Unlike :func:`mount_of`, a mount hidden under a later one on a folder above it is never
+    returned. ``None`` where the tree cannot be read: an id that did not parse, no root, or a
+    cycle."""
+    ids = {e.mount_id for e in entries}
+    if None in ids:
+        return None
+    roots = [
+        e
+        for e in entries
+        if e.point == "/" and (e.parent_id not in ids or e.parent_id == e.mount_id)
+    ]
+    if not roots:
+        return None
+    cur = roots[-1]
+    for _ in range(len(entries)):
+        inner = [
+            e
+            for e in entries
+            if e.parent_id == cur.mount_id and e is not cur and _inside(path, e.point)
+        ]
+        if not inner:
+            return cur
+        shortest = min(len(e.point) for e in inner)
+        cur = [e for e in inner if len(e.point) == shortest][-1]
+    return None
 
 
-def mounted_on(point: str, parent: str, entries: list[tuple[int, int, str]]) -> bool:
-    """Whether the mount :func:`mount_of` places at ``point`` is mounted directly on the mount it
-    places ``parent`` on, by mount id. A mount hidden under a later one on a folder above it fails
-    this, since the mount that holds ``parent`` is then the later one."""
-    table = [(p, str(i)) for i, (_m, _pa, p) in enumerate(entries)]
-    here, below = mount_of(point, table), mount_of(parent, table)
-    if here is None or below is None or here[0] != point:
-        return False
-    mount, holder = entries[int(here[1])], entries[int(below[1])]
-    return mount[0] >= 0 and mount[1] == holder[0]
+def mounted_on(point: str, parent: str, entries: list[MountEntry]) -> bool:
+    """Whether the mount a lookup of ``point`` lands on is mounted at ``point`` itself, directly on
+    the mount a lookup of the folder ``parent`` lands on (:func:`visible_mount`)."""
+    here, below = visible_mount(point, entries), visible_mount(parent, entries)
+    return (
+        here is not None
+        and below is not None
+        and here.point == point
+        and here.parent_id == below.mount_id
+    )
+
+
+def _read_mountinfo() -> str | None:
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
 
 
 def read_mounts() -> list[tuple[str, str]] | None:
     """This process's mounts as ``(mount point, type)``, from ``/proc/self/mountinfo``, or ``None``
     where that table cannot be read: not Linux, or no ``/proc``."""
-    try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
-            return _parse_mountinfo(fh.read())
-    except OSError:
-        return None
+    text = _read_mountinfo()
+    return _parse_mountinfo(text) if text is not None else None
+
+
+def host_mount_readers(
+    text: str | None,
+) -> tuple[Callable[[str], tuple[str, str] | None], Callable[[str, str], bool] | None]:
+    """The ``fstype_fn`` and ``mounted_on_fn`` :func:`posix_path_verdict` takes, from one read of
+    ``/proc/self/mountinfo``. No table: every object answers indeterminate for its type. A table
+    whose mount tree cannot be read (:func:`visible_mount`) falls back to :func:`mount_of`, with
+    no ``mounted_on_fn``, so the mount-boundary rule does not apply; that is logged."""
+    if text is None:
+        return (lambda _p: None), None
+    entries = _parse_mount_entries(text)
+    ids = {e.mount_id for e in entries}
+    # Only the namespace root may hang from a mount outside the table: a mount whose parent is
+    # missing would be unreachable, and its paths would land on whatever lies under it.
+    orphans = [e for e in entries if e.parent_id not in ids or e.parent_id == e.mount_id]
+    tree_readable = (
+        None not in ids
+        and bool(orphans)
+        and all(e.point == "/" for e in orphans)
+        and visible_mount("/", entries) is not None
+    )
+    if entries and not tree_readable:
+        log.warning(
+            "the mount table's ids or tree could not be read, so the trust-anchor path check "
+            "judges mounts by path alone and drops no overlay finding"
+        )
+        mounts = [(e.point, e.fstype) for e in entries]
+        return (lambda p: mount_of(p, mounts) if mounts else None), None
+
+    def fstype_fn(p: str) -> tuple[str, str] | None:
+        found = visible_mount(p, entries)
+        return None if found is None else (found.point, found.fstype)
+
+    return fstype_fn, (lambda point, parent: mounted_on(point, parent, entries))
 
 
 def _posix_host_verdict(path: str) -> PathVerdict:
-    # No table: every object answers indeterminate for its type. One read serves both parses, so
-    # the mount ids and the types describe the same table.
-    try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
-            text: str | None = fh.read()
-    except OSError:
-        text = None
-    mounts = _parse_mountinfo(text) if text is not None else None
-    entries = _parse_mount_ids(text) if text is not None else None
-
     def lstat_fn(p: str) -> PosixStat:
         st = os.lstat(p)
         return PosixStat(st.st_uid, st.st_mode)
 
-    def fstype_fn(p: str) -> tuple[str, str] | None:
-        return mount_of(p, mounts) if mounts else None
-
     geteuid = getattr(os, "geteuid", None)
-    return posix_path_verdict(
-        path,
-        cwd=os.getcwd,
-        euid=geteuid() if geteuid is not None else -1,
-        lstat_fn=lstat_fn,
-        readlink_fn=os.readlink,
-        fstype_fn=fstype_fn,
-        mounted_on_fn=(lambda point, parent: mounted_on(point, parent, entries))
-        if entries
-        else None,
-    )
+    euid = geteuid() if geteuid is not None else -1
+
+    def walk(text: str | None, *, boundary: bool) -> PathVerdict:
+        fstype_fn, mounted_on_fn = host_mount_readers(text)
+        return posix_path_verdict(
+            path,
+            cwd=os.getcwd,
+            euid=euid,
+            lstat_fn=lstat_fn,
+            readlink_fn=os.readlink,
+            fstype_fn=fstype_fn,
+            mounted_on_fn=mounted_on_fn if boundary else None,
+        )
+
+    before = _read_mountinfo()
+    verdict = walk(before, boundary=True)
+    # The mount-boundary rule trusts the table to describe the mounts the walk read. Where a
+    # mount changed during the walk, judge again without it, as the check did before the rule.
+    if before is not None and _read_mountinfo() != before:
+        verdict = walk(before, boundary=False)
+    return verdict
 
 
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # a junction or a volume mount point

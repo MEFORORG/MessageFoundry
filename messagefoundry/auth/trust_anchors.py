@@ -1910,7 +1910,8 @@ def _mount_fix(
     offer_pin: bool = True,
 ) -> list[str]:
     """The fix under a mount the check cannot vouch for. Its own lines say nothing about moving the
-    anchor: each wording that did turned out false for some layout. ``fixes`` is what the path
+    anchor, each wording that did having turned out false for some layout, except under an overlay,
+    where they point to the mount-boundary rule's one statement rather than restate it. ``fixes`` is what the path
     itself needs, where it has a definite finding, and may say where a copy can pass, as the
     missing-entry fix does (:func:`_missing_entry_fix`). A pin is offered only where the path has
     no definite finding (``path_ok`` is not ``False``), and not where ``offer_pin`` is off, as for
@@ -1935,7 +1936,9 @@ def _mount_fix(
     if mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
     if mount.fstype == "overlay":
-        lines.append(f"An anchor on {_OVERLAY_MOUNT}, can pass; {_OVERLAY_RULE}.")
+        if not any(_OVERLAY_RULE in line for line in fixes):
+            # The missing-entry fix already says it of the copy; once is enough.
+            lines.append(f"An anchor on {_OVERLAY_MOUNT}, can pass; {_OVERLAY_RULE}.")
         lines.append(f"For an overlay mount, {_OVERLAY_NOTE}, says more.")
     return lines
 

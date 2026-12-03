@@ -330,8 +330,8 @@ spec:
             # on the egress allowlist block_unlisted_outbound requires. Mount the CA and CRL at
             # /config/pki/, for example from a Secret volume, root-owned, because the engine refuses
             # a CA another account could replace, and a file baked into the image sits on the
-            # overlay / an enforcing start refuses (the overlay note in docker/README.md, "Residuals
-            # / gotchas"). Replace the CRL before its nextUpdate.
+            # container's overlay root, which an enforcing start refuses (the overlay note in
+            # docker/README.md, "Residuals / gotchas"). Replace the CRL before its nextUpdate.
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }
             # - { name: MEFOR_LOGGING_FORWARD_PROTOCOL, value: "tls" }
@@ -346,7 +346,8 @@ spec:
             # - { name: MEFOR_SECURITY_ALLOW_KEEPING_TRANSFORM_STATE_INDEFINITELY, value: "true" }
             # The store hop checks revocation: under enforce, a verified Postgres hop with no CRL
             # refuses at store open. Postgres only: a SQL Server store refuses this setting at load.
-            # Every replica reads the same file, so a baked CRL expires on all three at once at its
+            # Mount it under /config/pki/ as the syslog CA above, not baked into the image. Every
+            # replica reads the same file, so the CRL expires on all three at once at its
             # nextUpdate; replace it before then, with a coordinated rollout (docs/CLOUD-DEPLOYMENT.md
             # section 4).
             # - { name: MEFOR_STORE_SSL_CRL_FILE, value: "/config/pki/store-crl.pem" }
