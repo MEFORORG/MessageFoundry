@@ -1018,6 +1018,11 @@ _windows_only = pytest.mark.skipif(
 )
 #: Each console case makes two launches, and each can wait in single_spawn before it starts, so the
 #: suite's --timeout=60 would fire before the labelled diagnostic in _run_gate_in_console could.
+#: The ``hijack_repo`` tests carry it for the same reason: at most two launches, each up to
+#: ``_SINGLE_WAIT_S`` (90s) waiting plus ``GATE_TIMEOUT_S`` running, is 270s, above the windows tier's
+#: flat ``--timeout=120``. When pytest's thread timeout wins that race it ``os._exit``s the xdist worker
+#: and the labelled diagnostic never prints: main run 47213267249 reported only ``node down: Not
+#: properly terminated`` for the subdirectory head-move test.
 _two_launch_budget = pytest.mark.timeout(300)
 #: The ordinal section's tests make up to five launches: the premise probe (once per worker), the
 #: shipped gate, one or two controls, and a further shipped run. Each is bounded by GATE_TIMEOUT_S and
@@ -1341,11 +1346,33 @@ def test_a_config_write_to_a_disarm_key_still_denies(
 # isolates this change as the cause rather than asserting it.
 
 
+#: Seconds one fixture ``git`` call may take before it is reported as a stalled spawn. A DIAGNOSTIC sited
+#: below the 300s per-test bound the ``hijack_repo`` tests carry, the way ``GATE_TIMEOUT_S`` is; a test
+#: left at the suite's 60s or 120s bound gets no label from it. With ``--timeout-method=thread`` pytest's
+#: own expiry ends the xdist worker with ``os._exit``, so the run reports ``node down: Not properly
+#: terminated`` and names no phase at all -- which is all main run 47213267249 left to read. These calls
+#: are a few milliseconds each; the value only has to clear a runner-wide stall, and the one read from
+#: windows main run 47163013618 held git about 112s across three xdist workers.
+GIT_TIMEOUT_S = 150
+
+
+def _git(where: Path, *args: str) -> None:
+    try:
+        subprocess.run(
+            ["git", *args], cwd=where, check=True, capture_output=True, timeout=GIT_TIMEOUT_S
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(
+            f"GIT SPAWN STALLED: `git {' '.join(args)}` did not return in {GIT_TIMEOUT_S}s while "
+            "building a fixture. No gate logic ran; this is runner contention, not a gate verdict."
+        ) from exc
+
+
 def _committed_repo(where: Path) -> Callable[..., None]:
     """A git repository at ``where`` with one commit on ``main``; returns a ``git`` runner there."""
 
     def git(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=where, check=True, capture_output=True)
+        _git(where, *args)
 
     git("init", "-q", "-b", "main")
     git("config", "user.email", "gate@example.invalid")
@@ -1386,19 +1413,61 @@ NON_HEAD_MOVING_VERBS = [
 ]
 
 
-@pytest.fixture
-def hijack_repo(tmp_path: Path) -> HijackRepo:
-    primary = tmp_path / "GateRepo"
+_HIJACK_NAMES = ("GateRepo", "GateRepo-mine", "GateRepo-victim")
+
+
+@pytest.fixture(scope="module")
+def _hijack_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The hijack layout built ONCE per module; ``hijack_repo`` copies it rather than rebuilding it.
+
+    Building it is ten ``git`` spawns, and 70 collected items use it. On the windows-2025 harness leg
+    the eight-spawn per-test build this replaced measured 18.24s for one test during a runner-wide stall (main run 47213267249),
+    charged to the same 120s per-test budget as the two gate launches that followed, and the worker was
+    killed. A copy plus one ``git worktree repair`` is one spawn.
+    """
+    root = tmp_path_factory.mktemp("hijack-template")
+    primary, mine, victim = (root / name for name in _HIJACK_NAMES)
     primary.mkdir()
     git = _committed_repo(primary)
-    mine = tmp_path / "GateRepo-mine"
+    # No background maintenance: a detached one can hold .git/objects/maintenance.lock while a test
+    # copies the tree, and the copy then fails on a lock that vanished mid-walk. Measured on the ubuntu
+    # tooling leg for tests/test_coord_cloud_refusal.py's template, PR 2434.
+    git("config", "maintenance.auto", "false")
+    git("config", "gc.auto", "0")
     git("worktree", "add", "-q", "-b", "my-branch", str(mine))
     (mine / "sub").mkdir()
-    victim = tmp_path / "GateRepo-victim"
     git("worktree", "add", "-q", "-b", "victim-branch", str(victim))
     # Checked out NOWHERE, which is the only shape class A denies: git's own guard already refuses a
     # switch onto a branch that is live in some other worktree.
     git("branch", "free-branch")
+    return root
+
+
+@pytest.fixture
+def hijack_repo(tmp_path: Path, _hijack_template: Path) -> HijackRepo:
+    """A private copy of the template, so a test that mutates it (a branch, a nested worktree) still
+    cannot reach its neighbours.
+
+    A copied linked worktree still points at the TEMPLATE's admin directory, and the template's admin
+    directory at the template's trees, in both directions. ``git worktree repair`` run in the copied
+    primary with each copied tree's path is git's documented remedy for a primary and its worktrees
+    moved together, and it rewrites both directions -- so the result is the layout ``worktree add``
+    makes, not an approximation of it. Every deny control in this section would go green-for-nothing
+    if it were not: an unlinked tree is not a linked worktree, and the gate allows it.
+    """
+    shutil.copytree(
+        _hijack_template,
+        tmp_path,
+        symlinks=True,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("*.lock"),
+    )
+    primary, mine, victim = (tmp_path / name for name in _HIJACK_NAMES)
+    _git(primary, "worktree", "repair", str(mine), str(victim))
+    for tree in (mine, victim):
+        # A file read, not a spawn: each copied tree must now link to the COPIED primary.
+        link = Path((tree / ".git").read_text(encoding="utf-8").removeprefix("gitdir:").strip())
+        assert link.resolve().is_relative_to(primary.resolve()), f"{tree} still links to {link}"
     return HijackRepo(primary=primary, mine=mine, victim=victim)
 
 
@@ -1435,6 +1504,7 @@ def prefix_gate(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize(("verb", "args"), CLASS_B_VERBS)
+@_two_launch_budget
 def test_a_head_moving_verb_aimed_at_another_sessions_worktree_is_denied(
     hijack_repo: HijackRepo, hijack_repos_file: Path, prefix_gate: Path, verb: str, args: str
 ) -> None:
@@ -1456,6 +1526,7 @@ def test_a_head_moving_verb_aimed_at_another_sessions_worktree_is_denied(
 
 
 @pytest.mark.parametrize(("verb", "args"), CLASS_B_VERBS)
+@_two_launch_budget
 def test_a_head_moving_verb_in_the_sessions_own_worktree_is_allowed(
     hijack_repo: HijackRepo, hijack_repos_file: Path, verb: str, args: str
 ) -> None:
@@ -1469,6 +1540,7 @@ def test_a_head_moving_verb_in_the_sessions_own_worktree_is_allowed(
 
 
 @pytest.mark.parametrize(("verb", "args"), CLASS_B_VERBS)
+@_two_launch_budget
 def test_a_head_moving_verb_naming_the_sessions_own_worktree_explicitly_is_allowed(
     hijack_repo: HijackRepo, hijack_repos_file: Path, verb: str, args: str
 ) -> None:
@@ -1481,6 +1553,7 @@ def test_a_head_moving_verb_naming_the_sessions_own_worktree_explicitly_is_allow
     assert run_gate(bash(cmd, cwd=hijack_repo.mine), hijack_repos_file) is None
 
 
+@_two_launch_budget
 def test_a_head_move_from_a_subdirectory_of_the_sessions_own_worktree_is_allowed(
     hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -1501,6 +1574,7 @@ def test_a_head_move_from_a_subdirectory_of_the_sessions_own_worktree_is_allowed
 
 
 @pytest.mark.parametrize(("verb", "args"), NON_HEAD_MOVING_VERBS)
+@_two_launch_budget
 def test_a_verb_that_does_not_move_head_stays_allowed_on_another_worktree(
     hijack_repo: HijackRepo, hijack_repos_file: Path, verb: str, args: str
 ) -> None:
@@ -1516,6 +1590,7 @@ def test_a_verb_that_does_not_move_head_stays_allowed_on_another_worktree(
     assert run_gate(bash(cmd, cwd=hijack_repo.mine), hijack_repos_file) is None
 
 
+@_two_launch_budget
 def test_class_a_still_denies_a_switch_inside_the_sessions_own_worktree(
     hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -1533,6 +1608,7 @@ def test_class_a_still_denies_a_switch_inside_the_sessions_own_worktree(
     assert run_gate(bash("git rebase main", cwd=hijack_repo.mine), hijack_repos_file) is None
 
 
+@_two_launch_budget
 def test_class_a_is_unchanged_when_aimed_at_another_sessions_worktree(
     hijack_repo: HijackRepo, hijack_repos_file: Path, prefix_gate: Path
 ) -> None:
@@ -1548,6 +1624,7 @@ def test_class_a_is_unchanged_when_aimed_at_another_sessions_worktree(
     assert before == after
 
 
+@_two_launch_budget
 def test_a_head_moving_verb_aimed_at_an_ungoverned_repository_is_allowed(
     tmp_path: Path, hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -1600,6 +1677,7 @@ TOOL_AGREEMENT_SHAPES = [
     TOOL_AGREEMENT_SHAPES,
     ids=[shape[0] for shape in TOOL_AGREEMENT_SHAPES],
 )
+@_two_launch_budget
 def test_bash_and_powershell_get_the_same_answer_for_the_same_command(
     hijack_repo: HijackRepo,
     hijack_repos_file: Path,
@@ -1659,6 +1737,7 @@ def _printed_route(reason: str, fresh: Path) -> list[str]:
     return filled
 
 
+@_two_launch_budget
 def test_the_class_B_deny_teaches_the_compose_then_create_route(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tmp_path: Path
 ) -> None:
@@ -1689,6 +1768,7 @@ def test_the_class_B_deny_teaches_the_compose_then_create_route(
 
 
 @pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@_two_launch_budget
 def test_every_route_line_the_deny_PRINTS_is_allowed_and_the_merge_still_is_not(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tmp_path: Path, tool: str
 ) -> None:
@@ -1709,6 +1789,7 @@ def test_every_route_line_the_deny_PRINTS_is_allowed_and_the_merge_still_is_not(
         'git -C "{victim}" worktree add --detach "{fresh}" main',
     ],
 )
+@_two_launch_budget
 def test_the_route_aimed_AT_another_sessions_worktree_is_allowed_too(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tmp_path: Path, template: str
 ) -> None:
@@ -1717,6 +1798,7 @@ def test_the_route_aimed_AT_another_sessions_worktree_is_allowed_too(
     assert run_gate(bash(command, cwd=hijack_repo.mine), hijack_repos_file) is None, command
 
 
+@_two_launch_budget
 def test_a_HEAD_move_in_an_isolated_builders_own_nested_tree_is_allowed(
     hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -2185,6 +2267,7 @@ _CLASS_A_DOUBLE_DASH_SWITCHES = [
 
 
 @pytest.mark.parametrize("tail", _CLASS_A_DOUBLE_DASH_SWITCHES)
+@_two_launch_budget
 def test_a_double_dash_does_not_let_a_branch_switch_through_class_A(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tail: str
 ) -> None:
@@ -2202,6 +2285,7 @@ def test_a_double_dash_does_not_let_a_branch_switch_through_class_A(
         ("PowerShell", "checkout free-branch -- *>&1"),
     ],
 )
+@_two_launch_budget
 def test_what_follows_a_double_dash_must_be_a_pathspec(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tool: str, tail: str
 ) -> None:
@@ -2220,6 +2304,7 @@ def test_what_follows_a_double_dash_must_be_a_pathspec(
         'checkout main "--ignore-other-worktrees"',
     ],
 )
+@_two_launch_budget
 def test_a_quoted_flag_is_still_a_flag_to_class_A(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tail: str
 ) -> None:
@@ -2230,6 +2315,7 @@ def test_a_quoted_flag_is_still_a_flag_to_class_A(
 
 
 @pytest.mark.parametrize("tail", ["checkout main --", "switch -- main"])
+@_two_launch_budget
 def test_a_double_dash_onto_a_branch_live_elsewhere_is_left_to_git(
     hijack_repo: HijackRepo, hijack_repos_file: Path, tail: str
 ) -> None:
@@ -2244,6 +2330,7 @@ def test_a_double_dash_onto_a_branch_live_elsewhere_is_left_to_git(
     assert refused.returncode != 0 and "already" in refused.stderr, refused.stderr
 
 
+@_two_launch_budget
 def test_a_double_dash_with_a_pathspec_after_it_is_still_a_restore(
     hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -2269,6 +2356,7 @@ def test_git_switch_reads_a_double_dash_as_ending_options(tmp_path: Path) -> Non
     assert head.stdout.strip() == "free"
 
 
+@_two_launch_budget
 def test_a_repository_token_switch_after_a_double_dash_moves_the_primary_s_head(
     tmp_path: Path, hijack_repo: HijackRepo, hijack_repos_file: Path
 ) -> None:
@@ -2292,6 +2380,7 @@ _DASH_LEADS = ["-x", f"-{COMBINING_ACUTE}"]
     ['-- "{lead}/../../{victim}"', '--force -- "{lead}/../../{victim}"'],
     ids=["separator", "flag-then-separator"],
 )
+@_two_launch_budget
 def test_the_token_after_a_double_dash_is_the_victim_whatever_it_starts_with(
     hijack_repo: HijackRepo, hijack_repos_file: Path, spelling: str, lead: str
 ) -> None:
@@ -2304,6 +2393,7 @@ def test_the_token_after_a_double_dash_is_the_victim_whatever_it_starts_with(
 
 
 @pytest.mark.parametrize("lead", _DASH_LEADS, ids=["plain-dash", "dash-then-combining-mark"])
+@_two_launch_budget
 def test_git_removes_the_worktree_named_after_a_double_dash(
     hijack_repo: HijackRepo, lead: str
 ) -> None:
