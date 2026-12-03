@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 
 from harness.load import enginepoll
-from harness.load.enginepoll import EnginePoller, _ShardSample
+from harness.load.enginepoll import EnginePoller, EngineSample, _ShardSample
 from messagefoundry.api.models import (
     DbInfo,
     EngineInfo,
@@ -349,6 +349,73 @@ def test_a_cluster_sample_with_an_engine_shard_reporting_no_pid_carries_none(
     sample = asyncio.run(poller.sample_once())
     assert sample is not None
     assert sample.pids == ()
+
+
+_ZERO_SAMPLE = EngineSample(
+    elapsed_s=0.0,
+    pending=0,
+    inflight=0,
+    done=0,
+    dead=0,
+    read=0,
+    written=0,
+    out_dead=0,
+    queue_depth=0,
+    in_pipeline=0,
+    db_size_bytes=0,
+    journal_mode="wal",
+    synchronous="normal",
+    uptime_s=0.0,
+)
+
+
+def test_overlapping_sample_requests_are_stored_in_request_order() -> None:
+    """A runner's sampler task and its own hold-bracketing call can ask for a sample at once
+    (connscale/remote.py, multishard.py). Forced here: the first read blocks until the second has
+    been asked for. Unserialised, the second read finished and was stored first, so the stored
+    counters went backwards (read 2 then 1) and the restart detector called a running engine
+    restarted. Mutation: drop the lock in ``sample_once``. Red: reads [2, 1] and a counter reset.
+    """
+    import threading
+
+    from harness.load.report import _counter_reset
+
+    poller = EnginePoller(["http://shard-a"], None, origin=time.perf_counter())
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    release_first = threading.Event()
+    calls: list[int] = []
+    calls_lock = threading.Lock()
+
+    def fake_sample_sync() -> EngineSample:
+        with calls_lock:
+            n = len(calls) + 1
+            calls.append(n)
+        if n == 1:
+            first_entered.set()
+            release_first.wait(timeout=5.0)
+        else:
+            second_entered.set()
+        return replace(_ZERO_SAMPLE, read=n, written=n, uptime_s=100.0 + n, pids=(7,))
+
+    poller._sample_sync = fake_sample_sync  # type: ignore[method-assign]
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        first = asyncio.create_task(poller.sample_once())
+        assert await loop.run_in_executor(None, first_entered.wait, 5.0)
+        second = asyncio.create_task(poller.sample_once())
+        # Unserialised, the second read starts and is stored now; serialised, it cannot start
+        # until the first is done, so this wait runs out instead.
+        await loop.run_in_executor(None, second_entered.wait, 0.5)
+        await asyncio.sleep(0.05)
+        release_first.set()
+        await asyncio.gather(first, second)
+
+    asyncio.run(run())
+
+    assert [s.read for s in poller.samples] == [1, 2]
+    assert _counter_reset(poller) is None
 
 
 def test_one_unreachable_shard_skips_the_whole_sample(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1349,6 +1349,40 @@ def test_load_reconcile_the_regrowth_after_a_clamped_uptime_is_not_a_restart() -
     assert result.ok, result.detail
 
 
+def test_load_reconcile_a_same_pid_restart_is_caught_with_both_clocks_stamped() -> None:
+    # A real sample carries the window on both clocks, so this is the uptime arm as it runs. The
+    # wall clock ran true, so both windows are 1.0 s, and 0.5 s of uptime is a restart that drew
+    # its old process id again. Mutation: break the wall window (for example take it 3600 s
+    # short). Red: ok.
+    base = _staged(
+        read=0,
+        written=0,
+        uptime_s=100.0,
+        elapsed_s=10.0,
+        status_sent_s=9.8,
+        status_received_s=9.9,
+        status_sent_wall_s=5009.8,
+        status_received_wall_s=5009.9,
+        pids=(7,),
+    )
+    final = _staged(
+        read=90,
+        written=90,
+        uptime_s=0.5,
+        elapsed_s=11.0,
+        status_sent_s=10.9,
+        status_received_s=10.95,
+        status_sent_wall_s=5010.9,
+        status_received_wall_s=5010.95,
+        pids=(7,),
+    )
+    result = _reconcile_pair(base, final)
+    assert not result.ok and result.inconclusive, result.detail
+    assert "uptime 0.5s is shorter than the 1.0s between the previous sample's /status" in (
+        result.detail
+    )
+
+
 def test_load_reconcile_a_new_process_id_is_a_restart_whatever_the_uptime_says() -> None:
     # Uptime and counters both kept rising (a forward clock step can hide a young restart's
     # uptime), but the engine is a different process. Mutation: drop the process-id arm. Red: ok.

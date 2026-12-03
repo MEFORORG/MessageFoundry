@@ -758,6 +758,7 @@ class EnginePoller:
         self._cacert = cacert
         self._clients: list[EngineClient] = []
         self._samples: list[EngineSample] = []
+        self._sample_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
         # vault BACKLOG #2794: requests each shard answered, by URL index, and renewals in all.
         self._requests = [0] * len(deduped)
         self._renewals = 0
@@ -956,10 +957,26 @@ class EnginePoller:
         return result
 
     async def sample_once(self) -> EngineSample | None:
-        sample = await asyncio.get_running_loop().run_in_executor(None, self._sample_sync)
-        if sample is not None:
-            self._samples.append(sample)
+        """Take one sample and append it to :attr:`samples`.
+
+        One at a time. A runner's sampler task and its own bracketing calls (a hold's begin and
+        end) can ask at once, and two reads on the executor finish in either order, so a later
+        read could land before an earlier one. The restart detector then sees counters go
+        backwards between two reads that never did. Serialised, :attr:`samples` is in request
+        order."""
+        loop = asyncio.get_running_loop()
+        async with self._sample_lock_for(loop):
+            sample = await loop.run_in_executor(None, self._sample_sync)
+            if sample is not None:
+                self._samples.append(sample)
         return sample
+
+    def _sample_lock_for(self, loop: asyncio.AbstractEventLoop) -> asyncio.Lock:
+        # One lock per event loop: a poller can outlive the loop that first used it (a test that
+        # calls asyncio.run twice), and an asyncio.Lock stays bound to the loop it first waited on.
+        if self._sample_lock is None or self._sample_lock[0] is not loop:
+            self._sample_lock = (loop, asyncio.Lock())
+        return self._sample_lock[1]
 
     async def run(self, interval: float, stop: asyncio.Event) -> None:
         """Sample every ``interval`` seconds until ``stop`` is set."""
