@@ -84,7 +84,8 @@
 
 .PARAMETER DataDir
     A data directory this script owns for the run. It is DELETED if it exists, right before the
-    install, once the script has found no service already registered under -ServiceName. That check covers the
+    install, once the script has found no service already registered under -ServiceName.
+    It must not equal or contain the run's working or config folder under TEMP, or it is refused. That check covers the
     service NAME only: nothing checks whether another registered service keeps its data here.
 
 .EXAMPLE
@@ -535,6 +536,25 @@ function Assert-ServiceAbsent([string]$Name, [switch]$Recheck) {
     }
 }
 
+function Assert-DataDirClear([string]$Path, [string[]]$Keep) {
+    <#
+      Refuse a -DataDir that equals or contains a folder this run writes before the delete, such as
+      $Work (the probe) or $ConfigDir (the config module). -DataDir is deleted right before the
+      install, so it would take those with it and the install and every later step would fail.
+      Called at preflight, before anything is deleted.
+    #>
+    $root = $Path.TrimEnd('\', '/')
+    foreach ($k in $Keep) {
+        $p = $k.TrimEnd('\', '/')
+        if ($p.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or
+            $p.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw ("-DataDir '$Path' equals or contains '$p', which this run writes before it deletes " +
+                "-DataDir (working folder: '$($Keep[0])'; config folder: '$($Keep[1])'). Nothing was " +
+                "deleted. Pick a -DataDir outside both.")
+        }
+    }
+}
+
 function Stop-ServiceProcessTree {
     # Bounded fallback for a service that will not stop: end the service process and every engine
     # process naming this store. Stop-Service is not used here because under Windows PowerShell 5.1
@@ -822,6 +842,7 @@ $TempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
 $Work = Join-Path $TempRoot "w0-store-access-$Order"
 $ConfigDir = Join-Path $TempRoot "w0-store-access-config"
 $Probe = Join-Path $Work "probe.py"
+Assert-DataDirClear $DataDir @($Work, $ConfigDir)
 
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Work | Out-Null

@@ -309,6 +309,67 @@ ConvertTo-Json -Compress -InputObject @{
     assert "could not read 'Unreadable'" in str(r["unreadable"]), r
 
 
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_a_data_dir_holding_the_work_or_config_folder_is_refused(tmp_path: Path, host: str) -> None:
+    """-DataDir is deleted right before the install, so it must not hold what setup wrote."""
+    work = "C:\\T\\w0-store-access-ProvisionFirst"
+    config = "C:\\T\\w0-store-access-config"
+    cases = {
+        "equal_work": work,
+        "equal_config": config + "\\",
+        "parent": "C:\\T",
+        "parent_case": "c:\\t\\",
+        "root": "C:\\",
+        "sibling_prefix": "C:\\T\\w0",
+        "unrelated": "C:\\ProgramData\\MessageFoundry-w0",
+    }
+    script = _lift(["Assert-DataDirClear"]) + (
+        f"""
+$cases = {_psq(json.dumps(cases))} | ConvertFrom-Json
+$out = @{{}}
+foreach ($n in $cases.PSObject.Properties.Name) {{
+    try {{ Assert-DataDirClear $cases.$n @({_psq(work)}, {_psq(config)}); $out[$n] = 'ok' }}
+    catch {{ $out[$n] = $_.Exception.Message }}
+}}
+ConvertTo-Json -Compress -InputObject $out
+"""
+    )
+    r = _run(host, tmp_path, script)
+    for name in ("equal_work", "equal_config", "parent", "parent_case", "root"):
+        message = str(r[name])
+        assert "equals or contains" in message, r
+        assert work in message and config in message, r  # both paths named
+        assert "Pick a -DataDir outside both." in message, r
+    assert r["sibling_prefix"] == "ok", r
+    assert r["unrelated"] == "ok", r
+
+
+def test_the_data_dir_check_runs_before_anything_is_deleted(tmp_path: Path) -> None:
+    script = (
+        _PARSE
+        + r"""
+$cmds = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true))
+$check = @($cmds | Where-Object { $_.GetCommandName() -eq 'Assert-DataDirClear' -and
+    $_.Parent.Parent.Parent -eq $ast -and $_.CommandElements[1].Extent.Text -eq '$DataDir' -and
+    $_.CommandElements[2].Extent.Text -match '\$Work\b' -and $_.CommandElements[2].Extent.Text -match '\$ConfigDir\b' })
+# Every top-level-script delete outside a function definition.
+$deletes = @($cmds | Where-Object { $_.GetCommandName() -eq 'Remove-Item' -and
+    -not ($_.Extent.Text -match '\$Probe\b') } | Where-Object {
+        $p = $_.Parent; $inFn = $false
+        while ($p) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $inFn = $true; break }; $p = $p.Parent }
+        -not $inFn })
+ConvertTo-Json -Compress -InputObject @{
+    count = $check.Count
+    check = $(if ($check.Count) { $check[0].Extent.StartOffset } else { -1 })
+    first_delete = ($deletes | ForEach-Object { $_.Extent.StartOffset } | Measure-Object -Minimum).Minimum }
+"""
+    )
+    r = _run("pwsh", tmp_path, script)
+    assert r["count"] == 1, r
+    # Measure-Object reports the minimum as a double.
+    assert 0 <= int(str(r["check"])) < int(float(str(r["first_delete"]))), r
+
+
 # --- #6186: the probe's opener ---------------------------------------------------------------------
 
 
