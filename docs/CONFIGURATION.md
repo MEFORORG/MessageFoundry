@@ -721,8 +721,8 @@ def anonymize(msg):
   Postgres, and on a SQL Server database whose `state` table this release or a later one created. A
   SQL Server `state` table created earlier keeps the database's default collation, which may fold
   case (BACKLOG #1588); the engine logs a WARNING at every open of a table whose key columns are not
-  binary, naming the collation and the remedy, and repairs nothing (BACKLOG #4917). The open
-  goes on after the warning; only a failure of the metadata read itself stops it.
+  binary, naming the collation and the remedy, and repairs nothing (BACKLOG #4917). The
+  warning itself does not stop the open.
 - **Exactly-once / re-run safety.** Because the write commits in the **same transaction** as the
   outbound rows, a crash before commit leaves **no** state (atomic with the handoff) and the attempt
   that commits applies the write **exactly once per message** — this preserves the staged pipeline's
@@ -819,9 +819,11 @@ crash-re-run — the same accepted caveat as a code-set hot-reload).
   U+DFFF), which no backend stores, before the snapshot's transaction (BACKLOG #4917, #6613). The
   sync then fails and alerts every interval until the source changes, and the last-good snapshot
   stays active. The log line names the set and the keys by 0-based ordinal, their position among
-  the keys the source yielded, never a key; an ordinal is not a file line number. A lone key with
-  a trailing space is not refused. A dry run and `messagefoundry check` skip such a file-backed
-  set, with a warning naming the same set, rule and ordinals, since the next sync refuses it; an
+  the keys the source yielded, never a key; an ordinal is not a file line number. The line also
+  names the remedy, at the source: for two keys that differ only by trailing spaces, remove one of
+  the two, since stripping the spaces alone leaves a duplicate key; for NUL or a surrogate, strip it
+  or remove that key. A lone key with a trailing space is not refused. A dry run and
+  `messagefoundry check` skip such a file-backed set, with a warning naming the same set, rule and ordinals, since the next sync refuses it; an
   engine that synced the set before keeps serving its last-good snapshot meanwhile. A
   `Reference(...)` name that ends in a space or holds NUL or a surrogate code point is refused at
   load, on every backend, and so is a rename to such a name. SQL Server compares `npi` and `npi `

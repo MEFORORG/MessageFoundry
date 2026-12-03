@@ -145,15 +145,14 @@ async def test_one_drifted_column_is_enough_to_report() -> None:
 
 @pytest.mark.parametrize("folded", ["SQL_Latin1_General_CP1_CI_AS", None])
 @pytest.mark.parametrize("error", [UnauthenticatedCipherError, CipherError])
-async def test_only_an_unauthenticated_row_names_the_drifted_collation(
+async def test_an_undecryptable_row_names_the_drifted_collation(
     monkeypatch: pytest.MonkeyPatch, folded: str | None, error: type[CipherError]
 ) -> None:
-    """The keyed symptom of a merged row is a failed AEAD tag at the cache warm-up, which the
-    cipher raises as ``UnauthenticatedCipherError``. It still fails closed, and when the report
-    found a folding collation the error carries a note naming it. The controls: with no drift
-    found there is no note, and a plain ``CipherError`` (such as a malformed cell) carries none
-    either, since a merged row cannot cause it (BACKLOG #6613). A key not supplied also raises
-    ``UnauthenticatedCipherError``, so it carries the note, which names only a possible cause."""
+    """The keyed symptom of a merged row is a ``CipherError`` at the cache warm-up: usually
+    ``UnauthenticatedCipherError``, but a plain one where the Transit cipher cannot read Vault's
+    reason as a failed tag. Either still fails closed, and when the report found a folding
+    collation it carries a note naming that as a possible cause (BACKLOG #4917, #6613). The
+    control: with no drift found there is no note."""
 
     def _refuse(*args: Any, **kwargs: Any) -> Any:
         raise error("could not decrypt a state row")
@@ -165,7 +164,7 @@ async def test_only_an_unauthenticated_row_names_the_drifted_collation(
         await store._load_state_cache(folded_collation=folded)
     assert type(raised.value) is error
     notes = getattr(raised.value, "__notes__", [])
-    if folded is not None and error is UnauthenticatedCipherError:
+    if folded is not None:
         assert any(folded in n and "may have been" in n for n in notes)
     else:
         assert notes == []

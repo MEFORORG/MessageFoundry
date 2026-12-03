@@ -143,7 +143,6 @@ from messagefoundry.store.crypto import (
     CipherInfo,
     IdentityCipher,
     StoreKeylessError,
-    UnauthenticatedCipherError,
     allows_unmarked,
     cell_aad,
     cipher_info,
@@ -10585,19 +10584,19 @@ class SqlServerStore(ServerCipherWalk):
     async def _load_state_cache(self, *, folded_collation: str | None = None) -> None:
         """Warm the transform-state read-through cache from the ``state`` table at open (ADR 0005).
 
-        A failed AEAD tag (:class:`UnauthenticatedCipherError`) is how a row merged across a case
-        or accent variant shows: its value was sealed to the other spelling. When
-        :meth:`_report_key_collations` found a folding ``folded_collation``, that error carries a
-        note naming it as a possible cause (BACKLOG #4917, #6613). A key not supplied fails the tag
-        too, so it carries the note as well. A plain ``CipherError``, such as a malformed cell,
-        cannot come from a merge and carries none."""
+        A row merged across a case or accent variant fails to decrypt here, since its value was
+        sealed to the other spelling. When :meth:`_report_key_collations` found a folding
+        ``folded_collation``, any ``CipherError`` carries a note naming it as a possible cause
+        (BACKLOG #4917). The class does not tell a merge apart: the Transit cipher raises a plain
+        ``CipherError`` for a failed tag where it cannot read Vault's reason as one, and a key not
+        supplied or a malformed cell carries the note too."""
         try:
             self._state_cache = await cipher_bulk_call(
                 self._cipher,
                 self._decode_state_rows,
                 await self._fetchall("SELECT namespace, [key], value FROM state"),
             )
-        except UnauthenticatedCipherError as exc:
+        except CipherError as exc:
             if folded_collation is not None:
                 exc.add_note(
                     f"the state table's key columns use collation {folded_collation}, not a"
