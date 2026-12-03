@@ -1420,6 +1420,67 @@ def test_an_operation_on_a_line_starting_with_a_comment_token_is_found(text: str
     assert "hash:createHash[md5]" in verified
 
 
+_COMMENT_LED = [
+    pytest.param("/* seed */ {call}\n", id="after-an-inline-block"),
+    pytest.param("/** doc */ {call}\n", id="after-an-inline-doc-block"),
+    pytest.param("const n = 1000\n  * {call}\n", id="star-continuation-line"),
+    pytest.param("const n = 1000\n*{call}\n", id="unspaced-star-continuation-line"),
+]
+
+
+@pytest.mark.parametrize("shape", _COMMENT_LED)
+def test_the_randomness_arm_fails_a_weak_draw_on_a_comment_led_line(
+    tmp_path: Path, shape: str
+) -> None:
+    """BACKLOG #5578's original claim, pinned through the whole arm rather than one view: a weak
+    draw on a line that starts with ``/*`` or ``*`` reds the run."""
+    gate = _gate()
+    repo = _ts_repo(tmp_path, {"ide/src/planted.ts": shape.format(call="Math.random();")})
+    violations, _ = gate.check_non_python_randomness(repo)
+    weak = [v for v in violations if "WEAK randomness source" in v]
+    assert len(weak) == 1 and "ide/src/planted.ts" in weak[0], violations
+
+
+@pytest.mark.parametrize("shape", _COMMENT_LED)
+def test_the_operation_arm_fails_an_uninventoried_call_on_a_comment_led_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """The same claim for the operation arm: an uninventoried call there is undocumented."""
+    gate = _gate()
+    monkeypatch.setattr(gate, "NON_PYTHON_OPERATION_INVENTORY", {})
+    _write_repo(
+        tmp_path,
+        {
+            "ide/src/a.ts": shape.format(call="createHash('md5');"),
+            "messagefoundry_webconsole/static/app.js": "var x = 1;\n",
+        },
+    )
+    violations, _scanned, _actual = gate.check_non_python_operations(tmp_path)
+    assert violations == [
+        "ide/src/a.ts: undocumented crypto operation use ['hash:createHash[md5]'] "
+        "(documented: (file not in inventory))"
+    ]
+
+
+def test_control_both_arms_pass_the_same_calls_inside_a_real_block_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative control for the two arm-level pins above: the same calls named on ``*`` prose
+    lines inside a real block comment red neither arm, so those pins are not a mention-matcher."""
+    gate = _gate()
+    prose = "/**\n * Math.random() is weak.\n * createHash('md5') too.\n */\nexport const x = 1;\n"
+    repo = _ts_repo(tmp_path / "r", {"ide/src/planted.ts": prose})
+    violations, _ = gate.check_non_python_randomness(repo)
+    assert [v for v in violations if "ide/src/planted.ts" in v] == [], violations
+    monkeypatch.setattr(gate, "NON_PYTHON_OPERATION_INVENTORY", {})
+    _write_repo(
+        tmp_path / "o",
+        {"ide/src/a.ts": prose, "messagefoundry_webconsole/static/app.js": "var x = 1;\n"},
+    )
+    violations, _scanned, _actual = gate.check_non_python_operations(tmp_path / "o")
+    assert violations == [], violations
+
+
 def test_a_multi_line_block_comment_still_hides_its_prose() -> None:
     # The other half: inside a real block, a call named on a *-led prose line is not a call.
     # cspNonce.ts depends on this; test_the_real_cspnonce_draw_is_not_a_false_positive holds it on

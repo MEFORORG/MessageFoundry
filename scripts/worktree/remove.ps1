@@ -941,8 +941,14 @@ if ($stateFiles.Count -eq 0) {
 # own list, $WORKING_TREE_ACTIVITY_CACHES (.mypy_cache since BACKLOG #5603: a mypy run rewrites it and
 # nothing else). The worktree's
 # `.git` file is a pointer, like `gitdir`.
-# A cache too big to read to the end cannot be dated, so it refuses rather than samples.
-$treeCacheCap = 5000
+# A cache too big to read to the end cannot be dated, so it refuses rather than samples. The cap is
+# worktree-gates.ps1's, the one Get-WorkingTreeActivity reads to. This counts files and folders where
+# that counts files, so a tree the other removals cannot date is not dated here either (#8251 item
+# 45: this copy capped at 5000). A lost cap refuses.
+$treeCacheCap = $WORKING_TREE_ACTIVITY_CACHE_CAP
+if (-not ($treeCacheCap -is [int]) -or $treeCacheCap -lt 1) {
+    throw "The cache cap (worktree-gates.ps1) is not set, so the tree's last activity is unknown. Nothing was removed."
+}
 # A lost list would date no cache, so a tree a test run just wrote to would read quiet.
 if (-not $WORKING_TREE_ACTIVITY_CACHES) {
     throw "The list of caches to date (worktree-gates.ps1) is not set, so the tree's last activity is unknown. Nothing was removed."

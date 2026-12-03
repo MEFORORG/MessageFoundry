@@ -39,8 +39,15 @@ RUNS_PATH = f"repos/{REPO}/commits/{SHA}/check-runs?per_page=100&page=1"
 STATUS_PATH = f"repos/{REPO}/commits/{SHA}/status?per_page=100&page=1"
 BRANCH_PATH = f"repos/{REPO}/branches/main"
 RULES_PATH = f"repos/{REPO}/rules/branches/main?per_page=100&page=1"
-SEAMS = {**os.environ, "MEFOR_WAIT_PR_TEST_SEAMS": "1"}
 TIMEOUT = 120
+
+
+def seams() -> dict[str, str]:
+    """The test-seam environment, built at each launch rather than at import, so it carries what
+    the running test's fixtures set, such as tests/conftest.py's per-test pwsh startup cache. Do not
+    build it in a module- or session-scoped fixture: that runs before the per-test cache is set."""
+    return {**os.environ, "MEFOR_WAIT_PR_TEST_SEAMS": "1"}
+
 
 pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="the script runs under pwsh")
 
@@ -139,7 +146,7 @@ def wait_pr(
     until: str,
     plan: dict[str, list[Any]],
     *args: str,
-    env: dict[str, str] = SEAMS,
+    env: dict[str, str] | None = None,
     gh: str | None = None,
 ) -> Run:
     """Run the script with ``-Until until``; ``plan`` maps a REST path to its answers in order.
@@ -182,7 +189,7 @@ def wait_pr(
         capture_output=True,
         text=True,
         timeout=TIMEOUT,
-        env=env,
+        env=seams() if env is None else env,
         # A known, empty working directory: a program gh resolves relative names against it.
         cwd=tmp_path,
     )
@@ -1087,7 +1094,7 @@ def bind(
         else ["pwsh", "-NoProfile", "-File", str(SCRIPT), "-GhCommand", "no-such-gh", *args]
     )
     return subprocess.run(
-        cmd, capture_output=True, text=True, timeout=TIMEOUT, env=SEAMS, cwd=tmp_path
+        cmd, capture_output=True, text=True, timeout=TIMEOUT, env=seams(), cwd=tmp_path
     )
 
 
