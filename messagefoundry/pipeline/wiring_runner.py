@@ -3064,7 +3064,8 @@ class RegistryRunner:
         as it counts them; when it holds a NUL, which Postgres refuses (a summary no longer can,
         since ``summarize`` escapes each control character a hex escape decodes, vault BACKLOG
         #2823, so the check stays only as a backstop there); or when a summary is over
-        :attr:`_INJECT_SUMMARY_MAX_CHARS`. The widths apply on every backend, so an inject can store
+        :attr:`_INJECT_SUMMARY_MAX_CHARS` before its control escape, which is passed that cap and
+        writes a placeholder per control where escaping would pass it. The widths apply on every backend, so an inject can store
         ``None`` where a listener on SQLite or Postgres would keep a longer value.
 
         Those checks see a summary only after it is built, so its memory bound is taken first, from
@@ -3128,7 +3129,9 @@ class RegistryRunner:
                 return (
                     storable(peek.control_id, 256, utf16=True),
                     storable(peek.message_type, 64, utf16=True),
-                    storable(summarize(peek) or None, cap) if read_summary else None,
+                    # limit=cap holds the cap on the unescaped length: a summary whose control
+                    # escapes would lift it past the cap gets placeholders instead, and is kept.
+                    storable(summarize(peek, limit=cap) or None, cap) if read_summary else None,
                 )
 
             return await asyncio.to_thread(read)

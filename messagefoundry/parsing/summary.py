@@ -33,8 +33,12 @@ def _patient_name(peek: Peek) -> str | None:
     return family
 
 
-def summarize(peek: Peek) -> str:
-    """e.g. ``MRN 100001 · DOE, JANE`` (+ ``· Order 12345 · Acc 67890`` for ORM/ORU)."""
+def summarize(peek: Peek, *, limit: int | None = None) -> str:
+    """e.g. ``MRN 100001 · DOE, JANE`` (+ ``· Order 12345 · Acc 67890`` for ORM/ORU).
+
+    ``limit`` replaces the expansion budget's bound as the length the control escape may not lift
+    the summary past; past it each control is the placeholder U+FFFD, so the summary keeps its
+    unescaped length. A caller that stores a summary only up to a cap passes that cap."""
     parts: list[str] = []
 
     mrn = peek.field("PID-3.1")
@@ -55,5 +59,6 @@ def summarize(peek: Peek) -> str:
     # The escape writes six characters per control, so it is held to the bound the expansion budget
     # already sets on everything unescaped from this body: the raw text plus the fixed growth
     # allowance (enforce_expansion_budget). Past it each control becomes the placeholder U+FFFD.
-    limit = len(peek.raw) + DEFAULT_MAX_MESSAGE_BYTES
+    if limit is None:
+        limit = len(peek.raw) + DEFAULT_MAX_MESSAGE_BYTES
     return escape_control_chars(" · ".join(parts), limit=limit)

@@ -994,6 +994,19 @@ async def test_inject_stores_a_summary_an_escape_decoded_to_nul_escaped(
     assert await _inject_fields(engine, body) == ("MSG1", "ADT^A01", summary)
 
 
+async def test_inject_keeps_a_summary_its_control_escapes_would_lift_past_the_cap(
+    engine: Engine, tmp_path: Path
+) -> None:
+    # 1,000 SOH controls: about 1,004 characters before the escape, under the 4,096 cap, and
+    # about 6,000 after it. The cap is held on the unescaped length, so the summary is stored, each
+    # control written as the placeholder U+FFFD, rather than dropped to None.
+    body = f"MSH|^~\\&|S|F|R|RF|20260101||ADT^A01|MSG1|P|2.5.1\rPID|1||\\X{'01' * 1000}\\^^^H^MR\r"
+    engine.add_registry(_running_registry(tmp_path))
+    await engine.start()
+    _control_id, _message_type, summary = await _inject_fields(engine, body)
+    assert summary == "MRN " + "�" * 1000
+
+
 async def test_inject_drops_a_summary_escapes_expanded_and_keeps_the_other_labels(
     engine: Engine, tmp_path: Path
 ) -> None:
@@ -1150,7 +1163,7 @@ async def test_inject_survives_a_peek_fault_and_logs_no_body(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # RuntimeError is outside PEEK_READ_FAULTS, and its text carries the body, as a fault's may.
-    def fault(peek: Peek) -> str:
+    def fault(peek: Peek, *, limit: int | None = None) -> str:
         raise RuntimeError(f"fault over {ADT}")
 
     engine.add_registry(_running_registry(tmp_path))

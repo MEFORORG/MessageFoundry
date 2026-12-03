@@ -6780,8 +6780,14 @@ def _dryrun(args: argparse.Namespace) -> int:
                     # payloads — dryrun stdout is routinely piped to files/CI logs (review H-12).
                     "summary": result.summary if show_phi else None,
                     "handlers": result.handlers,
+                    # A delivery a live MLLP or TCP send would refuse stays listed, marked `refused`,
+                    # so --show-phi still shows the payload it refused (vault BACKLOG #2824).
                     "deliveries": [
-                        {"to": d.to, "payload": d.payload if show_phi else _redact_body(d.payload)}
+                        {
+                            "to": d.to,
+                            "payload": d.payload if show_phi else _redact_body(d.payload),
+                            "refused": d.refused,
+                        }
                         for d in result.deliveries
                     ],
                     # Destinations a Handler addressed that are present but NOT deployed (#233,

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import pytest
 
+from messagefoundry.api.field_authz import mask_for_display
 from messagefoundry.controlchars import escape_control_chars, has_control_char
 from messagefoundry.parsing.peek import DEFAULT_MAX_MESSAGE_BYTES, Peek
 from messagefoundry.parsing.summary import summarize
@@ -74,6 +75,16 @@ def test_over_the_limit_a_control_becomes_a_placeholder_and_values_stay_distinct
     assert summary.startswith("MRN 10�01 · ")
     assert escape_control_chars("10\x0001", limit=4) == "10�01"
     assert escape_control_chars("10\x0001", limit=4) != escape_control_chars("1001", limit=4)
+
+
+@pytest.mark.parametrize("value", ["\\X00\\ABC", "A\\X01\\BC", "AB\\X1F\\C"])
+def test_the_display_mask_shows_no_real_character_of_a_short_escaped_value(value: str) -> None:
+    """A four-character identifier is masked whole. Its stored escape makes it nine characters
+    long, and the mask must not then keep a tail of the value's real characters."""
+    summary = summarize(_peek(f"PID|1||{value}^^^H^MR||DOE^JANE"))
+    masked = mask_for_display(summary)
+    assert masked.startswith("MRN **** · ")
+    assert not any(ch in masked.split(" · ")[0] for ch in "ABC")
 
 
 def test_a_clean_summary_is_unchanged() -> None:

@@ -318,6 +318,9 @@ class DeliveryPreview:
     to: str
     payload: str
     is_passthrough: bool = False
+    # True when a live MLLP or TCP send would refuse this payload before any dial and dead-letter
+    # the row (vault BACKLOG #2824); the refusal itself is in the result's ``error``.
+    refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -1014,7 +1017,10 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
     (:func:`~messagefoundry.transports.mllp.check_mllp_frame`,
     :func:`~messagefoundry.transports.tcp.check_tcp_frame`). A batched MLLP outbound checks the
     member twice, as the live batch path refuses it: as it sits in the envelope, with no rewrite,
-    then after the delimiter rewrite the send applies to the whole envelope. Where a framing setting
+    then after the delimiter rewrite the send applies to the whole envelope. A shadow (``simulate``)
+    batch skips the second check, since live it never rewrites the envelope; the deployment-wide
+    ``[shadow].simulate_all_egress`` is a service setting the preview cannot see, so only the
+    outbound's own ``simulate`` counts here. Where a framing setting
     is an ``env()`` reference, only the more-than-one-``MSH`` refusal runs, since it reads no
     setting. A pass-through target, a non-framing outbound and a setting the constructor would
     refuse are not checked; the last fails ``check``'s connector build instead, so it is logged
@@ -1046,7 +1052,9 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
             )
             if oc.batch is not None:
                 check_mllp_frame(settings, delivery.payload, rewrite=False)
-            if oc.batch is None or rewrites:
+            # A shadow (simulate) batch never rewrites the envelope, so live refuses no member for
+            # the rewrite there, and neither does the preview.
+            if oc.batch is None or (rewrites and not bool(oc.simulate)):
                 check_mllp_frame(settings, delivery.payload, rewrite=True)
         else:
             check_tcp_frame(settings, delivery.payload)
@@ -1065,22 +1073,24 @@ def _frame_refusal(registry: Registry, delivery: DeliveryPreview) -> str | None:
 def _apply_frame_checks(
     registry: Registry, outcome: RouteOutcome
 ) -> tuple[RouteOutcome, MessageStatus, str | None]:
-    """``outcome`` less each delivery a live MLLP or TCP send would refuse (:func:`_frame_refusal`),
-    its preview disposition, and the refusals joined, or ``None`` when there are none (vault BACKLOG
-    #2824). Live, a refused row dead-letters while its siblings still deliver, and the message ends
-    ``ERROR``; so the siblings stay in the preview, and a refusal makes the disposition ``ERROR``
-    with this text as the result's ``error``."""
-    kept: list[DeliveryPreview] = []
+    """``outcome`` with each delivery a live MLLP or TCP send would refuse (:func:`_frame_refusal`)
+    marked :attr:`DeliveryPreview.refused`, its preview disposition, and the refusals joined, or
+    ``None`` when there are none (vault BACKLOG #2824). Live, a refused row dead-letters while its
+    siblings still deliver, and the message ends ``ERROR``; so the siblings stay in the preview, and
+    a refusal makes the disposition ``ERROR`` with this text as the result's ``error``. The refused
+    delivery stays in the preview too, so its transformed payload can still be shown."""
+    marked: list[DeliveryPreview] = []
     refusals: list[str] = []
     for delivery in outcome.deliveries:
         refusal = _frame_refusal(registry, delivery)
         if refusal is None:
-            kept.append(delivery)
+            marked.append(delivery)
         else:
+            marked.append(replace(delivery, refused=True))
             refusals.append(refusal)
     if not refusals:
         return outcome, disposition_for(outcome), None
-    return replace(outcome, deliveries=kept), MessageStatus.ERROR, "; ".join(refusals)
+    return replace(outcome, deliveries=marked), MessageStatus.ERROR, "; ".join(refusals)
 
 
 @dataclass(frozen=True)

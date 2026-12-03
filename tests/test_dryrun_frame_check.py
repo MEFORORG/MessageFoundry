@@ -46,10 +46,11 @@ def _registry(
     extra: tuple[str, ...] = (),
     batch: BatchConfig | None = None,
     content_type: ContentType = ContentType.HL7V2,
+    simulate: bool = False,
 ) -> Registry:
     """One inbound of ``content_type`` (MLLP for HL7, FILE otherwise), one outbound ``out`` of
-    ``out_type``, and a Handler sending ``payload`` there and ``ADT_A01`` to each name in ``extra``
-    (each a FILE outbound)."""
+    ``out_type`` (a shadow outbound when ``simulate``), and a Handler sending ``payload`` there and
+    ``ADT_A01`` to each name in ``extra`` (each a FILE outbound)."""
     reg = Registry()
     if content_type is ContentType.HL7V2:
         reg.add_inbound(
@@ -67,7 +68,11 @@ def _registry(
             )
         )
     settings = out_settings if out_settings is not None else {"host": "127.0.0.1", "port": 2600}
-    reg.add_outbound(OutboundConnection("out", ConnectionSpec(out_type, settings), batch=batch))
+    reg.add_outbound(
+        OutboundConnection(
+            "out", ConnectionSpec(out_type, settings), batch=batch, simulate=simulate
+        )
+    )
     for name in extra:
         reg.add_outbound(
             OutboundConnection(name, ConnectionSpec(ConnectorType.FILE, {"directory": "./out"}))
@@ -90,7 +95,7 @@ def test_mllp_frame_byte_is_refused_in_the_preview() -> None:
     assert result.error is not None
     assert "'out'" in result.error
     assert "MLLP" in result.error
-    assert result.deliveries == []
+    assert [(d.to, d.refused) for d in result.deliveries] == [("out", True)]
 
 
 def test_more_than_one_msh_is_refused_on_mllp() -> None:
@@ -149,7 +154,7 @@ def test_a_non_hl7_inbound_preview_reports_the_refusal() -> None:
     assert result.disposition is MessageStatus.ERROR
     assert result.error is not None
     assert "'out'" in result.error
-    assert result.deliveries == []
+    assert [(d.to, d.refused) for d in result.deliveries] == [("out", True)]
 
 
 def test_a_clean_payload_still_previews_as_delivered() -> None:
@@ -164,7 +169,35 @@ def test_a_sibling_delivery_is_kept_beside_the_refusal() -> None:
     ends ERROR; the preview lists the sibling and reports the refusal."""
     result = dry_run(_registry(FS_PAYLOAD, extra=("file_out",)), ADT_A01)
     assert result.disposition is MessageStatus.ERROR
-    assert [d.to for d in result.deliveries] == ["file_out"]
+    assert [(d.to, d.refused) for d in result.deliveries] == [
+        ("out", True),
+        ("file_out", False),
+    ]
+
+
+def test_a_refused_delivery_keeps_its_payload_in_the_preview() -> None:
+    """The refused delivery stays in the result, marked refused, so its transformed payload is
+    still there for ``--show-phi`` to print, as it was before the frame check refused it."""
+    result = dry_run(_registry(FS_PAYLOAD), ADT_A01)
+    [refused] = result.deliveries
+    assert refused.refused
+    assert refused.payload == FS_PAYLOAD
+
+
+def test_a_shadow_batch_is_not_refused_for_an_envelope_rewrite_it_never_does() -> None:
+    """Live, a shadow (simulate) batch checks each member with no rewrite and never rewrites the
+    envelope, so a payload only the rewrite refuses is PROCESSED there; the preview agrees. The
+    same outbound out of shadow rewrites the envelope and refuses it."""
+    settings = {"host": "127.0.0.1", "port": 2600, "encoding_characters": "#^~\\&"}
+    payload = ADT_A01 + "Z#1|x\r"  # a segment id holding the target field separator
+    batch = BatchConfig(max_count=10, max_wait_ms=100)
+    shadow = dry_run(_registry(payload, out_settings=settings, batch=batch, simulate=True), ADT_A01)
+    assert shadow.disposition is MessageStatus.RECEIVED
+    assert shadow.error is None
+    live = dry_run(_registry(payload, out_settings=settings, batch=batch), ADT_A01)
+    assert live.disposition is MessageStatus.ERROR
+    assert live.error is not None
+    assert "encoding-character override" in live.error
 
 
 def test_a_non_framing_outbound_is_not_checked() -> None:
