@@ -74,6 +74,10 @@ from messagefoundry.pipeline.ingress_guards import (
 from messagefoundry.pipeline.sandbox import SandboxMode, SandboxSession, run_sandboxed
 from messagefoundry.store import MessageStatus
 from messagefoundry.store.metadata import encode_reference_value
+from messagefoundry.store.reference_keys import (
+    ReferenceSnapshotRefused,
+    refuse_unstorable_reference_keys,
+)
 
 __all__ = [
     "DeliveryPreview",
@@ -680,6 +684,8 @@ def transform_one(
 #: The ``(set name, file path)`` pairs whose skip :func:`dry_run_reference_view` has already logged
 #: in this process; the path too, so another config's set of the same name still logs. A test resets it.
 _skipped_reference_sets_logged: set[tuple[str, str]] = set()
+#: The same, for a set whose keys every store backend refuses (BACKLOG #6613).
+_refused_reference_sets_logged: set[tuple[str, str]] = set()
 
 
 class _PreviewReferenceSet(Mapping[str, Any]):
@@ -715,8 +721,9 @@ def dry_run_reference_view(registry: Registry) -> dict[str, Mapping[str, Any]]:
     engine's reference cache returns (BACKLOG #1174): a TOML date is an ISO string in both. Each
     read decodes its own copy, as the engine's does (:class:`_PreviewReferenceSet`). A
     set the store would refuse to encode is omitted, as the live sync would refuse to commit it. So is
-    a set whose file did not load (vault BACKLOG #3340); both log a warning naming it, the second once
-    per set per process.
+    a set whose keys break a rule every store backend refuses (BACKLOG #6613), and a set whose file
+    did not load (vault BACKLOG #3340). Each logs a warning naming it; the last two log once per set
+    per process.
 
     Every call reads every file again. A caller previewing many messages against one graph, as
     ``check`` does, builds the view once and passes it to :func:`dry_run` as ``reference_view``
@@ -729,9 +736,19 @@ def dry_run_reference_view(registry: Registry) -> dict[str, Mapping[str, Any]]:
         if not isinstance(path, str):  # an env() ref — unresolved in a pure dry-run
             continue
         try:
+            rows = load_code_set(path)
+            refuse_unstorable_reference_keys(spec.name, rows)
             view[spec.name] = _PreviewReferenceSet(
-                {k: encode_reference_value(v) for k, v in load_code_set(path).items()}
+                {k: encode_reference_value(v) for k, v in rows.items()}
             )
+        except ReferenceSnapshotRefused as exc:
+            # BACKLOG #6613: every backend's write refuses this set, so the live sync never commits
+            # this content. Its text names the set, the rule and key ordinals, never a key, as the
+            # sync logs it. Once per set per process, as for a file that did not load below.
+            if (spec.name, path) not in _refused_reference_sets_logged:
+                _refused_reference_sets_logged.add((spec.name, path))
+                log.warning("dry-run: reference set skipped: %s", exc)
+            continue
         except CodeSetError:
             # A missing, malformed or unreadable file. Say so, or a later read of the set reports it
             # missing with nothing to say why. The set name only, never the loader's text: that can

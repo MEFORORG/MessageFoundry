@@ -145,7 +145,11 @@ from messagefoundry.connection_names import (
     is_connection_name,
     reference_record_name,
 )
-from messagefoundry.controlchars import scrub_control_chars, scrub_log_argument
+from messagefoundry.controlchars import (
+    has_lone_surrogate,
+    scrub_control_chars,
+    scrub_log_argument,
+)
 from messagefoundry.credential import QUALIFIED_CERT_NAME, unmatchable_san_reason
 from messagefoundry.exception_origin import (
     exception_chain,
@@ -6029,8 +6033,9 @@ class SetState:
             if "\x00" in text:
                 raise StateKeyError(f"SetState {name} must not contain U+0000 (NUL)")
             # NVARCHAR counts UTF-16 code units. ASCII is one unit per char, so the usual MRN-style
-            # key skips the encode. A strict encode refuses a lone surrogate (U+D800..U+DFFF): no
-            # backend stores one, and the backend's bind would raise it inside the handoff, a
+            # key skips the encode. A strict encode refuses any surrogate code point (U+D800..U+DFFF),
+            # a lone one or half of a pair held as two code points: no backend stores either, and
+            # the backend's bind would raise it inside the handoff, a
             # store error the runner retries rather than a content fault it dead-letters. A key
             # already over the limit in code points is refused unencoded: each is at least a unit,
             # so a huge content-derived key costs no copy.
@@ -6040,16 +6045,17 @@ class SetState:
             elif len(text) > STATE_KEY_MAX_UNITS:
                 field_units, at_least = len(text), "at least "
             else:
-                lone_surrogate = False
+                surrogate = False
                 try:
                     field_units = len(text.encode("utf-16-le")) // 2
                 except UnicodeEncodeError:
                     # Raised outside the handler: the encode error's `.object` is the whole key, so
                     # it must not ride the chain as __context__ (nor would `from None` stop that).
-                    lone_surrogate = True
-                if lone_surrogate:
+                    surrogate = True
+                if surrogate:
                     raise StateKeyError(
-                        f"SetState {name} must not contain a lone surrogate (U+D800..U+DFFF)"
+                        f"SetState {name} must not contain a surrogate code point (U+D800..U+DFFF);"
+                        " write a character beyond U+FFFF as one code point"
                     )
             if field_units > STATE_KEY_MAX_UNITS:
                 raise StateKeyError(
@@ -7620,6 +7626,27 @@ class Registry:
             self.handler_accepts[name] = accepts
 
     def add_reference(self, spec: ReferenceSpec) -> None:
+        # BACKLOG #6613: SQL Server pads a trailing space when it compares a set name (the `state`
+        # comment in store/sqlserver.py's _SCHEMA says why), so a set renamed from `npi` to `npi `
+        # across a reload would share the old set's stored rows there, where SQLite and Postgres
+        # keep them apart. This refusal comes first, so case_twins' trailing-space fold no longer
+        # sees a reference set name. Postgres text cannot hold U+0000, and no backend stores a
+        # surrogate code point. Refused on every backend, as SetState refuses such a key. A name
+        # that is not a string is left to graph_problems, as before.
+        if isinstance(spec.name, str):
+            if spec.name.endswith(" "):
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not end with a space"
+                )
+            if "\x00" in spec.name:
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not contain U+0000 (NUL)"
+                )
+            if has_lone_surrogate(spec.name):
+                raise WiringError(
+                    f"reference set {spec.name!r}: a set name must not contain a surrogate code"
+                    " point (U+D800..U+DFFF)"
+                )
         self._add(self.references, spec.name, spec, "reference set")
 
     def add_lookup(self, spec: DatabaseLookupSpec) -> None:
