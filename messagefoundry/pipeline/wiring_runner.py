@@ -8619,7 +8619,19 @@ class RegistryRunner:
         nothing: the rows stay in flight for the leader's recovery, as
         :meth:`_release_tail_on_stop` leaves its tail on a node that lost leadership, and the
         replacement runs at once. With ``NullCoordinator`` this node always leads and keeps no
-        epoch, so the re-pend is always sent."""
+        epoch, so the re-pend is always sent.
+
+        **Two cases are stated, not closed** (BACKLOG #5723, approval change 5). At
+        :data:`_WORKER_DEATH_LIMIT`, and on the ``may_write()`` false branch, the dead task's rows,
+        an escaped claim's ``refs`` included, are not re-pended and are not kept owed: the
+        replacement runs at once, so on a FIFO lane it can claim and deliver a later row while
+        they stay in flight (on the false branch, only where this node leads under a later lease,
+        since a claim on a node that does not lead is fenced). The recovery each relies on: at the death limit, the in-flight watch's
+        page on their claim age (:meth:`_check_inflight_strands`) and ``reset_stale_inflight`` at
+        the next start; on the false branch, the leader that took over, whose promotion recovery
+        or, on Postgres, lease reclaim re-pends another node's in-flight rows, and on a node that
+        regains leadership under a later lease, that watch and that reset again, since Postgres's
+        promotion recovery skips this node's own rows."""
         if dead is not None and (dead.ids or dead.refs):
             if dead.fence is not None and not dead.fence.may_write():
                 log.warning(
