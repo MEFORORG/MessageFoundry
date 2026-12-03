@@ -79,24 +79,51 @@ HUNG_GH_S = 100
 HUNG_TEST_TIMEOUT_S = 420  # one run of up to 120 s, and a sandbox setup measured at 210 s
 
 
-@pytest.mark.timeout(HUNG_TEST_TIMEOUT_S)
-def test_a_hung_read_reads_on_before_gh_answers(sb: Sandbox) -> None:
-    # The whole process, launch to exit. Bounded by gh's own hang and not by a guess at how fast
-    # the machine is: a script that waits for gh, or cannot exit until gh does, takes at least that.
-    sb.set_state(hang=HUNG_GH_S, variables={"MEFOR_AFK_KILL": "off"})
-    start = time.monotonic()
-    out, err = _status(sb, "-TimeoutSeconds", "1")
-    assert out == "ON"
-    assert "did not finish" in err
-    assert time.monotonic() - start < HUNG_GH_S
+def _room_beside_the_wait() -> int:
+    """The seconds the SessionStart hook's timeout leaves -Banner beside its own default wait."""
+    settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    (handler,) = [
+        h
+        for group in settings["hooks"]["SessionStart"]
+        for h in group["hooks"]
+        if any(str(a).endswith("scripts/coord/afk-kill.ps1") for a in h.get("args", []))
+    ]
+    assert "-TimeoutSeconds" not in handler["args"], "the hook no longer uses the default wait"
+    default = re.search(r"\[int\]\$TimeoutSeconds = (\d+)", KILL.read_text(encoding="utf-8"))
+    assert default, "afk-kill.ps1 states no default -TimeoutSeconds"
+    return int(handler["timeout"]) - int(default[1])
+
+
+@pytest.mark.timeout(720)  # five runs of up to HUNG_GH_S each, and the sandbox setup
+def test_a_hung_read_reads_on_before_the_hook_would_be_killed(sb: Sandbox) -> None:
+    """A cold process, launch to exit, fits the room its hook leaves; past it no banner prints.
+
+    An intermittent overrun can still pass, because a run over the limit is tried again.
+    """
+    limit = 1 + _room_beside_the_wait()
+    took: list[float] = []
+    for n in range(5):
+        # Its own state file, so a gh left over from an earlier run cannot write this one's.
+        sb.state_path = sb.state_path.with_name(f"gh-state-hung-{n}.json")
+        sb.set_state(hang=HUNG_GH_S, variables={"MEFOR_AFK_KILL": "off"})
+        start = time.monotonic()
+        out, err = _status(sb, "-TimeoutSeconds", "1")
+        took.append(time.monotonic() - start)
+        assert out == "ON"
+        assert "did not finish" in err
+        assert took[-1] < HUNG_GH_S, took
+        if took[-1] < limit:
+            break
+    assert min(took) < limit, took
 
 
 @pytest.mark.timeout(HUNG_TEST_TIMEOUT_S)
 def test_a_hung_read_waits_about_as_long_as_it_was_asked_to(sb: Sandbox) -> None:
     # Timed inside one pwsh, so its launch, the largest cost on a loaded machine, is not counted.
     # Load only adds time, so the script is called until one call is quick enough, up to 5 times. A
-    # script that always waits too long has no quick call; one that does so only sometimes can pass
-    # here, and is caught above only if it outlasts gh.
+    # script that waits too long in every call has no quick one. One that does so in some calls can
+    # pass here, even if its first call in every process is slow; only the cold runs above catch
+    # that, and only where no cold run is under their limit.
     sb.set_state(hang=HUNG_GH_S, variables={"MEFOR_AFK_KILL": "off"})
     script = str(sb.repo / KILL.relative_to(ROOT)).replace("'", "''")
     command = (
