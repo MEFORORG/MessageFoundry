@@ -13325,12 +13325,15 @@ def _alert_refused_service_bind(plan: ReconcilePlan, sink: AlertSink) -> None:
     pages as misconfigured. Two pages for one fault is the accepted cost. Its inverse is
     ``plan.service_bind_clear`` (``AuthService._note_service_bind``)."""
     if plan.refused_bind:
-        sink.ad_reconcile_aborted(
-            _SERVICE_BIND_ALERT_SOURCE,
-            reason=MISCONFIGURED_ABORT,
-            probed=plan.asked,
-            detail=_SERVICE_BIND_ALERT_TEXT,
-        )
+        try:
+            sink.ad_reconcile_aborted(
+                _SERVICE_BIND_ALERT_SOURCE,
+                reason=MISCONFIGURED_ABORT,
+                probed=plan.asked,
+                detail=_SERVICE_BIND_ALERT_TEXT,
+            )
+        except Exception:  # noqa: BLE001 - a sink that breaks its never-raise contract
+            _log.exception("directory reconcile: the refused service bind alert failed to emit")
 
 
 def _alert_paging_refusals(plan: ReconcilePlan, sink: AlertSink) -> None:

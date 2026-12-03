@@ -1041,8 +1041,8 @@ it still counts toward the lasting outage's instance and each account's unreache
 and a bind refused with one of the codes above still raises the `directory-reconciler-misconfigured`
 instance. So one fault can page twice. Until a run of invalidCredentials passes reaches
 `ad_reconcile_outage_passes`, this page is raised alone, from the first such pass. It carries no
-audit row of its own; the pass's own rows, such as `auth.ad_reconcile_skipped` on an outage pass,
-are the record.
+audit row of its own; an outage pass still writes `auth.ad_reconcile_skipped`, but a pass that also
+got an answer for another account can write no audit row at all.
 
 The `directory-reconciler-service-bind` instance resolves on a pass that met no refused service bind
 and reached the directory, by the outage's test below, if a pass of this engine process paged it,

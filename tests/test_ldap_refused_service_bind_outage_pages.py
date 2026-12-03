@@ -14,6 +14,7 @@ own page is added on top of these and must take none of them away.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable
 from typing import Any
@@ -26,7 +27,7 @@ from ldap3.core.results import (
 )
 
 from messagefoundry.api.app import _OUTAGE_ALERT_SOURCE as _OUTAGE
-from messagefoundry.api.app import _UNREACHED_ALERT_SOURCE
+from messagefoundry.api.app import _UNREACHED_ALERT_SOURCE, _alert_reconcile_plan
 from messagefoundry.auth import ldap as ldap_module
 from messagefoundry.auth.ldap import LdapReferralError
 from messagefoundry.auth.service import AuthService
@@ -223,3 +224,54 @@ async def test_a_long_cooldown_does_not_hold_back_the_outage_page(
             await _settle(sink)
         await _drain(sink)
         assert len(_pages(transport, _OUTAGE)) == 1, "the cooldown held back the outage page"
+
+
+class _RaisingOnServiceBindSink(NotifierAlertSink):
+    """A sink that breaks its never-raise contract on the refused service bind's page only. The
+    source is spelled out rather than imported, so this file still runs on the engine from before
+    BACKLOG #8161, where nothing pages under it."""
+
+    def ad_reconcile_aborted(self, name: str, *, reason: str, probed: int, detail: str) -> None:
+        if name == "directory-reconciler-service-bind":
+            raise RuntimeError("synthetic sink fault")
+        super().ad_reconcile_aborted(name, reason=reason, probed=probed, detail=detail)
+
+
+async def test_a_sink_raising_on_the_service_bind_page_still_clears_the_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """49 for K passes pages the outage. The next pass reaches the directory for one account while
+    the other's bind is still refused, so it clears the outage and also pages the refused bind. A
+    sink that raises on that page must not cost the clear, which resolves the outage's instance."""
+    names = ["user00", "user01"]
+    settings = {"ad_reconcile_outage_passes": K}
+    async with _signed_in_estate(monkeypatch, names, **settings) as (_d, service, store, _t):
+        directory = _Directory(service, monkeypatch)
+        transport = _RecordingTransport("t")
+        sink = _RaisingOnServiceBindSink([transport], store=store, realert_seconds=0.0)
+
+        async def lifespan_pass() -> Any:
+            # As the API lifespan task runs a pass: a sink fault is logged, never raised out.
+            plan = await service.reconcile_directory_sessions()
+            with contextlib.suppress(RuntimeError):
+                _alert_reconcile_plan(plan, service, sink)
+            return plan
+
+        try:
+            directory.everyone = _refused_bind
+            for _ in range(K):
+                await lifespan_pass()
+            await _settle(sink)
+            directory.everyone = None
+            directory.refusal["user00"] = _refused_bind
+            back = await lifespan_pass()
+            assert back.outage_clear
+        finally:
+            await _settle(sink)
+        await _drain(sink)
+        assert len(_pages(transport, _OUTAGE)) == 1
+        open_now = {
+            (i.event_type, i.connection)
+            for i in await store.list_active_alert_instances(allowed_channels=None)
+        }
+        assert ("ad_reconcile_aborted", _OUTAGE) not in open_now, "the outage's clear was lost"
