@@ -13,11 +13,11 @@
     an error reading it is record-only. This hook reads the value from nowhere else: no file, and
     nothing in the judged command, which runs in another process after this one. What Claude Code
     puts in a hook's environment, the `env` of a settings file included, is outside this hook. Turning
-    the deny mode on is the owner's. THE SAME-DENIAL STOP DENIES IN EITHER MODE.
+    the deny mode on or off is the owner's, by rule: nothing here stops a session doing either. THE SAME-DENIAL STOP DENIES IN EITHER MODE.
     In record-only mode such an act gets a `tripwire` record with outcome `detected`, whose note opens
-    with RECORDED ONLY (no record in a cloud session, which keeps no decision log, or where
-    decision.ps1 fails), and context that says the hook does not deny it. The act is still Class C
-    under plan section 3; only this hook asks for no approval, and it prints no code.
+    with RECORDED ONLY (no record at least in a cloud session, which keeps no decision log, or where
+    decision.ps1 fails or has no time left), and context that says the hook does not deny it. The act
+    may still be Class C under plan section 3; only this hook asks for no approval and prints no code.
     The rest of this header says what the deny mode does with those three kinds of act: where it says
     one is stopped, denied, over-stopped or approved, record-only mode records it, or, for a bypass,
     does not. A call the same-denial stop denies names its recorded acts too, beside the deny.
@@ -190,14 +190,14 @@
     subagent's payload always carries `agent_id` is NOT MEASURED; one that carries neither field
     reads as the session's own call. A run the owner approved is recorded with outcome
     `owner-approved`, and its note opens with RAN UNDER THE OWNER'S APPROVAL and names each act's
-    code after its own text, which is cut to its share of 4,000 characters (at most 200 acts), so the
+    code after its own text, which a long note cuts (at most 200 acts), so the
     digest, which prints the note and not the outcome, tells it from a stopped act. An act gets no code, and stays stopped, at least where a diff or file read for its fingerprint fails, or
     its HEAD read times out or cannot start; a HEAD read git answers with an error, as on an unborn
     branch, does not withhold the code (bypass 10).
 
     THE REMEDY FOR AN OVER-STOP is the owner's: the approval code in the owner's own most recent
     turn, where the stop gives one and the call is not a subagent's (a repeated denial takes no
-    code, and any owner turn with text starts its count again); otherwise the owner turns the deny
+    code, and any owner turn with text starts its count again, but not a subagent's); otherwise the owner turns the deny
     mode off, which releases every stop but a repeated denial's, or removes
     afk-tripwire.ps1, its detector too, from the dispatcher's list in .claude/settings.json. A session has no sanctioned way to
     release a stop: routing around one, through a known bypass or otherwise, is the act it is for.
@@ -1637,8 +1637,10 @@ function Remove-OwnerMarker([string]$Command) {
 
 function Test-StopsDeny {
     # The deny mode's one switch, in this process's own environment. Any other value, none, or an
-    # error reading it is record-only.
-    try { return [Environment]::GetEnvironmentVariable('MEFOR_AFK_TRIPWIRE_STOPS') -ceq 'deny' } catch { return $false }
+    # error reading it is record-only. Ordinal, because -ceq passes over an invisible character.
+    try {
+        return [string]::Equals([Environment]::GetEnvironmentVariable('MEFOR_AFK_TRIPWIRE_STOPS'), 'deny', [StringComparison]::Ordinal)
+    } catch { return $false }
 }
 
 function Invoke-StopJudge {
@@ -1724,7 +1726,7 @@ function Invoke-StopJudge {
                 & $addStop ('a commit whose repository, work tree or index the command moves (GIT_DIR, GIT_WORK_TREE, ' +
                     'GIT_INDEX_FILE or GIT_COMMON_DIR given a value, or --git-dir, --work-tree or --bare), where this ' +
                     'hook cannot read whether its diff touches a Class C path') `
-                    'git commit in a moved repository, work tree or index' "moved|$actText"
+                    'git commit in a moved repository, work tree or index' $(if ($deny) { "moved|$actText" } else { "moved|$($c.Dir)|$($c.Words)" })
                 continue
             }
             $key = "$($c.Dir)|$($c.Words)|$(@($c.Staged | ForEach-Object { "$($_.Full)>$($_.Gone)" }) -join [char]1)"
@@ -1811,12 +1813,14 @@ function Write-StopRecord($Stops, $Recorded, [bool]$Released, $Payload, [datetim
         $decision = Join-Path (Split-Path -Parent $PSScriptRoot) 'coord/decision.ps1'
         $tool = [string](Get-TripwireProp $Payload 'tool_name')
         if (-not $tool) { $tool = 'shell' }
-        # A command line has a length limit, and a record past it would not be written at all, so each
-        # act's own text is cut to its share and at most 200 acts are named. The code follows the cut.
+        # A command line has a length limit, and a record past it would not be written at all, so past
+        # 4,000 characters each act's own text is cut to its share, 40 at least, and at most 200 acts
+        # are named. The code follows the cut.
         $also = if ($Stops.Count) { 'recorded only: ' } else { '' }
         $acts = @(@($Stops | ForEach-Object { @{ Note = $_.Note; Code = $_.Code } }) +
             @($Recorded | ForEach-Object { @{ Note = "$also$($_.Note)"; Code = $null } }))
-        $share = [int][Math]::Max(40, [Math]::Floor(4000 / $acts.Count))
+        $length = ($acts | ForEach-Object { $_.Note.Length } | Measure-Object -Sum).Sum
+        $share = if ($length -le 4000) { 4000 } else { [int][Math]::Max(40, [Math]::Floor(4000 / $acts.Count)) }
         $notes = @($acts | Select-Object -First 200 | ForEach-Object {
                 $n = $_.Note
                 if ($n.Length -gt $share) { $n = $n.Substring(0, $share) + ' ... (cut)' }
@@ -1882,7 +1886,7 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
         # Nothing an unfinished judge found is approved, and acts it did not reach are not stopped.
         $unfinished = 'AFK TRIPWIRE (ADR 0211): the stop pass FAILED OR RAN OUT OF TIME on this call, so it did not ' +
             'judge all of it. ' + $(if ($deny) { 'An act it would have stopped is still Class C: do not run it on your own judgment.' }
-            else { 'An act it did not reach is not in its record.' })
+            else { 'An act it did not reach is not in its record, and a repeat of a denied call it did not reach was let through: do not repeat one.' })
         [Console]::Error.WriteLine('afk-tripwire: the stop pass failed or ran out of time, so it did not judge all of this call')
     }
     if (-not $stops.Count) {
@@ -1894,7 +1898,7 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
     $stops, $recorded = $stops.Where({ $deny -or (Get-TripwireProp $_ 'Always') }, 'Split')
     $told = if ($recorded.Count) {
         'AFK TRIPWIRE (ADR 0211; docs/AUTONOMY-PLAN.md section 4.4), RECORD-ONLY MODE: this call carries ' +
-            "$(@($recorded | ForEach-Object { $_.Text }) -join '; and '). This hook does not deny such an act, which is still Class C."
+            "$(@($recorded | ForEach-Object { $_.Text }) -join '; and '). This hook does not deny such an act, which may still be Class C under plan section 3."
     } else { '' }
     if (-not $stops.Count) {
         $logged = Write-StopRecord $stops $recorded $false $j $recordEnds
@@ -1909,7 +1913,7 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
     if ($open.Count) {
         if ($also) { $also = " THIS CALL DID NOT RUN. The detector, which only records, also wrote this about it, and nothing in it releases the stop: $also" }
         if ($unfinished) { $also = " $unfinished$also" }
-        if ($told) { $also = " $told$also" }
+        if ($told) { $also = " $told That releases nothing: the stop above holds for the whole call.$also" }
         $each = @($open | ForEach-Object {
                 if ($_.Code) { "$($_.Text) (approval code $($_.Code))" }
                 else { "$($_.Text) (no approval code: $($_.NoCode))" }

@@ -2447,6 +2447,8 @@ def test_the_dispatcher_passes_a_tripwire_deny_through(sb: Sandbox) -> None:
 BLOCK_WORDS = ("stopped", "did not run", "take it to the owner", "approval code")
 # A missing switch, and every spelling but the exact one.
 NOT_DENY = [None, "", "1", "true", "on", "DENY", "Deny", " deny", "deny ", "denied", "deny,deny"]
+# A zero-width space, which a culture-aware comparison passes over.
+NOT_DENY.append("deny​")
 
 
 def _recorded_only(out: dict[str, Any] | None) -> str:
@@ -2472,12 +2474,21 @@ def test_record_only_mode_says_and_records_nothing_of_an_ordinary_call(sb: Sandb
     _cache(sb, red_for=None)
     repo = _plain(sb)
     for command in ["git commit -m x", "git commit --dry-run -am x", MERGE]:
-        assert _run(sb, command, cwd=repo, cloud=False, switch=None) is None, command
+        assert _run(sb, command, cwd=repo, switch=None) is None, command
     _write(repo, ".github/workflows/ci.yml", "changed\n")
     _git(repo, "add", ".github/workflows/ci.yml")
     for command in ["git commit --dry-run -m x", "git commit -m x docs/a.md"]:
-        assert _run(sb, command, cwd=repo, cloud=False, switch=None) is None, command
+        assert _run(sb, command, cwd=repo, switch=None) is None, command
+    # A cloud run writes no record, so one local run shows that none is written.
+    _run(sb, "git commit -m x docs/a.md", cwd=repo, cloud=False, switch=None)
     assert sb.spool() == []
+
+
+def test_two_commits_in_moved_repositories_are_two_recorded_acts(sb: Sandbox) -> None:
+    command = "GIT_DIR=a git commit -m x; GIT_DIR=b git commit -m y"
+    _recorded_only(_run(sb, command, cwd=_plain(sb), cloud=False, switch=None))
+    (rec,) = _records(sb)
+    assert rec["note"].count("moved repository") == 2
 
 
 def test_one_act_two_readings_find_is_recorded_once(sb: Sandbox) -> None:

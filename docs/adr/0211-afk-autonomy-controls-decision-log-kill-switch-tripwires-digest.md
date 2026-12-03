@@ -648,9 +648,10 @@ moved repository and a merge onto a red `main` are recorded with outcome `detect
 **The deny mode.** Those three are denied too only when the hook's own process environment holds
 `MEFOR_AFK_TRIPWIRE_STOPS` with the exact value `deny`. Missing, any other value or an error means
 record-only. The hook reads the value from no file, and the judged command, which runs after the
-hook in another process, cannot set it for its own call. A settings file's `env` block is how Claude
-Code can put it in that environment, and nothing here stops a session from editing one: that turning
-the mode on is the owner's is a rule, not a control. The Lander decided record-only under the
+hook in another process, cannot set it for its own call. Claude Code can put it in that
+environment at least from a settings file's `env` block or from its own environment, and nothing
+here stops a session from editing one: that turning the mode on or off is the owner's is a rule, not
+a control. The Lander decided record-only under the
 owner's delegation of 2026-11-29; the question (*"does this merge with a live deny of Class C
 commits?"*), the options and the reasons are in the Lander's hold on PR 3599 at `6328f13ea65`. One
 reason is that a live stop leaves a subagent's stopped commit with no approval path. The
@@ -712,7 +713,7 @@ payload always carries `agent_id` is not measured. An approved run is recorded w
 
 **The remedy for an over-stop is the owner's:** the approval code in the owner's own most recent
 turn, where the stop gives one and the call is not a subagent's (a repeated denial takes no code,
-and any owner turn with text starts its count again); otherwise the owner turns the deny mode off,
+and any owner turn with text starts its count again, but not a subagent's); otherwise the owner turns the deny mode off,
 which releases every stop but a repeated denial's, or removes
 `afk-tripwire.ps1` from the shell-guard dispatcher's list in `.claude/settings.json`. A session has no sanctioned way to
 release a stop: routing around one, through a known bypass or otherwise, is the act it is for.
