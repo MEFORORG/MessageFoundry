@@ -4190,22 +4190,40 @@ amendment to the Outage row of
 [ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md).
 
 **A stamped session whose revoke does not land resolves nothing in the engine process that asked
-(BACKLOG #8289).** The revokes covered are the stamped ones `AuthService._revoke_stamped_shielded`
-asks the store for: at least a stamp window's revoke of the hash a ceremony stamped, the revoke by
-the rotation or its lapse check on an Unverifiable answer, and the revoke of a rotated session that
-is never handed back after a raise (the paragraph *When the rotated session stays live* below).
-Before each such revoke the engine records the hash in memory. The record ends when that revoke, or
-the engine's own retry below, lands, or after one absolute session lifetime (`[auth].session_absolute_hours`), whichever comes
-first, so a refusal, any other exception and a cancel all leave it recorded. A rotation that re-keys
-a recorded hash carries the record to the new hash. From then on that process resolves the token to
-no session without reading its row, and asks the store to revoke it again each time the token is
-presented, until that lands. This covers a re-auth whose stamp write committed and then raised while
-every later write was refused, which otherwise left the old token live, stamped and unrotated.
+(BACKLOG #8289).** The revokes covered are at least these. First, the stamped ones
+`AuthService._revoke_stamped_shielded` asks the store for: a stamp window's revoke of the hash a
+ceremony stamped, the revoke by the rotation or its lapse check on an Unverifiable answer, and
+`AuthService._revoke_rotated_shielded`'s revoke of a rotated session that is never handed back,
+after `verify_mfa`'s refused success write (BACKLOG #5782) or a raise or cancel between the
+rotation and its return in `AuthService._elevated_hash` or in `confirm_mfa_enrollment` (BACKLOG
+#8156). Second, the revoke after a lapse-check read, a load or a re-key in the rotation that the
+store or a Vault Transit Outage refused, when the ceremony's stamp window stamped that session's
+hash. Before each such revoke the engine records the hash in memory. The record
+stops refusing the token when that revoke, or the engine's own retry below, lands, or after one
+absolute session lifetime (`[auth].session_absolute_hours`), whichever comes first, so a refusal,
+any other exception and a cancel all leave it recorded. From then on that process resolves the
+token to no session without reading its row, and asks the store to revoke it again each time the
+token is presented, until that lands. This covers a re-auth whose stamp write committed and then
+raised while every later write was refused, and a clean stamp followed by a refused rotation step
+and a refused revoke; each otherwise left the old token live, stamped and unrotated.
 
-Other revokes are not covered, at least: the revoke after a refused lapse-check read, a refused
-load or a refused re-key in the rotation, where a stamp that landed cleanly and a refused revoke
-leave the old token live, stamped and unrotated, as on the code before this change; the revoke of a
-row that fails its seal; and the post-commit revokes of vault BACKLOG #3023. The record is
+A rotation that re-keys a recorded hash carries the record to the new hash and hands back no
+token: it asks the store to revoke the new hash at once, and once more if that is refused, keeps
+the record on it unless one lands, and the ceremony answers that the session was lost. Its
+`auth.session_rotation_failed` row, of reason `revoke_owed`, says whether the revoke landed; it is
+written best effort, and a cancel that lands during the revoke propagates with no row. A re-auth
+then runs no BACKLOG #5900
+clear and writes no `auth.reauth` row that reads as a success. A ceremony that writes success rows
+before its rotation has already written them, at least the passkey assertion's
+`auth.webauthn_verified` row and its login-success record.
+
+Other revokes are not covered, at least: the revoke after a refused rotation step on a session
+whose ceremony had no stamp window, or whose window stamped no hash; a load or re-key in the
+rotation that raises anything else, or is cancelled, after the lapse check, where the stamp window
+has closed and the hash is not recorded; the re-auth's own revoke of a
+rotated session it will not hand back after its clear or its `auth.reauth` row raises (BACKLOG
+#5900); the revoke of a row that fails its seal; and the post-commit revokes of vault BACKLOG
+#3023. The record is
 process-local: a restart forgets it, and another process serving the API never saw it, so until the
 store revoke lands the row stays live there until at least its own timers end it. The store is
 asked again only when the token is presented, so in the process that holds the record too the row

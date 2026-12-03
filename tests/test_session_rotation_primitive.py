@@ -263,10 +263,72 @@ async def test_a_rotation_the_store_refuses_fails_closed_and_revokes_the_old_tok
 async def test_a_refused_rotation_still_fails_closed_when_the_revoke_is_refused_too(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """RED when: a second refusal, on the revoke, escapes the elevation or is recorded as a revoke.
+    """RED when: a second refusal, on the revoke, escapes the elevation or is recorded as a revoke,
+    or, after a clean stamp, leaves the stamped old token resolving (BACKLOG #8289).
 
-    The test above shows the revoke normally lands. Here it cannot, so the old session stays live,
-    and the audit row says so rather than claiming a revoke that never happened."""
+    The test above shows the revoke normally lands. Here a ceremony's stamp lands cleanly in its
+    stamp window and then the re-key and every revoke are refused. The audit row says the revoke
+    did not land rather than claiming one that never happened, and the stamped hash is recorded as
+    owed, so the old token is refused on its next presentation though its store row stays live."""
+    service, token = await _service_and_token(engine)
+    old_hash = hash_token(token)
+    async with service._stamp_to_rotation(ceremony="mfa_verify", actor="rot", client=None):
+        async with service._sealed_stamp(old_hash):
+            await service.store.mark_session_reauthed(old_hash, client=None)
+        await _refuse_rotation(service, monkeypatch)
+
+        async def revoke_refused(token_hash: str, *, now: float | None = None) -> None:
+            raise StoreAcquireTimeout("sqlserver: store pool acquire timed out after 30s")
+
+        monkeypatch.setattr(service.store, "revoke_session", revoke_refused)
+
+        elevation = await service._elevated(token, ceremony="mfa_verify", actor="rot")
+
+    assert elevation.session_lost is True and elevation.token is None
+    row = await service.store.get_session(old_hash)
+    assert row is not None and row.revoked_at is None, "the refused revoke did not hold the row"
+    assert old_hash in service._revokes_owed, "the refused stamped revoke was not recorded"
+    assert await service.identity_for_token(token) is None, "the stamped old token still resolves"
+    assert await _rotation_failures(service) == [
+        {"ceremony": "mfa_verify", "reason": "store_error", "revokes_landed": False}
+    ]
+
+
+async def test_a_refused_load_after_a_clean_stamp_owes_the_revoke_the_store_refused(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED when: the rotation's load branch stops recording the stamped hash as owed (BACKLOG
+    #8289). The lapse check passes, the rotation's own load is refused, and so is the revoke."""
+    service, token = await _service_and_token(engine)
+    old_hash = hash_token(token)
+
+    async def not_lapsed(token_hash: str, *, ceremony: str, client: str | None) -> bool:
+        return False
+
+    async def refused(*args: object, **kwargs: object) -> None:
+        raise StoreAcquireTimeout("sqlserver: store pool acquire timed out after 30s")
+
+    async with service._stamp_to_rotation(ceremony="mfa_verify", actor="rot", client=None):
+        async with service._sealed_stamp(old_hash):
+            await service.store.mark_session_reauthed(old_hash, client=None)
+        monkeypatch.setattr(service, "_rotation_lapsed", not_lapsed)
+        monkeypatch.setattr(service.store, "get_session", refused)
+        monkeypatch.setattr(service.store, "revoke_session", refused)
+        elevation = await service._elevated(token, ceremony="mfa_verify", actor="rot")
+
+    assert elevation.session_lost is True and elevation.token is None
+    assert old_hash in service._revokes_owed, "the refused load's revoke was not recorded"
+    assert await service.identity_for_token(token) is None, "the stamped old token still resolves"
+    assert await _rotation_failures(service) == [
+        {"ceremony": "mfa_verify", "reason": "store_error", "revokes_landed": False}
+    ]
+
+
+async def test_control_a_refused_rotation_with_no_stamp_window_records_no_debt(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control for the two tests above: with no stamp window, a refused re-key and a refused
+    revoke record nothing as owed (BACKLOG #8289 covers the stamped case only)."""
     service, token = await _service_and_token(engine)
     await _refuse_rotation(service, monkeypatch)
 
@@ -274,11 +336,11 @@ async def test_a_refused_rotation_still_fails_closed_when_the_revoke_is_refused_
         raise StoreAcquireTimeout("sqlserver: store pool acquire timed out after 30s")
 
     monkeypatch.setattr(service.store, "revoke_session", revoke_refused)
-
     elevation = await service._elevated(token, ceremony="mfa_verify", actor="rot")
 
     assert elevation.session_lost is True and elevation.token is None
-    assert await service.identity_for_token(token) is not None, "the flag would be untrue"
+    assert service._revokes_owed == {}, "an unstamped refused revoke was recorded"
+    assert await service.identity_for_token(token) is not None, "the unstamped path changed"
     assert await _rotation_failures(service) == [
         {"ceremony": "mfa_verify", "reason": "store_error", "revokes_landed": False}
     ]

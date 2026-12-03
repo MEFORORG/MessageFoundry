@@ -15,6 +15,8 @@ All credentials here are synthetic.
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any
 
 import pytest
@@ -245,29 +247,184 @@ async def test_a_revoke_owed_while_the_read_is_in_flight_still_refuses(
         await store.close()
 
 
-async def test_a_debt_recorded_while_a_rotation_waits_moves_to_the_new_hash(
+def _owe_during_rekey(service: AuthService, store: MessageStore, monkeypatch: Any) -> list[str]:
+    """Record the debt after the rotation's load and before its re-key; returns the new hashes the
+    re-key was asked to write."""
+    real_rotate = store.rotate_session
+    new_hashes: list[str] = []
+
+    async def owed_meanwhile(h: str, *args: Any, **kwargs: Any) -> Any:
+        service._owe_revoke(h)
+        new_hashes.append(kwargs["new_token_hash"])
+        return await real_rotate(h, *args, **kwargs)
+
+    monkeypatch.setattr(store, "rotate_session", owed_meanwhile)
+    return new_hashes
+
+
+async def test_a_debt_recorded_while_a_rotation_waits_ends_the_rotated_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A rotation that loaded the session before the hash was owed, and re-keys it after, carries
-    the debt to the new hash, so the stamped row does not live on unowed under the new one."""
+    """A rotation that loaded the session before the hash was owed, and re-keys it after, hands
+    back no token: the debt moves to the new hash, whose revoke is asked at once, and once that
+    lands the debt is dropped and the stamped row does not live on under the new hash."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        old_hash = hash_token(token)
+        new_hashes = _owe_during_rekey(service, store, monkeypatch)
+        assert await service._rotate_session_token(token) is None, "a dead token was handed back"
+        assert len(new_hashes) == 1, "the setup did not re-key"
+        assert old_hash not in service._revokes_owed
+        assert new_hashes[0] not in service._revokes_owed, "a landed revoke left the debt"
+        row = await store.get_session(new_hashes[0])
+        assert row is not None and row.revoked_at is not None, "the re-keyed row was left live"
+        assert await store.list_sessions(identity.user_id) == []
+    finally:
+        await store.close()
+
+
+async def test_a_moved_debt_whose_revoke_is_refused_stays_owed_on_the_new_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As above, with the new hash's revoke refused: no token, and the debt stays on the new hash,
+    so the re-keyed row is refused in this process though the store holds it live."""
     store = await MessageStore.open(":memory:")
     try:
         service, _identity, token = await _setup(store)
-        old_hash = hash_token(token)
-        real_rotate = store.rotate_session
+        new_hashes = _owe_during_rekey(service, store, monkeypatch)
 
-        async def owed_meanwhile(h: str, *args: Any, **kwargs: Any) -> Any:
-            service._owe_revoke(h)  # recorded after the rotation's load, before its re-key
-            return await real_rotate(h, *args, **kwargs)
+        async def revoke_refused(*args: Any, **kwargs: Any) -> None:
+            raise OSError("synthetic store refusal")
 
-        monkeypatch.setattr(store, "rotate_session", owed_meanwhile)
-        new_token = await service._rotate_session_token(token)
-        assert new_token is not None, "the setup did not rotate"
-        assert old_hash not in service._revokes_owed
-        assert hash_token(new_token) in service._revokes_owed, "the debt stayed on the old hash"
-        assert await service.identity_for_token(new_token) is None
-        row = await store.get_session(hash_token(new_token))
-        assert row is not None and row.revoked_at is not None, "the re-keyed row was left live"
+        monkeypatch.setattr(store, "revoke_session", revoke_refused)
+        assert await service._rotate_session_token(token) is None, "a dead token was handed back"
+        assert len(new_hashes) == 1, "the setup did not re-key"
+        assert new_hashes[0] in service._revokes_owed, "the refused revoke dropped the debt"
+        row = await store.get_session(new_hashes[0])
+        assert row is not None and row.revoked_at is None, "the refusal did not hold the row"
+    finally:
+        await store.close()
+
+
+async def test_a_reauth_whose_debt_moved_reports_no_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-auth whose debt moved to the rotated hash answers ``session_lost`` with no token, does
+    not run the BACKLOG #5900 clear, and writes no ``auth.reauth`` row that reads as a success."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        before = len(await service.security_events_for("bob"))
+        new_hashes = _owe_during_rekey(service, store, monkeypatch)
+        out = await service.reauth(identity, GOOD, token=token, client="10.0.0.4")
+        assert len(new_hashes) == 1, "the setup did not re-key"
+        assert out.session_lost and not out.ok and out.token is None
+        user = await store.get_user("u-bob")
+        assert user is not None
+        failures = user.failed_attempts + user.second_step_failed_attempts
+        assert failures >= SUSPICIOUS_LOGIN_FAILURE_THRESHOLD, "the #5900 clear ran"
+        # Newest first, so the rows this re-auth wrote are the head of the list.
+        events = (await service.security_events_for("bob"))[: -before or None]
+        assert not any(e["action"] == "auth.login_after_failures" for e in events)
+
+        def rows(action: str) -> list[dict[str, Any]]:
+            return [json.loads(str(e["detail"])) for e in events if e["action"] == action]
+
+        reauths = rows("auth.reauth")
+        assert reauths, "the re-auth wrote no auth.reauth row"
+        assert all(d["session_lost"] is True for d in reauths), (
+            "an auth.reauth row reads as a success"
+        )
+        assert rows("auth.session_rotation_failed") == [
+            {"ceremony": "reauth", "reason": "revoke_owed", "revokes_landed": True}
+        ]
+    finally:
+        await store.close()
+
+
+async def test_a_moved_debt_whose_revoke_fails_outside_the_refusal_tuple_still_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The new hash's revoke raises a ``ValueError``, aiosqlite's closed-connection refusal, which
+    the store-refusal tuple does not take. The re-auth still answers ``session_lost`` rather than
+    raising, the debt stays on the new hash, and the row says the revoke did not land."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        before = len(await service.security_events_for("bob"))
+        new_hashes = _owe_during_rekey(service, store, monkeypatch)
+
+        async def revoke_broken(*args: Any, **kwargs: Any) -> None:
+            raise ValueError("synthetic closed connection")
+
+        monkeypatch.setattr(store, "revoke_session", revoke_broken)
+        out = await service.reauth(identity, GOOD, token=token, client="10.0.0.4")
+        assert len(new_hashes) == 1, "the setup did not re-key"
+        assert out.session_lost and out.token is None
+        assert new_hashes[0] in service._revokes_owed
+        events = (await service.security_events_for("bob"))[: -before or None]
+        failed = [
+            json.loads(str(e["detail"]))
+            for e in events
+            if e["action"] == "auth.session_rotation_failed"
+        ]
+        assert failed == [{"ceremony": "reauth", "reason": "revoke_owed", "revokes_landed": False}]
+    finally:
+        await store.close()
+
+
+async def test_a_stamped_session_whose_lapse_check_and_revoke_are_refused_is_owed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a clean stamp, a refused lapse-check read followed by a refused revoke records the
+    stamped hash as owed, so the old token is refused on its next presentation."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+
+        async def lapse_check_refused(*args: Any, **kwargs: Any) -> bool:
+            raise OSError("synthetic store refusal")
+
+        async def revoke_refused(*args: Any, **kwargs: Any) -> None:
+            raise OSError("synthetic store refusal")
+
+        monkeypatch.setattr(service, "_rotation_lapsed", lapse_check_refused)
+        monkeypatch.setattr(store, "revoke_session", revoke_refused)
+        out = await service.reauth(identity, GOOD, token=token, client="10.0.0.4")
+        assert out.session_lost and out.token is None
+        row = await store.get_session(hash_token(token))
+        assert row is not None and row.revoked_at is None and row.reauth_at is not None
+        assert hash_token(token) in service._revokes_owed, "the stamped hash was not recorded"
+        assert await service.identity_for_token(token) is None, "the stamped old token resolves"
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("revoke_lands", [False, True])
+async def test_the_owed_revoke_log_cannot_carry_a_line_break(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, revoke_lands: bool
+) -> None:
+    """Both of the owed-revoke retry's log lines, the refused one and the landed one, escape a
+    line break in the hash they name, so a crafted value cannot forge a second log line."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service = AuthService(store, AuthSettings())
+        crafted = "ab\r\ncd\nforged-line-0123456789"
+        if not revoke_lands:
+
+            async def revoke_refused(*args: Any, **kwargs: Any) -> None:
+                raise OSError("synthetic store refusal")
+
+            monkeypatch.setattr(store, "revoke_session", revoke_refused)
+        service._owe_revoke(crafted)
+        with caplog.at_level(logging.DEBUG, logger="messagefoundry.auth.service"):
+            assert await service._owed_revoke_refuses(crafted) is True
+        # Each branch's own line, so a run that took the other branch fails here.
+        phrase = "has now accepted the owed revoke" if revoke_lands else "still owed a revoke"
+        messages = [r.getMessage() for r in caplog.records if phrase in r.getMessage()]
+        assert messages, f"the retry did not log {phrase!r}"
+        assert not any("\n" in m or "\r" in m for m in messages), messages
     finally:
         await store.close()
 
