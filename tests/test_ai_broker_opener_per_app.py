@@ -27,6 +27,7 @@ import urllib.request
 import weakref
 from collections.abc import Callable
 from concurrent.futures import Executor, ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -369,21 +370,39 @@ def test_a_call_whose_anchor_narrows_nothing_empties_a_build_it_met_running(
     call starts, and another call's build is running. The call empties what that build stores,
     rather than leave an opener held for an anchor the app no longer resolves. ``still-running``
     waits for the build; in ``just-finished`` it ends as the lock is read, which a read of
-    ``_held`` before the lock would miss. ``still-running`` was green before the fix too, when
-    every such call took the lock."""
+    ``_held`` before the lock would miss. A pin, not a red-first test: before the fix every such
+    call took the lock."""
     other = AiOpenerSlot()
     _broker(posture=_ENFORCING, policy=TrustAnchorPolicy(crl_file=pki.crl_file), slot=other)
     built = other._held
     assert built is not None
     slot = AiOpenerSlot()
+    finished: list[bool] = []
 
     def the_build_finishes() -> None:
+        finished.append(True)
         slot._held = built
 
     lock = _RecordingLock(busy=busy, build_finishes=the_build_finishes)
     slot._lock = lock  # type: ignore[assignment]
     _broker(posture=_WARN, policy=TrustAnchorPolicy(), slot=slot)
+    assert finished  # the control: there was a build to empty
     assert lock.taken == 1
+    assert slot._held is None
+
+
+def test_a_build_that_raises_leaves_the_slot_empty(
+    tmp_path: Path,
+    pki: _Pki,  # noqa: F811 - the imported fixture
+) -> None:
+    """The slot holds one anchor's opener and the next anchor's build raises: the old opener is not
+    left held for an anchor the app no longer resolves. A pin, not a red-first test."""
+    slot = AiOpenerSlot()
+    _broker(posture=_ENFORCING, policy=TrustAnchorPolicy(crl_file=pki.crl_file), slot=slot)
+    assert slot._held is not None  # the control
+    missing = TrustAnchorPolicy(crl_file=str(tmp_path / "gone.pem"))
+    with pytest.raises(ai_broker_mod.AiBrokerError, match="endpoint opener refused"):
+        _broker(posture=_ENFORCING, policy=missing, slot=slot)
     assert slot._held is None
 
 
