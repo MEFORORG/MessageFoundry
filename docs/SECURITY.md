@@ -1019,7 +1019,8 @@ caller's address and the first 12 characters of the id, and nothing else: an unk
 another account's id get the same answer and the same row. The console takes the id as plain
 text, so an id that is not lower-case hex is recorded as `malformed` rather than copied. The
 write is soft: if the audit log refuses it, the answer still stands and the loss is logged at
-ERROR, so the row is the record of a miss only while the audit log accepts writes.
+ERROR, so the row is the record of a miss only while the audit log accepts writes. How a sign-out
+answers for a session owed a revoke is stated once, under BACKLOG #8289 below.
 
 **A session revoke that follows a committed change is retried, and a miss is audited (vault BACKLOG
 #3023).** At least a password change or reset, an MFA reset, a disable, a role, channel-scope or
@@ -4213,7 +4214,9 @@ the record on it unless one lands, and the ceremony answers that the session was
 `auth.session_rotation_failed` row, of reason `revoke_owed`, says whether the revoke landed; it is
 written best effort, and a cancel that lands during the revoke propagates with no row. A re-auth
 then runs no BACKLOG #5900
-clear and writes no `auth.reauth` row that reads as a success. A ceremony that writes success rows
+clear, and its `auth.reauth` row has `session_lost` true; that row's `ok` is the password verdict,
+so it is `true` there, and a reader counting granted elevations counts `ok` only where
+`session_lost` is false. A ceremony that writes success rows
 before its rotation has already written them, at least the passkey assertion's
 `auth.webauthn_verified` row and its login-success record.
 
@@ -4222,15 +4225,28 @@ whose ceremony had no stamp window, or whose window stamped no hash; a load or r
 rotation that raises anything else, or is cancelled, after the lapse check, where the stamp window
 has closed and the hash is not recorded; the re-auth's own revoke of a
 rotated session it will not hand back after its clear or its `auth.reauth` row raises (BACKLOG
-#5900); the revoke of a row that fails its seal; and the post-commit revokes of vault BACKLOG
-#3023. The record is
+#5900); the revoke of a row that fails its seal; the post-commit revokes of vault BACKLOG
+#3023; a revoke of a recorded hash that the store accepts after a rotation's re-key of that hash
+has committed, which matches no row, since the row has moved to the new hash, but the store reports
+no row count, so it can drop the record; when that drop runs before the rotation carries the record,
+the rotation hands back the new token, live and stamped, as before BACKLOG #8289; and a session
+minted before `[auth].session_absolute_hours` was lowered and the engine restarted, whose stored
+expiry can outlast the record, so once the record lapses its row resolves again unless a store
+revoke has landed. The record is
 process-local: a restart forgets it, and another process serving the API never saw it, so until the
 store revoke lands the row stays live there until at least its own timers end it. The store is
-asked again only when the token is presented, so in the process that holds the record too the row
-stays live in the store until then, and a token nobody presents, such as a rotated session never
-handed back, is never asked again. The account's own session list still shows such a session as
-active, and a sign-out of it from that list answers not found, though the retry that sign-out
-triggers ends the row if the store accepts it.
+asked again only when the session's row is loaded by its hash to resolve it, at least when the
+token is presented, and never by the session-list sign-out below, so in the process that holds the
+record too the row stays live in the store until then. A token nobody presents, such as a rotated
+session never handed back, is not asked again, though the account can still end its row by signing
+it out from its list. A retry the store accepts, when it is the one that drops the
+record, writes an `auth.session_owed_revoke_landed` row naming the session's first 12 characters,
+with no actor; it is soft, and the store does not say whether the revoke matched a live row, so the
+row records that the store accepted it. The account's own session list still shows such a session
+as active. A sign-out of it from that list reads the row as it stands: when the sign-out ends the
+row it answers that the session was revoked, writes `auth.session_revoked` and drops the record,
+not the miss row and the "Nothing was revoked" notice; when it ends nothing it is a miss as for any
+other id, asks no retry, and the record stays.
 
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP

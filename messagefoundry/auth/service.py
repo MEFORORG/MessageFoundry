@@ -3931,6 +3931,10 @@ _REMINDER_MARK_PAGE: Final = 50
 #: session writes when it ends nothing, because the id names no session or another account's.
 #: One action for both, and the same detail, so the row cannot tell the two apart either.
 SESSION_REVOKE_MISSED_ACTION: Final = "auth.session_revoke_missed"
+#: BACKLOG #8289: the soft row :meth:`AuthService._owed_revoke_refuses` writes when the store
+#: accepts the retry of an owed stamped revoke. The store's revoke does not say whether it matched
+#: a live row, so the row records that the store accepted it, not that a live session ended.
+SESSION_OWED_REVOKE_LANDED_ACTION: Final = "auth.session_owed_revoke_landed"
 #: Vault BACKLOG #3023: the row :meth:`AuthService._revoke_after_commit` writes when the store refused
 #: the whole-account revoke that follows a committed change on every attempt, or the directory
 #: reconciler's revoke (its ``committed`` says what that revocation committed first). What committed
@@ -14077,9 +14081,14 @@ class AuthService:
         unrotated. This revoke needs no
         store write: :meth:`_load_session` resolves the hash to nothing from here on, in this
         process, and asks the store again on each load (:meth:`_owed_revoke_refuses`), which drops
-        the record once that lands. It refuses for at most one absolute session lifetime, which no
-        session row outlives. An expired entry is dropped when its own hash is next presented, or
-        when a later call here prunes the map, so the map may hold expired entries until then. A
+        the record once that lands. It refuses for at most one absolute session lifetime, as
+        ``session_absolute_hours`` reads when the debt is recorded, on the monotonic clock. A row's
+        own absolute expiry is the wall-clock one stored on it when it was minted, so a row can
+        outlive the record, at least one minted before that setting was lowered and the engine
+        restarted, or any row once the wall clock steps back; once the record lapses that row
+        resolves again here unless a store revoke has landed. An expired entry is dropped when its
+        own hash is next presented, or when a later call here prunes the map, so the map may hold
+        expired entries until then. A
         rotation that re-keys an owed hash carries the debt to the new hash
         (:meth:`_rekey_token_state`), and the rotation then hands back no token
         (:meth:`_rotate_session_hash`). A hash already owed keeps its deadline: recording it again
@@ -14099,7 +14108,9 @@ class AuthService:
         met it, and a fault that refuses it refuses much else too; one :func:`_is_revoke_defect`
         names a defect is logged at ERROR instead, since it will refuse every retry. Any other
         exception propagates, as from the store's own read below, and the debt stays. The log names
-        the session's 12-character ref only, escaped as a log argument is."""
+        the session's 12-character ref only, escaped as a log argument is. A retry that lands and is
+        the one that drops the record also writes a soft
+        :data:`SESSION_OWED_REVOKE_LANDED_ACTION` row with that ref and no actor."""
         deadline = self._revokes_owed.get(token_hash)
         if deadline is None:
             return False
@@ -14116,15 +14127,33 @@ class AuthService:
                 type(exc).__name__,
             )
             return True
-        self._revokes_owed.pop(token_hash, None)
+        paid = self._revokes_owed.pop(token_hash, None) is not None
         self._forget_reproof_counts((token_hash,))
         _log.info(
             "auth: the store has now accepted the owed revoke of session %s",
             scrub_log_argument(token_hash[:_SESSION_REF_LEN]),
         )
+        if not paid:
+            # Something else took the record during the revoke, at least a concurrent retry, a
+            # rotation that moved the debt, another landed revoke or a prune; no row from here.
+            return True
+        # Soft, with no defect re-raised: a raise here would replace the answer this load owes,
+        # and the revoke it records has already landed.
+        await write_audit_soft(
+            lambda: self._audit(
+                SESSION_OWED_REVOKE_LANDED_ACTION,
+                detail=_json({"session": token_hash[:_SESSION_REF_LEN]}),
+            ),
+            log=_log,
+            message="the owed revoke of session %s landed, but its audit row failed",
+            args=lambda: (scrub_log_argument(token_hash[:_SESSION_REF_LEN]),),
+            defects=(),
+        )
         return True
 
-    async def _load_session(self, token_hash: str) -> SessionRecord | None:
+    async def _load_session(
+        self, token_hash: str, *, read_owed: bool = False
+    ) -> SessionRecord | None:
         """The session ``token_hash`` names, or ``None`` (BACKLOG #2592). The ONLY reader of
         ``AuthStore.get_session`` in this service; ``tests/test_session_seal.py`` holds that.
 
@@ -14139,8 +14168,13 @@ class AuthService:
         ``None`` too, with no read, for a hash :meth:`_owed_revoke_refuses` (BACKLOG #8289), and
         for one owed a revoke while this read was in flight and still owed when it returns. A debt
         recorded and paid while the read was in flight is not seen, as for any revoke that lands
-        during a read."""
-        if token_hash in self._revokes_owed and await self._owed_revoke_refuses(token_hash):
+        during a read. ``read_owed`` skips both owed checks and reads the row as it stands, for
+        :meth:`revoke_own_session`, which only ends the row it reads and never grants on it."""
+        if (
+            not read_owed
+            and token_hash in self._revokes_owed
+            and await self._owed_revoke_refuses(token_hash)
+        ):
             return None
         try:
             session = await self._store.get_session(token_hash)
@@ -14153,7 +14187,7 @@ class AuthService:
             return None
         if not await self._session_row_holds(session, self._store.row_sealer()):
             return None
-        if token_hash in self._revokes_owed:
+        if not read_owed and token_hash in self._revokes_owed:
             return None  # owed while the read above was awaited
         return session
 
@@ -15842,8 +15876,14 @@ class AuthService:
         rotation that re-keyed the session after the read, which leaves it live under its new id,
         or a concurrent revoke that ended it first. The revoke reports whether it matched, so
         neither the return nor the trail claims a revoke that did not happen. That miss answers the
-        same 404, so it writes the same miss row and no ``auth.session_revoked`` row."""
-        session = await self._load_session(session_id)
+        same 404, so it writes the same miss row and no ``auth.session_revoked`` row.
+
+        The row is read as it stands in the store, even for a session owed a revoke (BACKLOG
+        #8289), since this only ends the row and never grants on it. So for an owed one a sign-out
+        that ends its row answers ``True``, writes ``auth.session_revoked`` and drops the debt. One
+        that ends nothing is a miss as above and leaves the debt; it asks no retry, so a re-key that
+        moved the row keeps the debt for :meth:`_rekey_token_state` to carry."""
+        session = await self._load_session(session_id, read_owed=True)
         if (
             session is None
             or session.user_id != identity.user_id
@@ -15865,6 +15905,7 @@ class AuthService:
                 defects=(),
             )
             return False
+        self._revokes_owed.pop(session_id, None)
         self._forget_reproof_counts((session_id,))
         await self._audit(
             "auth.session_revoked",

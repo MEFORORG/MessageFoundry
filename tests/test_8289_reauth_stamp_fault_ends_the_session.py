@@ -429,6 +429,170 @@ async def test_the_owed_revoke_log_cannot_carry_a_line_break(
         await store.close()
 
 
+async def _audit_rows_after(
+    store: MessageStore, actions: tuple[str, ...], after_id: int
+) -> list[tuple[str, dict[str, Any]]]:
+    """The rows of ``actions`` written after row ``after_id``, oldest first, as (action, detail)."""
+    rows = await store.recent_audit_of(actions, limit=100)
+    return [
+        (str(r["action"]), json.loads(str(r["detail"])))
+        for r in sorted(rows, key=lambda r: int(r["id"]))
+        if int(r["id"]) > after_id
+    ]
+
+
+async def _last_audit_id(store: MessageStore, actions: tuple[str, ...]) -> int:
+    rows = await store.recent_audit_of(actions, limit=1)
+    return int(rows[0]["id"]) if rows else 0
+
+
+_REVOKE_ROWS = ("auth.session_revoked", "auth.session_revoke_missed")
+_LANDED = "auth.session_owed_revoke_landed"
+
+
+async def test_signing_an_owed_session_out_from_the_list_answers_and_audits_a_revoke(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The revoke is refused, the store recovers, then the owner signs that session out from the
+    session list. The row really ends there, so the answer is ``True`` and the trail records
+    ``auth.session_revoked``, not a miss."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        fault = _StampFault(store, monkeypatch)
+        await _reauth_under_the_fault(service, identity, token)
+        fault.recover()
+        token_hash = hash_token(token)
+        assert token_hash in service._revokes_owed, "the refused revoke was not recorded"
+        listed = [s.token_hash for s in await service.list_sessions(identity.user_id)]
+        assert token_hash in listed, "the owed session is not in the owner's list"
+        after = await _last_audit_id(store, _REVOKE_ROWS)
+        answered = await service.revoke_own_session(
+            identity, token_hash, actor="bob", client="10.0.0.4"
+        )
+        row = await store.get_session(token_hash)
+        assert row is not None and row.revoked_at is not None, "the store row was left live"
+        assert answered is True, "a sign-out that ended the row answered that nothing was revoked"
+        assert await _audit_rows_after(store, _REVOKE_ROWS, after) == [
+            ("auth.session_revoked", {"scope": "self", "session": token_hash[:12]})
+        ]
+        assert token_hash not in service._revokes_owed, "the landed revoke left the debt"
+    finally:
+        await store.close()
+
+
+async def test_signing_out_an_owed_session_that_ends_nothing_is_a_miss_and_keeps_the_debt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sign-out of an owed session whose store row has already ended answers not found and
+    writes the miss row only. It asks no retry, so the debt stays and no landed row is written."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        fault = _StampFault(store, monkeypatch)
+        await _reauth_under_the_fault(service, identity, token)
+        fault.recover()
+        token_hash = hash_token(token)
+        await store.revoke_session(token_hash)
+        assert token_hash in service._revokes_owed
+        watched = (*_REVOKE_ROWS, _LANDED)
+        after = await _last_audit_id(store, watched)
+        answered = await service.revoke_own_session(
+            identity, token_hash, actor="bob", client="10.0.0.4"
+        )
+        assert answered is False
+        assert await _audit_rows_after(store, watched, after) == [
+            ("auth.session_revoke_missed", {"session": token_hash[:12]})
+        ]
+        assert token_hash in service._revokes_owed, "the sign-out dropped the debt"
+    finally:
+        await store.close()
+
+
+async def test_an_owed_retry_that_lands_writes_an_audit_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once the store answers again, the retry a presentation of the owed token asks for lands,
+    and a row records that the store accepted it."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        fault = _StampFault(store, monkeypatch)
+        await _reauth_under_the_fault(service, identity, token)
+        fault.recover()
+        token_hash = hash_token(token)
+        actions = ("auth.session_owed_revoke_landed",)
+        after = await _last_audit_id(store, actions)
+        assert await service.identity_for_token(token) is None
+        assert await _audit_rows_after(store, actions, after) == [
+            ("auth.session_owed_revoke_landed", {"session": token_hash[:12]})
+        ]
+    finally:
+        await store.close()
+
+
+async def test_a_refused_retry_writes_no_landed_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The negative control for the landed row: a retry the store refuses keeps the debt, still
+    refuses the token, and writes no ``auth.session_owed_revoke_landed`` row."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        fault = _StampFault(store, monkeypatch)
+        await _reauth_under_the_fault(service, identity, token)
+        fault.recover()  # the audit log accepts writes again; only the revoke stays refused
+
+        async def revoke_refused(*args: Any, **kwargs: Any) -> None:
+            raise OSError("synthetic store refusal")
+
+        monkeypatch.setattr(store, "revoke_session", revoke_refused)
+        after = await _last_audit_id(store, (_LANDED,))
+        assert await service.identity_for_token(token) is None
+        assert hash_token(token) in service._revokes_owed
+        assert await _audit_rows_after(store, (_LANDED,), after) == []
+    finally:
+        await store.close()
+
+
+async def test_a_refused_landed_row_leaves_the_answer_and_drops_the_debt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The landed row is soft: when the audit log refuses it, the load still resolves nothing and
+    the debt the landed revoke paid is still dropped."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, token = await _setup(store)
+        fault = _StampFault(store, monkeypatch)
+        await _reauth_under_the_fault(service, identity, token)
+        fault.recover()
+
+        refused: list[str] = []
+
+        async def audit_refused(action: str, *args: Any, **kwargs: Any) -> None:
+            refused.append(action)
+            raise OSError("synthetic audit refusal")
+
+        monkeypatch.setattr(store, "record_audit", audit_refused)
+        assert await service.identity_for_token(token) is None
+        assert hash_token(token) not in service._revokes_owed
+        assert _LANDED in refused, "the landed row was never attempted"
+    finally:
+        await store.close()
+
+
+def test_only_the_self_service_sign_out_reads_an_owed_row() -> None:
+    """``read_owed`` turns off the owed refusal in the only reader of a session row, so it is
+    pinned to the one caller that ends the row it reads and never grants on it. It counts the
+    literal ``read_owed=True`` only, so it does not see at least a caller passing a variable or an
+    expression, or the keyword through ``**`` unpacking."""
+    import inspect
+
+    import messagefoundry.auth.service as service_module
+
+    source = inspect.getsource(service_module)
+    assert source.count("read_owed=True") == 1
+    assert "read_owed=True" in inspect.getsource(AuthService.revoke_own_session)
+
+
 async def test_control_the_same_setup_without_the_fault_rotates_and_keeps_the_new_token() -> None:
     """The control: with no fault the re-auth succeeds, the old token stops resolving because it
     was rotated, and the new one authenticates with a step-up window, so the absences above are not
