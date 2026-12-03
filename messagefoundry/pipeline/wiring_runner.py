@@ -2432,6 +2432,13 @@ class RegistryRunner:
         # operator start builds it. The value says whether a build of it has failed since it left
         # the park (outbound_dr_failed). See _leaves_passive_park and _holds_dr_failed_lane.
         self._dr_unbuilt: dict[str, bool] = {}
+        # Outbounds the operator door held paused because the store stopped their CA check (vault
+        # BACKLOG #3746). Such a lane is down by a fault, so it still pages (vault BACKLOG #5148);
+        # :meth:`_holds_store_fault_lane` reads the rest of the state, so a stale name pages nothing.
+        self._store_fault_held: set[str] = set()
+        # Outbounds whose connector-less claim the store fault has held, so the hold logs once a
+        # run rather than once a backoff (vault BACKLOG #5147). Cleared when a connector is built.
+        self._store_fault_claim_logged: set[str] = set()
         # Two workers per inbound connection (staged pipeline, ADR 0001 Step B): a ROUTER worker drains
         # the ingress stage (Router → routed-stage rows) and a TRANSFORM worker drains the routed stage
         # (handler transform → outbound rows). Both run independently of whether the source is actively
@@ -5092,6 +5099,8 @@ class RegistryRunner:
         # The OPERATOR now owns this lane's down state — a reload must not resume it (#115/#233): drop any
         # engine-park marker so _unpark_outbound_lane leaves it alone even if the graph says it may run.
         self._gate_parked.discard(name)
+        # And a store-fault hold's pause becomes this stop's, silent as any pause (vault BACKLOG #5148).
+        self._store_fault_held.discard(name)
         self._schedule_parked.discard(name)  # the scheduler's own park re-records it after this
         if already_quiet:
             return
@@ -5250,11 +5259,40 @@ class RegistryRunner:
         reaches it, and builds it before it resumes it."""
         return self._dr_unbuilt.get(name, False)
 
+    def _holds_store_fault_lane(self, name: str) -> bool:
+        """Whether the operator door's store-fault hold keeps outbound ``name`` down (vault BACKLOG
+        #3746, #5148): the door left it paused because the store stopped its CA check, and nothing
+        has changed that since. It is still paused, still failed on a store fault, and still has
+        no connector. A stop of any kind after the hold makes the pause that stop's, and a start
+        that resumes or builds the lane ends it."""
+        return (
+            name in self._store_fault_held
+            and name in self._outbound_paused
+            and name not in self._destinations
+            and self.failed_on_store_fault("outbound", name)
+        )
+
     def _pages_suppressed(self, name: str) -> bool:
         """Whether outbound ``name``'s buildup, saturation and stall pages are off: it is paused,
         so its queue grows by design. A lane :meth:`_holds_dr_failed_lane` holds is down by a
-        fault, not by design, and still pages (vault BACKLOG #3263)."""
-        return name in self._outbound_paused and not self._holds_dr_failed_lane(name)
+        fault, not by design, and still pages (vault BACKLOG #3263); so is one
+        :meth:`_holds_store_fault_lane` holds (vault BACKLOG #5148)."""
+        return (
+            name in self._outbound_paused
+            and not self._holds_dr_failed_lane(name)
+            and not self._holds_store_fault_lane(name)
+        )
+
+    async def _page_store_fault_held_lanes(self) -> None:
+        """Run the buildup and stall checks of each lane :meth:`_holds_store_fault_lane` holds and
+        this engine shard owns (vault BACKLOG #5148), as :meth:`_page_dr_failed_lanes` does for
+        its lanes: the in-flight watch calls it on its own clock, since a paused lane never
+        reaches the delivery path that runs them."""
+        if not self._store_fault_held:
+            return
+        for name in sorted(self._store_fault_held):
+            if self._holds_store_fault_lane(name) and self._owns_destination(name):
+                await self._delivery_failure_alert_checks(name)
 
     async def _page_dr_failed_lanes(self) -> None:
         """Run the buildup and stall checks of each lane :meth:`_holds_dr_failed_lane` holds and
@@ -5887,6 +5925,7 @@ class RegistryRunner:
         self._destinations[name] = outcome
         self._failed.pop(("outbound", name), None)
         self._dr_unbuilt.pop(name, None)
+        self._store_fault_claim_logged.discard(name)
         return None
 
     async def _aclose_quietly(self, connector: DestinationConnector | None, name: str) -> None:
@@ -5914,10 +5953,16 @@ class RegistryRunner:
         ``max_attempts`` would dead-letter it.
 
         **The hold ends at the lane's next start**, which at least an operator, a schedule or a
-        rule can make. With the default, every other caller resumes the lane as it always has. While a lane
-        is held it sits in ``_outbound_paused``, which suppresses its buildup and stall pages. The
-        raise pauses nothing: a lane that was not paused, such as one that failed at boot on the
-        same fault, keeps claiming with no connector, unless a restart's stop half paused it.
+        rule can make. With the default, every other caller resumes the lane as it always has, and
+        the delivery path's claim hands each row back un-charged while the lane has no connector
+        (:meth:`_hold_store_fault_claim`, vault BACKLOG #5147). So the flag no longer guards the
+        charge, and it stays only because the operator door is the one caller with someone to
+        answer: a window open or a rule's restart that held the lane paused would leave it down
+        as an operator pause nothing automatic lifts. While a lane is held it sits in
+        ``_outbound_paused``, and still pages its buildup and stall (:meth:`_holds_store_fault_lane`,
+        vault BACKLOG #5148). The raise pauses nothing: a lane that was not paused, such as one
+        that failed at boot on the same fault, keeps claiming, unless a restart's stop half
+        paused it.
 
         REFUSES a DR-parked lane with :class:`DrParkedError`, which its public doors raise first;
         this one is the backstop for an internal caller that forgot to ask.
@@ -5951,7 +5996,10 @@ class RegistryRunner:
                 raise check_stopped
             return
         if check_stopped and hold_on_store_fault:
+            if name in self._outbound_paused:
+                self._store_fault_held.add(name)  # pages while held (vault BACKLOG #5148)
             raise check_stopped
+        self._store_fault_held.discard(name)
         self._outbound_paused.discard(name)
         self._schedule_parked.discard(name)
         # The OPERATOR now owns this lane's UP state — the engine park (if any) is spent, and a reload
@@ -12067,6 +12115,10 @@ class RegistryRunner:
             # outbound failed to build at start (ADR 0031) and its lane is degraded. Either
             # way RETRY the row (never strand/drop it) — it self-heals when a reload/restart
             # builds the connector — and alert on the growing backlog of a failed lane.
+            # A lane the store stopped from building is held here instead, at no charge
+            # (vault BACKLOG #5147): :meth:`_hold_store_fault_claim`.
+            if self.failed_on_store_fault("outbound", name):
+                return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, [item.id])
             failure = self.outbound_failed(name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_failed_and_arm(name, item.id, detail, retry)
@@ -12570,6 +12622,8 @@ class RegistryRunner:
         retired = sending = False  # a reload retired `connector` (_connector_retired); the send ran
         connector = self._destinations.get(name)
         if connector is None:
+            if self.failed_on_store_fault("outbound", name):  # vault BACKLOG #5147
+                return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, ids)
             failure = self.outbound_failed(name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
             failed = await self._mark_batch_failed_and_arm(name, ids, detail, retry)
@@ -14975,6 +15029,7 @@ class RegistryRunner:
                 log.exception("in-flight watch check failed; the next tick retries")
             # Its own guard: it logs its own faults, so a strand-check failure must not skip it.
             await self._page_dr_failed_lanes()
+            await self._page_store_fault_held_lanes()  # the same, for vault BACKLOG #5148
 
     async def _check_inflight_strands(self, now: float | None = None) -> None:
         """Page on a row held in flight past the lane's age threshold (BACKLOG #1611 part B, P3-03).
@@ -15205,6 +15260,31 @@ class RegistryRunner:
         await self.store.release_claimed(ids)
         self._note_released(ids)
         return _ItemOutcome.PROCESSED, time.time()
+
+    async def _hold_store_fault_claim(self, name: str, ids: list[str]) -> float:
+        """Hand back claimed rows of ``name``, a lane with no connector because the store stopped its
+        CA check (:meth:`failed_on_store_fault`), one backoff ahead with no attempt spent, and
+        return that deadline (vault BACKLOG #5147). Nothing is known against the CA, so a charge
+        here would dead-letter a row under a finite ``max_attempts`` for a fault that is not the
+        row's.
+
+        The rule is here, at the claim, so it holds whichever door resumed the lane: at least a
+        boot that failed on the fault, a scheduler window open, an alert rule's restart on the
+        ``connection_stopped`` the failure raised, the calendar's resume and an operator start.
+        A start that builds the connector ends it. A lane whose CA was checked and refused is not
+        held here and is charged as before. The buildup and stall checks run, as on the charging
+        path, so a lane that stays down pages."""
+        deadline = await self._park_claimed(ids)
+        self._note_released(ids)
+        if name not in self._store_fault_claim_logged:
+            self._store_fault_claim_logged.add(name)
+            log.warning(
+                "delivery worker %r: the store stopped this outbound's CA check and it has no "
+                "connector; handing claimed rows back un-charged until a start builds it",
+                name,
+            )
+        await self._delivery_failure_alert_checks(name)
+        return deadline
 
     async def _release_for_new_leader(self, name: str, ids: list[str]) -> None:
         """Release claimed, unsent OUTBOUND rows of ``name`` on a node that has lost leadership

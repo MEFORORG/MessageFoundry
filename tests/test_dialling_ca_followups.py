@@ -788,8 +788,10 @@ async def test_only_the_operator_door_holds_a_lane_the_store_stopped(
     store: MessageStore, tmp_path: Path, judged: None
 ) -> None:
     """Vault BACKLOG #3746: the hold is not durable. Held by the operator's door, the lane reads
-    not running, and a start from any other door resumes it with no connector, as main does. That
-    is the open gap the docs state, pinned so a change to it is a decision. Red under: the hold
+    not running, and a start from any other door resumes it with no connector. Its claims are then
+    handed back un-charged (vault BACKLOG #5147, tests/test_store_fault_claim_hold.py), so the
+    resume no longer costs a row an attempt; it is pinned so a change to it is a decision. Red
+    under: the hold
     applied by default."""
     runner = _store_stopped_runner(store, tmp_path, connection={"auto_start": False})
     await runner.start()
@@ -875,8 +877,9 @@ async def test_a_refused_row_records_the_lane_s_true_running_state(
     store: MessageStore, tmp_path: Path, judged: None
 ) -> None:
     """Vault BACKLOG #3746: a lane that failed at boot on the store fault was never paused, so the
-    503 leaves it running, and its row must say so. It keeps claiming with no connector, which is
-    the open gap the docs state. Red under: the row hard-coding ``running`` false."""
+    503 leaves it running, and its row must say so. It keeps claiming with no connector, and each
+    claim is handed back un-charged (vault BACKLOG #5147). Red under: the row hard-coding
+    ``running`` false."""
     ca = _ca(tmp_path)
     faulty: Any = _FaultyAuditStore("list_audit")
     engine = Engine(

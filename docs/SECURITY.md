@@ -3130,15 +3130,20 @@ failure. On an outbound it holds for a failure raised as a `TrustAnchorError`, a
 store-stopped CA check is; any other outbound start failure records its line and alerts each time. A
 refused-CA lane whose line a store fault replaced is no longer kept failed across a reload, so the
 next reload reads its CA again. An outbound checks its CA at a start only when it has no connector.
-An operator start of such a lane that was paused would leave it paused with its rows pending,
-because a resumed lane with no connector charges each row it claims an attempt, and a finite
-`max_attempts` would dead-letter it with nothing known against the CA.
+An operator start of such a lane that was paused would leave it paused with its rows pending.
 
-**That hold covers the operator control route only, and it ends at the lane's next start**, which
-at least an operator, a schedule or a rule can make. While a lane is held it sits in the paused
-set, which suppresses its buildup and stall pages. A lane that was not paused, such as one that failed at boot
-on the same fault, is not held: it would keep claiming with no connector, unless a restart paused
-it.
+**A lane the store stopped from building would charge no row an attempt, whichever door resumed it
+(vault BACKLOG #5147).** The rule is at the claim: while the lane has no connector and its line is a
+store fault, each row it claims goes back one backoff ahead, with its attempts and its place in the
+lane kept. That covers at least a lane that failed at boot on the fault and was never paused, a
+schedule's window open, an alert rule's restart, the calendar's resume and an operator start. A lane
+whose CA was checked and refused is not covered, and its rows are still charged as any connector-less
+lane's are. A start that builds the connector ends it.
+
+**The operator route's pause is that route's only, and it ends at the lane's next start**, which at
+least an operator, a schedule or a rule can make. While it holds, the lane still pages its buildup
+and stall, as a lane held after a failed DR build does (vault BACKLOG #5148). A stop after it makes
+the pause the stop's, and the lane is then silent as any paused lane is.
 
 A connection test the store stopped would report `success: false` with one fixed line, and the row
 the route writes to `audit_log.detail` would carry that line and the same `reason`. The
