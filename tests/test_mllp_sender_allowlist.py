@@ -1001,6 +1001,27 @@ async def test_a_header_the_charset_cannot_decode_still_gets_its_ar(
     assert [r["status"] for r in await _rows(store)] == [MessageStatus.ERROR.value]
 
 
+async def test_a_codec_that_raises_a_bare_unicode_error_still_gets_its_ar(
+    tmp_path: Path, store: MessageStore
+) -> None:
+    """BACKLOG #6627 added item 1: the ``undefined`` codec raises ``UnicodeError``, not
+    ``UnicodeDecodeError``. The header echo must give way to ``build_ack``'s defaults rather than
+    let it escape the refusal, which answered ``AE`` where this permanent refusal needs ``AR``."""
+    named, other = _ca("Partner CA"), _ca("Other CA")
+    settings = {
+        **_settings(tmp_path, [named[0], other[0]], {_issuer(named): [SUBJECT]}),
+        "encoding": "undefined",
+    }
+    source = await _wired(settings, store)
+    body = b"MSH|^~\\&|ACME|FAC|MF|FAC|20260101||ADT^A01|CTRL4907|P|2.5\rPID|1\r"
+    try:
+        got = await _send_raw(source, _bundle(tmp_path, other), b"\x0b" + body + b"\x1c\r")
+    finally:
+        await source.stop()
+    assert b"MSA|AR|" in got, got
+    assert [r["status"] for r in await _rows(store)] == [MessageStatus.ERROR.value]
+
+
 # --- held to the HTTP listener's posture: budget, audit row, connection event ----------------------
 
 

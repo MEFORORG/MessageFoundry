@@ -300,9 +300,9 @@ _RJ_SOURCE_PRESENTATION = 0x03
 _RJ_REASON_TEMPORARY_CONGESTION = 0x01
 _RJ_REASON_LOCAL_LIMIT = 0x02
 
-#: Loopback bind interfaces that need no peer controls (the common dev/single-box case). Copied (not
-#: imported) from :data:`messagefoundry.pipeline.wiring_runner._LOOPBACK_HOSTS` to keep the dependency
-#: direction one-way (transports never import pipeline).
+#: Loopback bind interfaces that need no peer controls (the common dev/single-box case). A literal
+#: set; the runner's listener gates read ``config.tls_policy.is_loopback_hop_host`` instead
+#: (BACKLOG #6027), which accepts at least every spelling here.
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
 
 #: A refused peer address earns one WARNING per this many seconds, however often it is refused

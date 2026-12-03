@@ -1257,6 +1257,11 @@ class HttpSource(SourceConnector):
         self._intake_subjects: dict[str, dict[str, str]] = _subjects_by_issuer(
             s.get("intake_client_subjects")
         )
+        if self.intake_auth == "mtls_subject" and self._ssl is not None:
+            # The subject is checked once, at accept. A TLS 1.2 renegotiation could present a
+            # different certificate after that check, so this listener refuses one, as the MLLP
+            # allowlist does (BACKLOG #6627 item 3). TLS 1.3 has no renegotiation.
+            self._ssl.options |= ssl.OP_NO_RENEGOTIATION
         self.intake_auth_health: str = str(s.get("intake_auth_health") or "require")
         #: The reverse proxies whose ``X-Forwarded-For`` the failed-attempt budget may key on, under
         #: ``api_key`` and ``bearer`` only (BACKLOG #5525). Empty, the default, keys on the socket
@@ -1723,15 +1728,20 @@ class HttpSource(SourceConnector):
     # only true because the budget is consulted read-only and charged on failure; a limiter that
     # charged per attempt would refuse authenticated traffic here, and THAT would be silent loss.
 
-    def _rate_limit_refusal(self, peers: tuple[str, ...]) -> HttpRequestError | None:
+    def _rate_limit_refusal(
+        self, peers: tuple[str, ...], *, global_arm: bool = True
+    ) -> HttpRequestError | None:
         """The ``429`` if any of ``peers`` has spent its failed-attempt budget, else ``None``.
 
         Consulted **read-only** and **before** any credential comparison: the point of the budget is
         to bound guessing, and a successful authentication must never consume it. ``peers`` holds
-        one key, or two for an ambiguous forwarded hop (BACKLOG #5525).
+        one key, or two for an ambiguous forwarded hop (BACKLOG #5525). ``global_arm=False`` reads
+        each address's own arm only, for the ``mtls_subject`` read ahead of the certificate.
         """
         limiter = self.intake_rate_limiter
-        if limiter is None or all(limiter.check(peer) for peer in peers):
+        if limiter is None or all(
+            limiter.check(peer) if global_arm else limiter.check_peer(peer) for peer in peers
+        ):
             return None
         return HttpRequestError(
             429,
@@ -1783,13 +1793,31 @@ class HttpSource(SourceConnector):
         if self.intake_auth != "mtls_subject":
             return None
         peer = (_peer_budget_key(peer_host),)
-        limited = self._rate_limit_refusal(peer)
+        # The address's own arm only, read-only, before the certificate. The global arm is read
+        # once the certificate has been refused, so refusals from other addresses can never refuse
+        # a listed partner (BACKLOG #6627 item 3), as the MLLP allowlist reads them.
+        limited = self._rate_limit_refusal(peer, global_arm=False)
         if limited is not None:
             return limited
         ssl_object = writer.get_extra_info("ssl_object")
-        peercert = ssl_object.getpeercert() if ssl_object is not None else None
+        try:
+            peercert = ssl_object.getpeercert() if ssl_object is not None else None
+        except (ssl.SSLError, ValueError):
+            # A verified certificate ssl cannot render (a long Registered ID OID raises SSLError):
+            # deny through the charged, audited 403, never escape into the per-connection handler,
+            # which neither charges nor audits (BACKLOG #6627 item 2). No traceback: the text can
+            # carry a name from the certificate.
+            logger.warning(
+                "HTTP source %s: could not read a verified client certificate; denying",
+                self._log_name,
+            )
+            return self._unlisted_refusal(peer)
         if not peercert:
-            # No verified chain presented at all — an AUTHENTICATION failure.
+            # No verified chain presented at all — an AUTHENTICATION failure. No certificate is
+            # listed, so the global arm applies as it did before the certificate was read.
+            limited = self._rate_limit_refusal(peer)
+            if limited is not None:
+                return limited
             return self._charged(
                 peer,
                 HttpRequestError(401, "intake authentication required", kind="intake_auth_failed"),
@@ -1805,16 +1833,24 @@ class HttpSource(SourceConnector):
         if client_cert_principal_under_issuer(verified, self._intake_subjects) is None:
             # A chain a trusted CA signed, carrying a subject nobody allow-listed under THAT CA — an
             # AUTHORIZATION failure, and deliberately distinct from the 401 above (deny-by-default).
-            return self._charged(
-                peer,
-                HttpRequestError(
-                    403,
-                    "client certificate subject is not permitted",
-                    kind="auth_subject_denied",
-                ),
-            )
+            return self._unlisted_refusal(peer)
         self._note_intake_success(peer)
         return None
+
+    def _unlisted_refusal(self, peer: tuple[str, ...]) -> HttpRequestError:
+        """An ``mtls_subject`` certificate refused: ``429`` where the global arm is spent, else the
+        charged ``403``. Read only once the certificate is refused (BACKLOG #6627 item 3)."""
+        limited = self._rate_limit_refusal(peer)
+        if limited is not None:
+            return limited
+        return self._charged(
+            peer,
+            HttpRequestError(
+                403,
+                "client certificate subject is not permitted",
+                kind="auth_subject_denied",
+            ),
+        )
 
     def _verified_issuer(self, ssl_object: Any) -> str:
         """The subject of the loaded CA that directly signed the peer's leaf, or ``""``.
