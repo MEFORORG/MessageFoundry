@@ -4823,6 +4823,10 @@ class AuthService:
         self._reconcile_outage_passes = 0
         self._reconcile_outage_run_paged = False
         self._reconcile_outage_paged = False
+        #: Whether a pass in THIS process paged a refused service-account bind. In memory, like
+        #: the outage's, so a restart resolves no such instance an earlier run opened.
+        #: `_note_service_bind` reads it and `_latch_service_bind_page` sets it.
+        self._reconcile_service_bind_paged = False
         #: The accounts behind the trip, referral and hold now open, kept only so that a forfeited
         #: standing logs once per new one (BACKLOG #3083). Logging state: no decision reads it.
         #: Not `_reconcile_unconfirmed` or `_reconcile_referred`: those leave id-less rows out and
@@ -10575,6 +10579,30 @@ class AuthService:
         self._reconcile_outage_run_paged = False
         return replace(plan, outage_clear=self._reconcile_outage_paged)
 
+    def _note_service_bind(self, plan: reconcile.ReconcilePlan) -> reconcile.ReconcilePlan:
+        """Say on the plan whether a refused service-account bind this process paged has ended,
+        built as :meth:`_note_directory_outage` builds ``outage_clear``.
+
+        Set once a pass here has paged a refused bind (:meth:`_latch_service_bind_page`), on a
+        pass with no refused bind and at least one judged probe: a probe the directory answered
+        for an account went through the service bind, so the bind was accepted. An id-less row is
+        not asked, so it does not count, and neither does an unjudged probe, which may not have
+        reached the bind. Raised on every such pass, as the other clears are, so a resolve that
+        failed is retried. The lifespan task's inherited-instance and sole-reconciler gates drop
+        it as they drop every other clear (``_mark_reconcile_clears`` states that rule)."""
+        if not self._reconcile_service_bind_paged or plan.refused_bind:
+            return plan
+        unkeyed = reconcile.ProbeOutcome.UNKEYED
+        judged = any(outcome is not unkeyed for outcome in plan.outcomes.values())
+        return replace(plan, service_bind_clear=judged)
+
+    def _latch_service_bind_page(self, plan: reconcile.ReconcilePlan) -> None:
+        """Record that this pass paged a refused service-account bind, last in the pass, as the
+        outage's page is latched (:meth:`_latch_outage_page`). The lifespan task pages one on
+        every pass whose plan has ``refused_bind`` set."""
+        if plan.refused_bind:
+            self._reconcile_service_bind_paged = True
+
     def _latch_outage_page(self, plan: reconcile.ReconcilePlan) -> None:
         """Record that this run's outage page is raised, once its pass's rows are written (BACKLOG
         #3709; :meth:`_note_directory_outage` says why it waits for them)."""
@@ -10823,6 +10851,8 @@ class AuthService:
         plan = replace(plan, paging_refused=self._note_paging_refusals(probes, plan.outcomes))
         # BACKLOG #3709. Before any return below, so the outage's skipped row carries the count.
         plan = self._note_directory_outage(plan)
+        # The refused service bind's clear, the same way and for the same reason.
+        plan = self._note_service_bind(plan)
         # BACKLOG #3100 closing step 2. Before any return below too, so an aborted pass pages.
         plan = self._note_unreached_accounts(plan, probes)
         if plan.hold:
@@ -10886,6 +10916,7 @@ class AuthService:
             await self._report_unkeyed_bindings(unkeyed, still_unkeyed=still_unkeyed)
             # BACKLOG #3709. Last, so any pass that raises before it leaves the next one to page.
             self._latch_outage_page(plan)
+            self._latch_service_bind_page(plan)  # for the same reason
             self._latch_unreached_accounts(plan)  # BACKLOG #3100 step 2, for the same reason
             return plan
 
@@ -11000,6 +11031,7 @@ class AuthService:
         # session now, and the account a skipped revocation left signed in still counts toward the
         # evidence.
         marked = self._mark_reconcile_clears(replace(plan, revocations=tuple(applied)), users)
+        self._latch_service_bind_page(marked)  # last, as the outage's is
         self._latch_unreached_accounts(marked)  # BACKLOG #3100 step 2: last, as the outage's is
         return replace(marked, revocations=tuple(reported))
 

@@ -879,7 +879,10 @@ class AlertSink(Protocol):
         for the same ``name``: ``"directory-reconciler"`` for the breaker's instance, and
         ``"directory-reconciler-referral"`` for the referral's, and ``"directory-reconciler-outage"``
         for a lasting outage's, on a pass that reached the directory after a run that paged
-        (``AuthService._note_directory_outage``, BACKLOG #3709). Raised on every such pass, except where
+        (``AuthService._note_directory_outage``, BACKLOG #3709), and
+        ``"directory-reconciler-service-bind"`` for a refused service bind's, on a pass with no
+        refused bind and an answered probe after a pass that paged one
+        (``AuthService._note_service_bind``). Raised on every such pass, except where
         ``api/app.py::_is_sole_reconciler`` says another reconciler may run, at least on a
         ``[cluster]`` node or in an engine that runs more than one engine shard
         (``api/app.py::_without_clears`` says why), and while the open instance is one an earlier

@@ -46,12 +46,14 @@ from messagefoundry.auth.reconcile import (
     plan_pass,
 )
 from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
+from messagefoundry.store.store import AuditAppend
 from tests.test_ad_user_account_control import (
     _AUTH,
     _alive,
     _audited,
     _pass,
     _settings,
+    _settle,
     _signed_in_estate,
 )
 from tests.test_alert_sinks import _drain, _RecordingTransport
@@ -232,6 +234,56 @@ async def test_a_refused_service_bind_still_pages_while_the_search_refusal_is_su
             for e in transport.events
             if e["type"] == "ad_reconcile_aborted"
         ] == [("directory-reconciler-service-bind", MISCONFIGURED_ABORT)]
+
+
+async def test_a_suspended_refused_service_bind_pages_again_after_the_bind_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An operator suspends the refused bind's page, the bind then recovers without a restart,
+    as when a lockout ends, and 49 comes back inside the suspend window. The recovery resolves the
+    instance, as the outage's clear resolves the outage's, and a resolve drops the suspend, so the
+    second refusal pages.
+
+    RED before the fix: nothing resolved the refused bind's instance, so the suspend stood and the
+    second refusal paged nobody."""
+    names = ["user00", "user01"]
+    async with _signed_in_estate(monkeypatch, names) as (_directory, service, store, _tokens):
+        answering = ldap3.Connection
+        transport = _RecordingTransport("t")
+        # No cooldown, so the suspend alone decides; the store holds the instance the operator
+        # suspends, as the API's suspend route reads it.
+        sink = NotifierAlertSink([transport], store=store, realert_seconds=0.0)
+        try:
+            _refuse_the_service_bind(monkeypatch, RESULT_INVALID_CREDENTIALS)
+            first = await _pass(service, sink)
+            assert first.aborted == MISCONFIGURED_ABORT and first.refused_bind
+            assert not first.service_bind_clear  # the pass that pages is no evidence of a clear
+            await _settle(sink)
+            [opened] = await store.list_active_alert_instances(allowed_channels=None)
+            assert (opened.event_type, opened.connection) == (
+                "ad_reconcile_aborted",
+                "directory-reconciler-service-bind",
+            )
+            until = time.time() + 3600
+            audit = AuditAppend("alert_suspend", actor="operator", detail=None)
+            assert await store.suspend_alert_instance(opened.id, until=until, audit=audit)
+            sink.suspend(opened.event_type, opened.connection, until=until)
+
+            monkeypatch.setattr(ldap3, "Connection", answering)  # the bind recovers
+            back = await _pass(service, sink)
+            assert back.aborted is None and back.service_bind_clear
+            await _settle(sink)
+            assert await store.list_active_alert_instances(allowed_channels=None) == []
+
+            _refuse_the_service_bind(monkeypatch, RESULT_INVALID_CREDENTIALS)
+            again = await _pass(service, sink)
+            assert again.aborted == MISCONFIGURED_ABORT and not again.service_bind_clear
+            await _drain(sink)
+            assert [
+                e["connection"] for e in transport.events if e["type"] == "ad_reconcile_aborted"
+            ] == ["directory-reconciler-service-bind"] * 2, "the second refusal paged nobody"
+        finally:
+            await _settle(sink)  # no state write may outlive the store
 
 
 @pytest.mark.parametrize(

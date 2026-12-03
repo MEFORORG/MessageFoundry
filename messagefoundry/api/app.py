@@ -13154,7 +13154,9 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     ``ad_reconcile_aborted`` alert with reason ``directory_misconfigured``, under its own source
     label: a refused search under :data:`_MISCONFIGURED_ALERT_SOURCE`, a refused service-account
     bind under :data:`_SERVICE_BIND_ALERT_SOURCE`, and one under each when the pass saw both. Like
-    the fault's, it has no inverse. Before #3010
+    the fault's, the refused search's has no inverse. The refused bind's has one, below, because a
+    bind can recover without a restart, as when a lockout ends: left open, a suspend of it would
+    mute the next refusal. Before #3010
     such a base read as "not found" for every account, so it tripped the breaker on an estate
     large enough; read as an outage, it would page only once the outage lasted (BACKLOG #3709).
 
@@ -13179,14 +13181,15 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
     account has neither its row nor its alert. ``AuthService._audit_reconciler_row`` says which
     errors are soft.
 
-    Each standing alert but at least the probe fault's, the configuration refusal's, a paging
-    refusal's and an unreached account's (BACKLOG #3100) also gets its inverse, which pages nobody
-    and resolves the open instance (BACKLOG #2136): ``ad_reconcile_breaker_cleared`` and
+    Each standing alert but at least the probe fault's, the refused search's, a paging refusal's
+    and an unreached account's (BACKLOG #3100) also gets its inverse, which pages nobody and
+    resolves the open instance (BACKLOG #2136): ``ad_reconcile_breaker_cleared`` and
     ``ad_reconcile_hold_released``, and ``ad_reconcile_breaker_cleared`` under the referral's source
-    for the referral's instance, and under the outage's source for the outage's (BACKLOG #3709). The
-    auth service decides when a pass is evidence of a clear (``plan.breaker_clear``,
-    ``plan.hold_clear``, ``plan.referral_clear``, ``plan.outage_clear``; see
-    ``AuthService._mark_reconcile_clears`` and ``AuthService._note_directory_outage``), so
+    for the referral's instance, under the outage's source for the outage's (BACKLOG #3709), and
+    under the refused bind's source for the refused bind's. The auth service decides when a pass is
+    evidence of a clear (``plan.breaker_clear``, ``plan.hold_clear``, ``plan.referral_clear``,
+    ``plan.outage_clear``, ``plan.service_bind_clear``; see ``AuthService._mark_reconcile_clears``,
+    ``AuthService._note_directory_outage`` and ``AuthService._note_service_bind``), so
     the alert and the service read one predicate. An outage or a pass with no signed-in account
     sets none. The inverse is raised on EVERY pass that sets its flag, not once per clear:
     resolving is an idempotent update, and a resolve the notifier failed to write is retried that
@@ -13286,6 +13289,8 @@ def _alert_reconcile_plan(plan: ReconcilePlan, auth: AuthService, sink: AlertSin
         sink.ad_reconcile_breaker_cleared(_REFERRAL_ALERT_SOURCE)
     if plan.outage_clear:
         sink.ad_reconcile_breaker_cleared(_OUTAGE_ALERT_SOURCE)
+    if plan.service_bind_clear:
+        sink.ad_reconcile_breaker_cleared(_SERVICE_BIND_ALERT_SOURCE)
 
 
 #: The prefix of the ``audit_write_failed`` key for a reconcile row the store refused (BACKLOG
@@ -13391,6 +13396,7 @@ _RECONCILE_CLEAR_RESOLVES: Final[Mapping[str, tuple[str, str]]] = {
     "hold_clear": ("directory-reconciler", "ad_reconcile_held"),
     "referral_clear": (_REFERRAL_ALERT_SOURCE, "ad_reconcile_aborted"),
     "outage_clear": (_OUTAGE_ALERT_SOURCE, "ad_reconcile_aborted"),
+    "service_bind_clear": (_SERVICE_BIND_ALERT_SOURCE, "ad_reconcile_aborted"),
 }
 
 

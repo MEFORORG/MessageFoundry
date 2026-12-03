@@ -401,6 +401,11 @@ class ReconcilePlan:
     #: Whether this pass reached the directory after a run that paged, in this process (BACKLOG
     #: #3709). Read like the other ``*_clear`` flags: the caller resolves the outage's instance on it.
     outage_clear: bool = False
+    #: Whether this pass shows a refused service-account bind this process paged has ended: no
+    #: refused bind, and at least one probe the directory answered (set by the auth service,
+    #: ``AuthService._note_service_bind``). Read like ``outage_clear``: the caller resolves the
+    #: refused bind's instance on it.
+    service_bind_clear: bool = False
     #: Set by the auth service after the pass, never by :func:`plan_pass` (BACKLOG #3018 step 2):
     #: the audit action of each row the pass could not write, one entry per refused write. The
     #: lifespan task pages ``audit_write_failed`` once per action. Set on every plan the pass

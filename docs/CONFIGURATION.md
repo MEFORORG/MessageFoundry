@@ -1028,11 +1028,16 @@ raises it under the source `directory-reconciler-service-bind` on every pass in 
 directory refuses the service-account bind with one of those codes or invalidCredentials, as a
 wrong or expired service password or a locked `[auth].ad_bind_dn` account does, and under both
 sources on a pass that saw both. Before #3010 such a base read as
-"not found" for every account. Nothing resolves it automatically either. A search base changes only
-on a restart, and so does the service password: the engine reads `[auth].ad_bind_password` or
-`[auth].ad_bind_password_secret` once, at start. Resolve the alert by hand once the base or the
-service account is fixed, the engine restarted where its settings changed, and the ERROR line
-naming the code stops.
+"not found" for every account. Nothing resolves the `directory-reconciler-misconfigured` instance
+automatically: a search base changes only on a restart. Resolve it by hand once the base is fixed,
+the engine restarted, and the ERROR line naming the code stops. The
+`directory-reconciler-service-bind` instance resolves on a pass with no refused service bind on
+which the directory answered for at least one account, if a pass of this engine process paged it,
+because a service bind can recover without a restart, as when a lockout ends. The service password
+still changes only on a restart: the engine reads `[auth].ad_bind_password` or
+`[auth].ad_bind_password_secret` once, at start. Like the others, it is not resolved where the
+alert was already open when the process started, or where another reconciler may share the store;
+resolve those by hand once the service account is fixed and the ERROR line naming the code stops.
 
 A paging refusal opens one `ad_reconcile_aborted` instance per account, under the source
 `directory-reconciler-paging:<username>` (vault BACKLOG #3696). Nothing resolves it automatically.
