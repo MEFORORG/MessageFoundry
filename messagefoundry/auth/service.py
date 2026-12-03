@@ -44,7 +44,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cache, partial, wraps
 from types import MappingProxyType
-from typing import Any, Concatenate, Final, Literal, NamedTuple, NoReturn, TypeVar
+from typing import Any, Concatenate, Final, Literal, NamedTuple, NoReturn, TypeVar, overload
 from uuid import uuid4
 
 from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS, write_audit_soft
@@ -286,14 +286,25 @@ def _is_held_write_error(exc: BaseException) -> bool:
     raised once the write's own steps have run, rather than sorted as a store refusal (BACKLOG
     #2221, #3018 step 4): a defect (:data:`~messagefoundry.audit_write.AUDIT_WRITE_DEFECTS`), or
     any error :func:`~messagefoundry.store.base.audit_write_errors` does not name, such as a
-    ``TypeError`` or a ``RowSealError``. This is the one statement of the rule."""
+    ``TypeError`` or a ``RowSealError``. This is the one statement of the rule.
+
+    Unlike :func:`_is_revoke_defect`, it does not hold a store-shape error
+    (:func:`~messagefoundry.store.base.is_store_shape_error`), on purpose: that test takes all of
+    SQLSTATE class 42, a denied INSERT on the audit table included, and holding it would end a
+    reconcile pass at its first revocation when only the audit row is refused.
+    ``tests/test_shape_error_callers_6720.py`` pins that direction."""
     return isinstance(exc, AUDIT_WRITE_DEFECTS) or not isinstance(exc, audit_write_errors())
 
 
+@overload
+def _hold(held: Exception | None, more: Exception) -> Exception: ...
+@overload
+def _hold(held: Exception | None, more: Exception | None) -> Exception | None: ...
 def _hold(held: Exception | None, more: Exception | None) -> Exception | None:
     """The error to raise once a write's own steps have run: the first one held, or ``more`` when
     none was. A second error is named in the first's notes rather than dropped; each is logged
-    with its traceback where it is raised."""
+    with its traceback where it is raised. Given a ``more``, it never returns ``None``, which the
+    first overload states so a caller can raise the result as it is."""
     if held is None:
         return more
     if more is not None and more is not held:
@@ -4534,8 +4545,9 @@ class AuthService:
         # gives an account Administrator. Injected by the API lifespan, as above. None logs only.
         self._admin_grant_alert = admin_grant_alert
         # BACKLOG #2221: called with the audit action of a directory sign-in's role-sync row the
-        # store refused in the write's transaction and on its own too. Injected by the API
-        # lifespan, as above. None logs only.
+        # store refused in the write's transaction and on its own too, or of one whose role write
+        # raised again without it (`_write_with_row`). Injected by the API lifespan, as above.
+        # None logs only.
         self._sign_in_audit_alert = sign_in_audit_alert
         # Session token-hash prefix -> monotonic time its seal failure was last reported, so one
         # bad row presented on every request writes one audit row and one alert per interval.
@@ -5093,7 +5105,8 @@ class AuthService:
 
     def _page_sign_in_audit_refused(self, action: str) -> None:
         """Page ``audit_write_failed`` for a directory sign-in's role-sync row the store refused
-        twice (BACKLOG #2221), through the injected alert. Never raises."""
+        twice (BACKLOG #2221), or whose role write raised again on its retry without the row
+        (:meth:`_write_with_row` says when), through the injected alert. Never raises."""
         if self._sign_in_audit_alert is None:
             return
         try:
@@ -12554,15 +12567,22 @@ class AuthService:
         ``on_refused``, which reports its action for a page, and returned. A row that lands on its
         own is logged at WARNING. A held error, the first or one from the row written on its own,
         is returned for the caller to raise once its own steps have run: the revoke, the user's
-        notice and the pages. Every ``Exception`` is caught at those two points, so an error
-        :func:`~messagefoundry.store.base.audit_write_errors` does not name still gets the retry
-        without the row; :func:`_is_held_write_error` decides only how it is logged and paged.
+        notice and the pages it raises inline. On the reconciler, the alerts and the
+        ``audit_refused`` pages the pass's plan would carry are not among them: the raise ends the
+        pass, which then returns no plan. Every ``Exception`` is caught at those two points, so an
+        error :func:`~messagefoundry.store.base.audit_write_errors` does not name still gets the
+        retry without the row; :func:`_is_held_write_error` decides only how it is logged and paged.
 
         **An error from the retry raises out of here.** The retry may have committed with no row,
         so it is logged at ERROR, ``on_refused`` reports the action, and the first error is raised
         when it was held, with the retry's named on it; otherwise the retry's is raised, chained
         to the first. The role-write callers then still revoke the sessions and tell the user. The
-        revoke's caller cannot: its retry is the session end."""
+        revoke's caller cannot: its retry is the session end. On the sign-in that report is the
+        same ``audit_write_failed`` page a lost row raises, whatever the retry's error was, a seal
+        fault or an unknown role included, and although the row was never tried on its own, so
+        the page means the write may have committed with no row, not only that a row was refused.
+        On the reconciler the raise ends the pass, so the report reaches no plan and pages
+        nothing."""
         try:
             result = await write(True)
         except Exception as exc:  # noqa: BLE001 -- sorted below; see the docstring
@@ -12935,8 +12955,9 @@ class AuthService:
             # BACKLOG #3018 step 4. The role write is its own transaction, ahead of the revoke's,
             # so it carries its own row: a crash or a refused revoke after it cannot leave the new
             # roles unrecorded. The login sync's action, marked with this path. A defect in that
-            # write comes back as `pending`, raised only once the change is reported, the sessions
-            # have ended and the user is told.
+            # write comes back as `pending`, raised only once any inline Administrator page has
+            # gone, the revoke has been tried and any notice due sent. Raising it, or an error the retry
+            # raises, still ends the pass and loses its plan's pages (see `_write_with_row`).
             try:
                 roles = await self._write_reconciled_roles(
                     revocation, revocation.role_ids, user.role_ids
@@ -13032,7 +13053,7 @@ class AuthService:
                     email=user.notify_email,
                     detail={"reason": revocation.reason, "source": "directory", **notice_evidence},
                 )
-            raise _hold(pending, revoke_error) or revoke_error
+            raise _hold(pending, revoke_error)
         revoked, written, retried = ended.result, ended.written, ended.retried
         pending = _hold(pending, ended.held)
         quiet = (
@@ -13088,8 +13109,9 @@ class AuthService:
                 detail={"reason": revocation.reason, "source": "directory", **notice_evidence},
             )
         if pending is not None:
-            # A held error of the role write or the revoke, raised only once the change was
-            # reported, the sessions ended and the user told (BACKLOG #3018 step 4).
+            # A held error of the role write or the revoke, raised only once any inline
+            # Administrator page has gone, the sessions ended and any notice due sent (BACKLOG #3018
+            # step 4). The raise still ends the pass (see `_write_with_row`).
             raise pending
         return "reported"
 

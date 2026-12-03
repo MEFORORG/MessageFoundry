@@ -733,8 +733,11 @@ class AlertSink(Protocol):
         ``directory-reconciler:<action>`` for a row a completed pass could not write, once per
         action per pass (BACKLOG #3018 step 2), and a directory sign-in
         ``directory-sign-in:<action>`` for a role-sync row the store refused twice (BACKLOG
-        #2221). ``action`` is
-        the audit action of the lost row, such as ``approval.approved``. The row's detail is NOT
+        #2221). The sign-in key also pages when the role write raised again on its retry without
+        the row, whatever that error was, so the roles may have been written with no row although
+        no row was refused on its own; on the reconciler that raise ends the pass, which pages
+        nothing for it. ``action`` is
+        the audit action of the row, lost or possibly never written, such as ``approval.approved``. The row's detail is NOT
         carried. The ERROR log line written beside this alert carries the row's detail on some paths
         and only the exception on others; docs/SECURITY.md says which. It is raised whether the gate
         then refused the request (a claim it could not write with its ``approval.release_attempted``
@@ -1904,14 +1907,16 @@ def _keyed_audit_write_failed(sink: AlertSink, prefix: str, source: str) -> Call
 
 
 #: The prefix of the ``audit_write_failed`` key for a directory sign-in's role-sync row the store
-#: refused in the role write's transaction and on its own too (BACKLOG #2221). The action follows a
-#: colon, as for the other keys of that alert.
+#: refused in the role write's transaction and on its own too (BACKLOG #2221;
+#: :meth:`AlertSink.audit_write_failed` says when else it fires). The action follows a colon, as
+#: for the other keys of that alert.
 DIRECTORY_SIGN_IN_AUDIT_KEY = "directory-sign-in"
 
 
 def directory_sign_in_audit_alert(sink: AlertSink) -> Callable[[str], None]:
     """An alert callable for :class:`~messagefoundry.auth.service.AuthService`: each call, with the
-    audit action of a directory sign-in's role-sync row the store refused twice, raises
+    audit action of a directory sign-in's role-sync row the store refused twice, or of one whose
+    role write raised again without it (:meth:`AlertSink.audit_write_failed`), raises
     :meth:`AlertSink.audit_write_failed` keyed ``<DIRECTORY_SIGN_IN_AUDIT_KEY>:<action>`` (BACKLOG
     #2221). Carries the key and the action name only. Never raises."""
     return _keyed_audit_write_failed(sink, DIRECTORY_SIGN_IN_AUDIT_KEY, "directory sign-in")

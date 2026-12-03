@@ -410,9 +410,13 @@ class ReconcilePlan:
     #: ``outage_clear``: the caller resolves the refused bind's instance on it.
     service_bind_clear: bool = False
     #: Set by the auth service after the pass, never by :func:`plan_pass` (BACKLOG #3018 step 2):
-    #: the audit action of each row the pass could not write, one entry per refused write. The
-    #: lifespan task pages ``audit_write_failed`` once per action. Set on every plan the pass
-    #: returns, an aborted or outage-shaped one included.
+    #: the audit action of each row the pass could not write through
+    #: ``AuthService._audit_reconciler_row`` or ``AuthService._write_with_row``, or of a rename's
+    #: row, one entry per refused write. Not every row the pass could not write: at least the
+    #: ``auth.no_enabled_administrator`` row of a directory demotion is written fail-soft elsewhere and
+    #: is not counted here, so its loss has only its ERROR line. The lifespan task
+    #: pages ``audit_write_failed`` once per action. Set on every plan the pass returns, an
+    #: aborted or outage-shaped one included.
     audit_refused: tuple[str, ...] = ()
 
     @property
