@@ -15,7 +15,9 @@
     puts in a hook's environment, the `env` of a settings file included, is outside this hook. Turning
     the deny mode on is the owner's. THE SAME-DENIAL STOP DENIES IN EITHER MODE.
     In record-only mode such an act gets a `tripwire` record with outcome `detected`, whose note opens
-    with RECORDED ONLY, and context that says so; it needs no approval and the answer prints no code.
+    with RECORDED ONLY (no record in a cloud session, which keeps no decision log, or where
+    decision.ps1 fails), and context that says the hook does not deny it. The act is still Class C
+    under plan section 3; only this hook asks for no approval, and it prints no code.
     The rest of this header says what the deny mode does with those three kinds of act: where it says
     one is stopped, denied, over-stopped or approved, record-only mode records it, or, for a bypass,
     does not. A call the same-denial stop denies names its recorded acts too, beside the deny.
@@ -31,7 +33,7 @@
     line continuations are dropped, or else a transcript tail holding two denials and this command twice. Only then are the acts judged, in a
     child process with a deadline (-Judge), killed when it passes. The deadline is the earliest of 8
     seconds, 10.5 seconds after the hook started, and 68 seconds after its process did; the record
-    of a stop then has until 14.5 and 72. So the hook's 15-second share, and the dispatcher's 75
+    of an act then has until 14.5 and 72, the last 0.7 seconds of it to read what its child wrote. So the hook's 15-second share, and the dispatcher's 75
     seconds in .claude/settings.json, hold unless the detector alone used them up, and then this
     pass is skipped. What bounds the scans: a command over 65,536 characters (the cap
     block-blanket-git-stage.ps1 denies past) is not judged, the transcript is read from its last 4
@@ -136,7 +138,9 @@
         before it happens; what is stopped is every later attempt at the same call. The first retry
         still runs, so a transient refusal can be retried once. This stop takes NO approval code: an
         owner turn already starts the count again, so a code could only be read in a later round,
-        where it would release that round's repeats too.
+        where it would release that round's repeats too. A subagent whose own transcript is the one
+        read has no owner turn there, so nothing the owner says in the session's chat releases its
+        repeat: that exact call stays denied for that subagent.
       * `main` RED FOR MORE THAN TWO HOURS: `gh pr merge` (not `--disable-auto`) and
         `gh api -X PUT .../pulls/<n>/merge`, onto the repository whose main is red. The state is
         read from the PR-state cache, <git-common-dir>/mefor-coord/pr-state.json
@@ -185,8 +189,8 @@
     makes the commit, which the owner's turn in that session must then approve. Whether a
     subagent's payload always carries `agent_id` is NOT MEASURED; one that carries neither field
     reads as the session's own call. A run the owner approved is recorded with outcome
-    `owner-approved`, and its note opens with RAN UNDER THE OWNER'S APPROVAL and names the codes (the
-    first 500, then how many more) ahead of the paths, which are cut at 4,000 characters, so the
+    `owner-approved`, and its note opens with RAN UNDER THE OWNER'S APPROVAL and names each act's
+    code after its own text, which is cut to its share of 4,000 characters (at most 200 acts), so the
     digest, which prints the note and not the outcome, tells it from a stopped act. An act gets no code, and stays stopped, at least where a diff or file read for its fingerprint fails, or
     its HEAD read times out or cannot start; a HEAD read git answers with an error, as on an unborn
     branch, does not withhold the code (bypass 10).
@@ -1655,11 +1659,13 @@ function Invoke-StopJudge {
     # command text, which can carry a secret.
     $deny = Test-StopsDeny
     $stops = [System.Collections.Generic.List[object]]::new()
+    $acts = [System.Collections.Generic.HashSet[string]]::new()
     # $NoCode says why an act with no code cannot be approved, in the deny reason.
     $addStop = {
         param([string]$Text, [string]$Note, [string]$Act, [string]$NoCode = 'git could not fingerprint this act, so nothing here can approve it', [switch]$Always)
-        $code = if ($Act) { Get-ApprovalCode $Act } else { $null }
-        if ($code -and @($stops | Where-Object { $_.Code -eq $code }).Count) { return }
+        # An act two comment readings found is one act.
+        if ($Act -and -not $acts.Add($Act)) { return }
+        $code = if ($deny -and $Act) { Get-ApprovalCode $Act } else { $null }
         $stop = [pscustomobject]@{ Text = $Text; Note = $Note; Code = $code; NoCode = $NoCode; Always = [bool]$Always }
         $stops.Add($stop)
         $writer.WriteLine(($stop | ConvertTo-Json -Compress))
@@ -1734,8 +1740,7 @@ function Invoke-StopJudge {
                 # --amend, another message on the command line, a global option), or another command
                 # around the commit (one that writes a file before it is added), is another act. A
                 # message file's content (-F) is not in it.
-                # An act that is only recorded needs no code, so its own key only drops a repeat that
-                # another comment reading found.
+                # An act that is only recorded has no fingerprint, and gets no code.
                 $act = if (-not $deny) { "commit|$($c.Dir)|$list|$($c.Words)" }
                 elseif ($change.Fingerprint) { "commit|$list|$($change.Fingerprint)|$($c.Words)|$actText" }
                 else { '' }
@@ -1786,7 +1791,7 @@ function Invoke-StopJudge {
 
 function Get-StopRecordLine($Run) {
     # What the session is told of a decision.ps1 run. One the deadline ended (Code $null), or whose
-    # output could not be read ($Run $null, as for one that never started), may have spooled its
+    # output could not be read ($Run $null, as for one that failed to start), may have spooled its
     # record before it could say so.
     $out = if ($Run) { [string]$Run.Out } else { '' }
     $id = @($out -split "\r?\n" | Where-Object { $_ -match '^LOGGED (\S+)' } | ForEach-Object { $Matches[1] })
@@ -1806,26 +1811,30 @@ function Write-StopRecord($Stops, $Recorded, [bool]$Released, $Payload, [datetim
         $decision = Join-Path (Split-Path -Parent $PSScriptRoot) 'coord/decision.ps1'
         $tool = [string](Get-TripwireProp $Payload 'tool_name')
         if (-not $tool) { $tool = 'shell' }
-        # The codes come before the path lists, which are what the cut below takes. An act that is
-        # only recorded names none, because nothing there waits for one.
-        $codes = @($Stops | Where-Object { $_.Code } | ForEach-Object { $_.Code })
-        $named = @($codes | Select-Object -First 500) -join ', '
-        if ($codes.Count -gt 500) { $named += " and $($codes.Count - 500) more" }
-        if ($named) { $named = "codes ${named}: " }
+        # A command line has a length limit, and a record past it would not be written at all, so each
+        # act's own text is cut to its share and at most 200 acts are named. The code follows the cut.
         $also = if ($Stops.Count) { 'recorded only: ' } else { '' }
-        $notes = @(@($Stops | ForEach-Object { $_.Note }) + @($Recorded | ForEach-Object { "$also$($_.Note)" })) -join '; '
-        # A command line has a length limit, and a record past it would not be written at all.
-        if ($notes.Length -gt 4000) { $notes = $notes.Substring(0, 4000) + ' ... (cut)' }
+        $acts = @(@($Stops | ForEach-Object { @{ Note = $_.Note; Code = $_.Code } }) +
+            @($Recorded | ForEach-Object { @{ Note = "$also$($_.Note)"; Code = $null } }))
+        $share = [int][Math]::Max(40, [Math]::Floor(4000 / $acts.Count))
+        $notes = @($acts | Select-Object -First 200 | ForEach-Object {
+                $n = $_.Note
+                if ($n.Length -gt $share) { $n = $n.Substring(0, $share) + ' ... (cut)' }
+                if ($_.Code) { "$n (code $($_.Code))" } else { $n }
+            }) -join '; '
+        if ($acts.Count -gt 200) { $notes += "; and $($acts.Count - 200) more acts" }
         # The outcome leads the note, because the digest prints the note and not the outcome.
         $outcome, $lead = if (-not $Stops.Count) { 'detected', 'RECORDED ONLY' }
         elseif ($Released) { 'owner-approved', "RAN UNDER THE OWNER'S APPROVAL" }
         else { 'stopped', 'STOPPED' }
         # A child process with a deadline: the detector's header says a seat registry on a share can
         # hang decision.ps1, and a hook that times out lets a stopped command run. What it wrote is
-        # read even when the deadline ends it, which takes at most the half second left for that.
+        # read even when the deadline ends it; Invoke-TripwireProcess takes up to 0.7 s for that.
+        $ends = $Deadline.AddMilliseconds(-700)
+        if ($ends -le [DateTime]::UtcNow) { return 'Not recorded: this hook had no time left to run decision.ps1.' }
         $run = Invoke-TripwireProcess ([Environment]::ProcessPath) @('-NoProfile', '-NonInteractive', '-File', $decision,
             '-Log', '-Kind', 'tripwire', '-Class', 'C', '-Session', ([string](Get-TripwireProp $Payload 'session_id')),
-            '-NoPost', '-Outcome', $outcome, '-Note', "$lead, $tool command: $named$notes") $Deadline.AddMilliseconds(-500) -Partial
+            '-NoPost', '-Outcome', $outcome, '-Note', "$lead, $tool command: $notes") $ends -Partial
         return Get-StopRecordLine $run
     } catch {
         return "Not recorded: $($_.Exception.Message)"
@@ -1884,8 +1893,8 @@ function Invoke-StopPass([string]$Raw, [string]$Detected, [datetime]$Started) {
     # Outside the deny mode only the repeated denial is denied; every other act is recorded.
     $stops, $recorded = $stops.Where({ $deny -or (Get-TripwireProp $_ 'Always') }, 'Split')
     $told = if ($recorded.Count) {
-        'AFK TRIPWIRE (ADR 0211; docs/AUTONOMY-PLAN.md section 4.4), RECORDED ONLY: this call carries ' +
-            "$(@($recorded | ForEach-Object { $_.Text }) -join '; and '). The hook records such an act and decides nothing about it."
+        'AFK TRIPWIRE (ADR 0211; docs/AUTONOMY-PLAN.md section 4.4), RECORD-ONLY MODE: this call carries ' +
+            "$(@($recorded | ForEach-Object { $_.Text }) -join '; and '). This hook does not deny such an act, which is still Class C."
     } else { '' }
     if (-not $stops.Count) {
         $logged = Write-StopRecord $stops $recorded $false $j $recordEnds

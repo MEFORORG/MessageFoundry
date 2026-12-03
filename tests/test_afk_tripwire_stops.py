@@ -2453,7 +2453,7 @@ def _recorded_only(out: dict[str, Any] | None) -> str:
     """The context of an answer that adds a record and decides nothing."""
     assert out is not None and "permissionDecision" not in out, out
     context: str = out["additionalContext"]
-    assert "RECORDED ONLY" in context
+    assert "RECORD-ONLY MODE" in context and "does not deny such an act" in context
     for words in BLOCK_WORDS:
         assert words not in context.lower(), context
     return context
@@ -2466,6 +2466,28 @@ def test_a_class_c_commit_is_only_recorded_unless_the_switch_holds_the_exact_val
     repo = _staged(sb)
     context = _recorded_only(_run(sb, "git commit -m x", cwd=repo, switch=value))
     assert ".github/workflows/ci.yml" in context
+
+
+def test_record_only_mode_says_and_records_nothing_of_an_ordinary_call(sb: Sandbox) -> None:
+    _cache(sb, red_for=None)
+    repo = _plain(sb)
+    for command in ["git commit -m x", "git commit --dry-run -am x", MERGE]:
+        assert _run(sb, command, cwd=repo, cloud=False, switch=None) is None, command
+    _write(repo, ".github/workflows/ci.yml", "changed\n")
+    _git(repo, "add", ".github/workflows/ci.yml")
+    for command in ["git commit --dry-run -m x", "git commit -m x docs/a.md"]:
+        assert _run(sb, command, cwd=repo, cloud=False, switch=None) is None, command
+    assert sb.spool() == []
+
+
+def test_one_act_two_readings_find_is_recorded_once(sb: Sandbox) -> None:
+    # The `)#` makes the hook read the text under two comment rules.
+    command = "GIT_DIR=.git git commit -m x; git commit -m y; (true)# note"
+    out = _run(sb, command, cwd=_staged(sb), cloud=False, switch=None)
+    _recorded_only(out)
+    (rec,) = _records(sb)
+    assert rec["note"].count("moved repository") == 1
+    assert rec["note"].count("git commit touching") == 1
 
 
 def test_the_exact_switch_value_denies_the_same_commit(sb: Sandbox) -> None:
@@ -2526,7 +2548,7 @@ def test_a_record_only_call_keeps_the_detector_s_record_and_message_first(sb: Sa
     assert out is not None and "permissionDecision" not in out
     own, added = out["additionalContext"].split("\n\n", 1)
     assert "this command carries git commit --no-verify" in own
-    assert "RECORDED ONLY" in added
+    assert "RECORD-ONLY MODE" in added
     first, second = sorted(_records(sb), key=lambda r: str(r["id"]))
     assert _what_is_recorded(first) == alone
     assert second["note"].startswith("RECORDED ONLY")
@@ -2554,7 +2576,7 @@ def test_the_same_denial_twice_is_denied_in_either_mode(
     t = _transcript(tmp_path, _use(1, CMD), _result(1), _use(2, CMD), _result(2))
     out = _run(sb, CMD, cloud=False, switch=value, transcript_path=str(t))
     assert _denied(out) and "denied 2 times" in _reason(out)
-    assert "STOPPED THIS CALL" in _reason(out) and "RECORDED ONLY" not in _reason(out)
+    assert "STOPPED THIS CALL" in _reason(out) and "RECORD-ONLY MODE" not in _reason(out)
     (rec,) = _records(sb)
     assert rec["outcome"] == "stopped" and rec["note"].startswith("STOPPED")
 
@@ -2568,7 +2590,7 @@ def test_a_repeated_denial_of_a_class_c_commit_is_denied_for_the_repeat_alone(
     out = _run(sb, command, cwd=repo, cloud=False, switch=None, transcript_path=str(t))
     assert _denied(out) and "denied 2 times" in _reason(out) and _codes(out) == []
     # The commit is named as recorded, not as a reason for the deny.
-    stop, _, also = _reason(out).partition("RECORDED ONLY")
+    stop, _, also = _reason(out).partition("RECORD-ONLY MODE")
     assert ".github/workflows/ci.yml" not in stop and ".github/workflows/ci.yml" in also
     (rec,) = _records(sb)
     assert rec["outcome"] == "stopped" and "recorded only: git commit touching" in rec["note"]
@@ -2737,7 +2759,7 @@ def test_a_record_child_killed_at_the_deadline_is_not_called_unrecorded() -> Non
     body = STOPS.read_text(encoding="utf-8").split("function Write-StopRecord", 1)[1]
     call = body.split("\nfunction ", 1)[0]
     # The child's output is read even when the deadline ends it, and inside the record's deadline.
-    assert "-Partial" in call and "AddMilliseconds(-500)" in call
+    assert "$ends -Partial" in call and "$ends = $Deadline.AddMilliseconds(-700)" in call
 
 
 def test_a_record_s_note_names_every_code_however_long_the_path_list(
@@ -2753,7 +2775,9 @@ def test_a_record_s_note_names_every_code_however_long_the_path_list(
     codes = _codes(out)
     assert len(codes) == 2
     (rec,) = _records(sb)
-    assert all(c in rec["note"] for c in codes) and rec["note"].endswith("(cut)")
+    # Each code stands after its own act, whose paths are cut.
+    assert re.findall(r"\(cut\) \(code ([0-9a-f]{10})\)", rec["note"]) == codes
+    assert "Bash command: git commit touching Class C paths: .github/" in rec["note"]
     sb.spool()[0].unlink()
     t = _transcript(tmp_path, _owner(_approval(*codes)))
     assert not _denied(_run(sb, command, cwd=repo, cloud=False, transcript_path=str(t)))

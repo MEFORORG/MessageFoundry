@@ -648,9 +648,13 @@ moved repository and a merge onto a red `main` are recorded with outcome `detect
 **The deny mode.** Those three are denied too only when the hook's own process environment holds
 `MEFOR_AFK_TRIPWIRE_STOPS` with the exact value `deny`. Missing, any other value or an error means
 record-only. The hook reads the value from no file, and the judged command, which runs after the
-hook in another process, cannot set it for its own call. Turning it on is the owner's: the Lander
-decided record-only under the owner's delegation of 2026-11-29, because section 4.4's stop, live,
-would leave a subagent's stopped commit with no approval path. The rest of this amendment says what
+hook in another process, cannot set it for its own call. A settings file's `env` block is how Claude
+Code can put it in that environment, and nothing here stops a session from editing one: that turning
+the mode on is the owner's is a rule, not a control. The Lander decided record-only under the
+owner's delegation of 2026-11-29; the question (*"does this merge with a live deny of Class C
+commits?"*), the options and the reasons are in the Lander's hold on PR 3599 at `6328f13ea65`. One
+reason is that a live stop leaves a subagent's stopped commit with no approval path. The
+repeated-denial deny has the same gap for a subagent, and the header says so. The rest of this amendment says what
 the deny mode does with those three; where it says one is stopped, over-stopped or approved,
 record-only mode records it and asks for no approval.
 
