@@ -437,10 +437,14 @@ def change_of(run: Mapping[str, object]) -> str:
     return str(run.get("head_sha") or "")[:10] or f"run {run.get('id')}"
 
 
-def first_failed_step(job: Mapping[str, object]) -> str:
-    """The name of the job's first failed or cancelled step. Where no step says so but a step has
-    no conclusion at all, the job stopped before that step finished (a job timeout or a cancel
-    reads this way), and the step is named as that."""
+#: An annotation GitHub leaves on a job whose hosted runner stopped answering, matched lower-case.
+_LOST_RUNNER = "lost communication with the server"
+
+
+def _blamed_step(job: Mapping[str, object]) -> tuple[str, bool] | None:
+    """``(name, stopped)`` of the job's first failed or cancelled step, ``stopped`` False; else of
+    its first step with no conclusion at all, ``stopped`` True: the job ended before that step
+    finished. None where no step is either."""
     raw = job.get("steps")
     steps = [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
 
@@ -449,19 +453,56 @@ def first_failed_step(job: Mapping[str, object]) -> str:
 
     for step in steps:
         if str(step.get("conclusion") or "").lower() in (_RED, _CANCELLED):
-            return name(step)
+            return name(step), False
     for step in steps:
         if not step.get("conclusion"):
-            return f"job timed out or was cancelled before {name(step)}"
-    return "(no failed step recorded)"
+            return name(step), True
+    return None
 
 
-def no_test_id_key(job: Mapping[str, object], ids: Sequence[str] | None) -> str:
+def stopped(job: Mapping[str, object]) -> bool:
+    """True when the job ended before a step finished, so its annotations may name why."""
+    found = _blamed_step(job)
+    return found is not None and found[1]
+
+
+def stop_cause(job: Mapping[str, object], annotations: Sequence[str] | None) -> str:
+    """Why a job stopped, only as the API states it: an annotation saying its hosted runner lost
+    communication with the server, or the job's conclusion ``timed_out`` or ``cancelled``. Else
+    ``cause not recorded``, or ``cause unread`` where ``annotations`` is None (not read)."""
+    if any(_LOST_RUNNER in text.lower() for text in annotations or ()):
+        return "the hosted runner lost communication with the server"
+    conclusion = str(job.get("conclusion") or "").lower()
+    if conclusion == "timed_out":
+        return "job timed out"
+    if conclusion == _CANCELLED:
+        return "job cancelled"
+    return "cause unread" if annotations is None else "cause not recorded"
+
+
+def first_failed_step(job: Mapping[str, object], annotations: Sequence[str] | None = None) -> str:
+    """The name of the job's first failed or cancelled step. Where no step says so but a step has
+    no conclusion at all, the job stopped before that step finished, and the step is named as that
+    with the cause :func:`stop_cause` reads from the job and its ``annotations``."""
+    found = _blamed_step(job)
+    if found is None:
+        return "(no failed step recorded)"
+    name, ended = found
+    return f"job stopped before {name} ({stop_cause(job, annotations)})" if ended else name
+
+
+def no_test_id_key(
+    job: Mapping[str, object],
+    ids: Sequence[str] | None,
+    annotations: Sequence[str] | None = None,
+) -> str:
     """The row key of a blamed job whose log named no test: its first failed step, marked
-    ``(job cancelled)``, or else ``(log unreadable)`` when ``ids`` is None."""
-    step = first_failed_step(job)
+    ``(job cancelled)`` (a stopped job's cause already says so), or else ``(log unreadable)`` when
+    ``ids`` is None."""
+    step = first_failed_step(job, annotations)
     if str(job.get("conclusion") or "").lower() == _CANCELLED:
-        step += " (job cancelled)"
+        if not stopped(job):
+            step += " (job cancelled)"
     elif ids is None:
         step += " (log unreadable)"
     return f"[no test id] {step}"
@@ -480,7 +521,8 @@ def pytest_verdict(job: Mapping[str, object], parsed: ParsedLog) -> str | None:
     Only a failed pytest step is judged: another step's failure has no summary to read, and an
     earlier passing step's summary says nothing about it.
     """
-    if parsed.ids or not first_failed_step(job).endswith(_PYTEST_STEP_SUFFIX):
+    step = _blamed_step(job)
+    if parsed.ids or step is None or not step[0].endswith(_PYTEST_STEP_SUFFIX):
         return None
     return UNPARSED if parsed.reported else UNREPORTED
 
@@ -490,9 +532,11 @@ def failures_for_run(
     jobs: Iterable[Mapping[str, object]],
     ids_by_job: Mapping[int, list[str] | None],
     changed: frozenset[str] | None,
+    annotations_by_job: Mapping[int, Sequence[str] | None] | None = None,
 ) -> list[Failure]:
     """The failure records built from this run's blamed jobs and parsed ids: one per (job, node id),
-    or one per job with no test id.
+    or one per job with no test id, keyed with the annotations read for a stopped job (see
+    :func:`stop_cause`).
 
     These are records, not counts: :func:`aggregate` counts each key at most once per run, so a
     test that failed in two jobs or under two parameters of one run is one failed run. ``ids_by_job``
@@ -514,9 +558,12 @@ def failures_for_run(
     for job in blamed_jobs(jobs):
         name = str(job.get("name") or "")
         raw_id = job.get("id")
-        ids = ids_by_job.get(raw_id) if isinstance(raw_id, int) else None
+        ids: list[str] | None = None
+        notes: Sequence[str] | None = None
+        if isinstance(raw_id, int):
+            ids, notes = ids_by_job.get(raw_id), (annotations_by_job or {}).get(raw_id)
         if not ids:
-            found.append(failure(name, no_test_id_key(job, ids), "", False, False))
+            found.append(failure(name, no_test_id_key(job, ids, notes), "", False, False))
             continue
         for node in ids:
             key, param = group_key(node)
@@ -688,7 +735,23 @@ class Source(Protocol):
     def runs(self, event: str, since: str) -> tuple[list[dict[str, object]], int]: ...
     def jobs(self, run_id: int) -> list[dict[str, object]]: ...
     def log(self, job_id: int) -> str | None: ...
+    def annotations(self, job_id: int) -> list[str] | None: ...
     def changed_files(self, run: Mapping[str, object]) -> frozenset[str] | None: ...
+
+
+def files_of(payload: object) -> tuple[Mapping[str, object], ...] | None:
+    """The ``files`` entries of a commits or compare reply, or None where they cannot say a file
+    was NOT touched: empty (a compare whose head has since landed on the base reads ``behind`` with
+    no files), at the page cap, or with an entry that lacks a filename."""
+    files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files, list) or not files or len(files) >= FILES_PAGE_CAP:
+        return None
+    # A malformed entry might be the touched file: the whole list is then unknown.
+    if not all(
+        isinstance(f, dict) and isinstance(f.get("filename"), str) and f["filename"] for f in files
+    ):
+        return None
+    return tuple(files)
 
 
 def _page(payload: object, key: str, path: str) -> tuple[list[dict[str, object]], int]:
@@ -774,11 +837,15 @@ class Gh:
                 break
         return list(found.values()), total
 
-    def jobs(self, run_id: int) -> list[dict[str, object]]:
+    def jobs(self, run_id: int, attempt: int | None = None) -> list[dict[str, object]]:
+        """The jobs of the run's latest attempt, or of attempt ``attempt``."""
         found: list[dict[str, object]] = []
         first_total = 0
+        base = f"repos/{self.slug}/actions/runs/{run_id}"
+        if attempt is not None:
+            base += f"/attempts/{attempt}"
         for page in range(1, API_RESULT_CAP // PAGE + 1):
-            path = f"repos/{self.slug}/actions/runs/{run_id}/jobs?per_page={PAGE}&page={page}"
+            path = f"{base}/jobs?per_page={PAGE}&page={page}"
             jobs, total = _page(self._call(path), "jobs", path)
             if page == 1:
                 first_total = total
@@ -801,6 +868,18 @@ class Gh:
             return None
         return text if isinstance(text, str) else None
 
+    def annotations(self, job_id: int) -> list[str] | None:
+        """The title and message of each annotation on the job's check run, or None (unread)."""
+        path = f"repos/{self.slug}/check-runs/{job_id}/annotations?per_page={PAGE}"
+        try:
+            items = self._call(path)
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"flake census: job {job_id} annotations unreadable ({exc})", file=sys.stderr)
+            return None
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            return None
+        return [f"{i.get('title') or ''} {i.get('message') or ''}".strip() for i in items]
+
     def changed_files(self, run: Mapping[str, object]) -> frozenset[str] | None:
         head = str(run.get("head_sha") or "")
         if not head:
@@ -819,7 +898,8 @@ class Gh:
 
     def file_entries(self, path: str) -> tuple[Mapping[str, object], ...] | None:
         """The ``files`` entries of the commits or compare reply at ``path``, read once per path,
-        or None where they cannot say a file was NOT touched (see :meth:`_read_entries`)."""
+        or None where they cannot say a file was NOT touched (see :func:`files_of`) or the read
+        failed: the two are one None here, and the None is cached."""
         if path not in self._files:
             self._files[path] = self._read_entries(path)
         return self._files[path]
@@ -830,18 +910,7 @@ class Gh:
         except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             print(f"flake census: change unreadable at {path} ({exc})", file=sys.stderr)
             return None
-        files = payload.get("files") if isinstance(payload, dict) else None
-        # Empty (a compare whose head has since landed on the base reads `behind` with no files),
-        # or at the page cap: neither can say a file was NOT touched.
-        if not isinstance(files, list) or not files or len(files) >= FILES_PAGE_CAP:
-            return None
-        # A malformed entry might be the touched file: the whole list is then unknown.
-        if not all(
-            isinstance(f, dict) and isinstance(f.get("filename"), str) and f["filename"]
-            for f in files
-        ):
-            return None
-        return tuple(files)
+        return files_of(payload)
 
 
 @dataclass
@@ -906,7 +975,8 @@ def run_census(source: Source, since: str, quarantined: frozenset[str]) -> Censu
             jobs: Sequence[Mapping[str, object]] = source.jobs(raw_id)
             ids_by_job: dict[int, list[str] | None] = {}
             failed_unread = False
-            for job in blamed_jobs(jobs):
+            blamed = blamed_jobs(jobs)
+            for job in blamed:
                 job_id = job.get("id")
                 is_failed = str(job.get("conclusion") or "").lower() == _RED
                 if not isinstance(job_id, int):
@@ -937,7 +1007,16 @@ def run_census(source: Source, since: str, quarantined: frozenset[str]) -> Censu
                 changed = source.changed_files(run)
                 if changed is None:
                     counts.change_unread += 1
-            failures += failures_for_run(run, jobs, ids_by_job, changed)
+            # A stopped job's annotations name its row key's cause, and only a job whose log named
+            # no test is keyed by its step, so only those are read.
+            notes_by_job = {
+                job_id: source.annotations(job_id)
+                for job in blamed
+                if isinstance(job_id := job.get("id"), int)
+                and stopped(job)
+                and not ids_by_job.get(job_id)
+            }
+            failures += failures_for_run(run, jobs, ids_by_job, changed, notes_by_job)
     return Census(since, counts, aggregate(failures, quarantined), truncated)
 
 

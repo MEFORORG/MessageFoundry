@@ -99,7 +99,11 @@ class FakeSource:
         self.window: list[dict[str, object]] = []
         self.total: int | None = None
         self.jobs_by_run: dict[int, list[dict[str, object]] | Exception] = {}
+        #: Earlier run attempts, and their jobs, by ``(run id, attempt)``.
+        self.attempts: dict[tuple[int, int], dict[str, object] | Exception] = {}
+        self.attempt_jobs: dict[tuple[int, int], list[dict[str, object]] | Exception] = {}
         self.logs: dict[int, str | None | Exception] = {}
+        self.notes: dict[int, list[str] | None | Exception] = {}
         self.timelines: dict[int, list[dict[str, object]] | Exception] = {}
         self.at_sha: dict[str, list[dict[str, object]] | Exception] = {}
         self.changes: dict[str, frozenset[tuple[str, str, str, str]] | None | Exception] = {}
@@ -113,11 +117,19 @@ class FakeSource:
             raise self.runs_error
         return self.window, len(self.window) if self.total is None else self.total
 
-    def jobs(self, run_id: int) -> list[dict[str, object]]:
-        return _or_raise(self.jobs_by_run.get(run_id, []))
+    def jobs(self, run_id: int, attempt: int | None = None) -> list[dict[str, object]]:
+        if attempt is None:
+            return _or_raise(self.jobs_by_run.get(run_id, []))
+        return _or_raise(self.attempt_jobs.get((run_id, attempt), []))
+
+    def attempt(self, run_id: int, attempt: int) -> dict[str, object]:
+        return _or_raise(self.attempts.get((run_id, attempt), RuntimeError("HTTP 404")))
 
     def log(self, job_id: int) -> str | None:
         return _or_raise(self.logs.get(job_id))
+
+    def annotations(self, job_id: int) -> list[str] | None:
+        return _or_raise(self.notes.get(job_id, []))
 
     def timeline(self, pr: int) -> Any:
         return mod.parse_timeline(pr, _or_raise(self.timelines.get(pr, [])))
@@ -140,10 +152,12 @@ def _or_raise[T](value: T | Exception) -> T:
     return value
 
 
-def _scenario() -> FakeSource:
+def _scenario(src: FakeSource | None = None) -> FakeSource:
     """PR 10 evicted then merged with the same change (not_own_change); PR 11 evicted and never
-    merged (unknown); PR 12 removed by hand at a commit whose only run was cancelled (unjoined)."""
-    src = FakeSource()
+    merged (unknown); PR 12 removed by hand at a commit whose only run was cancelled (unjoined).
+    Built into ``src`` where one is given."""
+    if src is None:
+        src = FakeSource()
     src.window = [
         _run(1, 10, "g1"),
         _run(2, 10, "m1", "success", "2026-12-01T12:00:00Z"),
@@ -661,8 +675,7 @@ def test_change_and_open_pr_reads() -> None:
     assert gh.change("abc") == frozenset({("a.py", "", "added", "s")})
     assert gh.change("abc") == frozenset({("a.py", "", "added", "s")})  # cached: one call
     assert len(gh.calls) == 1
-    assert FakeGh([RuntimeError("HTTP 404")]).change("abc") is None
-    # flake_census's reader decides what cannot say two changes match: empty, or at the cap.
+    # flake_census's parser decides what cannot say two changes match: empty, or at the cap.
     assert FakeGh([{"files": []}]).change("abc") is None
     assert FakeGh([{"files": [entry] * fc.FILES_PAGE_CAP}]).change("abc") is None
 
@@ -675,3 +688,162 @@ def test_change_and_open_pr_reads() -> None:
     assert FakeGh([{"total_count": 1, "workflow_runs": [run]}]).runs_at("s") == [run]
     with pytest.raises(RuntimeError):
         FakeGh([{"total_count": 2, "workflow_runs": [_run(1, 1, "s")]}]).runs_at("s")
+
+
+# --- the positive floor, failed change reads, earlier attempts, stopped jobs ------------------
+
+
+def test_a_window_with_no_run_or_no_queue_event_is_empty_and_incomplete(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Finding 1: the positive floor. No queue run, or runs whose timelines hold no queue event,
+    read nothing the counts could rest on: exit 3 with the reason named, never exit 0."""
+    assert mod.main(["--since", "7d"], source=FakeSource(), now=NOW) == 3
+    out = capsys.readouterr().out
+    assert "EMPTY: no ci.yml merge_group run was read for the window" in out
+    assert "INCOMPLETE" in out
+
+    src = _scenario()
+    src.timelines = {pr: [] for pr in (10, 11, 12, 13, 14)}
+    assert mod.main(["--since", "7d"], source=src, now=NOW) == 3
+    out = capsys.readouterr().out
+    assert "no timeline read held a queue event" in out
+
+    # An entry made before the window still counts as a queue event read: no false EMPTY.
+    src = FakeSource()
+    src.window = [_run(1, 40, "z", "success")]
+    src.timelines = {40: [_added("2026-11-01T00:00:00Z")]}
+    report = _report(src)
+    assert report.empty == ""
+    assert not report.incomplete
+
+
+class _GhChanges(FakeSource):
+    """The scenario, with change reads made by the live reader against faked ``gh`` replies."""
+
+    def __init__(self, replies: list[object]) -> None:
+        super().__init__()
+        self.gh = FakeGh(replies)
+
+    def change(self, sha: str) -> frozenset[tuple[str, str, str, str]] | None:
+        return self.gh.change(sha)
+
+
+def test_a_failed_change_read_is_unread_not_an_empty_change() -> None:
+    """Finding 2: a change read that fails reaches ``changes_unread`` (exit 3) and is not cached;
+    an empty change is still one that cannot be compared, not a failed read."""
+    entry = {"filename": "tests/test_a.py", "status": "modified", "sha": "b" * 40}
+    report = _report(_scenario(_GhChanges([{"files": [entry]}, RuntimeError("HTTP 502")])))
+    assert report.as_json()["unread"]["change_reads_unread"] == ["g1 or m1"]
+    assert report.incomplete
+    assert report.evictions[0].evidence == "a change read failed"
+
+    gh = FakeGh([RuntimeError("HTTP 404"), {"files": [entry]}])
+    with pytest.raises(RuntimeError):
+        gh.change("abc")
+    assert gh.change("abc") is not None  # the failure was not cached
+    assert FakeGh([{"files": []}]).change("abc") is None
+
+    report = _report(_scenario(_GhChanges([{"files": [entry]}, {"files": []}])))
+    assert report.changes_unread == []
+    assert "could not be compared" in report.evictions[0].evidence
+
+
+def _re_run_to_green() -> FakeSource:
+    """PR 3603's shape: queue run 47196070802 failed on attempt 1, was evicted, then re-run to
+    green on attempt 2, so the runs API reads it as succeeded."""
+    src = FakeSource()
+    run = {**_run(47196070802, 3603, "fdaf"), "conclusion": "success", "run_attempt": 2}
+    src.window = [run, _run(5, 50, "m5", "success")]
+    src.attempts = {(47196070802, 1): {**run, "conclusion": "failure", "run_attempt": 1}}
+    src.attempt_jobs = {(47196070802, 1): [_job(144574754722, "test (windows-2025, py3.14)")]}
+    src.logs = {144574754722: _log(f"FAILED {_TEST} - AssertionError: boom")}
+    src.timelines = {
+        3603: [
+            _added("2026-12-01T09:00:00Z"),
+            _removed("2026-12-01T11:00:00Z", "failed_checks", "fdaf"),
+        ],
+        50: [_added("2026-12-01T09:00:00Z"), _removed("2026-12-01T10:00:00Z", "merged", "m5")],
+    }
+    return src
+
+
+def test_an_eviction_re_run_to_green_joins_the_failed_attempt() -> None:
+    """Finding 3: an earlier attempt that failed is read and joined, with its attempt number."""
+    report = _report(_re_run_to_green())
+    (eviction,) = report.evictions
+    (joined,) = eviction.runs
+    assert (joined.run_id, joined.attempt) == (47196070802, 1)
+    assert joined.url == "https://example.invalid/runs/47196070802/attempts/1"
+    assert eviction.as_json()["run_attempts"] == [1]
+    assert eviction.unjoined == ""
+    row = next(r for r in report.rows if r.key == _TEST)
+    assert row.eviction_runs == {47196070802}
+    data = report.as_json()
+    assert data["failed_run_list"][0]["attempt"] == 1
+    assert not report.incomplete
+    assert "/attempts/1 attempt 1" in mod.render(report, 40)
+
+    src = _re_run_to_green()
+    src.attempts = {}
+    report = _report(src)
+    assert report.as_json()["unread"]["run_attempts_unread"] == [
+        "https://example.invalid/runs/47196070802/attempts/1"
+    ]
+    assert "could not be read" in report.evictions[0].unjoined
+    assert report.incomplete
+
+
+def test_the_live_reader_reads_a_run_attempt_and_its_jobs() -> None:
+    gh = FakeGh([{"id": 5, "run_attempt": 1, "conclusion": "failure"}])
+    assert gh.attempt(5, 1)["conclusion"] == "failure"
+    assert gh.calls[0][0] == "repos/o/r/actions/runs/5/attempts/1"
+    with pytest.raises(RuntimeError):
+        FakeGh([["not", "an", "object"]]).attempt(5, 1)
+    gh = FakeGh([{"total_count": 1, "jobs": [_job(1)]}])
+    assert gh.jobs(5, 1) == [_job(1)]
+    assert gh.calls[0][0].startswith("repos/o/r/actions/runs/5/attempts/1/jobs?")
+
+
+def _stopped_job(job_id: int) -> dict[str, object]:
+    """Run 46960104556's shape: the job failed, and its steps from pytest onward never ended."""
+    return {
+        **_job(job_id, "test (windows-2025, py3.14)"),
+        "steps": [
+            {"name": "Set up job", "conclusion": "success"},
+            {"name": "Tests (pytest)", "conclusion": None},
+            {"name": "Post Set up uv", "conclusion": None},
+        ],
+    }
+
+
+def test_a_stopped_job_is_named_by_the_cause_its_annotations_state() -> None:
+    """Finding 4: a runner that lost contact is named as that, never as a timeout or a cancel."""
+    src = _scenario()
+    src.jobs_by_run[3] = [_stopped_job(301)]
+    src.logs[301] = "pytest started and the runner went away"
+    src.notes[301] = [
+        "The hosted runner lost communication with the server. Anything in your workflow ..."
+    ]
+    report = _report(src)
+    (job,) = next(r for r in report.failed if r.run_id == 3).jobs
+    lost = (
+        "job stopped before Tests (pytest) (the hosted runner lost communication with the server)"
+    )
+    assert job.step == lost
+    assert job.no_id_key == f"[no test id] {lost}"
+    assert job.unreported  # still judged as a pytest step that printed no summary
+    assert not report.incomplete
+
+    src.notes[301] = []
+    (job,) = next(r for r in _report(src).failed if r.run_id == 3).jobs
+    assert job.step == "job stopped before Tests (pytest) (cause not recorded)"
+
+    src.notes[301] = RuntimeError("HTTP 502")
+    report = _report(src)
+    (job,) = next(r for r in report.failed if r.run_id == 3).jobs
+    assert job.step == "job stopped before Tests (pytest) (cause unread)"
+    assert report.as_json()["unread"]["annotations_unread"] == [
+        "https://example.invalid/runs/3 job test (windows-2025, py3.14)"
+    ]
+    assert report.incomplete

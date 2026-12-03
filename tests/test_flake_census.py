@@ -84,6 +84,10 @@ class FakeSource:
         files: dict[int, frozenset[str] | None],
     ) -> None:
         self._runs, self._jobs, self._logs, self._files = runs, jobs, logs, files
+        self.notes: dict[int, list[str] | None] = {}
+
+    def annotations(self, job_id: int) -> list[str] | None:
+        return self.notes.get(job_id, [])
 
     def runs(self, event: str, since: str) -> tuple[list[dict[str, object]], int]:
         found = [r for r in self._runs if r["event"] == event]
@@ -537,6 +541,14 @@ class FakeGh(mod.Gh):  # type: ignore[misc, name-defined]  # loaded by path: Gh 
         raise AssertionError(path)
 
 
+def test_a_failed_change_read_is_none_and_read_once() -> None:
+    """flake_census's own reader keeps its contract: a failed read is None, cached per path."""
+    gh = FakeGh({"repos/o/r/commits/": RuntimeError("HTTP 404")})
+    assert gh.file_entries("repos/o/r/commits/abc") is None
+    assert gh.file_entries("repos/o/r/commits/abc") is None
+    assert gh.calls == ["repos/o/r/commits/abc"]
+
+
 def test_an_unread_change_is_counted_and_warned() -> None:
     logs: dict[int, str | None] = {10: _log(f"FAILED {_FLAKY}")}
     source = FakeSource([_run(1)], {1: [_job(10, "test")]}, logs, {1: None})
@@ -829,17 +841,52 @@ def test_parse_log_keeps_a_parameter_id_that_holds_a_dash_separator() -> None:
     }
 
 
-def test_a_step_with_no_conclusion_names_a_stopped_job() -> None:
-    """A job timeout leaves the steps from the one running onward with no conclusion."""
+_LOST = (
+    "The hosted runner lost communication with the server. Anything in your workflow that "
+    "terminates the runner process, starves it for CPU/Memory, or blocks its network access can "
+    "cause this error."
+)
+
+
+def test_a_step_with_no_conclusion_names_a_stopped_job_by_what_the_api_states() -> None:
+    """A job that stopped leaves the steps from the one running onward with no conclusion. Its
+    cause is named only as the annotations or the job's conclusion state it (runs 46960104556 and
+    46915060274: a failed job whose runner lost communication), never guessed as a timeout."""
     job = _job(1, "test (ubuntu)")
     job["steps"] = [
         {"name": "Set up", "conclusion": "success"},
         {"name": "Tests (pytest)", "conclusion": None},
         {"name": "Post", "conclusion": None},
     ]
-    assert mod.first_failed_step(job) == "job timed out or was cancelled before Tests (pytest)"
+    before = "job stopped before Tests (pytest)"
+    assert mod.first_failed_step(job, [_LOST]) == (
+        f"{before} (the hosted runner lost communication with the server)"
+    )
+    assert mod.first_failed_step(job, []) == f"{before} (cause not recorded)"
+    assert mod.first_failed_step(job) == f"{before} (cause unread)"
+    assert mod.first_failed_step({**job, "conclusion": "timed_out"}, []) == (
+        f"{before} (job timed out)"
+    )
+    cancelled = {**job, "conclusion": "cancelled"}
+    assert mod.no_test_id_key(cancelled, None, []) == f"[no test id] {before} (job cancelled)"
+    assert mod.stopped(job)
+    # A stopped pytest step that printed no summary is still judged as one.
+    assert mod.pytest_verdict(job, mod.parse_log("killed")) == mod.UNREPORTED
     job["steps"] = [{"name": "Set up", "conclusion": "success"}]
     assert mod.first_failed_step(job) == "(no failed step recorded)"
+    assert not mod.stopped(job)
+
+
+def test_the_census_reads_a_stopped_jobs_annotations_for_its_row_key() -> None:
+    job = _job(5, "test (windows-2025, py3.14)")
+    job["steps"] = [{"name": "Tests (pytest)", "conclusion": None}]
+    source = FakeSource([_run(1)], {1: [job]}, {5: "runner went away"}, {})
+    source.notes[5] = [_LOST]
+    keys = {r.key for r in mod.run_census(source, "2026-11-28", frozenset()).rows}
+    assert keys == {
+        "[no test id] job stopped before Tests (pytest) "
+        "(the hosted runner lost communication with the server)"
+    }
 
 
 def _completed(code: int, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:

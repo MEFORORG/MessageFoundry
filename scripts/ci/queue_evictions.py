@@ -6,8 +6,8 @@
 BACKLOG #4773, closing step 1. Read-only: it reads GitHub through ``gh api`` and prints; it never
 writes anything local or remote. ``scripts/ci/flake_census.py`` counts red runs on three events and
 says it does not measure the queue's ejection rate; this tool does, and it reuses that script's log
-parser, blamed-job rule, no-test-id row key, commit file reader and ``gh`` reader (with its bounded
-retry of HTTP 502, 503 and 504) rather than restating them.
+parser, blamed-job rule, no-test-id row key, stopped-job cause, commit file parser and ``gh`` reader
+(with its bounded retry of HTTP 502, 503 and 504) rather than restating them.
 
 WHAT IT READS, for a window from ``--since`` to the moment it runs:
 
@@ -17,15 +17,19 @@ WHAT IT READS, for a window from ``--since`` to the moment it runs:
     paged), each removal with GitHub's own ``reason`` and its ``beforeCommit``;
   * for each failed run, its jobs and each blamed job's log (``--allow-escape-sequences``), read
     by flake_census's rules: the failing job, its first failed step, and the node ids in pytest's
-    short test summary or xdist's crash line, with the summary's message as the signature.
+    short test summary or xdist's crash line, with the summary's message as the signature. A job
+    that ended before a step finished has its annotations read, for the cause flake_census's
+    ``stop_cause`` names (a runner that lost communication with the server, a timeout, a cancel).
 
 AN EVICTION (the queue's ejection) is a removal with reason ``failed_checks``, created in the window.
 Its group commit is the removal's ``beforeCommit``, which is the ``head_sha`` of the queue run for
 that entry, so an eviction is JOINED to the failed ``ci.yml`` ``merge_group`` run(s) at that commit.
-A run created before the window is looked up by its commit. An eviction with no failed ``ci.yml``
-run at its commit (another workflow's check), or with no group commit, is counted and named as
-unjoined. A removal with reason ``manual`` or ``merge_conflict`` is not an eviction: it is listed and
-counted apart, and never joined, classified or ranked.
+A run created before the window is looked up by its commit. A run at that commit that was re-run
+(``run_attempt`` above 1) has each earlier attempt read too, and every failed attempt is joined,
+with its attempt number, so a run re-run to green still joins the attempt that failed. An eviction
+with no failed ``ci.yml`` attempt at its commit (another workflow's check), or with no group commit,
+is counted and named as unjoined. A removal with reason ``manual`` or ``merge_conflict`` is not an
+eviction: it is listed and counted apart, and never joined, classified or ranked.
 
 THE REASONS are read as a fixed set, :data:`KNOWN_REASONS`. A removal whose reason is outside it
 (a new one, a missing one, or one in another case) is UNREAD, so it can never be counted as one of
@@ -56,18 +60,28 @@ window the rate reads ``n/a`` only when no eviction was read either.
 
 WHAT IT COULD NOT READ is counted and named, never dropped: a runs query cut short (TRUNCATED), a
 queue ref that does not parse, a removal reason outside the known set, a failed run with no usable
-id or no blamed job, a jobs list, a job log or a timeline that could not be read, a log where a
-failed pytest step reported failures but the parser named no test, a commit lookup or change read
-that failed, and, with ``--open-prs``, an open pull request list or file list. Any of those, and a
-SUSPECT window, sets INCOMPLETE (exit 3). A failed pytest step whose log has no summary at all is
-named in a NOTE (flake_census's ``pytest_unreported``): the log was read, but the test is unknown.
+id or no blamed job, a jobs list, a job log, a stopped job's annotations, an earlier run attempt or
+a timeline that could not be read, a log where a failed pytest step reported failures but the
+parser named no test, a commit lookup or change read that failed (an empty or capped change is not
+a failed read: it reads ``unknown`` with its reason), and, with ``--open-prs``, an open pull request
+list or file list. Any of those, and a SUSPECT window, sets INCOMPLETE (exit 3).
+
+THE POSITIVE FLOOR. A window with no ``ci.yml`` ``merge_group`` run, or with runs but no timeline read
+that holds any queue event at all, read nothing the counts could rest on: it is EMPTY, named with
+its reason, and INCOMPLETE (exit 3). flake_census likewise sets INCOMPLETE for a census with no
+completed run; here a run still in progress counts as read.
+
+A failed pytest step whose log has no summary at all is named in a NOTE (flake_census's
+``pytest_unreported``): the log was read, but the test is unknown.
 
 KNOWN LIMITS. At least these:
 
   * A pull request is read only if a ``ci.yml`` ``merge_group`` run created in the window names it,
     so an eviction of a pull request that had no such run (for example removed before its run was
     created) is not seen.
-  * The runs API reports a run's latest attempt only; a run re-run to green reads as succeeded.
+  * The runs API reports a run's latest attempt only, so the run counts and the failed-run rate
+    read a run re-run to green as succeeded. Earlier attempts are read only for runs at an
+    eviction's group commit.
   * ``not_own_change`` compares the change's own files only. A failure the change caused only on
     top of a base that a later fix changed reads as ``not_own_change``.
   * A failed run is not an eviction: a run whose entry was rebuilt (a pull request ahead of it left
@@ -100,6 +114,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Protocol
@@ -241,7 +256,7 @@ ChangeSet = frozenset[tuple[str, str, str, str]]
 
 def change_set(entries: Iterable[Mapping[str, object]] | None) -> ChangeSet | None:
     """``(filename, previous filename, status, blob id)`` for each of a commit's file entries (as
-    flake_census's ``Gh.file_entries`` returns them), or None where they are unknown or an entry
+    flake_census's ``files_of`` returns them), or None where they are unknown or an entry
     lacks a status or blob id: none of those can say two changes are the same."""
     if entries is None:
         return None
@@ -259,8 +274,10 @@ class Source(Protocol):
     """What the tool needs from GitHub. The live one is :class:`QueueGh`; tests supply a fake."""
 
     def runs(self, event: str, since: str) -> tuple[list[dict[str, object]], int]: ...
-    def jobs(self, run_id: int) -> list[dict[str, object]]: ...
+    def jobs(self, run_id: int, attempt: int | None = None) -> list[dict[str, object]]: ...
+    def attempt(self, run_id: int, attempt: int) -> dict[str, object]: ...
     def log(self, job_id: int) -> str | None: ...
+    def annotations(self, job_id: int) -> list[str] | None: ...
     def timeline(self, pr: int) -> Timeline: ...
     def runs_at(self, sha: str) -> list[dict[str, object]]: ...
     def change(self, sha: str) -> ChangeSet | None: ...
@@ -280,6 +297,7 @@ class QueueGh(_FC.Gh):  # type: ignore[misc]  # loaded by path: Gh is Any to myp
             if repo
             else ["-F", "owner={owner}", "-F", "name={repo}"]
         )
+        self._changes: dict[str, ChangeSet | None] = {}
 
     def timeline(self, pr: int) -> Timeline:
         nodes: list[object] = []
@@ -317,10 +335,23 @@ class QueueGh(_FC.Gh):  # type: ignore[misc]  # loaded by path: Gh is Any to myp
         return runs
 
     def change(self, sha: str) -> ChangeSet | None:
+        """The commit's change set, or None where it cannot be compared (empty, capped or
+        malformed). A read that fails RAISES and is not cached, so the caller counts it as unread:
+        flake_census's ``file_entries`` returns the same None for both, and caches it."""
         if not sha:
             # ``commits/`` with no sha lists commits, not one commit's files.
             return None
-        return change_set(self.file_entries(f"repos/{self.slug}/commits/{sha}"))
+        if sha not in self._changes:
+            payload = self._call(f"repos/{self.slug}/commits/{sha}")
+            self._changes[sha] = change_set(_FC.files_of(payload))
+        return self._changes[sha]
+
+    def attempt(self, run_id: int, attempt: int) -> dict[str, object]:
+        path = f"repos/{self.slug}/actions/runs/{run_id}/attempts/{attempt}"
+        payload = self._call(path)
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"malformed run attempt reply from {path}")
+        return payload
 
     def _paged_list(self, path: str) -> list[dict[str, object]]:
         """Every item of a REST list at ``path``. RAISES on a malformed page or past MAX_PAGES."""
@@ -375,6 +406,8 @@ class JobRead:
     #: summary reported failures the parser could not read: format drift), ``unreported`` (no
     #: summary at all: a kill, a hang, a crash or an early stop; the test is unknown), or None.
     pytest: str | None = None
+    #: The job ended before a step finished, and its annotations, read for the cause, could not be.
+    annotations_unread: bool = False
 
     @property
     def unparsed(self) -> bool:
@@ -393,6 +426,8 @@ class FailedRun:
     head_sha: str
     created_at: str
     jobs: list[JobRead] | None  # None: the jobs list could not be read
+    #: The run attempt read: the latest, or an earlier one read for a join.
+    attempt: int = 1
 
     def row_keys(self) -> dict[str, str]:
         """Each row key this run fails, with its first signature; at least one key per run."""
@@ -432,6 +467,7 @@ class Eviction:
             "group_sha": self.group_sha,
             "entered_at": self.entered_at,
             "run_urls": [r.url for r in self.runs],
+            "run_attempts": [r.attempt for r in self.runs],
             "unjoined": self.unjoined,
             "cause": self.cause,
             "evidence": self.evidence,
@@ -483,6 +519,8 @@ class Report:
     as_of: str
     counts: Any
     pending: int = 0
+    #: Queue events, of any date, in the timelines read: the positive floor's evidence.
+    queue_events: int = 0
     enqueues: int = 0
     removals: Counter[str] = field(default_factory=Counter)
     #: ``failed_checks`` removals in the window: the queue's ejections.
@@ -497,6 +535,7 @@ class Report:
     runs_no_id: list[str] = field(default_factory=list)
     timelines_unread: list[int] = field(default_factory=list)
     lookups_unread: list[str] = field(default_factory=list)
+    attempts_unread: list[str] = field(default_factory=list)
     changes_unread: list[str] = field(default_factory=list)
     open_prs_unread: list[int] = field(default_factory=list)
     open_prs_error: str = ""
@@ -537,12 +576,18 @@ class Report:
                 [f"{r.url} job {esc(j.name)}" for r, j in jobs if j.ids is None],
             ),
             (
+                "annotations_unread",
+                "annotations unread of jobs that stopped before a step finished",
+                [f"{r.url} job {esc(j.name)}" for r, j in jobs if j.annotations_unread],
+            ),
+            (
                 "pytest_unparsed",
                 "failed pytest steps that reported failures but no test was parsed",
                 [f"{r.url} job {esc(j.name)}" for r, j in jobs if j.unparsed],
             ),
             ("timelines_unread", "timelines unread (PR)", [str(p) for p in self.timelines_unread]),
             ("commit_lookups_unread", "commit run lookups unread", self.lookups_unread),
+            ("run_attempts_unread", "earlier run attempts unread", self.attempts_unread),
             ("change_reads_unread", "commit change reads that failed", self.changes_unread),
             (
                 "open_pr_files_unread",
@@ -569,8 +614,19 @@ class Report:
         return ""
 
     @property
+    def empty(self) -> str:
+        """Why the window read nothing the counts could rest on, or "": no queue run, or runs but
+        no timeline read that holds any queue event (a query that silently matches nothing)."""
+        runs = sum(self.counts.total.values()) + self.pending
+        if not runs:
+            return f"no {WORKFLOW} {EVENT} run was read for the window"
+        if not self.queue_events:
+            return f"{runs} {EVENT} run(s) read, and no timeline read held a queue event"
+        return ""
+
+    @property
     def incomplete(self) -> bool:
-        return bool(self.suspect) or any(items for _, _, items in self.unread())
+        return bool(self.empty) or bool(self.suspect) or any(items for _, _, items in self.unread())
 
     def in_rate(self) -> list[Eviction]:
         """The evictions that ended a queue entry made in the window: the rate's numerator, drawn
@@ -602,6 +658,8 @@ class Report:
             "eviction_rate_numerator": f"{EJECTED} removals ending a queue entry made in the window",
             "eviction_rate_denominator": "AddedToMergeQueueEvent items in the window",
             "set_aside": {k: self.removals[k] for k in SET_ASIDE},
+            "queue_events_read": self.queue_events,
+            "empty": self.empty,
             "suspect": self.suspect,
             "pytest_unreported": self.pytest_unreported(),
             "evictions_joined": sum(1 for e in self.evictions if e.runs),
@@ -625,6 +683,7 @@ class Report:
             "failed_run_list": [
                 {
                     "url": r.url,
+                    "attempt": r.attempt,
                     "pr": r.pr,
                     "created_at": r.created_at,
                     "jobs": None
@@ -649,42 +708,73 @@ class Report:
         }
 
 
-def read_failed_run(source: Source, run: Mapping[str, object], run_id: int) -> FailedRun:
-    """The blamed jobs of one failed run, each with its first failed step and the ids its log
-    named. A jobs list or a log that cannot be read is recorded, never raised."""
+def _attempt_of(run: Mapping[str, object]) -> int:
+    """The run's ``run_attempt``, or 1 where it is missing or not a whole number above 0."""
+    attempt = run.get("run_attempt")
+    if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt > 0:
+        return attempt
+    return 1
+
+
+def _read_or_none[T](what: str, read: Callable[[], T | None]) -> T | None:
+    """``read()``, or None (reported on stderr) when it fails."""
+    try:
+        return read()
+    except _READ_ERRORS as exc:
+        print(f"queue evictions: {what} unreadable ({exc})", file=sys.stderr)
+        return None
+
+
+def _run_url(run: Mapping[str, object], run_id: int) -> str:
+    return str(run.get("html_url") or f"run {run_id}")
+
+
+def read_failed_run(
+    source: Source, run: Mapping[str, object], run_id: int, attempt: int, earlier: bool = False
+) -> FailedRun:
+    """The blamed jobs of one failed run attempt, each with its first failed step and the ids its
+    log named: of its latest attempt, or, where ``earlier``, of attempt ``attempt`` (``run`` is
+    then that attempt's payload). A jobs list, a log or annotations that cannot be read are
+    recorded, never raised."""
     ref = _FC._queue_ref(run)
+    url = _run_url(run, run_id)
     failed = FailedRun(
         run_id,
-        str(run.get("html_url") or f"run {run_id}"),
+        f"{url}/attempts/{attempt}" if earlier else url,
         f"PR {ref.group('pr')}" if ref else "(ref not parsed)",
         str(run.get("head_sha") or ""),
         str(run.get("created_at") or ""),
         None,
+        attempt,
     )
-    try:
-        jobs = source.jobs(run_id)
-    except _READ_ERRORS as exc:
-        print(f"queue evictions: jobs of run {run_id} unreadable ({exc})", file=sys.stderr)
+    jobs = _read_or_none(
+        f"jobs of run {run_id}", partial(source.jobs, run_id, attempt if earlier else None)
+    )
+    if jobs is None:
         return failed
     read: list[JobRead] = []
     for job in _FC.blamed_jobs(jobs):
         job_id = job.get("id")
         log: str | None = None
+        notes: list[str] | None = None
+        is_stopped = _FC.stopped(job)
         if isinstance(job_id, int):
-            try:
-                log = source.log(job_id)
-            except _READ_ERRORS as exc:
-                print(f"queue evictions: log of job {job_id} unreadable ({exc})", file=sys.stderr)
+            log = _read_or_none(f"log of job {job_id}", partial(source.log, job_id))
+            if is_stopped:
+                notes = _read_or_none(
+                    f"annotations of job {job_id}", partial(source.annotations, job_id)
+                )
         parsed = _FC.parse_log(log) if log else None
         ids = None if parsed is None else tuple(parsed.ids)
         read.append(
             JobRead(
                 str(job.get("name") or "(unnamed job)"),
-                _FC.first_failed_step(job),
-                _FC.no_test_id_key(job, ids),
+                _FC.first_failed_step(job, notes),
+                _FC.no_test_id_key(job, ids, notes),
                 ids,
                 {} if parsed is None else dict(parsed.signatures),
                 None if parsed is None else _FC.pytest_verdict(job, parsed),
+                is_stopped and notes is None,
             )
         )
     failed.jobs = read
@@ -703,7 +793,8 @@ class _Census:
             # removal with no group commit.
             if sha := str(run.get("head_sha") or ""):
                 self.by_sha.setdefault(sha, []).append(run)
-        self.failed: dict[int, FailedRun] = {}
+        #: Each failed run read, by ``(run id, attempt)``.
+        self.failed: dict[tuple[int, int], FailedRun] = {}
         self.no_id: dict[str, None] = {}
 
     def runs_at(self, sha: str) -> list[dict[str, object]] | None:
@@ -718,15 +809,54 @@ class _Census:
         self.by_sha[sha] = runs
         return runs
 
-    def failed_run(self, run: Mapping[str, object]) -> FailedRun | None:
-        """The read of a failed run, once per run id; None (and UNREAD) for a run with no int id."""
+    @staticmethod
+    def _run_id(run: Mapping[str, object]) -> int | None:
         run_id = run.get("id")
-        if not isinstance(run_id, int) or isinstance(run_id, bool):
-            self.no_id.setdefault(str(run.get("html_url") or f"run id {run_id!r}"), None)
+        return run_id if isinstance(run_id, int) and not isinstance(run_id, bool) else None
+
+    def failed_run(self, run: Mapping[str, object], earlier: int | None = None) -> FailedRun | None:
+        """The read of a failed run's latest attempt, or of attempt ``earlier`` (``run`` is then
+        that attempt's payload), once per run id and attempt; None (and UNREAD) for a run with no
+        int id."""
+        run_id = self._run_id(run)
+        if run_id is None:
+            self.no_id.setdefault(str(run.get("html_url") or f"run id {run.get('id')!r}"), None)
             return None
-        if run_id not in self.failed:
-            self.failed[run_id] = read_failed_run(self.source, run, run_id)
-        return self.failed[run_id]
+        attempt = _attempt_of(run) if earlier is None else earlier
+        if (run_id, attempt) not in self.failed:
+            self.failed[run_id, attempt] = read_failed_run(
+                self.source, run, run_id, attempt, earlier is not None
+            )
+        return self.failed[run_id, attempt]
+
+    def failed_attempts(self, run: Mapping[str, object]) -> tuple[list[FailedRun], int]:
+        """The failed attempts of a run at a group commit, read, and how many could not be: its
+        latest attempt where it failed, and each earlier attempt (``run_attempt`` above 1) that
+        failed, so a run re-run to green still yields the attempt that failed."""
+        # Each attempt to judge: the latest (``earlier`` None), then every earlier one read.
+        judged: list[tuple[Mapping[str, object], int | None]] = [(run, None)]
+        unread = 0
+        run_id = self._run_id(run)
+        if run_id is not None:
+            for n in range(1, _attempt_of(run)):
+                payload = _read_or_none(
+                    f"attempt {n} of run {run_id}", partial(self.source.attempt, run_id, n)
+                )
+                if payload is None:
+                    self.report.attempts_unread.append(f"{_run_url(run, run_id)}/attempts/{n}")
+                    unread += 1
+                else:
+                    judged.append(({**payload, "id": run_id}, n))
+        found: list[FailedRun] = []
+        for attempt_run, earlier in judged:
+            if _conclusion(attempt_run) != _FC._RED:
+                continue
+            read = self.failed_run(attempt_run, earlier)
+            if read is None:
+                unread += 1
+            else:
+                found.append(read)
+        return found, unread
 
     def join(self, eviction: Eviction) -> None:
         if not eviction.group_sha:
@@ -738,19 +868,17 @@ class _Census:
             return
         unread = 0
         for run in runs:
-            if _conclusion(run) == _FC._RED:
-                read = self.failed_run(run)
-                if read is None:
-                    unread += 1
-                else:
-                    eviction.runs.append(read)
+            found, missed = self.failed_attempts(run)
+            eviction.runs += found
+            unread += missed
         if not eviction.runs:
             seen = sorted({_conclusion(r) or str(r.get("status") or "") for r in runs})
             eviction.unjoined = (
-                f"{unread} failed run(s) at its group commit have no usable id"
+                f"{unread} failed run(s) or earlier attempt(s) at its group commit have no usable "
+                "id or could not be read"
                 if unread
-                else f"no failed {WORKFLOW} {EVENT} run at its group commit (runs there: "
-                f"{', '.join(seen) or 'none'})"
+                else f"no failed {WORKFLOW} {EVENT} run or attempt at its group commit (latest "
+                f"attempts there: {', '.join(seen) or 'none'})"
             )
 
     def classify(self, eviction: Eviction, later: Removal | None) -> None:
@@ -826,6 +954,7 @@ def run_report(source: Source, since: str, as_of: str, open_prs: bool = False) -
             print(f"queue evictions: timeline of PR {pr} unreadable ({exc})", file=sys.stderr)
             report.timelines_unread.append(pr)
             continue
+        report.queue_events += len(timeline.enqueued) + len(timeline.removals)
         report.enqueues += sum(1 for at in timeline.enqueued if _in_window(at, since))
         paired = timeline.paired()
         for i, (entered, removal) in enumerate(paired):
@@ -849,7 +978,9 @@ def run_report(source: Source, since: str, as_of: str, open_prs: bool = False) -
             census.classify(eviction, later)
             report.evictions.append(eviction)
     report.runs_no_id = list(census.no_id)
-    report.failed = sorted(census.failed.values(), key=lambda r: r.created_at)
+    report.failed = sorted(
+        census.failed.values(), key=lambda r: (r.created_at, r.run_id, r.attempt)
+    )
     report.rows = rank(report.failed, report.evictions)
     if open_prs:
         _mark_open_prs(source, report)
@@ -919,6 +1050,8 @@ def render(report: Report, limit: int) -> str:
         f"{s['evictions']}; cause: {NOT_OWN} {causes[NOT_OWN]}, {UNKNOWN} {causes[UNKNOWN]} "
         f"(of {s['evictions']} evictions)",
     ]
+    if s["empty"]:
+        lines.append(f"EMPTY: {s['empty']}")
     if s["suspect"]:
         lines.append(f"SUSPECT: {s['suspect']}")
     for _, label, items in report.unread():
@@ -941,7 +1074,7 @@ def render(report: Report, limit: int) -> str:
             )
     lines += ["", "failed runs:"]
     for run in report.failed:
-        lines.append(f"  {run.created_at} {run.pr} {run.url}")
+        lines.append(f"  {run.created_at} {run.pr} {run.url} attempt {run.attempt}")
         if run.jobs is None:
             lines.append("    jobs unreadable")
         elif not run.jobs:
