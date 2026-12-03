@@ -59,6 +59,8 @@ _OBJECT_ALLOW = "(OA;;FA;00000000-0000-0000-0000-000000000001;;PU)"
 _POWER_USERS = "S-1-5-32-547"
 #: ALL APPLICATION PACKAGES.
 _PACKAGES = "S-1-15-2-1"
+#: The SDDL aliases the deny arms plant, and their SIDs.
+_DENY_SIDS = {"AU": "S-1-5-11", "AC": _PACKAGES, "BU": "S-1-5-32-545"}
 
 
 def _defined() -> list[str]:
@@ -226,9 +228,22 @@ def test_a_deny_on_the_secrets_directory_is_refused(tmp_path: Path, deny: str, h
     got = _lock(tmp_path, deny, _SECRETS, host)
     assert _same_deny(deny, got["before"]), f"CONTROL FAILED: the deny was not planted: {got}"
     assert _same_deny(deny, got["after"]), f"CONTROL FAILED: a step removed the deny: {got}"
-    assert "a deny entry" in got["said"], (
-        f"a deny on the secrets directory passed the read-back: {got}"
-    )
+    said = got["said"]
+    assert "a deny entry" in said, f"a deny on the secrets directory passed the read-back: {got}"
+    # The deny has its own message: never inside the "not restricted ... Anyone it still lets in"
+    # refusal, which is false for a deny. Unelevated, the owner problem leaves that refusal in
+    # place, so the deny text follows it as "Also, ..."; elevated, it stands alone.
+    restricted_part = said.partition("Anyone it still lets in")[0]
+    assert "a deny entry" not in restricted_part, said
+    if "is not restricted" in said:
+        assert "Also, a deny entry on it for" in said, said
+    else:
+        assert "is restricted, but a deny entry on it for" in said, said
+    # The remedy names the holder by SID, which icacls takes for an APPLICATION PACKAGE AUTHORITY
+    # principal whose name it refuses.
+    sid = _DENY_SIDS[deny.strip("()").split(";")[-1]]
+    clause = said[said.index("a deny entry") :]
+    assert f"[{sid}]" in clause and f"/remove:d *{sid}" in clause, said
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])

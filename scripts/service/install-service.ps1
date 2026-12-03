@@ -1134,6 +1134,7 @@ function Set-SecretsDirAcl {
             "and re-run the installer.")
     }
     $problems = @()
+    $denyRefusal = ""
     & icacls $Path /setowner "*S-1-5-32-544" | Out-Null
     if ($LASTEXITCODE -ne 0) { $problems += "Administrators could not be made its owner (icacls exit $LASTEXITCODE)" }
     & icacls $Path /inheritance:r /grant:r "*S-1-5-18:(OI)F" "*S-1-5-32-544:(OI)F" | Out-Null
@@ -1184,12 +1185,18 @@ function Set-SecretsDirAcl {
                 if ($m -band [int64]0x40000000) { $m = $m -bor 0x120116 }
                 if ($m -band [int64]0x20000000) { $m = $m -bor 0x1200A0 }
                 if ($m -band [int64]0x10000000) { $m = $m -bor 0x1F01FF }
-                [bool]($m -band 0x120089) } |
-            ForEach-Object { "$($_.Name) (access mask 0x$('{0:X}' -f $_.Mask))" } | Select-Object -Unique)
+                [bool]($m -band 0x120089) })
+        # Its own message, apart from $problems: a deny keeps the service out and lets nobody in,
+        # so the "not restricted" refusal below would be false for it. The remedy names each
+        # holder by SID, since icacls refuses some names, such as APPLICATION PACKAGE AUTHORITY's.
         if ($denied) {
-            $problems += ("a deny entry on it for $($denied -join ', ') takes a right a read of it, " +
-                "or of a file made in it, needs, so the service may be unable to read its secrets; " +
-                "remove it")
+            $who = @($denied | ForEach-Object {
+                    "$($_.Name) [$($_.Sid)] (access mask 0x$('{0:X}' -f $_.Mask))" } | Select-Object -Unique)
+            $sids = @($denied | ForEach-Object { "*$($_.Sid)" } | Select-Object -Unique)
+            $denyRefusal = ("a deny entry on it for $($who -join ', ') takes a right that a read of " +
+                "it, or of a file made in it, needs, so the service may be unable to read its " +
+                "secrets. Remove it with: icacls ""$Path"" /remove:d $($sids -join ' '), and re-run " +
+                "the installer.")
         }
         # The account's own read, read back by SID: a spelling of the account that does not
         # translate would have made its grant look like residue, and the loop above removed it.
@@ -1213,8 +1220,12 @@ function Set-SecretsDirAcl {
         $problems += "its access list could not be read back ($($_.Exception.Message))"
     }
     if ($problems) {
+        $also = if ($denyRefusal) { " Also, $denyRefusal" } else { "" }
         throw ("The secrets directory '$Path' is not restricted: $($problems -join '; '). Anyone it " +
-            "still lets in could read the service's secrets. $remedy")
+            "still lets in could read the service's secrets. $remedy$also")
+    }
+    if ($denyRefusal) {
+        throw "The secrets directory '$Path' is restricted, but $denyRefusal"
     }
 }
 
