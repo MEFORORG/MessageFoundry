@@ -2476,8 +2476,13 @@ def vault_client_build_text(exc: BaseException, connector: str) -> str:
 def vault_client_build_name(exc: BaseException, connector: str) -> str:
     """How the Transit cipher's and the connector-secret provider's Vault client builds name a
     failure from :data:`VAULT_CLIENT_BUILD_ERRORS` (BACKLOG #4881). ``check-privileges`` prints
-    the converted refusal whole, so this keeps no library's text: a library ``ValueError`` can
-    quote a proxy URL's userinfo, and before the conversion that printed as its type alone.
+    the converted refusal whole, so this drops the text of a ``ValueError`` a library raised: one
+    can quote a proxy URL's userinfo, and before the conversion that printed as its type alone.
+
+    The rule is ``privilege_probes._why``'s and has its limit. It reads the innermost frame, not
+    who wrote the text, so it keeps the text of a ``ValueError`` a C builtin such as ``int()``
+    raises inside engine code, which can quote a value, and of engine code that copies a
+    library's text into its own ``ValueError``.
 
     A hop refusal is worded as :func:`vault_hop_refusal_text` words it. Exactly ``ValueError``,
     raised in the engine's own code (the TLS suite assertion, the outbound length bound), keeps

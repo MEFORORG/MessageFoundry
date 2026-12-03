@@ -69,9 +69,11 @@ class SecretProviderError(RuntimeError):
 
 
 class SecretProviderBuildError(SecretProviderError):
-    """A provider's client could not be built (BACKLOG #4881). Its text is fixed and names only the
-    failure's type, so a caller that prints it whole, such as ``check-privileges``, prints no library
-    text, which can quote a proxy's userinfo. ``detail`` is the failure as
+    """A provider's client could not be built (BACKLOG #4881). Its text is fixed text, the failure's
+    type and, for exactly a ``ValueError`` raised in engine code, that error's own text, as
+    :func:`~messagefoundry.config.tls_policy.vault_client_build_name` words it. That function
+    states its limit: engine-raised text can still carry a value or a library's text. A caller
+    that prints it whole, such as ``check-privileges``, prints that much. ``detail`` is the failure as
     :func:`~messagefoundry.redaction.safe_exc` renders it, redacted and bounded, for a caller that
     names the cause to the operator: ``provision-admin`` printed that rendering before the failure
     was converted. ``missing_file`` says the failure was a ``FileNotFoundError``, for which
