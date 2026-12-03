@@ -271,7 +271,7 @@ repos:
 
       # CRYPTO INVENTORY (ASVS 11.1.3). The AST walk that diffs every cryptographic call site against
       # the maintained inventory in scripts/security/crypto_inventory_check.py. Stdlib-only, no
-      # network, measured at 4.01s over the whole tracked tree (median of three runs, 2026-09-24,
+      # network, measured at 7.31s over the whole tracked tree (median of five runs, 2026-12-03,
       # measured locally, Windows). It read 1.69s before the operation arm of BACKLOG #1164 landed,
       # and that arm is what the extra time pays for. Until this stanza the gate was the ONLY
       # required status context with no local copy at all, so the first report of an
