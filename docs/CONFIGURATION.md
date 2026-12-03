@@ -961,7 +961,8 @@ document ([SECURITY-DOCS-POLICY.md](SECURITY-DOCS-POLICY.md)).
 The session reconciler's `ad_reconcile_aborted` (the breaker) and `ad_reconcile_held` (the hold)
 alerts resolve on their own when a pass is evidence the condition has gone (BACKLOG #2136). So
 does the referral's own `ad_reconcile_aborted` instance, under a separate source (below). The
-lasting outage's instance resolves on its own rule, stated below the list. This
+lasting outage's instance, and the refused service bind's, each resolve on their own rule, stated
+below the list. This
 needs alert state ([ADR 0044](adr/0044-operator-alert-state.md)). The pass must have an answer, from
 this engine process, for every signed-in directory account it did not just revoke.
 
@@ -1031,9 +1032,11 @@ sources on a pass that saw both. Before #3010 such a base read as
 "not found" for every account. Nothing resolves the `directory-reconciler-misconfigured` instance
 automatically: a search base changes only on a restart. Resolve it by hand once the base is fixed,
 the engine restarted, and the ERROR line naming the code stops. The
-`directory-reconciler-service-bind` instance resolves on a pass with no refused service bind on
-which the directory answered for at least one account, if a pass of this engine process paged it,
-because a service bind can recover without a restart, as when a lockout ends. The service password
+`directory-reconciler-service-bind` instance resolves on a pass with no refused service bind that
+judged at least one account from the directory's answer, if a pass of this engine process paged
+it, because a service bind can recover without a restart, as when a lockout ends. A pass whose
+every probe was referred, refused for its search, past the group-search bound, faulted or
+unanswered judges no account and resolves nothing. The service password
 still changes only on a restart: the engine reads `[auth].ad_bind_password` or
 `[auth].ad_bind_password_secret` once, at start. Like the others, it is not resolved where the
 alert was already open when the process started, or where another reconciler may share the store;

@@ -268,6 +268,10 @@ async def test_a_suspended_refused_service_bind_pages_again_after_the_bind_recov
             audit = AuditAppend("alert_suspend", actor="operator", detail=None)
             assert await store.suspend_alert_instance(opened.id, until=until, audit=audit)
             sink.suspend(opened.event_type, opened.connection, until=until)
+            # THE CONTROL: with no recovery between, the suspend mutes the refusal's next page.
+            muted = await _pass(service, sink)
+            assert muted.aborted == MISCONFIGURED_ABORT and not muted.service_bind_clear
+            await _drain(sink)
 
             monkeypatch.setattr(ldap3, "Connection", answering)  # the bind recovers
             back = await _pass(service, sink)

@@ -6812,15 +6812,14 @@ revocation. A pass with any such refusal logs one ERROR naming the code and no a
 probe is refused, faulted or fails, at least one refused and none referred, the pass aborts as
 `directory_misconfigured`: it judges no account it asked about and revokes nothing, but it pages.
 Like the fault's, that alert has no inverse; an operator resolves it, and a pass with such a
-refusal marks no alert clear. A service-account bind the directory refuses with one of those codes
+refusal marks no clear of the breaker, the hold or the referral. A service-account bind the directory refuses with one of those codes
 takes the same path, as a malformed `ad_bind_dn` does, and so does one it refuses with
 invalidCredentials, as a wrong or expired service password or a locked service account does,
 except that a refused service bind raises its alert under its own source
 `directory-reconciler-service-bind`, so a suspend of the search refusal's alert does not mute it.
-Unlike the search refusal's, that alert has an inverse, because a service bind can recover without
-a restart, as when a lockout ends: a later pass with no refused bind, on which the directory
-answered for at least one account, resolves it, if a pass of the same process paged it, so a
-suspend of it does not mute a later refusal. When it resolves is stated once, in
+Unlike the search refusal's, that alert can resolve itself, because a service bind can recover
+without a restart, as when a lockout ends; where it does, a suspend of it no longer mutes a later
+refusal. When it resolves, and where it never does, is stated once, in
 [CONFIGURATION.md](CONFIGURATION.md#when-the-reconcilers-alerts-resolve-themselves).
 Each probe still sends its own service bind, so a refused password is sent again for every
 account a pass probes, and each try with a wrong password counts toward the service account's

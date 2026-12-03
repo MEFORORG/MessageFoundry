@@ -4824,7 +4824,9 @@ class AuthService:
         self._reconcile_outage_run_paged = False
         self._reconcile_outage_paged = False
         #: Whether a pass in THIS process paged a refused service-account bind. In memory, like
-        #: the outage's, so a restart resolves no such instance an earlier run opened.
+        #: the outage's, so a fresh process marks no clear until it has paged one itself. What
+        #: keeps an instance an earlier run opened open is the lifespan task's inherited-instance
+        #: gate (`_mark_reconcile_clears` states the rule), not this latch.
         #: `_note_service_bind` reads it and `_latch_service_bind_page` sets it.
         self._reconcile_service_bind_paged = False
         #: The accounts behind the trip, referral and hold now open, kept only so that a forfeited
