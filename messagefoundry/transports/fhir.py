@@ -1555,20 +1555,7 @@ class FhirDestination(DestinationConnector):
         # it would dead-letter the row instead (Lander finding 6 on engine PR 2576).
         if self._hop_guard is not None:
             self._hop_guard.assert_delivery_url(self.base_url, connector="FHIR")
-        request = self._resolve_request(payload)
-        # #68: fold this message's dynamic http.header.* entries into the per-request headers, MERGED
-        # OVER the static ones but UNDER the connector's interaction headers (If-Match/If-None-Exist),
-        # which are semantically required and must win. Pure; None → {} → byte-identical.
-        dynamic_headers = outbound_headers_from_metadata(metadata)
-        if self._header_rule is not None:
-            # Only the Handler's headers: request.headers are the connector's own interaction headers.
-            refuse_held_dynamic_headers(
-                dynamic_headers,
-                rule=self._header_rule,
-                connector="FHIR destination",
-                connection=self._connection_name,
-            )
-        extra_headers = {**dynamic_headers, **request.headers}
+        request, extra_headers = self._request_for(payload, metadata)
         # urllib is blocking — keep it off the event loop (the delivery worker awaits this). The
         # transaction wrap and its reply parse ride the same thread: both scale with the body.
         body, status, headers, entry_outcome = await asyncio.to_thread(
@@ -1590,6 +1577,40 @@ class FhirDestination(DestinationConnector):
         return DeliveryResponse(
             body=body, outcome=outcome, detail=f"HTTP {status}", headers=headers
         )
+
+    def _request_for(
+        self, payload: str, metadata: Mapping[str, str] | None
+    ) -> tuple[_FhirRequest, dict[str, str]]:
+        """The resolved request and its extra headers, as :meth:`send` and :meth:`check_send` derive
+        them from the body and the message's metadata. Pure, and raises the same refusals."""
+        request = self._resolve_request(payload)
+        # #68: fold this message's dynamic http.header.* entries into the per-request headers, MERGED
+        # OVER the static ones but UNDER the connector's interaction headers (If-Match/If-None-Exist),
+        # which are semantically required and must win. Pure; None → {} → byte-identical.
+        dynamic_headers = outbound_headers_from_metadata(metadata)
+        if self._header_rule is not None:
+            # Only the Handler's headers: request.headers are the connector's own interaction headers.
+            refuse_held_dynamic_headers(
+                dynamic_headers,
+                rule=self._header_rule,
+                connector="FHIR destination",
+                connection=self._connection_name,
+            )
+        return request, {**dynamic_headers, **request.headers}
+
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The refusals :meth:`send` makes before it posts (vault BACKLOG #2829): the body's peek
+        and path gates, the per-message headers, a Bundle the entry allow-lists do not cover, and a
+        body, or the transaction wrapping an update, its ``encoding`` cannot carry. No bearer is
+        minted, so the send-time length gate over the minted headers is not here."""
+        request, extra_headers = self._request_for(payload, metadata)
+        if self._entry_screen is not None:
+            _screen_bundle(payload, self.interaction, self._entry_screen)
+        body = payload
+        if request.transaction:
+            conditionals = {**self._static_conditionals, **extra_headers}
+            _, body = _as_transaction(self.base_url.rstrip("/"), request, conditionals, payload)
+        encode_wire_body(body, self.encoding, transport="FHIR")
 
     def _exchange(
         self, payload: str, request: _FhirRequest, extra_headers: dict[str, str]

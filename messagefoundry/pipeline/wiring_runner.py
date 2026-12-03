@@ -12088,33 +12088,54 @@ class RegistryRunner:
                 # = None → mark_done → the message finalizes PROCESSED, and the would-send
                 # outbound payload is retained on the done row for parity comparison. (A
                 # capturing/reingress_to outbound therefore captures nothing in simulate.)
-                # ADR 0205 rule 1 lives in send(), which shadow skips, so run its check here: a
-                # payload a live MLLP/TCP send would dead-letter dead-letters in shadow too. On the
-                # hydrated payload, as a live send sees it: an explicit TCP codec may use a byte of
-                # the base64 alphabet a re-attached document carries. A connector that does not
-                # frame keeps the default no-op, so it pays no hydration.
+                # The refusals a live send makes before it sends a byte live in send(), which
+                # shadow skips, so run the connector's pre-send hook here (vault BACKLOG #2829): a
+                # payload a live send would dead-letter dead-letters in shadow too. The hook is
+                # check_send, whose default is the frame check (ADR 0205 rule 1, MLLP and TCP); each
+                # other family carries its own, such as an encoding the body cannot take or a body
+                # its format refuses. On the hydrated payload, as a live send sees it: an explicit
+                # TCP codec may use a byte of the base64 alphabet a re-attached document carries.
+                # The message's metadata goes to a connector that reads it, as the live send below
+                # passes it. A connector with neither hook keeps the default no-op, so it pays no
+                # hydration.
                 # check_frame runs the same delimiter rewrite send() does, so on this single-row
                 # path a re-encode refusal (permanent, code "reencode": ADR 0204, ADR 0206)
                 # dead-letters in shadow as it would live. A shadow BATCH does not: it checks each
                 # member with rewrite=False and never rewrites the envelope. A retryable hydration
                 # failure (a DeliveryError) is not a refusal, so it stays what shadow made it before,
-                # a completed delivery. A shadow outbound that does not frame never hydrates, so it
+                # a completed delivery. A shadow outbound with no hook never hydrates, so it
                 # completes the row. A store read fault is not a hydration failure: it re-pends, as
                 # live (vault #2756).
-                if _frames(connector):
+                if _checks_send(connector):
                     try:
                         framed = await self._hydrate_payload(item.payload, item.message_id)
-                        # BACKLOG #5906: the hydrate is an await, so the same gate as the live
-                        # send's below, before the frame check can dead-letter the row or the row
-                        # is marked done. Inside the try only so a hydrate fault keeps its arm.
+                        consumes = getattr(connector, "consumes_metadata", False)
+                        metadata = (
+                            await self._user_metadata_for(item.message_id) if consumes else None
+                        )
+                        # BACKLOG #5906: the reads are awaits, so the same gate as the live send's
+                        # below, before the check runs. Inside the try only so a hydrate fault keeps
+                        # its arm.
                         if not self._may_send(name):
                             raise _SendGated
-                        connector.check_frame(framed)
+                        # The checks scale with the payload (a parse, an encode), so they run on a
+                        # worker thread, as the live send runs them. That is one more await, so a
+                        # refusal is held until the gate has read the lane again: it dead-letters
+                        # the row only on a node that may still send.
+                        refusal: NegativeAckError | None = None
+                        try:
+                            await asyncio.to_thread(_check_send, connector, framed, metadata)
+                        except NegativeAckError as exc:
+                            refusal = exc
+                        if not self._may_send(name):
+                            raise _SendGated
+                        if refusal is not None:
+                            raise refusal
                     except NegativeAckError:
                         raise
                     except DeliveryError as exc:
                         log.debug(
-                            "delivery worker %r: shadow frame check skipped (%s)",
+                            "delivery worker %r: shadow pre-send check skipped (%s)",
                             name,
                             type(exc).__name__,
                         )
@@ -15629,6 +15650,26 @@ def _frames(connector: object) -> bool:
     defined the hook counts as not framing."""
     hook = getattr(type(connector), "check_frame", None)
     return hook is not None and hook is not DestinationConnector.check_frame
+
+
+def _checks_send(connector: object) -> bool:
+    """Whether ``connector`` overrides :meth:`DestinationConnector.check_send` or, through its
+    default, :meth:`DestinationConnector.check_frame`: whether a shadow row has a pre-send check
+    to run (vault BACKLOG #2829). Read off the class, as :func:`_frames` is, so a connector with
+    neither costs a shadow row no hydration, and a duck-typed test double that never defined the
+    hook counts as having none."""
+    hook = getattr(type(connector), "check_send", None)
+    return _frames(connector) or (hook is not None and hook is not DestinationConnector.check_send)
+
+
+def _check_send(connector: object, payload: str, metadata: Mapping[str, str] | None) -> None:
+    """Run ``connector``'s pre-send hook on ``payload``, as :func:`_checks_send` judged it has one.
+    A duck-typed double that defines only ``check_frame`` is judged by that, as before the hook."""
+    hook = getattr(connector, "check_send", None)
+    if hook is None:
+        connector.check_frame(payload)  # type: ignore[attr-defined]
+    else:
+        hook(payload, metadata=metadata)
 
 
 def _hl7_batch_timestamp(created_at: float | None) -> str:

@@ -376,6 +376,18 @@ def _check_template_fits(template: str, suffix: str, max_bytes: int) -> None:
         )
 
 
+def _refuse_compound_name(name: str) -> None:
+    """Refuse, permanently, an output name that is not one path component. Such a name came from
+    the message, and a retry renders it again (ADR 0204, rule 1). The error does not quote the
+    name, which reaches the store's last_error and may carry PHI."""
+    if "/" in name or "\\" in name or name in (".", ".."):
+        raise NegativeAckError(
+            "file: refusing a file name that is not a single path component",
+            code="filename",
+            permanent=True,
+        )
+
+
 def render_filename(
     template: str,
     payload: str,
@@ -617,6 +629,25 @@ class FileDestination(DestinationConnector):
         # configured directory goes last, so the store's length bound cuts it before the reason.
         raise DeliveryError(f"file write failed: {reason} (directory {self.directory})")
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusals :meth:`send` makes before it writes a byte (vault BACKLOG #2829): a
+        rendered name that is not one path component, and a body its ``encoding`` cannot carry.
+        It touches no directory and creates nothing."""
+        _refuse_compound_name(self._render_name(payload))
+        encode_wire_body(payload, self.encoding, transport="file")
+
+    def _render_name(self, payload: str) -> str:
+        """The output name :meth:`_write` renders for ``payload``. The ``.gz`` suffix signals the
+        on-disk format to a downstream reader (or a gunzip source). It is passed in, not appended
+        after, so the length cap sees the final name (ADR 0204)."""
+        return render_filename(
+            self.filename_template,
+            payload,
+            fallback=_FALLBACK_NAME,
+            suffix=self._suffix,
+            max_bytes=self._name_max_bytes,
+        )
+
     async def validate_startup(self) -> None:
         """Opt-in at-start directory validation (#114) — the outbound mirror of
         :meth:`FileSource.validate_startup`. No-op unless ``validate_directory`` is set; then the target
@@ -711,15 +742,7 @@ class FileDestination(DestinationConnector):
 
     def _write(self, payload: str) -> None:
         self._ensure_directory()
-        # The `.gz` suffix signals the on-disk format to a downstream reader (or a gunzip source). It
-        # is passed in, not appended after, so the length cap sees the final name (ADR 0204).
-        name = render_filename(
-            self.filename_template,
-            payload,
-            fallback=_FALLBACK_NAME,
-            suffix=self._suffix,
-            max_bytes=self._name_max_bytes,
-        )
+        name = self._render_name(payload)
         target = self.directory / name
         try:
             self._write_as(name, target, payload)
@@ -743,12 +766,7 @@ class FileDestination(DestinationConnector):
         # link at the name or a share that changed form between the two resolves, is the
         # environment, and stays transient. Neither error quotes the name, which reaches the store's
         # last_error and may carry PHI.
-        if "/" in name or "\\" in name or name in (".", ".."):
-            raise NegativeAckError(
-                "file: refusing a file name that is not a single path component",
-                code="filename",
-                permanent=True,
-            )
+        _refuse_compound_name(name)
         if self.directory.resolve() not in target.resolve().parents:
             raise DeliveryError("file: refusing to write outside the destination directory")
         data = encode_wire_body(payload, self.encoding, transport="file")

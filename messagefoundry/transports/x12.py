@@ -305,6 +305,12 @@ class X12Destination(DestinationConnector):
         finally:
             self._sending = False
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes, permanently, whatever the peer: an interchange
+        its ``encoding`` cannot carry (vault BACKLOG #2829). The send meets it after the dial, but
+        a retry meets it again, so a shadow outbound refuses it as the live one would."""
+        encode_wire_body(payload, self.encoding, transport="X12")
+
     def _closed_error(self, *, written: bool = False) -> DeliveryError:
         return closed_connector_error("X12", self.host, self.port, written=written)
 
