@@ -520,7 +520,10 @@ if ($ServiceConfig) { $ServiceConfig = Resolve-AbsolutePath $ServiceConfig }
 # REFUSED BEFORE ANYTHING ACTS (BACKLOG #6308). Every path nssm is given, and the image path the SCM
 # starts, lies in this folder, and both expand %NAME%, so a '%' here would start files other than the
 # ones checked. install-service.ps1 refuses the same for its own paths.
-Assert-NoNssmExpansion $InstallDir
+try { Assert-NoNssmExpansion $InstallDir } catch {
+    throw ("$($_.Exception.Message). Nothing was installed or stopped. Pass -InstallDir a folder " +
+        "whose path holds no '%', such as the default, and re-run.")
+}
 
 $SourceExe = Join-Path $HelperSource "mefor-net-helper.exe"
 if (-not (Test-Path -LiteralPath $SourceExe)) {
