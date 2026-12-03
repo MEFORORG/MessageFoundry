@@ -708,6 +708,12 @@ class SandboxRefusalOvertaken(SandboxSessionClosed, RependWithoutFault):
 # unavailable) before retrying, so a transient failure logs once and recovers instead of hot-looping.
 _WORKER_ERROR_BACKOFF_SECONDS = 1.0
 
+# The cap on how far a store-fault hold re-dates a connector-less lane's claimed rows (vault BACKLOG
+# #5147). The delay starts at _WORKER_ERROR_BACKOFF_SECONDS and doubles each hand-back up to this,
+# so a lane whose store stays down re-reads it at most about once a minute. Not the lane's own
+# RetryPolicy: nothing is charged, and a start that builds the connector is what ends the hold.
+_STORE_FAULT_HOLD_MAX_SECONDS = 60.0
+
 
 def _log_overtaken_repend(worker: str, name: str) -> None:
     """The fault arm's line for a :class:`SandboxRefusalOvertaken` (BACKLOG #6830): INFO, with no
@@ -2436,9 +2442,12 @@ class RegistryRunner:
         # BACKLOG #3746). Such a lane is down by a fault, so it still pages (vault BACKLOG #5148);
         # :meth:`_holds_store_fault_lane` reads the rest of the state, so a stale name pages nothing.
         self._store_fault_held: set[str] = set()
-        # Outbounds whose connector-less claim the store fault has held, so the hold logs once a
-        # run rather than once a backoff (vault BACKLOG #5147). Cleared when a connector is built.
-        self._store_fault_claim_logged: set[str] = set()
+        # Outbounds whose connector-less claim the store fault is holding, each with the delay its
+        # next hand-back re-dates the rows by (vault BACKLOG #5147). It doubles to a cap, so a store
+        # that stays down is not re-read once a second, and a name's first entry logs the hold. Gone
+        # once the lane delivers through a connector, is dropped by a reload, or the runner tears
+        # down.
+        self._store_fault_hold_delay: dict[str, float] = {}
         # Two workers per inbound connection (staged pipeline, ADR 0001 Step B): a ROUTER worker drains
         # the ingress stage (Router → routed-stage rows) and a TRANSFORM worker drains the routed stage
         # (handler transform → outbound rows). Both run independently of whether the source is actively
@@ -5263,8 +5272,9 @@ class RegistryRunner:
         """Whether the operator door's store-fault hold keeps outbound ``name`` down (vault BACKLOG
         #3746, #5148): the door left it paused because the store stopped its CA check, and nothing
         has changed that since. It is still paused, still failed on a store fault, and still has
-        no connector. A stop of any kind after the hold makes the pause that stop's, and a start
-        that resumes or builds the lane ends it."""
+        no connector. An operator stop or restart after the hold makes the pause that stop's, and a
+        start that resumes or builds the lane ends it. A #122 halt and a schedule's window close
+        skip a lane that is already paused, so a held lane keeps paging through either."""
         return (
             name in self._store_fault_held
             and name in self._outbound_paused
@@ -5925,7 +5935,7 @@ class RegistryRunner:
         self._destinations[name] = outcome
         self._failed.pop(("outbound", name), None)
         self._dr_unbuilt.pop(name, None)
-        self._store_fault_claim_logged.discard(name)
+        self._store_fault_hold_delay.pop(name, None)
         return None
 
     async def _aclose_quietly(self, connector: DestinationConnector | None, name: str) -> None:
@@ -5948,9 +5958,8 @@ class RegistryRunner:
 
         ``hold_on_store_fault`` is for the operator control route alone (vault BACKLOG #3746). When
         the store stopped the lane's CA check it raises the lane's fixed line, for the route to
-        answer, and does not resume the lane: nothing is known against the CA, and a resumed lane
-        with no connector charges each row it claims an attempt, which under a finite
-        ``max_attempts`` would dead-letter it.
+        answer, and does not resume the lane: nothing is known against the CA, and the operator
+        is told so rather than shown a lane that reads running and delivers nothing.
 
         **The hold ends at the lane's next start**, which at least an operator, a schedule or a
         rule can make. With the default, every other caller resumes the lane as it always has, and
@@ -8441,6 +8450,9 @@ class RegistryRunner:
         self._gate_parked.clear()
         self._dr_unbuilt.clear()
         self._schedule_parked.clear()
+        # A store-fault hold is a pause's and a lane's state; neither outlives a teardown (#5147, #5148).
+        self._store_fault_held.clear()
+        self._store_fault_hold_delay.clear()
         # start() re-arms every lane from scratch, so no STOP outlives a full teardown.
         self._stop_held.clear()
         self._stop_hold_logged.clear()
@@ -12117,7 +12129,7 @@ class RegistryRunner:
             # builds the connector — and alert on the growing backlog of a failed lane.
             # A lane the store stopped from building is held here instead, at no charge
             # (vault BACKLOG #5147): :meth:`_hold_store_fault_claim`.
-            if self.failed_on_store_fault("outbound", name):
+            if self._holds_store_fault_claim(name):
                 return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, [item.id])
             failure = self.outbound_failed(name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
@@ -12127,6 +12139,10 @@ class RegistryRunner:
             )
             await self._delivery_failure_alert_checks(name)
             return _ItemOutcome.PROCESSED, failed.retry_at
+        if self._store_fault_hold_delay:
+            # A connector is here, however it was built (a reload builds without
+            # _install_lane_destination), so a later hold starts afresh and logs (#5147).
+            self._store_fault_hold_delay.pop(name, None)
         # The payload handed to connector.send, for forget_payload once a transient failure
         # dead-letters the row at the retry cap. None until a live send is attempted.
         sent: str | None = None
@@ -12622,7 +12638,7 @@ class RegistryRunner:
         retired = sending = False  # a reload retired `connector` (_connector_retired); the send ran
         connector = self._destinations.get(name)
         if connector is None:
-            if self.failed_on_store_fault("outbound", name):  # vault BACKLOG #5147
+            if self._holds_store_fault_claim(name):  # vault BACKLOG #5147
                 return _ItemOutcome.PROCESSED, await self._hold_store_fault_claim(name, ids)
             failure = self.outbound_failed(name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"
@@ -12630,6 +12646,8 @@ class RegistryRunner:
             self._note_retry_exhausted(name, _EngineCause.NO_CONNECTOR, failed, batch=True)
             await self._delivery_failure_alert_checks(name)
             return _ItemOutcome.PROCESSED, failed.retry_at
+        if self._store_fault_hold_delay:
+            self._store_fault_hold_delay.pop(name, None)  # as on the single-row path (#5147)
         # Frame + send inside ONE try so a FRAMING error (an unparseable / non-HL7 head member — MLLP is
         # payload-agnostic, ADR 0004, so a non-hl7v2 feed can reach here) routes to the internal-error
         # policy below (dead-letter / STOP) instead of stranding every claimed row INFLIGHT forever with
@@ -15029,7 +15047,10 @@ class RegistryRunner:
                 log.exception("in-flight watch check failed; the next tick retries")
             # Its own guard: it logs its own faults, so a strand-check failure must not skip it.
             await self._page_dr_failed_lanes()
-            await self._page_store_fault_held_lanes()  # the same, for vault BACKLOG #5148
+            try:  # the same, for vault BACKLOG #5148; nothing it raises may end this task
+                await self._page_store_fault_held_lanes()
+            except Exception:
+                log.exception("store-fault hold paging failed; the next tick retries")
 
     async def _check_inflight_strands(self, now: float | None = None) -> None:
         """Page on a row held in flight past the lane's age threshold (BACKLOG #1611 part B, P3-03).
@@ -15272,19 +15293,38 @@ class RegistryRunner:
         boot that failed on the fault, a scheduler window open, an alert rule's restart on the
         ``connection_stopped`` the failure raised, the calendar's resume and an operator start.
         A start that builds the connector ends it. A lane whose CA was checked and refused is not
-        held here and is charged as before. The buildup and stall checks run, as on the charging
-        path, so a lane that stays down pages."""
-        deadline = await self._park_claimed(ids)
-        self._note_released(ids)
-        if name not in self._store_fault_claim_logged:
-            self._store_fault_claim_logged.add(name)
+        held here and is charged as before, and so is a lane a reload dropped, which no start can
+        build (:meth:`_holds_store_fault_claim`). The buildup and stall checks run, as on the
+        charging path, so a lane that stays down pages.
+
+        The rows are re-dated by a delay that starts at ``_WORKER_ERROR_BACKOFF_SECONDS`` and
+        doubles to ``_STORE_FAULT_HOLD_MAX_SECONDS``, so a store that stays down is re-read less
+        and less often. A lane a per-lane worker drains gets a wake at that deadline, as
+        :meth:`_arm_retry` gives a re-pended row; the pooled dispatcher parks on the deadline
+        returned."""
+        delay = self._store_fault_hold_delay.get(name)
+        if delay is None:
+            delay = _WORKER_ERROR_BACKOFF_SECONDS
             log.warning(
                 "delivery worker %r: the store stopped this outbound's CA check and it has no "
                 "connector; handing claimed rows back un-charged until a start builds it",
                 name,
             )
+        self._store_fault_hold_delay[name] = min(delay * 2, _STORE_FAULT_HOLD_MAX_SECONDS)
+        deadline = time.time() + delay
+        await self.store.reschedule_claimed(ids, deadline)
+        self._note_released(ids)
+        if self._per_lane_delivery(name) and self._per_lane_wake:
+            wake = delay + _RETRY_WAKE_SLACK_SECONDS
+            asyncio.get_running_loop().call_later(wake, self._wake_lane, Stage.OUTBOUND, name)
         await self._delivery_failure_alert_checks(name)
         return deadline
+
+    def _holds_store_fault_claim(self, name: str) -> bool:
+        """Whether a connector-less claim on outbound ``name`` is held rather than charged (vault
+        BACKLOG #5147): its failed line records the store stopping its CA check, and the graph
+        still declares it, so a start can build it."""
+        return name in self.registry.outbound and self.failed_on_store_fault("outbound", name)
 
     async def _release_for_new_leader(self, name: str, ids: list[str]) -> None:
         """Release claimed, unsent OUTBOUND rows of ``name`` on a node that has lost leadership

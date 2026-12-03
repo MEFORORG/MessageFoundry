@@ -800,7 +800,7 @@ async def test_only_the_operator_door_holds_a_lane_the_store_stopped(
             await runner.start_outbound("OUT", hold_on_store_fault=True)
         assert isinstance(held.value.__cause__, AnchorStoreUnavailable)
         assert not runner.outbound_running("OUT")
-        assert "OUT" in runner._outbound_paused  # which suppresses its buildup and stall pages
+        assert "OUT" in runner._outbound_paused  # held, so it still pages (vault BACKLOG #5148)
         await runner.start_outbound("OUT")
         assert runner.outbound_running("OUT") and "OUT" not in runner._destinations
         with pytest.raises(TrustAnchorError, match="could not be checked"):
