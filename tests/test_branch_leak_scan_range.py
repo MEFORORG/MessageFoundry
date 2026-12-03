@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,18 @@ _STEP3 = "Name the commit behind each scan hit"
 _SENTINEL = ".github/workflows/branch-leak-scan.yml"
 _ZERO = "0" * 40
 _MARKER = "SYNTHETIC-LEAK-MARKER"
+
+#: A backstop for a hung helper process, never this module's assertion, so it sits above the per-test
+#: pytest-timeout (the tooling tier's 120 s, addopts' 60 s locally) and that watchdog governs; it
+#: dumps every thread's stack, so a real hang is still named. MEASURED on windows-2025 (run
+#: 47163013618, job 144456176384): a stall of about 112 s held a git call on each of the three xdist
+#: workers at once. test_coord_seat_record_facts.py and test_worktree_remove.py, whose fixtures'
+#: git calls carry no timeout or 120 s, waited it out and passed; this module's 60 s guard on
+#: ``git init`` fired and failed the leg. The guard did not even bound the wait: the row took
+#: 111.94 s, because after the kill ``subprocess.run`` waits, with no timeout, for the pipes that Git
+#: for Windows' launcher's child still holds. A stall that leaves a row less than its own work inside
+#: the watchdog still fails it, as it would any test.
+_HANG_BACKSTOP = 300
 
 #: Reports each scanned file holding the marker, by its path relative to the scan root it came from,
 #: and exits 1 on any hit. Every call's arguments are logged so a row can tell the tip scan from the
@@ -96,7 +110,11 @@ def _body(name: str = _STEP) -> str:
 
 def _git(repo: Path, *args: str) -> str:
     out = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, timeout=60
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=_HANG_BACKSTOP,
     )
     return out.stdout.strip()
 
@@ -114,20 +132,56 @@ def _commit(repo: Path, message: str, files: dict[str, str | None]) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
+@dataclass(frozen=True)
 class _Repo:
-    def __init__(self, tmp_path: Path) -> None:
-        self.path = tmp_path / "repo"
-        self.path.mkdir()
-        _git(self.path, "init", "-q", "-b", "main")
-        _git(self.path, "config", "user.email", "test@example.invalid")
-        _git(self.path, "config", "user.name", "test")
-        _git(self.path, "config", "core.autocrlf", "false")
-        # Step 2 names the workflow file as its always-text root, so the stand-in repo carries one.
-        self.main = _commit(
-            self.path, "base", {"README.md": "clean\n", _SENTINEL: "name: stand-in\n"}
-        )
-        _git(self.path, "update-ref", "refs/remotes/origin/main", self.main)
-        _git(self.path, "switch", "-q", "-c", "feature")
+    """A stand-in repository: one commit on main, also at ``origin/main``, with ``feature`` checked
+    out from it."""
+
+    path: Path
+    main: str
+
+
+@pytest.fixture(scope="module")
+def _template(tmp_path_factory: pytest.TempPathFactory) -> _Repo:
+    """Built with git once per module on each xdist worker, and only ever copied (``repo``); no row
+    writes here.
+
+    Building per row ran about ten git processes before the row's own work, each one more place for
+    a runner stall to land (see ``_HANG_BACKSTOP``); a copy runs none."""
+    root = tmp_path_factory.mktemp("base-repo")
+    path = root / "repo"
+    path.mkdir()
+    no_hooks = root / "no-hooks"
+    no_hooks.mkdir()
+    # No template: no hook samples to copy into every row, and no global init.templateDir hooks.
+    _git(path, "init", "-q", "--template=", "-b", "main")
+    _git(path, "config", "user.email", "test@example.invalid")
+    _git(path, "config", "user.name", "test")
+    _git(path, "config", "core.autocrlf", "false")
+    # Nothing may stay behind writing to the template while a row copies it: no detached background
+    # maintenance (measured in tests/test_coord_cloud_refusal.py's same shape), no fsmonitor daemon,
+    # and no hook from a global core.hooksPath.
+    _git(path, "config", "maintenance.auto", "false")
+    _git(path, "config", "gc.auto", "0")
+    _git(path, "config", "core.fsmonitor", "false")
+    _git(path, "config", "core.hooksPath", no_hooks.as_posix())
+    # A copy keeps mtimes and sizes but not inodes or ctimes; compare only what it keeps, so on Linux
+    # and macOS a copy's index reads as clean as a fresh build's without a git call per row.
+    _git(path, "config", "core.checkStat", "minimal")
+    _git(path, "config", "core.trustctime", "false")
+    # Step 2 names the workflow file as its always-text root, so the stand-in repo carries one.
+    main = _commit(path, "base", {"README.md": "clean\n", _SENTINEL: "name: stand-in\n"})
+    _git(path, "update-ref", "refs/remotes/origin/main", main)
+    _git(path, "switch", "-q", "-c", "feature")
+    return _Repo(path, main)
+
+
+@pytest.fixture
+def repo(_template: _Repo, tmp_path: Path) -> _Repo:
+    """The row's own full copy, objects included, so nothing a row writes reaches another row."""
+    path = tmp_path / "repo"
+    shutil.copytree(_template.path, path, symlinks=True)
+    return _Repo(path, _template.main)
 
 
 @pytest.fixture(scope="module")
@@ -169,7 +223,11 @@ def _run_steps(
     prefix = stub_dir.as_posix()
     if fail_revlist is not None:
         real_git = subprocess.run(
-            [bash, "-c", "command -v git"], capture_output=True, text=True, timeout=60, env=env
+            [bash, "-c", "command -v git"],
+            capture_output=True,
+            text=True,
+            timeout=_HANG_BACKSTOP,
+            env=env,
         ).stdout.strip()
         assert real_git, "no git on the bash PATH"
         shim_dir = tmp_path / "gitshim"
@@ -192,13 +250,21 @@ def _run_steps(
     env.update(extra_env or {})
     if fail_revlist is not None:
         which_git = subprocess.run(
-            [bash, "-c", "command -v git"], capture_output=True, text=True, timeout=60, env=env
+            [bash, "-c", "command -v git"],
+            capture_output=True,
+            text=True,
+            timeout=_HANG_BACKSTOP,
+            env=env,
         ).stdout.strip()
         assert "gitshim" in which_git.replace("\\", "/"), f"the git shim lost to {which_git!r}"
     # The stub must WIN, not merely be first on PATH: Git for Windows' bash can reorder PATH, and a
     # real python here would run a real scanner against nothing (BACKLOG #1216).
     which = subprocess.run(
-        [bash, "-c", "command -v python"], capture_output=True, text=True, timeout=60, env=env
+        [bash, "-c", "command -v python"],
+        capture_output=True,
+        text=True,
+        timeout=_HANG_BACKSTOP,
+        env=env,
     ).stdout.strip()
     assert stub_dir.name in which.replace("\\", "/"), f"the python stub lost to {which!r}"
     rcs: list[int] = []
@@ -212,7 +278,7 @@ def _run_steps(
             cwd=repo,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=_HANG_BACKSTOP,
             env=env,
         )
         rcs.append(proc.returncode)
@@ -237,9 +303,10 @@ def _leak_then_remove(repo: _Repo) -> tuple[str, str]:
     return leaked, removed
 
 
-def test_content_added_then_removed_in_one_push_is_found(bash: str, tmp_path: Path) -> None:
+def test_content_added_then_removed_in_one_push_is_found(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """THE REGRESSION ROW: the tip is clean, the first pushed commit is not."""
-    repo = _Repo(tmp_path)
     _leaked, removed = _leak_then_remove(repo)
     rc, out, calls = _run(bash, repo.path, tmp_path, repo.main, removed)
     assert len(calls) == 1 and calls[0].startswith("--path . "), f"one scan, tip first: {calls}"
@@ -249,8 +316,7 @@ def test_content_added_then_removed_in_one_push_is_found(bash: str, tmp_path: Pa
     assert "HIT docs/security/note.md" in out, out
 
 
-def test_a_new_branch_scans_everything_not_on_main(bash: str, tmp_path: Path) -> None:
-    repo = _Repo(tmp_path)
+def test_a_new_branch_scans_everything_not_on_main(bash: str, repo: _Repo, tmp_path: Path) -> None:
     _leaked, removed = _leak_then_remove(repo)
     rc, out, calls = _run(bash, repo.path, tmp_path, _ZERO, removed)
     assert rc == 1, f"rc={rc}\n{out}"
@@ -258,8 +324,9 @@ def test_a_new_branch_scans_everything_not_on_main(bash: str, tmp_path: Path) ->
     assert "step 2, earlier pushes: 0 commit(s)" in out, out
 
 
-def test_a_force_push_with_an_unknown_before_falls_back_to_main(bash: str, tmp_path: Path) -> None:
-    repo = _Repo(tmp_path)
+def test_a_force_push_with_an_unknown_before_falls_back_to_main(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     _leaked, removed = _leak_then_remove(repo)
     rc, out, calls = _run(bash, repo.path, tmp_path, "f" * 40, removed)
     assert rc == 1, f"rc={rc}\n{out}"
@@ -267,12 +334,11 @@ def test_a_force_push_with_an_unknown_before_falls_back_to_main(bash: str, tmp_p
 
 
 def test_a_later_push_rescans_an_earlier_push_whose_run_never_finished(
-    bash: str, tmp_path: Path
+    bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """BACKLOG #8244 item 63: the leak was the earlier push's, and that push's run errored, timed out
     or never started. A ``before..after`` range began after it, so no run ever scanned it. Step 1 is
     this push's commits with the tip, step 2 the earlier ones, in that order."""
-    repo = _Repo(tmp_path)
     leaked, removed = _leak_then_remove(repo)
     rc, out, calls = _run(bash, repo.path, tmp_path, leaked, removed)
     assert rc == 1, f"rc={rc}; the earlier push's commit was not rescanned\n{out}"
@@ -282,9 +348,8 @@ def test_a_later_push_rescans_an_earlier_push_whose_run_never_finished(
     assert calls[1].startswith(f"--path {_SENTINEL} ") and leaked in calls[1], calls
 
 
-def test_each_step_reports_its_own_range(bash: str, tmp_path: Path) -> None:
+def test_each_step_reports_its_own_range(bash: str, repo: _Repo, tmp_path: Path) -> None:
     """Step 1's verdict is its own step's conclusion, never deferred behind step 2's."""
-    repo = _Repo(tmp_path)
     leaked, removed = _leak_then_remove(repo)
     after = _commit(repo.path, "again", {"b.txt": f"{_MARKER}\n"})
     rcs, out, calls = _run_steps(bash, repo.path, tmp_path, removed, after)
@@ -294,18 +359,18 @@ def test_each_step_reports_its_own_range(bash: str, tmp_path: Path) -> None:
 
 
 def test_a_step_one_hit_with_clean_earlier_pushes_reds_only_step_one(
-    bash: str, tmp_path: Path
+    bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
-    repo = _Repo(tmp_path)
     first = _commit(repo.path, "one", {"a.txt": "x\n"})
     after = _commit(repo.path, "two", {"b.txt": f"{_MARKER}\n"})
     rcs, out, _ = _run_steps(bash, repo.path, tmp_path, first, after)
     assert rcs == [1, 0], f"rcs={rcs}\n{out}"
 
 
-def test_step_two_without_step_one_s_record_fails_closed(bash: str, tmp_path: Path) -> None:
+def test_step_two_without_step_one_s_record_fails_closed(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """No recorded range is not an empty range."""
-    repo = _Repo(tmp_path)
     leaked, removed = _leak_then_remove(repo)
     rcs, out, calls = _run_steps(bash, repo.path, tmp_path, leaked, removed, steps=(_STEP2,))
     assert rcs == [2] and not calls, f"rcs={rcs}, calls={calls}\n{out}"
@@ -320,9 +385,8 @@ def test_step_two_runs_after_a_failed_step_one_under_its_own_timeout() -> None:
     assert 0 < step2["timeout-minutes"] < job_limit, (step2.get("timeout-minutes"), job_limit)
 
 
-def test_a_clean_branch_with_earlier_pushes_passes(bash: str, tmp_path: Path) -> None:
+def test_a_clean_branch_with_earlier_pushes_passes(bash: str, repo: _Repo, tmp_path: Path) -> None:
     """The discriminating PASS for step 2: a step 2 that always failed would satisfy the rows above."""
-    repo = _Repo(tmp_path)
     first = _commit(repo.path, "one", {"a.txt": "x\n"})
     after = _commit(repo.path, "two", {"b.txt": "y\n"})
     rc, out, calls = _run(bash, repo.path, tmp_path, first, after)
@@ -332,10 +396,9 @@ def test_a_clean_branch_with_earlier_pushes_passes(bash: str, tmp_path: Path) ->
 
 
 def test_a_force_push_with_a_known_before_rescans_the_dropped_commits(
-    bash: str, tmp_path: Path
+    bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """The dropped commits stay public by SHA, and while the old head is here step 2 reaches them."""
-    repo = _Repo(tmp_path)
     old = _commit(repo.path, "leak", {"docs/security/note.md": f"{_MARKER}\n"})
     _git(repo.path, "reset", "-q", "--hard", repo.main)
     after = _commit(repo.path, "rewritten", {"a.txt": "x\n"})
@@ -344,18 +407,18 @@ def test_a_force_push_with_a_known_before_rescans_the_dropped_commits(
     assert len(calls) == 2 and after in calls[0] and old in calls[1], calls
 
 
-def test_a_clean_push_passes_and_scans_its_commits(bash: str, tmp_path: Path) -> None:
+def test_a_clean_push_passes_and_scans_its_commits(bash: str, repo: _Repo, tmp_path: Path) -> None:
     """The discriminating PASS: a step that always failed would satisfy the rows above."""
-    repo = _Repo(tmp_path)
     after = _commit(repo.path, "clean", {"src/a.py": "x = 1\n"})
     rc, out, calls = _run(bash, repo.path, tmp_path, repo.main, after)
     assert rc == 0, f"rc={rc}\n{out}"
     assert len(calls) == 1 and calls[0].startswith("--path . ") and after in calls[0], calls
 
 
-def test_a_merge_commit_is_scanned_against_its_first_parent(bash: str, tmp_path: Path) -> None:
+def test_a_merge_commit_is_scanned_against_its_first_parent(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """Content a merge itself introduces (an evil merge) is in no other commit's diff."""
-    repo = _Repo(tmp_path)
     _git(repo.path, "switch", "-q", "-c", "side", repo.main)
     _commit(repo.path, "side", {"side.txt": "side\n"})
     _git(repo.path, "switch", "-q", "feature")
@@ -372,16 +435,16 @@ def test_a_merge_commit_is_scanned_against_its_first_parent(bash: str, tmp_path:
     assert rc == 1 and "HIT merge-only.txt" in out, f"rc={rc}, merge {merged}\n{out}"
 
 
-def test_a_deleted_branch_scans_nothing(bash: str, tmp_path: Path) -> None:
-    repo = _Repo(tmp_path)
+def test_a_deleted_branch_scans_nothing(bash: str, repo: _Repo, tmp_path: Path) -> None:
     rc, out, _ = _run(bash, repo.path, tmp_path, repo.main, _ZERO)
     assert rc == 0, f"rc={rc}\n{out}"
 
 
 @pytest.mark.parametrize("bad", ["", "not-a-sha", "ABC123"])
 @pytest.mark.parametrize("side", ["before", "after"])
-def test_a_malformed_push_sha_fails_closed(side: str, bad: str, bash: str, tmp_path: Path) -> None:
-    repo = _Repo(tmp_path)
+def test_a_malformed_push_sha_fails_closed(
+    side: str, bad: str, bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     head = _git(repo.path, "rev-parse", "HEAD")
     before, after = (bad, head) if side == "before" else (repo.main, bad)
     rc, out, calls = _run(bash, repo.path, tmp_path, before, after)
@@ -398,10 +461,9 @@ def test_no_push_scan_is_cancelled_by_a_later_one() -> None:
     assert all("concurrency" not in job for job in jobs_of(_WORKFLOW).values())
 
 
-def test_an_orphan_branch_root_commit_is_scanned(bash: str, tmp_path: Path) -> None:
+def test_an_orphan_branch_root_commit_is_scanned(bash: str, repo: _Repo, tmp_path: Path) -> None:
     """A root commit has no parent to diff against. The orphan branch is the realistic leak shape: a
     branch cut from another history, whose first commit can carry what a later commit removes."""
-    repo = _Repo(tmp_path)
     _git(repo.path, "switch", "-q", "--orphan", "orphan")
     _commit(repo.path, "root", {"docs/security/note.md": f"{_MARKER}\n"})
     after = _commit(repo.path, "remove", {"docs/security/note.md": None, "a.txt": "x\n"})
@@ -409,19 +471,19 @@ def test_an_orphan_branch_root_commit_is_scanned(bash: str, tmp_path: Path) -> N
     assert rc == 1 and "HIT docs/security/note.md" in out, f"rc={rc}\n{out}"
 
 
-def test_a_push_touching_only_skipped_dirs_is_not_a_refusal(bash: str, tmp_path: Path) -> None:
+def test_a_push_touching_only_skipped_dirs_is_not_a_refusal(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """The scanner skips these directories and refuses a scan that examined nothing, so the step must
     not hand it a root holding only skipped files (a rebuilt dist/ bundle, say)."""
-    repo = _Repo(tmp_path)
     after = _commit(repo.path, "bundle", {"tool/dist/index.js": "x\n"})
     rc, out, calls = _run(bash, repo.path, tmp_path, repo.main, after)
     assert rc == 0, f"rc={rc}\n{out}"
     assert len(calls) == 1 and after in calls[0], calls
 
 
-def test_a_committed_real_token_list_is_a_hit(bash: str, tmp_path: Path) -> None:
+def test_a_committed_real_token_list_is_a_hit(bash: str, repo: _Repo, tmp_path: Path) -> None:
     """The scanner exempts this path for working-tree scans; in a pushed commit it is the leak."""
-    repo = _Repo(tmp_path)
     _commit(repo.path, "oops", {"scripts/security/scan-tokens.local.txt": "x\n"})
     after = _commit(repo.path, "undo", {"scripts/security/scan-tokens.local.txt": None})
     rc, out, _ = _run(bash, repo.path, tmp_path, repo.main, after)
@@ -438,12 +500,11 @@ def _floor_env(tmp_path: Path) -> list[str]:
 
 
 def test_step_two_fails_closed_when_step_one_dies_listing_the_earlier_range(
-    bash: str, tmp_path: Path
+    bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """MEASURED fail-open on 682bde146: step 1 died mid ``rev-list`` (exit 128) and step 2 read the
     partial list it left as the whole earlier range, rescanned only that, and passed. A partial list
     is not a clean range. The leak is in the OLDER earlier commit, so only the full list reaches it."""
-    repo = _Repo(tmp_path)
     leaked = _commit(repo.path, "leak", {"docs/security/note.md": f"{_MARKER}\n"})
     before = _commit(repo.path, "remove", {"docs/security/note.md": None, "a.txt": "x\n"})
     after = _commit(repo.path, "more", {"b.txt": "y\n"})
@@ -457,10 +518,11 @@ def test_step_two_fails_closed_when_step_one_dies_listing_the_earlier_range(
     assert not any(leaked in c for c in calls), calls
 
 
-def test_step_two_fails_closed_on_a_line_that_is_not_a_commit(bash: str, tmp_path: Path) -> None:
+def test_step_two_fails_closed_on_a_line_that_is_not_a_commit(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """A recorded range is a list of commit ids, and a line that is not one is a refusal, never a
     ref the rescan resolves or skips."""
-    repo = _Repo(tmp_path)
     first = _commit(repo.path, "one", {"a.txt": "x\n"})
     before = _commit(repo.path, "two", {"b.txt": "y\n"})
     after = _commit(repo.path, "three", {"c.txt": "z\n"})
@@ -476,7 +538,9 @@ def test_step_two_fails_closed_on_a_line_that_is_not_a_commit(bash: str, tmp_pat
     assert "not a commit id" in out, out
 
 
-def test_both_steps_scan_under_security_yml_s_detector_floor(bash: str, tmp_path: Path) -> None:
+def test_both_steps_scan_under_security_yml_s_detector_floor(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """The floor is duplicated into step 2, so it is pinned there by EXECUTION: every scanner call,
     step 1's and step 2's, runs with tokens required and the same per-section minimums as
     security.yml's forbidden-content job. A step 2 that lost its exports would scan under no floor."""
@@ -487,7 +551,6 @@ def test_both_steps_scan_under_security_yml_s_detector_floor(bash: str, tmp_path
         )
     )
     assert len(floors) == 1, f"security.yml carries more than one floor: {floors}"
-    repo = _Repo(tmp_path)
     first = _commit(repo.path, "one", {"a.txt": "x\n"})
     after = _commit(repo.path, "two", {"b.txt": "y\n"})
     rcs, out, calls = _run_steps(bash, repo.path, tmp_path, first, after)
@@ -495,10 +558,11 @@ def test_both_steps_scan_under_security_yml_s_detector_floor(bash: str, tmp_path
     assert _floor_env(tmp_path) == [f"1 {floors.pop()}"] * 2, _floor_env(tmp_path)
 
 
-def test_step_two_without_the_token_secret_fails_closed(bash: str, tmp_path: Path) -> None:
+def test_step_two_without_the_token_secret_fails_closed(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """Step 2's OWN check: step 1 runs with the secret and records a range, so a step 2 that lost
     its check would go on to scan it."""
-    repo = _Repo(tmp_path)
     first = _commit(repo.path, "one", {"a.txt": "x\n"})
     after = _commit(repo.path, "two", {"b.txt": "y\n"})
     rcs, out, _ = _run_steps(bash, repo.path, tmp_path, first, after, steps=(_STEP,))
@@ -514,11 +578,10 @@ def test_step_two_without_the_token_secret_fails_closed(bash: str, tmp_path: Pat
 _ALL = (_STEP, _STEP2, _STEP3)
 
 
-def test_an_earlier_push_hit_names_its_commit(bash: str, tmp_path: Path) -> None:
+def test_an_earlier_push_hit_names_its_commit(bash: str, repo: _Repo, tmp_path: Path) -> None:
     """The scanner names a content hit by its path inside a commit root, which drops the commit, so
     a responder could not tell which public SHA to assess. Only the commit that carries the hit is
     named; a clean commit in the same range is not."""
-    repo = _Repo(tmp_path)
     clean = _commit(repo.path, "clean", {"a.txt": "x\n"})
     leaked = _commit(repo.path, "leak", {"docs/security/note.md": f"{_MARKER}\n"})
     removed = _commit(repo.path, "remove", {"docs/security/note.md": None})
@@ -532,8 +595,7 @@ def test_an_earlier_push_hit_names_its_commit(bash: str, tmp_path: Path) -> None
     assert calls and not any("--show-context" in c for c in calls), calls
 
 
-def test_a_this_push_hit_names_its_commit(bash: str, tmp_path: Path) -> None:
-    repo = _Repo(tmp_path)
+def test_a_this_push_hit_names_its_commit(bash: str, repo: _Repo, tmp_path: Path) -> None:
     clean = _commit(repo.path, "clean", {"a.txt": "x\n"})
     leaked, removed = _leak_then_remove(repo)
     rcs, out, _ = _run_steps(bash, repo.path, tmp_path, repo.main, removed, steps=_ALL)
@@ -542,14 +604,15 @@ def test_a_this_push_hit_names_its_commit(bash: str, tmp_path: Path) -> None:
     assert f"commit {clean} carries" not in out, out
 
 
-def test_a_hit_in_a_checked_out_file_is_blamed_on_no_commit(bash: str, tmp_path: Path) -> None:
+def test_a_hit_in_a_checked_out_file_is_blamed_on_no_commit(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """Step 2 scans its roots beside the checked-out workflow file, so a hit THERE makes its scan
     red; attribution must not then name every clean earlier commit as carrying it.
 
     Step 1 scans the same file as part of the tip, so both steps go red: a deliberate double report.
     Step 2 cannot leave the file out, because step 1 can fail before its scan, and then step 2's is
     the run's only scan of it."""
-    repo = _Repo(tmp_path)
     clean = _commit(repo.path, "clean", {"a.txt": "x\n"})
     after = _commit(repo.path, "edit", {_SENTINEL: f"# {_MARKER}\n"})
     rcs, out, _ = _run_steps(bash, repo.path, tmp_path, clean, after, steps=_ALL)
@@ -558,12 +621,13 @@ def test_a_hit_in_a_checked_out_file_is_blamed_on_no_commit(bash: str, tmp_path:
     assert f"commit {clean} carries" not in out, out
 
 
-def test_attribution_cannot_start_a_workflow_command(bash: str, tmp_path: Path) -> None:
+def test_attribution_cannot_start_a_workflow_command(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """A pushed path can carry a newline, so a hit line the scanner prints can begin with ``::``.
     Attribution re-emits that output, and must not hand the runner a command such as
     ``::stop-commands::``, which would silence every annotation after it. The stub prints the
     hostile line on a hit, standing in for the scanner echoing such a path."""
-    repo = _Repo(tmp_path)
     leaked, removed = _leak_then_remove(repo)
     rcs, out, _ = _run_steps(
         bash,
@@ -580,10 +644,11 @@ def test_attribution_cannot_start_a_workflow_command(bash: str, tmp_path: Path) 
     assert reemitted and not any(line.startswith("::") for line in reemitted), out
 
 
-def test_the_walk_reports_every_refusal_before_it_fails(bash: str, tmp_path: Path) -> None:
+def test_the_walk_reports_every_refusal_before_it_fails(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """The first committed token list used to end the walk, so a second one, and every content hit
     behind it, went unreported until that one was fixed and the branch pushed again."""
-    repo = _Repo(tmp_path)
     token = "scripts/security/scan-tokens.local.txt"
     one = _commit(repo.path, "oops", {token: "x\n"})
     _commit(repo.path, "undo", {token: None})
@@ -599,12 +664,11 @@ def test_the_walk_reports_every_refusal_before_it_fails(bash: str, tmp_path: Pat
 
 @pytest.mark.parametrize("with_leak", [False, True])
 def test_an_unsafe_path_is_refused_and_the_walk_goes_on(
-    with_leak: bool, bash: str, tmp_path: Path
+    with_leak: bool, bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """A tree entry named ``.git`` cannot come through the index, but a hand-built tree carries one,
     and a push delivers it. It is never written out and the step fails 2; the walk still reaches a
     content hit in the same push, and that confirmed leak outranks the refusal, so the step fails 1."""
-    repo = _Repo(tmp_path)
     if with_leak:
         _leak_then_remove(repo)
 
@@ -628,7 +692,7 @@ def _plumb(repo: Path, *args: str, stdin: str) -> str:
         input=stdin.encode("utf-8"),
         capture_output=True,
         check=True,
-        timeout=60,
+        timeout=_HANG_BACKSTOP,
     ).stdout
     return out.decode("utf-8").strip()
 
@@ -646,12 +710,11 @@ def _hand_built_commit(repo: Path, parent: str, entries: str) -> str:
 
 @pytest.mark.parametrize("unsafe_dir", ["a", "z"])
 def test_a_committed_token_list_outranks_an_unsafe_path_in_either_order(
-    unsafe_dir: str, bash: str, tmp_path: Path
+    unsafe_dir: str, bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """MEASURED on 7a30cf1f1: a walk that met an unsafe path and a committed token list ended at 2,
     whichever came first, so the step read as a refusal although the token list is a confirmed leak.
     ``a`` sorts before ``scripts`` and ``z`` after it, so diff-tree meets the two in each order."""
-    repo = _Repo(tmp_path)
     blob = _plumb(repo.path, "hash-object", "-w", "--stdin", stdin="x\n")
     inner = _plumb(repo.path, "mktree", stdin=f"100644 blob {blob}\thooks-config\n")
     dotgit = _plumb(repo.path, "mktree", stdin=f"040000 tree {inner}\t.git\n")
@@ -670,12 +733,11 @@ def test_a_committed_token_list_outranks_an_unsafe_path_in_either_order(
 
 @pytest.mark.parametrize("in_step", [1, 2])
 def test_an_internal_failure_on_the_walk_is_a_refusal_not_a_leak(
-    in_step: int, bash: str, tmp_path: Path
+    in_step: int, bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """MEASURED on 7a30cf1f1: a hand-built tree naming ``d`` as both a file and a directory makes the
     walk's ``mkdir`` fail under ``set -e``, which exited 1, the code that means a confirmed leak. An
     internal failure is the instrument failing: it is 2, with a message saying so, and never 0."""
-    repo = _Repo(tmp_path)
     blob = _plumb(repo.path, "hash-object", "-w", "--stdin", stdin="x\n")
     inner = _plumb(repo.path, "mktree", stdin=f"100644 blob {blob}\tf\n")
     bad = _hand_built_commit(
@@ -696,13 +758,12 @@ def test_an_internal_failure_on_the_walk_is_a_refusal_not_a_leak(
     "hostile", ["::stop-commands::x", ":::stop-commands::x", "##[cmd]x", "###[cmd]x"]
 )
 def test_no_step_echoes_scanner_output_as_a_workflow_command(
-    hostile: str, bash: str, tmp_path: Path
+    hostile: str, bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """MEASURED on 7a30cf1f1: steps 1 and 2 printed the scanner's output as it came, so a hit line
     echoing a pushed path could hand the runner ``::stop-commands::`` or a ``##[`` command, and the
     attribution step broke up only ``::``. Every step that shows scanner output must break up both.
     The leak sits in both ranges, so all three steps print the stub's hostile line."""
-    repo = _Repo(tmp_path)
     _leaked, before = _leak_then_remove(repo)
     after = _commit(repo.path, "again", {"b.txt": f"{_MARKER}\n"})
     rcs, out, _ = _run_steps(
@@ -738,11 +799,10 @@ def test_the_failure_notes_name_what_they_print_and_where_to_read() -> None:
     assert f"'{_STEP3}'" in body and "both scan steps" not in body, body
 
 
-def test_a_scanner_crash_is_a_refusal_not_a_leak(bash: str, tmp_path: Path) -> None:
+def test_a_scanner_crash_is_a_refusal_not_a_leak(bash: str, repo: _Repo, tmp_path: Path) -> None:
     """An uncaught Python exception exits 1, the scanner's leak code, with no FORBIDDEN CONTENT
     report. MEASURED on 7a30cf1f1: step 1 read that as a confirmed leak. A crash is the instrument
     failing, so both scan steps refuse (2)."""
-    repo = _Repo(tmp_path)
     first = _commit(repo.path, "one", {"a.txt": "x\n"})
     after = _commit(repo.path, "two", {"b.txt": "y\n"})
     rcs, out, _ = _run_steps(bash, repo.path, tmp_path, first, after, extra_env={"STUB_CRASH": "1"})
@@ -750,10 +810,11 @@ def test_a_scanner_crash_is_a_refusal_not_a_leak(bash: str, tmp_path: Path) -> N
     assert out.count("without a FORBIDDEN CONTENT report") == 2, out
 
 
-def test_a_crash_on_an_attribution_rescan_names_no_commit(bash: str, tmp_path: Path) -> None:
+def test_a_crash_on_an_attribution_rescan_names_no_commit(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """The scan steps find the leak; the per-root rescan crashes. Attribution must not name the
     commit as carrying a hit, and its warning must give the scanner's real exit code."""
-    repo = _Repo(tmp_path)
     leaked, removed = _leak_then_remove(repo)
     rcs, out, _ = _run_steps(
         bash,
@@ -773,13 +834,12 @@ def test_a_crash_on_an_attribution_rescan_names_no_commit(bash: str, tmp_path: P
 
 @pytest.mark.parametrize("hostile", ["##[stop-commands]tok", "q\n::stop-commands::tok"])
 def test_a_failed_write_never_prints_the_pushed_path(
-    hostile: str, bash: str, tmp_path: Path
+    hostile: str, bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """bash's own error for a failed write, and mkdir's, print the path raw, and the runner reads
     ``##[`` anywhere in a line, or ``::`` at a line start, as a workflow command. A component over
     255 bytes makes the write fail. The step refuses (2) through its EXIT trap, and no line of its
     output carries the command the name holds."""
-    repo = _Repo(tmp_path)
     blob = _plumb(repo.path, "hash-object", "-w", "--stdin", stdin="x\n")
     name = hostile + "A" * 300
     inner = _plumb(repo.path, "mktree", "-z", stdin=f"100644 blob {blob}\t{name}\0")
@@ -793,13 +853,12 @@ def test_a_failed_write_never_prints_the_pushed_path(
 
 
 def test_an_internal_failure_after_a_found_leak_says_the_scan_did_not_finish(
-    bash: str, tmp_path: Path
+    bash: str, repo: _Repo, tmp_path: Path
 ) -> None:
     """MEASURED on 45cab8d62: the walk met a committed token list (walk_rc=1), then a mkdir failed
     with exit 1, and the trap passed that 1 through silently: the log read as a finished scan that
     found one leak, though the scan never ran. The leak still wins (1), and the log says the scan
     stopped."""
-    repo = _Repo(tmp_path)
     blob = _plumb(repo.path, "hash-object", "-w", "--stdin", stdin="x\n")
     inner = _plumb(repo.path, "mktree", stdin=f"100644 blob {blob}\tf\n")
     dd = _hand_built_commit(
@@ -828,11 +887,12 @@ def test_both_scan_steps_carry_the_same_exit_trap() -> None:
     assert traps[0].replace("the scan ", "the rescan ") == traps[1], traps
 
 
-def test_an_unset_variable_in_a_step_is_a_refusal_not_a_leak(bash: str, tmp_path: Path) -> None:
+def test_an_unset_variable_in_a_step_is_a_refusal_not_a_leak(
+    bash: str, repo: _Repo, tmp_path: Path
+) -> None:
     """MUTATION row: under ``set -u`` an unset variable exits 1 and runs no ERR trap, so a future
     typo would read as a confirmed leak. The EXIT trap maps it to 2. The mutation inserts one such
     read right after the trap is set."""
-    repo = _Repo(tmp_path)
     after = _commit(repo.path, "clean", {"a.txt": "x\n"})
 
     def mutate(body: str) -> str:
