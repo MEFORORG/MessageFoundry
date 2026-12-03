@@ -12947,13 +12947,15 @@ def _audit_verify(args: argparse.Namespace) -> int:
         _warn_on_an_unrevoked_store_hop(settings)  # serve's WARNING at warn (#2532)
         try:
             store = await _open_store_or_refuse(
-                open_store(
-                    settings.store,
-                    read_only=True,
-                    posture=posture,
-                    keyless_chain_refusal=keyless_opt_out_refusal(
-                        settings.store, settings.security
-                    ),
+                _genesis_refusal_as_broken_chain(
+                    open_store(
+                        settings.store,
+                        read_only=True,
+                        posture=posture,
+                        keyless_chain_refusal=keyless_opt_out_refusal(
+                            settings.store, settings.security
+                        ),
+                    )
                 )
             )
         except CipherError as exc:
@@ -12986,6 +12988,16 @@ def _audit_verify(args: argparse.Namespace) -> int:
 
     try:
         verdict = run_guarded(run())
+    except _AuditGenesisRefused as exc:
+        # EXIT 1 WITH A FAIL LINE (vault BACKLOG #3411 added item 20), where it was 2. The text is
+        # the engine's own refusal, which names no row's content and no key. The open stopped at
+        # row 1, so the line says nothing after it was checked.
+        print(
+            f"FAIL: audit chain broken at its first row, which the host key provider's store id "
+            f"pin refused ({exc}). The rest of the chain, and any expected anchor or rows, were "
+            "not checked"
+        )
+        return 1
     # #1916; #1780: a server database with no store; #2725: no key; #2532: a store hop the posture
     # refuses; #5000: the hop's own TLS settings the open refuses (`StoreTlsRefused` lists them).
     # Could not start, never the broken chain's 1.
@@ -16203,6 +16215,26 @@ def _store_label(settings: StoreSettings) -> str:
 class _StoreUnreachable(RuntimeError):
     """A driver or connection error ``audit-verify``'s open raised outside its read of the chain's
     rows: "could not start", exit 2 (vault BACKLOG #3054, item 10). The error is its cause."""
+
+
+class _AuditGenesisRefused(RuntimeError):
+    """``audit-verify``'s open was refused by the host key provider's store id pin for the row at
+    the start of the audit chain itself (``StoreGenesisRecordRefused``): a broken chain, exit 1
+    (vault BACKLOG #3411 added item 20). Its text is the open's refusal, which the engine wrote."""
+
+
+async def _genesis_refusal_as_broken_chain(opening: Awaitable[Store]) -> Store:
+    """Await ``audit-verify``'s store open, turning a ``StoreGenesisRecordRefused`` into
+    :class:`_AuditGenesisRefused` before :func:`_open_store_or_refuse` would read it, as the
+    ``KeyProviderError`` it also is, as "could not start" (vault BACKLOG #3411 added item 20). Every
+    other pin refusal, one over which store id the record names among them, passes through."""
+    from messagefoundry.redaction import codec_safe_str
+    from messagefoundry.store.store import StoreGenesisRecordRefused
+
+    try:
+        return await opening
+    except StoreGenesisRecordRefused as exc:
+        raise _AuditGenesisRefused(codec_safe_str(exc)) from exc
 
 
 class _AuditWalkStopped(RuntimeError):
