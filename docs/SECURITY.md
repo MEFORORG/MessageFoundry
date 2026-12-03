@@ -1019,7 +1019,8 @@ caller's address and the first 12 characters of the id, and nothing else: an unk
 another account's id get the same answer and the same row. The console takes the id as plain
 text, so an id that is not lower-case hex is recorded as `malformed` rather than copied. The
 write is soft: if the audit log refuses it, the answer still stands and the loss is logged at
-ERROR, so the row is the record of a miss only while the audit log accepts writes.
+ERROR, so the row is the record of a miss only while the audit log accepts writes. How a sign-out
+answers for a session owed a revoke is stated once, under BACKLOG #8289 below.
 
 **A session revoke that follows a committed change is retried, and a miss is audited (vault BACKLOG
 #3023).** At least a password change or reset, an MFA reset, a disable, a role, channel-scope or
@@ -4251,6 +4252,64 @@ revoke outcomes are recorded where, the federated step-up's gap, and the Lander'
 that accepts this sign-out during a Vault transit Outage, are stated once, in the 2026-11-19
 amendment to the Outage row of
 [ADR 0217](adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md).
+
+**A stamped session whose revoke does not land resolves nothing in the engine process that asked
+(BACKLOG #8289).** The revokes covered are at least these. First, the stamped ones
+`AuthService._revoke_stamped_shielded` asks the store for: a stamp window's revoke of the hash a
+ceremony stamped, the revoke by the rotation or its lapse check on an Unverifiable answer, and
+`AuthService._revoke_rotated_shielded`'s revoke of a rotated session that is never handed back,
+after `verify_mfa`'s refused success write (BACKLOG #5782) or a raise or cancel between the
+rotation and its return in `AuthService._elevated_hash` or in `confirm_mfa_enrollment` (BACKLOG
+#8156). Second, the revoke after a lapse-check read, a load or a re-key in the rotation that the
+store or a Vault Transit Outage refused, when the ceremony's stamp window stamped that session's
+hash. Before each such revoke the engine records the hash in memory. The record
+stops refusing the token when that revoke, or the engine's own retry below, lands, or after one
+absolute session lifetime (`[auth].session_absolute_hours`), whichever comes first, so a refusal,
+any other exception and a cancel all leave it recorded. From then on that process resolves the
+token to no session without reading its row, and asks the store to revoke it again each time the
+token is presented, until that lands. This covers a re-auth whose stamp write committed and then
+raised while every later write was refused, and a clean stamp followed by a refused rotation step
+and a refused revoke; each otherwise left the old token live, stamped and unrotated.
+
+A rotation that re-keys a recorded hash carries the record to the new hash and hands back no
+token: it asks the store to revoke the new hash at once, and once more if that is refused, keeps
+the record on it unless one lands, and the ceremony answers that the session was lost. Its
+`auth.session_rotation_failed` row, of reason `revoke_owed`, says whether the revoke landed; it is
+written best effort, and a cancel that lands during the revoke propagates with no row. A re-auth
+then runs no BACKLOG #5900
+clear, and its `auth.reauth` row has `session_lost` true; that row's `ok` is the password verdict,
+so it is `true` there, and a reader counting granted elevations counts `ok` only where
+`session_lost` is false. A ceremony that writes success rows
+before its rotation has already written them, at least the passkey assertion's
+`auth.webauthn_verified` row and its login-success record.
+
+Other revokes are not covered, at least: the revoke after a refused rotation step on a session
+whose ceremony had no stamp window, or whose window stamped no hash; a load or re-key in the
+rotation that raises anything else, or is cancelled, after the lapse check, where the stamp window
+has closed and the hash is not recorded; the re-auth's own revoke of a
+rotated session it will not hand back after its clear or its `auth.reauth` row raises (BACKLOG
+#5900); the revoke of a row that fails its seal; the post-commit revokes of vault BACKLOG
+#3023; a revoke of a recorded hash that the store accepts after a rotation's re-key of that hash
+has committed, which matches no row, since the row has moved to the new hash, but the store reports
+no row count, so it can drop the record; when that drop runs before the rotation carries the record,
+the rotation hands back the new token, live and stamped, as before BACKLOG #8289; and a session
+minted before `[auth].session_absolute_hours` was lowered and the engine restarted, whose stored
+expiry can outlast the record, so once the record lapses its row resolves again unless a store
+revoke has landed. The record is
+process-local: a restart forgets it, and another process serving the API never saw it, so until the
+store revoke lands the row stays live there until at least its own timers end it. The store is
+asked again only when the session's row is loaded by its hash to resolve it, at least when the
+token is presented, and never by the session-list sign-out below, so in the process that holds the
+record too the row stays live in the store until then. A token nobody presents, such as a rotated
+session never handed back, is not asked again, though the account can still end its row by signing
+it out from its list. A retry the store accepts, when it is the one that drops the
+record, writes an `auth.session_owed_revoke_landed` row naming the session's first 12 characters,
+with no actor; it is soft, and the store does not say whether the revoke matched a live row, so the
+row records that the store accepted it. The account's own session list still shows such a session
+as active. A sign-out of it from that list reads the row as it stands: when the sign-out ends the
+row it answers that the session was revoked, writes `auth.session_revoked` and drops the record,
+not the miss row and the "Nothing was revoked" notice; when it ends nothing it is a miss as for any
+other id, asks no retry, and the record stays.
 
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP
