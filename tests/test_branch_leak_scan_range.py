@@ -15,12 +15,11 @@ out what to scan, never the scanner's detectors.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
 import subprocess
-import sys
-import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +27,7 @@ from pathlib import Path
 import pytest
 from _bash_resolver import probe_env, require_bash
 
+from tests._proc_tree import kill_all, tree_of
 from tests._workflow_contexts import jobs_of, load_workflow
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -40,23 +40,26 @@ _SENTINEL = ".github/workflows/branch-leak-scan.yml"
 _ZERO = "0" * 40
 _MARKER = "SYNTHETIC-LEAK-MARKER"
 
-#: Every helper process's timeout, a hang guard and never this module's assertion. MEASURED on
-#: windows-2025 (run 47163013618, job 144456176384): a stall of about 112 s held a git call on each
-#: of the three xdist workers at once. test_coord_seat_record_facts.py and test_worktree_remove.py,
-#: whose fixtures' git calls carry no timeout or 120 s, waited it out and passed; this module's 60 s
-#: guard on ``git init`` fired and failed the leg. On Windows that guard did not bound the wait
-#: either: the row took 111.94 s, because after the kill ``subprocess.run`` waits, with no timeout,
-#: for the pipes that Git for Windows' launcher's child still holds.
-#:
-#: So the guard splits by platform. On Windows, where it cannot end a wait, it sits above the per-test
-#: pytest-timeout and lets a stall shorter than that watchdog pass. A real hang there reaches the
-#: watchdog, whose thread method ends the xdist worker; whether its stack dump then reaches the
-#: controller log is NOT established (ci.yml's note on the tooling step's ``faulthandler_timeout``).
-#: Elsewhere the kill does end the wait, so the guard sits under every per-test timeout the module
-#: runs under, and a hang fails its own row by name with ``TimeoutExpired``;
-#: ``test_the_posix_hang_guard_fires_before_the_watchdog`` pins that order.
-_POSIX_HANG_GUARD = 45
-_HANG_BACKSTOP = 300 if sys.platform == "win32" else _POSIX_HANG_GUARD
+#: Every helper process's timeout (``_spawn``), a hang guard and never this module's assertion.
+#: MEASURED on windows-2025 (run 47163013618, job 144456176384): a stall of about 112 s held a git
+#: call on each of the three xdist workers at once. test_coord_seat_record_facts.py and
+#: test_worktree_remove.py, whose fixtures' git calls carry no timeout or 120 s, waited it out and
+#: passed; this module's 60 s guard on ``git init`` fired and failed the leg. Nor did that guard end
+#: the wait: the row took 111.94 s, because after the kill ``subprocess.run`` waits, with no timeout,
+#: for the pipes that Git for Windows' launcher's child still holds. ``_spawn`` kills the whole tree,
+#: so the guard ends the call on every platform. It is no tighter than the old 60 s and 120 s guards.
+_HANG_GUARD = 90
+
+#: The slowest row's own work, setup included, with room for a loaded runner. MEASURED locally on
+#: Windows under -n 4: the first row's setup (bash probe and template) took up to 17.7 s, and the
+#: slowest row's call up to 29.8 s, so about 48 s.
+_ROW_WORK = 100
+
+# This module's own per-test watchdog, above the guard plus the row's own work, so a hang fails its
+# own row by name through ``_spawn``'s TimeoutExpired, before the thread watchdog would end the
+# xdist worker. A marker wins over the command line's --timeout. Pinned by
+# test_the_hang_guard_fires_before_the_module_watchdog.
+pytestmark = pytest.mark.timeout(240)
 
 #: Reports each scanned file holding the marker, by its path relative to the scan root it came from,
 #: and exits 1 on any hit. Every call's arguments are logged so a row can tell the tip scan from the
@@ -116,15 +119,48 @@ def _body(name: str = _STEP) -> str:
     return body
 
 
+def _text(raw: bytes) -> str:
+    """Decoded as text mode would, newlines included, but as UTF-8 rather than the locale's code."""
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _spawn(
+    argv: list[str],
+    *,
+    stdin: bytes | None = None,
+    check: bool = False,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """``subprocess.run`` with captured output, whose ``_HANG_GUARD`` ends the call on Windows too.
+
+    On a timeout it kills the process and every descendant, read before the kill, so no launcher
+    child is left holding the pipes, then raises ``TimeoutExpired`` naming the command. ``stdin`` is
+    sent as bytes, since text mode on Windows would write CRLF."""
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE if stdin is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+    ) as proc:
+        try:
+            out, err = proc.communicate(stdin, timeout=_HANG_GUARD)
+        except subprocess.TimeoutExpired:
+            kill_all(tree_of(proc.pid))
+            # Bounded: should a descendant outlive the kill, the timeout below still fails the row.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.communicate(timeout=10)
+            raise subprocess.TimeoutExpired(argv, _HANG_GUARD) from None
+    done = subprocess.CompletedProcess(argv, proc.returncode, _text(out), _text(err))
+    if check:
+        done.check_returncode()
+    return done
+
+
 def _git(repo: Path, *args: str) -> str:
-    out = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=_HANG_BACKSTOP,
-    )
-    return out.stdout.strip()
+    return _spawn(["git", "-C", str(repo), *args], check=True).stdout.strip()
 
 
 def _commit(repo: Path, message: str, files: dict[str, str | None]) -> str:
@@ -150,24 +186,25 @@ class _Repo:
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _isolated_git_config(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
-    """No global or system git config reaches any git call here, the step bodies' included: no
-    signing, hooks, templates, fsmonitor or autocrlf from the machine the suite runs on."""
-    empty = tmp_path_factory.mktemp("git-config") / "global"
-    empty.write_text("", encoding="utf-8")
+def _isolated_git_config() -> Iterator[None]:
+    """At least the global and system git config files reach no git call here, the step bodies'
+    included, so the machine's signing, hooks, templates, fsmonitor and autocrlf stay out. Still
+    reaching them: config a parent ``git -c`` passes down in ``GIT_CONFIG_PARAMETERS`` or
+    ``GIT_CONFIG_COUNT``, and the user's attributes and ignore files under ``$XDG_CONFIG_HOME/git``."""
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("GIT_CONFIG_GLOBAL", str(empty))
+        mp.setenv("GIT_CONFIG_GLOBAL", os.devnull)
         mp.setenv("GIT_CONFIG_NOSYSTEM", "1")
         yield
 
 
 @pytest.fixture(scope="module")
 def _template(tmp_path_factory: pytest.TempPathFactory, _isolated_git_config: None) -> _Repo:
-    """Built with git once per module on each xdist worker, and only ever copied (``repo``); no row
-    writes here.
+    """Built with git whenever a worker starts on this module's rows (once per run under CI's
+    ``--dist loadfile``; again after each switch from another module under ``--dist load``), and
+    only ever copied (``repo``); no row writes here.
 
     Building per row ran about ten git processes before the row's own work, each one more place for
-    a runner stall to land (see ``_HANG_BACKSTOP``); a copy runs none."""
+    a runner stall to land (see ``_HANG_GUARD``); a copy runs none."""
     path = tmp_path_factory.mktemp("base-repo") / "repo"
     path.mkdir()
     # No template, so no hook samples to copy into every row.
@@ -236,13 +273,7 @@ def _run_steps(
     env = probe_env(Path(bash), dict(os.environ))
     prefix = stub_dir.as_posix()
     if fail_revlist is not None:
-        real_git = subprocess.run(
-            [bash, "-c", "command -v git"],
-            capture_output=True,
-            text=True,
-            timeout=_HANG_BACKSTOP,
-            env=env,
-        ).stdout.strip()
+        real_git = _spawn([bash, "-c", "command -v git"], env=env).stdout.strip()
         assert real_git, "no git on the bash PATH"
         shim_dir = tmp_path / "gitshim"
         shim_dir.mkdir(exist_ok=True)
@@ -263,23 +294,11 @@ def _run_steps(
     )
     env.update(extra_env or {})
     if fail_revlist is not None:
-        which_git = subprocess.run(
-            [bash, "-c", "command -v git"],
-            capture_output=True,
-            text=True,
-            timeout=_HANG_BACKSTOP,
-            env=env,
-        ).stdout.strip()
+        which_git = _spawn([bash, "-c", "command -v git"], env=env).stdout.strip()
         assert "gitshim" in which_git.replace("\\", "/"), f"the git shim lost to {which_git!r}"
     # The stub must WIN, not merely be first on PATH: Git for Windows' bash can reorder PATH, and a
     # real python here would run a real scanner against nothing (BACKLOG #1216).
-    which = subprocess.run(
-        [bash, "-c", "command -v python"],
-        capture_output=True,
-        text=True,
-        timeout=_HANG_BACKSTOP,
-        env=env,
-    ).stdout.strip()
+    which = _spawn([bash, "-c", "command -v python"], env=env).stdout.strip()
     assert stub_dir.name in which.replace("\\", "/"), f"the python stub lost to {which!r}"
     rcs: list[int] = []
     out = ""
@@ -287,14 +306,7 @@ def _run_steps(
         script = tmp_path / f"step{i}.sh"
         body = _body(name)
         script.write_text(transform(body) if transform else body, encoding="utf-8", newline="\n")
-        proc = subprocess.run(
-            [bash, "-e", script.as_posix()],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=_HANG_BACKSTOP,
-            env=env,
-        )
+        proc = _spawn([bash, "-e", script.as_posix()], cwd=repo, env=env)
         rcs.append(proc.returncode)
         out += proc.stdout + proc.stderr
         if i == 0 and between is not None:
@@ -504,18 +516,13 @@ def test_a_committed_real_token_list_is_a_hit(bash: str, repo: _Repo, tmp_path: 
     assert rc == 1 and "scan-tokens.local.txt" in out, f"rc={rc}\n{out}"
 
 
-def test_the_posix_hang_guard_fires_before_the_watchdog() -> None:
-    """Off Windows the helper guard must fire first, so a hang fails its row by name instead of the
-    watchdog ending the xdist worker. Both per-test timeouts this module runs under are read from
-    where they are set: the tooling tier's pytest line in ci.yml, and addopts for a local run."""
-    ci = (_REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    tier = [line for line in ci.splitlines() if " -m tooling " in line and "pytest " in line]
-    assert len(tier) == 1, f"expected one tooling-tier pytest line, found {tier}"
-    pyproject = tomllib.loads((_REPO / "pyproject.toml").read_text(encoding="utf-8"))
-    addopts = pyproject["tool"]["pytest"]["ini_options"]["addopts"]
-    limits = [int(m) for text in (tier[0], addopts) for m in re.findall(r"--timeout=(\d+)", text)]
-    assert len(limits) == 2, f"expected one --timeout in each source, found {limits}"
-    assert min(limits) > _POSIX_HANG_GUARD, (_POSIX_HANG_GUARD, limits)
+def test_the_hang_guard_fires_before_the_module_watchdog() -> None:
+    """A hang in a row's last helper process comes after at most ``_ROW_WORK`` of the row's own
+    work, and ``_spawn`` ends it ``_HANG_GUARD`` later, so both must fit inside this module's
+    watchdog for the row to fail by name. This pins only that sum against the module's mark; the
+    work figure is the measured one in ``_ROW_WORK``'s comment, not read at run time."""
+    (limit,) = pytestmark.args
+    assert limit > _HANG_GUARD + _ROW_WORK, (_HANG_GUARD, _ROW_WORK, limit)
 
 
 def test_checkout_fetches_full_history() -> None:
@@ -715,14 +722,8 @@ def test_an_unsafe_path_is_refused_and_the_walk_goes_on(
 
 def _plumb(repo: Path, *args: str, stdin: str) -> str:
     # Bytes, not text: text mode on Windows writes CRLF, and each name would gain a CR.
-    out = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        input=stdin.encode("utf-8"),
-        capture_output=True,
-        check=True,
-        timeout=_HANG_BACKSTOP,
-    ).stdout
-    return out.decode("utf-8").strip()
+    done = _spawn(["git", "-C", str(repo), *args], stdin=stdin.encode("utf-8"), check=True)
+    return done.stdout.strip()
 
 
 def _hand_built_commit(repo: Path, parent: str, entries: str) -> str:
