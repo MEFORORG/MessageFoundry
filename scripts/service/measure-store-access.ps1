@@ -547,11 +547,11 @@ function Assert-DataDirClear([string]$Path, [string[]]$Keep) {
       follows junctions and links), not by spelling, so an 8.3 short name, a junction, a link, a
       subst drive or another spelling of the same folder is caught. A path that does not exist yet
       is compared as its deepest existing folder, by ID, plus the rest of its components as text.
-      That deepest folder is first resolved to its final path, so the parents walked are the real
-      parents of the folder an alias points to, not the parents of the alias as written: a TEMP
-      that is a junction or subst drive for a folder inside -DataDir is caught. A side that cannot
-      be resolved this way, including any folder whose ID cannot be read, is refused with the same
-      message, never passed or compared as text.
+      Both parent chains are walked: the parents as written, which catch a path running through
+      -DataDir by a junction that points out of it, and the real parents of that deepest folder's
+      final path, which catch a TEMP that is a junction or subst drive for a folder inside
+      -DataDir. A side that cannot be resolved this way, including any folder whose ID cannot be
+      read, is refused with a message naming that path and why, never passed or compared as text.
     #>
     if (-not ('MeforStoreAccessDirId' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -642,6 +642,16 @@ public static class MeforStoreAccessDirId {
         if ($real.StartsWith('\\?\UNC\')) { $real = '\\' + $real.Substring(8) }
         elseif ($real.StartsWith('\\?\')) { $real = $real.Substring(4) }
         $out = @()
+        # Both chains. The parents AS WRITTEN catch a path that runs through -DataDir by a junction
+        # pointing out of it; the REAL parents catch an alias whose target lies inside -DataDir.
+        # The first entry is the deepest existing folder itself, with the part not yet created.
+        $p = $e
+        while ($p) {
+            $id = [MeforStoreAccessDirId]::Get($p)
+            if (-not $id) { throw "the ID of '$p' cannot be read" }
+            $out += New-Object PSObject -Property @{ Id = $id; Rest = @(& $parts $full.Substring($p.Length)) }
+            $p = [IO.Path]::GetDirectoryName($p)
+        }
         $p = $real
         while ($p) {
             $id = [MeforStoreAccessDirId]::Get($p)
@@ -658,17 +668,25 @@ public static class MeforStoreAccessDirId {
             "-DataDir (working folder: '$($Keep[0])'; config folder: '$($Keep[1])'). Nothing was " +
             "deleted. Pick a -DataDir outside both.")
     }
-    $mine = $null
-    try { $mine = @(& $resolve $Path) } catch { $mine = @() }
+    # A side that cannot be resolved is refused with its own cause, never as a containment.
+    $unresolved = {
+        param([string]$Which, [string]$Why)
+        throw ("-DataDir '$Path' could not be checked against the folders this run writes before it " +
+            "deletes -DataDir (working folder: '$($Keep[0])'; config folder: '$($Keep[1])'), because " +
+            "'$Which' could not be resolved: $Why. Nothing was deleted. Make that path readable, or " +
+            "pick a -DataDir whose folders can be read.")
+    }
+    $mine = @()
+    try { $mine = @(& $resolve $Path) } catch { & $unresolved $Path $_.Exception.Message }
+    if ($mine.Count -eq 0) { & $unresolved $Path "no folder on it could be read" }
     foreach ($k in $Keep) {
         $p = $k.TrimEnd('\', '/')
-        if ($mine.Count -eq 0) { & $refuse $p }
         $theirs = @()
-        try { $theirs = @(& $resolve $k) } catch { $theirs = @() }
-        if ($theirs.Count -eq 0) { & $refuse $p }
+        try { $theirs = @(& $resolve $k) } catch { & $unresolved $p $_.Exception.Message }
+        if ($theirs.Count -eq 0) { & $unresolved $p "no folder on it could be read" }
         # -DataDir is its deepest existing folder ($mine[0]) plus $mine[0].Rest. It equals or contains
-        # the kept folder when one of the kept folder's existing ancestors is that same folder and
-        # the kept folder's remaining components begin with -DataDir's.
+        # the kept folder when one of the kept folder's ancestors, on either chain, is that same
+        # folder and the kept folder's remaining components begin with -DataDir's.
         $tail = @($mine[0].Rest)
         foreach ($a in $theirs) {
             if ($a.Id -ne $mine[0].Id) { continue }

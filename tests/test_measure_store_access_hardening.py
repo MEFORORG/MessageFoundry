@@ -391,11 +391,51 @@ ConvertTo-Json -Compress -InputObject $out
         message = str(r[name])
         assert "equals or contains" in message, (name, r)
         assert "Pick a -DataDir outside both." in message, (name, r)
-    for name in ("short", "unresolvable"):
-        if r[name] != "skipped":
-            assert "equals or contains" in str(r[name]), (name, r)
+    if r["short"] != "skipped":
+        assert "equals or contains" in str(r["short"]), r
+    if r["unresolvable"] != "skipped":
+        # A path that cannot be resolved says so and why, not that it holds a kept folder.
+        message = str(r["unresolvable"])
+        assert "could not be resolved" in message, r
+        assert "no existing folder" in message, r
+        assert "equals or contains" not in message, r
     assert r["unrelated"] == "ok", r
     assert r["sibling"] == "ok", r
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_a_junction_inside_data_dir_that_points_out_is_refused(tmp_path: Path, host: str) -> None:
+    """The kept folder's path as written runs through -DataDir, by a junction that leads outside.
+
+    Its real parents never include -DataDir, so only the parents as written show that deleting
+    -DataDir would cut the path the probe and config are reached by.
+    """
+    if sys.platform != "win32":
+        pytest.skip("SKIP (nothing run): junctions are a Windows feature")
+    data = tmp_path / "data"
+    data.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "w0-store-access-config").mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    via = data / "tmp"
+    script = _lift(["Assert-DataDirClear"]) + (
+        f"""
+New-Item -ItemType Junction -Path {_psq(str(via))} -Target {_psq(str(elsewhere))} | Out-Null
+$keep = @((Join-Path {_psq(str(via))} 'w0-store-access-ProvisionFirst'),
+    (Join-Path {_psq(str(via))} 'w0-store-access-config'))
+function Try-Clear([string]$d, [string[]]$k) {{
+    try {{ Assert-DataDirClear $d $k; 'ok' }} catch {{ $_.Exception.Message }}
+}}
+ConvertTo-Json -Compress -InputObject @{{
+    through = (Try-Clear {_psq(str(data))} $keep)
+    other = (Try-Clear {_psq(str(other))} $keep) }}
+"""
+    )
+    r = _run(host, tmp_path, script)
+    assert "equals or contains" in str(r["through"]), r
+    assert "Pick a -DataDir outside both." in str(r["through"]), r
+    assert r["other"] == "ok", r
 
 
 @pytest.mark.parametrize("host", ["pwsh", "powershell"])
@@ -465,7 +505,7 @@ ConvertTo-Json -Compress -InputObject @{{ id = $id; result = $result }}
     r = _run(host, tmp_path, script)
     if r["id"]:
         pytest.skip(f"SKIP (read, not asserted): the denied folder's ID was still readable: {r}")
-    assert "equals or contains" in str(r["result"]), r
+    assert "could not be resolved" in str(r["result"]), r
 
 
 def test_the_data_dir_check_runs_before_anything_is_deleted(tmp_path: Path) -> None:
