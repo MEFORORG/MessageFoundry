@@ -1487,20 +1487,19 @@ def _crossings_hold(
 
 def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
     """``(mount point, type)`` per line of ``/proc/self/mountinfo``, octal escapes decoded."""
-    mounts: list[tuple[str, str]] = []
-    for line in text.splitlines():
-        head, sep, tail = line.partition(" - ")
-        fields = head.split()
-        rest = tail.split()
-        if not sep or len(fields) < 5 or not rest:
-            continue
-        mounts.append((_decode_point(fields[4]), rest[0]))
-    return mounts
+    return [
+        (entry.point, entry.fstype)
+        for line in text.splitlines()
+        if (entry := _mountinfo_line(line, ids=False)) is not None
+    ]
 
 
 def mount_of(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None:
     """The mount holding a link-free absolute path: the longest mount point that prefixes it. The
-    last mount at a point wins, as the kernel stacks them."""
+    last mount listed at a point wins. That is how mounts are usually stacked, but not always: a
+    mount tucked under another by propagation is listed after the one that hides it, so this can
+    name a mount a path walk does not reach. :func:`visible_mount` reads the table as the kernel
+    resolves it."""
     best: tuple[str, str] | None = None
     for point, fstype in mounts:
         inside = point == "/" or path == point or path.startswith(point.rstrip("/") + "/")
@@ -1526,6 +1525,24 @@ def _decode_point(point: str) -> str:
     return point
 
 
+def _mountinfo_line(line: str, *, ids: bool) -> MountEntry | None:
+    """One ``/proc/self/mountinfo`` line, or ``None`` where it cannot be read. With ``ids`` off the
+    two ids are not read and are -1, for :func:`_parse_mountinfo`, which reads only points and
+    types."""
+    head, sep, tail = line.partition(" - ")
+    fields = head.split()
+    rest = tail.split()
+    if not sep or len(fields) < 5 or not rest:
+        return None
+    mount_id = parent_id = -1
+    if ids:
+        try:
+            mount_id, parent_id = int(fields[0]), int(fields[1])
+        except ValueError:
+            return None
+    return MountEntry(mount_id, parent_id, _decode_point(fields[4]), rest[0])
+
+
 def parse_mount_tree(text: str) -> list[MountEntry] | None:
     """Every line of a ``/proc/self/mountinfo`` text as a :class:`MountEntry`, or ``None`` if any
     line cannot be read: a line left out could be the mount that hides another."""
@@ -1533,16 +1550,10 @@ def parse_mount_tree(text: str) -> list[MountEntry] | None:
     for line in text.splitlines():
         if not line.strip():
             continue
-        head, sep, tail = line.partition(" - ")
-        fields = head.split()
-        rest = tail.split()
-        if not sep or len(fields) < 5 or not rest:
+        entry = _mountinfo_line(line, ids=True)
+        if entry is None:
             return None
-        try:
-            ids = int(fields[0]), int(fields[1])
-        except ValueError:
-            return None
-        tree.append(MountEntry(ids[0], ids[1], _decode_point(fields[4]), rest[0]))
+        tree.append(entry)
     return tree or None
 
 
@@ -1600,9 +1611,11 @@ def mount_link(path: str, tree: list[MountEntry]) -> MountLink | None:
 
 
 def _read_mountinfo() -> str | None:
+    """The table's text, decoded as the walk's own paths are (``os.fsdecode``), so a mount point
+    that is not valid UTF-8 still matches the path ``lstat`` and ``readlink`` give."""
     try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
-            return fh.read()
+        with open("/proc/self/mountinfo", "rb") as fh:
+            return os.fsdecode(fh.read())
     except OSError:
         return None
 
@@ -1617,22 +1630,21 @@ def read_mounts() -> list[tuple[str, str]] | None:
 def _table_readers(
     text: str | None,
 ) -> tuple[Callable[[str], tuple[str, str] | None], Callable[[str], MountLink | None] | None]:
-    """The type and attachment readers over one reading of the table. Where the table parses as a
-    tree, a path's type is that of the mount a walk reaches (:func:`visible_mount`), or unknown
-    where the tree does not settle it, so a mount tucked under another or listed out of order is
-    not typed by the longest prefix. Otherwise the longest prefix decides, as it did before, and
-    no overlay finding is cleared. No table: every object answers indeterminate for its type."""
+    """The type and attachment readers over one reading of the table. A path's type is that of
+    the mount a walk reaches (:func:`visible_mount`), or unknown where the table does not settle
+    it, so a mount tucked under another or listed out of order is not typed by the longest
+    prefix. A table with a line that cannot be read, or no table, leaves every type unknown, so
+    every object answers indeterminate for its type: a line left out could be any mount."""
     tree = None if text is None else parse_mount_tree(text)
-    if tree is not None:
-        found = tree
+    if tree is None:
+        return (lambda p: None), None
+    found = tree
 
-        def typed(p: str) -> tuple[str, str] | None:
-            mount = visible_mount(p, found)
-            return None if mount is None else (mount.point, mount.fstype)
+    def typed(p: str) -> tuple[str, str] | None:
+        mount = visible_mount(p, found)
+        return None if mount is None else (mount.point, mount.fstype)
 
-        return typed, lambda p: mount_link(p, found)
-    mounts = None if text is None else _parse_mountinfo(text)
-    return (lambda p: mount_of(p, mounts) if mounts else None), None
+    return typed, lambda p: mount_link(p, found)
 
 
 def _posix_host_verdict(path: str) -> PathVerdict:
@@ -1657,12 +1669,17 @@ def _posix_host_verdict(path: str) -> PathVerdict:
             attached_fn=attached_fn if clear else None,
         )
 
-    verdict = walk(text, clear=True)
-    if verdict.ok is True and text is not None and _read_mountinfo() != text:
-        # A mount came or went while the walk ran, so the walk may have read objects the table
-        # placed elsewhere. Walk again without the overlay rule rather than trust either reading.
-        return walk(text, clear=False)
-    return verdict
+    verdict = walk(text, clear=False)
+    if verdict.ok is not None or not any(f.fstype == OVERLAY for f in verdict.findings):
+        return verdict
+    cleared = walk(text, clear=True)
+    if cleared.ok is not True:
+        return cleared
+    # The overlay rule settled the anchor. If a mount came or went while the walk ran, the walk
+    # may have read objects the table placed elsewhere, such as the overlay under a mount just
+    # removed, so walk again against the new reading without the rule.
+    again = _read_mountinfo()
+    return cleared if again == text else walk(again, clear=False)
 
 
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # a junction or a volume mount point

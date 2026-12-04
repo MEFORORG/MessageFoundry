@@ -157,9 +157,11 @@ def test_owner_findings_on_the_overlay_folders_stand() -> None:
 
 
 def test_an_unreadable_mount_table_line_clears_nothing() -> None:
+    """A line left out could be any mount, so no type is read from such a table: the path is
+    indeterminate on its unknown type, and nothing is typed by the lines that remain."""
     v = _verdict("/syslog-ca/ca.pem", [ROOT, CA_MOUNT, "garbage"])
     assert v.ok is None
-    assert [f.fstype for f in v.findings] == ["overlay"]
+    assert [(f.path, f.mount, f.fstype) for f in v.findings] == [("/", True, "")]
 
 
 def test_visible_mount_follows_the_kernels_resolution() -> None:
@@ -179,7 +181,7 @@ def test_visible_mount_follows_the_kernels_resolution() -> None:
     assert ap.mount_link("/", tree) is None
 
 
-def _host_stubs(monkeypatch: pytest.MonkeyPatch, tables: list[str]) -> None:
+def _host_stubs(monkeypatch: pytest.MonkeyPatch, tables: list[str | None]) -> None:
     """Stand-ins for the module's ``os`` and ``sys``, so nothing outside anchor_path is patched.
     ``tables`` is what successive reads of the mount table return."""
     reads = iter(tables)
@@ -288,4 +290,28 @@ def test_the_missing_entry_fix_under_an_overlay_root_names_where_a_copy_can_pass
     text = _path_text(verdict, "/tmp/gone.pem", pin_setting="[x].pin")
     assert "No location passes on this host" not in text, text
     assert text.count("attached directly to the overlay") == 1, text
-    assert "as said above, can pass" in text, text
+    assert "can pass only as said above" in text, text
+
+
+def test_the_missing_entry_fix_under_a_lower_overlay_names_the_mounts_below_it() -> None:
+    """Under an overlay below ``/`` the fix does not say only a copy outside it can pass, since a
+    copy on a trusted mount attached to it can."""
+    lines = [
+        "100 50 8:1 / / rw - ext4 /dev/root rw",
+        "150 100 0:45 / /ov rw - overlay overlay rw",
+    ]
+    table = {"/ov": (0, D755), "/ov/tmp": (0, D1777)}
+    verdict = _verdict("/ov/tmp/gone.pem", lines, table=table)
+    assert verdict.ok is False
+    text = _path_text(verdict, "/ov/tmp/gone.pem", pin_setting="[x].pin")
+    assert "outside '/ov', or on a mount below it as said above, can pass" in text, text
+    assert text.count("attached directly to the overlay") == 1, text
+
+
+def test_a_second_table_read_that_fails_clears_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the table cannot be read again after a walk the overlay rule passed, the anchor is not
+    settled on the first reading alone."""
+    table = "\n".join([ROOT, PROC, CA_MOUNT]) + "\n"
+    _host_stubs(monkeypatch, [table, None])
+    v = ap.anchor_path_verdict("/syslog-ca/ca.pem")
+    assert v.ok is None, v.findings

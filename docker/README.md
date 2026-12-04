@@ -322,11 +322,14 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
   `_overlays_cleared` in `anchor_path.py`. In short: the mount is a type in `POSIX_TRUSTED_FS`,
   the container's mount table shows it attached directly to the overlay, and everything the path
   reaches on the overlay is a folder above that mount point, owned by root or the engine with no
-  group or other write bit, sticky or not, so not one under `/tmp`. A read-only bind mount of a host
-  folder on ext4 or xfs, owned by root and not group- or other-writable
-  (`-v /srv/mefor-pki:/config/pki:ro`), meets it, and so does the `./config:/config:ro` mount
-  in [`compose.yaml`](compose.yaml) when `./config` is owned that way. A mount of a type the
-  check does not trust, such as NFS or CIFS, keeps its own finding.
+  group or other write bit, sticky or not, so not one under `/tmp`. On a Linux Docker host, a
+  read-only bind mount of a host folder on ext4 or xfs, owned by root and not group- or
+  other-writable (`-v /srv/mefor-pki:/config/pki:ro`), meets it, and so does the
+  `./config:/config:ro` mount in [`compose.yaml`](compose.yaml) when `./config` is such a folder.
+  A Docker Desktop bind mount does not: it surfaces as a type outside `POSIX_TRUSTED_FS`, as the
+  config section above says. A mount of a type the check does not trust, such as NFS or CIFS,
+  keeps its own finding. A Kubernetes Secret or ConfigMap volume has not been measured against
+  the rule.
 
   Why the overlay above the mount no longer matters: the overlay holds only the folders above
   the mount point and the name the mount sits on, and the anchor is not read through it. In the

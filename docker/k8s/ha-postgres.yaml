@@ -329,9 +329,9 @@ spec:
             # Off-box log forwarding: verified TLS to a collector that is not this host (ADR 0200),
             # on the egress allowlist block_unlisted_outbound requires. Do not bake the CA and CRL
             # into the image: a file on the image's overlay root is refused at enforce. Mount them
-            # at /config/pki from a volume of their own, root-owned and not group- or
-            # other-writable, because the engine refuses a CA another account could replace, and
-            # replace the CRL before its nextUpdate. The overlay note in docker/README.md,
+            # at /config/pki from a volume of their own, whose files only root or the engine's
+            # account can replace, because the engine refuses a CA another account could replace,
+            # and replace the CRL before its nextUpdate. The overlay note in docker/README.md,
             # "Residuals / gotchas", says what such a mount must meet.
             # - { name: MEFOR_LOGGING_FORWARD_HOST, value: "REPLACE-siem.example.org" }
             # - { name: MEFOR_LOGGING_FORWARD_PORT, value: "6514" }

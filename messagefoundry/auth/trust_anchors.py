@@ -1818,8 +1818,7 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
     elif mount.path == "/" and mount.fstype == OVERLAY:
         lines += [
             "No location passes on the overlay at '/': the check cannot vouch for it. A copy on "
-            "a mount the check sets the overlay aside for, as said above, can pass, if it passes "
-            "every other check.",
+            "a mount below it can pass only as said above.",
             "Restoring the file in a safe folder on the overlay can clear the missing entry, but "
             f"not the mount finding. After that, {pin}. An anchor read again by path cannot pass "
             "at enforce there.",
@@ -1835,9 +1834,11 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
         ]
     else:
         under = mount.path
+        # An overlay below '/' has the same one exception as one at '/', said above it.
+        beside = ", or on a mount below it as said above," if mount.fstype == OVERLAY else ","
         lines += [
             "A copy whose whole path is on mounts the check trusts, outside "
-            f"{under!r}, can pass, if it passes every other check.",
+            f"{under!r}{beside} can pass, if it passes every other check.",
             f"A copy left under {under!r} clears the missing entry but not the mount finding, and "
             f"an anchor read again by path cannot pass at enforce under {under!r}.",
             f"For a copy left under {under!r}, {pin}.",
@@ -1857,10 +1858,10 @@ _OVERLAY_NOTE = (
 #: What the overlay rule (``anchor_path._overlays_cleared``) lets pass, said where an overlay
 #: finding stands. Follow-up to vault BACKLOG #8390 item 31.
 _OVERLAY_EXCEPTION = (
-    "The check sets an overlay aside only for an anchor on a mount of a type it trusts, attached "
+    "Below an overlay, an anchor can pass only on a mount of a type the check trusts, attached "
     "directly to the overlay, where everything the path reaches on the overlay is a folder above "
-    "that mount, owned by root or the engine and with no group or other write bit, as a read-only "
-    "volume mounted into a container can be."
+    "that mount with no group or other write bit, and only if it passes every other check, as a "
+    "read-only volume mounted into a container can."
 )
 
 
