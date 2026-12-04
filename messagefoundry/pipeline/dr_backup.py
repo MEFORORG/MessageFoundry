@@ -3064,10 +3064,10 @@ _HELD_MARKER_NAME = ".lock-held"
 _LOCK_UNSUPPORTED = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP})
 
 #: A restore's spare marker, beside a file in its staging directory (BACKLOG #5617): the file's
-#: name plus this suffix, holding one of the reasons below, read by the staging teardown and
-#: sweeps. Held in memory alone, the decision lasted one run, and the next run's sweep of the
-#: leftover handed the file to the fail-safe, which on a volume that hard-links and reports one
-#: link truncated the restored store through it.
+#: name plus this suffix, holding one of the reasons below. The staging teardown reads it, the
+#: one a sweep runs on a leftover included. Held in memory alone, a restore's decision to spare a
+#: file lasted one run, and the next run's sweep of the leftover handed the file to the fail-safe,
+#: which on a volume that hard-links and reports one link truncated the restored store through it.
 _SPARE_SUFFIX = ".mefor-spared"
 #: The file is still a name for the restored store.
 _SPARE_RESTORED = "restored-store"
@@ -3148,8 +3148,8 @@ def _fsync_dir(directory: Path) -> None:
 
 
 def _write_spare_marker(item: Path, reason: str) -> bool:
-    """Write ``item``'s spare marker, holding ``reason``, beside it, read by the staging teardown
-    and sweeps.
+    """Write ``item``'s spare marker, holding ``reason``, beside it. The staging teardown reads
+    the marker, the one a sweep runs included.
     Atomic: written whole to a temporary name and renamed over the marker, so a reader finds the
     old reason or the new one, never part of one. Never raises; ``False``, logged, when it did not
     land."""
@@ -6476,6 +6476,13 @@ def _restore_blocking(
                 nonlocal published
                 published = True
 
+            copying = False
+
+            def _before_copy() -> None:
+                nonlocal copying
+                _unspare_before_copy(snap)
+                copying = True
+
             spared_item = snap
             try:
                 try:
@@ -6483,11 +6490,16 @@ def _restore_blocking(
                         snap,
                         dest_store_path,
                         before_link=lambda: _spare_before_link(snap),
-                        before_copy=lambda: _unspare_before_copy(snap),
+                        before_copy=_before_copy,
                         on_placed=_placed,
                     )
                 except BaseException:
-                    if not (
+                    if copying and published:
+                        # The file at --to is the copy this placement created, never a second
+                        # name for the staged store, whatever a same-file test that cannot answer
+                        # would keep it as; its marker went before the copy.
+                        spared_item = None
+                    elif not (
                         _still_there(dest_store_path) and _names_same_file(snap, dest_store_path)
                     ):
                         spared_item, spared_reason = _unspare(snap)
@@ -6605,10 +6617,7 @@ def _restore_blocking(
                     dest_store_path, store_removed, config_written, spared_item, spared_reason
                 )
             if left_at_dest:
-                kept = (
-                    f"the partially restored store at {dest_store_path} could not be removed: "
-                    "delete it by hand, or a retry refuses to overwrite it"
-                )
+                kept = _kept_store(dest_store_path)
                 leftover = kept if leftover is None else f"{leftover}. Separately, {kept}"
             refusal: BaseException = exc
             if isinstance(exc, OSError):
@@ -6677,11 +6686,15 @@ def _restore_blocking(
                 )
     finally:
         if published and not completed and not rolled_back:
-            # Only where the staging block's own handler did not reach its rollback.
+            # Only where the staging block's own handler did not reach its rollback. What it
+            # leaves at --to is noted on the failure, as the handler's refusal would name it.
             rolled_back = True
-            _finish_rollback(
+            if _finish_rollback(
                 dest_store_path, store_removed, config_written, spared_item, spared_reason
-            )
+            ):
+                in_flight = sys.exception()
+                if in_flight is not None:
+                    in_flight.add_note(_kept_store(dest_store_path))
         if not completed:
             # After the staging directory's own teardown and the rollback, so each is empty again.
             _remove_made_dirs(made_dirs)
@@ -6696,6 +6709,14 @@ def _staging_refusal(parent: Path, anchor: Path, exc: OSError) -> str:
         f"could not create {parent}, or the restore's staging directory in it ({safe_exc(exc)}). "
         f"The restore stages the decrypted archive there, beside {anchor}, so that directory must "
         "exist or be creatable, and be writable. Nothing was decrypted"
+    )
+
+
+def _kept_store(dest_store_path: Path | None) -> str:
+    """What a failed restore says of a placed store its rollback could not remove."""
+    return (
+        f"the partially restored store at {dest_store_path} could not be removed: delete it by "
+        "hand, or a retry refuses to overwrite it"
     )
 
 

@@ -3637,3 +3637,75 @@ def test_a_cleanup_report_whose_stdout_fails_still_names_the_leftover_on_stderr(
     assert any("did not reach stdout" in m for m in warnings.messages), warnings.messages
     (leftover,) = dest.parent.glob("mefor-restore-*")
     shutil.rmtree(leftover)
+
+
+def test_a_failed_copy_placement_never_labels_its_staged_store_a_second_name(
+    tmp_path, key_b64, capsys
+) -> None:
+    # A copy placement makes the file at --to a new file, never a second name for the staged
+    # store. Where the placement raises after the copy landed and the same-file test cannot answer,
+    # the staged store used to stay spared as a name for the placed store, and once the rollback
+    # could not remove that store it was relabelled `rollback-failed`, a second name for it. It is
+    # the copy's source, so it is unspared, and the file at --to keeps the whole store.
+    from messagefoundry.store import store as store_mod
+
+    archive, toml = _make_archive(tmp_path, key_b64, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    real_samefile = os.path.samefile
+
+    def unanswered(one: Any, other: Any) -> bool:
+        if _is_staged_store(Path(one)) or _is_staged_store(Path(other)):
+            raise OSError(5, "Input/output error")
+        return real_samefile(one, other)
+
+    def fails(path: Path, *, dir_grants: object) -> None:
+        raise OSError(5, "synthetic failure after the copy")
+
+    with pytest.MonkeyPatch.context() as mp:
+        _restore_staging_that_cannot_be_removed(mp)
+        _hold(mp, lambda p: _is_staged_store(p) or p == dest)
+        mp.setattr(os, "link", _no_hard_links)
+        mp.setattr(os.path, "samefile", unanswered)
+        mp.setattr(store_mod, "_secure_store_file", fails)
+        assert main(["restore", archive, "--to", str(dest), "--service-config", toml]) == 1
+    (refusal,) = [line for line in _refusal(capsys).splitlines() if line.startswith("error:")]
+    assert "a second name for the placed store" not in refusal, refusal
+    assert f"partially restored store at {dest} could not be removed" in refusal, refusal
+    (leftover,) = dest.parent.glob("mefor-restore-*")
+    assert not (leftover / "extracted_store.db.mefor-spared").exists()
+    assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
+    shutil.rmtree(leftover)
+
+
+def test_a_rollback_left_to_the_outer_finally_still_names_a_store_it_left(tmp_path, capsys) -> None:
+    # Where the failure handler raised before its own rollback, the outer `finally` runs it, and
+    # used to drop what it returned: a placed store it could not remove went unreported, though a
+    # retry refuses to overwrite it. It is noted on the failure, as the handler's refusal names it.
+    archive, _toml = _make_archive(tmp_path, None, capsys)
+    dest = tmp_path / "restored" / "msg.db"
+    real_spare_of = dr_backup._spare_of
+    calls: list[int] = []
+
+    def spare_of_fails_once(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("synthetic failure in the rollback handler")
+        return real_spare_of(*args, **kwargs)  # type: ignore[arg-type]
+
+    with pytest.MonkeyPatch.context() as mp:
+        _hold(mp, lambda p: p == dest)
+        mp.setattr(dr_backup, "_MAX_CONFIG_MEMBERS", 1)
+        mp.setattr(dr_backup, "_spare_of", spare_of_fails_once)
+        with pytest.raises(RuntimeError) as excinfo:
+            dr_backup._restore_blocking(
+                archive_path=archive,
+                dest_store_path=dest,
+                config_dest=tmp_path / "bundle",
+                keys=[],
+                max_age_seconds=None,
+            )
+    assert dest.is_file(), "the rollback was meant to fail here"
+    notes = getattr(excinfo.value, "__notes__", [])
+    assert any(f"partially restored store at {dest} could not be removed" in n for n in notes), (
+        notes
+    )
