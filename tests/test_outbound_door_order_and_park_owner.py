@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, time
 from pathlib import Path
 
 import pytest
 
-from messagefoundry.config.models import ConnectorType, Priority
+from messagefoundry.config.models import ActiveWindow, ConnectorType, Priority, Schedule
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import ConnectionSpec, Registry, build_outbound_connection
 from messagefoundry.pipeline import wiring_runner
@@ -128,7 +129,7 @@ async def test_a_restart_of_a_not_deployed_outbound_is_refused_before_the_gate(
         with pytest.raises(NotDeployedError):
             await runner.restart_outbound(_OUT)
         assert guard.revalidations == 0
-        assert _OUT in runner._gate_parked  # the stop half never ran, so the park is the engine's
+        assert _OUT in runner._gate_parked  # still the engine's park
     finally:
         await runner.stop()
 
@@ -147,7 +148,7 @@ async def test_a_deployed_outbound_still_asks_the_gate(
         runner._log_write_stopped = True
         await runner.start_outbound(_OUT)
         assert guard.revalidations == 1
-        assert not runner.outbound_running(_OUT)
+        assert _OUT in runner._outbound_paused  # the gate refused, so the lane stays paused
     finally:
         await runner.stop()
 
@@ -182,6 +183,54 @@ async def test_an_operator_stopped_lane_set_not_deployed_still_counts_as_held(
         await runner.reload(_registry(tmp_path, deployed=False))
         assert _OUT not in runner._gate_parked
         assert _OUT in runner.engine_parked_outbounds()
+    finally:
+        await runner.stop()
+
+
+# --- BACKLOG #6781 ---------------------------------------------------------------------------
+
+_WEEKDAYS_9_TO_5 = Schedule(
+    windows=[
+        ActiveWindow(days=frozenset({0, 1, 2, 3, 4}), start=time(9), end=time(17), timezone="UTC")
+    ]
+)
+_INSIDE = datetime(2026, 7, 13, 10, tzinfo=UTC)  # a Monday, inside the window
+_OUTSIDE = datetime(2026, 7, 13, 20, tzinfo=UTC)  # the same Monday, after it
+
+
+@pytest.mark.parametrize(
+    ("now", "auto_start", "held"),
+    [(_OUTSIDE, True, True), (_INSIDE, True, False), (_INSIDE, False, True)],
+    ids=["window-closed", "window-open", "window-open-start-disabled"],
+)
+async def test_a_calendar_park_counts_as_held_only_while_the_calendar_will_not_resume_it(
+    store: MessageStore, tmp_path: Path, now: datetime, auto_start: bool, held: bool
+) -> None:
+    """A calendar park holds its rows while the window is closed. Once it opens the scheduler's
+    next tick resumes the lane, unless ``auto_start`` is off, which no window open overrides."""
+    reg = Registry()
+    reg.add_outbound(
+        build_outbound_connection(
+            _OUT,
+            ConnectionSpec(
+                ConnectorType.FILE, {"directory": str(tmp_path), "filename": "{MSH-10}.hl7"}
+            ),
+            auto_start=auto_start,
+            schedule=_WEEKDAYS_9_TO_5,
+        )
+    )
+    runner = RegistryRunner(
+        reg,
+        store,
+        poll_interval=0.02,
+        schedule_clock=lambda: now,
+        egress=EgressSettings(deny_by_default=False),
+    )
+    await runner.start()
+    try:
+        runner._gate_parked.discard(_OUT)  # only the calendar's park is under test
+        runner._schedule_parked.add(_OUT)
+        assert (_OUT in runner.engine_parked_outbounds()) is held
     finally:
         await runner.stop()
 

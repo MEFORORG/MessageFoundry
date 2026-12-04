@@ -5247,8 +5247,8 @@ class RegistryRunner:
         **A restart that does not resume the lane leaves the engine's park as it found it.** The
         stop half makes any pause the operator's (:meth:`_stop_outbound_unsafe`), and a reload
         resumes only an ENGINE park. So a lane the engine had parked gets that park back whenever
-        it is still paused on the way out: the gate refused, the start raised (such as
-        ``NotDeployedError``), or the call was cancelled. Otherwise the reload that builds or
+        it is still paused on the way out: the gate refused, the start raised (a not-deployed
+        lane is refused before the stop half, BACKLOG #6780), or the call was cancelled. Otherwise the reload that builds or
         re-deploys it left it paused, and a held failed lane stopped paging. A lane the operator
         had stopped stays theirs, so no reload undoes the stop (vault BACKLOG #3263). Only the
         ``_gate_parked`` marker is put back: a calendar park the stop half drops is not.
@@ -5595,14 +5595,20 @@ class RegistryRunner:
         return frozenset(self._gate_parked | self._calendar_held() | undeployed | dr_parked)
 
     def _calendar_held(self) -> set[str]:
-        """The calendar-parked outbounds whose window is still closed, for
-        :meth:`engine_parked_outbounds`. A lane whose schedule a reload removed stays held: its
-        resume waits on a reload (:meth:`_resume_unscheduled_outbound`)."""
+        """The calendar-parked outbounds the calendar will not resume yet, for
+        :meth:`engine_parked_outbounds`: one whose window is still closed, and one whose
+        ``auto_start`` is off, which no window open starts. A lane whose schedule a reload removed
+        stays held: its resume waits on a reload (:meth:`_resume_unscheduled_outbound`)."""
         now = self._schedule_clock()
         held: set[str] = set()
         for name in self._schedule_parked:
             oc = self.registry.outbound.get(name)
-            if oc is None or oc.schedule is None or not oc.schedule.is_active(now):
+            if (
+                oc is None
+                or oc.schedule is None
+                or not oc.auto_start
+                or not oc.schedule.is_active(now)
+            ):
                 held.add(name)
         return held
 
@@ -8564,10 +8570,9 @@ class RegistryRunner:
             # promoted again. The closes join the detached closes the budgeted wait below bounds,
             # and one still running then is abandoned like them, for the next SHUTDOWN to cancel.
             # One task each, so a hung close does not keep the others from closing in the budget.
-            # Popped as each is handed over, so a teardown cut off below leaves no connector for
-            # the next teardown to close a second time beside a close still running.
-            while self._destinations:
-                item = self._destinations.popitem()
+            # They stay in `_destinations` until the clears below, which `has_residual_state`
+            # reads, so a teardown cut off before then is torn down again by the next start().
+            for item in self._destinations.items():
                 self._close_retired([item], what="connector", context="demotion")
         else:
             for connector in self._destinations.values():
