@@ -470,6 +470,33 @@ def test_the_table_forgets_only_pairs_that_carry_nothing(
     assert "(5 more row(s) refused with this code" in caplog.records[-1].getMessage()
 
 
+def test_held_pairs_past_the_cap_do_not_grow_the_table_without_bound(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # BACKLOG #6775: a peer that sends a fresh code on every refusal past the cross-pair cap made a
+    # held pair per code. A held pair was never forgotten and the hold path never pruned, so the
+    # table, and the prune threshold with it, grew with every code. Now a full table folds the held
+    # counts of pairs whose window closed into one count, which the next line reports.
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    now = [0.0]
+    refusals = _RefusalLog(window=60.0, clock=lambda: now[0], max_lines=1, max_pairs=8)
+    refusals.warning("a", _nak("first"), 1, "refused on %s", "a")
+    for status in range(1000):
+        refusals.warning("a", _nak(str(status)), 1, "refused on %s", "a")
+    assert len(caplog.records) == 1
+    assert len(refusals._state) <= 8  # the private table, on purpose: its size is the defect
+    # No held row is lost: each is in a pair's count or in the folded count.
+    assert refusals._overflow + sum(held for _, held in refusals._state.values()) == 1000
+    folded = refusals._overflow
+    assert folded > 0
+    now[0] = 60.0
+    refusals.warning("b", _nak("AR"), 1, "refused on %s", "b")
+    assert f"({folded} more row(s) on other connections or codes were counted, not logged" in (
+        caplog.records[-1].getMessage()
+    )
+    assert refusals._overflow == 0  # reported once
+
+
 # --- the line says what the store wrote (BACKLOG #5724, review F1, F3 and F6) -------------------
 
 

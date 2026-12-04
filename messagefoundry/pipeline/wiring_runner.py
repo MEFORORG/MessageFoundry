@@ -888,9 +888,11 @@ _REFUSAL_LOG_WINDOW_SECONDS = 60.0
 # Most lines all pairs together write in one window. Some codes come from the peer (an HTTP status, a
 # SQLSTATE, a DICOM status), so a peer that varies its code would otherwise get one line per code.
 _REFUSAL_LOG_MAX_LINES_PER_WINDOW = 100
-# Past this many (connection, code) pairs, a written line first forgets the pairs whose window has
-# closed and that hold no count. The next forget waits until the table doubles, so the cost stays
-# amortized when nothing can be forgotten.
+# Past this many (connection, code) pairs, a new pair first forgets the pairs whose window has closed
+# and that hold no count. If the table is still full, it also forgets the pairs whose window has
+# closed and that do hold a count, folding those counts into one, which the next line reports
+# (BACKLOG #6775). The next forget waits until the table doubles, so the cost stays amortized when
+# nothing can be forgotten.
 _REFUSAL_LOG_MAX_PAIRS = 4096
 
 
@@ -1058,6 +1060,9 @@ class _RefusalLog:
 
     All pairs together write at most :data:`_REFUSAL_LOG_MAX_LINES_PER_WINDOW` lines a window. A
     pair over that cap is counted as held, so a peer cycling its code cannot turn the throttle off.
+    Nor can it grow the table without bound (BACKLOG #6775): past :data:`_REFUSAL_LOG_MAX_PAIRS`
+    pairs, a held pair whose window has closed gives its count to one folded count, and the next
+    line written, by any pair, reports it.
 
     Not :class:`messagefoundry.transports.admission.RefusalLog`: that one reports one running total
     across every key, counts one per call, and keeps no per-key count. This line has to say how many
@@ -1071,6 +1076,8 @@ class _RefusalLog:
         "_lines",
         "_lines_since",
         "_max_lines",
+        "_max_pairs",
+        "_overflow",
         "_prune_at",
         "_state",
         "_window",
@@ -1087,7 +1094,10 @@ class _RefusalLog:
         self._window = window
         self._clock = clock
         self._max_lines = max_lines
+        self._max_pairs = max_pairs
         self._prune_at = max_pairs
+        # Rows held by pairs the table forgot to stay bounded, not yet reported (BACKLOG #6775).
+        self._overflow = 0
         # (connection, code, exhausted) -> (when its last line was written, rows held back since then)
         self._state: dict[tuple[str, str | _EngineCause, bool], tuple[float, int]] = {}
         self._lines = 0  # lines written, across all pairs, since _lines_since
@@ -1122,16 +1132,14 @@ class _RefusalLog:
         last, held = self._state.get(key, (-math.inf, 0))
         if now - self._lines_since >= self._window:
             self._lines, self._lines_since = 0, now
+        if key not in self._state and len(self._state) >= self._prune_at:
+            # Pruned on the hold path too: a peer cycling its code past the cross-pair cap adds a
+            # held pair per code and writes no line (BACKLOG #6775).
+            self._prune(now)
         if now - last < self._window or self._lines >= self._max_lines:
             # A pair held by the cross-pair cap keeps `last`, so its next line is not delayed.
             self._state[key] = (last, held + rows)
             return
-        if len(self._state) >= self._prune_at:
-            # Forget only what carries nothing: a closed window AND no held count.
-            self._state = {
-                k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window
-            }
-            self._prune_at = max(self._prune_at, 2 * len(self._state))
         self._lines += 1
         self._state[key] = (now, 0)
         like = "like it"
@@ -1142,9 +1150,26 @@ class _RefusalLog:
         if held:
             message += " (%d more row(s) %s %s on this connection since its last line)"
             args = (*args, held, "dead-lettered at the retry cap" if exhausted else "refused", like)
+        if self._overflow:
+            message += " (%d more row(s) on other connections or codes were counted, not logged)"
+            args = (*args, self._overflow)
+            self._overflow = 0
         message += "; more %s in the next %.0f s are counted, not logged"
         args = (*args, like, self._window)
         log.warning(message, *args, stacklevel=stacklevel)
+
+    def _prune(self, now: float) -> None:
+        """Forget what carries nothing: a closed window AND no held count. If the table is still
+        full, forget the pairs whose window has closed and that do hold a count too, adding those
+        counts to :attr:`_overflow` (BACKLOG #6775). What is left is pairs inside their window,
+        each of which wrote a line in it, so the cross-pair cap bounds them."""
+        state = {k: v for k, v in self._state.items() if v[1] or now - v[0] < self._window}
+        if len(state) >= self._max_pairs:
+            open_ = {k: v for k, v in state.items() if now - v[0] < self._window}
+            self._overflow += sum(v[1] for k, v in state.items() if k not in open_)
+            state = open_
+        self._state = state
+        self._prune_at = max(self._max_pairs, 2 * len(state))
 
 
 # A queue_buildup alert re-fires at most this often per connection while the lane stays over threshold,
