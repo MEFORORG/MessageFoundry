@@ -213,8 +213,10 @@ anything, a `-DataDir` that is a junction, a link or a mounted volume, or sits b
 holds `-NssmDir` or `-Config`. The lockdown reads the path again before it grants anything, and
 grants nothing, with a warning, when it has become a junction since. Point it at another folder, such as the default. **The installer
 only reads the `logs` folder and what is already in it, and changes no entry they carry
-themselves.** For each item there holding an Allow entry of its own for a well-known broad principal,
-such as Users or Everyone, it prints a WARNING naming the item and the entry. Remove such an entry by
+themselves.** For each item there holding a plain Allow entry of its own for a well-known broad
+principal, such as Users or Everyone, it prints a WARNING naming the item and the entry. It does not
+read conditional (callback) or object entries, so no warning does not mean there are none: check
+those by hand, for example in the item's full list, `(Get-Acl -LiteralPath <path>).Sddl`. Remove such an entry by
 hand, after checking the item's other names with `fsutil hardlink list <file>`, since a hard-linked
 file shares its permissions with them. It names a link in `logs` and does not enter it. Elsewhere in
 the data directory the engine sets some entries itself, such as a read for Users on its generated
