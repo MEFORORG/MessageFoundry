@@ -191,7 +191,8 @@ def run_harness(harness: Path, *args: str) -> str:
         # vm.runInContext would read every later hang as a cold start, so it fails here instead.
         pytest.fail(
             "node ran the harness without loading app.js through vm.runInContext: no started "
-            f"marker in its stderr, so a hang could not be told from a cold start: {proc.stderr!r}"
+            "marker in its stderr, so a hang could not be told from a cold start: "
+            f"{_node_stderr(proc.stderr)!r}"
         )
     lines = proc.stdout.strip().splitlines()
     if not lines:
