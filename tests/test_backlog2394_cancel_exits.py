@@ -109,12 +109,18 @@ async def _waiting_on_the_gate(rig: _Rig) -> None:
     again, so the call is the next one the executor is handed. Until a worker marks its future
     running, the executor skips it on a cancel by itself, and an arm built on that window would
     pass or fail without the gate. Waiting only for the queue to empty, then 50 ms, left that window
-    open on a slow runner: a cancelled close never ran at all (the windows-2025 shard)."""
+    open on a slow runner: a cancelled close never ran at all (the windows-2025 test shard). A call
+    that has already finished counts as started too, so a gate that let it run beside the
+    statement is reported by the arm's own assertion rather than as a rig fault."""
     before = rig.executor.submitted
 
     def started() -> bool:
         newest = rig.executor.newest
-        return rig.executor.submitted > before and newest is not None and newest.running()
+        return (
+            rig.executor.submitted > before
+            and newest is not None
+            and (newest.running() or newest.done())
+        )
 
     assert await wait_until(started), "no worker started the call beside the statement"
     await asyncio.sleep(0.05)  # the worker's few bytecodes between starting the call and the lock

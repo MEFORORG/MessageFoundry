@@ -101,18 +101,22 @@ _NOW = datetime.datetime.now(datetime.UTC)
 _DAY = datetime.timedelta(days=1)
 
 #: The ASN.1 string types ``cryptography`` 51 refuses to sign or parse a nonconforming value in,
-#: each with a test of a conforming value and the one-byte character a stand-in is made of. A
-#: partner's CRL file can still carry such a value, and OpenSSL still loads it, so :func:`_crl_pem`
-#: writes those bytes itself.
+#: each with a test of a conforming value and the characters a stand-in is made of, one per
+#: attribute in turn so two stand-ins of one length differ. A partner's CRL file can still carry
+#: such a value, and OpenSSL still loads it, so :func:`_crl_pem` writes those bytes itself.
 _CHECKED_STRINGS: dict[_ASN1Type, tuple[Callable[[str], bool], str]] = {
-    _ASN1Type.NumericString: (lambda v: all(c in "0123456789 " for c in v), "0"),
-    _ASN1Type.IA5String: (str.isascii, "a"),
+    _ASN1Type.NumericString: (lambda v: all(c in "0123456789 " for c in v), "0123456789"),
+    _ASN1Type.IA5String: (str.isascii, "abcdefghij"),
 }
 
 
 def _nonconforming(attribute: x509.NameAttribute[str | bytes]) -> bool:
-    """Whether ``attribute`` holds a value its string type does not allow."""
-    checked = _CHECKED_STRINGS.get(attribute._type)
+    """Whether ``attribute`` holds a value its string type does not allow. Reads the private
+    ``_type`` with a default, so a release that drops it reaches the engine's own named refusal
+    (:func:`test_openssl_takes_an_ascii_case_change_for_the_same_issuer_only_in_a_text_type`)
+    rather than failing here first."""
+    kind: _ASN1Type | None = getattr(attribute, "_type", None)
+    checked = None if kind is None else _CHECKED_STRINGS.get(kind)
     return (
         checked is not None and isinstance(attribute.value, str) and not checked[0](attribute.value)
     )
@@ -139,13 +143,14 @@ def _crl_der(
     hand. Every other value keeps ``cryptography``'s own encoding."""
     stand_ins: list[x509.NameAttribute[str | bytes]] = []
     swaps: list[tuple[bytes, bytes]] = []
-    for attribute in issuer:
+    for position, attribute in enumerate(issuer):
         if not _nonconforming(attribute):
             stand_ins.append(attribute)
             continue
         assert isinstance(attribute.value, str)
         raw = attribute.value.encode("utf-8")
-        stand_in = _CHECKED_STRINGS[attribute._type][1] * len(raw)
+        fills = _CHECKED_STRINGS[attribute._type][1]
+        stand_in = fills[position % len(fills)] * len(raw)
         stand_ins.append(x509.NameAttribute(attribute.oid, stand_in, attribute._type))
         header = bytes([attribute._type.value]) + _der_length(len(raw))
         swaps.append((header + stand_in.encode("ascii"), header + raw))
@@ -199,8 +204,9 @@ def _unjudgeable(name: x509.Name) -> bool:
     parsing, so the answer follows the library rather than its version number."""
     if not any(_nonconforming(a) for a in name):
         return False
+    pem = _minimal_crl(name)  # outside the probe: a build that fails is not a parse refusal
     try:
-        x509.load_pem_x509_crl(_minimal_crl(name)).issuer  # noqa: B018 - the parse is the probe
+        x509.load_pem_x509_crl(pem).issuer  # noqa: B018 - the parse is the probe
     except ValueError:
         return True
     return False
@@ -272,7 +278,7 @@ class _Pki:
                 ),
                 critical=True,
             )
-        return _crl_pem(builder, issuer or self.name, signer or self.key)
+        return _crl_pem(builder, self.name if issuer is None else issuer, signer or self.key)
 
     def outbound_hop(self) -> ssl.SSLContext:
         """An outbound hop context, built the way ``[tls].crl_file`` reaches every outbound hop."""
@@ -669,17 +675,17 @@ def _cn(value: str, kind: _ASN1Type) -> x509.Name:
     return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, value, kind)])
 
 
-def _neither_judged(first: str | x509.Name, second: str | x509.Name, same: bool) -> bool:
+def _neither_judged(first: str | x509.Name, second: str | x509.Name) -> bool:
     """True, once asserted, when the ``cryptography`` in use refuses to parse a CRL from either
-    name: the engine refuses each as a CRL it cannot judge, so it never groups them, which is right
-    only for a pair OpenSSL keeps apart. False when it parses both; a mix is not a case these tests
-    hold."""
+    name: the engine then refuses each as a CRL it cannot judge, before any grouping, so the arm
+    has nothing more to check. False when it parses both; a mix is not a case these tests hold.
+    The refusal holds whatever OpenSSL makes of the pair: on such a library the engine refuses a
+    file OpenSSL would load, which fails closed, at start and at reload."""
     names = [x509.Name.from_rfc4514_string(i) if isinstance(i, str) else i for i in (first, second)]
     refused = [_unjudgeable(name) for name in names]
     if not any(refused):
         return False
     assert all(refused), refused
-    assert not same, "a pair the engine cannot judge would be one OpenSSL takes for one issuer"
     for name in names:
         _assert_unjudgeable(name)
     return True
@@ -718,7 +724,7 @@ _ISSUER_PAIRS = [
 def test_a_replacement_supersedes_only_from_the_same_issuer(
     held: str | x509.Name, issuer: str | x509.Name, same: bool
 ) -> None:
-    if _neither_judged(held, issuer, same):
+    if _neither_judged(held, issuer):
         return
     now = _NOW.timestamp()
     verdict = supersede_refusal(
@@ -732,7 +738,7 @@ def test_a_replacement_supersedes_only_from_the_same_issuer(
 def test_a_current_crl_covers_a_future_one_only_from_the_same_issuer(
     current: str | x509.Name, future: str | x509.Name, same: bool
 ) -> None:
-    if _neither_judged(current, future, same):
+    if _neither_judged(current, future):
         return
     now = _NOW.timestamp()
     later = _block(future, -1, 30, b"later")
@@ -953,9 +959,8 @@ def test_openssl_takes_an_ascii_case_change_for_the_same_issuer_only_in_a_text_t
 def _assert_the_key_agrees(issuer: x509.Name, ca: x509.Name, same: bool) -> None:
     """The engine's issuer key groups a CRL from ``issuer`` with ``ca`` exactly when ``same``. Where
     the ``cryptography`` in use refuses to parse that CRL, the engine refuses it as one it cannot
-    judge instead, which never takes it for the CA's; the caller has measured OpenSSL either way."""
+    judge instead, whatever OpenSSL makes of it, which the caller has measured either way."""
     if _unjudgeable(issuer):
-        assert not same, "a CRL the engine cannot judge would be one OpenSSL takes for the CA's"
         _assert_unjudgeable(issuer)
         return
     assert (_block(issuer, 1, 1, b"").issuer_key == _block(ca, 1, 1, b"").issuer_key) is same
