@@ -40,6 +40,7 @@ from messagefoundry.config.wiring import (
     SetMeta,
     SetState,
     StateValue,
+    WiringError,
     accepts_verdict,
     check_router_names,
     exact_send,
@@ -639,12 +640,21 @@ def transform_one(
     sends = [exact_send(send) for send in sends]
     if in_process:
         # Each SetState value again, after the Send encodes, in the sandbox worker's order: the
-        # Handler can have deepened or changed a list or dict value after building the SetState,
-        # and this is the last point before the store encodes it. Under a sandbox the worker ran
-        # the same check, and the SetState here was rebuilt from the frame, validated by its own
-        # constructor, so it is not repeated.
+        # Handler can have deepened or changed a list or dict value after building the SetState.
+        # This is the last check, not the last chance to change it: the outcome still holds the
+        # live value, which the store encodes at the handoff, so code that changes it later still
+        # reaches the store. Under a sandbox the worker ran the same check, and the SetState here
+        # was rebuilt from the frame and validated by its own constructor, so it is not repeated.
         for op in ops:
-            validate_state_value(op.value)
+            try:
+                validate_state_value(op.value)
+            except WiringError as exc:
+                refusal = str(exc)
+            else:
+                continue
+            # Raised outside the handler, so nothing is chained; named like this function's other
+            # refusals, as the sandbox's SandboxError names the Handler.
+            raise WiringError(f"handler {hname!r} {refusal}")
     meta = [exact_set_meta(m) for m in meta]
     # Cap the handler's metadata contribution (ADR 0081): a runaway bag would bloat the encrypted
     # column. Over-cap is a transform-time code error → the transform worker dead-letters the row.

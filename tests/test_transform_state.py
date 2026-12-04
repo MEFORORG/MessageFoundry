@@ -292,23 +292,64 @@ def test_setstate_depth_walk_leaves_a_cycle_to_json() -> None:
     assert "MRN-4917" not in str(exc.value)
 
 
-def test_setstate_depth_walk_runs_no_container_subclass_method() -> None:
-    """The walk reads each container through the builtin methods, so no subclass method runs."""
+class _HiddenList(list[Any]):
+    """Stores ``[1]`` but iterates as ``self.shown``, which is what json encodes."""
 
-    class _Loud(list[Any]):
-        def __iter__(self) -> Any:
-            raise AssertionError("the depth walk ran a subclass __iter__")
+    def __init__(self, shown: Any) -> None:
+        super().__init__([1])
+        self.shown = shown
 
-    class _LoudDict(dict[str, Any]):
-        def values(self) -> Any:
-            raise AssertionError("the depth walk ran a subclass values()")
+    def __iter__(self) -> Any:
+        return iter([self.shown])
 
-    walked = wiring_module._state_value_too_deep
-    assert walked(_Loud([_LoudDict(a=[1])])) is False
-    deep: Any = 1
-    for _ in range(STATE_VALUE_MAX_DEPTH + 1):
-        deep = _Loud([deep])
-    assert walked(deep) is True
+
+class _HiddenDict(dict[str, Any]):
+    """Stores ``{"a": 1}`` but lists ``self.shown`` from ``items()``, which is what json encodes."""
+
+    def __init__(self, shown: Any) -> None:
+        super().__init__(a=1)
+        self.shown = shown
+
+    def items(self) -> Any:
+        return [("MRN-4917", self.shown)]
+
+
+@pytest.mark.parametrize("kind", [_HiddenList, _HiddenDict])
+def test_setstate_depth_walk_measures_a_subclass_as_json_encodes_it(kind: type) -> None:
+    """The walk agrees with ``json.dumps`` on a container subclass: what its ``__iter__`` or
+    ``items()`` yields is what is stored, so that is what is measured, not its storage."""
+    at_cap = kind(_wrap("leaf", STATE_VALUE_MAX_DEPTH - 1))
+    assert json.dumps(at_cap).count("[") + json.dumps(at_cap).count("{") == STATE_VALUE_MAX_DEPTH
+    assert SetState("ns", "k", at_cap).value is at_cap
+    past = kind(_wrap("leaf", STATE_VALUE_MAX_DEPTH))
+    with pytest.raises(WiringError, match="nested more than 256") as exc:
+        SetState("ns", "k", past)
+    assert "MRN-4917" not in str(exc.value)
+
+
+def test_setstate_depth_walk_reads_the_real_type_not_a_spoofed_class() -> None:
+    """A non-container claiming ``__class__ = list`` is not walked as a list, so json's own
+    not-serializable refusal is what the author sees, as the documented WiringError."""
+
+    class _Spoof:
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:  # noqa: PLE0237
+            return list
+
+    with pytest.raises(WiringError, match="JSON-serializable"):
+        SetState("ns", "k", [_Spoof()])
+
+
+def test_setstate_depth_walk_is_linear_on_a_shared_subtree() -> None:
+    """A value that reuses one subtree at every level has 2**depth paths but few containers; the
+    walk measures each container once. 60 levels would be 2**60 paths walked one by one."""
+    value: Any = 1
+    for _ in range(60):
+        value = [value, value]
+    assert wiring_module._state_value_too_deep(value) is False
+    for _ in range(STATE_VALUE_MAX_DEPTH - 60 + 1):
+        value = [value, value]
+    assert wiring_module._state_value_too_deep(value) is True
 
 
 def test_sandbox_codec_depth_cap_clears_the_setstate_cap() -> None:

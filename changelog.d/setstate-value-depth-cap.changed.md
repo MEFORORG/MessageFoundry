@@ -6,5 +6,5 @@
   codec's own 256-level cap at `mode=subprocess`. The engine also checks each returned
   `SetState` value again before it is encoded, at `mode=off` and inside the sandbox worker, so a
   Handler that deepens a `list` or `dict` after building the `SetState`, or adds something
-  `json.dumps` refuses, gets the same `WiringError` in every `[sandbox].mode` rather than a codec
-  refusal. See [CONFIGURATION.md](../docs/CONFIGURATION.md).
+  `json.dumps` refuses, gets the same `WiringError` text in every `[sandbox].mode` rather than a
+  codec refusal; outside `mode=off` it arrives inside that Handler's `SandboxError`. See [CONFIGURATION.md](../docs/CONFIGURATION.md).

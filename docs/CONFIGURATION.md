@@ -731,8 +731,11 @@ def anonymize(msg):
   depends on the Python version or the stack. The engine checks the value again when the Handler
   returns, because a Handler can still change a `list` or `dict` after building the `SetState` that
   holds it, so deepening it then is refused the same way, as is adding something `json.dumps`
-  refuses. At `[sandbox].mode = "subprocess"` the error arrives as that Handler's `SandboxError`
-  naming the same `WiringError` text.
+  refuses. At `[sandbox].mode = "off"` the error names the Handler; at any other mode it arrives as
+  that Handler's `SandboxError`, naming the Handler and the same `WiringError` text. The check
+  reads a container subclass the way `json.dumps` does, through its own `__iter__` or `items()`.
+  It does not freeze the value: code that still holds the `list` or `dict` and changes it after the
+  Handler returns can still change what is stored at `mode = "off"`, so do not keep or share it.
 - **Exactly-once / re-run safety.** Because the write commits in the **same transaction** as the
   outbound rows, a crash before commit leaves **no** state (atomic with the handoff) and the attempt
   that commits applies the write **exactly once per message** — this preserves the staged pipeline's
