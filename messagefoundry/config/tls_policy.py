@@ -178,7 +178,8 @@ _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 #: ``X25519MLKEM768`` is the hybrid browsers offer, so a console in a browser keeps post-quantum key
 #: exchange. ``secp384r1`` is the one classical fallback, the only ECDH curve CNSA 1.0 allows. Plain
 #: X25519 and P-256 are left out, as the advisory asks to remove weaker elliptic-curve options. The
-#: list reaches client contexts too (MLLP, DICOM, remote-file and SMTP destinations), so once the pin
+#: list reaches client contexts too (at least MLLP, DICOM, remote-file, SMTP, LDAPS, Vault and the
+#: verify smoke client), so once the pin
 #: takes, a partner server offering neither hybrid nor P-384 would fail the handshake. The hybrid
 #: names need OpenSSL 3.5 or later; :func:`harden_kex_groups` pins the subset the linked OpenSSL
 #: accepts.
@@ -255,14 +256,15 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
         return None
     try:
         set_groups(APPROVED_KEX_GROUPS)
-    except (ssl.SSLError, ValueError):
-        pass
+    except (ssl.SSLError, ValueError) as exc:
+        failures = [f"{APPROVED_KEX_GROUPS}: {exc}"]
     else:
         return APPROVED_KEX_GROUPS
     # One unknown or unavailable name refuses the whole list, so keep each approved group this
-    # OpenSSL accepts on its own, in order, and pin those.
-    failures: list[str] = []
+    # OpenSSL accepts on its own, in order, and pin those. The probes run on ``ctx`` itself, so
+    # ``pinned`` always names the list the context was last left on, never one that raised.
     usable: list[str] = []
+    pinned: str | None = None
     for group in APPROVED_KEX_GROUPS.split(":"):
         try:
             set_groups(group)
@@ -270,15 +272,14 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
             failures.append(f"{group}: {exc}")
         else:
             usable.append(group)
-    pinned: str | None = ":".join(usable) or None
-    if pinned is not None:
+            pinned = group
+    if len(usable) > 1:
         try:
-            set_groups(pinned)
+            set_groups(":".join(usable))
         except (ssl.SSLError, ValueError) as exc:
-            # None, though the last single-group probe may still be set: under-reporting a pin is
-            # the safe direction, and reporting one that RAISED is not.
-            failures.append(f"{pinned}: {exc}")
-            pinned = None
+            failures.append(f"{':'.join(usable)}: {exc}")
+        else:
+            pinned = ":".join(usable)
     # (The former `# pragma: no cover` here is gone — these branches are driven by stand-in contexts
     # in tests/test_tls_policy.py rather than left to an unusual OpenSSL build to exercise.)
     # Once per process (BACKLOG #1131): a context is built per SMTP send, and a line per send is a

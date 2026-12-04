@@ -257,6 +257,23 @@ def test_an_openssl_missing_a_group_gets_the_subset_it_knows(
     assert ctx.pinned[-1] == expected, "the reported subset is not the list the context ended on"
 
 
+def test_a_refused_subset_reports_the_group_the_context_was_left_on() -> None:
+    """A build that takes each group alone but refuses them together leaves the context on the last
+    single group it took. The helper must report that group, not ``None`` (which reads as OpenSSL's
+    wide default) and not the subset that raised. Mutation: keep the joined subset after its
+    ``set_groups`` raises. Red."""
+
+    class _OneAtATime(_KnowsOnly):
+        def set_groups(self, grouplist: str) -> None:
+            if ":" in grouplist:
+                raise ssl.SSLError("refused combination")
+            super().set_groups(grouplist)
+
+    ctx = _OneAtATime(set(APPROVED_KEX_GROUPS.split(":")))
+    assert harden_kex_groups(ctx) == "secp384r1"  # type: ignore[arg-type]
+    assert ctx.pinned[-1] == "secp384r1"
+
+
 def test_approved_groups_put_a_hybrid_ml_kem_group_first() -> None:
     """The approved list leads with the hybrid ML-KEM groups (NSA PP-26-4956), so an edit that drops
     them, or moves a classical group ahead of them, turns this red."""

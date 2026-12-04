@@ -3914,8 +3914,10 @@ def test_which_kex_groups_the_built_context_actually_accepts(tmp_path: Path) -> 
     refusal (see the weak-curve arms below).
 
     Asserted as INVARIANTS, not as an exact table: the accepted set comes from the linked OpenSSL's
-    default group list and a CI leg may link a different build. What must hold is that *every* approved
-    group gets in (else the server is over-restricted, or the harness is broken, and the second
+    default group list and a CI leg may link a different build. What must hold is that every PROBED
+    approved group gets in, which is the classical ``secp384r1`` only: the hybrids cannot be probed
+    this way, and today's default refuses the approved ``SecP384r1MLKEM1024`` (see
+    tests/test_tls_hybrid_kex.py). Else the server is over-restricted, or the harness is broken, and the second
     assertion would pass for the wrong reason) and that *some* non-approved group gets in (proving the
     approved list is not enforced). The assertions on the verdicts print the measured table when they
     fail. A probe that fails first does not.

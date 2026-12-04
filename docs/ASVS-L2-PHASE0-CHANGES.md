@@ -690,8 +690,9 @@ value.
 ### TLS key-exchange & cipher posture (ASVS 11.6.2)
 
 For the off-loopback transports the TLS floor is **1.2+** (`tls_min_version`). The floor alone does
-not exclude static-RSA suites at TLS 1.2; the cipher-suite controls below do, and together they
-constrain key exchange to forward-secret **(EC)DHE** suites. The **code-half is now built** (WP-L3-10 free lift):
+not exclude static-RSA suites at TLS 1.2; the cipher-suite controls do (`narrow_to_approved_suites`
+and `harden_cipher_suites` on every built context, and the `tls_ciphers` validator below when an
+operator sets one), and together they constrain key exchange to forward-secret **(EC)DHE** suites. The **code-half is now built** (WP-L3-10 free lift):
 [config/tls_policy.py](../messagefoundry/config/tls_policy.py) *attempts* the approved key-exchange
 group pin (`SecP384r1MLKEM1024:X25519MLKEM768:secp384r1` via `SSLContext.set_groups`) on every built API + MLLP TLS
 context (`harden_kex_groups`) — but **corrected 2026-07-29: `set_groups` is a Python 3.15 API, not 3.13,
@@ -699,8 +700,8 @@ so today it pins nothing and those contexts inherit OpenSSL's default group list
 not the approved list — see [PHI.md](PHI.md) §4 for the measured groups). The helper now
 reports what it pinned so the gap is visible rather than assumed. A `[api].tls_ciphers`
 settings validator (`validate_tls_ciphers`) rejects any non-forward-secret (static-RSA/DH) operator
-cipher string at config load. On the default `127.0.0.1` bind no TLS is presented, so this is immaterial
-today; the controls take effect once the engine terminates TLS off-loopback.
+cipher string at config load. The engine serves TLS on its default `127.0.0.1` bind too (ADR 0172),
+so these controls apply there as well as off-loopback.
 
 ### Cryptographic migration & agility (ASVS 11.1.4 — incl. post-quantum)
 

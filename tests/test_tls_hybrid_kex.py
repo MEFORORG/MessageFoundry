@@ -5,8 +5,8 @@
 Python 3.14 has no way to restrict a client to one hybrid ML-KEM group (``set_ecdh_curve`` rejects
 the names, ``set_groups`` is a 3.15 API) and no getter for the negotiated group, so the client here is
 the ``openssl s_client`` on PATH, restricted with ``-groups``, and the verdict is read from its own
-output. Each test skips, with the reason, where that client or the interpreter's OpenSSL predates
-ML-KEM (OpenSSL 3.5).
+output. Every test skips where no ``openssl`` is on PATH; the hybrid tests also skip, with the
+reason, where that client or the interpreter's OpenSSL predates ML-KEM (OpenSSL 3.5).
 """
 
 from __future__ import annotations
@@ -51,8 +51,9 @@ def _no_mlkem_reason() -> str:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"the openssl at {_OPENSSL} did not run ({type(exc).__name__})"
-    if _HYBRID_BROWSER.encode() not in probe.stdout:
-        return f"the openssl at {_OPENSSL} lists no {_HYBRID_BROWSER} (needs OpenSSL 3.5+)"
+    missing = [g for g in (_HYBRID_BROWSER, _HYBRID_CNSA) if g.encode() not in probe.stdout]
+    if missing:
+        return f"the openssl at {_OPENSSL} lists no {', '.join(missing)} (needs OpenSSL 3.5+)"
     return ""
 
 
@@ -147,7 +148,10 @@ def test_the_cnsa_hybrid_waits_for_the_pin(api_ctx: ssl.SSLContext) -> None:
     ``harden_kex_groups`` docstring and docs/PHI.md section 4, and flip this test to assert the
     group is negotiated."""
     out, server_err = _dial(api_ctx, _HYBRID_CNSA)
-    assert isinstance(server_err, ssl.SSLError), f"the CNSA hybrid was accepted: {out}"
+    assert server_err is not None, f"the CNSA hybrid was accepted: {out}"
+    if not isinstance(server_err, ssl.SSLError):
+        # A timeout or reset says the client never got there, not that the group was refused.
+        pytest.fail(f"no TLS verdict from the server (harness fault): {server_err!r}\n{out}")
     assert server_err.reason in _SERVER_GROUP_REFUSALS, repr(server_err)
 
 
