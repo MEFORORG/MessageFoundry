@@ -3833,13 +3833,22 @@ def _verifying_client_ctx(ca: Path) -> ssl.SSLContext:
 
 
 #: Key-exchange groups OUTSIDE `APPROVED_KEX_GROUPS` that a client can pin via `set_ecdh_curve`.
-#: `x448` and `X25519MLKEM768` are deliberately absent — they are TLS groups but not EC curve NAMES, so
-#: `set_ecdh_curve` raises on them and this technique cannot measure them.
-_NON_APPROVED_KEX_PROBES = ("ffdhe2048", "ffdhe3072", "secp521r1", "secp224r1", "sect571r1")
+#: `x448` and the hybrid ML-KEM groups are deliberately absent — they are TLS groups but not EC curve
+#: NAMES, so `set_ecdh_curve` raises on them and this technique cannot measure them (the hybrids are
+#: measured with the openssl CLI in tests/test_tls_hybrid_kex.py). `prime256v1` is the EC curve name
+#: of the group-list alias `secp256r1`.
+_NON_APPROVED_KEX_PROBES = (
+    "X25519",
+    "prime256v1",
+    "ffdhe2048",
+    "ffdhe3072",
+    "secp521r1",
+    "secp224r1",
+    "sect571r1",
+)
 
-#: The approved groups, spelled for `set_ecdh_curve` — `prime256v1`, never `secp256r1` (see
-#: APPROVED_KEX_GROUPS: the group-list alias and the EC curve name differ for exactly this curve).
-_APPROVED_KEX_PROBES = ("X25519", "secp384r1", "prime256v1")
+#: The classical approved group, spelled for `set_ecdh_curve`; the hybrids cannot be (see above).
+_APPROVED_KEX_PROBES = ("secp384r1",)
 
 
 #: OpenSSL ``verify_code`` values a refusal is pinned to: ``X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT``

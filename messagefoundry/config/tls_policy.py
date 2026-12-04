@@ -23,11 +23,11 @@ validator) without crossing the engine's one-way dependency boundaries. The cont
   functions above narrow, where the interpreter allows it (BACKLOG #1171, owner ruling 2026-09-29).
   Re-exported from the stdlib-only :mod:`messagefoundry.tls_sigalgs`, which the apiclient and the
   tray call too (BACKLOG #3414).
-* :func:`harden_kex_groups` — *attempt* to pin the approved ECDHE groups on a built context, and
-  **report whether it managed to**. ``SSLContext.set_groups`` is a **Python 3.15** API (this said
-  "3.13+" and was wrong), so today it pins nothing on every supported runtime and the contexts inherit
-  OpenSSL's default group list — forward-secret, but wider than policy. See its docstring for the
-  measured accepted set; do not cite the groups as "pinned" while it returns ``None``.
+* :func:`harden_kex_groups` — *attempt* to pin the approved key-exchange groups on a built
+  context, and **report whether it managed to**. ``SSLContext.set_groups`` is a **Python 3.15** API
+  (this said "3.13+" and was wrong), so today it pins nothing on every supported runtime and the
+  contexts inherit OpenSSL's default group list — forward-secret, but not the approved list. See its
+  docstring for the measured groups; do not cite the groups as "pinned" while it returns ``None``.
 * :func:`harden_verify_flags` — OR ``ssl.VERIFY_X509_STRICT`` into a verifying context's
   ``verify_flags`` so a presented chain must be RFC 5280-conformant (ASVS 12.1.4 strict path
   validation). Revocation itself is delegated to the org PKI / OCSP-must-staple proxy + OS trust store
@@ -87,6 +87,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "APPROVED_KEX_GROUPS",
+    "CLASSICAL_KEX_GROUPS",
     "CONNECTION_TLS_CIPHERS_SETTING",
     "MIRRORED_CONNECTION_SETTING",
     "OS_ROOTS_CHAIN_CHECK_REASON",
@@ -172,9 +173,19 @@ __all__ = [
 #: NIST SP 800-52r2 minimum negotiated TLS versions (shared with the in-process floor validation).
 _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 
-#: Approved forward-secret key-exchange groups in preference order (X25519 first). These are the modern
-#: NIST/FIPS-permitted ECDHE curves; the string is the OpenSSL group list passed to ``set_groups``.
-APPROVED_KEX_GROUPS = "X25519:secp384r1:secp256r1"
+#: Approved key-exchange groups in preference order: the two hybrid ML-KEM groups first, then P-384.
+#: The string is the OpenSSL group list passed to ``set_groups``. ``SecP384r1MLKEM1024`` (ML-KEM-1024
+#: plus P-384) is the CNSA-aligned hybrid the NSA's PP-26-4956 advisory points TLS at;
+#: ``X25519MLKEM768`` is the hybrid browsers offer, so a console in a browser keeps post-quantum key
+#: exchange. ``secp384r1`` is the one classical fallback, the only ECDH curve CNSA 1.0 allows. Plain
+#: X25519 and P-256 are left out, as the advisory asks for weaker elliptic-curve options. The hybrid
+#: names need OpenSSL 3.5 or later; :func:`harden_kex_groups` falls back to
+#: :data:`CLASSICAL_KEX_GROUPS` where the linked OpenSSL rejects them.
+APPROVED_KEX_GROUPS = "SecP384r1MLKEM1024:X25519MLKEM768:secp384r1"
+
+#: The classical part of :data:`APPROVED_KEX_GROUPS`, pinned instead when the linked OpenSSL (older
+#: than 3.5) does not know the hybrid group names and so refuses the whole list.
+CLASSICAL_KEX_GROUPS = ":".join(g for g in APPROVED_KEX_GROUPS.split(":") if "MLKEM" not in g)
 
 
 def fips_attestation() -> tuple[bool | None, str]:
@@ -202,29 +213,32 @@ def fips_attestation() -> tuple[bool | None, str]:
 def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     """Pin ``ctx`` to :data:`APPROVED_KEX_GROUPS`; return the list pinned, or ``None`` if nothing was.
 
-    **On every runtime this project currently supports this pins NOTHING and returns ``None``.**
     ``SSLContext.set_groups`` is a **Python 3.15** addition — typeshed guards it at
     ``sys.version_info >= (3, 15)``, alongside the ``get_groups`` that will finally make the pin
     *assertable*. This docstring previously said "Python 3.13+"; that was wrong, and it was repeated
     into `docs/PHI.md`, `docs/ASVS-L2-PHASE0-CHANGES.md`, ADR 0092 §4(b) and the ASVS scorecard.
-    Measured on this tree: Python 3.14.6 / OpenSSL 3.5.7, ``hasattr(ctx, "set_groups")`` is ``False``,
-    so :data:`APPROVED_KEX_GROUPS` reaches **none** of this function's call sites and every built
-    context falls back to OpenSSL's default group list. **No count is stated here on purpose** — the
-    site list is *derived* by ``tests/test_tls_policy.py``, so a number written out here is a second
-    definition that nothing checks. The "six" this sentence used to carry was wrong (BACKLOG #1105).
+    Measured on this tree: Python 3.14.7 / OpenSSL 3.5.7, ``hasattr(ctx, "set_groups")`` is ``False``,
+    so this returns ``None`` and every built context inherits OpenSSL's default group list.
+    **No count of call sites is stated here on purpose** — the site list is *derived* by
+    ``tests/test_tls_policy.py``, so a number written out here is a second definition that nothing
+    checks. The "six" this sentence used to carry was wrong (BACKLOG #1105).
 
-    That default *is* forward-secret — which is the property the TLS 1.2+ floor guarantees and the one
-    ASVS 11.6.2's first clause is about — but it is **wider than the approved list**. Measured against
-    the real ``build_api_ssl_context``, at both ``tls_min_version`` 1.2 and 1.3, it also accepts
-    ``ffdhe2048``, ``ffdhe3072`` and ``secp521r1``. So
-    the residual is *wider than policy*. Until this returns non-``None``, do not describe
-    the engine's key-exchange groups as "pinned" anywhere — they are **inherited**.
+    That inherited default is not the approved list. Which groups it accepts and refuses, the hybrid
+    ML-KEM groups included, is stated once, in `docs/PHI.md` §4. Until this returns non-``None``,
+    describe the engine's key-exchange groups as **inherited**, never as "pinned".
+
+    Where ``set_groups`` exists but the linked OpenSSL rejects :data:`APPROVED_KEX_GROUPS` (an OpenSSL
+    older than 3.5 does not know the hybrid names, and a group list with one unknown name is refused
+    whole), this pins :data:`CLASSICAL_KEX_GROUPS` instead, returns that, and logs once. Without the
+    fallback, that context would keep OpenSSL's wider default.
 
     The **return value is the point.** A security control that cannot report whether it did anything
     reports success forever; that is how a call at every one of those sites with zero effect
-    survived three assessments. ``tests/test_tls_policy.py`` asserts the ``None`` *unconditionally*, so the first
-    interpreter that grows the API turns that test red — which is the signal to re-derive this
-    docstring, `docs/PHI.md` §4 and the 11.6.2 row, and to switch the test to ``get_groups()``.
+    survived three assessments. ``tests/test_tls_policy.py`` asserts the ``None`` with no ``hasattr``
+    branch, under the strict 3.15 expected-failure mark ``PY315_TLS_TRIPWIRE``: on the first
+    interpreter that grows the API the assertion fails and the mark reports an expected failure, not
+    a red test. That is the signal to re-derive this docstring, `docs/PHI.md` §4 and the 11.6.2 row,
+    and to switch the test to ``get_groups()``.
 
     Two traps for whoever does that work:
 
@@ -232,32 +246,40 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
       ``supported_groups`` (verified: a server pinned to ``prime256v1`` refuses a client pinned to
       ``secp384r1`` with ``NO_SUITABLE_KEY_SHARE``, while the unpinned control accepts it). It is not a
       substitute here — it takes exactly ONE OpenSSL curve short name, so it cannot express a
-      preference list, and pinning through it would refuse two of the three approved groups.
+      preference list, and it rejects the hybrid group names outright (measured on 3.14.7 / OpenSSL
+      3.5.7: ``unknown elliptic curve name 'X25519MLKEM768'``).
     * ``secp256r1`` is a valid OpenSSL *group-list* alias but **not** a valid EC curve name (that
       spelling is ``prime256v1``, and ``set_ecdh_curve("secp256r1")`` raises). Both names are correct
-      in their own API. Do not "normalise" the constant.
+      in their own API. Do not "normalise" one to the other.
     """
     set_groups = getattr(ctx, "set_groups", None)
     if set_groups is None:
         return None
-    try:
-        set_groups(APPROVED_KEX_GROUPS)
-    except (ssl.SSLError, ValueError) as exc:
-        # None, not the list: a pin that RAISED must never read back as a pin that took. (The former
-        # `# pragma: no cover` here is gone — this branch is now driven by a stand-in context in
-        # tests/test_tls_policy.py rather than left to an unusual OpenSSL build to exercise.)
+    pinned: str | None = None
+    failures: list[str] = []
+    for grouplist in (APPROVED_KEX_GROUPS, CLASSICAL_KEX_GROUPS):
+        try:
+            set_groups(grouplist)
+        except (ssl.SSLError, ValueError) as exc:
+            failures.append(f"{grouplist!r}: {exc}")
+        else:
+            pinned = grouplist
+            break
+    if failures:
+        # None when nothing took: a pin that RAISED must never read back as a pin that took. (The
+        # former `# pragma: no cover` here is gone — these branches are driven by stand-in contexts
+        # in tests/test_tls_policy.py rather than left to an unusual OpenSSL build to exercise.)
         # Once per process (BACKLOG #1131): a context is built per SMTP send, and a line per send
         # is a line per mail, lock notices included. The build's OpenSSL does not change at runtime.
         global _KEX_PIN_WARNED
         if not _KEX_PIN_WARNED:
             _KEX_PIN_WARNED = True
             logger.warning(
-                "Could not pin TLS key-exchange groups %r: %s (logged once per process)",
-                APPROVED_KEX_GROUPS,
-                exc,
+                "Could not pin TLS key-exchange groups (%s); pinned %r (logged once per process)",
+                "; ".join(failures),
+                pinned,
             )
-        return None
-    return APPROVED_KEX_GROUPS
+    return pinned
 
 
 def kex_groups_report() -> str:
@@ -271,8 +293,8 @@ def kex_groups_report() -> str:
     (it is a **Python 3.15** API), so ``harden_kex_groups`` pins nothing and this returns the
     ``inherited`` string; the first interpreter that grows the API flips it to ``pinned: ...``.
 
-    The ``inherited`` wording deliberately does NOT restate the measured accepted set (ffdhe2048 /
-    ffdhe3072 / secp521r1) — that lives in ``docs/PHI.md`` §4, and stating a load-bearing fact once
+    The ``inherited`` wording deliberately does NOT restate the measured accepted and refused groups
+    — that lives in ``docs/PHI.md`` §4, and stating a load-bearing fact once
     keeps the two from drifting (CLAUDE.md §11)."""
     probe = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     pinned = harden_kex_groups(probe)
