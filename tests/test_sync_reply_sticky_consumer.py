@@ -79,6 +79,17 @@ def test_a_worker_drained_or_undecided_lane_passes(owned: bool | None) -> None:
     assert runner._make_sync_reply_resolver(ic, runner._reply_rendezvous.scope()) is not None
 
 
+async def test_a_reload_is_refused_before_anything_changes() -> None:
+    """The build check cannot see the sticky consumer, so the reload reads it before its quiesce,
+    rather than at the listener's bind, where the raise would roll the whole reload back."""
+    runner, _ic = _runner("pooled")
+    runner._worker_owned[_TARGET] = False
+    before = runner.registry
+    with pytest.raises(WiringError, match="Restart the engine"):
+        await runner.reload(runner.registry)
+    assert runner.registry is before
+
+
 def test_per_lane_mode_reads_ordering_live_and_passes() -> None:
     runner, ic = _runner("per_lane")
     assert runner._make_sync_reply_resolver(ic, runner._reply_rendezvous.scope()) is not None
