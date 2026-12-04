@@ -38,6 +38,15 @@ _TARGET = "OB_PARTNER"
 
 
 def _runner(claim_mode: str) -> tuple[RegistryRunner, InboundConnection]:
+    reg, ic = _graph()
+    store: Any = object()
+    runner = RegistryRunner(
+        reg, store, claim_mode=claim_mode, egress=EgressSettings(deny_by_default=False)
+    )
+    return runner, ic
+
+
+def _graph() -> tuple[Registry, InboundConnection]:
     reg = Registry()
     ic = build_inbound_connection(
         "IB_HTTP",
@@ -55,11 +64,7 @@ def _runner(claim_mode: str) -> tuple[RegistryRunner, InboundConnection]:
         )
     )
     apply_sync_reply_capture_implication(reg)
-    store: Any = object()
-    runner = RegistryRunner(
-        reg, store, claim_mode=claim_mode, egress=EgressSettings(deny_by_default=False)
-    )
-    return runner, ic
+    return reg, ic
 
 
 def test_a_lane_the_dispatcher_still_drains_is_refused() -> None:
@@ -81,13 +86,19 @@ def test_a_worker_drained_or_undecided_lane_passes(owned: bool | None) -> None:
 
 async def test_a_reload_is_refused_before_anything_changes() -> None:
     """The build check cannot see the sticky consumer, so the reload reads it before its quiesce,
-    rather than at the listener's bind, where the raise would roll the whole reload back."""
+    rather than at the listener's bind, where the raise would roll the whole reload back. This
+    runner is not running, so it pins that the refusal comes before the swap; the quiesce of a
+    running graph is not exercised here."""
     runner, _ic = _runner("pooled")
     runner._worker_owned[_TARGET] = False
     before = runner.registry
+    new_registry, _ = _graph()
     with pytest.raises(WiringError, match="Restart the engine"):
-        await runner.reload(runner.registry)
-    assert runner.registry is before
+        await runner.reload(new_registry)
+    assert runner.registry is before  # a distinct graph, so a swap would show here
+    runner._worker_owned[_TARGET] = True  # the control: the same reload, the lane worker-drained
+    await runner.reload(new_registry)
+    assert runner.registry is new_registry
 
 
 def test_per_lane_mode_reads_ordering_live_and_passes() -> None:

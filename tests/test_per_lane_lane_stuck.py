@@ -64,9 +64,10 @@ class _LaneStore:
     """Every claim hands out a row, so a fault in the body is a fault with rows held; or, while
     ``claims_down``, every claim raises, a fault with none held."""
 
-    def __init__(self, stage: str, *, unordered: bool = False) -> None:
+    def __init__(self, stage: str, *, unordered: bool = False, batch: bool = False) -> None:
         self.stage = stage
         self.unordered = unordered
+        self.batch = batch  # claim_ready hands out [good, poison]: progress, then a held fault
         self.claims = 0
         self.claims_down = False
 
@@ -84,6 +85,8 @@ class _LaneStore:
 
     async def claim_ready(self, **k: Any) -> list[OutboxItem]:
         await asyncio.sleep(0)
+        if self.batch:
+            return [_row(f"good-{self.claims}", self.stage), self._next()]
         return [self._next()]
 
     async def reschedule_claimed(self, ids: Any, next_attempt_at: float, now: Any = None) -> None:
@@ -223,6 +226,23 @@ async def test_a_lane_making_progress_between_faults_pages_nothing(
     assert sink.stuck == []
 
 
+async def test_a_batch_that_delivers_rows_before_its_fault_pages_nothing(
+    monkeypatch: pytest.MonkeyPatch, fast_worker: None
+) -> None:
+    """Each claim resolves a good row and then faults on the poison row with it held: progress in
+    the same pass, so no stuck streak, as the pooled path resets on ``made_progress``."""
+    store, sink = _LaneStore(Stage.OUTBOUND.value, batch=True), _Pages()
+    runner = _runner(store, sink, stop_after=2)
+    runner._ordering_default = OrderingMode.UNORDERED
+    state = _poison_body(runner, "_process_delivery_item", monkeypatch)
+    task = asyncio.ensure_future(runner._delivery_worker("OB"))
+    try:
+        await _until(lambda: state["faults"] > 30)
+    finally:
+        await _stop(runner, task)
+    assert sink.stuck == []
+
+
 async def test_a_short_streak_pages_nothing(
     monkeypatch: pytest.MonkeyPatch, fast_worker: None
 ) -> None:
@@ -265,5 +285,9 @@ def test_the_horizon_is_cheap_for_any_count() -> None:
     started = time.perf_counter()
     assert wiring_runner._stuck_horizon_seconds(10**9, 60.0) == pytest.approx(
         63.0 + 60.0 * (10**9 - 1 - 6)
+    )
+    # A cap past the exponent clamp: the wait stops growing at 2**20 s, not at the cap.
+    assert wiring_runner._stuck_horizon_seconds(10**9, float("inf")) == pytest.approx(
+        (2**21 - 1) + 2**20 * (10**9 - 1 - 21)
     )
     assert time.perf_counter() - started < 0.5

@@ -794,13 +794,14 @@ def _stuck_horizon_seconds(stop_after: int, cap: float) -> float:
     ``stop_after``-th, ``stop_after - 1`` waits of ``StageDispatcher._infra_backoff``, so a per-lane
     worker, which retries at a fixed short backoff, pages after the same time a pooled lane would
     rather than after the same count. About four minutes at the defaults, and none at 1.
-    Constant time once a wait reaches the cap, since ``stop_after`` has no upper bound."""
+    Constant time, since ``stop_after`` has no upper bound: the wait stops growing once it reaches
+    the cap or :func:`_capped_backoff`'s exponent clamp of 20."""
     total = 0.0
     waits = stop_after - 1
     for exp in range(waits):
         wait = _capped_backoff(_LANE_ERROR_BACKOFF_SECONDS, exp, cap)
-        if wait >= cap:  # every later wait is the cap too
-            return total + cap * (waits - exp)
+        if wait >= cap or exp >= 20:  # every later wait is this one
+            return total + wait * (waits - exp)
         total += wait
     return total
 
@@ -843,8 +844,9 @@ class _WorkerFaultLog:
     long as it lasts, and its re-pend undoes the claim's ``attempts`` charge, so neither
     ``max_attempts`` nor the pooled ``infra_fault_policy`` bounds it, and backed-off log lines are
     no page. So, beside the log run, the worker keeps the pooled path's zero-progress streak: a
-    fault raised while the worker held claimed rows (``held``) adds to it, and a pass that resolved
-    its rows (``healthy(progressed=True)``) or a run closing on quiet resets it. A fault with no
+    fault raised while the worker held claimed rows (``held``) adds to it, and resolving any claimed
+    row (:meth:`progressed`), a run closing on quiet, or the quiet period passing between two of
+    its faults resets it. A fault with no
     rows held, a failed claim, adds nothing: that is a claimer-level fault, which the pooled path
     does not page per lane either, so a shared store outage does not page every lane at once.
     ``page``, when given, is called once per streak, at the first fault at which the streak holds
@@ -860,6 +862,7 @@ class _WorkerFaultLog:
         "_repend_run",
         "_run",
         "_streak",
+        "_streak_last",
         "_streak_started",
         "_stuck_after",
         "_stuck_seconds",
@@ -884,18 +887,22 @@ class _WorkerFaultLog:
         self._paged = False
         self._streak = 0  # faults with rows held since the last progress (#6785)
         self._streak_started = 0.0  # time.monotonic() of the streak's first fault
+        self._streak_last = 0.0  # time.monotonic() of the streak's last fault
         self._stuck_after = stuck_after
         self._stuck_seconds = stuck_seconds
 
-    def healthy(self, *, progressed: bool = False) -> None:
-        """Call on an empty claim and at the end of a pass that raised nothing; the latter passes
-        ``progressed``, since it resolved the rows it claimed, which ends a stuck streak."""
-        if progressed:
-            self._reset_streak()
+    def healthy(self) -> None:
+        """Call on an empty claim and at the end of a pass that raised nothing."""
         if (self._run.count or self._repend_run.count) and (
             time.monotonic() - self._last_fault >= _FAULT_RUN_QUIET_SECONDS
         ):
             self._close()
+
+    def progressed(self) -> None:
+        """Call as soon as the worker resolves a claimed row, before anything else in the pass can
+        raise: that is progress, which ends a stuck streak, as it resets the pooled one."""
+        self._streak = 0
+        self._paged = False
 
     def failed(self, exc: BaseException, message: str, *, held: bool = False) -> None:
         """Call from the loop's ``except Exception`` arm, before the backoff. ``message`` is a
@@ -903,16 +910,23 @@ class _WorkerFaultLog:
         self._run = self._run.record(
             log, exc, message, self._name, count_label=_WORKER_RUN_COUNT, stacklevel=2
         )
-        self._last_fault = now = time.monotonic()
+        self._last_fault = time.monotonic()
+        self.overtaken(exc, held=held)
+
+    def overtaken(self, exc: BaseException, *, held: bool) -> None:
+        """Count a fault toward the stuck streak without logging it: the hand-back of a
+        :class:`SandboxRefusalOvertaken`, which the pooled path counts toward its bound too, comes
+        here directly. A gap of the quiet period since the streak's last fault, a pause or a halt
+        included, starts it afresh."""
+        now = time.monotonic()
+        if now - self._streak_last >= _FAULT_RUN_QUIET_SECONDS:
+            self.progressed()
+        self._streak_last = now
         if held:
             if not self._streak:
                 self._streak_started = now
             self._streak += 1
             self._maybe_page(exc, now)
-
-    def _reset_streak(self) -> None:
-        self._streak = 0
-        self._paged = False
 
     def _maybe_page(self, exc: BaseException, now: float) -> None:
         if self._page is None or self._paged:
@@ -951,7 +965,7 @@ class _WorkerFaultLog:
         # WARNING, the level of the re-pend lines, so a site filtering there still sees the close.
         prefix = "%s worker %r: no fault for %.0f s,"
         quiet = _FAULT_RUN_QUIET_SECONDS
-        self._reset_streak()  # quiet: no fault for the quiet period, so the next one pages afresh
+        self.progressed()  # quiet: no fault for the quiet period, so the next one pages afresh
         if self._run.count:
             self._run = self._run.clear(
                 log,
@@ -12285,8 +12299,9 @@ class RegistryRunner:
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("delivery", name, claimed[i + 1 :])
                         return
+                    faults.progressed()  # #6785: a resolved row, so this lane is not stuck
                 claimed.clear()  # #1844: resolved, before anything else in the pass can raise
-                faults.healthy(progressed=True)
+                faults.healthy()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -13573,6 +13588,7 @@ class RegistryRunner:
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("router", name, claimed[i + 1 :])
                         return
+                    faults.progressed()  # #6785: a resolved row, so this lane is not stuck
                 # #1844: resolved. Cleared BEFORE the buildup check, whose store reads can raise, so
                 # its fault does not re-pend rows this pass already handed off.
                 claimed.clear()
@@ -13584,7 +13600,7 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.INGRESS.value, threshold=self._buildup_default
                     )
-                faults.healthy(progressed=True)
+                faults.healthy()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -13593,6 +13609,7 @@ class RegistryRunner:
                 # back off, and keep going (mirrors the delivery worker). #1844: with a backoff.
                 if isinstance(exc, RependWithoutFault):
                     _log_overtaken_repend("router", name)
+                    faults.overtaken(exc, held=bool(claimed))  # #6785: counted, as pooled counts it
                 else:
                     faults.failed(
                         exc,
@@ -14011,6 +14028,7 @@ class RegistryRunner:
                 outcome = await self._process_response_item(name, item)
                 if outcome[0] is _ItemOutcome.STOPPED:
                     return
+                faults.progressed()  # #6785: a resolved row, so this lane is not stuck
                 claimed.clear()  # #1844: resolved, before anything else in the pass can raise
                 # Off the hot path (rate-limited), as the router and transform workers check theirs.
                 # On the leader only, as on the empty-claim branch (BACKLOG #5727).
@@ -14021,7 +14039,7 @@ class RegistryRunner:
                 ):
                     last_buildup_check = now
                     await self._response_buildup_check(name)
-                faults.healthy(progressed=True)
+                faults.healthy()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14336,6 +14354,7 @@ class RegistryRunner:
                         woken = False  # the next claim follows no wait (B11 accounting)
                         continue
                     return
+                faults.progressed()  # #6785: a resolved batch, so this lane is not stuck
                 # #1844: resolved. Cleared BEFORE the buildup check, whose store reads can raise, so
                 # its fault does not re-pend rows this pass already handed off.
                 claimed.clear()
@@ -14348,7 +14367,7 @@ class RegistryRunner:
                     await self._maybe_alert_buildup(
                         name, stage=Stage.ROUTED.value, threshold=self._buildup_default
                     )
-                faults.healthy(progressed=True)
+                faults.healthy()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -14356,6 +14375,7 @@ class RegistryRunner:
                 # #1844: logged with a backoff, not a traceback per pass (see _WorkerFaultLog).
                 if isinstance(exc, RependWithoutFault):
                     _log_overtaken_repend("transform", name)
+                    faults.overtaken(exc, held=bool(claimed))  # #6785: counted, as pooled counts it
                 else:
                     faults.failed(
                         exc,
