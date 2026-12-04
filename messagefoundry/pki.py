@@ -2084,9 +2084,9 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
     """Mint a self-signed EC P-384 cert + key, a TLS PLACEHOLDER. Returns ``(cert_pem, key_pem)``.
 
     Self-issued (subject == issuer), ECDSA with SHA-384, basic-constraints CA=false, and a
-    SubjectAlternativeName covering ``cn`` plus every name in ``sans`` (``cn`` first, de-duplicated, order-stable). Valid
-    from one minute ago (clock-skew slack) for ``days`` days. The returned key PEM is unencrypted
-    PKCS#8 — the caller MUST persist it through the CLI's ``_write_private_key``.
+    SubjectAlternativeName covering ``cn`` plus every name in ``sans`` (``cn`` first, de-duplicated,
+    order-stable). Valid from one minute ago (clock-skew slack) for ``days`` days. The returned key
+    PEM is unencrypted PKCS#8 — the caller MUST persist it through the CLI's ``_write_private_key``.
 
     **The pair is a PLACEHOLDER TO BE REPLACED, not an endorsed production terminator.** A
     self-signed certificate has no chain of trust: strictly better than cleartext, strictly worse
@@ -2105,8 +2105,8 @@ def make_self_signed(cn: str, sans: list[str], days: int) -> tuple[bytes, bytes]
     extension went to ``https://`` under BACKLOG #1695 -- and naming it here would go stale; the HOST
     is what this paragraph rests on.
 
-    **P-384 with SHA-384 is the CNSA 1.0 interim choice** (NSA advisory PP-26-4956, December 2026),
-    for a hop where an ML-DSA certificate is not usable yet, as no browser accepts one."""
+    **The curve and hash are P-384 and SHA-384**, the CNSA 1.0 choice; docs/SERVICE.md says why and
+    what it covers."""
     key = ec.generate_private_key(ec.SECP384R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
     names = list(dict.fromkeys([cn, *sans]))  # CN first, de-duped, order preserved

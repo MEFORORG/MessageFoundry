@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""The engine's minted TLS certificate is ECDSA P-384 with SHA-384, the CNSA 1.0 interim choice
-(NSA advisory PP-26-4956) while browsers accept no ML-DSA certificate.
+"""The engine's minted TLS certificate is ECDSA P-384 with SHA-384 (docs/SERVICE.md says why).
 
 Pins the primitive, the first-run mint the API serves (ADR 0172), and a real handshake between the
-API listener's context and the apiclient's own client context, so the engine's narrowed signature
-schemes and suites still carry a P-384 certificate on TLS 1.2 and TLS 1.3."""
+API listener's context and the apiclient's own client context on TLS 1.2 and TLS 1.3. On an
+interpreter without ``set_server_sigalgs``/``set_groups`` (3.14) the signature scheme and group
+narrowing is not applied, so there the handshake proves the suite pins and the certificate's
+verification only."""
 
 from __future__ import annotations
 

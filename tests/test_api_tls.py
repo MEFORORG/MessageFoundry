@@ -5932,6 +5932,11 @@ def test_a_generated_pair_renews_inside_its_last_third_and_not_before(
     new = x509.load_pem_x509_certificate(cert.read_bytes())
     remaining = new.not_valid_after_utc - datetime.datetime.now(datetime.UTC)
     assert 364 * _DAY < remaining <= 365 * _DAY  # a whole new lifetime
+    # The planted pair is P-256, as an earlier release minted it: reused as found above while not
+    # due, and replaced on the curve the engine mints now (docs/SERVICE.md).
+    renewed_key = new.public_key()
+    assert isinstance(renewed_key, ec.EllipticCurvePublicKey)
+    assert isinstance(renewed_key.curve, ec.SECP384R1)
     assert len(events) == 1
     event = events[0]
     assert event.reason == "renewal" and event.cert_file == str(cert)

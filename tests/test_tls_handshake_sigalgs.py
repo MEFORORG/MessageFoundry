@@ -50,7 +50,7 @@ rsa_pkcs1 tripwires do not reach them.
 
 THE SERVER READINGS DEPEND ON THE CERTIFICATE'S KEY TYPE. The listener arms load an RSA-2048
 identity, because a TLS 1.2 handshake signature can only be PKCS#1 v1.5 or PSS under an RSA key.
-The API listener's MINTED default identity (ADR 0172, ``ensure_api_tls_material``) is EC P-256, and
+The API listener's MINTED default identity (ADR 0172, ``ensure_api_tls_material``) is EC P-384, and
 with it the listener signs with ECDSA and refuses a PKCS#1-only peer; the ECDSA arm below pins that.
 The MLLP and DICOM listeners mint nothing, so their key type is whatever the operator supplies.
 
@@ -801,8 +801,9 @@ def test_the_minted_ec_api_identity_never_signs_with_pkcs1(tmp_path: Path) -> No
     assert Path(cert).parent == tmp_path, "the pair came from somewhere other than the mint"
     serving = api.model_copy(update={"tls_cert_file": cert, "tls_key_file": key})
     ctx = api_tls.build_api_ssl_context(serving)
-    ecdsa = server_choice(ctx, [ECDSA_SECP256R1_SHA256], ECDHE_ECDSA_AEAD)
-    assert ecdsa.chosen == ECDSA_SECP256R1_SHA256, ecdsa
+    # The minted key is P-384, so a peer offering the scheme that matches it gets it.
+    ecdsa = server_choice(ctx, [ECDSA_SECP384R1_SHA384], ECDHE_ECDSA_AEAD)
+    assert ecdsa.chosen == ECDSA_SECP384R1_SHA384, ecdsa
     pkcs1 = server_choice(ctx, [RSA_PKCS1_SHA256], ECDHE_ECDSA_AEAD + ECDHE_RSA_AEAD)
     assert pkcs1.chosen is None and pkcs1.refusal is not None, pkcs1
 
