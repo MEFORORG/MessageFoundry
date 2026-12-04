@@ -11,6 +11,8 @@ ML-KEM (OpenSSL 3.5).
 
 from __future__ import annotations
 
+import functools
+import re
 import shutil
 import socket
 import ssl
@@ -28,21 +30,24 @@ from tests.test_api_tls import _SERVER_GROUP_REFUSALS, _self_signed
 _HYBRID_BROWSER = "X25519MLKEM768"
 _HYBRID_CNSA = "SecP384r1MLKEM1024"
 
-
 _OPENSSL = shutil.which("openssl")
 
+#: Every wait in this file, kept well under the suite's 60 s pytest-timeout so a stuck handshake fails
+#: this test cleanly instead of the thread-method timeout killing the xdist worker.
+_WAIT = 15
 
+
+@functools.cache
 def _no_mlkem_reason() -> str:
-    """Why the hybrid tests cannot run here, or ``""`` when they can."""
+    """Why the hybrid tests cannot run here, or ``""`` when they can. Cached and called from a
+    fixture, so collection never starts the probe."""
     if _OPENSSL is None:
         return "no openssl on PATH"
     if ssl.OPENSSL_VERSION_INFO < (3, 5):
-        return (
-            f"the interpreter links {ssl.OPENSSL_VERSION}; hybrid ML-KEM groups need OpenSSL 3.5+"
-        )
+        return f"the interpreter links {ssl.OPENSSL_VERSION}; hybrid ML-KEM groups need 3.5+"
     try:
         probe = subprocess.run(  # noqa: S603 -- fixed argv, no shell
-            [_OPENSSL, "list", "-kem-algorithms"], capture_output=True, check=False, timeout=60
+            [_OPENSSL, "list", "-kem-algorithms"], capture_output=True, check=False, timeout=_WAIT
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"the openssl at {_OPENSSL} did not run ({type(exc).__name__})"
@@ -51,9 +56,15 @@ def _no_mlkem_reason() -> str:
     return ""
 
 
-_NO_MLKEM = _no_mlkem_reason()
+@pytest.fixture
+def require_mlkem() -> None:
+    reason = _no_mlkem_reason()
+    if reason:
+        pytest.skip(reason)
+
+
 needs_client = pytest.mark.skipif(_OPENSSL is None, reason="no openssl on PATH")
-needs_mlkem = pytest.mark.skipif(bool(_NO_MLKEM), reason=_NO_MLKEM or "runs")
+needs_mlkem = pytest.mark.usefixtures("require_mlkem")
 
 
 def _dial(server_ctx: ssl.SSLContext, group: str) -> tuple[str, BaseException | None]:
@@ -64,7 +75,7 @@ def _dial(server_ctx: ssl.SSLContext, group: str) -> tuple[str, BaseException | 
     assert _OPENSSL is not None
     server_err: list[BaseException | None] = []
     with socket.create_server(("127.0.0.1", 0)) as listener:
-        listener.settimeout(60)
+        listener.settimeout(_WAIT)
         port = listener.getsockname()[1]
 
         def serve() -> None:
@@ -84,9 +95,9 @@ def _dial(server_ctx: ssl.SSLContext, group: str) -> tuple[str, BaseException | 
             input=b"",
             capture_output=True,
             check=False,
-            timeout=60,
+            timeout=_WAIT,
         )
-        thread.join(60)
+        thread.join(_WAIT)
     assert server_err, "the server thread never finished its handshake"
     return client.stdout.decode(errors="replace") + client.stderr.decode(
         errors="replace"
@@ -117,11 +128,12 @@ def test_the_api_context_negotiates_the_browser_hybrid(api_ctx: ssl.SSLContext) 
 def test_a_classical_p384_client_still_connects(api_ctx: ssl.SSLContext) -> None:
     """Positive control: a client offering only the approved classical group negotiates it.
 
-    s_client names an EC group on its ``Peer Temp Key`` line, not on the ``Negotiated TLS1.3 group``
-    line it prints for the hybrids (measured, OpenSSL 3.5.7)."""
+    s_client names an EC group on its temp-key line, not on the ``Negotiated TLS1.3 group`` line it
+    prints for the hybrids (measured, OpenSSL 3.5.7: ``Peer Temp Key: ECDH, secp384r1``). OpenSSL 3.0's
+    source labels it ``Server Temp Key`` and 1.1.1 names the curve ``P-384``; both are accepted."""
     out, server_err = _dial(api_ctx, "secp384r1")
     assert server_err is None, f"the server refused secp384r1: {server_err!r}\n{out}"
-    assert "Peer Temp Key: ECDH, secp384r1" in out, out
+    assert re.search(r"(Peer|Server) Temp Key: ECDH, (secp384r1|P-384)", out), out
 
 
 @PY315_TLS_TRIPWIRE
@@ -143,7 +155,7 @@ def test_the_cnsa_hybrid_waits_for_the_pin(api_ctx: ssl.SSLContext) -> None:
     not hasattr(ssl.SSLContext, "set_groups"),
     reason=(
         "SSLContext.set_groups is a Python 3.15 API, so harden_kex_groups pins nothing here and the "
-        "server inherits OpenSSL's default, which accepts X25519 and P-256 (test_api_tls.py measures it)"
+        "server inherits OpenSSL's default group list (docs/PHI.md section 4)"
     ),
 )
 @needs_client

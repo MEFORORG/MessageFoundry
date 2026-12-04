@@ -87,7 +87,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "APPROVED_KEX_GROUPS",
-    "CLASSICAL_KEX_GROUPS",
     "CONNECTION_TLS_CIPHERS_SETTING",
     "MIRRORED_CONNECTION_SETTING",
     "OS_ROOTS_CHAIN_CHECK_REASON",
@@ -178,14 +177,12 @@ _APPROVED_TLS_MIN_VERSIONS = ("1.2", "1.3")
 #: plus P-384) is the CNSA-aligned hybrid the NSA's PP-26-4956 advisory points TLS at;
 #: ``X25519MLKEM768`` is the hybrid browsers offer, so a console in a browser keeps post-quantum key
 #: exchange. ``secp384r1`` is the one classical fallback, the only ECDH curve CNSA 1.0 allows. Plain
-#: X25519 and P-256 are left out, as the advisory asks for weaker elliptic-curve options. The hybrid
-#: names need OpenSSL 3.5 or later; :func:`harden_kex_groups` falls back to
-#: :data:`CLASSICAL_KEX_GROUPS` where the linked OpenSSL rejects them.
+#: X25519 and P-256 are left out, as the advisory asks to remove weaker elliptic-curve options. The
+#: list reaches client contexts too (MLLP, DICOM, remote-file and SMTP destinations), so once the pin
+#: takes, a partner server offering neither hybrid nor P-384 would fail the handshake. The hybrid
+#: names need OpenSSL 3.5 or later; :func:`harden_kex_groups` pins the subset the linked OpenSSL
+#: accepts.
 APPROVED_KEX_GROUPS = "SecP384r1MLKEM1024:X25519MLKEM768:secp384r1"
-
-#: The classical part of :data:`APPROVED_KEX_GROUPS`, pinned instead when the linked OpenSSL (older
-#: than 3.5) does not know the hybrid group names and so refuses the whole list.
-CLASSICAL_KEX_GROUPS = ":".join(g for g in APPROVED_KEX_GROUPS.split(":") if "MLKEM" not in g)
 
 
 def fips_attestation() -> tuple[bool | None, str]:
@@ -229,8 +226,9 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
 
     Where ``set_groups`` exists but the linked OpenSSL rejects :data:`APPROVED_KEX_GROUPS` (an OpenSSL
     older than 3.5 does not know the hybrid names, and a group list with one unknown name is refused
-    whole), this pins :data:`CLASSICAL_KEX_GROUPS` instead, returns that, and logs once. Without the
-    fallback, that context would keep OpenSSL's wider default.
+    whole), this tries each approved group alone, pins the ones that OpenSSL accepts, in order,
+    returns that subset, and logs once. Without the fallback, that context would keep OpenSSL's
+    wider default; with an all-or-nothing fallback, one missing hybrid would drop the other.
 
     The **return value is the point.** A security control that cannot report whether it did anything
     reports success forever; that is how a call at every one of those sites with zero effect
@@ -255,30 +253,45 @@ def harden_kex_groups(ctx: ssl.SSLContext) -> str | None:
     set_groups = getattr(ctx, "set_groups", None)
     if set_groups is None:
         return None
-    pinned: str | None = None
+    try:
+        set_groups(APPROVED_KEX_GROUPS)
+    except (ssl.SSLError, ValueError):
+        pass
+    else:
+        return APPROVED_KEX_GROUPS
+    # One unknown or unavailable name refuses the whole list, so keep each approved group this
+    # OpenSSL accepts on its own, in order, and pin those.
     failures: list[str] = []
-    for grouplist in (APPROVED_KEX_GROUPS, CLASSICAL_KEX_GROUPS):
+    usable: list[str] = []
+    for group in APPROVED_KEX_GROUPS.split(":"):
         try:
-            set_groups(grouplist)
+            set_groups(group)
         except (ssl.SSLError, ValueError) as exc:
-            failures.append(f"{grouplist!r}: {exc}")
+            failures.append(f"{group}: {exc}")
         else:
-            pinned = grouplist
-            break
-    if failures:
-        # None when nothing took: a pin that RAISED must never read back as a pin that took. (The
-        # former `# pragma: no cover` here is gone — these branches are driven by stand-in contexts
-        # in tests/test_tls_policy.py rather than left to an unusual OpenSSL build to exercise.)
-        # Once per process (BACKLOG #1131): a context is built per SMTP send, and a line per send
-        # is a line per mail, lock notices included. The build's OpenSSL does not change at runtime.
-        global _KEX_PIN_WARNED
-        if not _KEX_PIN_WARNED:
-            _KEX_PIN_WARNED = True
-            logger.warning(
-                "Could not pin TLS key-exchange groups (%s); pinned %r (logged once per process)",
-                "; ".join(failures),
-                pinned,
-            )
+            usable.append(group)
+    pinned: str | None = ":".join(usable) or None
+    if pinned is not None:
+        try:
+            set_groups(pinned)
+        except (ssl.SSLError, ValueError) as exc:
+            # None, though the last single-group probe may still be set: under-reporting a pin is
+            # the safe direction, and reporting one that RAISED is not.
+            failures.append(f"{pinned}: {exc}")
+            pinned = None
+    # (The former `# pragma: no cover` here is gone — these branches are driven by stand-in contexts
+    # in tests/test_tls_policy.py rather than left to an unusual OpenSSL build to exercise.)
+    # Once per process (BACKLOG #1131): a context is built per SMTP send, and a line per send is a
+    # line per mail, lock notices included. The build's OpenSSL does not change at runtime.
+    global _KEX_PIN_WARNED
+    if not _KEX_PIN_WARNED:
+        _KEX_PIN_WARNED = True
+        logger.warning(
+            "Could not pin all the approved TLS key-exchange groups (%s); pinned %r "
+            "(logged once per process)",
+            "; ".join(failures),
+            pinned,
+        )
     return pinned
 
 
@@ -2183,7 +2196,7 @@ def assert_ldap3_tls_suites(
                 has_own_ca=bool(ca_certs_data),
                 record_held_copy=False,
             )
-        harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+        harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
         _narrow_library_context(ctx, connector=connector, hop="the LDAPS TLS context")
         harden_cipher_suites(ctx, connector=connector)
         _hold_to_approved_list(ctx, connector=connector, hop="the LDAPS TLS context")
@@ -4091,7 +4104,7 @@ def build_smtp_tls_context(
         # Order is load-bearing: check_hostname must go False BEFORE verify_mode, or ssl raises.
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    harden_kex_groups(ctx)  # pin approved ECDHE groups where supported (ASVS 11.6.2)
+    harden_kex_groups(ctx)  # pin approved key-exchange groups where supported (ASVS 11.6.2)
     narrow_to_approved_suites(ctx)  # approved AEAD default (BACKLOG #300)
     harden_cipher_suites(ctx, connector=cell)  # assert forward secrecy (ASVS 12.1.2)
     if verify:  # nothing to strict-validate on the CERT_NONE path (ASVS 12.1.4)

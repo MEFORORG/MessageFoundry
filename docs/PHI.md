@@ -1682,27 +1682,33 @@ and *Proposed* until 2026-10-10 (BACKLOG #1133).
 pin is INERT until Python 3.15]` (ASVS 11.6.2).** Every TLS context the engine
 builds — the API/WebSocket listener ([api/tls.py](../messagefoundry/api/tls.py)) and the per-connection
 MLLP server/client contexts ([transports/mllp.py](../messagefoundry/transports/mllp.py)) — enforces a
-**TLS 1.2+ floor**, which constrains 1.2 to **(EC)DHE** key exchange and makes 1.3 ECDHE-only: forward-
-secret key establishment, never static RSA/DH. **That floor is the enforced control.** Two further
+**TLS 1.2+ floor** together with cipher-suite controls (`narrow_to_approved_suites` and
+`harden_cipher_suites`, and the `tls_ciphers` validation below) that admit only **(EC)DHE** suites at
+TLS 1.2; TLS 1.3 has no static-key exchange. The floor alone does not exclude static-RSA suites at
+TLS 1.2, so **the floor and the cipher-suite controls together are the enforced control** for
+forward-secret key establishment. Two further
 controls in [config/tls_policy.py](../messagefoundry/config/tls_policy.py) address the *parameters* — and
 only the second of them actually takes effect on today's interpreters:
 
 - **Approved groups are *inherited*, not pinned — corrected 2026-07-29.** Built contexts call
   `harden_kex_groups`, which pins the approved groups `SecP384r1MLKEM1024:X25519MLKEM768:secp384r1`
-  (hybrid ML-KEM first, then P-384; `secp384r1` alone where the linked OpenSSL predates 3.5) via
+  (hybrid ML-KEM first, then P-384; the subset the linked OpenSSL accepts where it lacks one) via
   `SSLContext.set_groups` — an API that lands in **Python 3.15**. This bullet previously said "≥ 3.13",
   and the practical effect of the error is that on every interpreter this project currently runs on
   (measured: 3.14.7 / OpenSSL 3.5.7) the helper pins **nothing** and every built context inherits
   OpenSSL's default group list. Every group in that default is forward-secret, but it is **not the
-  approved list**. This is the one place the measured groups are stated. Measured on OpenSSL 3.5.7
-  against the real API context, with TLS 1.3 handshakes offering one group each, it accepts at least
-  `X25519`, `prime256v1`, `ffdhe2048` (a 2048-bit finite-field group; RFC 7919 estimates its
-  symmetric-equivalent strength at 103 bits, below the 192 bits of P-384), `ffdhe3072` and `secp521r1`, all outside the approved list
-  (`tests/test_api_tls.py`, `test_which_kex_groups_the_built_context_actually_accepts`). It
-  negotiates the hybrid `X25519MLKEM768` with a client that offers it, so post-quantum key exchange
-  comes from OpenSSL 3.5's default alone, and it refuses the CNSA hybrid `SecP384r1MLKEM1024`, which
-  only the pin would offer (`tests/test_tls_hybrid_kex.py`). An OpenSSL older than 3.5 has no hybrid
-  group in its default. `harden_kex_groups` now **returns the list it actually pinned** — `None`
+  approved list**. This is the one place the measured groups are stated. Measured on 2026-12-04 on
+  OpenSSL 3.5.7 against the real API context, with TLS 1.3 handshakes offering one group each, it
+  accepted at least `X25519`, `prime256v1`, `ffdhe2048` (a 2048-bit finite-field group; RFC 7919
+  estimates its symmetric-equivalent strength at 103 bits, below the 192 bits of P-384), `ffdhe3072`
+  and `secp521r1`, all outside the approved list. `tests/test_api_tls.py`,
+  `test_which_kex_groups_the_built_context_actually_accepts`, re-runs those probes but asserts only
+  that at least one non-approved group gets in, so this list can go stale while it stays green. The
+  context negotiates the hybrid `X25519MLKEM768` with a client that offers it, so post-quantum key
+  exchange comes from OpenSSL 3.5's default alone, and it refuses the CNSA hybrid
+  `SecP384r1MLKEM1024`, which only the pin would offer; `tests/test_tls_hybrid_kex.py` asserts both,
+  and skips where the interpreter or the `openssl` CLI predates 3.5. An OpenSSL older than 3.5 has
+  no hybrid group in its default. `harden_kex_groups` now **returns the list it actually pinned** — `None`
   today — and `tests/test_tls_policy.py` asserts that `None` under the strict 3.15 expected-failure
   mark, so on the first interpreter with the API the test reports an expected failure, the signal
   to re-derive this bullet.

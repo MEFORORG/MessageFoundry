@@ -21,7 +21,6 @@ from messagefoundry.config.tls_policy import (
     _APPROVED_TLS_SUITES,
     _MIN_TLS_STRENGTH_BITS,
     APPROVED_KEX_GROUPS,
-    CLASSICAL_KEX_GROUPS,
     SYSTEM_TRUST_ANCHOR,
     TLS_REVOCATION_ATTESTED_ENV,
     HopDisposition,
@@ -225,32 +224,43 @@ def test_a_pin_that_raises_reports_nothing_pinned() -> None:
     assert harden_kex_groups(_Rejecting()) is None  # type: ignore[arg-type]
 
 
-def test_an_openssl_without_the_hybrids_gets_the_classical_pin() -> None:
-    """An OpenSSL older than 3.5 refuses the whole group list over the hybrid names it does not know.
-    The helper must then pin ``CLASSICAL_KEX_GROUPS`` and report that, not fall back to OpenSSL's
-    wider default. Mutation: drop the fallback loop. Red: the stand-in records one rejected call and
-    the helper returns ``None``."""
+class _KnowsOnly:
+    """A stand-in ``set_groups`` that accepts a list only when every name in it is in ``known``."""
 
-    class _NoHybrids:
-        def __init__(self) -> None:
-            self.pinned: list[str] = []
+    def __init__(self, known: set[str]) -> None:
+        self.known = known
+        self.pinned: list[str] = []
 
-        def set_groups(self, grouplist: str) -> None:
-            if "MLKEM" in grouplist:
-                raise ssl.SSLError("unknown group name")
-            self.pinned.append(grouplist)
+    def set_groups(self, grouplist: str) -> None:
+        if not set(grouplist.split(":")) <= self.known:
+            raise ssl.SSLError("unknown group name")
+        self.pinned.append(grouplist)
 
-    ctx = _NoHybrids()
-    assert harden_kex_groups(ctx) == CLASSICAL_KEX_GROUPS  # type: ignore[arg-type]
-    assert ctx.pinned == [CLASSICAL_KEX_GROUPS]
+
+@pytest.mark.parametrize(
+    ("known", "expected"),
+    [
+        ({"secp384r1"}, "secp384r1"),  # an OpenSSL older than 3.5: no hybrid name at all
+        ({"SecP384r1MLKEM1024", "secp384r1"}, "SecP384r1MLKEM1024:secp384r1"),  # no X25519 hybrid
+    ],
+)
+def test_an_openssl_missing_a_group_gets_the_subset_it_knows(
+    known: set[str], expected: str
+) -> None:
+    """One unknown name refuses the whole list, so the helper pins each approved group the linked
+    OpenSSL accepts, in order, and reports that subset rather than leaving OpenSSL's wider default.
+    The second row is why it is per group: an all-or-nothing fallback would drop the CNSA hybrid
+    along with the one this OpenSSL lacks. Mutation: return ``None`` after the full list fails.
+    Red: both rows."""
+    ctx = _KnowsOnly(known)
+    assert harden_kex_groups(ctx) == expected  # type: ignore[arg-type]
+    assert ctx.pinned[-1] == expected, "the reported subset is not the list the context ended on"
 
 
 def test_approved_groups_put_a_hybrid_ml_kem_group_first() -> None:
     """The approved list leads with the hybrid ML-KEM groups (NSA PP-26-4956), so an edit that drops
     them, or moves a classical group ahead of them, turns this red."""
-    groups = APPROVED_KEX_GROUPS.split(":")
-    assert groups == ["SecP384r1MLKEM1024", "X25519MLKEM768", "secp384r1"]
-    assert CLASSICAL_KEX_GROUPS == "secp384r1"  # the fallback is never a group outside the list
+    assert APPROVED_KEX_GROUPS.split(":") == ["SecP384r1MLKEM1024", "X25519MLKEM768", "secp384r1"]
 
 
 # --- kex_groups_report: report-only KEX read-out (#338, ASVS 11.6.2) ----------------------------
