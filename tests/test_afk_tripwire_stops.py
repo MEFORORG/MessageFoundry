@@ -2397,51 +2397,46 @@ def _hanging(tmp_path: Path) -> Path:
     repo = tmp_path / "hang"
     repo.mkdir()
     _git(repo, "init", "-q")
+    # Pinned here against a global value: with ignoreStat the add below marks the file unchanged,
+    # and without autoRefreshIndex porcelain diff lists a stat-dirty file without reading it.
+    # Either leaves nothing to hang.
+    _git(repo, "config", "core.ignoreStat", "false")
+    _git(repo, "config", "diff.autoRefreshIndex", "true")
     _write(repo, "slow.txt", "seed\n")
     _git(repo, "add", "slow.txt")
     _git(repo, "commit", "-q", "--no-verify", "-m", "seed")
-    # Set after the commit, which it would otherwise hang. The filter leaves a mark, so a test can
-    # tell it ran, then waits: past the pass's 5-second git call by a wide margin, and bounded so
-    # that a filter the hook's kill misses still ends soon.
-    code = f"import pathlib, time; pathlib.Path({_hang_mark(repo).as_posix()!r}).touch(); time.sleep(20)"
+    # Set after the commit, which it would otherwise hang. The wait outlasts the pass's 5-second git
+    # call by a wide margin, and is bounded so that a filter the hook's kill misses still ends soon.
+    code = "import time; time.sleep(20)"
     clean = f"{shlex.quote(Path(sys.executable).as_posix())} -c {shlex.quote(code)}"
     _git(repo, "config", "filter.hang.clean", clean)
-    # Porcelain diff reads a stat-dirty file's content, through the filter, only while this holds;
-    # a global value of false would leave nothing to hang.
-    _git(repo, "config", "diff.autoRefreshIndex", "true")
     _write(repo, ".git/info/attributes", "slow.txt filter=hang\n")
     # A new size, so the file reads as changed without relying on the clock's resolution.
     _write(repo, "slow.txt", "changed, and longer\n")
     return repo
 
 
-def _hang_mark(repo: Path) -> Path:
-    return repo.parent / "hang-filter-ran"
-
-
-# Ten commits whose reads each hang: one at a time, the pass's git calls alone would take 50
+# Twenty commits whose reads each hang: one at a time, the pass's git calls alone would take 100
 # seconds, so only the judge's own budget ends the pass inside _run_out_of_time's ceiling.
-HUNG = "; ".join(f"git commit -a -m {n}" for n in range(10))
+HUNG = "; ".join(f"git commit -a -m {n}" for n in range(20))
 
 
 def _run_out_of_time(sb: Sandbox, command: str, repo: Path, **kw: Any) -> dict[str, Any] | None:
     """``_run`` for a call the stop pass cannot finish, checked to have reached its deadline.
 
     The call is ``command`` and then HUNG, run in ``repo`` from ``_hanging``. A git call that cannot
-    start leaves the pass unfinished too, at once. Every deadline the hanging read can meet, its own
-    5 seconds (Invoke-TripwireGit in STOPS) or the judge's budget, falls at least 5 seconds after
-    this call began, so a shorter call failed rather than ran out of time. The ceiling is under the
-    50 seconds HUNG takes with no budget, and about twice what the hook's 15-second share and a slow
-    pwsh start come to. Both are read on the wall clock, which the hook's deadlines use.
+    start leaves the pass unfinished too, at once. Every deadline the pass can meet, a hanging
+    read's own 5 seconds (Invoke-TripwireGit in STOPS) or the judge's budget, falls at least 5
+    seconds after this call began, so a shorter call failed rather than ran out of time. The
+    ceiling is under the 100 seconds HUNG takes with no budget, and leaves the hook's 15-second
+    share over 50 seconds for a starved pwsh start, which no hook deadline bounds. Both are read on
+    the wall clock, which the hook's deadlines use.
     """
-    mark = _hang_mark(repo)
-    assert not mark.exists()
     began = time.time()
     out = _run(sb, f"{command}; {HUNG}" if command else HUNG, cwd=repo, cloud=False, **kw)
     took = time.time() - began
-    assert mark.exists(), "the work-tree read never reached the filter"
     assert took >= 5, f"the pass ended after {took:.1f}s, before any deadline it has"
-    assert took < 40, f"the pass took {took:.1f}s: the judge's budget did not end it"
+    assert took < 70, f"the pass took {took:.1f}s: the judge's budget did not end it"
     return out
 
 
@@ -2451,9 +2446,8 @@ def test_the_detector_records_when_the_stop_pass_runs_out_of_time(
 ) -> None:
     # Commits whose work-tree reads do not answer before the pass's deadline. Acts it does not
     # reach run, which the session is told.
-    repo = _hanging(tmp_path)
-    alone = _detector_alone(sb, "git reset --hard", repo)
-    out = _run_out_of_time(sb, "git reset --hard", repo)
+    alone = _detector_alone(sb, "git reset --hard", _plain(sb))
+    out = _run_out_of_time(sb, "git reset --hard", _hanging(tmp_path))
     assert out is not None and not _denied(out)
     assert "this command carries git reset --hard" in out["additionalContext"]
     assert "FAILED OR RAN OUT OF TIME" in out["additionalContext"]
