@@ -15,6 +15,7 @@ on the deny/allow decision, so the contract under test is the one Claude Code ac
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import json
@@ -1347,9 +1348,10 @@ def test_a_config_write_to_a_disarm_key_still_denies(
 # isolates this change as the cause rather than asserting it.
 
 
-#: Seconds one fixture ``git`` call may take before it is reported as a stalled spawn. A DIAGNOSTIC sited
-#: below the 300s per-test bound the ``hijack_repo`` tests carry, the way ``GATE_TIMEOUT_S`` is; a test
-#: left at the suite's 60s or 120s bound gets no label from it. With ``--timeout-method=thread`` pytest's
+#: Seconds one ``git`` call may take before it is reported as a stalled spawn. A DIAGNOSTIC, below the
+#: 300s per-test bound the ``hijack_repo`` tests carry; it is NOT a guarantee to fire first, since a
+#: test's gate launches draw on the same 300s, and a test left at the suite's 60s or 120s bound gets
+#: no label from it at all. With ``--timeout-method=thread`` pytest's
 #: own expiry ends the xdist worker with ``os._exit``, so the run reports ``node down: Not properly
 #: terminated`` and names no phase at all -- which is all main run 47213267249 left to read. These calls
 #: are a few milliseconds each; the value only has to clear a runner-wide stall, and the one read from
@@ -1358,18 +1360,37 @@ GIT_TIMEOUT_S = 150
 
 
 def _git(where: Path, *args: str) -> None:
+    """Run ``git`` in ``where``; a stall or a non-zero exit fails with a message naming the call.
+
+    Popen rather than ``subprocess.run(timeout=)``: after its timeout, ``run`` kills only the direct
+    child and then reads the pipes with NO bound, so on Windows a grandchild still holding them (the
+    real git behind Git for Windows' ``cmd\\git.exe`` launcher, or the ``git reset`` that
+    ``worktree add`` spawns) blocks it forever and the label never prints. The whole tree is killed
+    first, as ``_gate_stdout_in_console`` does, and the post-kill read is bounded.
+    """
+    call = f"`git {' '.join(args)}`"
+    proc = subprocess.Popen(
+        ["git", *args], cwd=where, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
     try:
-        subprocess.run(
-            ["git", *args], cwd=where, check=True, capture_output=True, timeout=GIT_TIMEOUT_S
-        )
+        _, stderr = proc.communicate(timeout=GIT_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=30
+            )
+        proc.kill()
+        # The label below is the point; a pipe a stray grandchild still holds is not.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.communicate(timeout=10)
         raise AssertionError(
-            f"GIT SPAWN STALLED: `git {' '.join(args)}` did not return in {GIT_TIMEOUT_S}s. "
-            "No gate logic ran; this is runner contention, not a gate verdict."
+            f"GIT SPAWN STALLED: {call} did not return in {GIT_TIMEOUT_S}s. A git process that "
+            "never returned, NOT a gate verdict: no gate logic ran."
         ) from exc
-    except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr.decode(errors="replace").strip()
-        raise AssertionError(f"`git {' '.join(args)}` exited {exc.returncode}: {stderr}") from exc
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"{call} exited {proc.returncode}: {stderr.decode(errors='replace').strip()}"
+        )
 
 
 def _committed_repo(where: Path) -> Callable[..., None]:
@@ -1387,6 +1408,8 @@ def _committed_repo(where: Path) -> Callable[..., None]:
     # tests/test_coord_cloud_refusal.py's template, PR 2434.
     git("config", "maintenance.auto", "false")
     git("config", "gc.auto", "0")
+    # A global commit.gpgsign would block the commit below on a signing prompt.
+    git("config", "commit.gpgsign", "false")
     (where / "f.txt").write_text("one\n", encoding="utf-8")
     git("add", "f.txt")
     git("commit", "-qm", "one")
@@ -1473,15 +1496,17 @@ def hijack_repo(tmp_path: Path, _hijack_template: Path) -> HijackRepo:
     primary, mine, victim = (tmp_path / name for name in _HIJACK_NAMES)
     _git(primary, "worktree", "repair", str(mine), str(victim))
     # File reads, not spawns, in BOTH directions: each copied tree must link to the COPIED primary,
-    # and each of the copied primary's registrations to a COPIED tree. A link is joined to the
+    # and the copied primary's registrations to exactly the two COPIED trees. A link is joined to the
     # directory holding it, so a relative one (worktree.useRelativePaths) resolves where git reads it.
-    copy_root = tmp_path.resolve()
     for tree in (mine, victim):
         link = (tree / ".git").read_text(encoding="utf-8").removeprefix("gitdir:").strip()
         assert (tree / link).resolve().is_relative_to(primary.resolve()), f"{tree} links to {link}"
-    for reg in (primary / ".git" / "worktrees").glob("*/gitdir"):
-        named = reg.read_text(encoding="utf-8").strip()
-        assert (reg.parent / named).resolve().is_relative_to(copy_root), f"{reg} names {named}"
+    named = {
+        (reg.parent / reg.read_text(encoding="utf-8").strip()).resolve()
+        for reg in (primary / ".git" / "worktrees").glob("*/gitdir")
+    }
+    # Exactly the two copied trees, so an empty registry cannot pass vacuously.
+    assert named == {(tree / ".git").resolve() for tree in (mine, victim)}, named
     return HijackRepo(primary=primary, mine=mine, victim=victim)
 
 
@@ -2173,9 +2198,7 @@ def test_a_destination_branch_behind_a_soft_hyphen_is_not_read_as_a_flag(
     found no destination, and allowed the switch of another session's worktree."""
     _require_culture_premise()
     branch = f"{SOFT_HYPHEN}-feat"
-    subprocess.run(
-        ["git", "branch", branch], cwd=hijack_repo.primary, check=True, capture_output=True
-    )
+    _git(hijack_repo.primary, "branch", branch)
     payload = bash(f'git -C "{hijack_repo.victim}" checkout {branch}', cwd=hijack_repo.mine)
     assert_denied(run_gate(payload, hijack_repos_file))
     control = _rebuilt_gate(
@@ -2239,7 +2262,7 @@ def test_a_reset_target_behind_a_soft_hyphen_still_moves_the_primary_s_head(
     as a flag or as `--`, so the reset was classed as moving no HEAD and `--git-dir=<primary>/.git`
     from outside was allowed."""
     _require_culture_premise()
-    subprocess.run(["git", "branch", ref], cwd=hijack_repo.primary, check=True, capture_output=True)
+    _git(hijack_repo.primary, "branch", ref)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     git_dir = hijack_repo.primary / ".git"
@@ -2457,12 +2480,7 @@ def test_every_reading_of_the_destination_scan_is_judged(
     """Class A's destination scanner, the same two readings as rule 3d's victim scan."""
     _require_culture_premise()
     if branch:
-        subprocess.run(
-            ["git", "update-ref", f"refs/heads/{branch}", "HEAD"],
-            cwd=hijack_repo.primary,
-            check=True,
-            capture_output=True,
-        )
+        _git(hijack_repo.primary, "update-ref", f"refs/heads/{branch}", "HEAD")
     cmd = f'git -C "{hijack_repo.victim}" checkout {args}'
     assert_denied(run_gate(bash(cmd, cwd=hijack_repo.mine), hijack_repos_file))
 
