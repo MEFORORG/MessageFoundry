@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from messagefoundry.config.models import ConnectorType
+from messagefoundry.config.models import ConnectorType, Priority
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import ConnectionSpec, Registry, build_outbound_connection
 from messagefoundry.pipeline import wiring_runner
@@ -155,11 +155,33 @@ async def test_a_deployed_outbound_still_asks_the_gate(
 async def test_a_stop_of_an_unknown_outbound_is_a_key_error(
     store: MessageStore, tmp_path: Path
 ) -> None:
+    """On a passive DR box the DR check read an unknown name as a deployed outbound and answered it
+    parked. Red before #6780: DrParkedError."""
     runner = _runner(_registry(tmp_path), store)
     await runner.start()
     try:
+        runner._dr_standby = Priority.CRITICAL  # passive: a standby threshold and no run one
+        assert runner._dr_passive  # control
         with pytest.raises(KeyError):
             await runner.stop_outbound("OB_NOT_DECLARED")
+    finally:
+        runner._dr_standby = None
+        await runner.stop()
+
+
+async def test_an_operator_stopped_lane_set_not_deployed_still_counts_as_held(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """A not-deployed lane's rows cannot deliver whoever paused it, so a DR release's drain counts
+    them as held even though #6783 leaves the operator's stop unmarked."""
+    runner = _runner(_registry(tmp_path), store)
+    await runner.start()
+    try:
+        await runner.stop_outbound(_OUT)
+        assert _OUT not in runner.engine_parked_outbounds()  # control: an operator pause
+        await runner.reload(_registry(tmp_path, deployed=False))
+        assert _OUT not in runner._gate_parked
+        assert _OUT in runner.engine_parked_outbounds()
     finally:
         await runner.stop()
 

@@ -5264,8 +5264,8 @@ class RegistryRunner:
         stop half, so the lane keeps the state it had. Delivery on such a node is already gated on
         leadership, and its graph is coming down. So is a name that is not a declared, deployed
         outbound (:meth:`_require_startable_outbound`, BACKLOG #6780): no start half could follow,
-        so the stop half would only turn an engine park into an operator pause, and the gate would
-        probe the log for nothing."""
+        so the gate would probe the log, clear the latch or page, for a restart that could only
+        fail."""
         async with self._reload_lock:
             self._require_owned_destination(name)
             self._require_running(name)
@@ -5580,14 +5580,31 @@ class RegistryRunner:
 
     def engine_parked_outbounds(self) -> frozenset[str]:
         """The outbounds the ENGINE holds down by design: those the DR run-profile parks, those an
-        ``auto_start=False`` or ``deployed=False`` gate parks, and those the calendar parks outside
-        their window (:attr:`_schedule_parked`). Their PENDING rows cannot deliver until a reload,
-        an operator start or the window's open lifts the park, so a drain that waits for the queue
-        to empty leaves them out (vault BACKLOG #3067). The calendar's park was left out, and a DR
-        release then waited out its whole drain bound on a closed window's rows and recorded them
-        as not drained (BACKLOG #6781). An OPERATOR pause is not included."""
+        ``auto_start=False`` gate parks, every ``deployed=False`` one, and those the calendar
+        parked whose window is still closed (:attr:`_schedule_parked`). Their PENDING rows cannot
+        deliver until a reload, an operator start or the window's open lifts the park, so a drain
+        that waits for the queue to empty leaves them out (vault BACKLOG #3067). The calendar's
+        park was left out, and a DR release then waited out its whole drain bound on a closed
+        window's rows and recorded them as not drained (BACKLOG #6781). A calendar park whose
+        window has opened is not counted: the scheduler's next tick resumes it. ``deployed=False``
+        is read from the graph, not from the park marker, since an operator stop keeps the marker
+        off (BACKLOG #6783) and no start can deliver such a lane's rows. An OPERATOR pause of a
+        deployed lane is not included."""
         dr_parked = {n for (kind, n) in self._filtered if kind == "outbound"}
-        return frozenset(self._gate_parked | self._schedule_parked | dr_parked)
+        undeployed = {n for n, oc in self.registry.outbound.items() if not oc.deployed}
+        return frozenset(self._gate_parked | self._calendar_held() | undeployed | dr_parked)
+
+    def _calendar_held(self) -> set[str]:
+        """The calendar-parked outbounds whose window is still closed, for
+        :meth:`engine_parked_outbounds`. A lane whose schedule a reload removed stays held: its
+        resume waits on a reload (:meth:`_resume_unscheduled_outbound`)."""
+        now = self._schedule_clock()
+        held: set[str] = set()
+        for name in self._schedule_parked:
+            oc = self.registry.outbound.get(name)
+            if oc is None or oc.schedule is None or not oc.schedule.is_active(now):
+                held.add(name)
+        return held
 
     def _dr_park_outbound(self, name: str, *, live: bool) -> None:
         """Park a lane the DR run-profile leaves without a connector (vault BACKLOG #3067).
@@ -8547,8 +8564,11 @@ class RegistryRunner:
             # promoted again. The closes join the detached closes the budgeted wait below bounds,
             # and one still running then is abandoned like them, for the next SHUTDOWN to cancel.
             # One task each, so a hung close does not keep the others from closing in the budget.
-            for item in self._destinations.items():
-                self._close_retired([item], what="connector the demotion closed")
+            # Popped as each is handed over, so a teardown cut off below leaves no connector for
+            # the next teardown to close a second time beside a close still running.
+            while self._destinations:
+                item = self._destinations.popitem()
+                self._close_retired([item], what="connector", context="demotion")
         else:
             for connector in self._destinations.values():
                 await connector.aclose()
@@ -10062,9 +10082,11 @@ class RegistryRunner:
         retired: list[tuple[str, DestinationConnector]],
         *,
         what: str = "replaced connector",
+        context: str = "reload",
     ) -> asyncio.Task[list[tuple[str, str]]]:
         """Close ``retired`` in order, in a task of their own, and return it; its result is the
-        closes that failed (:meth:`_close_replaced`, which ``what`` is passed to). Synchronous, so
+        closes that failed (:meth:`_close_replaced`, which ``what`` and ``context`` are passed
+        to). Synchronous, so
         nothing can cut a reload off between its commit and the closes being owned (BACKLOG
         #5755). The task joins the detached lookup-executor closes, so :meth:`_teardown_body` waits
         for it: under DEMOTE within its budget, under SHUTDOWN with no bound, so a retired close
@@ -10075,7 +10097,7 @@ class RegistryRunner:
         async def close_all() -> list[tuple[str, str]]:
             failures: list[tuple[str, str]] = []
             for name, connector in retired:
-                await self._close_replaced(name, connector, failures, what=what)
+                await self._close_replaced(name, connector, failures, what=what, context=context)
             return failures
 
         task = asyncio.create_task(close_all())
@@ -10095,6 +10117,7 @@ class RegistryRunner:
         failures: list[tuple[str, str]],
         *,
         what: str = "replaced connector",
+        context: str = "reload",
     ) -> None:
         """Close the connector a reload has just taken out of ``name``'s lane, whether a rebuild
         swapped it out or a not-deployed, ``auto_start`` or DR park retired it. A close that raises
@@ -10106,12 +10129,14 @@ class RegistryRunner:
         (:meth:`_connector_retired`, BACKLOG #5718).
 
         ``what`` names the connector in the WARNING, so the connector an abandoned DR-park build
-        made, which no lane ever held, is not logged as a replaced one (PR 3012 open finding 9)."""
+        made, which no lane ever held, is not logged as a replaced one (PR 3012 open finding 9).
+        ``context`` leads the WARNING: ``reload``, or ``demotion`` for a DEMOTE teardown's close
+        (BACKLOG #6782)."""
         try:
             await replaced.aclose()
         except Exception as exc:  # noqa: BLE001 - a connector's close can fail in any way; logged
             reason = safe_exc(exc)
-            log.warning("reload: outbound %r: closing the %s failed: %s", name, what, reason)
+            log.warning("%s: outbound %r: closing the %s failed: %s", context, name, what, reason)
             failures.append((name, reason))
 
     # --- atomic reload (quiesce-and-swap) ------------------------------------
