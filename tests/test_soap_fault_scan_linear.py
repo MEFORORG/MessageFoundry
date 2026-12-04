@@ -31,12 +31,15 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import math
 import random
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from typing import Any
+from contextlib import contextmanager, nullcontext
+from functools import partial
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -1160,8 +1163,8 @@ def test_random_replies_yield_the_reference_reading() -> None:
 
 #: The CPU-time ratio between an input four times as long and the base one. A linear scan gives
 #: about 4 and a quadratic one about 16, so 8 splits them with room for noise either way. The same
-#: line and attempt rule as tests/test_ad_group_dn_only.py, but read on the thread CPU clock where
-#: that module still reads the wall clock; :func:`_attempt_ratio` says why.
+#: line and attempt rule as tests/test_ad_group_dn_only.py, read on the thread CPU clock;
+#: :func:`_attempt_ratio` says why.
 _MAX_LINEAR_RATIO = 8.0
 
 #: Replies shaped to make the old tails rescan: many start tags, none of them closed. ``long-prefixes``,
@@ -1237,70 +1240,157 @@ def _collector_off() -> Iterator[None]:
             gc.enable()
 
 
-def _attempt_ratio(scan: Callable[[str], object], small: str, large: str) -> float:
-    """One reading: CPU seconds per call on ``large`` over those on ``small``, on the calling
-    thread's clock, with the collector off.
+#: The least time one arm's run in a pass is sized to take: about six ticks of the Windows thread
+#: clock, which moves in 15.625 ms ticks. :func:`lockstep_thread_cpu` times a run whole, so its
+#: charge is off by about a tick, or by several where the thread is preempted; a run shorter than a
+#: tick is charged a whole tick or none. The same sizing as tests/test_redaction_structured_shapes.py
+#: (BACKLOG #4899).
+_RUN_SECONDS = 0.1
 
-    **The thread CPU clock, not the wall clock (BACKLOG #4773).** The wall-clock minimum this
-    replaced read the old patterns under the line on loaded hosted runners while the thread clock,
-    recorded beside it, read them far over it: 7.93x beside 13.846 (windows-2022, run 45705936073)
-    and 17.10x, 7.62x beside 18.476 (windows-2025, run 46206999416). A host that takes the core
-    away charges this clock nothing, so that kind of load does not bias the ratio. On Windows it
-    still widens the spread, because the clock there charges whole ticks to whichever thread holds
-    the core; the control's docstring gives the readings.
+#: Passes per reading. Each runs both arms for at least :data:`_RUN_SECONDS`, so a reading samples
+#: at least this many runs of each arm. Six rather than three because, in one process beside 12
+#: spinners pinned to the same four cores of one Windows workstation (2026-12-03), with runs sized
+#: as above, the control's lowest reading was 12.25x (``faultcode-start-tags``, ``k`` 4,000) and
+#: 13.11x (``unterminated-value-tags``, ``k`` 16,000) over 20 attempts per shape at six passes,
+#: against 9.00x and 9.35x over 30 attempts per shape at three. The control's docstring gives the
+#: readings of whole test runs.
+_PASSES = 6
 
-    Sampled by :func:`lockstep_thread_cpu`, whose docstring gives its limits; the small arm runs
-    the length ratio's worth of calls a pass, as :func:`_growth_between` in tests/_growth.py does."""
+
+class _Reading(NamedTuple):
+    """One attempt: the thread CPU ratio, which is the verdict, and the wall-clock ratio over the
+    same calls, recorded beside it so a low reading can be traced to its cause."""
+
+    cpu: float
+    wall: float
+
+
+def _calls_per_run(work: Callable[[], object]) -> int:
+    """How many calls of ``work`` make a run of :data:`_RUN_SECONDS`, from the least wall time one
+    call took over calls made until :data:`_RUN_SECONDS` of wall time has passed; at least one
+    call, which also warms it. The least, because load only ever adds wall time. The same rule as
+    ``_calls_per_run`` in tests/test_redaction_structured_shapes.py."""
+    best = math.inf
+    began = time.perf_counter()
+    while True:
+        started = time.perf_counter()
+        work()
+        finished = time.perf_counter()
+        best = min(best, finished - started)
+        if finished - began >= _RUN_SECONDS:
+            return max(1, math.ceil(_RUN_SECONDS / max(best, 1e-6)))
+
+
+def _attempt_ratio(scan: Callable[[str], object], small: str, large: str) -> _Reading:
+    """One attempt: seconds per call on ``large`` over those on ``small``, with the collector off,
+    on the calling thread's CPU clock and, over the same calls, on the wall clock.
+
+    **The thread CPU clock is the verdict, not the wall clock (BACKLOG #4773).** A host that takes
+    the core away charges this clock nothing. The wall-clock form this replaced read the old
+    patterns under the line on loaded hosted runners; BACKLOG #4773 records the runs and the
+    thread-clock readings an earlier sampler took beside them. The wall ratio is kept beside the
+    verdict so the next low reading shows which clock moved: a low CPU reading beside a high wall
+    one, or the reverse.
+
+    Sampled by :func:`lockstep_thread_cpu`, whose docstring gives its limits. Each arm's span is
+    sized by :func:`_calls_per_run`, so both arms take about the same stretch of each pass and
+    every run spans several ticks of the Windows thread clock. Every pass runs each arm its span
+    of calls, so the pass count cancels out of the wall ratio."""
+    texts = {"small": small, "large": large}
+    wall = dict.fromkeys(texts, 0.0)
+
+    def timed(name: str) -> Callable[[], None]:
+        def call() -> None:
+            start = time.perf_counter()
+            scan(texts[name])
+            wall[name] += time.perf_counter() - start
+
+        return call
+
     with _collector_off():
+        spans = {name: _calls_per_run(partial(scan, text)) for name, text in texts.items()}
         per_call = lockstep_thread_cpu(
-            {"small": lambda: scan(small), "large": lambda: scan(large)},
-            spans={"small": round(len(large) / len(small))},
-            min_passes=3,
+            {name: timed(name) for name in texts}, spans=spans, min_passes=_PASSES
         )
-    return per_call["large"] / per_call["small"]
+    return _Reading(
+        cpu=per_call["large"] / per_call["small"],
+        wall=(wall["large"] / spans["large"]) / (wall["small"] / spans["small"]),
+    )
 
 
 def _scaling_ratios(
     scan: Callable[[str], object], make: Callable[[int], str], k: int
-) -> list[float]:
+) -> list[_Reading]:
     """:func:`_attempt_ratio` for a ``4 * k`` reply over a ``k`` one, re-measured up to three times
-    while a reading is at or over the line, so one noisy reading cannot fake a curve. The lowest is
-    the verdict for both the linear checks and the control."""
+    while a CPU reading is at or over the line, so one noisy reading cannot fake a curve. The
+    lowest CPU reading is the verdict for both the linear checks and the control."""
     small, large = make(k), make(4 * k)
-    readings: list[float] = []
+    readings: list[_Reading] = []
     for _ in range(3):
         readings.append(_attempt_ratio(scan, small, large))
-        if readings[-1] < _MAX_LINEAR_RATIO:
+        if readings[-1].cpu < _MAX_LINEAR_RATIO:
             break
     return readings
 
 
-def _attempts(readings: list[float]) -> str:
-    return "attempts: " + ", ".join(f"{reading:.2f}x" for reading in readings)
+def _attempts(readings: list[_Reading]) -> str:
+    """Every attempt's CPU reading, then the wall readings over the same calls."""
+    cpu = ", ".join(f"{reading.cpu:.2f}x" for reading in readings)
+    wall = ", ".join(f"{reading.wall:.2f}x" for reading in readings)
+    return f"attempts: {cpu}; wall clock over the same calls: {wall}"
+
+
+def _joined(values: list[float]) -> str:
+    return ",".join(f"{value:.3f}" for value in values)
+
+
+def _record(record_property: Callable[[str, object], None], readings: list[_Reading]) -> None:
+    """Both instruments' readings into this test's junit properties, as ``cpu_ratios`` and
+    ``wall_ratios``, before the test asserts, so a hosted leg keeps what it read, pass or fail."""
+    record_property("cpu_ratios", _joined([reading.cpu for reading in readings]))
+    record_property("wall_ratios", _joined([reading.wall for reading in readings]))
 
 
 def _classify_2xx(body: str) -> object:
     return _classify_soap(200, body)
 
 
+#: record_property warns that <properties> inside a <testcase> is outside the xunit2 schema, the
+#: default family. pytest writes them there all the same, which is where the readings are wanted.
+_RECORD_PROPERTY_WARNING = "ignore:record_property is incompatible:pytest.PytestWarning"
+
+#: The per-test watchdog for the two timing tests, above the suite's 60 s. Each attempt spends
+#: about 1.5 to 4 s of CPU (:data:`_RUN_SECONDS` and :data:`_PASSES`), and a passing control takes
+#: all three. Beside 12 spinners pinned to its four cores, on a workstation whose 32 cores other
+#: work held at 100% at the time, 4 of 11 runs of four pytest workers each (2026-12-03) had the
+#: ``unterminated-value-tags`` control killed at 60 s, with no reading taken. It is a hang guard,
+#: not a speed bound, so it sits well above that.
+_TIMING_TEST_TIMEOUT_SECONDS = 180
+
+
+@pytest.mark.timeout(_TIMING_TEST_TIMEOUT_SECONDS)
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
 @pytest.mark.parametrize(
     "make", list(_PATHOLOGICAL_REPLIES.values()), ids=list(_PATHOLOGICAL_REPLIES)
 )
-def test_a_pathological_reply_is_classified_in_linear_time(make: Callable[[int], str]) -> None:
+def test_a_pathological_reply_is_classified_in_linear_time(
+    make: Callable[[int], str], record_property: Callable[[str, object], None]
+) -> None:
     """The whole 2xx classification, every regex in it, on a reply up to 400,000 characters. Each
     shape is first shown to read as a fault, so the timing covers the fault-code extraction rather
-    than a fault-less fall-through to the status."""
+    than a fault-less fall-through to the status. Its readings go into the junit file as the
+    control's do, so a hosted leg records the margin under the line as well as over it."""
     assert isinstance(_classify_2xx(make(1_000)), NegativeAckError)
     readings = _scaling_ratios(_classify_2xx, make, 100_000)
-    ratio = min(readings)
+    _record(record_property, readings)
+    ratio = min(reading.cpu for reading in readings)
     assert ratio < _MAX_LINEAR_RATIO, (
         f"4x the reply took {ratio:.2f}x the CPU time ({_attempts(readings)})"
     )
 
 
-# record_property warns that <properties> inside a <testcase> is outside the xunit2 schema, the
-# default family. pytest writes them there all the same, which is where the readings are wanted.
-@pytest.mark.filterwarnings("ignore:record_property is incompatible:pytest.PytestWarning")
+@pytest.mark.timeout(_TIMING_TEST_TIMEOUT_SECONDS)
+@pytest.mark.filterwarnings(_RECORD_PROPERTY_WARNING)
 @pytest.mark.parametrize(
     ("shape", "k"), [("faultcode-start-tags", 4_000), ("unterminated-value-tags", 16_000)]
 )
@@ -1316,31 +1406,137 @@ def test_the_linear_check_fails_the_old_patterns(
     condition: every attempt at or over the line. Once per old pattern and once per tail
     (``(.*?)</`` and ``[^>]*>``).
 
-    The old patterns took about 0.4 s at 44,000 characters, so this runs far below the linear
-    check's sizes. The ``(.*?)</`` tail is the costlier one, so its ``k`` is smaller.
+    The old patterns are slow, so this runs far below the linear check's sizes: one call on the
+    ``4 * k`` reply took about 61 ms for ``faultcode-start-tags`` at ``k`` 4,000 and 150 ms for
+    ``unterminated-value-tags`` at ``k`` 16,000 (best of five on the wall clock, one Windows
+    workstation, 2026-12-03). The ``(.*?)</`` tail is the costlier one, so its ``k`` is smaller.
 
     BACKLOG #4773: on the wall clock this evicted six merge-queue entries in 14 days, each a PR
-    that later merged unchanged, the last two with the thread clock read far over the line beside
-    the low wall reading (:func:`_attempt_ratio` quotes them). On the thread clock one Windows
-    workstation (2026-12-03) passed this test 20 times in 20 quiet, its 60 readings 13.1x to 17.7x,
-    and 20 in 20 with it and 12 spinning processes pinned to the same four cores, its 60 readings
-    8.9x to 25.4x, medians 15.2x and 16.4x. The medians held; what that load added was spread, from
-    the Windows clock's whole-tick charging. The linear patterns at the same sizes read 2.5x to
-    8.0x. ``faultcode-start-tags`` moved from 2,000 to 4,000 because its lowest readings in a
-    sampler-only run were 13.4x quiet and 13.1x beside 48 spinners there, against 12.0x and 10.0x
-    at 2,000, for the same sampling time. No hosted reading of this form exists yet.
+    that later merged unchanged. With the sampler and settings now in use (:data:`_RUN_SECONDS`,
+    :data:`_PASSES`), on that workstation on 2026-12-03, four pytest workers each:
 
-    The readings go into the failure message and, as ``cpu_ratios``, into this test's junit
-    properties, on a pass too, because a sample taken only on a red is selected on the outcome.
-    ci.yml's engine ``test`` job writes and uploads that file; its ``Upload engine suite junit``
-    steps say when and for how long."""
+    - 20 runs with no added load (other sessions shared the machine) passed every time. Over 60
+      attempts per shape the control read 13.29x to 18.16x, median 15.34x
+      (``faultcode-start-tags``, ``k`` 4,000), and 12.67x to 18.00x, median 15.08x
+      (``unterminated-value-tags``, ``k`` 16,000). The linear check's 24 shapes at ``k`` 100,000
+      read 2.80x to 5.75x, every shape's median between 3.90x and 4.16x.
+    - 20 runs beside 12 spinning processes pinned to the same four cores as the workers passed
+      every time; for much of the set other work also held all 32 cores at 100%. Over 60
+      attempts per shape the control read 10.75x to 21.77x, median 15.33x
+      (``faultcode-start-tags``), and 11.18x to 18.85x, median 14.74x
+      (``unterminated-value-tags``). The linear check read 1.54x to 9.37x; three attempts read
+      over 8x, and each was followed by one under it, as the attempt rule allows.
+
+    No hosted reading of this form exists yet.
+
+    The readings go into the failure message and, as ``cpu_ratios`` and ``wall_ratios``, into this
+    test's junit properties, on a pass too, because a sample taken only on a red is selected on the
+    outcome. ci.yml's engine ``test`` job writes and uploads that file; its ``Upload engine suite
+    junit`` steps say when and for how long."""
     monkeypatch.setattr(soap, "_fault_code", _old_fault_code)
     readings = _scaling_ratios(_classify_2xx, _PATHOLOGICAL_REPLIES[shape], k)
-    record_property("cpu_ratios", ",".join(f"{reading:.3f}" for reading in readings))
-    ratio = min(readings)
+    _record(record_property, readings)
+    ratio = min(reading.cpu for reading in readings)
     assert ratio >= _MAX_LINEAR_RATIO, (
         f"the old patterns scaled by only {ratio:.2f}x ({_attempts(readings)})"
     )
+
+
+def _run_stubbed(
+    monkeypatch: pytest.MonkeyPatch,
+    attempts: tuple[float, ...],
+    failure: str | None,
+    run: Callable[[Callable[[str, object], None]], None],
+) -> list[tuple[str, object]]:
+    """Run ``run`` with each attempt of :func:`_scaling_ratios` reading the next of ``attempts`` on
+    the CPU clock, and one more than it on the wall clock, so the record tells the two instruments
+    apart. ``run`` must fail with ``failure`` in its message, or pass where ``failure`` is None. An
+    attempt past the last of ``attempts`` raises StopIteration. Returns what ``run`` recorded."""
+    pending = iter(attempts)
+
+    def read(scan: Callable[[str], object], small: str, large: str) -> _Reading:
+        cpu = next(pending)
+        return _Reading(cpu=cpu, wall=cpu + 1.0)
+
+    monkeypatch.setitem(globals(), "_attempt_ratio", read)
+    recorded: list[tuple[str, object]] = []
+    expected = (
+        nullcontext()
+        if failure is None
+        else pytest.raises(AssertionError, match=re.escape(failure))
+    )
+    with expected:
+        run(lambda name, value: recorded.append((name, value)))
+    return recorded
+
+
+def _recorded(cpu: tuple[float, ...]) -> list[tuple[str, object]]:
+    """The record :func:`_run_stubbed` makes of the attempts that read ``cpu``."""
+    return [
+        ("cpu_ratios", _joined(list(cpu))),
+        ("wall_ratios", _joined([value + 1.0 for value in cpu])),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("attempts", "spent", "failure"),
+    [
+        ((4.0,), 1, "only 4.00x (attempts: 4.00x; wall clock over the same calls: 5.00x)"),
+        ((15.0, 15.0, 4.0), 3, "only 4.00x (attempts: 15.00x, 15.00x, 4.00x; wall clock"),
+        ((8.0, 8.0, 8.0), 3, None),
+        ((15.0, 9.0, 12.0), 3, None),
+    ],
+    ids=["reads-linear", "one-attempt-linear", "at-the-line", "every-attempt-over"],
+)
+def test_the_control_passes_only_when_every_attempt_reads_over_the_line(
+    monkeypatch: pytest.MonkeyPatch, attempts: tuple[float, ...], spent: int, failure: str | None
+) -> None:
+    """Control of the control (BACKLOG #4773). The linear check passes a scan on any attempt under
+    the line, so one attempt under it must fail the control, even after two over it. A reading of
+    exactly 8.0 fails the linear check, so it passes the control. Both instruments' readings are
+    recorded, on a pass and on a failure alike, and the failure message carries both."""
+    recorded = _run_stubbed(
+        monkeypatch,
+        attempts,
+        failure,
+        lambda record: test_the_linear_check_fails_the_old_patterns(
+            "faultcode-start-tags", 4_000, monkeypatch, record
+        ),
+    )
+    assert recorded == _recorded(attempts[:spent])
+
+
+@pytest.mark.parametrize(
+    ("attempts", "spent", "failure"),
+    [
+        ((9.0, 3.9, 20.0), 2, None),
+        ((9.0, 12.0, 10.0), 3, "took 9.00x the CPU time (attempts: 9.00x, 12.00x, 10.00x;"),
+        ((8.0, 8.0, 8.0), 3, "took 8.00x the CPU time (attempts: 8.00x, 8.00x, 8.00x;"),
+    ],
+    ids=["clears", "never-clears", "at-the-line"],
+)
+def test_the_linear_check_keeps_its_lowest_attempt(
+    monkeypatch: pytest.MonkeyPatch, attempts: tuple[float, ...], spent: int, failure: str | None
+) -> None:
+    """The same rule, driven through the linear check itself: it stops at the first attempt under
+    the line, and it fails a scan whose every attempt reads at or over it."""
+    recorded = _run_stubbed(
+        monkeypatch,
+        attempts,
+        failure,
+        lambda record: test_a_pathological_reply_is_classified_in_linear_time(
+            _PATHOLOGICAL_REPLIES["lt-run"], record
+        ),
+    )
+    assert recorded == _recorded(attempts[:spent])
+
+
+def test_a_call_longer_than_a_run_still_gets_a_span_of_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """:func:`_calls_per_run` sizes a span of one, never zero, which :func:`lockstep_thread_cpu`
+    would refuse, for a call longer than :data:`_RUN_SECONDS`. It holds while the span rounds up;
+    a span rounded to nearest would read 0 here but for the ``max(1, ...)`` guard."""
+    monkeypatch.setitem(globals(), "_RUN_SECONDS", 0.001)
+    assert _calls_per_run(lambda: time.sleep(0.005)) == 1
 
 
 # --- the 2xx classification runs off the event loop ---------------------------------------------

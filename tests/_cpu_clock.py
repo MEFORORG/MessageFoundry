@@ -3,12 +3,18 @@
 """A CPU-time stopwatch for the cost arms whose margin a loaded runner can eat (BACKLOG #2958).
 
 Shared here rather than imported as a private name from one test module. ``tests/test_redaction.py``
-built it; ``tests/test_logging.py``'s log read-back arm (BACKLOG #1547) uses it too.
-:func:`interleaved_thread_cpu` is the thread-clock sampler ``tests/test_logging.py``'s traceback
-arm reads (BACKLOG #3456); ``tests/test_redaction.py``'s ``_thread_cpu_sample`` is its block-shaped
-sibling, still private to that module. :func:`lockstep_thread_cpu` is the form that samples every
-arm in every pass, which ``tests/test_redaction_structured_shapes.py``'s cost arms read (BACKLOG
-#4899); its docstring says when it, rather than :func:`interleaved_thread_cpu`, is the one to use."""
+built it. Which tests read which sampler, at least, as of BACKLOG #4773 (search for the names for
+the current set):
+
+- :func:`cpu_seconds`: ``tests/test_logging.py``'s log read-back arm (BACKLOG #1547).
+- :func:`interleaved_thread_cpu`: ``tests/test_logging.py``'s traceback arm (BACKLOG #3456),
+  ``tests/test_ad_group_dn_only.py``'s recorded CPU reading, and ``tests/test_scan_forbidden.py``.
+  ``tests/test_redaction.py``'s ``_thread_cpu_sample`` is its block-shaped sibling, still private to
+  that module.
+- :func:`lockstep_thread_cpu`, the form that samples every arm in every pass:
+  ``tests/test_redaction_structured_shapes.py``'s cost arms (BACKLOG #4899) and
+  ``tests/test_soap_fault_scan_linear.py``'s linear check and its control (BACKLOG #4773). Its
+  docstring says when it, rather than :func:`interleaved_thread_cpu`, is the one to use."""
 
 from __future__ import annotations
 
