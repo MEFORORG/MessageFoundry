@@ -13,19 +13,18 @@ grep of the source cannot tell which rows it hides.
 from __future__ import annotations
 
 import json
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 
 import pytest
+from _node_app_js import MODULE_TIMEOUT_S, NODE, NodeHarness
 
-import messagefoundry_webconsole
 from messagefoundry.api.models import ConnectionRow
 from messagefoundry_webconsole.pages import connections as connection_pages
 
-_APP_JS = Path(messagefoundry_webconsole.__file__).parent / "static" / "app.js"
-_NODE = shutil.which("node")
+#: Marks a test that runs the harness. The run bound, the cold-start warm-up, the hang breaker and
+#: this timeout are explained once, in _node_app_js.py; the timeout stays off the tests that do not.
+_cold_start_bound = pytest.mark.timeout(MODULE_TIMEOUT_S)
+
 
 #: Loads app.js against just enough of a browser for the connections filter and the toolbar, one row
 #: per given ``data-flagged`` value, then runs the steps: ``"click"`` clicks select-all, ``"swap"``
@@ -138,8 +137,14 @@ console.log(JSON.stringify({
 """
 
 
+@pytest.fixture(scope="module")
+def harness(tmp_path_factory: pytest.TempPathFactory) -> NodeHarness:
+    path = tmp_path_factory.mktemp("flag_read_failed") / "harness.js"
+    return NodeHarness(path, _HARNESS, '["1"]', "true", '["click"]')
+
+
 def _run_app_js(
-    tmp_path: Path,
+    harness: NodeHarness,
     *,
     flagged_only: bool,
     values: tuple[str, ...] = ("1", "0", "unknown"),
@@ -148,25 +153,9 @@ def _run_app_js(
 ) -> dict[str, Any]:
     if query:
         steps = ({"query": query}, *steps)
-    harness = tmp_path / "harness.js"
-    harness.write_text(_HARNESS, encoding="utf-8")
-    assert _NODE is not None
-    proc = subprocess.run(
-        [
-            _NODE,
-            str(harness),
-            str(_APP_JS),
-            json.dumps(values),
-            json.dumps(flagged_only),
-            json.dumps(steps),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
+    result: dict[str, Any] = json.loads(
+        harness.run(json.dumps(values), json.dumps(flagged_only), json.dumps(steps))
     )
-    assert proc.returncode == 0, proc.stderr
-    result: dict[str, Any] = json.loads(proc.stdout.strip().splitlines()[-1])
     return result
 
 
@@ -231,25 +220,28 @@ def test_the_page_says_why_the_flags_are_missing() -> None:
     )
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_flagged_only_hides_only_a_row_known_to_be_unflagged(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_flagged_only_hides_only_a_row_known_to_be_unflagged(harness: NodeHarness) -> None:
     """RED when an unknown row is hidden: a failed read then empties the page under Flagged only.
     The ``"0"`` row is the control, so a pass is not a filter that stopped filtering."""
-    assert _run_app_js(tmp_path, flagged_only=True)["visible"] == ["1", "unknown"]
+    assert _run_app_js(harness, flagged_only=True)["visible"] == ["1", "unknown"]
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_select_all_under_flagged_only_takes_no_row_of_unknown_flag(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_select_all_under_flagged_only_takes_no_row_of_unknown_flag(harness: NodeHarness) -> None:
     """A failed read keeps an unknown row on screen, so visibility alone would let one transient
     error sweep every connection into a bulk action the operator scoped to flagged rows. RED when
     select-all takes the ``"unknown"`` row."""
-    assert _run_app_js(tmp_path, flagged_only=True)["selected"] == ["1"]
+    assert _run_app_js(harness, flagged_only=True)["selected"] == ["1"]
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_select_all_with_flagged_only_off_takes_every_row(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_select_all_with_flagged_only_off_takes_every_row(harness: NodeHarness) -> None:
     """The control: the skip belongs to the filter. With it off, the flag has no say."""
-    assert _run_app_js(tmp_path, flagged_only=False) == {
+    assert _run_app_js(harness, flagged_only=False) == {
         "visible": ["1", "0", "unknown"],
         "selected": ["1", "0", "unknown"],
         "header": True,
@@ -257,14 +249,16 @@ def test_select_all_with_flagged_only_off_takes_every_row(tmp_path: Path) -> Non
     }
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_a_select_all_that_took_nothing_leaves_its_box_clear(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_a_select_all_that_took_nothing_leaves_its_box_clear(harness: NodeHarness) -> None:
     """RED when the box stays ticked: it then claims a selection that holds no row."""
-    run = _run_app_js(tmp_path, flagged_only=True, values=("unknown", "unknown"))
+    run = _run_app_js(harness, flagged_only=True, values=("unknown", "unknown"))
     assert run["selected"] == [] and run["header"] is False
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
 @pytest.mark.parametrize(
     ("flagged_only", "values", "steps"),
     [
@@ -275,7 +269,7 @@ def test_a_select_all_that_took_nothing_leaves_its_box_clear(tmp_path: Path) -> 
     ids=["every-row-hidden", "no-row-known-flagged", "a-hidden-row-in-a-failed-read"],
 )
 def test_a_click_with_no_row_to_take_clears_the_selection(
-    tmp_path: Path,
+    harness: NodeHarness,
     flagged_only: bool,
     values: tuple[str, ...],
     steps: tuple[str | dict[str, str], ...],
@@ -285,92 +279,98 @@ def test_a_click_with_no_row_to_take_clears_the_selection(
     would still reach it. The second arm pins that the rule has no exception for a row on screen:
     its own box could clear it, and the header clears it too. RED before the click when the box
     drops its mark: no row selected would then show on screen, and nothing would say a click clears."""
-    held = _run_app_js(tmp_path, flagged_only=flagged_only, values=values, steps=steps[:-1])
+    held = _run_app_js(harness, flagged_only=flagged_only, values=values, steps=steps[:-1])
     assert held["selected"]
     assert held["header"] is True and held["indeterminate"] is True
-    run = _run_app_js(tmp_path, flagged_only=flagged_only, values=values, steps=steps)
+    run = _run_app_js(harness, flagged_only=flagged_only, values=values, steps=steps)
     assert run["selected"] == []
     assert run["header"] is False and run["indeterminate"] is False
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
 @pytest.mark.parametrize(
     "filtered",
     [{"flagged_only": True}, {"flagged_only": False, "query": "row 1"}],
     ids=["flagged-only", "typed-query"],
 )
 def test_a_filtered_select_all_keeps_its_box_ticked_and_the_next_click_clears(
-    tmp_path: Path, filtered: dict[str, Any]
+    harness: NodeHarness, filtered: dict[str, Any]
 ) -> None:
     """RED when the box counts every rendered row: it clears as soon as it is clicked, and the next
     click selects again rather than clearing. Each arm hides a row: Flagged only hides the ``"0"``
     row and select-all skips ``"unknown"``, and the typed query hides everything but ``"1"``."""
-    once = _run_app_js(tmp_path, steps=("click",), **filtered)
+    once = _run_app_js(harness, steps=("click",), **filtered)
     assert once["selected"] == ["1"] and once["header"] is True and once["indeterminate"] is False
-    twice = _run_app_js(tmp_path, steps=("click", "click"), **filtered)
+    twice = _run_app_js(harness, steps=("click", "click"), **filtered)
     assert twice["selected"] == [] and twice["header"] is False
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_a_swap_leaves_a_filtered_select_all_ticked(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_a_swap_leaves_a_filtered_select_all_ticked(harness: NodeHarness) -> None:
     """A poll replaces the table every few seconds, and the toolbar's observer runs before the
     filter hides the fresh rows. RED when the box is judged only there: every row then counts as
     takeable, so the box clears on the first tick and the next click selects again. Only a typed
     query can show this. Select-all reads Flagged only itself, so under that filter the order
     changes nothing, and the next test pins what that filter's own event does."""
     steps: tuple[str | dict[str, str], ...] = ({"query": "row 1"}, "click", "swap")
-    swapped = _run_app_js(tmp_path, flagged_only=False, steps=steps)
+    swapped = _run_app_js(harness, flagged_only=False, steps=steps)
     assert swapped["selected"] == ["1"] and swapped["header"] is True
-    cleared = _run_app_js(tmp_path, flagged_only=False, steps=(*steps, "click"))
+    cleared = _run_app_js(harness, flagged_only=False, steps=(*steps, "click"))
     assert cleared["selected"] == [] and cleared["header"] is False
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_flipping_flagged_only_judges_the_box_again(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_flipping_flagged_only_judges_the_box_again(harness: NodeHarness) -> None:
     """RED when the filter's change event does not reach the box: it then reads the rows from
     before the flip until the next poll. Turned on, the ``"1"`` row is the only one select-all can
     take, and it is taken. Turned off, every row can be taken again."""
     steps: tuple[str | dict[str, str], ...] = ({"tick": "1"}, "flip")
-    run = _run_app_js(tmp_path, flagged_only=False, steps=steps)
+    run = _run_app_js(harness, flagged_only=False, steps=steps)
     assert run["visible"] == ["1", "unknown"]
     assert run["header"] is True and run["indeterminate"] is False
-    run = _run_app_js(tmp_path, flagged_only=False, steps=(*steps, "flip"))
+    run = _run_app_js(harness, flagged_only=False, steps=(*steps, "flip"))
     assert run["visible"] == ["1", "0", "unknown"]
     assert run["header"] is False and run["indeterminate"] is True
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_a_part_selection_of_the_rows_it_can_take_reads_as_part(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_a_part_selection_of_the_rows_it_can_take_reads_as_part(harness: NodeHarness) -> None:
     """The control: ticking the box is earned by every takeable row, not by any one of them."""
-    run = _run_app_js(tmp_path, flagged_only=False, steps=({"tick": "1"},))
+    run = _run_app_js(harness, flagged_only=False, steps=({"tick": "1"},))
     assert run["header"] is False and run["indeterminate"] is True
-    run = _run_app_js(tmp_path, flagged_only=True, values=("1", "unknown"), steps=({"tick": "1"},))
+    run = _run_app_js(harness, flagged_only=True, values=("1", "unknown"), steps=({"tick": "1"},))
     assert run["header"] is True and run["indeterminate"] is False, "the only row it can take"
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_typing_a_filter_judges_the_box_again(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_typing_a_filter_judges_the_box_again(harness: NodeHarness) -> None:
     """RED when only a click or a swap judges the box: it then reads the rows from before the
     filter moved until the next poll. A selected row the filter hides stays selected, so the box
     reads as part ticked rather than empty."""
     steps: tuple[dict[str, str], ...] = ({"tick": "1"}, {"query": "row 1"})
-    run = _run_app_js(tmp_path, flagged_only=False, values=("1", "0"), steps=steps)
+    run = _run_app_js(harness, flagged_only=False, values=("1", "0"), steps=steps)
     assert run["header"] is True and run["indeterminate"] is False
     steps = ({"tick": "0"}, {"query": "row 1"})
-    run = _run_app_js(tmp_path, flagged_only=False, values=("1", "0"), steps=steps)
+    run = _run_app_js(harness, flagged_only=False, values=("1", "0"), steps=steps)
     assert run["selected"] == ["0"] and run["visible"] == ["1"]
     assert run["header"] is False and run["indeterminate"] is True
 
 
-@pytest.mark.skipif(_NODE is None, reason="node is not installed")
-def test_a_ticked_box_keeps_its_mark_for_a_selected_row_it_hides(tmp_path: Path) -> None:
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@_cold_start_bound
+def test_a_ticked_box_keeps_its_mark_for_a_selected_row_it_hides(harness: NodeHarness) -> None:
     """RED when the box reads plainly ticked: the operator then has no sign that a bulk action, and
     the next click, also reach a row the filter hides. The mark covers two opposite clicks. The
     first click here starts from it unticked, takes what it can and leaves the hidden row. The
     second starts from it ticked and clears both."""
     steps = ({"tick": "0"}, {"query": "row 1"}, "click")
-    run = _run_app_js(tmp_path, flagged_only=False, values=("1", "0"), steps=steps)
+    run = _run_app_js(harness, flagged_only=False, values=("1", "0"), steps=steps)
     assert run["selected"] == ["1", "0"] and run["visible"] == ["1"]
     assert run["header"] is True and run["indeterminate"] is True
-    cleared = _run_app_js(tmp_path, flagged_only=False, values=("1", "0"), steps=(*steps, "click"))
+    cleared = _run_app_js(harness, flagged_only=False, values=("1", "0"), steps=(*steps, "click"))
     assert cleared["selected"] == [] and cleared["header"] is False, "the hidden row goes too"
