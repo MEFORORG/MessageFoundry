@@ -23,13 +23,18 @@ repository (tests/_fake_gh.py), as tests/test_afk_tripwire.py does.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -2385,31 +2390,100 @@ def test_the_detector_records_when_the_stop_pass_cannot_read_its_input(
     assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
 
 
+@pytest.fixture
+def stuck(tmp_path: Path) -> Iterator[Path]:
+    """A repository whose every git call waits forever, reading a config include nobody answers.
+
+    The stop pass reads a commit's repository with git, each call bounded by the deadlines the
+    hook's header states, so a commit judged here is left unjudged on every runner, however fast.
+    The include is a FIFO elsewhere, and on Windows a named pipe whose server accepts and never
+    writes. The pass kills each git call it gives up on; teardown hands any reader still waiting an
+    end of file, removes what the include names, and kills nothing.
+    """
+    repo = tmp_path / "stuck"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    if sys.platform == "win32":
+        from multiprocessing.connection import Client, Listener, PipeConnection
+
+        address = rf"\\.\pipe\mefor-stuck-{os.getpid()}-{time.time_ns()}"
+        listener = Listener(address, family="AF_PIPE")
+        held: list[PipeConnection] = []
+        failed: list[OSError] = []
+        done = threading.Event()
+
+        def serve() -> None:
+            # A failed accept is kept for teardown to report, where it fails the test.
+            while not done.is_set():
+                try:
+                    conn = listener.accept()
+                except OSError as e:
+                    failed.append(e)
+                    return
+                assert isinstance(conn, PipeConnection)
+                held.append(conn)
+
+        server = threading.Thread(target=serve, daemon=True)
+        server.start()
+        try:
+            _git(repo, "config", "include.path", address)
+            yield repo
+        finally:
+            done.set()
+            try:
+                # One connection of our own wakes the accept the server is parked in.
+                Client(address, family="AF_PIPE").close()
+                server.join(10)
+                assert not server.is_alive(), "the pipe server did not stop"
+                assert not failed, failed
+            finally:
+                for conn in held:
+                    conn.close()
+                listener.close()
+    else:
+        fifo = tmp_path / "never"
+        os.mkfifo(fifo)
+        try:
+            _git(repo, "config", "include.path", str(fifo))
+            yield repo
+        finally:
+            # Opening the write end lets a reader still blocked in its open go on, to end of file;
+            # with none waiting it fails with ENXIO. git skips an include that names nothing, so
+            # the repository left in the temporary directory no longer hangs.
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise
+            finally:
+                fifo.unlink()
+
+
+# One commit in the stuck repository: its first git read outlasts its bound, so the judge gives
+# up on it unjudged.
+STUCK_COMMIT = "git commit -m 1"
+
+
 @pytest.mark.timeout(180)
-def test_the_detector_records_when_the_stop_pass_runs_out_of_time(sb: Sandbox) -> None:
-    # More commits to judge than the pass has time for: each needs at least two git processes, and
-    # the pass has at most 8 seconds. Acts it does not reach run, which the session is told.
-    repo = _plain(sb)
-    alone = _detector_alone(sb, "git reset --hard", repo)
-    many = "; ".join(f"git commit -m {n}" for n in range(1500))
-    out = _run(sb, f"git reset --hard; {many}", cwd=repo, cloud=False)
+def test_the_detector_records_when_the_stop_pass_runs_out_of_time(sb: Sandbox, stuck: Path) -> None:
+    # The pass runs out of time on a commit it cannot finish reading. Acts it does not reach run,
+    # which the session is told. The control has no commit, so the pass starts no git call there.
+    alone = _detector_alone(sb, "git reset --hard", stuck)
+    out = _run(sb, f"git reset --hard; {STUCK_COMMIT}", cwd=stuck, cloud=False)
     assert out is not None and not _denied(out)
     assert "this command carries git reset --hard" in out["additionalContext"]
-    assert "FAILED OR RAN OUT OF TIME" in out["additionalContext"]
+    assert UNFINISHED in out["additionalContext"]
     assert [_what_is_recorded(r) for r in _records(sb)] == [alone]
 
 
 @pytest.mark.timeout(180)
-def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, tmp_path: Path) -> None:
+def test_a_stop_found_before_the_time_ran_out_is_kept(sb: Sandbox, stuck: Path) -> None:
+    # The first commit is judged in full and stopped; the time runs out on the one after it.
     first = _staged(sb)
-    other = tmp_path / "other"
-    other.mkdir()
-    _git(other, "init", "-q")
-    many = "; ".join(f"git commit -m {n}" for n in range(1500))
-    command = f"git -C '{first.as_posix()}' commit -m x; {many}"
-    out = _run(sb, command, cwd=other, cloud=False)
+    command = f"git -C '{first.as_posix()}' commit -m x; {STUCK_COMMIT}"
+    out = _run(sb, command, cwd=stuck, cloud=False)
     assert _denied(out) and ".github/workflows/ci.yml" in _reason(out)
-    assert "FAILED OR RAN OUT OF TIME" in _reason(out)
+    assert UNFINISHED in _reason(out)
     assert [r["outcome"] for r in _records(sb)] == ["stopped"]
 
 
@@ -2614,10 +2688,8 @@ def test_an_unreadable_transcript_says_nothing_of_approval_in_record_only_mode(
 
 
 @pytest.mark.timeout(180)
-def test_a_record_only_pass_that_runs_out_of_time_claims_no_stop(sb: Sandbox) -> None:
-    repo = _plain(sb)
-    many = "; ".join(f"git commit -m {n}" for n in range(1500))
-    out = _run(sb, many, cwd=repo, cloud=False, switch=None)
+def test_a_record_only_pass_that_runs_out_of_time_claims_no_stop(sb: Sandbox, stuck: Path) -> None:
+    out = _run(sb, STUCK_COMMIT, cwd=stuck, cloud=False, switch=None)
     assert out is not None and "permissionDecision" not in out
     assert UNFINISHED in out["additionalContext"]
     for words in (*BLOCK_WORDS, "would have stopped"):
