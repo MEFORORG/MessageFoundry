@@ -31,6 +31,7 @@ _WORKERS = ["_router_worker", "_transform_worker", "_response_worker", "_deliver
 @pytest.fixture
 def fast_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wiring_runner, "_WORKER_ERROR_BACKOFF_SECONDS", 0.001)
+    monkeypatch.setattr(wiring_runner, "_LANE_ERROR_BACKOFF_SECONDS", 0.001)  # the stuck horizon
     monkeypatch.setattr(wiring_runner, "_FAULT_RUN_QUIET_SECONDS", 0.3)
     monkeypatch.setattr(wiring_runner, "_BUILDUP_CHECK_INTERVAL", float("inf"))  # no store reads
 

@@ -249,6 +249,7 @@ from messagefoundry.pipeline.sandbox import (
 from messagefoundry.pipeline.saturation import SaturationDetector
 from messagefoundry.pipeline.sharding import inbound_guard_settings, owner_shard_of_destination
 from messagefoundry.pipeline.stage_dispatcher import (
+    _LANE_ERROR_BACKOFF_SECONDS,
     _REPEND_RETRY_CAP_SECONDS,
     HoldResult,
     LaneItemResult,
@@ -791,10 +792,9 @@ def _stuck_horizon_seconds(stop_after: int, cap: float) -> float:
     """How long a per-lane worker's fault run lasts before it pages ``lane_stuck`` (BACKLOG #6785):
     the wall clock the pooled path's capped backoff takes to reach ``stop_after`` faults, so a
     per-lane worker, which retries at a fixed short backoff, pages after the same time a pooled
-    lane would rather than after the same count. About five minutes at the defaults."""
-    return sum(
-        _capped_backoff(_WORKER_ERROR_BACKOFF_SECONDS, exp, cap) for exp in range(stop_after)
-    )
+    lane would rather than after the same count. About five minutes at the defaults. The base is
+    the pooled path's own (``StageDispatcher._infra_backoff``), so the two cannot drift apart."""
+    return sum(_capped_backoff(_LANE_ERROR_BACKOFF_SECONDS, exp, cap) for exp in range(stop_after))
 
 
 class _WorkerFaultLog:
