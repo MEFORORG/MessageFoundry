@@ -2858,8 +2858,27 @@ class RegistryRunner:
         or an outside cancel). It ADDS ``_dispatchers`` because they are cleared early in teardown, before
         the destination ``aclose()`` / executor-shutdown awaits — so a cancel landing between those leaves
         ``_dispatchers`` populated while the other three are not.
+
+        It also reads what teardown releases after it clears ``_dispatchers`` and before it clears
+        ``_sources``: the background tasks, the lookup executor, the fusing executors and the sandbox
+        children (BACKLOG #6776). On a graph with no connection those four dicts are empty all along,
+        so a cancel or raise between those steps used to leave a task or a pool running while this
+        read False, and nothing tore it down again. Each is ``None`` or empty after a teardown that
+        completed, and before the first start.
         """
-        return bool(self._sources or self._workers or self._destinations or self._dispatchers)
+        return bool(
+            self._sources
+            or self._workers
+            or self._destinations
+            or self._dispatchers
+            or self._conn_event_drainer is not None
+            or self._shard_watchdog is not None
+            or self._inflight_watch is not None
+            or self._lookup_executor is not None
+            or self._fuse_route_executor is not None
+            or self._fuse_transform_executor is not None
+            or self._sandbox_sessions
+        )
 
     @property
     def fusion_active(self) -> bool:

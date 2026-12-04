@@ -30,6 +30,8 @@ from collections.abc import Callable
 
 import pytest
 
+from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.wiring import Registry
 from messagefoundry.pipeline import wiring_runner
 from messagefoundry.pipeline.cluster import (
     DbCoordinator,
@@ -116,6 +118,13 @@ def _bare_runner(**attrs: object) -> RegistryRunner:
     runner._destinations = {}
     runner._dispatchers = {}
     runner._pending_source_stops = []
+    runner._conn_event_drainer = None
+    runner._shard_watchdog = None
+    runner._inflight_watch = None
+    runner._lookup_executor = None
+    runner._fuse_route_executor = None
+    runner._fuse_transform_executor = None
+    runner._sandbox_sessions = {}
     for key, value in attrs.items():
         setattr(runner, key, value)
     return runner
@@ -485,3 +494,65 @@ def test_has_residual_state_covers_dispatchers() -> None:
     assert _bare_runner().has_residual_state is False
     runner = _bare_runner(_dispatchers={"OUTBOUND": object()})
     assert runner.has_residual_state is True
+
+
+@pytest.mark.parametrize(
+    "attr",
+    [
+        "_conn_event_drainer",
+        "_shard_watchdog",
+        "_inflight_watch",
+        "_lookup_executor",
+        "_fuse_route_executor",
+        "_fuse_transform_executor",
+    ],
+)
+def test_has_residual_state_covers_what_teardown_releases_after_the_dispatchers(attr: str) -> None:
+    """D7, BACKLOG #6776. Teardown releases these after it clears ``_dispatchers``, and before it
+    clears ``_sources``. On a graph with no connection the four dicts are empty all along, so a cancel
+    or a raise between them left a task or a pool running with nothing reporting it."""
+    assert _bare_runner(**{attr: object()}).has_residual_state is True
+
+
+def test_has_residual_state_covers_sandbox_sessions() -> None:
+    """BACKLOG #6776: a sandbox child is closed after the dispatchers too."""
+    assert _bare_runner(_sandbox_sessions={"IB": object()}).has_residual_state is True
+
+
+async def test_a_teardown_cancelled_after_the_dispatchers_reports_its_residual_task() -> None:
+    """BACKLOG #6776, through the teardown itself: a graph with no connection, cancelled while it
+    joins the connection-event drainer, leaves the in-flight watch running. Before the fix the
+    runner read as having nothing left, so nothing tore it down again."""
+    runner = RegistryRunner(
+        Registry(),
+        store=None,  # type: ignore[arg-type]
+        egress=EgressSettings(deny_by_default=False),
+    )
+    release = asyncio.Event()
+
+    async def _stubborn() -> None:
+        while True:
+            try:
+                await release.wait()
+                return
+            except asyncio.CancelledError:
+                continue  # holds the drainer join open until released
+
+    watch = asyncio.create_task(asyncio.Event().wait())
+    runner._conn_event_drainer = asyncio.create_task(_stubborn())
+    runner._inflight_watch = watch
+    teardown = asyncio.create_task(runner._teardown_unsafe(TeardownReason.SHUTDOWN))
+    try:
+        for _ in range(100):
+            await asyncio.sleep(0)
+        teardown.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await teardown
+        assert not runner.running and not watch.done()
+        assert runner.has_residual_state
+        await runner._teardown_unsafe(TeardownReason.SHUTDOWN)  # the retry it now gets
+        assert watch.cancelled() and not runner.has_residual_state
+    finally:
+        release.set()
+        watch.cancel()
