@@ -11,15 +11,14 @@
   a delete-pending one, the loop never unlinks it again and only reads it again, in case the
   name goes; a later read that gives back the identity the first refused attempt found is only
   read again too, and where the name stays the rollback's later removal unlinks it by path.
-  Where a read of `--to`, or the loop's own unlink of it, answers that the name is not there,
-  which a share blip can answer while the store is still there, the store is not counted
-  removed: as after a refused unlink, the rollback unlinks `--to` by path after the staging
-  teardown and reads it again, and where a file is still there it logs it at ERROR, and at least
-  where the failure is reported as a refusal, the refusal names it and asks the operator to check
-  what is there before deleting anything. A staged copy still spared after such a read is
-  unspared, as after a removal, so the teardown removes or empties it where it can; one it cannot
-  remove that is still a second name for a store at `--to` it never truncates, and the refusal
-  names it. Where `--to` reads with a known identity other than the one the first
+  Where a read of `--to`, or the loop's own unlink of it, answers after a refused attempt that
+  the name is not there, which a share blip can answer while the store is still there, the
+  rollback goes on as after that refusal, unlinking `--to` by path after the staging teardown.
+  Where the first unlink itself answers so, it is taken as a removal and `--to` is never
+  unlinked again, but the rollback now reads `--to` after the teardown, and where a file is still
+  there it logs it at ERROR, and at least where the failure is reported as a refusal, the refusal
+  names it and asks the operator to check what is there before deleting anything.
+  Where `--to` reads with a known identity other than the one the first
   refused attempt found, or, where that first read was inode 0, with any known identity, which
   then could not be compared, neither the loop nor the rest of the rollback unlinks it, and the
   store is not counted removed: the restore logs it at ERROR, and at least where the failure is

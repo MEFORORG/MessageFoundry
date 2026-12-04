@@ -4101,10 +4101,10 @@ def _by_path(outside: list[None], by_path: str) -> Callable[[int | None], bool]:
 def _assert_retried_by_path(
     dest: Path, err: str, errors: list[str], outside: list[None], by_path: str
 ) -> None:
-    """After a vanished read the rollback unlinks --to by path after the staging teardown, as
-    main's rollback does after a refused unlink, and checks it again: a file still there is
-    logged left behind at ERROR and named in the refusal."""
-    assert outside, "a vanished read is followed by an unlink of --to by path"
+    """After a read of --to that answers it gone after a refused unlink, the rollback runs as for
+    any refused unlink: it unlinks --to by path after the staging teardown and checks it again,
+    and a file still there is logged left behind at ERROR and named in the refusal."""
+    assert outside, "a read gone after a refusal is followed by an unlink of --to by path"
     if by_path == "refused":
         assert dest.exists()
         assert any("left a store behind" in m and str(dest) in m for m in errors), errors
@@ -4121,9 +4121,9 @@ def test_a_vanished_read_of_a_store_still_there_is_retried_by_path_and_named(
 ) -> None:
     # BACKLOG #8251, the Lander's hold. A read of --to that raised FileNotFoundError while the
     # store was still there, as a share blip on Windows can, counted the store removed, so the
-    # rollback skipped its later removal by path and the refusal did not name --to. The rest of
-    # the rollback now tries --to by path and checks it again after such a read, as main's does
-    # after a refused unlink.
+    # rollback skipped its later removal by path and the refusal did not name --to. Such a read
+    # after a refused unlink now leaves the rest of the rollback as that refusal does: --to is
+    # tried by path after the teardown and checked again.
     outside: list[None] = []
 
     def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
@@ -4138,13 +4138,13 @@ def test_a_vanished_read_of_a_store_still_there_is_retried_by_path_and_named(
     _assert_retried_by_path(dest, err, errors, outside, by_path)
 
 
-@pytest.mark.parametrize("by_path", ["refused", "removes"])
-def test_a_vanished_unlink_of_a_store_still_there_is_retried_by_path_and_named(
-    tmp_path, key_b64, capsys, by_path
+def test_a_vanished_first_unlink_is_never_retried_and_a_store_still_there_is_named(
+    tmp_path, key_b64, capsys
 ) -> None:
-    # BACKLOG #8251, the Lander's hold. The loop's own unlink passed missing_ok, so a share blip
-    # answering FileNotFoundError while the store was still there counted it removed, and the
-    # refusal did not name --to. That answer is now a vanished read like any other.
+    # BACKLOG #8251, the Lander's eighth hold. A share blip answering FileNotFoundError to the
+    # first unlink while the store is still there is taken as a removal, as the rollback before
+    # this item took it: --to is never unlinked again. The rollback still reads --to after the
+    # teardown, so the store left there is logged at ERROR and named in the refusal.
     outside: list[None] = []
     blinked: list[None] = []
     real_unlink = os.unlink
@@ -4159,11 +4159,9 @@ def test_a_vanished_unlink_of_a_store_still_there_is_retried_by_path_and_named(
         mp.setattr(os, "unlink", unlink)
 
     def refuse(n: int | None) -> bool:
-        # No unlink in the loop is refused, so the loop's reaches the blip; the one by path after
-        # the teardown is recorded, and refused or not.
+        # No unlink is refused, so the loop's reaches the blip; any outside the loop is recorded.
         if n is None:
             outside.append(None)
-            return by_path == "refused"
         return False
 
     removal, dest, err, _, errors = _rollback_failure(
@@ -4175,17 +4173,19 @@ def test_a_vanished_unlink_of_a_store_still_there_is_retried_by_path_and_named(
         extra,
     )
     assert blinked and removal.unlinks == 1, removal.unlinks  # positive control: it blinked
-    _assert_retried_by_path(dest, err, errors, outside, by_path)
+    assert not outside, "a blip on the first unlink is never followed by an unlink of --to"
+    assert dest.exists()
+    assert any("left a store behind" in m and str(dest) in m for m in errors), errors
+    assert dr_backup._kept_at_dest(dest) in err, err
 
 
-def test_a_staged_copy_beside_a_vanished_store_still_there_is_named_whole(
+def test_a_staged_copy_beside_a_store_read_gone_after_a_refusal_is_kept_and_named_whole(
     tmp_path, key_b64, capsys
 ) -> None:
-    # BACKLOG #8251, the Lander's seventh hold, item 4. After a vanished read the staged copy is
-    # unspared, as after a removal, and the rollback unlinks --to by path after the teardown.
-    # Where the store is still at --to and the staged name will not go, the copy is a second name
-    # for that store, so the teardown's fail-safe never truncates it: it stays whole, and the
-    # refusal names it through the teardown's leftover.
+    # BACKLOG #8251, the Lander's eighth hold. A read of --to answering it gone after a refused
+    # unlink leaves the staged copy as that refusal does: where its name will not go, it stays
+    # spared, marked rollback-failed and whole, a second name for the store still at --to, and
+    # the refusal names both.
     outside: list[None] = []
 
     def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
@@ -4199,23 +4199,25 @@ def test_a_staged_copy_beside_a_vanished_store_still_there_is_named_whole(
     _, dest, err, _, errors = _rollback_failure(
         tmp_path, key_b64, capsys, answer, _by_path(outside, "refused"), extra
     )
-    _assert_retried_by_path(dest, err, errors, outside, "refused")
+    assert outside, "a read gone after a refusal is followed by an unlink of --to by path"
     assert asyncio.run(_read_back(dest, key_b64)) == (1, _RAW_BODY)
     (staging,) = dest.parent.glob("mefor-restore-*")
     staged = staging / "extracted_store.db"
     assert staged.stat().st_size > 0, staged  # whole: a second name for the store at --to
-    assert "extracted_store.db (hard-linked, not truncated)" in err, err
-    marker = staging / "extracted_store.db.mefor-spared"
-    assert not marker.exists() or marker.read_bytes() == b"released", marker
+    assert (staging / "extracted_store.db.mefor-spared").read_bytes() == b"rollback-failed"
+    assert "extracted_store.db (a second name for the placed store" in err, err
+    assert dr_backup._kept_at_dest(dest) in err, err
+    assert any(str(staged) in m and "delete both by hand" in m for m in errors), errors
     shutil.rmtree(staging)
 
 
-def test_a_staged_copy_beside_a_vanished_store_is_unspared_and_the_store_unlinked_by_path(
+def test_a_staged_copy_beside_a_store_read_gone_after_a_refusal_is_dropped_and_unlinked_by_path(
     tmp_path, key_b64, capsys
 ) -> None:
-    # BACKLOG #8251, the Lander's seventh hold. Where the placement could not remove the staged
-    # name, a vanished read unspares it as a removal does, so the teardown removes it, and the
-    # rollback then unlinks --to by path, which removes a store still there.
+    # BACKLOG #8251, the Lander's eighth hold. Where the placement could not remove the staged
+    # name, a read of --to answering it gone after a refused unlink leaves the rollback as that
+    # refusal does: the staged name is dropped before the teardown, and --to is unlinked by path
+    # after it, which removes a store still there.
     outside: list[None] = []
     staged_refusals: list[Path] = []
 
@@ -4239,10 +4241,13 @@ def test_a_staged_copy_beside_a_vanished_store_is_unspared_and_the_store_unlinke
     assert not list(dest.parent.glob("mefor-restore-*"))
 
 
-def test_a_staged_copy_is_emptied_where_a_vanished_name_is_gone(tmp_path, key_b64, capsys) -> None:
-    # BACKLOG #8251, the Lander's seventh hold. Where the name truly went and the staged name
-    # stayed held, the copy unspared after the vanished read is the only name left, so the
-    # teardown's fail-safe empties it, and the rollback has no copy to relabel.
+def test_a_staged_copy_is_the_lone_copy_where_a_name_read_gone_after_a_refusal_went(
+    tmp_path, key_b64, capsys
+) -> None:
+    # BACKLOG #8251, the Lander's eighth hold. Where the name truly went after a refused unlink
+    # and the staged name stayed held, the copy stays spared through the teardown, as after any
+    # refusal; once the rollback finds --to gone after it, the copy is relabelled the only
+    # decrypted copy and reported.
     outside: list[None] = []
 
     def answer(n: int, read: Callable[[], os.stat_result], dest: Path) -> os.stat_result:
@@ -4260,10 +4265,9 @@ def test_a_staged_copy_is_emptied_where_a_vanished_name_is_gone(tmp_path, key_b6
     assert outside and not dest.exists()
     (staging,) = dest.parent.glob("mefor-restore-*")
     staged = staging / "extracted_store.db"
-    assert staged.stat().st_size == 0, staged
-    for marker in staging.glob("*.mefor-spared"):
-        assert marker.read_text() not in ("rolled-back", "rollback-failed"), marker
-    assert not any("only decrypted copy" in m for m in errors), errors
+    assert staged.stat().st_size > 0, staged  # kept whole, never truncated
+    assert (staging / "extracted_store.db.mefor-spared").read_bytes() == b"rolled-back"
+    assert any("only decrypted copy" in m and str(staged) in m for m in errors), errors
     shutil.rmtree(staging)
 
 
