@@ -1473,7 +1473,10 @@ Browse to this service's `/ui` (`https://127.0.0.1:8765/ui`) and sign in as the 
 provisioned (see *Provision the first administrator* above). The engine always serves
 HTTPS: with no `[api].tls_cert_file` it mints a self-signed certificate on first run, beside the
 store database as `api-generated-cert.pem`, so the browser warns until you import that file into the
-trust store or configure your own certificate.
+trust store or configure your own certificate. The engine mints that pair, and the one
+`messagefoundry cert self-signed` writes, on an ECDSA P-384 key with a SHA-384 signature, the
+CNSA 1.0 interim choice while browsers accept no post-quantum (ML-DSA) certificate. A pair minted by
+an earlier release, on P-256, is reused until its renewal, which mints on P-384.
 
 **The engine renews that certificate early, and you must re-import it.** At startup, once less than
 a third of its lifetime is left (about 122 of its 365 days) or it has expired, the engine replaces
