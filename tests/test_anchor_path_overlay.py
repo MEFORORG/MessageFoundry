@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import os
 import stat
-import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,7 +24,7 @@ from messagefoundry.auth import anchor_path as ap
 from messagefoundry.auth import trust_anchors as ta
 from messagefoundry.auth.anchor_path import PosixStat, posix_path_verdict
 from messagefoundry.auth.trust_anchors import AnchorSpec, TrustAnchorError
-from tests.test_anchor_path import _pem
+from tests.test_anchor_path import _path_text, _pem
 
 D755 = stat.S_IFDIR | 0o755
 D775 = stat.S_IFDIR | 0o775
@@ -63,12 +63,12 @@ def _verdict(
     lines: list[str],
     *,
     table: dict[str, tuple[int, int]] | None = None,
+    links: dict[str, str] | None = None,
     euid: int = 10001,
 ) -> ap.PathVerdict:
-    text = "\n".join(lines) + "\n"
     full = {**SMOKE, **(table or {})}
-    mounts = ap._parse_mountinfo(text)
-    tree = ap.parse_mount_tree(text)
+    # The host reader's own composition over one reading of the table.
+    fstype_fn, attached_fn = ap._table_readers("\n".join(lines) + "\n")
 
     def lstat_fn(p: str) -> PosixStat:
         if p not in full:
@@ -80,9 +80,9 @@ def _verdict(
         cwd="/",
         euid=euid,
         lstat_fn=lstat_fn,
-        readlink_fn=lambda p: LINKS[p],
-        fstype_fn=lambda p: ap.mount_of(p, mounts),
-        attached_fn=lambda p: ap.mount_link(p, tree) if tree else None,
+        readlink_fn=lambda p: {**LINKS, **(links or {})}[p],
+        fstype_fn=fstype_fn,
+        attached_fn=attached_fn,
     )
 
 
@@ -179,22 +179,82 @@ def test_visible_mount_follows_the_kernels_resolution() -> None:
     assert ap.mount_link("/", tree) is None
 
 
-class _St:
-    def __init__(self, uid: int, mode: int) -> None:
-        self.st_uid = uid
-        self.st_mode = mode
+def _host_stubs(monkeypatch: pytest.MonkeyPatch, tables: list[str]) -> None:
+    """Stand-ins for the module's ``os`` and ``sys``, so nothing outside anchor_path is patched.
+    ``tables`` is what successive reads of the mount table return."""
+    reads = iter(tables)
+
+    def lstat(p: str) -> SimpleNamespace:
+        if p not in SMOKE:
+            raise FileNotFoundError(2, "not recorded", p)
+        uid, mode = SMOKE[p]
+        return SimpleNamespace(st_uid=uid, st_mode=mode)
+
+    fake_os = SimpleNamespace(
+        fspath=os.fspath, lstat=lstat, readlink=LINKS.__getitem__, getcwd=lambda: "/"
+    )
+    monkeypatch.setattr(ap, "os", fake_os)
+    monkeypatch.setattr(ap, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(ap, "_read_mountinfo", lambda: next(reads))
 
 
 def test_the_host_reader_passes_the_table_it_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``anchor_path_verdict`` on POSIX reads ``/proc/self/mountinfo`` once and clears the overlay
+    """``anchor_path_verdict`` on POSIX reads ``/proc/self/mountinfo`` and clears the overlay
     finding from it. Red on origin/main, which has no ``_read_mountinfo`` and no overlay rule."""
-    monkeypatch.setattr(ap, "_read_mountinfo", lambda: "\n".join([ROOT, PROC, CA_MOUNT]) + "\n")
-    # ``ap.sys`` and ``ap.os`` are these modules, so the patches are global for the one call.
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(os, "lstat", lambda p: _St(*SMOKE[os.fspath(p)]))
+    table = "\n".join([ROOT, PROC, CA_MOUNT]) + "\n"
+    _host_stubs(monkeypatch, [table, table])
     v = ap.anchor_path_verdict("/syslog-ca/ca.pem")
-    monkeypatch.undo()
     assert v.ok is True, v.findings
+
+
+def test_a_table_that_changed_during_the_walk_clears_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mount removed between the read of the table and the walk would leave the walk reading
+    the overlay while the table still says the mount is there, so a second read that differs
+    walks again without the overlay rule."""
+    before = "\n".join([ROOT, PROC, CA_MOUNT]) + "\n"
+    after = "\n".join([ROOT, PROC]) + "\n"
+    _host_stubs(monkeypatch, [before, after])
+    v = ap.anchor_path_verdict("/syslog-ca/ca.pem")
+    assert v.ok is None
+    assert [f.fstype for f in v.findings] == ["overlay"]
+
+
+@pytest.mark.parametrize(
+    ("anchor", "links"),
+    [
+        ("/data/sub/../../syslog-ca/ca.pem", {}),
+        ("/syslog-ca/l.pem", {"/syslog-ca/l.pem": "../data/sub/../../syslog-ca/ca.pem"}),
+    ],
+    ids=["dotdot-detour", "link-detour"],
+)
+def test_a_detour_through_other_overlay_folders_keeps_the_overlay_finding(
+    anchor: str, links: dict[str, str]
+) -> None:
+    """Only the folders above a mount point are held by it. One the walk passed and left with
+    ``..`` is not, so the overlay finding stands. Red under the rule without its last condition,
+    which answered ok for both."""
+    table = {"/data": (0, D755), "/data/sub": (0, D755), "/syslog-ca/l.pem": (0, LNK)}
+    v = _verdict(anchor, [ROOT, CA_MOUNT], table=table, links=links)
+    assert v.ok is None, v.findings
+    assert [f.fstype for f in v.findings] == ["overlay"]
+
+
+def test_a_mount_tucked_under_another_is_typed_as_the_walk_reaches_it() -> None:
+    """A mount tucked between a mount and its parent, as propagation can, is listed after the
+    one it hides. The longest prefix took the last listed (ext4); the walk reaches the NFS mount,
+    so its finding stands. Red under types from ``mount_of``, which answered ok."""
+    lines = [
+        ROOT,
+        CA_MOUNT,
+        "400 500 0:70 :/e /syslog-ca/sub ro - nfs4 h:/e rw",
+        "500 200 8:2 / /syslog-ca/sub ro - ext4 /dev/sdb rw",
+    ]
+    table = {"/syslog-ca/sub": (0, D755), "/syslog-ca/sub/ca.pem": (0, F644)}
+    v = _verdict("/syslog-ca/sub/ca.pem", lines, table=table)
+    assert v.ok is None, v.findings
+    assert [(f.path, f.fstype) for f in v.findings] == [("/syslog-ca/sub", "nfs4")]
 
 
 def test_a_by_path_anchor_under_an_overlay_root_loads_at_enforce(
@@ -213,17 +273,19 @@ def test_a_by_path_anchor_under_an_overlay_root_loads_at_enforce(
     monkeypatch.setattr(ta, "anchor_path_verdict", lambda _p: baked)
     with pytest.raises(TrustAnchorError, match="enforce refuses it") as err:
         ta.enforce_anchor(spec, enforcing=True)
-    # The refusal names the exception rather than leaving "cannot settle any anchor" unqualified.
-    assert "attached directly to the overlay" in str(err.value)
+    text = str(err.value)
+    # The exception follows the "cannot settle any anchor" sentence at once.
+    head = text.index("so it cannot settle any anchor below that mount.")
+    assert text.index("attached directly to the overlay") > head, text
 
 
 def test_the_missing_entry_fix_under_an_overlay_root_names_where_a_copy_can_pass() -> None:
     """Under an overlay ``/`` a copy on a trusted mount attached to it can pass, so the fix no
-    longer says no location on the host passes. Red on origin/main, which said it did."""
+    longer says no location on the host passes, and says the exception once. Red on origin/main,
+    which said no location on the host passes."""
     verdict = _verdict("/tmp/gone.pem", [ROOT, CA_MOUNT])
     assert verdict.ok is False
-    mount = next(f for f in verdict.findings if f.mount)
-    lines = ta._missing_entry_fix(AnchorSpec("t", "[x]", "/tmp/gone.pem", None, "[x].pin"), mount)
-    text = " ".join(lines)
+    text = _path_text(verdict, "/tmp/gone.pem", pin_setting="[x].pin")
     assert "No location passes on this host" not in text, text
-    assert "attached directly to the overlay" in text and "can pass" in text, text
+    assert text.count("attached directly to the overlay") == 1, text
+    assert "as said above, can pass" in text, text

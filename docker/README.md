@@ -318,13 +318,11 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
   by path (`loads_verified_bytes=False` in `messagefoundry/auth/trust_anchors.py`) takes none.
   That includes `[logging].forward_tls_ca_file`, which an enforcing PHI start needs.
 
-  **An anchor on a mount of its own passes**, if it passes every other check and all of these
-  hold (`_overlays_cleared` in `anchor_path.py` is the one statement of the rule):
-  the mount is a type the check trusts (ext2, ext3, ext4, xfs, btrfs or tmpfs); the container's
-  mount table shows it attached directly to the overlay, not hidden under a later mount and not
-  stacked on another mount at the same point; every folder above it on the overlay is owned by
-  root or the engine and carries no group or other write bit, sticky or not, so not one under
-  `/tmp`; and the path reaches no link or file on the overlay. A read-only bind mount of a host
+  **An anchor on a mount of its own can pass.** The rule is stated once, in the docstring of
+  `_overlays_cleared` in `anchor_path.py`. In short: the mount is a type in `POSIX_TRUSTED_FS`,
+  the container's mount table shows it attached directly to the overlay, and everything the path
+  reaches on the overlay is a folder above that mount point, owned by root or the engine with no
+  group or other write bit, sticky or not, so not one under `/tmp`. A read-only bind mount of a host
   folder on ext4 or xfs, owned by root and not group- or other-writable
   (`-v /srv/mefor-pki:/config/pki:ro`), meets it, and so does the `./config:/config:ro` mount
   in [`compose.yaml`](compose.yaml) when `./config` is owned that way. A mount of a type the
@@ -338,9 +336,9 @@ certificate (A) and its revocation attestation, or it **refuses to start** — b
   (`ovl_revalidate_real`, `fs/overlayfs/super.c`), which refuses the read, rather than
   invalidating the folder and detaching the mount (`d_invalidate`, `fs/dcache.c`). What the rule
   still trusts is any process in another mount namespace that reaches this overlay and can write
-  the folder holding the mount point. On Docker that is the runtime's own view under
-  `/var/lib/docker`, which only root can reach; the check cannot see it from inside the
-  container. Derived from the code, the kernel source and modelled mount tables, not measured on
+  the folder holding the mount point: at least the container runtime's own host view of it,
+  which the account running the runtime can reach, root, or under rootless Docker or Podman the
+  user that runs it. The check cannot see that view from inside the container. Derived from the code, the kernel source and modelled mount tables, not measured on
   a running container; the `docker-smoke` CI leg is the measurement.
 
   At `[security].enforcement = warn` the engine starts whatever this check answers, but that dial

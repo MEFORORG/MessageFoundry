@@ -347,7 +347,8 @@ spec:
             # - { name: MEFOR_SECURITY_ALLOW_KEEPING_TRANSFORM_STATE_INDEFINITELY, value: "true" }
             # The store hop checks revocation: under enforce, a verified Postgres hop with no CRL
             # refuses at store open. Postgres only: a SQL Server store refuses this setting at load.
-            # Every replica reads the same file, so a baked CRL expires on all three at once at its
+            # Mount it at /config/pki as the forwarding CA above says, not baked into the image.
+            # Every replica reads the same file, so the CRL expires on all three at once at its
             # nextUpdate; replace it before then, with a coordinated rollout (docs/CLOUD-DEPLOYMENT.md
             # section 4).
             # - { name: MEFOR_STORE_SSL_CRL_FILE, value: "/config/pki/store-crl.pem" }

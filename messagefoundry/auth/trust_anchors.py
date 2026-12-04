@@ -1817,8 +1817,9 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
         )
     elif mount.path == "/" and mount.fstype == OVERLAY:
         lines += [
-            "No location passes on the overlay at '/': the check cannot vouch for it.",
-            _OVERLAY_EXCEPTION + " A copy there can pass, if it passes every other check.",
+            "No location passes on the overlay at '/': the check cannot vouch for it. A copy on "
+            "a mount the check sets the overlay aside for, as said above, can pass, if it passes "
+            "every other check.",
             "Restoring the file in a safe folder on the overlay can clear the missing entry, but "
             f"not the mount finding. After that, {pin}. An anchor read again by path cannot pass "
             "at enforce there.",
@@ -1857,9 +1858,9 @@ _OVERLAY_NOTE = (
 #: finding stands. Follow-up to vault BACKLOG #8390 item 31.
 _OVERLAY_EXCEPTION = (
     "The check sets an overlay aside only for an anchor on a mount of a type it trusts, attached "
-    "directly to the overlay, whose folders above it on the overlay are owned by root or the "
-    "engine and carry no group or other write bit, with no link or file on the overlay on its "
-    "path, as a read-only volume mounted into a container can be."
+    "directly to the overlay, where everything the path reaches on the overlay is a folder above "
+    "that mount, owned by root or the engine and with no group or other write bit, as a read-only "
+    "volume mounted into a container can be."
 )
 
 
@@ -1914,6 +1915,8 @@ def _mount_fix(
     lines = [
         f"The check cannot vouch for the mount at {mount.path!r} ({kind}), so it cannot settle "
         "any anchor below that mount.",
+        # Said at once, so the sentence above is never read without its one exception.
+        *([_OVERLAY_EXCEPTION] if mount.fstype == OVERLAY else []),
         *fixes,
     ]
     if offer_pin and verdict.path_ok is not False and spec.loads_verified_bytes:
@@ -1927,7 +1930,6 @@ def _mount_fix(
     if mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
     if mount.fstype == OVERLAY:
-        lines.append(_OVERLAY_EXCEPTION)
         lines.append(f"For an overlay mount, {_OVERLAY_NOTE}, says more.")
     return lines
 

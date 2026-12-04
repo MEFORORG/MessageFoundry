@@ -1375,7 +1375,7 @@ def posix_path_verdict(
         findings = [
             f
             for f in findings
-            if not (f.mount and not f.insecure and f.fstype == "overlay" and f.path in cleared)
+            if not (f.mount and not f.insecure and f.fstype == OVERLAY and f.path in cleared)
         ]
     found = _dedupe(findings, fold_case=False)
     return PathVerdict(_combine(found), found, "posix", engine, regular)
@@ -1414,9 +1414,11 @@ def _overlays_cleared(
     ``-ESTALE`` from ``ovl_revalidate_real`` (``fs/overlayfs/super.c``), so the lookup fails and
     the overlay dentry the mount sits on is not invalidated, which would have detached it
     (``d_invalidate`` in ``fs/dcache.c``). That fails closed: the anchor cannot be read, not
-    replaced. What is left is a process in another mount namespace that reaches this overlay and
-    may write the folder holding the mount point; on Docker and Kubernetes that is the runtime's
-    own host view, which only root can reach.
+    replaced. The mount holds the dentry it sits on, and with it every folder above it, so those
+    stay in the cache and are not looked up in the layers again. What is left is a process in
+    another mount namespace that reaches this overlay and may write the folder holding the mount
+    point: at least the container runtime's own host view, which the account running the runtime
+    can reach (root, or under rootless Docker or Podman the user that runs it).
 
     So an overlay finding is cleared only when all of these hold:
 
@@ -1428,10 +1430,14 @@ def _overlays_cleared(
     * every object the walk reached whose folder is on the overlay, and that is not on the
       overlay itself, is a mount point, and the table shows the walk reaching that mount there,
       directly attached to the overlay mount the walk judged the folder by: not one hidden by a
-      later mount, and not one stacked on another mount at the same point.
+      later mount, and not one stacked on another mount at the same point;
+    * every folder the walk reached on the overlay lies above one of those mount points, so a
+      detour through other overlay folders, left again with ``..``, keeps the finding.
 
-    Every other finding stands, the owner and write findings on the overlay's folders and the
-    lower mount's own findings among them. Any doubt keeps the finding."""
+    The caller must give ``fstype_fn`` and ``attached_fn`` from one reading of the mount table,
+    and should read it again after the walk (:func:`_posix_host_verdict` does). Every other
+    finding stands, the owner and write findings on the overlay's folders and the lower mount's
+    own findings among them. Any doubt keeps the finding."""
     if regular is None:
         return set()
     home = fstype_fn(regular)
@@ -1449,12 +1455,15 @@ def _crossings_hold(
     fstype_fn: Callable[[str], tuple[str, str] | None],
     attached_fn: Callable[[str], MountLink | None],
 ) -> bool:
-    """The last two conditions of :func:`_overlays_cleared`, for one overlay mount."""
+    """The last three conditions of :func:`_overlays_cleared`, for one overlay mount."""
+    on_overlay: list[str] = []
+    crossings: list[str] = []
     for obj, kind, mode in placed:
         here = fstype_fn(obj)
         if here == overlay:
             if kind != DIRECTORY or mode & 0o022:
                 return False
+            on_overlay.append(obj)
             continue
         if obj == "/" or fstype_fn(posixpath.dirname(obj)) != overlay:
             continue
@@ -1462,7 +1471,13 @@ def _crossings_hold(
             return False
         if attached_fn(obj) != MountLink(here, overlay):
             return False
-    return True
+        crossings.append(obj)
+    # Only a folder above a mount point is held by it. A folder the walk passed and left with
+    # ``..`` is not, so a network layer could turn it into a link once it leaves the cache.
+    return all(
+        any(point.startswith(folder.rstrip("/") + "/") for point in crossings)
+        for folder in on_overlay
+    )
 
 
 # =================================================================================================
@@ -1599,33 +1614,55 @@ def read_mounts() -> list[tuple[str, str]] | None:
     return None if text is None else _parse_mountinfo(text)
 
 
-def _posix_host_verdict(path: str) -> PathVerdict:
-    # One read of the table, so the types and the attachments come from the same snapshot. No
-    # table: every object answers indeterminate for its type.
-    text = _read_mountinfo()
-    mounts = None if text is None else _parse_mountinfo(text)
+def _table_readers(
+    text: str | None,
+) -> tuple[Callable[[str], tuple[str, str] | None], Callable[[str], MountLink | None] | None]:
+    """The type and attachment readers over one reading of the table. Where the table parses as a
+    tree, a path's type is that of the mount a walk reaches (:func:`visible_mount`), or unknown
+    where the tree does not settle it, so a mount tucked under another or listed out of order is
+    not typed by the longest prefix. Otherwise the longest prefix decides, as it did before, and
+    no overlay finding is cleared. No table: every object answers indeterminate for its type."""
     tree = None if text is None else parse_mount_tree(text)
+    if tree is not None:
+        found = tree
+
+        def typed(p: str) -> tuple[str, str] | None:
+            mount = visible_mount(p, found)
+            return None if mount is None else (mount.point, mount.fstype)
+
+        return typed, lambda p: mount_link(p, found)
+    mounts = None if text is None else _parse_mountinfo(text)
+    return (lambda p: mount_of(p, mounts) if mounts else None), None
+
+
+def _posix_host_verdict(path: str) -> PathVerdict:
+    text = _read_mountinfo()
 
     def lstat_fn(p: str) -> PosixStat:
         st = os.lstat(p)
         return PosixStat(st.st_uid, st.st_mode)
 
-    def fstype_fn(p: str) -> tuple[str, str] | None:
-        return mount_of(p, mounts) if mounts else None
-
-    def attached_fn(p: str) -> MountLink | None:
-        return mount_link(p, tree) if tree else None
-
     geteuid = getattr(os, "geteuid", None)
-    return posix_path_verdict(
-        path,
-        cwd=os.getcwd,
-        euid=geteuid() if geteuid is not None else -1,
-        lstat_fn=lstat_fn,
-        readlink_fn=os.readlink,
-        fstype_fn=fstype_fn,
-        attached_fn=attached_fn,
-    )
+    euid = geteuid() if geteuid is not None else -1
+
+    def walk(table: str | None, *, clear: bool) -> PathVerdict:
+        fstype_fn, attached_fn = _table_readers(table)
+        return posix_path_verdict(
+            path,
+            cwd=os.getcwd,
+            euid=euid,
+            lstat_fn=lstat_fn,
+            readlink_fn=os.readlink,
+            fstype_fn=fstype_fn,
+            attached_fn=attached_fn if clear else None,
+        )
+
+    verdict = walk(text, clear=True)
+    if verdict.ok is True and text is not None and _read_mountinfo() != text:
+        # A mount came or went while the walk ran, so the walk may have read objects the table
+        # placed elsewhere. Walk again without the overlay rule rather than trust either reading.
+        return walk(text, clear=False)
+    return verdict
 
 
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # a junction or a volume mount point
