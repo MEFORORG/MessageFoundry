@@ -366,12 +366,30 @@ function Invoke-FinishedWorktreeRemoval {
         }
     }
 
-    foreach ($path in @($Paths | Where-Object { $_ })) {
+    # CONSOLE PROGRESS, on STDERR so the rows stay this function's only output: a line at the start and
+    # the end with the elapsed time, one line per tree decided (NOT-REACHED rows are counted, not listed),
+    # and a running count every 50 trees. Each re-check below is unchanged by it.
+    $todo = @($Paths | Where-Object { $_ })
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $say = {
+        param([string]$Text)
+        [Console]::Error.WriteLine("[progress] finished-worktree-removal: $Text (+$($clock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)")
+    }
+    $tally = [ordered]@{}
+    $decided = 0
+    & $say "started, $($todo.Count) tree(s) to re-check, mode $(if ($Apply) { 'APPLY' } else { 'DRYRUN' })"
+
+    foreach ($path in $todo) {
+        if ($decided -gt 0 -and $decided % 50 -eq 0) {
+            & $say "decided $decided of $($todo.Count) ($(($tally.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', '))"
+        }
+        $decided++
         $row = [pscustomobject]@{ Path = $path; Outcome = 'REFUSED'; Reason = ''; Command = "git -C `"$Primary`" worktree remove `"$path`"" }
         # A run-wide refusal still wins: it is the one line saying the setup is broken.
         if (-not $allRefusal -and $null -ne $StopAt -and [DateTime]::UtcNow -ge $StopAt.ToUniversalTime()) {
             $row.Outcome = 'NOT-REACHED'
             $row.Reason = "the run's deadline ($($StopAt.ToLocalTime().ToString('HH:mm:ss'))) passed first; nothing was attempted"
+            $tally[$row.Outcome] = 1 + [int]$tally[$row.Outcome]
             $row
             continue
         }
@@ -393,8 +411,11 @@ function Invoke-FinishedWorktreeRemoval {
             elseif ($row.Outcome -eq 'REFUSED') { $row.Reason = "a check could not complete: $($_.Exception.Message)" }
             else { $row.Reason = "$($row.Reason); then an error: $($_.Exception.Message)" }
         }
+        $tally[$row.Outcome] = 1 + [int]$tally[$row.Outcome]
+        & $say "$($row.Outcome) $path ($decided of $($todo.Count)) -- $($row.Reason)"
         $row
     }
+    & $say "done, decided $decided of $($todo.Count) ($(($tally.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', '))"
 }
 
 function Invoke-OneRemoval {

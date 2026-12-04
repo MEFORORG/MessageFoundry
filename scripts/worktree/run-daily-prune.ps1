@@ -23,8 +23,14 @@
 
     -RemoveFinishedClaudeWorktrees ADDS ONE OPT-IN STEP, and it is the only thing here that can touch
     .claude/worktrees. prune-merged.ps1 still removes nothing there; it lists the trees there that look
-    finished, under REPORT-ONLY. After the prune run, this step runs prune-merged.ps1 AGAIN with -Json,
-    in the same invocation, and takes that fresh list -- never a table from an earlier run. It keeps the
+    finished, under REPORT-ONLY. The prune run itself writes that list, in its JSON receipt, to a file
+    this run names with -ReceiptPath, and the step takes it from there once the prune run has exited --
+    a list from this invocation, never a table from an earlier run. It used to run prune-merged.ps1 a
+    SECOND time with -Json for the list, a full scan of every worktree again (about 12 minutes on ~1,700
+    worktrees, 2026-12-04) for rows the first scan had already computed with the same gates. The list
+    only nominates: finished-worktree-removal.ps1 re-runs every gate the list applied, and more,
+    immediately before acting, so a tree that stopped looking finished between the scan and the removal
+    (the prune run's own removals included) is refused there. It keeps the
     rows under a `.claude/worktrees/` path segment and hands them to finished-worktree-removal.ps1, which
     re-checks each one immediately before acting and removes it with a plain `git worktree remove`, never
     with --force. That file's header lists the re-checks. Each removed or refused path is logged with its
@@ -33,6 +39,11 @@
     -Apply it refuses to run inside Claude Code, the same refusal install-daily-prune.ps1 carries. With
     the switch, a GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR or GIT_INDEX_FILE in the environment refuses the
     whole run before the prune starts, logged, with exit 2.
+
+    CONSOLE PROGRESS goes to stderr, each line starting `[progress] `: this run's phase starts and ends
+    with the elapsed time, and the lines prune-merged.ps1 and finished-worktree-removal.ps1 print (a
+    running count every 50 trees, one line per tree removed or refused). The child's progress lines are
+    echoed as they arrive, under a deadline too, and are kept out of the log, which reads as it did.
 
 .PARAMETER RepoRoot
     The primary checkout to prune. Defaults to the value the shared liveness fence calls the primary --
@@ -47,10 +58,10 @@
 
 .PARAMETER StopAfterMinutes
     Minutes after this run starts at which it stops. Optional; without it the run has no deadline of
-    its own and starts both prune-merged.ps1 runs with `&`, unbounded. install-daily-prune.ps1 sets it
+    its own and starts the prune-merged.ps1 run with `&`, unbounded. install-daily-prune.ps1 sets it
     inside the task's time limit; its header says why.
 
-    With it, each prune-merged.ps1 run is a child process waited on for the time left to the deadline.
+    With it, the prune-merged.ps1 run is a child process waited on for the time left to the deadline.
     One still running at the deadline is killed with its whole process tree, git included, and logged
     as `--- prune-merged.ps1 TIMED OUT after N min, killed at HH:mm:ss ---`, after what it printed.
     The kill is a hard one, the same Task Scheduler's limit would make, only earlier and logged. Under
@@ -60,7 +71,7 @@
     left behind, or a truncated orphan ledger. Past the deadline before the prune run, it is not
     started and the log says so.
     The .claude/worktrees step is skipped with one SKIPPED line when the prune run was not started or
-    was killed, when the deadline passed before the listing run, or when the listing run was killed.
+    was killed, or when the deadline passed before the step.
     Inside the step, past the deadline no further tree is started, and each one left is logged as
     NOT-REACHED (the next run lists them again). Every one of those stops still writes the exit line.
     A run that stopped at the deadline and earned no other code exits 4, DEADLINE; see $EXIT_DEADLINE
@@ -150,12 +161,24 @@ if (-not (Test-Path -LiteralPath $prune)) { throw "prune-merged.ps1 not found be
 $mode = if ($Apply) { 'APPLY' } else { 'DRYRUN' }
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $log = Join-Path $LogDir ("prune-" + (Get-Date -Format 'yyyy-MM-dd') + ".log")
+# The prune run's JSON receipt, from which the -RemoveFinishedClaudeWorktrees step takes its list.
+# Unique per run, absolute because the child resolves it, and deleted in the `finally` below.
+$receiptFile = $null
+
+# Console progress, on stderr: this run's own phase lines, and the child's `[progress] ` lines echoed
+# as they arrive. None of them is written to the log.
+$PROGRESS_PREFIX = '[progress] '
+$runClock = [System.Diagnostics.Stopwatch]::StartNew()
+function Write-RunProgress([string]$Text) {
+    [Console]::Error.WriteLine("$($PROGRESS_PREFIX)run-daily-prune: $Text (+$($runClock.Elapsed.TotalSeconds.ToString('0.0', [cultureinfo]::InvariantCulture)) s)")
+}
 
 # Writes the exit line (while the log can be written), trims the log directory, and exits.
 function Exit-Run([int]$Code) {
     # Set by every deadline stop, before its log line, so a failed write still carries it here.
     if ($deadlineHit -and $Code -eq 0) { $Code = $EXIT_DEADLINE }
     $meaning = if ($Code -eq $EXIT_DEADLINE) { $EXIT_DEADLINE_MEANING } elseif ($EXIT_MEANING.ContainsKey($Code)) { $EXIT_MEANING[$Code] } else { "UNKNOWN exit code $Code" }
+    Write-RunProgress "done, exit $Code ($(($meaning -split ' -- ')[0]))"
     try { "=== exit $Code ($meaning) at $(Get-Date -Format 'HH:mm:ss') ===" | Add-Content -LiteralPath $log }
     catch [System.Management.Automation.RuntimeException], [System.IO.IOException], [System.UnauthorizedAccessException] {
         Write-Error -Message "exit $Code ($meaning); the log could not take this line: $($_.Exception.Message)" -ErrorAction Continue
@@ -186,6 +209,43 @@ function Exit-Run([int]$Code) {
 #
 # A child still running at the deadline is killed with its whole process tree, since a hung `git fetch`
 # under it is the likely hang.
+#
+# While it waits it reads the child's stderr file as it grows and echoes each complete `[progress] `
+# line to this run's console (Show-ChildProgress); the log is still written only from the full read
+# after the child ends, less those lines.
+function Show-ChildProgress([string]$Path, [pscustomobject]$State, [switch]$Flush) {
+    if (Test-Path -LiteralPath $Path) {
+        try {
+            $fs = [System.IO.FileStream]::new($Path, 'Open', 'Read', 'ReadWrite, Delete')
+            try {
+                $len = $fs.Length
+                if ($len -gt $State.Pos) {
+                    $null = $fs.Seek($State.Pos, 'Begin')
+                    $buf = [byte[]]::new([int]($len - $State.Pos))
+                    $n = $fs.Read($buf, 0, $buf.Length)
+                    $State.Pos += $n
+                    # A stateful decoder, so a character split across two reads is not garbled.
+                    $chars = [char[]]::new($State.Decoder.GetCharCount($buf, 0, $n))
+                    $got = $State.Decoder.GetChars($buf, 0, $n, $chars, 0)
+                    $State.Partial += [string]::new($chars, 0, $got)
+                }
+            }
+            finally { $fs.Dispose() }
+        }
+        # Display only: a read that fails here is tried again on the next slice, and the log does not
+        # depend on it.
+        catch [System.IO.IOException], [System.UnauthorizedAccessException] { }
+    }
+    $parts = $State.Partial -split "`n"
+    $State.Partial = $parts[-1]
+    $complete = @($parts | Select-Object -SkipLast 1)
+    if ($Flush -and $State.Partial) { $complete += $State.Partial; $State.Partial = '' }
+    foreach ($line in $complete) {
+        $line = $line.TrimEnd("`r")
+        if ($line.StartsWith($PROGRESS_PREFIX)) { [Console]::Error.WriteLine($line) }
+    }
+}
+
 function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$StderrPrefix = '') {
     # Start-Process joins its arguments with spaces and quotes none, so quote each as the C runtime
     # splits them: a run of backslashes before a quote, or at the end, is doubled.
@@ -205,6 +265,7 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
     $killFault = $null
     $stillRunning = $false
     $logged = $false
+    $tail = [pscustomobject]@{ Pos = 0L; Decoder = [Console]::OutputEncoding.GetDecoder(); Partial = '' }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         $p = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argLine -NoNewWindow -PassThru `
@@ -213,6 +274,7 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
         $null = $p.Handle
         # In slices, so a Stop of this runspace (Ctrl+C, a host's Stop) is not held up until the child ends.
         while (-not $p.WaitForExit(250)) {
+            Show-ChildProgress $err $tail
             if ([DateTime]::UtcNow -lt $deadline) { continue }
             $killedAt = Get-Date
             try { $p.Kill($true) }
@@ -230,6 +292,7 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
             break
         }
         $sw.Stop()
+        Show-ChildProgress $err $tail -Flush
         $lines = @(foreach ($f in @(@{ Path = $out; Stderr = $false }, @{ Path = $err; Stderr = $true })) {
             if (-not (Test-Path -LiteralPath $f.Path)) { continue }
             # ReadWrite sharing: a descendant the kill missed may still hold the file open for writing.
@@ -240,7 +303,7 @@ function Invoke-BoundedPrune([object[]]$ChildArgs, [switch]$LogStdout, [string]$
             }
             finally { $fs.Dispose() }
         })
-        $toLog = @($lines | Where-Object { $_.Stderr -or $LogStdout } | ForEach-Object { if ($_.Stderr) { "$StderrPrefix$($_.Text)" } else { $_.Text } })
+        $toLog = @($lines | Where-Object { ($_.Stderr -or $LogStdout) -and -not $_.Text.StartsWith($PROGRESS_PREFIX) } | ForEach-Object { if ($_.Stderr) { "$StderrPrefix$($_.Text)" } else { $_.Text } })
         if ($toLog.Count -gt 0) { $toLog | Add-Content -LiteralPath $log }
         $logged = $true
         [pscustomobject]@{
@@ -336,6 +399,11 @@ if (-not $RepoRoot) {
 $pruneArgs = @('-RepoRoot', $RepoRoot)
 if ($Apply) { $pruneArgs += '-Apply' }
 if ($PSBoundParameters.ContainsKey('IdleHours')) { $pruneArgs += @('-IdleHours', $IdleHours) }
+# The step's list comes from this run's receipt, so prune-merged.ps1 scans the worktrees once.
+if ($RemoveFinishedClaudeWorktrees) {
+    $receiptFile = Join-Path (Resolve-Path -LiteralPath $LogDir).ProviderPath "prune-receipt-$PID-$([guid]::NewGuid().ToString('N')).json"
+    $pruneArgs += @('-ReceiptPath', $receiptFile)
+}
 
 # A scheduled task has nobody to answer an HTTPS credential prompt, in a terminal or in Git Credential
 # Manager's window, so make prune-merged.ps1's `git fetch` (and every git it starts, which inherit this)
@@ -369,6 +437,7 @@ try {
         # inside that run from outside.
         "--- prune-merged.ps1 running ---" | Add-Content -LiteralPath $log
         $pruneStarted = $true
+        Write-RunProgress "prune run: started (mode $mode)"
         if ($deadline) {
             $run = Invoke-BoundedPrune $pruneArgs -LogStdout
             if ($run.TimedOut) {
@@ -383,43 +452,22 @@ try {
             else { $code = $run.ExitCode }
         }
         else {
+            # Each `[progress] ` line the child prints goes to this run's console as it arrives, and not
+            # into the log; everything else is logged as before.
             & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $prune @pruneArgs *>&1 |
+                ForEach-Object { if ("$_".StartsWith($PROGRESS_PREFIX)) { [Console]::Error.WriteLine("$_") } else { $_ } } |
                 Add-Content -LiteralPath $log
             $code = $LASTEXITCODE
         }
         if (-not $stopReason) { "--- prune-merged.ps1 exit $code at $(Get-Date -Format 'HH:mm:ss') ---" | Add-Content -LiteralPath $log }
+        Write-RunProgress "prune run: $(if ($stopReason) { "stopped, $stopReason" } else { "done, exit $code" })"
     }
 
     if ($RemoveFinishedClaudeWorktrees) { "--- finished .claude/worktrees: mode=$mode ---" | Add-Content -LiteralPath $log }
-    # Read before the listing run too, which is itself a full prune-merged.ps1 run: started past the deadline
-    # it would be killed at once, and every row it listed would come back NOT-REACHED anyway.
+    # Past the deadline the step attempts no tree: the helper would mark every one NOT-REACHED anyway.
     if ($RemoveFinishedClaudeWorktrees -and -not $stopReason -and $deadline -and [DateTime]::UtcNow -ge $deadline) {
         $deadlineHit = $true
-        $stopReason = "the run's deadline ($($deadlineText.Trim())) passed before the listing run"
-    }
-    if ($RemoveFinishedClaudeWorktrees -and -not $stopReason) {
-        # A FRESH list, from a second prune-merged.ps1 run in this invocation, after the prune above. Always
-        # a dry run (-Json without -Apply) and -SkipGh: the report-only set does not read merge signals.
-        $listArgs = @('-RepoRoot', $RepoRoot, '-Json', '-SkipGh')
-        if ($PSBoundParameters.ContainsKey('IdleHours')) { $listArgs += @('-IdleHours', $IdleHours) }
-        if ($deadline) {
-            $run = Invoke-BoundedPrune $listArgs -StderrPrefix '  stderr: '
-            $listExit = $run.ExitCode
-            $listOut = $run.Stdout
-        }
-        else {
-            $raw = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $prune @listArgs 2>&1)
-            $listExit = $LASTEXITCODE
-            $listOut = @($raw | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
-            $listErr = @($raw | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
-            if ($listErr.Count -gt 0) { $listErr | ForEach-Object { "  stderr: $_" } | Add-Content -LiteralPath $log }
-        }
-        if ($deadline -and $run.TimedOut) {
-            $deadlineHit = $true
-            Set-KillFailedCode $run
-            Write-TimedOut $run
-            $stopReason = "the listing run was still running at the run's deadline ($($deadlineText.Trim()))"
-        }
+        $stopReason = "the run's deadline ($($deadlineText.Trim())) passed before the finished step"
     }
 
     # Every deadline stop has set $deadlineHit already; Exit-Run turns it into 4 where the code is still 0.
@@ -429,9 +477,13 @@ try {
         }
     }
     elseif ($RemoveFinishedClaudeWorktrees) {
+        # The list THIS invocation's prune run computed, read from its receipt once it has exited. It is
+        # a nomination, not a permission: finished-worktree-removal.ps1 re-runs every gate the list
+        # applied (and more) immediately before each removal. A run that wrote no receipt (it stopped on
+        # an unhandled error, or the write failed) leaves no list, and the step is skipped below.
         $listing = $null
-        try { $listing = ($listOut -join "`n") | ConvertFrom-Json -ErrorAction Stop }
-        catch { "  could not parse the listing run's JSON (exit $listExit): $($_.Exception.Message)" | Add-Content -LiteralPath $log }
+        try { $listing = Get-Content -LiteralPath $receiptFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
+        catch { "  could not read the prune run's receipt (exit $code): $($_.Exception.Message)" | Add-Content -LiteralPath $log }
 
         if ($null -eq $listing -or $null -eq $listing.fence -or $null -eq $listing.fence.idleHours) {
             # Not a refusal of one tree but of the whole step. 2 promises nothing was removed, which holds
@@ -443,8 +495,9 @@ try {
         else {
             $finished = @($listing.reportOnly | Where-Object { $_.claudeManaged -eq $true })
             $outside = @($listing.reportOnly).Count - $finished.Count
-            "  listed finished: $($finished.Count) under .claude/worktrees; $outside elsewhere, left alone; $($listing.counts.reportOnlyHeld) withheld by prune-merged.ps1 (listing exit $listExit)" |
+            "  listed finished: $($finished.Count) under .claude/worktrees; $outside elsewhere, left alone; $($listing.counts.reportOnlyHeld) withheld by prune-merged.ps1 (prune exit $code)" |
                 Add-Content -LiteralPath $log
+            Write-RunProgress "finished step: started, $($finished.Count) listed under .claude/worktrees (mode $mode)"
 
             # Never the worktree this run executes from, nor the one the shell stands in. The scheduled task
             # runs from the primary, which is refused anyway; a hand run from a worktree must not remove it.
@@ -493,12 +546,15 @@ try {
             }
             "=== finished .claude/worktrees: mode=$mode listed=$($finished.Count) removed=$(& $n 'REMOVED') wouldRemove=$(& $n 'WOULD-REMOVE') refused=$(& $n 'REFUSED') declined=$(& $n 'DECLINED') failed=$(& $n 'FAILED') orphaned=$(& $n 'ORPHANED') notReached=$(& $n 'NOT-REACHED'); $free ===" |
                 Add-Content -LiteralPath $log
+            Write-RunProgress "finished step: done, listed $($finished.Count), removed $(& $n 'REMOVED'), would remove $(& $n 'WOULD-REMOVE'), refused $(& $n 'REFUSED'), failed $(& $n 'FAILED'), orphaned $(& $n 'ORPHANED'), not reached $(& $n 'NOT-REACHED')"
         }
     }
 
     Exit-Run $code
 }
 finally {
+    # The receipt is this run's working file, never a record: removed however the run ends.
+    if ($receiptFile) { Remove-Item -LiteralPath $receiptFile -Force -ErrorAction SilentlyContinue }
     foreach ($k in 'GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE') {
         if ($hadPromptEnv["$k.exists"]) { [Environment]::SetEnvironmentVariable($k, $hadPromptEnv[$k]) }
         else { Remove-Item -LiteralPath "Env:\$k" -ErrorAction SilentlyContinue }

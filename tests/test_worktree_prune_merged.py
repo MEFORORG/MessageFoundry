@@ -4223,3 +4223,169 @@ def test_venv_reap_is_null_when_it_was_not_asked_for(fx: Fixture, sleeper: int) 
     live_record(fx, sleeper, fx.primary)
     plant_control(fx)
     assert run(fx)["venvReap"] is None
+
+
+# --- One scan, and console progress (2026-12-04) ---------------------------------------------------
+# run-daily-prune.ps1 -RemoveFinishedClaudeWorktrees used to run this script a second time with -Json
+# for its list. It now passes -ReceiptPath to the one run and reads the list from there, so the file
+# must hold the receipt -Json prints. The run prints `[progress] ` lines on stderr only, so -Json's
+# stdout stays one parseable receipt.
+
+
+def _run_raw(fx: Fixture, *extra: str, as_json: bool) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _argv(fx, extra, config_root=fx.cfg, skip_gh=True, skip_fetch=True, as_json=as_json),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+
+
+def test_the_receipt_file_holds_the_receipt_json_prints(fx: Fixture, sleeper: int) -> None:
+    """-ReceiptPath writes the -Json receipt to the file, with -Json and without it, reportOnly rows
+    included, and the human report on stdout still prints."""
+    live_record(fx, sleeper, fx.primary)
+    _backdate(fx.primary, fx.primary / ".claude" / "worktrees" / "nested", hours=100)
+    with_json = fx.root / "receipt-json.json"
+    proc = _run_raw(fx, "-ReceiptPath", str(with_json), as_json=True)
+    printed = json.loads(proc.stdout)
+    written = json.loads(with_json.read_text(encoding="utf-8-sig"))
+    assert written == printed
+    assert "nested" in {r["leaf"] for r in written["reportOnly"]}, written["reportOnly"]
+
+    human = fx.root / "receipt-human.json"
+    text = _run_raw(fx, "-ReceiptPath", str(human), as_json=False)
+    assert "REPORT-ONLY" in text.stdout, text.stdout
+    from_human = json.loads(human.read_text(encoding="utf-8-sig"))
+    # Two runs, so the activity ages differ; what was decided and listed must not.
+    assert [r["path"] for r in from_human["reportOnly"]] == [
+        r["path"] for r in printed["reportOnly"]
+    ]
+    assert [(c["Leaf"], c["Decision"]) for c in from_human["candidates"]] == [
+        (c["Leaf"], c["Decision"]) for c in printed["candidates"]
+    ]
+    assert from_human["counts"] == printed["counts"]
+    assert from_human["fence"]["idleHours"] == printed["fence"]["idleHours"]
+    assert from_human["exitCode"] == text.returncode
+
+
+def test_a_preamble_refusal_writes_its_receipt_too(fx: Fixture) -> None:
+    """A refusal before any scan leaves a receipt with no fence, which the runner reads as no list."""
+    receipt = fx.root / "refused.json"
+    proc = _run_raw(fx, "-IdleHours", "-1", "-ReceiptPath", str(receipt), as_json=False)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    written = json.loads(receipt.read_text(encoding="utf-8-sig"))
+    assert written["exitCode"] == 2
+    assert "fence" not in written
+
+
+def test_progress_goes_to_stderr_and_json_stays_parseable(fx: Fixture, sleeper: int) -> None:
+    """Each phase says when it starts and ends with the elapsed time, and the report-only pass ends
+    with its count; none of it reaches stdout, so -Json still prints one receipt."""
+    live_record(fx, sleeper, fx.primary)
+    proc = _run_raw(fx, as_json=True)
+    receipt = json.loads(proc.stdout)
+    progress = [line for line in proc.stderr.splitlines() if line.startswith("[progress] ")]
+    assert progress, proc.stderr
+    assert all(re.search(r" \(\+\d+\.\d s\)$", line) for line in progress), progress
+    joined = "\n".join(progress)
+    total = len(_git(fx.primary, "worktree", "list", "--porcelain").split("\nworktree "))
+    for needle in (
+        "[progress] prune-merged: started (mode DRYRUN",
+        "[progress] prune-merged: decision pass: started, ",
+        f"[progress] prune-merged: decision pass: done, checked {receipt['counts']['candidates']} "
+        f"of {receipt['counts']['candidates']}",
+        "[progress] prune-merged: report-only pass: started, ",
+        f"[progress] prune-merged: report-only pass: done, checked {total} of {total} ",
+        f"[progress] prune-merged: done, exit {proc.returncode}",
+    ):
+        assert needle in joined, f"{needle!r} not in:\n{joined}"
+    assert "[progress]" not in proc.stdout
+
+
+def test_progress_names_each_tree_the_apply_loop_handles(fx: Fixture, sleeper: int) -> None:
+    """One line per tree the apply loop handles, with its outcome, and the loop's start and end."""
+    live_record(fx, sleeper, fx.primary)
+    proc = _run_raw(fx, "-Apply", "-IdleHours", "0", as_json=False)
+    assert re.search(
+        r"^\[progress\] prune-merged: apply: started, \d+ prunable", proc.stderr, re.MULTILINE
+    ), proc.stderr
+    assert re.search(
+        r"^\[progress\] prune-merged: apply: removed repo-clean \[clean\] \(\d+ of \d+\)",
+        proc.stderr,
+        re.MULTILINE,
+    ), proc.stderr
+    assert re.search(r"^\[progress\] prune-merged: apply: done, removed \d+", proc.stderr, re.M)
+    assert not fx.sibling("clean").exists()
+
+
+def test_the_report_pass_progress_interval_is_fifty() -> None:
+    """A running count at least every 50 trees: the interval is one constant, read by every loop."""
+    src = SCRIPT.read_text(encoding="utf-8")
+    assert re.search(r"^\$PROGRESS_EVERY = 50$", src, re.MULTILINE)
+    assert src.count("% $PROGRESS_EVERY -eq 0") >= 3
+
+
+NESTED_INDEX_PROBE = (
+    ". $env:T_OCC; "
+    "$paths = @($env:T_PATHS | ConvertFrom-Json); "
+    "$occ = [pscustomobject]@{ Worktrees = @($paths | ForEach-Object { [pscustomobject]@{ Path = $_ } }) }; "
+    "$set = New-NestedWorktreeIndex -Occupancy $occ; "
+    "$rows = foreach ($p in $paths) { [pscustomobject]@{ path = $p; "
+    "slow = (@(Get-NestedWorktrees -Occupancy $occ -Path $p).Count -gt 0); "
+    "fast = $(if ($null -eq $set) { $null } else { $set.Contains((ConvertTo-Norm $p)) }) } }; "
+    "ConvertTo-Json -InputObject @{ isNull = ($null -eq $set); rows = @($rows) } -Depth 4"
+)
+
+
+@pytest.mark.parametrize(
+    ("paths", "ascii"),
+    [
+        (
+            [
+                "C:\\r\\repo",
+                "C:\\r\\repo\\.claude\\worktrees\\a",
+                "C:\\r\\repo\\.claude\\worktrees\\a\\.claude\\worktrees\\b",
+                "C:\\r\\repo-a",
+                "C:\\r\\repo-ab",
+                "C:/R/Repo-A/",
+                "C:\\r\\repo-a\\inner",
+                "\\\\host\\share\\x",
+                "\\\\host\\share\\x\\y",
+                "C:\\r\\other\\.claude\\worktrees\\lone",
+            ],
+            True,
+        ),
+        (["C:\\r\\repo", "C:\\r\\repo\\caf\u00e9", "C:\\r\\repo\\caf\u00e9\\n"], False),
+    ],
+    ids=["ascii", "non-ascii-falls-back"],
+)
+def test_the_nested_index_answers_as_get_nested_worktrees_does(
+    paths: list[str], ascii: bool
+) -> None:
+    """New-NestedWorktreeIndex replaced a scan of every worktree per tree (40 s per pass on ~1,580
+    worktrees) in the report-only pass. Its answer must be Get-NestedWorktrees's for every tree,
+    prefix-sharing siblings, a duplicate spelling, a UNC path and a tree inside a nested one included;
+    a list with a path that is not printable ASCII gets $null, so the caller asks the old way."""
+    env = {
+        **os.environ,
+        "T_OCC": str(SCRIPT.parent.parent / "coord" / "occupancy.ps1"),
+        "T_PATHS": json.dumps(paths),
+    }
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", NESTED_INDEX_PROBE],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["isNull"] is (not ascii), out
+    if ascii:
+        for row in out["rows"]:
+            assert row["fast"] == row["slow"], row
+        # Anti-vacuity: both answers occur.
+        assert {row["slow"] for row in out["rows"]} == {True, False}, out["rows"]
