@@ -6082,6 +6082,119 @@ STATE_KEY_MAX_UNITS: Final = 256
 #: clustered primary key, whose key is capped at 900 bytes, two per code unit. Two full-width
 #: ``NVARCHAR(256)`` columns would be 1024 bytes, so this pair cap, not the column width, binds.
 STATE_KEY_MAX_PAIR_UNITS: Final = 450
+#: The deepest a :class:`SetState` value may nest, counted in containers (``dict``, ``list``,
+#: ``tuple``): a bare scalar is depth 0, ``[1]`` is depth 1. A fixed number, so whether a value is
+#: accepted no longer depends on the interpreter or the stack, as ``json.dumps``' own
+#: ``RecursionError`` did. The store's readers refuse JSON nested past their parser's depth, and the
+#: sandbox codec refuses a value past its own cap, which must stay at or above this one.
+STATE_VALUE_MAX_DEPTH: Final = 256
+_STATE_CONTAINERS: Final = (dict, list, tuple)
+
+
+def _is_state_container(node: object) -> bool:
+    # type(), never isinstance(): isinstance reads a spoofable __class__, which is user code, and
+    # json and the sandbox codec decide on the real type too.
+    return issubclass(type(node), _STATE_CONTAINERS)
+
+
+def _state_value_too_deep(value: object) -> bool:
+    """Whether ``value`` nests more than :data:`STATE_VALUE_MAX_DEPTH` containers deep.
+
+    Iterative, with an explicit stack, so the check itself cannot raise ``RecursionError``. It reads
+    each container the way ``json.dumps`` encodes it (:func:`_state_children`), so the depth it
+    measures is the depth stored, a container subclass's ``__iter__`` or ``items()`` included. That
+    is user code, which ``json.dumps`` and the sandbox codec run too; :func:`validate_state_value`
+    converts a ``TypeError`` or ``ValueError`` it raises, as it converts json's. A container already
+    on the current path is skipped, so a cycle ends the walk and is left for ``json.dumps`` to
+    refuse as a circular reference. A container shared at several places is walked at each one, as
+    ``json.dumps`` encodes it at each one.
+
+    Cost: one step per element of every container on every path, the same order of work as the
+    ``json.dumps`` that follows, a value that shares one subtree at many places included. It stops
+    at the first path past the cap and builds no output: a stack at most
+    :data:`STATE_VALUE_MAX_DEPTH` deep and a set of the ids on that path."""
+    if not _is_state_container(value):
+        return False
+    on_path = {id(value)}
+    frames: list[tuple[object, Iterator[object]]] = [(value, _state_children(value))]
+    while frames:
+        node, children = frames[-1]
+        for child in children:
+            if _is_state_container(child) and id(child) not in on_path:
+                # The child sits one level below the deepest frame.
+                if len(frames) >= STATE_VALUE_MAX_DEPTH:
+                    return True
+                on_path.add(id(child))
+                frames.append((child, _state_children(child)))
+                break
+        else:
+            frames.pop()
+            on_path.discard(id(node))
+    return False
+
+
+def _state_children(node: object) -> Iterator[object]:
+    """The children ``json.dumps`` encodes for one container, measured on Python 3.14: a ``list`` or
+    ``tuple``, subclasses included, through ``iter()``; a ``dict`` with no stored entries as ``{}``,
+    without calling ``items()``; any other ``dict`` through its storage when exact, else through its
+    ``items()``, whose entries json takes when each is a ``tuple``, subclasses included, of length 2
+    by the tuple's own storage."""
+    if issubclass(type(node), dict):
+        mapping = cast("dict[object, object]", node)
+        if not dict.__len__(mapping):
+            return iter(())
+        if type(node) is dict:
+            return iter(dict.values(mapping))
+        return (
+            tuple.__getitem__(pair, 1)
+            for pair in mapping.items()
+            if issubclass(type(pair), tuple) and tuple.__len__(pair) == 2
+        )
+    return iter(cast("Iterable[object]", node))
+
+
+def validate_state_value(value: object) -> None:
+    """Raise :class:`WiringError` unless ``value`` is a storable :class:`SetState` value: nested at
+    most :data:`STATE_VALUE_MAX_DEPTH` containers deep, and accepted by ``json.dumps``.
+
+    :class:`SetState` runs it at construction, and :func:`recheck_state_value` runs it again at the
+    transform seam.
+
+    Every message names the rule and, for a ``json.dumps`` refusal, json's reason, never the value:
+    it may be PHI. The cost is :func:`_state_value_too_deep`'s walk plus one ``json.dumps``."""
+    try:
+        too_deep = _state_value_too_deep(value)
+        if not too_deep:
+            json.dumps(value)
+    except (TypeError, ValueError, RecursionError) as exc:
+        # From json, or from a container subclass's own __iter__ or items() run by the walk.
+        # RecursionError: kept as a backstop. The depth cap should keep json well clear of the
+        # interpreter's limit, but a refusal here must still be the documented WiringError.
+        reason = str(exc)
+    else:
+        if not too_deep:
+            return
+        raise WiringError(
+            f"SetState value is nested more than {STATE_VALUE_MAX_DEPTH} containers deep "
+            "(dict/list/tuple); flatten the state, for example by splitting it across several keys"
+        )
+    # Raised outside the handler, so no __context__ is chained: on 3.14 json adds __notes__ such
+    # as "when serializing dict item '<key>'", and a traceback would print the value's own keys.
+    # ASCII only: this text reaches an operator's log, and a cp1252 console cannot encode a dash.
+    raise WiringError(
+        f"SetState value must be JSON-serializable (str/int/float/bool/None/list/dict): {reason}"
+    )
+
+
+def recheck_state_value(value: object) -> None:
+    """:func:`validate_state_value` again, at the transform seam, for a value that may have changed.
+
+    A Handler can still change a ``list`` or ``dict`` value after building the :class:`SetState`
+    that holds it, so ``transform_one`` (in process) and the sandbox worker (before the codec
+    describes the result) run this on each returned ``SetState``. A value that is not a container
+    is not checked again: a ``SetState`` is frozen, so it still holds the scalar it was built with."""
+    if _is_state_container(value):
+        validate_state_value(value)
 
 
 @dataclass(frozen=True)
@@ -6155,21 +6268,7 @@ class SetState:
                 f"SetState namespace and key together are {units} UTF-16 code units; the limit is "
                 f"{STATE_KEY_MAX_PAIR_UNITS}"
             )
-        import json
-
-        try:
-            json.dumps(self.value)
-        except (TypeError, ValueError, RecursionError) as exc:
-            # RecursionError: a value nested past the interpreter's depth. Converted like the others
-            # so the Handler sees the documented WiringError, not a bare interpreter fault.
-            reason = str(exc)
-        else:
-            return
-        # Raised outside the handler, so no __context__ is chained: on 3.14 json adds __notes__ such
-        # as "when serializing dict item '<key>'", and a traceback would print the value's own keys.
-        raise WiringError(
-            f"SetState value must be JSON-serializable (str/int/float/bool/None/list/dict) — {reason}"
-        )
+        validate_state_value(self.value)
 
 
 #: Per-message metadata cap (BACKLOG #150, ADR 0081): a handler's `SetMeta` contribution is bounded so

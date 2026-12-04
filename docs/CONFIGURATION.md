@@ -723,6 +723,19 @@ def anonymize(msg):
   case (BACKLOG #1588); the engine logs a WARNING at every open of a table whose key columns are not
   binary, naming the collation and the remedy, and repairs nothing (BACKLOG #4917). The
   warning itself does not stop the open.
+- **Values are nested at most 256 containers deep.** A `dict`, `list` or `tuple` counts as one
+  level, so `[1]` is depth 1 and a bare scalar is depth 0. A deeper value raises `WiringError` at
+  construction, on every store backend and in every `[sandbox].mode`. The error names the cap and
+  the remedy, flattening the value, for example by splitting it across several keys, and never a
+  key or a value of the state. The engine checks the value again when the Handler returns, because
+  a Handler can still change a `list` or `dict` after building the `SetState` that holds it, so
+  deepening it then is refused the same way, as is adding something `json.dumps` refuses. At
+  `[sandbox].mode = "off"` the error names the Handler; at any other mode it arrives as that
+  Handler's `SandboxError`, naming the Handler and the same `WiringError` text. Return plain
+  `dict`, `list` and `tuple` values: a container subclass is measured through its own `__iter__`
+  or `items()`, which is user code. The check does not freeze the value: code that still holds the
+  `list` or `dict` and changes it after the Handler returns can still change what is stored at
+  `mode = "off"`, so do not keep or share it.
 - **Exactly-once / re-run safety.** Because the write commits in the **same transaction** as the
   outbound rows, a crash before commit leaves **no** state (atomic with the handoff) and the attempt
   that commits applies the write **exactly once per message** — this preserves the staged pipeline's

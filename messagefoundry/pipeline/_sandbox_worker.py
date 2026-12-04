@@ -535,6 +535,11 @@ def _run_one(
                 # the run context and outside every arm below, where any raise its narrow guard
                 # misses, sys.exit() included, ended the worker instead of failing this Handler.
                 result = _encode_sends(result)
+                # Validate each SetState value again before the codec describes it: the Handler can
+                # have deepened or changed a list or dict value after building the SetState. A
+                # refusal here is this Handler's WiringError, as transform_one raises it at
+                # mode=off, rather than a codec refusal of an unmarshallable result.
+                _revalidate_state_values(result)
             elif phase == "router" and result is not None and not isinstance(result, str):
                 # The same for a generator Router: iterate it here, inside the run context and the
                 # arms below, so a raise or a sys.exit() in its body is this Router's error rather
@@ -599,6 +604,21 @@ def _encode_sends(result: object) -> object:
 
     encoded_items = [exact_send(item) if isinstance(item, Send) else item for item in items]
     return encoded_items if isinstance(result, list) else encoded_items[0]
+
+
+def _revalidate_state_values(result: object) -> None:
+    """Run ``wiring.recheck_state_value`` on the value of every :class:`SetState` in ``result``.
+
+    A result holding an inadmissible item is left alone, as :func:`_encode_sends` leaves it, so the
+    codec refuses that item first, in ``_partition``'s order."""
+    from messagefoundry.config.wiring import SetState, handler_item_fault, recheck_state_value
+
+    items = result if isinstance(result, list) else [result]
+    if any(handler_item_fault(item) is not None for item in items):
+        return
+    for item in items:
+        if isinstance(item, SetState):
+            recheck_state_value(item.value)
 
 
 #: The builtin setter of ``__context__``/``__cause__``, read off ``BaseException`` so a Handler's own

@@ -40,12 +40,14 @@ from messagefoundry.config.wiring import (
     SetMeta,
     SetState,
     StateValue,
+    WiringError,
     accepts_verdict,
     check_router_names,
     exact_send,
     exact_set_meta,
     handler_item_fault,
     handler_result_items,
+    recheck_state_value,
     send_text,
 )
 from messagefoundry.parsing import (
@@ -591,7 +593,9 @@ def transform_one(
     split out (``state_ops``) and applied exactly-once by the store inside the transform handoff (the
     live transform worker passes them to ``transform_handoff(state_ops=...)``). The caller guarantees
     ``hname`` is registered (:func:`route_only` validated it); the live engine's transform worker calls
-    this per routed-stage row.
+    this per routed-stage row. Run in process, each returned ``SetState`` value is checked again
+    (:func:`~messagefoundry.config.wiring.recheck_state_value`), and a value the Handler made too deep
+    or unserializable after building it raises ``WiringError`` naming the Handler.
 
     ``payload`` is an optional pre-built Handler input; ``None`` (the default) self-parses ``raw``, so
     every existing call site is byte-identical. **Only pass a payload that is safe for this handler to
@@ -614,7 +618,8 @@ def transform_one(
         raw = _handler_body(raw, content_type)  # also the body the sandbox child rebuilds from
         payload = _payload(raw, content_type)
     raw_result: HandlerResult
-    if sandbox is not None and sandbox.mode is not SandboxMode.OFF:
+    in_process = sandbox is None or sandbox.mode is SandboxMode.OFF
+    if not in_process:
         raw_result = cast(
             "HandlerResult",
             run_sandboxed(
@@ -635,6 +640,23 @@ def transform_one(
     # Every Send encoded first, whatever its target, as the sandbox worker does (wiring.send_text).
     # Only a Send and a SetMeta are made exact text here; a SetState keeps a str subclass.
     sends = [exact_send(send) for send in sends]
+    if in_process:
+        # Each SetState value again, after the Send encodes, in the sandbox worker's order: the
+        # Handler can have deepened or changed a list or dict value after building the SetState.
+        # This is the last check, not the last chance to change it: the outcome still holds the
+        # live value, which the store encodes at the handoff, so code that changes it later still
+        # reaches the store. Under a sandbox the worker ran the same check, and the SetState here
+        # was rebuilt from the frame and validated by its own constructor, so it is not repeated.
+        for op in ops:
+            try:
+                recheck_state_value(op.value)
+            except WiringError as exc:
+                refusal = str(exc)
+            else:
+                continue
+            # Raised outside the handler, so nothing is chained; named like this function's other
+            # refusals, as the sandbox's SandboxError names the Handler.
+            raise WiringError(f"handler {hname!r} {refusal}")
     meta = [exact_set_meta(m) for m in meta]
     # Cap the handler's metadata contribution (ADR 0081): a runaway bag would bloat the encrypted
     # column. Over-cap is a transform-time code error → the transform worker dead-letters the row.
