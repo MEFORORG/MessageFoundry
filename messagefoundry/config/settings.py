@@ -1859,8 +1859,11 @@ class ApiSettings(_Section):
     # Passphrase for an encrypted private key. Secret — supply via MEFOR_API_TLS_KEY_PASSWORD, never
     # the file.
     tls_key_password: str | None = None
-    # Minimum negotiated TLS version floor (NIST SP 800-52r2: 1.2+). "1.2" or "1.3".
-    tls_min_version: str = "1.2"
+    # Minimum negotiated TLS version floor: "1.3" (default) or "1.2". The default is 1.3 because
+    # every client of this listener (browsers on /ui, the in-repo apiclient and harness) speaks it,
+    # and it is the only version that can carry the hybrid post-quantum key exchange (NSA PP-26-4956
+    # action 2). "1.2" stays selectable for a site with a 1.2-only client (NIST SP 800-52r2 floor).
+    tls_min_version: str = "1.3"
     # Optional OpenSSL cipher string (default = the approved AEAD suites, BACKLOG #300).
     tls_ciphers: str | None = None
     # Optional CA bundle to verify CLIENT certs (in-process mTLS; opt-in, requires tls_cert_file).

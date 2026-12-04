@@ -224,6 +224,7 @@ def _settings(pki: _TwoTier, crl: Path) -> ApiSettings:
         tls_key_file=str(pki.server_key),
         tls_client_ca_file=str(pki.root_file),
         tls_client_crl_file=str(crl),
+        tls_min_version="1.2",  # admit the TLS 1.2 client :func:`_client` drives
     )
 
 
@@ -398,6 +399,7 @@ class _Rollover:
             tls_key_file=str(self.server_key),
             tls_client_ca_file=str(ca_file),
             tls_client_crl_file=str(crl),
+            tls_min_version="1.2",  # admit the TLS 1.2 client :meth:`client` drives
         )
 
     def client(self) -> ssl.SSLContext:
