@@ -1095,7 +1095,9 @@ class PosixStat:
 #: chain while the server lets others replace the file, so they answer indeterminate. So does
 #: ``overlay`` (vault BACKLOG #8390 item 31): this check reads only a mount's type, not the lower
 #: layers an overlay's mount options list, and a lower layer on NFS or CIFS keeps that server's
-#: owners and modes. docker/README.md says what that means for a container whose root is overlay.
+#: owners and modes. A trusted mount attached directly to an overlay can still settle an anchor on
+#: it (:func:`_overlays_cleared`); docker/README.md says what that means for a container whose root
+#: is overlay.
 POSIX_TRUSTED_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs"})
 
 
@@ -1171,11 +1173,15 @@ def posix_path_verdict(
     lstat_fn: Callable[[str], PosixStat],
     readlink_fn: Callable[[str], str],
     fstype_fn: Callable[[str], tuple[str, str] | None],
+    attached_fn: Callable[[str], MountLink | None] | None = None,
 ) -> PathVerdict:
     """Evaluate the POSIX chain. Pure: every input that touches the host is injected.
 
     ``fstype_fn`` answers ``(mount point, type)`` for a link-free path, or ``None`` when the type
-    cannot be read.
+    cannot be read. ``attached_fn`` answers, for a link-free path, the mount the table shows a
+    path walk reaching there and the mount it is directly attached to (:class:`MountLink`), or
+    ``None`` where the table does not settle that. Without it, no overlay finding is cleared
+    (:func:`_overlays_cleared` states when one is).
 
     Each object must be owned by root or by the engine; when the engine runs as root, only root.
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
@@ -1210,8 +1216,11 @@ def posix_path_verdict(
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
     findings: list[ChainFinding] = []
     fs_seen: set[str] = set()
+    # Every object the walk reached, with its kind and mode, for the overlay rule.
+    placed: list[tuple[str, str, int]] = []
 
     def visit(obj: str, st: PosixStat, kind: str) -> None:
+        placed.append((obj, kind, st.mode))
         owned = _posix_owner_finding(obj, st, kind, trusted)
         if owned is not None:
             findings.append(owned)
@@ -1304,6 +1313,7 @@ def posix_path_verdict(
             findings.append(ChainFinding(child, PATH, False, f"it could not be read: {missing}"))
             break
         if stat.S_ISLNK(child_st.mode):
+            placed.append((child, LINK, child_st.mode))
             hops += 1
             if hops > MAX_LINK_HOPS:
                 findings.append(
@@ -1360,8 +1370,99 @@ def posix_path_verdict(
         findings.append(
             ChainFinding(cur, DIRECTORY, True, "the path names a directory, not a file")
         )
+    if attached_fn is not None:
+        cleared = _overlays_cleared(placed, regular, fstype_fn, attached_fn)
+        findings = [
+            f
+            for f in findings
+            if not (f.mount and not f.insecure and f.fstype == "overlay" and f.path in cleared)
+        ]
     found = _dedupe(findings, fold_case=False)
     return PathVerdict(_combine(found), found, "posix", engine, regular)
+
+
+@dataclass(frozen=True)
+class MountLink:
+    """What the mount table says a path walk reaches at a mount point: ``mount``, the topmost
+    mount there, and ``parent``, the mount it is directly attached to, each as ``(mount point,
+    type)``."""
+
+    mount: tuple[str, str]
+    parent: tuple[str, str]
+
+
+#: The one mount type whose finding the overlay rule may clear (:func:`_overlays_cleared`).
+OVERLAY = "overlay"
+
+
+def _overlays_cleared(
+    placed: list[tuple[str, str, int]],
+    regular: str | None,
+    fstype_fn: Callable[[str], tuple[str, str] | None],
+    attached_fn: Callable[[str], MountLink | None],
+) -> set[str]:
+    """The mount points of the overlay mounts whose finding the walk need not keep (follow-up
+    to vault BACKLOG #8390 item 31).
+
+    An overlay mount's own owners, modes and contents cannot be vouched for, since a lower layer
+    may be on a network file system. An anchor on a mount below it, such as a container's bind
+    mount or volume, is not read through the overlay: the overlay holds only the folders above
+    the mount point and the name the mount sits on. The kernel refuses to rename, unlink or
+    remove a mount point in the mount namespace that holds the mount (``EBUSY``: ``vfs_rename``,
+    ``vfs_unlink`` and ``vfs_rmdir`` test ``is_local_mountpoint`` in ``fs/namei.c``). A change a
+    network layer makes beneath the overlay does not drop the mount either: the overlay answers
+    ``-ESTALE`` from ``ovl_revalidate_real`` (``fs/overlayfs/super.c``), so the lookup fails and
+    the overlay dentry the mount sits on is not invalidated, which would have detached it
+    (``d_invalidate`` in ``fs/dcache.c``). That fails closed: the anchor cannot be read, not
+    replaced. What is left is a process in another mount namespace that reaches this overlay and
+    may write the folder holding the mount point; on Docker and Kubernetes that is the runtime's
+    own host view, which only root can reach.
+
+    So an overlay finding is cleared only when all of these hold:
+
+    * the walk reached a regular file, and it is not on that overlay;
+    * every object the walk reached on the overlay is a directory with no group or other write
+      bit, sticky or not, so no link and no file on the overlay is read, and the folder holding
+      each mount point can be changed by its owner alone, which the owner test already limits to
+      root or the engine;
+    * every object the walk reached whose folder is on the overlay, and that is not on the
+      overlay itself, is a mount point, and the table shows the walk reaching that mount there,
+      directly attached to the overlay mount the walk judged the folder by: not one hidden by a
+      later mount, and not one stacked on another mount at the same point.
+
+    Every other finding stands, the owner and write findings on the overlay's folders and the
+    lower mount's own findings among them. Any doubt keeps the finding."""
+    if regular is None:
+        return set()
+    home = fstype_fn(regular)
+    if home is None:
+        return set()
+    overlays = {m for obj, _, _ in placed if (m := fstype_fn(obj)) is not None and m[1] == OVERLAY}
+    return {
+        o[0] for o in overlays if o != home and _crossings_hold(o, placed, fstype_fn, attached_fn)
+    }
+
+
+def _crossings_hold(
+    overlay: tuple[str, str],
+    placed: list[tuple[str, str, int]],
+    fstype_fn: Callable[[str], tuple[str, str] | None],
+    attached_fn: Callable[[str], MountLink | None],
+) -> bool:
+    """The last two conditions of :func:`_overlays_cleared`, for one overlay mount."""
+    for obj, kind, mode in placed:
+        here = fstype_fn(obj)
+        if here == overlay:
+            if kind != DIRECTORY or mode & 0o022:
+                return False
+            continue
+        if obj == "/" or fstype_fn(posixpath.dirname(obj)) != overlay:
+            continue
+        if here is None or here[0] != obj:
+            return False
+        if attached_fn(obj) != MountLink(here, overlay):
+            return False
+    return True
 
 
 # =================================================================================================
@@ -1378,10 +1479,7 @@ def _parse_mountinfo(text: str) -> list[tuple[str, str]]:
         rest = tail.split()
         if not sep or len(fields) < 5 or not rest:
             continue
-        point = fields[4]
-        for code in ("\\040", "\\011", "\\012", "\\134"):
-            point = point.replace(code, chr(int(code[1:], 8)))
-        mounts.append((point, rest[0]))
+        mounts.append((_decode_point(fields[4]), rest[0]))
     return mounts
 
 
@@ -1396,19 +1494,117 @@ def mount_of(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None
     return best
 
 
-def read_mounts() -> list[tuple[str, str]] | None:
-    """This process's mounts as ``(mount point, type)``, from ``/proc/self/mountinfo``, or ``None``
-    where that table cannot be read: not Linux, or no ``/proc``."""
+@dataclass(frozen=True)
+class MountEntry:
+    """One line of ``/proc/self/mountinfo``: the mount's id, its parent's id, its mount point and
+    its type."""
+
+    mount_id: int
+    parent_id: int
+    point: str
+    fstype: str
+
+
+def _decode_point(point: str) -> str:
+    for code in ("\\040", "\\011", "\\012", "\\134"):
+        point = point.replace(code, chr(int(code[1:], 8)))
+    return point
+
+
+def parse_mount_tree(text: str) -> list[MountEntry] | None:
+    """Every line of a ``/proc/self/mountinfo`` text as a :class:`MountEntry`, or ``None`` if any
+    line cannot be read: a line left out could be the mount that hides another."""
+    tree: list[MountEntry] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        head, sep, tail = line.partition(" - ")
+        fields = head.split()
+        rest = tail.split()
+        if not sep or len(fields) < 5 or not rest:
+            return None
+        try:
+            ids = int(fields[0]), int(fields[1])
+        except ValueError:
+            return None
+        tree.append(MountEntry(ids[0], ids[1], _decode_point(fields[4]), rest[0]))
+    return tree or None
+
+
+def _top_of_stack(mount: MountEntry, tree: list[MountEntry]) -> MountEntry | None:
+    """The mount a walk reaches at ``mount``'s point: the last one stacked on it there, or
+    ``None`` where two mounts claim the same place."""
+    for _ in range(len(tree) + 1):
+        above = [m for m in tree if m.parent_id == mount.mount_id and m.point == mount.point]
+        if not above:
+            return mount
+        if len(above) > 1:
+            return None
+        mount = above[0]
+    return None
+
+
+def visible_mount(path: str, tree: list[MountEntry]) -> MountEntry | None:
+    """The mount a path walk reaches for the link-free absolute ``path``, found as the kernel
+    finds it: from the root mount down, each mount attached to the one reached so far at the
+    next folder on the path, and the top of each stack. ``None`` where the table does not settle
+    it: no single root mount, or two mounts that claim the same place."""
+    ids = {m.mount_id for m in tree}
+    roots = [
+        m for m in tree if m.point == "/" and (m.parent_id not in ids or m.parent_id == m.mount_id)
+    ]
+    if len(roots) != 1:
+        return None
+    cur = _top_of_stack(roots[0], tree)
+    prefix = ""
+    for name in (c for c in path.split("/") if c):
+        if cur is None:
+            return None
+        prefix = f"{prefix}/{name}"
+        below = [m for m in tree if m.parent_id == cur.mount_id and m.point == prefix]
+        if len(below) > 1:
+            return None
+        if below:
+            cur = _top_of_stack(below[0], tree)
+    return cur
+
+
+def mount_link(path: str, tree: list[MountEntry]) -> MountLink | None:
+    """The :class:`MountLink` at ``path``, where the table shows a path walk reaching a mount
+    whose point is ``path`` and that is directly attached to the mount the walk reaches at the
+    folder holding it; ``None`` otherwise, a mount stacked on another at that point included."""
+    if path == "/":
+        return None
+    mount = visible_mount(path, tree)
+    parent = visible_mount(posixpath.dirname(path), tree)
+    if mount is None or parent is None or mount.point != path:
+        return None
+    if mount.parent_id != parent.mount_id:
+        return None
+    return MountLink((mount.point, mount.fstype), (parent.point, parent.fstype))
+
+
+def _read_mountinfo() -> str | None:
     try:
         with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
-            return _parse_mountinfo(fh.read())
+            return fh.read()
     except OSError:
         return None
 
 
+def read_mounts() -> list[tuple[str, str]] | None:
+    """This process's mounts as ``(mount point, type)``, from ``/proc/self/mountinfo``, or ``None``
+    where that table cannot be read: not Linux, or no ``/proc``."""
+    text = _read_mountinfo()
+    return None if text is None else _parse_mountinfo(text)
+
+
 def _posix_host_verdict(path: str) -> PathVerdict:
-    # No table: every object answers indeterminate for its type.
-    mounts = read_mounts()
+    # One read of the table, so the types and the attachments come from the same snapshot. No
+    # table: every object answers indeterminate for its type.
+    text = _read_mountinfo()
+    mounts = None if text is None else _parse_mountinfo(text)
+    tree = None if text is None else parse_mount_tree(text)
 
     def lstat_fn(p: str) -> PosixStat:
         st = os.lstat(p)
@@ -1416,6 +1612,9 @@ def _posix_host_verdict(path: str) -> PathVerdict:
 
     def fstype_fn(p: str) -> tuple[str, str] | None:
         return mount_of(p, mounts) if mounts else None
+
+    def attached_fn(p: str) -> MountLink | None:
+        return mount_link(p, tree) if tree else None
 
     geteuid = getattr(os, "geteuid", None)
     return posix_path_verdict(
@@ -1425,6 +1624,7 @@ def _posix_host_verdict(path: str) -> PathVerdict:
         lstat_fn=lstat_fn,
         readlink_fn=os.readlink,
         fstype_fn=fstype_fn,
+        attached_fn=attached_fn,
     )
 
 

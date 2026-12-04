@@ -397,6 +397,7 @@ from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth.anchor_path import (
     LINK,
     MISSING_ENTRY,
+    OVERLAY,
     PAST_A_FILE,
     PATH,
     TRAILING_AFTER_A_FILE,
@@ -1814,6 +1815,14 @@ def _missing_entry_fix(spec: AnchorSpec, mount: ChainFinding | None) -> list[str
             f"such as a root-owned 755 folder like {_POSIX_FOLDER}, whose whole path is on mounts "
             "the check trusts. That location must still pass every other check."
         )
+    elif mount.path == "/" and mount.fstype == OVERLAY:
+        lines += [
+            "No location passes on the overlay at '/': the check cannot vouch for it.",
+            _OVERLAY_EXCEPTION + " A copy there can pass, if it passes every other check.",
+            "Restoring the file in a safe folder on the overlay can clear the missing entry, but "
+            f"not the mount finding. After that, {pin}. An anchor read again by path cannot pass "
+            "at enforce there.",
+        ]
     elif mount.path == "/":
         kind = mount.fstype or "unread mount table"
         lines += [
@@ -1843,6 +1852,14 @@ def _ps_quote(text: str) -> str:
 _POSIX_FOLDER = "/etc/messagefoundry/"
 _OVERLAY_NOTE = (
     "the overlay note under 'Residuals / gotchas' in docker/README.md, in the MessageFoundry source"
+)
+#: What the overlay rule (``anchor_path._overlays_cleared``) lets pass, said where an overlay
+#: finding stands. Follow-up to vault BACKLOG #8390 item 31.
+_OVERLAY_EXCEPTION = (
+    "The check sets an overlay aside only for an anchor on a mount of a type it trusts, attached "
+    "directly to the overlay, whose folders above it on the overlay are owned by root or the "
+    "engine and carry no group or other write bit, with no link or file on the overlay on its "
+    "path, as a read-only volume mounted into a container can be."
 )
 
 
@@ -1909,7 +1926,8 @@ def _mount_fix(
     )
     if mount.path != "/" and mount.fstype:
         lines.append(f"An anchor on a mount the check trusts, outside {mount.path!r}, can pass.")
-    if mount.fstype == "overlay":
+    if mount.fstype == OVERLAY:
+        lines.append(_OVERLAY_EXCEPTION)
         lines.append(f"For an overlay mount, {_OVERLAY_NOTE}, says more.")
     return lines
 
