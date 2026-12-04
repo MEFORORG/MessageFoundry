@@ -137,7 +137,9 @@ Terminate TLS **in-process** via uvicorn, the self-contained default. Add to `Ap
 
 - `tls_cert_file: str | None`, `tls_key_file: str | None` (PEM paths; not secrets),
 - `tls_key_password` (**secret**, env `MEFOR_API_TLS_KEY_PASSWORD`, for an encrypted key),
-- `tls_min_version: str = "1.2"` (floor; 1.2+ per NIST 800-52r2),
+- `tls_min_version: str = "1.2"` (floor; 1.2+ per NIST 800-52r2). *Amended 2026-12-04 (BACKLOG
+  #8725): the default is now `"1.3"`, with `"1.2"` selectable and named as a loosening; see
+  [CONFIGURATION.md](../CONFIGURATION.md).*
 - optional `tls_ciphers`, `tls_client_ca_file` (server-side trust anchor that makes the API **require**
   a client cert → `CERT_REQUIRED`; the console can now present one — see *Console* below). (12.3.5)
 

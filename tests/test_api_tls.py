@@ -182,8 +182,10 @@ def test_default_context_refuses_a_tls_1_2_only_client(tmp_path: Path) -> None:
     cert, key = _self_signed(tmp_path)
     ctx = build_api_ssl_context(ApiSettings(tls_cert_file=str(cert), tls_key_file=str(key)))
     assert _handshake_version(ctx, ssl.TLSVersion.TLSv1_3) == "TLSv1.3"
-    with pytest.raises(ssl.SSLError):
+    # The server is the first end to read a hello, so the error raised is the server's refusal.
+    with pytest.raises(ssl.SSLError) as refused:
         _handshake_version(ctx, ssl.TLSVersion.TLSv1_2)
+    assert refused.value.reason == "UNSUPPORTED_PROTOCOL", refused.value
 
 
 def test_an_explicit_1_2_floor_still_admits_a_tls_1_2_client(tmp_path: Path) -> None:

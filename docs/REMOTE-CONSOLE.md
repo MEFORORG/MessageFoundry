@@ -97,7 +97,7 @@ web_console_public_address = "https://engine-host:8765"   # the origin the brows
 port = 8765
 tls_cert_file = "C:/mefor/tls/engine-cert.pem"   # PEM cert (chain); PEM paths, not secrets
 tls_key_file  = "C:/mefor/tls/engine-key.pem"    # may be omitted if the key is bundled in the cert PEM
-# tls_min_version = "1.2"        # "1.3" (default) or "1.2", for a client that cannot speak TLS 1.3
+# tls_min_version = "1.3"        # the default; "1.2" admits an older client and is a loosening
 # tls_key_password is a SECRET — supply via MEFOR_API_TLS_KEY_PASSWORD, never the file
 ```
 
