@@ -2927,6 +2927,11 @@ class RemoteFileDestination(DestinationConnector):
         except _RemoteError as exc:
             raise exc.as_delivery_error() from exc
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The payload refusal :meth:`send` makes before it connects: a body its ``encoding``
+        cannot carry (vault BACKLOG #2829). The label is :meth:`_upload`'s."""
+        encode_wire_body(payload, self._encoding, transport="REMOTEFILE upload")
+
     async def validate_startup(self) -> None:
         """Opt-in at-start directory validation (#114) — the outbound mirror of
         :meth:`RemoteFileSource.validate_startup`. No-op unless ``validate_directory`` is set; then

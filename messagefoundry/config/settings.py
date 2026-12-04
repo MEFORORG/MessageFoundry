@@ -8399,8 +8399,8 @@ class SecuritySettings(_Section):
     # ── Vault token privileges (ASVS 13.2.2, ADR 0216) ───────────────
     # The audited opt-out from the refusal the gravest Vault grants earn under enforcement = enforce:
     # the startup preflight (messagefoundry/vault_preflight.py) found a Vault token the engine uses
-    # holding the root policy, a grant on an administrative path, or a Transit key's config, rotate,
-    # export or backup, and the operator accepts that in writing. It lifts that one refusal and
+    # holding a grant in the refusing class (privilege_check.VAULT_REFUSING_CLASS), and the
+    # operator accepts that in writing. It lifts that one refusal and
     # nothing else: every other Vault over-grant only warns, and so does a probe stopped by a network
     # failure, a timeout or a 403; a probe that failed otherwise refuses under enforce whatever this
     # says (privilege_probes.excused_failure). Default FALSE.
@@ -12062,8 +12062,9 @@ def security_loosenings(
         out.append(
             (
                 "allow_over_granted_vault_token",
-                "a Vault token holding the root policy or a grant on an administrative path is "
-                "permitted to start an enforcing instance (ADR 0216) — the refusal the startup "
+                "a Vault token holding a grant in the refusing class (the root policy, or a grant "
+                "on an administrative path or on a Transit key's control, export, backup or "
+                "restore path, or one that creates, rewrites or deletes a Transit key) is permitted to start an enforcing instance (ADR 0216) — the refusal the startup "
                 "Vault privilege preflight would otherwise raise is acknowledged away",
             )
         )

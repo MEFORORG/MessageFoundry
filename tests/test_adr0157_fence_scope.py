@@ -131,7 +131,8 @@ _EXPECTED: dict[str, tuple[int, int]] = {
     "claim_fifo_heads": (3, 1),
     # --- Writes that return a row to PENDING: deliberately UNGUARDED (C1). ---
     "release_claimed": (1, 0),
-    "reschedule_claimed": (1, 0),
+    # Two: the bulk re-pend, and the per-row one that records an error (vault BACKLOG #5147).
+    "reschedule_claimed": (2, 0),
     "reset_stale_inflight": (1, 0),
     "reclaim_expired_leases": (1, 0),
     # --- The promotion recovery: fail-CLOSED, as a claim (BACKLOG #5759). It takes over OTHER

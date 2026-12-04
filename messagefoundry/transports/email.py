@@ -686,6 +686,12 @@ class EmailDestination(DestinationConnector):
         await asyncio.to_thread(self._send, payload)
         return None
 
+    def check_send(self, payload: str, *, metadata: Mapping[str, str] | None = None) -> None:
+        """The refusals :meth:`send` makes before it dials (vault BACKLOG #2829): the message it
+        would submit is built, which refuses a body its ``encoding`` cannot carry and a configured
+        header that cannot be encoded, and then discarded."""
+        self._build_message(payload)
+
     def _build_message(self, payload: str) -> EmailMessage:
         # set_content() below encodes with a bare str.encode(charset), whose UnicodeEncodeError names
         # a character of the message and holds the whole payload on `.object`. The shared helper fails

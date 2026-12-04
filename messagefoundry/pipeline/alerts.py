@@ -733,8 +733,11 @@ class AlertSink(Protocol):
         ``directory-reconciler:<action>`` for a row a completed pass could not write, once per
         action per pass (BACKLOG #3018 step 2), and a directory sign-in
         ``directory-sign-in:<action>`` for a role-sync row the store refused twice (BACKLOG
-        #2221). ``action`` is
-        the audit action of the lost row, such as ``approval.approved``. The row's detail is NOT
+        #2221). The sign-in key also pages when the role write raised again on its retry without
+        the row, whatever that error was, so the roles may have been written with no row although
+        no row was refused on its own; on the reconciler that raise ends the pass, which pages
+        nothing for it. ``action`` is
+        the audit action of the row, lost or possibly never written, such as ``approval.approved``. The row's detail is NOT
         carried. The ERROR log line written beside this alert carries the row's detail on some paths
         and only the exception on others; docs/SECURITY.md says which. It is raised whether the gate
         then refused the request (a claim it could not write with its ``approval.release_attempted``
@@ -835,6 +838,8 @@ class AlertSink(Protocol):
         ``name`` labels the source: ``"directory-reconciler"`` for the breaker,
         ``"directory-reconciler-referral"`` for a referral, ``"directory-reconciler-probe-fault"``
         for a probe fault, ``"directory-reconciler-misconfigured"`` for a configuration refusal,
+        ``"directory-reconciler-service-bind"`` for a refused service-account bind, raised beside
+        whatever else that refusal raises,
         ``"directory-reconciler-paging:<username>"`` for a paging refusal,
         ``"directory-reconciler-outage"`` for a lasting outage, and
         ``"directory-reconciler-unreached:<username>"`` for an unreached account, or
@@ -846,15 +851,19 @@ class AlertSink(Protocol):
         the breaker, how many principals the pass judged, its denominator, and a paging refusal
         carries that same count of candidates the pass took up, asked or not, which counts any
         id-less row: a paging refusal concerns one account, and its count is still the pass's. For
-        a referral, a configuration refusal, a probe fault, a lasting outage and an unreached
-        account it is how many
+        a referral, a configuration refusal, a refused service-account bind, a probe fault, a
+        lasting outage and an unreached account it is how many
         probes the pass sent to the directory, which leaves out an id-less row (BACKLOG #3170).
         ``detail`` is the operator-facing explanation the auth service latches, or for a paging
-        refusal or a lasting outage a fixed sentence. No PHI. Emitted by the API-lifespan
-        reconciler task, never from ``auth/``. A single whole-directory outage pass is NOT this
-        event: it is audited as ``auth.ad_reconcile_skipped`` and pages nothing, because the
-        accounts are fine. A pass where every probe fails and none is referred, refused or faults
-        is such an outage."""
+        refusal, a refused service-account bind or a lasting outage a fixed sentence. No PHI.
+        Emitted by the API-lifespan reconciler task, never from ``auth/``. A single
+        whole-directory outage pass is NOT this event for its outage: it is audited as
+        ``auth.ad_reconcile_skipped`` and raises no outage page, because the accounts are fine.
+        A pass where every probe fails and none is referred, refused or faults is such an outage.
+        Such a pass still raises this event under ``"directory-reconciler-service-bind"`` when a
+        probe met a refused service-account bind (BACKLOG #8161), with reason
+        ``directory_misconfigured`` though the pass reads as an outage, and no audit row of its
+        own."""
         ...
 
     def ad_reconcile_held(self, name: str, *, reason: str, undetermined: int, detail: str) -> None:
@@ -878,7 +887,9 @@ class AlertSink(Protocol):
         for the same ``name``: ``"directory-reconciler"`` for the breaker's instance, and
         ``"directory-reconciler-referral"`` for the referral's, and ``"directory-reconciler-outage"``
         for a lasting outage's, on a pass that reached the directory after a run that paged
-        (``AuthService._note_directory_outage``, BACKLOG #3709). Raised on every such pass, except where
+        (``AuthService._note_directory_outage``, BACKLOG #3709), and
+        ``"directory-reconciler-service-bind"`` for a refused service bind's, on the test
+        ``AuthService._note_service_bind`` states. Raised on every such pass, except where
         ``api/app.py::_is_sole_reconciler`` says another reconciler may run, at least on a
         ``[cluster]`` node or in an engine that runs more than one engine shard
         (``api/app.py::_without_clears`` says why), and while the open instance is one an earlier
@@ -993,7 +1004,7 @@ class AlertSink(Protocol):
         """The Vault privilege preflight found a Vault token over-granted, or could not read it, at
         start (BACKLOG #2903, ADR 0216). ``finding`` is ``"over_granted"`` or ``"unobservable"``.
         ``refusing_count`` is how many of the over-grants are in the class that refuses a start
-        under ``enforce`` (the root policy, a grant on an administrative path); it is 0 for a token
+        under ``enforce`` (``privilege_check.VAULT_REFUSING_CLASS``); it is 0 for a token
         whose over-grants are all in the warning class, and means nothing for ``"unobservable"``.
         ``name`` is the subject, ``vault:<hop>`` (``vault:store`` or ``vault:secrets``). ``detail``
         is the hop's judgment with control characters escaped: policy names, paths and capabilities
@@ -1571,7 +1582,8 @@ class LoggingAlertSink:
     def ad_reconcile_breaker_cleared(self, name: str) -> None:
         # The inverse (auto-resolve) event, raised on every clear pass; no page, so DEBUG.
         # The referral's source label raises it too, once no referral stands (BACKLOG #2538), and
-        # the outage's, on a reach after a run that paged (BACKLOG #3709).
+        # the outage's, on a reach after a run that paged (BACKLOG #3709), and the refused service
+        # bind's (AuthService._note_service_bind states when).
         log.debug("ALERT ad_reconcile_breaker_cleared: %r found its condition clear", name)
 
     def ad_reconcile_hold_released(self, name: str) -> None:
@@ -1895,14 +1907,16 @@ def _keyed_audit_write_failed(sink: AlertSink, prefix: str, source: str) -> Call
 
 
 #: The prefix of the ``audit_write_failed`` key for a directory sign-in's role-sync row the store
-#: refused in the role write's transaction and on its own too (BACKLOG #2221). The action follows a
-#: colon, as for the other keys of that alert.
+#: refused in the role write's transaction and on its own too (BACKLOG #2221;
+#: :meth:`AlertSink.audit_write_failed` says when else it fires). The action follows a colon, as
+#: for the other keys of that alert.
 DIRECTORY_SIGN_IN_AUDIT_KEY = "directory-sign-in"
 
 
 def directory_sign_in_audit_alert(sink: AlertSink) -> Callable[[str], None]:
     """An alert callable for :class:`~messagefoundry.auth.service.AuthService`: each call, with the
-    audit action of a directory sign-in's role-sync row the store refused twice, raises
+    audit action of a directory sign-in's role-sync row the store refused twice, or of one whose
+    role write raised again without it (:meth:`AlertSink.audit_write_failed`), raises
     :meth:`AlertSink.audit_write_failed` keyed ``<DIRECTORY_SIGN_IN_AUDIT_KEY>:<action>`` (BACKLOG
     #2221). Carries the key and the action name only. Never raises."""
     return _keyed_audit_write_failed(sink, DIRECTORY_SIGN_IN_AUDIT_KEY, "directory sign-in")

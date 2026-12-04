@@ -309,6 +309,7 @@ def test_the_custody_directory_lockdown_grants_exactly_read_and_add_file(tmp_pat
         "Get-CustodyGrantProblem",
         "Get-WellKnownBroadSids",
         "Get-BroadAclResidue",
+        "Get-DaclEntry",
         "Get-ReparsePointAncestor",
     ]
     try:

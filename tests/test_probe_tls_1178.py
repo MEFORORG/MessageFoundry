@@ -187,8 +187,10 @@ async def test_a_tls_probe_completes_the_handshake_against_a_matching_listener(
 
 
 async def test_the_default_stays_plaintext_for_connectors_that_have_no_tls() -> None:
-    """TCP and X12 have zero ``ssl`` references, so their probe is honestly cleartext and must
-    remain byte-identical: omitting the keyword opens the same plain socket as before."""
+    """A hop with no TLS, such as a ``Tcp()`` or ``X12()`` outbound with ``tls`` off (whose
+    ``_ssl`` is then ``None``), probes in cleartext, byte-identical to before: omitting the
+    keyword opens the same plain socket. With ``tls`` on they pass their delivery context
+    (BACKLOG #311)."""
     server, port = await _serve(ssl_context=None)
     try:
         await probe_tcp_reachable("127.0.0.1", port, 5.0, "TEST")

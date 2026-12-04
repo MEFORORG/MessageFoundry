@@ -108,7 +108,7 @@ later in startup.
 
 A listener guard is different. At startup it fails one Connection, and `serve` keeps going. By
 default, a non-loopback MLLP, HTTP, DICOM, raw TCP or X12 listener that has no TLS does not bind,
-and its Connection shows as failed. Raw TCP and X12 have no TLS to turn on. A Connection that sets
+and its Connection shows as failed. Raw TCP and X12 listeners have no TLS to turn on. A Connection that sets
 `tls_hop_attested` with a reason crosses this guard, and the engine reports it as a loosening.
 `_inbound_insecure_bind_permitted` in `messagefoundry/pipeline/wiring_runner.py` holds the rule.
 

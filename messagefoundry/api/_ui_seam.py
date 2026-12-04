@@ -1026,12 +1026,20 @@ from typing import Any
 #: the other's change, so neither held for the merged surface. Re-derived with ``--write`` over
 #: both, from ``649e40ac2b7f6902`` and ``be04f29ecb86c73b`` to ``955191cd49e25c20``.
 #:
+#: Vault BACKLOG #4851: ``SecurityPosture`` gains ``vault_privilege``, each Vault token as the
+#: startup preflight judged it, with its two new view models. Re-derived with ``--write``, from
+#: ``4033184244d47e90`` to ``55c01eec8a5e8c61``.
+#:
+#: Merge of the #4851 entry with main after the #3771 and #6638 entries: each digest was derived
+#: without the other's change. Re-derived with ``--write`` over both, from ``55c01eec8a5e8c61`` and
+#: ``955191cd49e25c20`` to ``95183db8e6f17738``.
+#:
 #: The digest below covers the surface DISCOVERED from the console's own imports and uses, which is
 #: strictly larger than the five hand-maintained tuples it replaced -- those had drifted, and the
 #: proof is that commit 40a4d5d9 added a REQUIRED ``UploadedFileList.scope`` field the console renders
 #: unconditionally while touching no seam file at all. Regenerate with
 #: ``python scripts/webconsole_seam_snapshot.py --write``; never hand-edit it to silence a gate.
-ENGINE_UI_SEAM: str = "955191cd49e25c20"
+ENGINE_UI_SEAM: str = "95183db8e6f17738"
 
 
 @dataclass(frozen=True, slots=True)

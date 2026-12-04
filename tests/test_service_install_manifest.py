@@ -1384,6 +1384,7 @@ _ACL_FNS = [
     "Get-WellKnownBroadSids",
     "Get-BroadAclResidue",
     "Get-ReparsePointAncestor",
+    "Get-DaclEntry",
 ]
 
 _windows_only = pytest.mark.skipif(
@@ -1598,6 +1599,7 @@ _CONFIG_ACL_FNS = [
     "Set-SecureConfigAcl",
     "Get-WellKnownBroadSids",
     "Get-BroadAclResidue",
+    "Get-DaclEntry",
     "Get-ReparsePointAncestor",
     "Reset-ConfigTreeAcl",
 ]
@@ -3999,6 +4001,7 @@ def test_the_secrets_directory_lockdown_passes_the_engines_own_check(tmp_path: P
                         "Set-SecretsDirAcl",
                         "Get-WellKnownBroadSids",
                         "Get-BroadAclResidue",
+                        "Get-DaclEntry",
                         "Get-ReparsePointAncestor",
                     ],
                     lock,
@@ -4360,6 +4363,7 @@ def test_the_secrets_directory_refuses_residue_and_held_files(tmp_path: Path) ->
                         "Set-SecretsDirAcl",
                         "Get-WellKnownBroadSids",
                         "Get-BroadAclResidue",
+                        "Get-DaclEntry",
                         "Get-ReparsePointAncestor",
                         "Get-SecretsDirHeldProblem",
                     ],

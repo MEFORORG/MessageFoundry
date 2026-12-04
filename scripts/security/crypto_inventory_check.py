@@ -118,6 +118,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import gc
 import re
 import sys
 from collections.abc import Callable, Iterable
@@ -689,6 +690,12 @@ INVENTORY: dict[str, frozenset[str]] = {
     # build its per-connection HTTPS server identity (+ opt-in mTLS) — the same MLLP inbound-TLS posture.
     "messagefoundry/transports/http_listener.py": frozenset({"ssl"}),
     "messagefoundry/transports/mllp.py": frozenset({"messagefoundry.config.tls_policy", "ssl"}),
+    # BACKLOG #311: the raw-TCP and X12 DESTINATIONS build their client context with mllp's
+    # _mllp_ssl_context (server=False), the MLLP outbound posture, and hand it to
+    # asyncio.open_connection. ssl types the context attribute; tls_policy supplies the revocation
+    # guard. Neither module builds or loosens a context itself. Their listeners have no TLS.
+    "messagefoundry/transports/tcp.py": frozenset({"messagefoundry.config.tls_policy", "ssl"}),
+    "messagefoundry/transports/x12.py": frozenset({"messagefoundry.config.tls_policy", "ssl"}),
     # SEC-001 (CWE-295): FTPS (ftplib.FTP_TLS) builds a verifying ssl.create_default_context() for the
     # remote-file connector's TLS control/data channel; CERT_NONE only under the insecure_tls_allowed()
     # escape, mirroring mllp.py's outbound posture. ADR 0129 (#142): hashlib = sha256 of a remote file's
@@ -837,10 +844,11 @@ INVENTORY: dict[str, frozenset[str]] = {
             "messagefoundry.store.keyprovider",
         }
     ),
-    # BACKLOG #305 (ASVS 13.2.2): check-privileges reads each Vault token's own policies and
-    # capabilities through the providers' own client builders (store_vault_client, the Transit
-    # cipher's and the KEK's required-path helpers), so it carries their TLS narrowing, anchor and
-    # cleartext refusal and builds no client of its own. tls_policy and keyprovider are imported only
+    # BACKLOG #305 (ASVS 13.2.2): check-privileges, and serve's startup preflight (vault BACKLOG
+    # #2903), read each Vault token's own policies and capabilities through a client each builds
+    # with the providers' own constructors (store_vault_client, the Transit cipher's and the KEK's
+    # required-path helpers), so it carries their TLS narrowing, anchor and cleartext refusal; it is
+    # a second client, not the provider's. tls_policy and keyprovider are imported only
     # to recognise the engine's fixed-text refusals (InsecureHopRefused, KeyProviderError). hashlib:
     # a SHA-256 digest of each Vault token, held in memory only to tell whether two hops hold the
     # same token, and never printed. No encrypt, decrypt, MAC or key load.
@@ -1753,7 +1761,8 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "hash:via messagefoundry.store.crypto",
         }
     ),
-    # BACKLOG #305: check-privileges digests each Vault token with SHA-256 to tell whether two hops
+    # BACKLOG #305: the privilege probe (check-privileges and serve's startup preflight) digests
+    # each Vault token with SHA-256 to tell whether two hops
     # hold the same token. An identity comparison held in memory, never printed or stored.
     "messagefoundry/privilege_probes.py": frozenset({"hash:hashlib.sha256"}),
     # BACKLOG #300: `_build_client` takes the Vault hop's narrowed context from
@@ -1963,6 +1972,26 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "tls_context:via messagefoundry.auth.trust_anchors",
             "tls_context:via messagefoundry.config.tls_policy",
             "tls_context:via messagefoundry.keywrap",
+        }
+    ),
+    # BACKLOG #311: the destination's client context comes from mllp's builder, as the HTTP
+    # listener's server context does; the CA pin compare and hash are that builder's.
+    "messagefoundry/transports/tcp.py": frozenset(
+        {
+            "compare:via messagefoundry.transports.mllp",
+            "hash:via messagefoundry.transports.mllp",
+            "key_cert:via messagefoundry.transports.mllp",
+            "sign_verify:via messagefoundry.transports.mllp",
+            "tls_context:via messagefoundry.transports.mllp",
+        }
+    ),
+    "messagefoundry/transports/x12.py": frozenset(
+        {
+            "compare:via messagefoundry.transports.mllp",
+            "hash:via messagefoundry.transports.mllp",
+            "key_cert:via messagefoundry.transports.mllp",
+            "sign_verify:via messagefoundry.transports.mllp",
+            "tls_context:via messagefoundry.transports.mllp",
         }
     ),
     "messagefoundry/transports/remotefile.py": frozenset(
@@ -2268,7 +2297,8 @@ def crypto_imports_in(source: str) -> set[str]:
 
 def crypto_imports_in_nodes(nodes: Iterable[ast.AST]) -> set[str]:
     """:func:`crypto_imports_in` over an already-walked module, so the gate parses each file once
-    for both Python arms."""
+    for both Python arms. Only ``Import`` and ``ImportFrom`` nodes are read, so a caller may pass
+    those alone."""
     found: set[str] = set()
     for node in nodes:
         if isinstance(node, ast.Import):
@@ -3367,6 +3397,18 @@ POWERSHELL_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # the digest's reader only; the decision record itself names the recommendation, and any
     # session can read the record.
     "scripts/coord/digest.ps1": frozenset({"csprng:RandomNumberGenerator", "hash:SHA256"}),
+    # --- The AFK tripwire (ADR 0211): names a stopped act. The hashed text can hold a secret. ---
+    # The AFK tripwire hook's stop pass (BACKLOG #4408). SHA-256 names a stopped act: at least, the
+    # act's approval code is the first ten hex digits (40 bits) of an unkeyed SHA-256 of a
+    # description of the act, and that description can itself hold SHA-256 digests of files the
+    # command staged. What the description holds for each kind of act, and who and what can approve
+    # one, is the header paragraph "THE OWNER APPROVES A STOPPED COMMIT OR MERGE" and the bypass
+    # lists after it; this row does not restate them. The code is not a secret, since the deny
+    # reason prints it and the decision log records it, and it is not a MAC: nothing here makes it
+    # hard for a session to find a second act with the same code, or to write an approval the hook
+    # would read. The described act can hold the command text, which can carry a secret, so the
+    # printed code is a short unsalted digest of that text.
+    "scripts/hooks/afk-tripwire-stops.ps1": frozenset({"hash:SHA256"}),
     # --- Lab research, run by hand against a throwaway lab VM. Not a security control. ---
     # The DPAPI reboot spike (BACKLOG #3411). Its one PowerShell hash is a SHA-256 of the throwaway
     # service executable its install step has just compiled, emitted beside the path so the step's
@@ -3587,11 +3629,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         for root in roots:
             files += python_sources(root)
-        # One parse for both Python arms: the import arm reads the same walked nodes the operation
-        # arm does, rather than parsing all ~460 files a second time on every commit.
+        # One parse for both Python arms: the import arm reads the import statements the operation
+        # arm's one walk collected, rather than parsing every file a second time on every commit.
         modules = crypto_operations.parse_files(files, repo)
         for module in modules:
-            tokens = crypto_imports_in_nodes(module.nodes)
+            tokens = crypto_imports_in_nodes(module.imports)
             if tokens:
                 actual[module.path] = frozenset(tokens)
         ide_violations = _assert_ide_is_typescript(repo)
@@ -3662,4 +3704,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # The cyclic garbage collector is off for this process only; a caller that imports main()
+    # keeps its own. The run keeps every parsed tree until it exits, so each older-generation
+    # collection walked every tree parsed so far again, and on this tree that was several seconds
+    # of the hook. The run builds next to no reference cycle (measured on this tree: one default run
+    # and one --non-python-operations run each left 22 cyclic objects, all argparse's), so the
+    # collector would have freed next to nothing before the process exits.
+    # tests/test_crypto_inventory_scanner.py checks that the Python readings build no cycle.
+    gc.disable()
     raise SystemExit(main())

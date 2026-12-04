@@ -174,6 +174,10 @@ _CARRIES_KEY: dict[str, frozenset[str]] = {
     "messagefoundry/transports/mllp.py": frozenset({_CONN_SERVER, _MTLS_CLIENT}),
     "messagefoundry/transports/http_listener.py": frozenset({_CONN_SERVER}),
     "messagefoundry/transports/dicom.py": frozenset({_CONN_SERVER, _MTLS_CLIENT}),
+    # BACKLOG #311: the raw-TCP and X12 destinations present tls_key_file as an mTLS client key,
+    # loaded through mllp's _mllp_ssl_context. Their listeners take no TLS, so no server key.
+    "messagefoundry/transports/tcp.py": frozenset({_MTLS_CLIENT}),
+    "messagefoundry/transports/x12.py": frozenset({_MTLS_CLIENT}),
     "messagefoundry/logging_setup.py": frozenset({_LOG_FORWARD}),
     "messagefoundry/apiclient/client.py": frozenset({_API_CLIENT}),
     # BACKLOG #1352 / #1171: every TLS private-key load goes through keywrap.load_checked_cert_chain,

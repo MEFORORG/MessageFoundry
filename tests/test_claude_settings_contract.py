@@ -325,6 +325,9 @@ _KNOWN_UNWIRED: dict[str, str] = {
     "steer-inject.ps1": "Opt-in steering channel, armed per-session rather than by a matcher.",
     "steer-send.ps1": "The sending half of the same opt-in channel; never a hook handler.",
     "_hookinput.ps1": "A library the hooks dot-source to read their input; never a hook handler.",
+    "afk-tripwire-stops.ps1": (
+        "Live, though no handler names it: the wired afk-tripwire.ps1 runs it after its detector."
+    ),
 }
 
 

@@ -7,6 +7,14 @@ All notable changes to MessageFoundry are documented here. The format follows
 ## [Unreleased]
 
 ### Security
+- **`audit-verify` reports an altered genesis record as a broken chain under the host key
+  provider.** Under `key_provider = "host"`, when the store id pin refuses the audit chain's first
+  row itself (at least: not a genesis record, refused by the walk, missing while the log holds rows,
+  failing its MAC under a key the host blob holds, or naming this store's id under a key the blob
+  does not hold), `audit-verify` now prints a `FAIL` line and exits 1, where it exited 2. A pin
+  refusal over which store id a record names, where no MAC under a held key fails, stays exit 2. The
+  [`audit-verify` exit table in SECURITY.md](docs/SECURITY.md) says which is which.
+  (`BACKLOG #3411`)
 - **An SFTP connection refuses a weak server host key.** The connector proposes only the approved
   host-key algorithms, and refuses an RSA host key under 2048 bits, or a key type it does not
   list. On the paramiko it was measured against (5.1.0) the refusal comes before login; where it
