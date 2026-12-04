@@ -1613,7 +1613,7 @@ class Engine:
                 except Exception:
                     log.exception(
                         "DR activation failed, and unbinding the listeners it had bound failed "
-                        "too; POST /config/reload unbinds them"
+                        "too; stop or restart each inbound left bound, which retries its stop"
                     )
                 try:
                     await rr.close_passive_connectors()

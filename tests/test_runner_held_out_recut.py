@@ -22,10 +22,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from messagefoundry.api.app import _alert_control_action
 from messagefoundry.config.models import ConnectorType, Priority
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import (
@@ -36,6 +38,7 @@ from messagefoundry.config.wiring import (
     Send,
     WiringError,
 )
+from messagefoundry.pipeline.alerts import LoggingAlertSink
 from messagefoundry.pipeline.engine import Engine
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore
@@ -275,6 +278,54 @@ async def test_a_stop_cut_by_a_cancel_is_recorded_failed(
             await runner.stop_inbound("IB")
         assert not runner.inbound_running("IB")
         assert runner.inbound_failed("IB") is not None
+    finally:
+        stuck.cancel = False
+        stuck.fail = False
+        await runner.stop()
+        await real.stop()
+
+
+class _RecordingSink(LoggingAlertSink):
+    def __init__(self) -> None:
+        self.stopped: list[tuple[str, str]] = []
+
+    def connection_stopped(self, name: str, *, detail: str) -> None:
+        self.stopped.append((name, detail))
+
+
+async def test_a_cut_stop_raises_no_start_alert_and_no_alert_rule_restarts_it(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    """Hold e90e52d item 4: a cut stop raised the 'failed to start' alert, and an alert rule's
+    restart_inbound then retried the stop and bound the inbound again, undoing the operator's
+    stop. The cut stop stays visible, under a reason that says the stop was cut."""
+    sink = _RecordingSink()
+    runner = RegistryRunner(
+        _registry(tmp_path, "IB"),
+        store,
+        egress=EgressSettings(deny_by_default=False),
+        alert_sink=sink,
+    )
+    stuck, real = await _held_out_by_a_failed_stop(runner)
+    stuck.cancel = True
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await runner.stop_inbound("IB")
+        assert not any("failed to start" in detail for _name, detail in sink.stopped)
+        reason = runner.inbound_failed("IB")
+        assert reason is not None and "cut" in reason
+        stuck.cancel = False
+        stuck.fail = False
+        calls = stuck.calls
+        engine = SimpleNamespace(registry_runner=runner)
+        await _alert_control_action(
+            engine,  # type: ignore[arg-type]
+            "restart_inbound",
+            "IB",
+            default_target=False,
+        )
+        assert not runner.inbound_running("IB")  # the operator's stop is not undone
+        assert stuck.calls == calls
     finally:
         stuck.cancel = False
         stuck.fail = False

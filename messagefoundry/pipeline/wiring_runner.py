@@ -2477,6 +2477,9 @@ class RegistryRunner:
         # a reload or a log-failure unbind. A per-connection stop or restart retries their stop,
         # and every teardown takes them back into its source phase.
         self._held_out_sources: dict[str, SourceConnector] = {}
+        # The held-out inbounds whose last stop was cut by a cancel rather than failing (hold
+        # e90e52d item 4): no alert rule restarts one (:meth:`inbound_stop_cut`).
+        self._cut_stops: set[str] = set()
         self._destinations: dict[str, DestinationConnector] = {}
         # One delivery worker per outbound connection, addressable by name so a reload can
         # gracefully stop/swap a single connection's worker without touching its siblings.
@@ -4081,6 +4084,12 @@ class RegistryRunner:
         over one."""
         self._held_out_sources.update(other._held_out_sources)
         other._held_out_sources.clear()
+
+    def inbound_stop_cut(self, name: str) -> bool:
+        """Whether this inbound is held out because its last stop was cut by a cancel (BACKLOG
+        #4684). That stop was asked for, so an alert rule's ``restart_inbound`` does not act on
+        it: a restart would retry the stop and bind it again, undoing the stop."""
+        return name in self._cut_stops and name in self._held_out_sources
 
     def _may_be_listening(self, name: str) -> bool:
         """Running, or held out after a failed stop (BACKLOG #4684) and so possibly still live: the
@@ -6790,9 +6799,11 @@ class RegistryRunner:
         listener or poller may still be live, and re-raises the stop's own error. It is recorded
         failed (ADR 0031) with its ``connection_stopped`` alert, once while the record stands, so
         its status shows it and a reload, which does not bind over it, keeps that record. A stop cut
-        by a cancel is held out and recorded the same way, and the cancel goes on unchanged. A
-        held-out source has its stop retried here, and is released only once that stop succeeds,
-        which clears its failed record."""
+        by a cancel is held out too, and the cancel goes on unchanged, but it is not a failure to
+        start: it is recorded under a reason that says the stop was cut, logged at WARNING, and
+        raises no ``connection_stopped`` alert, so no alert rule's restart undoes the stop
+        (:meth:`inbound_stop_cut`). A held-out source has its stop retried here, and is released
+        only once that stop succeeds, which clears its failed record."""
         source = self._sources.pop(name, None)
         held = source is None
         if source is None:
@@ -6801,8 +6812,20 @@ class RegistryRunner:
                 return
         try:
             await source.stop()
+        except asyncio.CancelledError:
+            self._held_out_sources[name] = source
+            self._cut_stops.add(name)
+            if ("inbound", name) not in self._failed:
+                reason = (
+                    f"inbound {name!r}: its stop() was cut by a cancel, so its listener may still "
+                    "be live and it is held out; stop or restart it to retry that stop"
+                )
+                self._failed[("inbound", name)] = FailedLine(reason, False)
+                log.warning("%s", reason)
+            raise
         except BaseException:
             self._held_out_sources[name] = source
+            self._cut_stops.discard(name)
             if ("inbound", name) not in self._failed:
                 # The text, not the stop's own error, which may quote a partner's file name; the
                 # caller gets that error, or the cancel.
@@ -6816,6 +6839,7 @@ class RegistryRunner:
                 )
             raise
         self._held_out_sources.pop(name, None)
+        self._cut_stops.discard(name)
         if held:
             self._failed.pop(("inbound", name), None)
 
@@ -8494,6 +8518,7 @@ class RegistryRunner:
         # BACKLOG #4684: a source an earlier start() held out is stopped again with the rest.
         self._sources.update(self._held_out_sources)
         self._held_out_sources.clear()
+        self._cut_stops.clear()
         self._failed_stop_names = []
         # #122 (ADR 0162): unsubscribe from the log guard FIRST, so a record emitted during teardown
         # cannot schedule a stop against a runner that is already stopping. clear_escalation is a
